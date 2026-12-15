@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -51,14 +51,14 @@ pub use types::{
     binder_from_protector, is_mesh_overlay_ip, probe_so_mark_supported,
 };
 
-use crate::dns::{SplitDnsConfig, SplitDnsEngine};
+use crate::dns::{RoutingSnapshot, SplitDnsEngine};
 use crate::fake_ip::FakeIpPool;
 use crate::policy_group::PolicyGroupManager;
 use crate::rules::{RuleEngine, SafetyBypassSet};
 use crate::subscription::CompiledProfile;
 use crate::tun_loop::{
-    PacketWriteCallback, TunLoopDeps, TunLoopHandle, TunRuntimeConfig, TunStats,
-    start_packet_bridge_loop, start_raw_fd_loop,
+    PacketWriteCallback, TunLoopDeps, TunLoopHandle, TunStats, start_packet_bridge_loop,
+    start_raw_fd_loop,
 };
 
 struct VpnRuntimeState {
@@ -68,6 +68,8 @@ struct VpnRuntimeState {
     profile_rules: Vec<String>,
     profile_outbounds_fp: [u8; 32],
     effective_routing_fp: Option<[u8; 32]>,
+    current_rules: Arc<RuleEngine>,
+    purged: bool,
 }
 
 /// Top-level shared Smart Mesh VPN & Split-Routing Engine used across
@@ -78,15 +80,19 @@ pub struct VpnEngine {
     fake_ip: Arc<FakeIpPool>,
     policy_groups: Arc<PolicyGroupManager>,
     dns: Arc<SplitDnsEngine>,
-    runtime_cfg: Arc<RwLock<TunRuntimeConfig>>,
+    runtime_cfg: Arc<RwLock<Arc<RoutingSnapshot>>>,
     route_generation: Arc<AtomicU64>,
     stats: Arc<TunStats>,
+    /// Short writer lock serializing all config mutations + `RoutingSnapshot` publications
+    /// so concurrent `rebind_network` / probes can NEVER overwrite a newer `set_route_mode` (P1-10).
+    publish_lock: SyncMutex<()>,
     state: RwLock<VpnRuntimeState>,
     active_tun: tokio::sync::Mutex<Option<TunLoopHandle>>,
     #[cfg(feature = "local-proxy")]
-    active_local_proxy: tokio::sync::Mutex<Option<local_proxy::LocalServerHandle>>,
+    active_local_proxy:
+        tokio::sync::Mutex<Option<(local_proxy::LocalProxyConfig, local_proxy::LocalServerHandle)>>,
     #[cfg(feature = "local-proxy")]
-    active_local_dns: tokio::sync::Mutex<Option<local_proxy::LocalDnsHandle>>,
+    active_local_dns: tokio::sync::Mutex<Option<(SocketAddr, local_proxy::LocalDnsHandle)>>,
     /// Lock-free mirror of the active TUN ingress sender for non-blocking `push_tun_packet`.
     ingress_mirror: RwLock<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     wake_mirror: RwLock<Option<Arc<tokio::sync::Notify>>>,
@@ -118,28 +124,42 @@ impl VpnEngine {
         ));
         let (direct_target_names, reject_target_names) =
             policy_groups.direct_and_reject_group_names();
-        let dns = SplitDnsEngine::new(
+        let initial_rules = Arc::clone(&rules);
+        let initial_snapshot = Arc::new(RoutingSnapshot {
+            generation: 1,
+            enable_fake_ip: default_cfg.enable_fake_ip,
+            ipv6_policy: default_cfg.ipv6_policy,
+            outbound_supports_ipv6: false,
+            active_group: Arc::from(default_cfg.active_group.as_str()),
+            active_outbound: default_cfg.active_outbound.as_deref().map(Arc::<str>::from),
+            domestic_dns: SplitDnsEngine::parse_dns_list(&default_cfg.domestic_dns).into(),
+            remote_dns: SplitDnsEngine::parse_dns_list(&default_cfg.remote_dns).into(),
+            rules,
+            direct_target_names: direct_target_names
+                .into_iter()
+                .map(Arc::<str>::from)
+                .collect::<Vec<_>>()
+                .into(),
+            reject_target_names: reject_target_names
+                .into_iter()
+                .map(Arc::<str>::from)
+                .collect::<Vec<_>>()
+                .into(),
+            low_power: false,
+        });
+        let runtime_cfg = Arc::new(RwLock::new(initial_snapshot));
+        let dns_cache_cap = match memory_profile {
+            MemoryProfile::IosExtension => 128,
+            MemoryProfile::Router => 256,
+            MemoryProfile::Android | MemoryProfile::Desktop => 512,
+        };
+        let dns = SplitDnsEngine::new_with_snapshot(
             Arc::clone(&overlay),
             Arc::clone(&binder),
             Arc::clone(&fake_ip),
-            SplitDnsConfig {
-                enable_fake_ip: default_cfg.enable_fake_ip,
-                ipv6_policy: default_cfg.ipv6_policy,
-                outbound_supports_ipv6: false,
-                domestic_dns: SplitDnsEngine::parse_dns_list(&default_cfg.domestic_dns),
-                remote_dns: SplitDnsEngine::parse_dns_list(&default_cfg.remote_dns),
-                rules: Arc::clone(&rules),
-                direct_target_names,
-                reject_target_names,
-            },
+            Arc::clone(&runtime_cfg),
+            dns_cache_cap,
         );
-        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
-            ipv6_policy: default_cfg.ipv6_policy,
-            active_group: default_cfg.active_group.clone(),
-            active_outbound: default_cfg.active_outbound.clone(),
-            rules,
-            low_power: false,
-        }));
         let stats = Arc::new(TunStats::default());
         stats.set_phase("idle");
         let route_generation = Arc::new(AtomicU64::new(1));
@@ -153,6 +173,7 @@ impl VpnEngine {
             runtime_cfg,
             route_generation,
             stats,
+            publish_lock: SyncMutex::new(()),
             state: RwLock::new(VpnRuntimeState {
                 cfg: default_cfg,
                 low_power: false,
@@ -160,6 +181,8 @@ impl VpnEngine {
                 profile_rules: Vec::new(),
                 profile_outbounds_fp: [0u8; 32],
                 effective_routing_fp: None,
+                current_rules: initial_rules,
+                purged: false,
             }),
             active_tun: tokio::sync::Mutex::new(None),
             #[cfg(feature = "local-proxy")]
@@ -278,7 +301,7 @@ impl VpnEngine {
     }
 
     /// Stop the running TUN loop, local proxies, tear down cached outbound actors (P0-5),
-    /// and reset the Fake-IP namespace.
+    /// and purge idle runtime state (preserving the rotating Fake-IP cursor).
     pub async fn stop(&self) {
         self.stop_active_tun().await;
         #[cfg(feature = "local-proxy")]
@@ -287,18 +310,116 @@ impl VpnEngine {
             self.stop_local_dns().await;
         }
         self.policy_groups.shutdown_all().await;
-        self.fake_ip.reset();
+        self.purge_idle_state();
         self.stats.connected.store(false, Ordering::SeqCst);
         self.stats.set_phase("stopped");
+    }
+
+    /// Release compiled rules, policy outbounds/groups, smart-route state, DNS state, and
+    /// Fake-IP mappings (preserving the rotating Fake-IP cursor so recently issued IPs are
+    /// never immediately recycled to a different domain after VPN stop/restart).
+    pub fn purge_idle_state(&self) {
+        let _pub_guard = self.publish_lock.lock();
+        self.policy_groups.purge_idle_state();
+        self.fake_ip.purge_mappings_preserving_cursor();
+        self.dns.purge_idle_state();
+
+        let empty_rules = Arc::new(RuleEngine::build(
+            RouteMode::Direct,
+            String::new(),
+            false,
+            &[],
+            &[],
+        ));
+        {
+            let mut st = self.state.write();
+            st.profile_rules.clear();
+            st.profile_rules.shrink_to_fit();
+            st.safety_bypasses = SafetyBypassSet::default();
+            st.profile_outbounds_fp = [0u8; 32];
+            st.effective_routing_fp = None;
+            st.current_rules = Arc::clone(&empty_rules);
+            st.purged = true;
+        }
+        let next_gen = self.route_generation.load(Ordering::Acquire);
+        *self.runtime_cfg.write() = Arc::new(RoutingSnapshot {
+            generation: next_gen,
+            enable_fake_ip: false,
+            ipv6_policy: Ipv6Policy::BlockOnV4Only,
+            outbound_supports_ipv6: false,
+            active_group: Arc::from(""),
+            active_outbound: None,
+            domestic_dns: Arc::from([]),
+            remote_dns: Arc::from([]),
+            rules: empty_rules,
+            direct_target_names: Arc::from([]),
+            reject_target_names: Arc::from([]),
+            low_power: false,
+        });
+    }
+
+    /// Narrow in-place route-mode switch (`rule` / `global` / `direct`) that preserves
+    /// loaded external subscriptions, policy groups, selections, and `FakeIpPool` mappings.
+    ///
+    /// Bumps `route_generation` and wakes the TUN loop only when the mode actually changes.
+    pub fn set_route_mode(&self, route_mode: RouteMode) -> Result<bool> {
+        let changed = {
+            let _pub_guard = self.publish_lock.lock();
+            let mut st = self.state.write();
+            if st.cfg.route_mode == route_mode {
+                false
+            } else {
+                st.cfg.route_mode = route_mode;
+                let new_rules = Arc::new(RuleEngine::build_with_safety(
+                    st.cfg.route_mode,
+                    st.cfg.active_group.clone(),
+                    st.cfg.enable_adblock,
+                    st.safety_bypasses.clone(),
+                    &st.cfg.custom_rules,
+                    &st.profile_rules,
+                ));
+                let new_fp = self.compute_effective_routing_fingerprint(
+                    &st.cfg,
+                    &st.profile_rules,
+                    st.profile_outbounds_fp,
+                    &st.safety_bypasses,
+                );
+                st.effective_routing_fp = Some(new_fp);
+                st.current_rules = new_rules;
+                let was_purged = st.purged;
+                drop(st);
+                if !was_purged {
+                    self.publish_routing_snapshot_locked(&_pub_guard, true);
+                }
+                self.route_generation.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        };
+        if changed {
+            if let Some(wake) = self.wake_mirror.read().as_ref() {
+                wake.notify_one();
+            }
+        }
+        Ok(changed)
     }
 
     /// Rebind outbound sockets cleanly across Wi-Fi <-> cellular transitions and
     /// update `low_power` mode.
     pub async fn rebind_network(&self, low_power: bool) {
-        self.state.write().low_power = low_power;
-        self.runtime_cfg.write().low_power = low_power;
         self.policy_groups.rebind_all(low_power).await;
         self.policy_groups.sync_mesh_exit_nodes();
+        self.dns.bump_network_generation();
+        {
+            let _pub_guard = self.publish_lock.lock();
+            let purged = {
+                let mut st = self.state.write();
+                st.low_power = low_power;
+                st.purged
+            };
+            if !purged {
+                self.publish_routing_snapshot_locked(&_pub_guard, false);
+            }
+        }
         if let Some(wake) = self.wake_mirror.read().as_ref() {
             wake.notify_one();
         }
@@ -306,7 +427,8 @@ impl VpnEngine {
 
     /// Hot-reload routing rules, DNS, Fake-IP settings, and compiled subscription profile.
     pub async fn update_config(&self, cfg: VpnStartConfig) -> Result<()> {
-        self.apply_config_inner(cfg, true)?;
+        let invalidate_fake_ip = !cfg.enable_fake_ip;
+        self.apply_config_inner(cfg, invalidate_fake_ip)?;
         if let Some(wake) = self.wake_mirror.read().as_ref() {
             wake.notify_one();
         }
@@ -335,6 +457,32 @@ impl VpnEngine {
     #[cfg(feature = "templates")]
     pub async fn apply_topology_with_template(
         &self,
+        topology: topology::VpnTopologySnapshot,
+        template: Option<&templates::VpnTemplatePayload>,
+        selections: &HashMap<String, String>,
+        custom_rules: &[String],
+        preset: templates::TemplatePreset,
+    ) -> Result<()> {
+        let base_cfg = self.state.read().cfg.clone();
+        self.apply_topology_with_base_config(
+            base_cfg,
+            topology,
+            template,
+            selections,
+            custom_rules,
+            preset,
+        )
+        .await
+    }
+
+    /// Single-pass atomic apply of base routing settings (`route_mode`, `ipv6_policy`,
+    /// `enable_adblock`, DNS servers, etc.) together with a native [`topology::VpnTopologySnapshot`]
+    /// and optional server template — eliminating redundant double-compiles and spurious
+    /// `FakeIpPool` resets!
+    #[cfg(feature = "templates")]
+    pub async fn apply_topology_with_base_config(
+        &self,
+        mut base_cfg: VpnStartConfig,
         topology: topology::VpnTopologySnapshot,
         template: Option<&templates::VpnTemplatePayload>,
         selections: &HashMap<String, String>,
@@ -379,7 +527,6 @@ impl VpnEngine {
         #[cfg(feature = "smart-route")]
         self.policy_groups.update_topology(topology);
 
-        let mut cfg = self.state.read().cfg.clone();
         // P1-19: Preserve an explicitly activated, still-valid top-level group
         // (including `MeshHarbor Exit` while it has approved exits and its
         // selected member remains valid, or any group present in the compiled
@@ -391,7 +538,7 @@ impl VpnEngine {
         let prev_mesh_sel = self
             .policy_groups
             .selected_member(crate::subscription::MESHHARBOR_EXIT_GROUP);
-        let mesh_exit_valid = cfg.active_group == crate::subscription::MESHHARBOR_EXIT_GROUP
+        let mesh_exit_valid = base_cfg.active_group == crate::subscription::MESHHARBOR_EXIT_GROUP
             && !approved_exits.is_empty()
             && explicit_mesh_sel
                 .or(prev_mesh_sel.as_deref())
@@ -400,17 +547,17 @@ impl VpnEngine {
                         .iter()
                         .any(|e| e.name == sel || e.node_id == sel)
                 });
-        let keep_existing_group = !cfg.active_group.is_empty()
-            && (mesh_exit_valid || profile.groups.iter().any(|g| g.name == cfg.active_group));
+        let keep_existing_group = !base_cfg.active_group.is_empty()
+            && (mesh_exit_valid || profile.groups.iter().any(|g| g.name == base_cfg.active_group));
         if !keep_existing_group {
-            cfg.active_group = templates::GROUP_NODE_SELECT.to_string();
+            base_cfg.active_group = templates::GROUP_NODE_SELECT.to_string();
         }
-        cfg.active_outbound = None;
-        cfg.custom_rules = custom_rules.to_vec();
-        cfg.compiled_profile_json = None;
+        base_cfg.active_outbound = None;
+        base_cfg.custom_rules = custom_rules.to_vec();
+        base_cfg.compiled_profile_json = None;
 
         let changed = self.apply_compiled_profile_with_mesh_exit_selection(
-            cfg,
+            base_cfg,
             &profile,
             safety,
             false,
@@ -438,72 +585,74 @@ impl VpnEngine {
         member: &str,
         activate_group: bool,
     ) -> Result<bool> {
-        let (prev_group, prev_outbound) = {
-            let st = self.state.read();
-            (st.cfg.active_group.clone(), st.cfg.active_outbound.clone())
-        };
-        let prev_effective_target = self
-            .policy_groups
-            .resolved_effective_target(&prev_group, prev_outbound.as_deref());
+        let changed = {
+            let _pub_guard = self.publish_lock.lock();
+            let (prev_group, prev_outbound) = {
+                let st = self.state.read();
+                (st.cfg.active_group.clone(), st.cfg.active_outbound.clone())
+            };
+            let prev_effective_target = self
+                .policy_groups
+                .resolved_effective_target(&prev_group, prev_outbound.as_deref());
 
-        let member_changed = self
-            .policy_groups
-            .select_member_changed(group_name, member)?;
+            let member_changed = self
+                .policy_groups
+                .select_member_changed(group_name, member)?;
 
-        let mut group_changed = false;
-        let mut had_outbound_override = false;
-        if activate_group {
-            let mut st = self.state.write();
-            if st.cfg.active_group != group_name || st.cfg.active_outbound.is_some() {
-                group_changed = st.cfg.active_group != group_name;
-                had_outbound_override = st.cfg.active_outbound.is_some();
-                st.cfg.active_group = group_name.to_string();
-                st.cfg.active_outbound = None;
-                let new_rules = if group_changed {
-                    Some(Arc::new(RuleEngine::build_with_safety(
-                        st.cfg.route_mode,
-                        st.cfg.active_group.clone(),
-                        st.cfg.enable_adblock,
-                        st.safety_bypasses.clone(),
-                        &st.cfg.custom_rules,
-                        &st.profile_rules,
-                    )))
-                } else {
-                    None
-                };
-                let mut rcfg = self.runtime_cfg.write();
-                rcfg.active_group = st.cfg.active_group.clone();
-                rcfg.active_outbound = None;
-                if let Some(rules) = new_rules {
-                    rcfg.rules = rules;
+            let mut group_changed = false;
+            let mut had_outbound_override = false;
+            if activate_group {
+                let mut st = self.state.write();
+                if st.cfg.active_group != group_name || st.cfg.active_outbound.is_some() {
+                    group_changed = st.cfg.active_group != group_name;
+                    had_outbound_override = st.cfg.active_outbound.is_some();
+                    st.cfg.active_group = group_name.to_string();
+                    st.cfg.active_outbound = None;
+                    if group_changed {
+                        st.current_rules = Arc::new(RuleEngine::build_with_safety(
+                            st.cfg.route_mode,
+                            st.cfg.active_group.clone(),
+                            st.cfg.enable_adblock,
+                            st.safety_bypasses.clone(),
+                            &st.cfg.custom_rules,
+                            &st.profile_rules,
+                        ));
+                    }
                 }
             }
-        }
 
-        let effective_outbound_changed = if had_outbound_override && !group_changed {
-            let after_effective_target = self
-                .policy_groups
-                .resolved_effective_target(group_name, None);
-            prev_effective_target.is_none() || prev_effective_target != after_effective_target
-        } else {
-            false
+            let effective_outbound_changed = if had_outbound_override && !group_changed {
+                let after_effective_target = self
+                    .policy_groups
+                    .resolved_effective_target(group_name, None);
+                prev_effective_target.is_none() || prev_effective_target != after_effective_target
+            } else {
+                false
+            };
+
+            let changed = member_changed || group_changed || effective_outbound_changed;
+            if changed || had_outbound_override {
+                let mut st = self.state.write();
+                let new_fp = self.compute_effective_routing_fingerprint(
+                    &st.cfg,
+                    &st.profile_rules,
+                    st.profile_outbounds_fp,
+                    &st.safety_bypasses,
+                );
+                st.effective_routing_fp = Some(new_fp);
+                let purged = st.purged;
+                drop(st);
+                if !purged {
+                    self.publish_routing_snapshot_locked(&_pub_guard, changed);
+                }
+            }
+            if changed {
+                // SeqCst forms the Dekker fence paired with `tun_loop` flow classification.
+                self.route_generation.fetch_add(1, Ordering::SeqCst);
+            }
+            changed
         };
-
-        let changed = member_changed || group_changed || effective_outbound_changed;
-        if changed || had_outbound_override {
-            let mut st = self.state.write();
-            let new_fp = self.compute_effective_routing_fingerprint(
-                &st.cfg,
-                &st.profile_rules,
-                st.profile_outbounds_fp,
-                &st.safety_bypasses,
-            );
-            st.effective_routing_fp = Some(new_fp);
-        }
         if changed {
-            self.refresh_dns_dynamic_state();
-            // SeqCst forms the Dekker fence paired with `tun_loop` flow classification.
-            self.route_generation.fetch_add(1, Ordering::SeqCst);
             if let Some(wake) = self.wake_mirror.read().as_ref() {
                 wake.notify_one();
             }
@@ -521,37 +670,61 @@ impl VpnEngine {
 
     /// Start the single-port Mixed HTTP CONNECT + SOCKS5 local proxy sharing this engine's
     /// live RuleEngine, Fake-IP pool, and PolicyGroupManager.
+    ///
+    /// Reuses an unchanged running listener so routine config refreshes do NOT disconnect
+    /// established proxy sessions (P1-4).
     #[cfg(feature = "local-proxy")]
     pub async fn start_local_proxy(&self, cfg: local_proxy::LocalProxyConfig) -> Result<SocketAddr> {
-        self.stop_local_proxy().await;
-        let handle = local_proxy::MixedProxyServer::start(cfg, self.local_proxy_deps()).await?;
+        let mut active = self.active_local_proxy.lock().await;
+        if let Some((existing_cfg, handle)) = active.as_ref() {
+            if existing_cfg.effective_bind_addr() == cfg.effective_bind_addr()
+                && existing_cfg.auth == cfg.auth
+                && !handle.is_finished()
+            {
+                return Ok(handle.local_addr);
+            }
+        }
+        if let Some((_, prev)) = active.take() {
+            prev.stop_and_wait().await;
+        }
+        let handle = local_proxy::MixedProxyServer::start(cfg.clone(), self.local_proxy_deps()).await?;
         let addr = handle.local_addr;
-        *self.active_local_proxy.lock().await = Some(handle);
+        *active = Some((cfg, handle));
         Ok(addr)
     }
 
     #[cfg(feature = "local-proxy")]
     pub async fn stop_local_proxy(&self) {
-        if let Some(h) = self.active_local_proxy.lock().await.take() {
-            h.stop();
+        if let Some((_, h)) = self.active_local_proxy.lock().await.take() {
+            h.stop_and_wait().await;
         }
     }
 
     /// Start the local UDP + RFC 1035 TCP Fake-IP DNS server (e.g. `127.0.0.1:1053`
     /// for OpenWrt `dnsmasq` coexistence). Returns `(udp_addr, tcp_addr)`.
+    ///
+    /// Reuses an unchanged running listener so routine reloads do NOT drop in-flight DNS.
     #[cfg(feature = "local-proxy")]
     pub async fn start_local_dns(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, SocketAddr)> {
-        self.stop_local_dns().await;
+        let mut active = self.active_local_dns.lock().await;
+        if let Some((existing_bind, handle)) = active.as_ref() {
+            if *existing_bind == bind_addr && !handle.is_finished() {
+                return Ok((handle.udp_addr, handle.tcp_addr));
+            }
+        }
+        if let Some((_, prev)) = active.take() {
+            prev.stop_and_wait().await;
+        }
         let handle = local_proxy::LocalDnsServer::start(bind_addr, Arc::clone(&self.dns)).await?;
         let addrs = (handle.udp_addr, handle.tcp_addr);
-        *self.active_local_dns.lock().await = Some(handle);
+        *active = Some((bind_addr, handle));
         Ok(addrs)
     }
 
     #[cfg(feature = "local-proxy")]
     pub async fn stop_local_dns(&self) {
-        if let Some(h) = self.active_local_dns.lock().await.take() {
-            h.stop();
+        if let Some((_, h)) = self.active_local_dns.lock().await.take() {
+            h.stop_and_wait().await;
         }
     }
 
@@ -573,7 +746,17 @@ impl VpnEngine {
 
     /// Probe latency (`GET /generate_204`) with bounded concurrency for every member of `group_name`.
     pub async fn probe_group_latencies(&self, group_name: &str) -> Result<Vec<OutboundLatency>> {
-        self.policy_groups.probe_group_latencies(group_name).await
+        let epoch_before = self.policy_groups.profile_epoch();
+        let res = self.policy_groups.probe_group_latencies(group_name).await;
+        if res.is_ok() {
+            let _pub_guard = self.publish_lock.lock();
+            // Refresh cached IPv6 capability & group target lists ONLY if profile did not change
+            // or purge while the probe was in flight (P1-10 + P1-11).
+            if !self.state.read().purged && self.policy_groups.profile_epoch() == epoch_before {
+                self.publish_routing_snapshot_locked(&_pub_guard, false);
+            }
+        }
+        res
     }
 
     /// Return live traffic, routing, and Smart Multi-Hop path status snapshot for UI/CLI.
@@ -713,7 +896,7 @@ impl VpnEngine {
                 h.update(s.as_bytes());
             }
             h.update(b"\0");
-            for p in proxies {
+            for p in proxies.iter() {
                 h.update(p.as_bytes());
                 h.update(b"\0");
             }
@@ -743,6 +926,7 @@ impl VpnEngine {
         reset_fake_ip: bool,
         mesh_exit_selection: Option<&str>,
     ) -> Result<bool> {
+        let _pub_guard = self.publish_lock.lock();
         let prev_fp = self.state.read().effective_routing_fp;
         self.policy_groups
             .update_dns(cfg.domestic_dns.clone(), cfg.remote_dns.clone());
@@ -766,26 +950,11 @@ impl VpnEngine {
             &profile.rules,
         ));
 
-        let outbound_supports_ipv6 = self
-            .policy_groups
-            .active_supports_ipv6(&cfg.active_group, cfg.active_outbound.as_deref());
-        let (direct_target_names, reject_target_names) =
-            self.policy_groups.direct_and_reject_group_names();
-
         if reset_fake_ip {
-            self.fake_ip.reset();
+            // P1-8: Preserve the rotating Fake-IP cursor on start/restart/reload so
+            // `next_cursor` NEVER rewinds to `FAKE_IP_START` across OFF -> ON toggles!
+            self.fake_ip.purge_mappings_preserving_cursor();
         }
-
-        self.dns.update_config(SplitDnsConfig {
-            enable_fake_ip: cfg.enable_fake_ip,
-            ipv6_policy: cfg.ipv6_policy,
-            outbound_supports_ipv6,
-            domestic_dns: SplitDnsEngine::parse_dns_list(&cfg.domestic_dns),
-            remote_dns: SplitDnsEngine::parse_dns_list(&cfg.remote_dns),
-            rules: Arc::clone(&rules),
-            direct_target_names,
-            reject_target_names,
-        });
 
         let outbounds_fp = Self::compute_profile_outbounds_fingerprint(profile);
         let new_fp = self.compute_effective_routing_fingerprint(
@@ -796,14 +965,6 @@ impl VpnEngine {
         );
         let changed = reset_fake_ip || prev_fp != Some(new_fp);
 
-        let low_power = self.state.read().low_power;
-        *self.runtime_cfg.write() = TunRuntimeConfig {
-            ipv6_policy: cfg.ipv6_policy,
-            active_group: cfg.active_group.clone(),
-            active_outbound: cfg.active_outbound.clone(),
-            rules,
-            low_power,
-        };
         {
             let mut st = self.state.write();
             st.cfg = cfg;
@@ -811,7 +972,10 @@ impl VpnEngine {
             st.profile_rules = profile.rules.clone();
             st.profile_outbounds_fp = outbounds_fp;
             st.effective_routing_fp = Some(new_fp);
+            st.current_rules = rules;
+            st.purged = false;
         }
+        self.publish_routing_snapshot_locked(&_pub_guard, changed || reset_fake_ip);
         if changed {
             self.route_generation.fetch_add(1, Ordering::SeqCst);
         }
@@ -819,24 +983,52 @@ impl VpnEngine {
         Ok(changed)
     }
 
-    fn refresh_dns_dynamic_state(&self) {
-        let cfg = self.state.read().cfg.clone();
-        let rules = self.runtime_cfg.read().rules.clone();
+    /// Atomically build and publish a coherent `Arc<RoutingSnapshot>` shared across
+    /// `tun_loop`, `local_proxy`, and `SplitDnsEngine` while holding `self.publish_lock`
+    /// so concurrent writers (`set_route_mode`, `rebind_network`, probes, profile reloads)
+    /// can NEVER overwrite a newer snapshot with stale state (P1-10).
+    fn publish_routing_snapshot_locked(
+        &self,
+        _pub_guard: &parking_lot::MutexGuard<'_, ()>,
+        flush_dns_cache: bool,
+    ) {
+        let (cfg, low_power, rules) = {
+            let st = self.state.read();
+            (st.cfg.clone(), st.low_power, Arc::clone(&st.current_rules))
+        };
         let outbound_supports_ipv6 = self
             .policy_groups
             .active_supports_ipv6(&cfg.active_group, cfg.active_outbound.as_deref());
         let (direct_target_names, reject_target_names) =
             self.policy_groups.direct_and_reject_group_names();
-        self.dns.update_config(SplitDnsConfig {
+        let next_gen = self.runtime_cfg.read().generation.wrapping_add(1).max(1);
+
+        let snap = Arc::new(RoutingSnapshot {
+            generation: next_gen,
             enable_fake_ip: cfg.enable_fake_ip,
             ipv6_policy: cfg.ipv6_policy,
             outbound_supports_ipv6,
-            domestic_dns: SplitDnsEngine::parse_dns_list(&cfg.domestic_dns),
-            remote_dns: SplitDnsEngine::parse_dns_list(&cfg.remote_dns),
+            active_group: Arc::from(cfg.active_group.as_str()),
+            active_outbound: cfg.active_outbound.as_deref().map(Arc::<str>::from),
+            domestic_dns: SplitDnsEngine::parse_dns_list(&cfg.domestic_dns).into(),
+            remote_dns: SplitDnsEngine::parse_dns_list(&cfg.remote_dns).into(),
             rules,
-            direct_target_names,
-            reject_target_names,
+            direct_target_names: direct_target_names
+                .into_iter()
+                .map(Arc::<str>::from)
+                .collect::<Vec<_>>()
+                .into(),
+            reject_target_names: reject_target_names
+                .into_iter()
+                .map(Arc::<str>::from)
+                .collect::<Vec<_>>()
+                .into(),
+            low_power,
         });
+        *self.runtime_cfg.write() = snap;
+        if flush_dns_cache {
+            self.dns.flush_cache();
+        }
     }
 
     async fn install_tun_handle(&self, handle: TunLoopHandle) {
@@ -1215,8 +1407,11 @@ mod tests {
         assert!(changed);
         assert_eq!(engine.route_generation(), gen1 + 1);
         {
-            let rcfg = engine.runtime_cfg.read();
-            assert_eq!(rcfg.active_group, crate::subscription::MESHHARBOR_EXIT_GROUP);
+            let rcfg = Arc::clone(&*engine.runtime_cfg.read());
+            assert_eq!(
+                rcfg.active_group.as_ref(),
+                crate::subscription::MESHHARBOR_EXIT_GROUP
+            );
             assert_eq!(
                 rcfg.rules.evaluate(Some("openai.com"), None),
                 crate::rules::RuleAction::Target(crate::subscription::MESHHARBOR_EXIT_GROUP.to_string()),
@@ -1258,7 +1453,7 @@ mod tests {
             .unwrap();
         assert_eq!(engine.route_generation(), gen1 + 1);
         assert_eq!(
-            engine.runtime_cfg.read().active_group,
+            engine.runtime_cfg.read().active_group.as_ref(),
             crate::subscription::MESHHARBOR_EXIT_GROUP
         );
 
@@ -1462,7 +1657,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            engine.runtime_cfg.read().active_group,
+            engine.runtime_cfg.read().active_group.as_ref(),
             crate::subscription::MESHHARBOR_EXIT_GROUP
         );
         assert_eq!(
@@ -1474,5 +1669,57 @@ mod tests {
             "topology sync must preserve previously selected MeshHarbor Exit member"
         );
         assert_eq!(engine.route_generation(), gen_after_select);
+    }
+
+    #[tokio::test]
+    async fn fake_ip_cursor_strictly_advances_across_engine_stop_and_restart() {
+        // P1-8 regression test: OFF -> ON toggle via `stop()` + `start_packet_bridge()` MUST
+        // preserve `next_cursor` so recently allocated Fake-IPs cached by apps NEVER collide
+        // with newly resolved domains after restart!
+        let engine = VpnEngine::new_with_protector(
+            MemoryProfile::IosExtension,
+            Arc::new(DummyOverlay),
+            Arc::new(NoopProtector),
+        );
+        let cfg = VpnStartConfig {
+            route_mode: RouteMode::Rule,
+            ipv6_policy: Ipv6Policy::BlockOnV4Only,
+            active_group: "Proxy".into(),
+            active_outbound: None,
+            enable_fake_ip: true,
+            enable_adblock: false,
+            domestic_dns: vec![],
+            remote_dns: vec![],
+            compiled_profile_json: None,
+            custom_rules: vec![],
+        };
+
+        engine
+            .start_packet_bridge(1400, cfg.clone(), Arc::new(|_, _| {}))
+            .await
+            .unwrap();
+        let ip_before_stop = engine.fake_ip().allocate("alpha.example").unwrap();
+        assert!(is_fake_ip_v4(ip_before_stop));
+
+        // OFF -> ON cycle
+        engine.stop().await;
+        assert_eq!(engine.fake_ip().len(), 0);
+        engine
+            .start_packet_bridge(1400, cfg, Arc::new(|_, _| {}))
+            .await
+            .unwrap();
+
+        let ip_after_restart = engine.fake_ip().allocate("beta.example").unwrap();
+        assert!(is_fake_ip_v4(ip_after_restart));
+        assert!(
+            u32::from(ip_after_restart) > u32::from(ip_before_stop),
+            "Fake-IP cursor must strictly advance across stop/start ({ip_before_stop} -> {ip_after_restart})"
+        );
+        assert_eq!(
+            engine.fake_ip().lookup(ip_before_stop),
+            None,
+            "previous domain's Fake-IP must NOT be recycled to beta.example immediately after restart"
+        );
+        engine.stop().await;
     }
 }

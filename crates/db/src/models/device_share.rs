@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Explicit single-device sharing. This document is not tenant membership or a network route.
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,7 +29,7 @@ impl DeviceSharePermissions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceShareGrant {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub device_id: ObjectId,
     /// The tenant is a snapshot to detect moves, NEVER a membership entitlement.
@@ -38,9 +39,9 @@ pub struct DeviceShareGrant {
     pub permissions: DeviceSharePermissions,
     /// Exact ports on this device only; no CIDR, UDP, subnet, exit, or onward hop.
     pub tcp_ports: Vec<u16>,
-    pub created_at: DateTime,
-    pub expires_at: DateTime,
-    pub revoked_at: Option<DateTime>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
     pub revision: u32,
     /// The local Linux/macOS account an SSH share runs as, chosen by the owner when sharing.
     /// Required for SSH: the device's own SSH policy account is NEVER inherited (it is often
@@ -66,7 +67,7 @@ impl DeviceShareGrant {
     /// maximum lifetime (operator, 2026-11-22); the owner ends it by revoking.
     pub const PERMANENT_EXPIRES_AT_MS: i64 = 253_402_300_799_000;
     pub const MAX_TCP_PORTS: usize = 32;
-    pub fn live_at(&self, now: DateTime) -> bool {
+    pub fn live_at(&self, now: DateTime<Utc>) -> bool {
         self.revoked_at.is_none() && self.created_at <= now && now < self.expires_at
     }
     pub fn allows(&self, operation: DeviceShareOperation) -> bool {
@@ -120,7 +121,7 @@ mod tests {
     }
     #[test]
     fn device_share_permissions_never_imply_another_service() {
-        let now = DateTime::from_millis(1000);
+        let now = meshharbor_id::from_millis(1000);
         let mut g = DeviceShareGrant {
             id: None,
             device_id: ObjectId::new(),
@@ -133,7 +134,7 @@ mod tests {
             },
             tcp_ports: vec![22],
             created_at: now,
-            expires_at: DateTime::from_millis(2000),
+            expires_at: meshharbor_id::from_millis(2000),
             revoked_at: None,
             revision: 0,
             ssh_account: Some("alice".into()),

@@ -23,10 +23,12 @@
 
 use std::time::{Duration, Instant};
 
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use meshharbor_core::AgentCtx;
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::net_inventory::{MAX_BOOT_ID, MAX_PAGES, NetInventory};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use tracing::{debug, warn};
 
 use crate::NetworkState;
@@ -53,16 +55,33 @@ pub struct InventoryRow {
     pub seq: u64,
     #[serde(default)]
     pub retired_boots: Vec<String>,
-    pub received_at: DateTime,
-    pub expires_at: DateTime,
+    pub received_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
     pub observed_at_ms: i64,
     pub inventory: NetInventory,
 }
 
 impl InventoryRow {
-    pub fn fresh(&self, now: DateTime) -> bool {
+    pub fn fresh(&self, now: DateTime<Utc>) -> bool {
         now.timestamp_millis() - self.received_at.timestamp_millis() < FRESH_FOR.as_millis() as i64
     }
+}
+
+fn row_to_inventory(row: &sqlx::postgres::PgRow) -> Result<InventoryRow, String> {
+    let seq_i64: i64 = row.try_get("seq").map_err(|e| e.to_string())?;
+    let inv_json: serde_json::Value = row.try_get("inventory").map_err(|e| e.to_string())?;
+    let inventory: NetInventory = serde_json::from_value(inv_json).map_err(|e| e.to_string())?;
+    Ok(InventoryRow {
+        agent_id: row.try_get("id").map_err(|e| e.to_string())?,
+        tenant_id: row.try_get("tenant_id").map_err(|e| e.to_string())?,
+        boot_id: row.try_get("boot_id").map_err(|e| e.to_string())?,
+        seq: u64::try_from(seq_i64).unwrap_or(0),
+        retired_boots: row.try_get("retired_boots").map_err(|e| e.to_string())?,
+        received_at: row.try_get("received_at").map_err(|e| e.to_string())?,
+        expires_at: row.try_get("expires_at").map_err(|e| e.to_string())?,
+        observed_at_ms: row.try_get("observed_at_ms").map_err(|e| e.to_string())?,
+        inventory,
+    })
 }
 
 /// One frame's header and body.
@@ -211,94 +230,139 @@ pub async fn store(
     observed_at_ms: i64,
     inventory: NetInventory,
 ) -> Outcome {
-    let rows = state.core.db.collection::<InventoryRow>(COLLECTION);
-    let prior = match rows.find_one(doc! { "_id": agent_id }).await {
-        Ok(p) => p,
+    let pool = state.core.db.pool();
+    let prior_row = match sqlx::query(
+        "SELECT id, tenant_id, boot_id, seq, retired_boots, received_at, expires_at, \
+                observed_at_ms, inventory \
+         FROM node_net_inventory \
+         WHERE id = $1",
+    )
+    .bind(agent_id)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(r) => r,
         Err(e) => return Outcome::Rejected(format!("read failed: {e}")),
     };
+    let prior = match prior_row {
+        Some(r) => match row_to_inventory(&r) {
+            Ok(inv) => Some(inv),
+            Err(e) => return Outcome::Rejected(format!("decode failed: {e}")),
+        },
+        None => None,
+    };
+    let now = now_ms_truncated();
     let mut retired = Vec::new();
     if let Some(p) = &prior {
         if p.tenant_id != tenant_id {
             return Outcome::Rejected("row belongs to another tenant".into());
         }
-        if p.retired_boots.contains(&boot_id) {
-            return Outcome::Stale("frame from a retired boot".into());
-        }
-        if p.boot_id == boot_id && seq <= p.seq {
-            return Outcome::Stale(format!("seq {seq} not after stored {}", p.seq));
-        }
-        retired = p.retired_boots.clone();
-        if p.boot_id != boot_id {
-            retired.retain(|b| b != &p.boot_id);
-            retired.insert(0, p.boot_id.clone());
-            retired.truncate(RETIRED_BOOTS);
+        if p.expires_at > now {
+            if p.retired_boots.contains(&boot_id) {
+                return Outcome::Stale("frame from a retired boot".into());
+            }
+            if p.boot_id == boot_id && seq <= p.seq {
+                return Outcome::Stale(format!("seq {seq} not after stored {}", p.seq));
+            }
+            retired = p.retired_boots.clone();
+            if p.boot_id != boot_id {
+                retired.retain(|b| b != &p.boot_id);
+                retired.insert(0, p.boot_id.clone());
+                retired.truncate(RETIRED_BOOTS);
+            }
         }
     }
-    let now = DateTime::now();
-    let row = InventoryRow {
-        agent_id,
-        tenant_id,
-        boot_id: boot_id.clone(),
-        seq,
-        retired_boots: retired,
-        received_at: now,
-        expires_at: DateTime::from_millis(now.timestamp_millis() + KEEP_FOR.as_millis() as i64),
-        observed_at_ms,
-        inventory,
+    let expires_at = from_millis(now.timestamp_millis() + KEEP_FOR.as_millis() as i64);
+    let inv_json = match serde_json::to_value(&inventory) {
+        Ok(v) => v,
+        Err(e) => return Outcome::Rejected(format!("encode failed: {e}")),
     };
+    let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
     // Matches only the row as read (or no row): a racing writer that got
-    // there first makes this an insert of an existing `_id`, a duplicate key.
-    let filter = match &prior {
-        Some(p) => doc! { "_id": agent_id, "boot_id": &p.boot_id, "seq": p.seq as i64 },
-        None => doc! { "_id": agent_id },
-    };
-    let res = if prior.is_some() {
-        rows.replace_one(filter, &row)
-            .await
-            .map(|r| r.matched_count == 1)
-    } else {
-        rows.insert_one(&row).await.map(|_| true)
+    // there first causes 0 rows affected on UPDATE or ON CONFLICT DO NOTHING.
+    let res = match &prior {
+        Some(p) => sqlx::query(
+            "UPDATE node_net_inventory \
+             SET tenant_id = $2, boot_id = $3, seq = $4, retired_boots = $5, \
+                 received_at = $6, expires_at = $7, observed_at_ms = $8, inventory = $9 \
+             WHERE id = $1 AND boot_id = $10 AND seq = $11",
+        )
+        .bind(agent_id)
+        .bind(tenant_id)
+        .bind(&boot_id)
+        .bind(seq_i64)
+        .bind(&retired)
+        .bind(now)
+        .bind(expires_at)
+        .bind(observed_at_ms)
+        .bind(inv_json)
+        .bind(&p.boot_id)
+        .bind(i64::try_from(p.seq).unwrap_or(i64::MAX))
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected() == 1),
+        None => sqlx::query(
+            "INSERT INTO node_net_inventory \
+                 (id, tenant_id, boot_id, seq, retired_boots, received_at, expires_at, \
+                  observed_at_ms, inventory) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(agent_id)
+        .bind(tenant_id)
+        .bind(&boot_id)
+        .bind(seq_i64)
+        .bind(&retired)
+        .bind(now)
+        .bind(expires_at)
+        .bind(observed_at_ms)
+        .bind(inv_json)
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected() == 1),
     };
     match res {
         Ok(true) => Outcome::Stored,
         Ok(false) => Outcome::Stale("a newer snapshot landed first".into()),
-        Err(e) if e.to_string().contains("E11000") => {
-            Outcome::Stale("a newer snapshot landed first".into())
-        }
         Err(e) => Outcome::Rejected(format!("write failed: {e}")),
     }
 }
 
-/// The tenant's rows, newest first.
+/// The tenant's non-expired rows, newest first.
 pub async fn list(state: &NetworkState, tenant_id: ObjectId) -> Result<Vec<InventoryRow>, String> {
-    use futures::TryStreamExt;
-    state
-        .core
-        .db
-        .collection::<InventoryRow>(COLLECTION)
-        .find(doc! { "tenant_id": tenant_id })
-        .sort(doc! { "received_at": -1 })
-        .limit(2000)
-        .await
-        .map_err(|e| e.to_string())?
-        .try_collect()
-        .await
-        .map_err(|e| e.to_string())
+    let rows = sqlx::query(
+        "SELECT id, tenant_id, boot_id, seq, retired_boots, received_at, expires_at, \
+                observed_at_ms, inventory \
+         FROM node_net_inventory \
+         WHERE tenant_id = $1 AND expires_at > NOW() \
+         ORDER BY received_at DESC \
+         LIMIT 2000",
+    )
+    .bind(tenant_id)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+    rows.iter().map(row_to_inventory).collect()
 }
 
-/// One agent's row, only within `tenant_id`.
+/// One agent's non-expired row, only within `tenant_id`.
 pub async fn get(
     state: &NetworkState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
 ) -> Result<Option<InventoryRow>, String> {
-    state
-        .core
-        .db
-        .collection::<InventoryRow>(COLLECTION)
-        .find_one(doc! { "_id": agent_id, "tenant_id": tenant_id })
-        .await
-        .map_err(|e| e.to_string())
+    let row = sqlx::query(
+        "SELECT id, tenant_id, boot_id, seq, retired_boots, received_at, expires_at, \
+                observed_at_ms, inventory \
+         FROM node_net_inventory \
+         WHERE id = $1 AND tenant_id = $2 AND expires_at > NOW()",
+    )
+    .bind(agent_id)
+    .bind(tenant_id)
+    .fetch_optional(state.core.db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_inventory).transpose()
 }
 
 #[cfg(test)]

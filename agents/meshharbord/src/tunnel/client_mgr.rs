@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::{ClientMsg, CloseReason, ServerMsg};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};

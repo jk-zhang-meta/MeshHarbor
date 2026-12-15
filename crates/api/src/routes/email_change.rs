@@ -1,7 +1,7 @@
 //! Explicit password step-up followed by a one-use mailbox proof.
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
 use axum::{Json, extract::State, http::HeaderMap};
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_services::dao::email_change::{self, PendingEmailChange};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,7 +30,7 @@ pub async fn request(
     auth: AuthUser,
     Json(input): Json<Request>,
 ) -> Result<Json<Requested>, ApiError> {
-    let user = core.users.base.find_by_id(auth.user_id).await?;
+    let user = core.users.find_by_id(auth.user_id).await?;
     let valid = user
         .password_hash
         .as_deref()
@@ -59,7 +59,7 @@ pub async fn request(
         request_id,
         email: email.clone(),
         token_hash: digest(&token),
-        expires_at: DateTime::from_millis(DateTime::now().timestamp_millis() + 900_000),
+        expires_at: from_millis(now_ms_truncated().timestamp_millis() + 900_000),
         security_revision,
         approval_revision: user.account_approval.revision,
         new_password_hash: input
@@ -122,6 +122,14 @@ pub async fn confirm(
         .ok_or_else(|| {
             ApiError::Unauthorized("Invalid, superseded or expired verification".into())
         })?;
+    if let Some(uid) = user.id {
+        core.control_cache.invalidate_user(uid);
+        crate::state::publish_cache_invalidation(
+            &core,
+            serde_json::json!({ "kind": "user_revoked", "user_id": uid.to_hex() }),
+        )
+        .await;
+    }
     Ok((
         super::auth::clear_auth_cookies(&core),
         Json(Confirmed {

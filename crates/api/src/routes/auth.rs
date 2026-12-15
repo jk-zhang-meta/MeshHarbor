@@ -6,6 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use meshharbor_db::models::{TutorialState, User};
+use meshharbor_id::{DateTimeExt, ObjectId};
 use nanoid::nanoid;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -85,13 +86,7 @@ impl UserResponse {
     }
 }
 
-/// The wire shape of `TutorialState`.
-///
-/// It exists for one reason: `bson::DateTime` serialises as
-/// `{"$date":{"$numberLong":"…"}}`, which a browser has no business parsing
-/// and which happens to be TRUTHY, so a client testing presence would work by
-/// accident and a client formatting it would print `[object Object]`. Every
-/// other timestamp this API returns is RFC 3339; this one is too.
+/// The wire shape of `TutorialState`, emitting RFC 3339 timestamps.
 #[derive(Debug, Serialize, Default)]
 pub struct TutorialResponse {
     pub done: Vec<String>,
@@ -103,7 +98,7 @@ impl From<TutorialState> for TutorialResponse {
     fn from(t: TutorialState) -> Self {
         Self {
             done: t.done,
-            seen_at: t.seen_at.and_then(|d| d.try_to_rfc3339_string().ok()),
+            seen_at: t.seen_at.map(|d| d.to_rfc3339_utc()),
         }
     }
 }
@@ -173,7 +168,7 @@ pub async fn register(
         .filter(|s| !s.is_empty())
         .unwrap_or("Member")
         .to_owned();
-    let username = format!("user_{}", bson::oid::ObjectId::new().to_hex());
+    let username = format!("user_{}", ObjectId::new().to_hex());
     let password_hash = state.auth.hash_password(&body.password)?;
 
     let user = state
@@ -404,7 +399,7 @@ pub async fn native_share_ssh_login(
     let user_id = user
         .id
         .ok_or_else(|| ApiError::Unauthorized("Account missing identity".into()))?;
-    let grant = bson::oid::ObjectId::parse_str(body.share_grant_id)
+    let grant = ObjectId::parse_str(body.share_grant_id)
         .map_err(|_| ApiError::BadRequest("Invalid share ID".into()))?;
     meshharbor_core::device_share::authorize_grant(
         &state,
@@ -579,9 +574,9 @@ pub async fn logout(
         Some(token) => match state.auth.verify_token_allow_expired(&token) {
             Ok(claims) => {
                 if let Some(sid_raw) = claims.native_sid.as_deref() {
-                    let uid = bson::oid::ObjectId::parse_str(&claims.sub)
+                    let uid = ObjectId::parse_str(&claims.sub)
                         .map_err(|_| ApiError::Unauthorized("Invalid user ID".to_string()))?;
-                    let sid = bson::oid::ObjectId::parse_str(sid_raw).map_err(|_| {
+                    let sid = ObjectId::parse_str(sid_raw).map_err(|_| {
                         ApiError::Unauthorized("Invalid native session".to_string())
                     })?;
                     meshharbor_services::dao::native_session::revoke_session(&state.db, sid, uid)
@@ -592,6 +587,16 @@ pub async fn logout(
                                 "Could not confirm session revocation".to_string(),
                             )
                         })?;
+                    state.control_cache.invalidate_native_session(sid, uid);
+                    crate::state::publish_cache_invalidation(
+                        &state,
+                        serde_json::json!({
+                            "kind": "native_session_revoked",
+                            "session_id": sid.to_hex(),
+                            "user_id": uid.to_hex(),
+                        }),
+                    )
+                    .await;
                 }
             }
             Err(_) if require_session => {
@@ -612,7 +617,7 @@ pub async fn logout(
 }
 
 pub async fn me(State(state): State<Core>, auth: AuthUser) -> Result<Json<UserResponse>, ApiError> {
-    let user = state.users.base.find_by_id(auth.user_id).await?;
+    let user = state.users.find_by_id(auth.user_id).await?;
     let is_platform_admin = meshharbor_core::guards::is_platform_admin(&state, auth.user_id);
 
     Ok(Json(UserResponse::of(user, is_platform_admin)))
@@ -639,10 +644,10 @@ pub async fn refresh(
     let claims = state.auth.verify_refresh_token(&presented)?;
     meshharbor_core::admission::authorize_claims(&state, &claims).await?;
 
-    let user_id = bson::oid::ObjectId::parse_str(&claims.sub)
+    let user_id = ObjectId::parse_str(&claims.sub)
         .map_err(|_| ApiError::Unauthorized("Invalid user ID".to_string()))?;
 
-    let user = state.users.base.find_by_id(user_id).await?;
+    let user = state.users.find_by_id(user_id).await?;
     meshharbor_core::admission::require_user(&state, &user, Some(claims.approval_revision))?;
 
     let tokens = state.auth.generate_tokens_with_native_sid(
@@ -687,7 +692,7 @@ pub async fn activate(
     State(state): State<Core>,
     Json(body): Json<ActivateRequest>,
 ) -> Result<Json<MessageResponse>, ApiError> {
-    let user_id = bson::oid::ObjectId::parse_str(&body.user_id)
+    let user_id = ObjectId::parse_str(&body.user_id)
         .map_err(|_| ApiError::BadRequest("Invalid user ID".to_string()))?;
 
     let _code = state
@@ -713,7 +718,6 @@ pub async fn activate(
     if let Some(email_svc) = state.email.clone() {
         let user = state
             .users
-            .base
             .find_by_id(user_id)
             .await
             .map_err(|e| ApiError::Internal(format!("User not found: {}", e)))?;
@@ -738,7 +742,7 @@ pub async fn activate(
 /// Auto-accept an invite for a newly registered user.
 async fn auto_accept_invite(
     state: &Core,
-    user_id: bson::oid::ObjectId,
+    user_id: ObjectId,
     email: &str,
     invite_code: &str,
 ) -> Result<InviteTenantResponse, ApiError> {
@@ -774,6 +778,9 @@ async fn auto_accept_invite(
         .tenants
         .add_member(invite.tenant_id, user_id, role_ids, Some(invite.inviter_id))
         .await?;
+    state
+        .control_cache
+        .invalidate_tenant_member(invite.tenant_id, user_id);
 
     // Increment use count
     state
@@ -782,7 +789,7 @@ async fn auto_accept_invite(
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
+    let tenant = state.tenants.find_by_id(invite.tenant_id).await?;
 
     Ok(InviteTenantResponse {
         tenant_id: tenant.id.unwrap().to_hex(),
@@ -794,20 +801,20 @@ async fn auto_accept_invite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::{DateTime, oid::ObjectId};
     use meshharbor_db::models::{
         NotificationPrefs, OAuthProvider, Presence, SignupAttribution, TutorialState,
         UserStatusInfo,
     };
+    use meshharbor_id::{ObjectId, now_ms_truncated};
 
     /// A row carrying everything a client must never see, each with a
     /// planted marker so the assertion is on the VALUE reaching the wire,
     /// not on a field name that could be renamed past a substring check.
     fn a_loaded_row() -> User {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         User {
             id: Some(ObjectId::new()),
-            security_rev: Some(1_i64.into()),
+            security_rev: Some(1_i64),
             email: "seam@test.io".into(),
             unverified_email: Some("PLANTED-unverified@test.io".into()),
             username: "seam".into(),

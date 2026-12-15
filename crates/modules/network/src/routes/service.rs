@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
 };
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::overlay_service::{
     OverlayService, OverlayServiceBackend, ServiceProto, ServiceTargetModel, derive_service_v6,
@@ -225,7 +225,6 @@ async fn resolve_user_tenant(
 async fn tenant_magic_domain(state: &NetworkState, tenant_id: ObjectId) -> Option<String> {
     state
         .tenants
-        .base
         .find_by_id(tenant_id)
         .await
         .ok()
@@ -282,7 +281,7 @@ async fn allocate_unique_vip(
 }
 
 fn should_release_vip_on_insert_error(err: &DaoError) -> bool {
-    matches!(err, DaoError::DuplicateKey(_))
+    matches!(err, DaoError::DuplicateKey { .. })
 }
 
 fn ensure_revision_fenced_deleted(deleted: bool, name: &str) -> Result<(), ApiError> {
@@ -374,7 +373,7 @@ async fn publish_or_update_service(
                 .ok_or_else(|| ApiError::Internal("overlay network missing _id".to_string()))?;
             let (host, vip_v4) =
                 allocate_unique_vip(state, tenant_id, &network, network_id).await?;
-            let now = DateTime::now();
+            let now = now_ms_truncated();
             let doc = OverlayService {
                 id: None,
                 tenant_id,
@@ -1051,15 +1050,16 @@ mod tests {
 
     #[test]
     fn only_proven_duplicate_key_error_releases_newly_allocated_vip() {
-        assert!(should_release_vip_on_insert_error(&DaoError::DuplicateKey(
-            "E11000 duplicate key".into()
-        )));
+        assert!(should_release_vip_on_insert_error(&DaoError::DuplicateKey {
+            constraint: Some("uq_overlay_services_tenant_name".into()),
+            detail: "Key (tenant_id, name) already exists.".into(),
+        }));
         assert!(!should_release_vip_on_insert_error(&DaoError::NotFound));
         assert!(!should_release_vip_on_insert_error(&DaoError::Validation(
             "ambiguous write outcome".into()
         )));
-        assert!(!should_release_vip_on_insert_error(&DaoError::BsonSer(
-            bson::ser::Error::InvalidCString("bad".into())
+        assert!(!should_release_vip_on_insert_error(&DaoError::Other(
+            "bad".into()
         )));
     }
 

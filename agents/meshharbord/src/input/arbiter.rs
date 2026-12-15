@@ -45,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use webrtc::data_channel::RTCDataChannel;
 
 use super::{Button, InputMsg};
@@ -868,6 +868,35 @@ enum Cmd {
     /// Lightweight wake nudge on the bounded motion channel when a priority
     /// control/cleanup command is queued on the unbounded control channel.
     WakeControl,
+    /// Drain queued input events on `rx` FIRST and then drop the cached OS
+    /// injector (invoked on Linux virtual-desktop teardown so the next VD
+    /// generation opens a fresh X11 injector cleanly).
+    ResetInjector {
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    },
+    /// Linux virtual desktop target activated at `generation` (P1-2-04):
+    /// invalidate any cached unpermitted/no-op or stale-generation injector.
+    VdTargetActivated {
+        generation: u64,
+    },
+}
+
+struct CachedInjector {
+    inner: Box<dyn super::InputInjector + Send>,
+    /// Active Linux virtual-desktop generation when this injector was created
+    /// (`0` when no virtual desktop was active).
+    vd_gen: u64,
+}
+
+fn current_vd_generation() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        crate::virtual_desktop::current_generation()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 /// FR-92 — a keep-busy request, answered on `reply` from the arbiter thread
@@ -930,10 +959,11 @@ pub struct Arbiter {
     ctl_tx: std::sync::mpsc::Sender<Cmd>,
 }
 
+static ARBITER: OnceLock<Arbiter> = OnceLock::new();
+
 /// The global arbiter. First call must happen inside a tokio runtime (the
 /// worker captures the handle for DC sends) — peer.rs session setup is.
 pub fn global() -> &'static Arbiter {
-    static ARBITER: OnceLock<Arbiter> = OnceLock::new();
     ARBITER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd>(512);
         let (ctl_tx, ctl_rx) = std::sync::mpsc::channel::<Cmd>();
@@ -944,6 +974,31 @@ pub fn global() -> &'static Arbiter {
             .expect("spawn input-arbiter worker");
         Arbiter { tx, ctl_tx }
     })
+}
+
+/// Drain any queued input events on the arbiter worker FIRST and then drop
+/// the cached OS injector (`EnigoInjector`). Safe to call from any thread
+/// (no-op if the arbiter was never initialized). Prevents the control-over-input
+/// race where a buffered event on `rx` would immediately re-open an injector
+/// against a dying virtual desktop after reset.
+pub fn reset_injector_after_drain() {
+    let Some(arb) = ARBITER.get() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    arb.send_control(Cmd::ResetInjector { ack: Some(tx) });
+    let _ = rx.recv_timeout(Duration::from_millis(500));
+}
+
+/// Notify the arbiter that a Linux virtual desktop target has activated at
+/// `generation`, immediately invalidating any cached unpermitted/no-op or
+/// stale-generation injector so a prior startup failure can never poison later
+/// sessions (P1-2-04).
+pub fn notify_vd_target_activated(generation: u64) {
+    let Some(arb) = ARBITER.get() else {
+        return;
+    };
+    arb.send_control(Cmd::VdTargetActivated { generation });
 }
 
 impl Arbiter {
@@ -1102,6 +1157,35 @@ fn layout_set_if_allowed(
     }
 }
 
+fn finish_deferred_resets(
+    rx: &std::sync::mpsc::Receiver<Cmd>,
+    state: &mut ArbiterState,
+    sinks: &mut HashMap<ObjectId, Sinks>,
+    injector: &mut Option<CachedInjector>,
+    handle: &tokio::runtime::Handle,
+    pending_resets: &mut Vec<Option<std::sync::mpsc::SyncSender<()>>>,
+) {
+    if pending_resets.is_empty() {
+        return;
+    }
+    // Drain EVERY already-queued event on `rx` BEFORE dropping `injector`,
+    // preventing the control-over-input race where a buffered event would
+    // re-create `EnigoInjector` right after `ResetInjector` cleared it.
+    while let Ok(pending) = rx.try_recv() {
+        if !matches!(pending, Cmd::WakeControl) {
+            handle_cmd(pending, state, sinks, injector, handle);
+        }
+    }
+    if injector.take().is_some() {
+        tracing::info!("input arbiter: dropped cached injector after event-queue drain");
+    }
+    for ack in pending_resets.drain(..) {
+        if let Some(tx) = ack {
+            let _ = tx.try_send(());
+        }
+    }
+}
+
 fn worker(
     rx: std::sync::mpsc::Receiver<Cmd>,
     ctl_rx: std::sync::mpsc::Receiver<Cmd>,
@@ -1111,26 +1195,65 @@ fn worker(
     let mut sinks: HashMap<ObjectId, Sinks> = HashMap::new();
     // ONE OS injector for the whole process — created lazily so the
     // SystemContext worker-role probe runs at first real use, matching the
-    // pre-P6 per-session open timing.
-    let mut injector: Option<Box<dyn super::InputInjector + Send>> = None;
+    // pre-P6 per-session open timing. Tagged with active VD generation on Linux.
+    let mut injector: Option<CachedInjector> = None;
+    let mut pending_resets: Vec<Option<std::sync::mpsc::SyncSender<()>>> = Vec::new();
 
     loop {
         while let Ok(ctl) = ctl_rx.try_recv() {
-            handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+            if let Cmd::ResetInjector { ack } = ctl {
+                pending_resets.push(ack);
+            } else {
+                handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+            }
         }
+        finish_deferred_resets(
+            &rx,
+            &mut state,
+            &mut sinks,
+            &mut injector,
+            &handle,
+            &mut pending_resets,
+        );
         let Ok(cmd) = rx.recv() else {
             // Drain any final control/cleanup commands before exiting.
             while let Ok(ctl) = ctl_rx.try_recv() {
-                handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+                if let Cmd::ResetInjector { ack } = ctl {
+                    pending_resets.push(ack);
+                } else {
+                    handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+                }
             }
+            finish_deferred_resets(
+                &rx,
+                &mut state,
+                &mut sinks,
+                &mut injector,
+                &handle,
+                &mut pending_resets,
+            );
             break;
         };
         while let Ok(ctl) = ctl_rx.try_recv() {
-            handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+            // Defer `ResetInjector` until AFTER `cmd` (already popped from `rx`)
+            // and any remaining buffered `rx` items have been drained!
+            if let Cmd::ResetInjector { ack } = ctl {
+                pending_resets.push(ack);
+            } else {
+                handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+            }
         }
         if !matches!(cmd, Cmd::WakeControl) {
             handle_cmd(cmd, &mut state, &mut sinks, &mut injector, &handle);
         }
+        finish_deferred_resets(
+            &rx,
+            &mut state,
+            &mut sinks,
+            &mut injector,
+            &handle,
+            &mut pending_resets,
+        );
     }
     tracing::debug!("input arbiter worker exiting (channel closed)");
 }
@@ -1139,11 +1262,29 @@ fn handle_cmd(
     cmd: Cmd,
     state: &mut ArbiterState,
     sinks: &mut HashMap<ObjectId, Sinks>,
-    injector: &mut Option<Box<dyn super::InputInjector + Send>>,
+    injector: &mut Option<CachedInjector>,
     handle: &tokio::runtime::Handle,
 ) {
     match cmd {
         Cmd::WakeControl => {}
+        Cmd::ResetInjector { ack } => {
+            *injector = None;
+            if let Some(tx) = ack {
+                let _ = tx.try_send(());
+            }
+        }
+        Cmd::VdTargetActivated { generation } => {
+            if injector
+                .as_ref()
+                .is_some_and(|c| !c.inner.has_permission() || c.vd_gen != generation)
+            {
+                *injector = None;
+                tracing::info!(
+                    vd_generation = generation,
+                    "input arbiter: invalidated cached injector on virtual desktop activation"
+                );
+            }
+        }
         Cmd::Open {
                 session,
                 name,
@@ -1365,36 +1506,56 @@ fn handle_cmd(
 /// without the OS's permission is not cached, by `keep_busy_op`'s rule: one
 /// cached before a display exists would break every later controller's input.
 /// `MESHHARBORD_INPUT_WARM=0` keeps the first event as the opener.
-fn warm(injector: &mut Option<Box<dyn super::InputInjector + Send>>) {
+fn warm(injector: &mut Option<CachedInjector>) {
     if !cfg!(target_os = "linux") || !tunnel_core::env::flag("INPUT_WARM", true) {
         return;
     }
-    if injector.as_deref().is_some_and(|i| super::stale(i)) {
+    warm_with(injector, current_vd_generation(), super::open_default);
+}
+
+fn warm_with(
+    injector: &mut Option<CachedInjector>,
+    vd_gen: u64,
+    open: impl FnOnce() -> Box<dyn super::InputInjector + Send>,
+) {
+    // Drop stale, unpermitted (e.g. `NoopInjector` cached during a failed VD
+    // startup), or prior-VD-generation injectors before warming (P1-2-04).
+    if injector.as_ref().is_some_and(|c| {
+        super::stale(c.inner.as_ref()) || !c.inner.has_permission() || c.vd_gen != vd_gen
+    }) {
         *injector = None;
     }
     if injector.is_some() {
         return;
     }
-    let fresh = super::open_default();
+    let fresh = open();
     if fresh.has_permission() {
-        tracing::info!("input arbiter: injector opened ahead of the first event (FR-93 P4c)");
-        *injector = Some(fresh);
+        tracing::info!(
+            vd_generation = vd_gen,
+            "input arbiter: injector opened ahead of the first event (FR-93 P4c)"
+        );
+        *injector = Some(CachedInjector {
+            inner: fresh,
+            vd_gen,
+        });
     }
 }
 
-fn inject_all(injector: &mut Option<Box<dyn super::InputInjector + Send>>, msgs: &[InputMsg]) {
-    inject_all_with(
+fn inject_all(injector: &mut Option<CachedInjector>, msgs: &[InputMsg]) {
+    inject_all_cached_with(
         injector,
         msgs,
         cfg!(target_os = "macos"),
+        current_vd_generation(),
         super::open_default,
     );
 }
 
-fn inject_all_with(
-    injector: &mut Option<Box<dyn super::InputInjector + Send>>,
+fn inject_all_cached_with(
+    injector: &mut Option<CachedInjector>,
     msgs: &[InputMsg],
     retry_unpermitted: bool,
+    vd_gen: u64,
     mut open: impl FnMut() -> Box<dyn super::InputInjector + Send>,
 ) {
     for m in msgs {
@@ -1409,26 +1570,44 @@ fn inject_all_with(
         if crate::capture::portal::input_route::try_route(m) {
             continue;
         }
-        // FR-95 P2 — the injector follows the automatic system capture: its
-        // uinput while one reads a person's session, the configured cascade
-        // otherwise (`input::stale`).
-        if injector.as_deref().is_some_and(|i| super::stale(i)) {
+        // FR-95 P2 + P1-2-04 — rebuild if the backend went stale OR if the
+        // active Linux virtual-desktop generation changed (e.g. `NoopInjector`
+        // was cached at gen 0 after a failed VD startup and gen 1 is now live).
+        if injector
+            .as_ref()
+            .is_some_and(|c| super::stale(c.inner.as_ref()) || c.vd_gen != vd_gen)
+        {
             *injector = None;
         }
         // Match keep_busy_op: a denied backend must not pin Noop for the
         // daemon's lifetime. Retry on the next event after the owner grants it.
-        if retry_unpermitted && injector.as_deref().is_some_and(|i| !i.has_permission()) {
+        if retry_unpermitted && injector.as_ref().is_some_and(|c| !c.inner.has_permission()) {
             *injector = None;
         }
-        let inj = injector.get_or_insert_with(&mut open);
-        if retry_unpermitted && !inj.has_permission() {
+        let cached = injector.get_or_insert_with(|| CachedInjector {
+            inner: open(),
+            vd_gen,
+        });
+        if retry_unpermitted && !cached.inner.has_permission() {
             *injector = None;
             continue;
         }
-        if let Err(e) = inj.inject(m.clone()) {
+        if let Err(e) = cached.inner.inject(m.clone()) {
             tracing::debug!(%e, "input arbiter: inject failed");
         }
     }
+}
+
+#[cfg(test)]
+fn inject_all_with(
+    injector: &mut Option<Box<dyn super::InputInjector + Send>>,
+    msgs: &[InputMsg],
+    retry_unpermitted: bool,
+    open: impl FnMut() -> Box<dyn super::InputInjector + Send>,
+) {
+    let mut cached = injector.take().map(|inner| CachedInjector { inner, vd_gen: 0 });
+    inject_all_cached_with(&mut cached, msgs, retry_unpermitted, 0, open);
+    *injector = cached.map(|c| c.inner);
 }
 
 /// FR-92 — run one keep-busy request against the ONE injector.
@@ -1442,14 +1621,17 @@ fn inject_all_with(
 /// sends nothing before its host confirms an interactive session.)
 fn keep_busy_op(
     state: &ArbiterState,
-    injector: &mut Option<Box<dyn super::InputInjector + Send>>,
+    injector: &mut Option<CachedInjector>,
     op: KbOp,
 ) -> KbReply {
     if matches!(op, KbOp::Move { .. } | KbOp::MoveNorm { .. }) && state.any_button_held() {
         return KbReply::RemoteButtonHeld;
     }
-    // FR-95 P2 — the same swap the controller's path makes (`input::stale`).
-    if injector.as_deref().is_some_and(|i| super::stale(i)) {
+    let vd_gen = current_vd_generation();
+    // FR-95 P2 + P1-2-04 — swap on stale backend, VD generation change, or cached Noop.
+    if injector.as_ref().is_some_and(|c| {
+        super::stale(c.inner.as_ref()) || c.vd_gen != vd_gen || !c.inner.has_permission()
+    }) {
         *injector = None;
     }
     if injector.is_none() {
@@ -1457,11 +1639,15 @@ fn keep_busy_op(
         if !fresh.has_permission() {
             return classify_unpermitted(fresh);
         }
-        *injector = Some(fresh);
+        *injector = Some(CachedInjector {
+            inner: fresh,
+            vd_gen,
+        });
     }
-    let Some(inj) = injector.as_mut() else {
+    let Some(cached) = injector.as_mut() else {
         return KbReply::Unsupported;
     };
+    let inj = cached.inner.as_mut();
     if !inj.has_permission() {
         return KbReply::NoPermission;
     }
@@ -1751,6 +1937,64 @@ mod tests {
         inject_all_with(&mut injector, &[key(0x04, false)], false, || {
             panic!("non-macOS fallback behavior must stay unchanged")
         });
+    }
+
+    /// P1-2-04 — A `NoopInjector` cached while an armed Linux VD failed to start
+    /// (generation 0) must be dropped and rebuilt as soon as a subsequent
+    /// session starts a live VD (generation 1), both via `warm_with` and via
+    /// `inject_all_cached_with`.
+    #[test]
+    fn failed_vd_noop_injector_rebuilds_on_warm_and_generation_change() {
+        struct Working(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::input::InputInjector for Working {
+            fn inject(&mut self, _event: InputMsg) -> anyhow::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            fn has_permission(&self) -> bool {
+                true
+            }
+        }
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut cached: Option<CachedInjector> = None;
+
+        // Session 1: VD startup failed -> gen 0 -> NoopInjector cached.
+        inject_all_cached_with(&mut cached, &[key(0x04, true)], false, 0, || {
+            Box::new(crate::input::NoopInjector)
+        });
+        assert!(cached.as_ref().is_some_and(|c| !c.inner.has_permission() && c.vd_gen == 0));
+
+        // Session 2: VD succeeded -> gen 1 -> `warm_with` drops Noop and opens Working.
+        let hits_c = hits.clone();
+        warm_with(&mut cached, 1, move || Box::new(Working(hits_c)));
+        assert!(cached.as_ref().is_some_and(|c| c.inner.has_permission() && c.vd_gen == 1));
+        inject_all_cached_with(&mut cached, &[key(0x04, true)], false, 1, || {
+            panic!("should reuse live gen-1 injector")
+        });
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Also verify `inject_all_cached_with` alone (even without `warm`) drops
+        // a gen-0 NoopInjector when active VD advances to gen 2.
+        let mut cached2: Option<CachedInjector> = Some(CachedInjector {
+            inner: Box::new(crate::input::NoopInjector),
+            vd_gen: 0,
+        });
+        let hits_c2 = hits.clone();
+        inject_all_cached_with(&mut cached2, &[key(0x04, false)], false, 2, || {
+            Box::new(Working(hits_c2.clone()))
+        });
+        assert!(cached2.as_ref().is_some_and(|c| c.inner.has_permission() && c.vd_gen == 2));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Even within the same generation, `warm_with` drops an unpermitted Noop.
+        let mut cached3: Option<CachedInjector> = Some(CachedInjector {
+            inner: Box::new(crate::input::NoopInjector),
+            vd_gen: 2,
+        });
+        let hits_c3 = hits.clone();
+        warm_with(&mut cached3, 2, move || Box::new(Working(hits_c3)));
+        assert!(cached3.as_ref().is_some_and(|c| c.inner.has_permission() && c.vd_gen == 2));
     }
 
     fn sid() -> ObjectId {
@@ -2411,8 +2655,10 @@ mod tests {
     #[test]
     fn a_normalised_move_is_blocked_by_a_held_button_and_reaches_the_injector() {
         let moves = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut injector: Option<Box<dyn crate::input::InputInjector + Send>> =
-            Some(Box::new(NormOnly(moves.clone())));
+        let mut injector: Option<CachedInjector> = Some(CachedInjector {
+            inner: Box::new(NormOnly(moves.clone())),
+            vd_gen: current_vd_generation(),
+        });
         let mut st = ArbiterState::default();
         let a = sid();
         let now = Instant::now();
@@ -2671,5 +2917,70 @@ mod tests {
         assert_eq!(scoped_b["admin_takeover"], false);
         assert!(st.revoke_cross_tenant_takeover_for("org-b").0);
         assert!(!st.snapshot().admin_takeover);
+    }
+
+    #[tokio::test]
+    async fn reset_injector_drains_queued_events_before_dropping_injector() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeInjector {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for FakeInjector {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl super::super::InputInjector for FakeInjector {
+            fn inject(&mut self, _msg: InputMsg) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn has_permission(&self) -> bool {
+                true
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd>(16);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = ArbiterState::default();
+        let s = sid();
+        state.open(s, "Alice".into(), true, None, Instant::now());
+        let mut sinks = HashMap::new();
+        let mut injector: Option<CachedInjector> = Some(CachedInjector {
+            inner: Box::new(FakeInjector {
+                dropped: dropped.clone(),
+            }),
+            vd_gen: current_vd_generation(),
+        });
+        let handle = tokio::runtime::Handle::current();
+
+        // Buffer an input event on `rx` BEFORE reset runs.
+        tx.send(Cmd::Event {
+            session: s,
+            msg: InputMsg::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                mon: 0,
+            },
+        })
+        .unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let mut pending = vec![Some(ack_tx)];
+        finish_deferred_resets(
+            &rx,
+            &mut state,
+            &mut sinks,
+            &mut injector,
+            &handle,
+            &mut pending,
+        );
+        assert!(ack_rx.try_recv().is_ok(), "ack sent after drain + drop");
+        assert!(dropped.load(Ordering::SeqCst), "injector dropped");
+        assert!(
+            injector.is_none(),
+            "queued event must be drained before dropping injector so it is never resurrected"
+        );
+        assert!(rx.try_recv().is_err(), "rx queue fully drained");
     }
 }

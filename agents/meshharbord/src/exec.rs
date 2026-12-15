@@ -1548,8 +1548,12 @@ mod unix_priv {
             // Verify rather than assume. `setuid` can succeed partially in
             // some configurations, and a command that runs with more
             // privilege than intended must never start.
+            //
+            // Async-signal-safe: `from_raw_os_error` allocates nothing, so
+            // this `pre_exec` hook stays fork-safe under custom allocators
+            // (e.g., jemalloc on Linux GNU).
             if unsafe { libc::getuid() } != uid || unsafe { libc::geteuid() } != uid {
-                return Err(std::io::Error::other("privilege drop did not take effect"));
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM));
             }
             Ok(())
         }

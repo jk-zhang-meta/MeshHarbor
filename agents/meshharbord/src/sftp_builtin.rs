@@ -126,13 +126,20 @@ pub fn exit_if_requested() {
     let Some(opts) = parse_args(std::env::args_os()) else {
         return;
     };
-    let code = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+    let code = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .max_blocking_threads(8)
         .build()
     {
         Ok(rt) => {
-            rt.block_on(serve_with_options(tokio::io::stdin(), tokio::io::stdout(), opts));
+            rt.block_on(serve_with_options(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                opts,
+            ));
+            // Drop the runtime cleanly with a bounded grace so completed disk
+            // writes/fsyncs flush while a parked stdin reader can never hang exit.
+            rt.shutdown_timeout(std::time::Duration::from_millis(250));
             0
         }
         Err(e) => {
@@ -140,8 +147,6 @@ pub fn exit_if_requested() {
             1
         }
     };
-    // Exit rather than return: the stdin reader is a blocking thread that a
-    // runtime shutdown would wait on.
     std::process::exit(code);
 }
 

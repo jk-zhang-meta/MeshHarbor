@@ -213,10 +213,8 @@ async fn collisions_revisions_and_permissions() {
     let r = app.auth_get(&base, tok).send().await.unwrap();
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["items"].as_array().unwrap().len(), 0);
-    let audit = app
-        .db
-        .collection::<bson::Document>("managed_forward_audit")
-        .count_documents(bson::doc! {})
+    let audit: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM managed_forward_audit")
+        .fetch_one(app.db.pool())
         .await
         .unwrap();
     assert_eq!(audit, 3, "create, update, delete");
@@ -739,7 +737,7 @@ async fn an_overlay_destination_is_gated_by_the_acl_for_the_ingress_and_its_sour
     report_listener(&app, &mut wa, tid, tok, &a, 22).await;
     let node = |machine: &'static str| {
         let app = &app;
-        let tid = bson::oid::ObjectId::parse_str(tid).unwrap();
+        let tid = meshharbor_id::ObjectId::parse_str(tid).unwrap();
         async move {
             let n = app
                 .state

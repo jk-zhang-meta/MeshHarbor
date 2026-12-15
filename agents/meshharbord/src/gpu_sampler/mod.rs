@@ -407,7 +407,8 @@ pub fn run_child() -> anyhow::Result<()> {
     let mut tracker = SamplerTracker::new();
     let mut seq: u64 = 0;
     let mut last_emit: Option<Instant> = None;
-    let mut last_internal: Option<Instant> = None;
+    let mut cached_proc_lookup: Option<ProcLookup> = None;
+    let empty_proc_lookup = ProcLookup::default();
 
     let (ctrl_lock, ctrl_cvar) = &*ctrl;
     loop {
@@ -432,22 +433,18 @@ pub fn run_child() -> anyhow::Result<()> {
             break;
         }
 
+        // Sample strictly at the server-requested emission cadence (preserving
+        // the 30 s standing cadence for fleet history without 5 s internal
+        // sub-sampling wakeups).
         let emit_every = Duration::from_millis(u64::from(state.interval_ms.max(50)));
-        let internal_every = emit_every.min(Duration::from_secs(5));
 
         let now_inst = Instant::now();
         let need_emit = last_emit.is_none_or(|t| now_inst.duration_since(t) >= emit_every);
-        let need_internal =
-            last_internal.is_none_or(|t| now_inst.duration_since(t) >= internal_every);
 
-        if !need_emit && !need_internal {
-            let rem_emit = last_emit
+        if !need_emit {
+            let wait_for = last_emit
                 .map(|t| emit_every.saturating_sub(now_inst.duration_since(t)))
                 .unwrap_or(Duration::ZERO);
-            let rem_int = last_internal
-                .map(|t| internal_every.saturating_sub(now_inst.duration_since(t)))
-                .unwrap_or(Duration::ZERO);
-            let wait_for = rem_emit.min(rem_int);
             if !wait_for.is_zero()
                 && let Ok(g) = ctrl_lock.lock()
                 && !g.stop
@@ -458,7 +455,6 @@ pub fn run_child() -> anyhow::Result<()> {
             continue;
         }
 
-        last_internal = Some(now_inst);
         let now_s = chrono::Utc::now().timestamp();
 
         let is_fake = matches!(backend, ActiveBackend::Fake(_));
@@ -498,16 +494,10 @@ pub fn run_child() -> anyhow::Result<()> {
                     ascend_diag,
                     tpu,
                 } = &mut **hw;
-                let proc_lookup = if state.include_procs {
-                    ProcLookup::new()
+                let proc_lookup: &ProcLookup = if state.include_procs {
+                    cached_proc_lookup.get_or_insert_with(ProcLookup::new)
                 } else {
-                    ProcLookup::default()
-                };
-                #[cfg(windows)]
-                let pdh_vram = if state.include_procs && nvml.is_some() {
-                    windows_pdh::sample_process_vram_mb()
-                } else {
-                    HashMap::new()
+                    &empty_proc_lookup
                 };
 
                 let mut gpus: Vec<GpuSample> = Vec::new();
@@ -523,12 +513,7 @@ pub fn run_child() -> anyhow::Result<()> {
                     if let Some(d) = nv.status_detail() {
                         details.push(d);
                     }
-                    let (st, mut samples) = nv.sample(
-                        state.include_procs,
-                        &proc_lookup,
-                        #[cfg(windows)]
-                        &pdh_vram,
-                    );
+                    let (st, mut samples) = nv.sample(state.include_procs, proc_lookup);
                     host_status = merge_status(host_status, st);
                     for s in &mut samples {
                         s.backend_status = Some(st);
@@ -544,7 +529,7 @@ pub fn run_child() -> anyhow::Result<()> {
 
                 if let Some(a) = amd.as_ref() {
                     backend_names.push("amd");
-                    let (st, mut samples) = a.sample(state.include_procs, &proc_lookup);
+                    let (st, mut samples) = a.sample(state.include_procs, proc_lookup);
                     host_status = merge_status(host_status, st);
                     let offset = gpus.len() as u16;
                     for (i, s) in samples.iter_mut().enumerate() {
@@ -559,7 +544,7 @@ pub fn run_child() -> anyhow::Result<()> {
 
                 if let Some(i_b) = intel.as_ref() {
                     backend_names.push("intel");
-                    let (st, mut samples) = i_b.sample(state.include_procs, &proc_lookup);
+                    let (st, mut samples) = i_b.sample(state.include_procs, proc_lookup);
                     host_status = merge_status(host_status, st);
                     let offset = gpus.len() as u16;
                     for (i, s) in samples.iter_mut().enumerate() {
@@ -589,7 +574,7 @@ pub fn run_child() -> anyhow::Result<()> {
                     if driver_version.is_none() {
                         driver_version = asc.driver_version();
                     }
-                    let (st, mut samples) = asc.sample(state.include_procs, &proc_lookup);
+                    let (st, mut samples) = asc.sample(state.include_procs, proc_lookup);
                     host_status = merge_status(host_status, st);
                     if let Some(d) = asc.status_detail() {
                         details.push(d);
@@ -610,7 +595,7 @@ pub fn run_child() -> anyhow::Result<()> {
                     if driver_version.is_none() {
                         driver_version = tp.driver_version();
                     }
-                    let (st, mut samples) = tp.sample(state.include_procs, &proc_lookup);
+                    let (st, mut samples) = tp.sample(state.include_procs, proc_lookup);
                     host_status = merge_status(host_status, st);
                     if let Some(d) = tp.status_detail() {
                         details.push(d);

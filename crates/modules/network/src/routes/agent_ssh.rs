@@ -71,7 +71,8 @@ use axum::{
     extract::{Path, Query, State},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::oid::ObjectId;
+use chrono::{DateTime, Utc};
+use meshharbor_id::{DateTimeExt, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::{
     models::{
@@ -261,7 +262,7 @@ pub async fn authorize(
 
     // Gate 1 — active tenant + org kill-switch. First because it is the
     // cheapest check and the most likely reason a whole fleet says no.
-    let tenant = match state.tenants.base.find_by_id(tenant_id).await {
+    let tenant = match state.tenants.find_by_id(tenant_id).await {
         Ok(t) => t,
         Err(_) => return Err(SshDenyReason::OrgDisabled),
     };
@@ -284,9 +285,16 @@ pub async fn authorize(
         Vec::new()
     } else {
         state
-            .tenants
-            .member_role_ids(tenant_id, caller.user_id)
+            .core
+            .control_cache
+            .tenant_members
+            .get_or_load(&(tenant_id, caller.user_id), || {
+                state.tenants.find_member(tenant_id, caller.user_id)
+            })
             .await
+            .ok()
+            .flatten()
+            .map(|m| m.role_ids)
             .unwrap_or_default()
     };
     authorize_policy_gates(
@@ -484,7 +492,7 @@ pub async fn dispatch_with_account(
                 confirmed_after_ms = ?g.confirmed_after_ms, ran_as = g.ran_as,
                 "ssh: grant issued"
             );
-            let now = bson::DateTime::now();
+            let now = now_ms_truncated();
             state
                 .fleet
                 .rc_hub
@@ -554,7 +562,7 @@ async fn decide_with_account(
     requested_account: Option<&str>,
 ) -> Result<Granted, (SshDenyReason, Option<String>)> {
     let map_reason = |r: SshDenyReason| (r, None);
-    let authorization_started = bson::DateTime::now();
+    let authorization_started = now_ms_truncated();
     let access_epoch = meshharbor_mod_fleet::device_invite::authorization_epoch(
         &state.fleet,
         agent.id.unwrap_or_default(),
@@ -625,7 +633,7 @@ async fn decide_after_auth(
     public_key: &str,
     session_secs: u64,
     two_factor_code: Option<&meshharbor_remote_control::models::Confidential>,
-    authorization_started: bson::DateTime,
+    authorization_started: DateTime<Utc>,
     access_epoch: String,
     spec: SshGrantSpec,
 ) -> Result<Granted, SshDenyReason> {
@@ -702,9 +710,9 @@ async fn decide_after_auth(
     // written down before the worker hears its id. The claim window is the
     // caller's own wait: once nobody waits, nothing may claim it.
     if via_service {
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let at = |offset_secs: u64| {
-            bson::DateTime::from_millis(
+            from_millis(
                 now.timestamp_millis()
                     .saturating_add((offset_secs * 1000) as i64),
             )
@@ -1028,7 +1036,7 @@ fn audit_event_ref(
         caller: caller.display.clone(),
         account_mode: granted.map(|g| account_mode_wire(g.account_mode).to_string()),
         session_secs: granted.map(|g| g.session_secs),
-        at: bson::DateTime::now(),
+        at: now_ms_truncated(),
         denied: outcome.as_ref().err().copied(),
         ran_as: granted.map(|g| g.ran_as.to_string()),
     }
@@ -1147,7 +1155,6 @@ async fn load_agent(
 async fn http_caller(state: &NetworkState, auth: &AuthUser) -> Caller {
     let display = state
         .users
-        .base
         .find_by_id(auth.user_id)
         .await
         .map(|u| u.display_name)
@@ -1383,7 +1390,6 @@ pub async fn get_org_settings(
     .await?;
     let tenant = state
         .tenants
-        .base
         .find_by_id(tid)
         .await
         .map_err(|_| ApiError::NotFound("Tenant not found".into()))?;
@@ -1415,6 +1421,7 @@ pub async fn set_org_settings(
         .tenants
         .set_remote_ssh_enabled(tid, body.remote_ssh_enabled)
         .await?;
+    state.core.control_cache.invalidate_tenant(tid);
     warn!(
         tenant = %tenant_id, admin = %auth.user_id,
         enabled = body.remote_ssh_enabled,
@@ -1532,7 +1539,7 @@ pub async fn publish_service_endpoint(
         host_pubkey: host_pubkey.to_string(),
         ceiling: body.ceiling,
         anchor_id,
-        published_at: bson::DateTime::now(),
+        published_at: now_ms_truncated(),
         one_command: body.one_command,
     };
     match state
@@ -1624,10 +1631,13 @@ pub async fn claim_service_grant(
             )
             .await?
             {
-                state.ssh_pending.base.collection().update_one(
-                    bson::doc! { "grant_id": &grant_id, "agent_id": svc.agent_id, "state": "claimed" },
-                    bson::doc! { "$set": { "state": "cancelled" } },
-                ).await.map_err(|_| ApiError::ServiceUnavailable("Could not withdraw obsolete SSH grant".into()))?;
+                state
+                    .ssh_pending
+                    .cancel_claimed(&grant_id, svc.agent_id)
+                    .await
+                    .map_err(|_| {
+                        ApiError::ServiceUnavailable("Could not withdraw obsolete SSH grant".into())
+                    })?;
                 return Err(ApiError::Forbidden(
                     "Device capabilities changed after this SSH grant was authorized".into(),
                 ));
@@ -1668,7 +1678,7 @@ pub async fn claim_service_grant(
                 caller: String::new(),
                 account_mode: None,
                 session_secs: None,
-                at: bson::DateTime::now(),
+                at: now_ms_truncated(),
                 denied: Some(SshDenyReason::ClaimRefused),
                 ran_as: None,
             };
@@ -1687,10 +1697,10 @@ pub async fn claim_service_grant(
 // Audit read side
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Projected row. The stored model is NOT serialised straight out: bson's
-/// `ObjectId` and `DateTime` render as extended JSON (`{"$oid": …}` /
-/// `{"$date": …}`), which nothing on the client parses — the same reason
-/// `ExecAuditRow` exists.
+/// Projected row. The stored model is NOT serialised straight out: IDs and
+/// timestamps are projected to plain strings (`hex` / ISO-8601) so the client
+/// never receives opaque structured wrappers — the same reason `ExecAuditRow`
+/// exists.
 #[derive(Debug, Serialize)]
 pub struct SshAuditRow {
     pub id: String,
@@ -1732,7 +1742,7 @@ impl From<SshAuditEvent> for SshAuditRow {
             caller: e.caller,
             account_mode: e.account_mode,
             session_secs: e.session_secs,
-            at: e.at.try_to_rfc3339_string().unwrap_or_default(),
+            at: e.at.to_rfc3339_utc(),
             denied: e.denied,
             denied_message: e.denied.map(|d| d.message().to_string()),
             ran_as: e.ran_as,
@@ -1830,8 +1840,8 @@ pub async fn audit(
 // P8 — session activity
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Projected activity row. Same reason for existing as [`SshAuditRow`]: bson
-/// renders `ObjectId`/`DateTime` as extended JSON that no client parses.
+/// Projected activity row. Same reason for existing as [`SshAuditRow`]:
+/// projects IDs and timestamps cleanly to plain strings for clients.
 #[derive(Debug, Serialize)]
 pub struct SshActivityRow {
     pub id: String,
@@ -1859,7 +1869,7 @@ impl From<SshActivityEvent> for SshActivityRow {
             detail: e.detail,
             exit_code: e.exit_code,
             allowed: e.allowed,
-            at: e.at.try_to_rfc3339_string().unwrap_or_default(),
+            at: e.at.to_rfc3339_utc(),
         }
     }
 }
@@ -2107,9 +2117,8 @@ mod audit_tests {
 
     #[test]
     fn a_granted_row_projects_ids_as_hex_not_extended_json() {
-        // bson's ObjectId/DateTime serialise as {"$oid": …} / {"$date": …},
-        // which nothing on the client parses — the audit table would render
-        // `[object Object]`. Same trap `ExecAuditRow` exists to avoid.
+        // Projecting ObjectId/DateTime to plain hex/ISO strings ensures clients
+        // never render `[object Object]` in the audit table.
         let tid = ObjectId::new();
         let aid = ObjectId::new();
         let row = SshAuditRow::from(audit_event(tid, aid, &caller(None), &Ok(granted())));
@@ -2354,7 +2363,7 @@ mod service_route_tests {
         )
         .unwrap();
         a.exec_anchor = Some(ExecAnchor {
-            anchored_at: bson::DateTime::now(),
+            anchored_at: now_ms_truncated(),
             anchored_by: ObjectId::new(),
             anchor_id: "anchor-1".to_string(),
         });
@@ -2362,7 +2371,7 @@ mod service_route_tests {
             host_pubkey: "the service's host key".to_string(),
             ceiling: SshServiceCeiling::System,
             anchor_id: anchor_id.to_string(),
-            published_at: bson::DateTime::now(),
+            published_at: now_ms_truncated(),
             one_command,
         });
         a
@@ -2395,13 +2404,13 @@ mod service_route_tests {
     /// command, and so does a publish that does not say it.
     #[test]
     fn what_a_service_never_said_of_one_command_is_false() {
-        let stored = bson::doc! {
+        let stored = serde_json::json!({
             "host_pubkey": "k",
             "ceiling": "system",
             "anchor_id": "a",
-            "published_at": bson::DateTime::now(),
-        };
-        let endpoint: SshServiceEndpoint = bson::from_document(stored).unwrap();
+            "published_at": now_ms_truncated(),
+        });
+        let endpoint: SshServiceEndpoint = serde_json::from_value(stored).unwrap();
         assert!(!endpoint.one_command);
         let body: ServiceSshEndpointBody =
             serde_json::from_str(r#"{"host_pubkey":"k","ceiling":"system"}"#).unwrap();

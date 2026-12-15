@@ -7,7 +7,7 @@
 //! the first module (`saas`) gates its admin surface on the platform-admin
 //! allowlist and a module cannot reach into the crate that composes it.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_db::models::{Tenant, role::permissions};
 use meshharbor_services::dao::base::DaoError;
 
@@ -32,7 +32,7 @@ pub(crate) fn ensure_tenant_active(tenant: Option<&Tenant>) -> Result<(), ApiErr
 }
 
 async fn require_active_tenant(state: &Core, tenant_id: ObjectId) -> Result<(), ApiError> {
-    match state.tenants.base.find_by_id(tenant_id).await {
+    match state.tenants.find_by_id(tenant_id).await {
         Ok(t) => ensure_tenant_active(Some(&t)),
         Err(DaoError::NotFound) => Err(ApiError::NotFound("Tenant not found".into())),
         Err(e) => Err(e.into()),
@@ -111,7 +111,7 @@ pub async fn require_member_or_platform_admin(
     user_id: ObjectId,
 ) -> Result<(), ApiError> {
     if is_platform_admin(state, user_id) {
-        let tenant = match state.tenants.base.find_by_id(tenant_id).await {
+        let tenant = match state.tenants.find_by_id(tenant_id).await {
             Ok(t) => Some(t),
             Err(DaoError::NotFound) => None,
             Err(e) => return Err(e.into()),
@@ -157,7 +157,7 @@ pub async fn require_permission(
     label: &str,
 ) -> Result<(), ApiError> {
     if is_platform_admin(state, user_id) {
-        let tenant = match state.tenants.base.find_by_id(tenant_id).await {
+        let tenant = match state.tenants.find_by_id(tenant_id).await {
             Ok(t) => Some(t),
             Err(DaoError::NotFound) => None,
             Err(e) => return Err(e.into()),
@@ -174,11 +174,11 @@ pub async fn require_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::DateTime;
     use meshharbor_db::models::{Plan, TenantSettings};
+    use meshharbor_id::now_ms_truncated;
 
     fn sample_tenant(is_archived: bool, deleted: bool) -> Tenant {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         Tenant {
             id: Some(ObjectId::new()),
             name: "Acme".into(),
@@ -186,7 +186,7 @@ mod tests {
             description: None,
             icon: None,
             owner_id: ObjectId::new(),
-            security_rev: Some(1_i64.into()),
+            security_rev: Some(1_i64),
             plan: Plan::Free,
             features: Vec::new(),
             settings: TenantSettings::default(),

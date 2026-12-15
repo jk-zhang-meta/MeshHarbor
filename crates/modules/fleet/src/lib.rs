@@ -38,14 +38,15 @@ use axum::{
     extract::{DefaultBodyLimit, FromRef},
     routing::{delete, get, post, put},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use meshharbor_config::Settings;
 use meshharbor_core::{Capabilities, Core, Module, TenantCtx, rate_limit::RateLimiter};
 use meshharbor_db::indexes::{
-    IndexOp, IndexSet, index, index_ttl, index_unique, index_unique_partial,
+    IndexSet, RetentionRule, btree_index, gin_index, partial_index, unique_index,
+    unique_nulls_not_distinct, unique_partial_index,
 };
-use meshharbor_remote_control::{audit::AuditSink, models::AgentStatus};
+use meshharbor_remote_control::audit::AuditSink;
 use meshharbor_services::dao::{
     agent::AgentDao, agent_crash::AgentCrashDao, agent_log::AgentLogDao,
     config_audit::ConfigAuditDao, consent_request::ConsentRequestDao,
@@ -97,6 +98,17 @@ pub mod two_factor;
 
 pub use hub::Hub;
 
+/// Registration entry for a live agent WebSocket watched by the single
+/// process-wide 5 s batched admission reconciler.
+#[derive(Clone, Debug)]
+pub struct LiveAgentAdmission {
+    pub conn_id: String,
+    pub tenant_id: ObjectId,
+    pub owner_user_id: ObjectId,
+    pub presented_generation: u32,
+    pub revoke: Arc<tokio::sync::Notify>,
+}
+
 /// The module's state: the core plus what fleet owns.
 #[derive(Clone)]
 pub struct FleetState {
@@ -119,8 +131,8 @@ pub struct FleetState {
     /// Fleet-RPC attempt log — every exec, allowed or denied.
     pub exec_audit: Arc<ExecAuditDao>,
     /// FR-94 — commands waiting for a Windows device's SYSTEM service to
-    /// claim them, and the results it posts back. Shared through Mongo: the
-    /// service's calls can land on any pod.
+    /// claim them, and the results it posts back. Shared through PostgreSQL:
+    /// the service's calls can land on any pod.
     pub exec_pending: Arc<ExecPendingDao>,
     /// FR-52 — cross-org access decisions: who opened a device to
     /// outsiders, and every refusal. The server's own record, never the
@@ -168,6 +180,266 @@ pub struct FleetState {
     /// FR-139 — GPU fleet lease controller, snapshot waiters, alert engine,
     /// and bot dispatcher.
     pub gpu: Arc<gpu::GpuManager>,
+    /// Instance-owned cache of active/pending temporary device invites (0 DB
+    /// reads for permanent devices in tenants with no active invites).
+    pub invite_cache: Arc<device_invite::DeviceInviteCache>,
+    /// Live local agent sockets reconciled by the single process-wide 5 s
+    /// batched admission reconciler (`0.40 QPS` fleet-wide).
+    pub live_agent_admissions: Arc<DashMap<ObjectId, LiveAgentAdmission>>,
+    /// Coalesced monotonic heartbeat timestamps flushed every 15 s via
+    /// `AgentDao::batch_touch_last_seen` (`CodexDesign-1` P0.18).
+    pub heartbeat_buffer: Arc<DashMap<ObjectId, (String, meshharbor_id::DbDateTime)>>,
+    /// Coalesced `stats_machine` samples flushed every 15 s via `UNNEST`.
+    pub machine_stats_buffer:
+        Arc<std::sync::Mutex<Vec<meshharbor_services::dao::stats::MachineSampleInput>>>,
+    /// Coalesced `stats_mesh` snapshots flushed every 15 s via `UNNEST`.
+    pub mesh_stats_buffer:
+        Arc<std::sync::Mutex<Vec<meshharbor_services::dao::stats::MeshSnapshotInput>>>,
+    /// Instance-owned per-agent FIFO write slots for state-edge heartbeats
+    /// (warm-relay/companion/keep-busy transitions).
+    pub(crate) heartbeat_slots: Arc<DashMap<ObjectId, std::sync::Weak<socket::AgentHeartbeatSlot>>>,
+}
+
+impl FleetState {
+    /// Drain coalesced monotonic heartbeat ticks into one guarded PostgreSQL
+    /// `UNNEST` update under `core.control_cache.telemetry_write_sem`.
+    pub async fn flush_heartbeat_buffer(&self) {
+        let snapshot: Vec<(ObjectId, String, meshharbor_id::DbDateTime)> = self
+            .heartbeat_buffer
+            .iter()
+            .map(|e| (*e.key(), e.value().0.clone(), e.value().1))
+            .collect();
+        if snapshot.is_empty() {
+            return;
+        }
+        // Remove only entries whose `(conn_id, ts)` still matches our snapshot
+        // so a newer tick arriving concurrently is never dropped.
+        for (aid, conn_id, ts) in &snapshot {
+            self.heartbeat_buffer
+                .remove_if(aid, |_, cur| cur.0 == *conn_id && cur.1 == *ts);
+        }
+        let Ok(_permit) = self.core.control_cache.telemetry_write_sem.acquire().await else {
+            return;
+        };
+        if let Err(e) = self.agents.batch_touch_last_seen(&snapshot).await {
+            tracing::warn!(count = snapshot.len(), %e, "batched heartbeat last_seen flush failed");
+            // Best-effort re-stage if buffer is small and no newer tick arrived.
+            if self.heartbeat_buffer.len() < 10_000 {
+                for (aid, conn_id, ts) in snapshot {
+                    self.heartbeat_buffer
+                        .entry(aid)
+                        .or_insert((conn_id, ts));
+                }
+            }
+        }
+    }
+
+    /// Drain coalesced `stats_machine` and `stats_mesh` buffers into bulk
+    /// PostgreSQL `UNNEST` upserts under `core.control_cache.telemetry_write_sem`.
+    /// On transient DB error, re-queues failed samples up to the bounded cap
+    /// (`10_000`) instead of silently dropping them (`P1-10`).
+    pub async fn flush_stats_buffers(&self) {
+        const MAX_RETRY_CAP: usize = 10_000;
+        let has_work = {
+            let m = self
+                .machine_stats_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let s = self
+                .mesh_stats_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            !m.is_empty() || !s.is_empty()
+        };
+        if !has_work {
+            return;
+        }
+        let Ok(_permit) = self.core.control_cache.telemetry_write_sem.acquire().await else {
+            return;
+        };
+        let machine_batch = {
+            let mut guard = self
+                .machine_stats_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mesh_batch = {
+            let mut guard = self
+                .mesh_stats_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if !machine_batch.is_empty()
+            && let Err(e) = self.stats.batch_upsert_machine_samples(&machine_batch).await
+        {
+            tracing::warn!(count = machine_batch.len(), %e, "batched stats_machine flush failed; re-queuing");
+            let mut guard = self
+                .machine_stats_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let room = MAX_RETRY_CAP.saturating_sub(guard.len());
+            if room > 0 {
+                let skip = machine_batch.len().saturating_sub(room);
+                let mut restored = Vec::with_capacity((machine_batch.len() - skip) + guard.len());
+                restored.extend(machine_batch.into_iter().skip(skip));
+                restored.append(&mut *guard);
+                *guard = restored;
+            }
+        }
+        if !mesh_batch.is_empty()
+            && let Err(e) = self.stats.batch_upsert_mesh_snapshots(&mesh_batch).await
+        {
+            tracing::warn!(count = mesh_batch.len(), %e, "batched stats_mesh flush failed; re-queuing");
+            let mut guard = self
+                .mesh_stats_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let room = MAX_RETRY_CAP.saturating_sub(guard.len());
+            if room > 0 {
+                let skip = mesh_batch.len().saturating_sub(room);
+                let mut restored = Vec::with_capacity((mesh_batch.len() - skip) + guard.len());
+                restored.extend(mesh_batch.into_iter().skip(skip));
+                restored.append(&mut *guard);
+                *guard = restored;
+            }
+        }
+    }
+
+    /// Phase A-1 graceful shutdown step 1: cancel all local agent sockets FIRST
+    /// so telemetry/watermark producers stop, allow per-socket teardowns to run,
+    /// then execute a connection-id-guarded bulk offline sweep (`P1-13`) and
+    /// release owned Redis presence claims.
+    pub async fn cancel_and_offline_agents(&self) {
+        let mut owned = self.rc_hub.cancel_all_agents_with_conns();
+        for (aid, conn_opt) in &mut owned {
+            if conn_opt.is_none() {
+                *conn_opt = self.local_agent_conns.get(aid).map(|v| v.value().clone());
+            }
+        }
+        if owned.is_empty() {
+            return;
+        }
+        tracing::info!(
+            agents = owned.len(),
+            "shutdown: cancelling local agent sockets + conditional bulk offline sweep"
+        );
+        // Give the per-socket teardowns a beat to run fine-grained cleanup.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let now = meshharbor_id::now_ms_truncated();
+        let mut conn_guarded_ids: Vec<ObjectId> = Vec::with_capacity(owned.len());
+        let mut conn_guarded_cids: Vec<String> = Vec::with_capacity(owned.len());
+        for (aid, conn_opt) in &owned {
+            if let Some(cid) = conn_opt
+                && !cid.is_empty()
+            {
+                conn_guarded_ids.push(*aid);
+                conn_guarded_cids.push(cid.clone());
+            }
+        }
+        if !conn_guarded_ids.is_empty()
+            && let Err(e) = meshharbor_db::sqlx::query(
+                "UPDATE agents AS a \
+                 SET status = 'offline', \
+                     last_seen_at = GREATEST(a.last_seen_at, $3), \
+                     updated_at = GREATEST(a.updated_at, $3) \
+                 FROM UNNEST($1::text[], $2::text[]) AS u(id, conn_id) \
+                 WHERE a.id = u.id \
+                   AND a.deleted_at IS NULL \
+                   AND a.status = 'online' \
+                   AND a.name_sync->>'conn_id' = u.conn_id",
+            )
+            .bind(&conn_guarded_ids)
+            .bind(&conn_guarded_cids)
+            .bind(now)
+            .execute(self.core.db.pool())
+            .await
+        {
+            tracing::warn!(%e, "shutdown: conditional bulk mark-offline failed");
+        }
+        if let Some(redis) = &self.redis_pubsub {
+            use futures::StreamExt;
+            let tokens: Vec<(ObjectId, String)> = owned
+                .iter()
+                .filter_map(|(id, _)| {
+                    self.agent_presence_tokens
+                        .remove(id)
+                        .map(|(_, tok)| (*id, tok))
+                })
+                .collect();
+            futures::stream::iter(tokens.into_iter().map(|(id, token)| {
+                let redis = redis.clone();
+                async move {
+                    if let Err(e) = redis.agent_presence_del_if_owned(&id.to_hex(), &token).await
+                    {
+                        tracing::debug!(agent = %id, %e, "shutdown: presence release failed");
+                    }
+                }
+            }))
+            .buffer_unordered(32)
+            .collect::<Vec<()>>()
+            .await;
+        }
+    }
+
+    /// Phase A-1 graceful shutdown step 2: drain and flush all pending fleet
+    /// telemetry & heartbeat buffers AFTER agent producers have stopped (`P1-11`).
+    pub async fn flush_all_buffers(&self) {
+        self.gpu.flush_all_pending(self).await;
+        self.flush_heartbeat_buffer().await;
+        self.flush_stats_buffers().await;
+    }
+}
+
+/// Evict cached full-row agent projections for `(tenant_id, agent_id)` and the
+/// tenant's active/zone agent lists locally and broadcast a cross-pod
+/// invalidation over Redis when configured. Does NOT emit a socket-kicking
+/// [`meshharbor_core::control_cache::RevocationEvent::AgentRevoked`].
+pub async fn invalidate_agent_row_cluster(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) {
+    state
+        .core
+        .control_cache
+        .invalidate_agent_row(tenant_id, agent_id);
+    ctrl::publish_rc_ctrl(
+        &state.core,
+        "agent_cache_invalidate",
+        serde_json::json!({
+            "tenant_id": tenant_id.to_hex(),
+            "agent_id": agent_id.to_hex(),
+            "revoke": false,
+        }),
+    )
+    .await;
+}
+
+/// Evict cached admission & full-row agent projections locally and across pods
+/// on deletion/quarantine/revocation, broadcasting
+/// [`meshharbor_core::control_cache::RevocationEvent::AgentRevoked`].
+pub async fn invalidate_agent_cluster(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) {
+    state
+        .core
+        .control_cache
+        .invalidate_agent(tenant_id, agent_id);
+    ctrl::publish_rc_ctrl(
+        &state.core,
+        "agent_cache_invalidate",
+        serde_json::json!({
+            "tenant_id": tenant_id.to_hex(),
+            "agent_id": agent_id.to_hex(),
+            "revoke": true,
+        }),
+    )
+    .await;
 }
 
 impl std::ops::Deref for FleetState {
@@ -192,6 +464,7 @@ impl Module for FleetState {
 
     async fn init(core: Core, settings: &Settings, _deps: ()) -> anyhow::Result<Self> {
         let db = &core.db;
+        device_invite::ensure_meta_tables_on_db(db).await?;
         let agents = Arc::new(AgentDao::new(db));
         let enrollment_keys = Arc::new(EnrollmentKeyDao::new(db));
         let consent_requests = Arc::new(ConsentRequestDao::new(db));
@@ -333,8 +606,52 @@ impl Module for FleetState {
             exec_rate_limiter: Arc::new(RateLimiter::new()),
             releases_cache,
             gpu: Arc::new(gpu::GpuManager::new(settings.gpu.clone())),
+            invite_cache: Arc::new(if core.control_cache.user_admission.ttl().is_zero() {
+                device_invite::DeviceInviteCache::with_ttl(std::time::Duration::ZERO)
+            } else {
+                device_invite::DeviceInviteCache::new()
+            }),
+            live_agent_admissions: Arc::new(DashMap::new()),
+            heartbeat_buffer: Arc::new(DashMap::new()),
+            machine_stats_buffer: Arc::new(std::sync::Mutex::new(Vec::new())),
+            mesh_stats_buffer: Arc::new(std::sync::Mutex::new(Vec::new())),
+            heartbeat_slots: Arc::new(DashMap::new()),
             core,
         };
+
+        // Single process-wide 5 s batched agent admission reconciler (at most
+        // 2 SQL queries / 5 s = 0.40 QPS regardless of fleet size; 0 QPS idle),
+        // backing the instant (<10 ms) `core.control_cache.revocation_tx` listener
+        // on every connected agent socket.
+        spawn_agent_admission_reconciler(state.clone());
+
+        // 15 s coalesced heartbeat `last_seen_at` UNNEST flusher (`CodexDesign-1` P0.18).
+        {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    st.flush_heartbeat_buffer().await;
+                }
+            });
+        }
+
+        // 15 s coalesced `stats_machine` + `stats_mesh` UNNEST batch flusher.
+        {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    st.flush_stats_buffers().await;
+                }
+            });
+        }
 
         // Temporary devices end on time: every 30 s the reaper ends each
         // invitation whose access period is over and removes its device. Runs
@@ -754,10 +1071,9 @@ impl Module for FleetState {
         }
     }
 
-    /// The twelve collections this module owns. The first eight specs are the
-    /// ones the db crate's plan held before P5a, unchanged; `keep_busy_events`
-    /// (FR-92 P7), `exec_pending` (FR-94), `enroll_token_issued` (FR-102 P3)
-    /// and `setup_diagnostics` (FR-102 P3b) were born here.
+    /// The PostgreSQL tables and indexes this module owns, matching
+    /// `crates/db/migrations/0001_initial.sql` verbatim for startup `pg_catalog`
+    /// verification and retention sweeps.
     fn indexes(&self) -> Vec<IndexSet> {
         vec![
             // The agent socket records private business source observations
@@ -767,351 +1083,646 @@ impl Module for FleetState {
             IndexSet {
                 collection: meshharbor_core::business_authority::OBSERVATIONS_COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index_ttl(bson::doc! { "expires_at": 1 }, 0)],
+                indexes: vec![
+                    btree_index("idx_business_conn_obs_expires_at", &["expires_at"]),
+                    btree_index(
+                        "idx_business_conn_obs_tenant_device",
+                        &["tenant_id", "device_id", "closed_at"],
+                    ),
+                ],
+                retention: Some(RetentionRule {
+                    table: meshharbor_core::business_authority::OBSERVATIONS_COLLECTION,
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
             IndexSet {
                 collection: "consent_requests",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "token": 1 }),
-                    index(bson::doc! { "session_id": 1 }),
-                    index_ttl(bson::doc! { "expires_at": 1 }, 0),
+                    unique_index("uq_consent_requests_token", &["token"]),
+                    btree_index("idx_consent_requests_session_id", &["session_id"]),
+                    btree_index("idx_consent_requests_expires_at", &["expires_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "consent_requests",
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
             IndexSet {
                 collection: "agents",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "tenant_id": 1, "machine_id": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "status": 1 }),
-                    index(bson::doc! { "owner_user_id": 1 }),
-                    // FR-51 — the reaper's candidate scan (ESR).
-                    index(bson::doc! { "ephemeral": 1, "deleted_at": 1, "last_seen_at": 1 }),
-                    // FR-52 — the connect code an outsider names a device by.
-                    // Unique GLOBALLY, not per tenant: a stranger types a code
-                    // with no org context, so it has to resolve on its own.
-                    //
-                    // ⚠️ Deliberately NOT scoped to live rows. A tombstone keeps
-                    // its code reserved forever, so a code can never be recycled
-                    // onto a new device and point someone holding the old note at
-                    // a DIFFERENT machine. The cost is one reserved string per
-                    // removed device, which is the cheap side of that trade.
-                    index_unique_partial(
-                        bson::doc! { "connect_code": 1 },
-                        bson::doc! { "connect_code": { "$exists": true } },
+                    unique_index("uq_agents_tenant_machine", &["tenant_id", "machine_id"]),
+                    // FR-52 — globally unique connect code; tombstones retain their
+                    // code forever so it can never be recycled onto another device.
+                    unique_partial_index(
+                        "uq_agents_connect_code",
+                        &["connect_code"],
+                        "connect_code IS NOT NULL",
                     ),
-                    // FR-139 — GPU server fleet sweep (`{ gpu_server: true, deleted_at: null }`).
-                    index(bson::doc! { "gpu_server": 1, "deleted_at": 1 }),
+                    btree_index("idx_agents_tenant_status", &["tenant_id", "status"]),
+                    btree_index("idx_agents_owner_user_id", &["owner_user_id"]),
+                    // FR-51 — partial ephemeral reaper index (keeps last_seen_at out
+                    // of ALL agent indexes so heartbeat updates stay 100% HOT).
+                    partial_index(
+                        "idx_agents_ephemeral_reap",
+                        &["tenant_id"],
+                        "ephemeral = TRUE AND deleted_at IS NULL",
+                    ),
+                    // FR-139 — GPU server fleet sweep.
+                    partial_index(
+                        "idx_agents_gpu_server_live",
+                        &["gpu_server", "deleted_at"],
+                        "gpu_server = TRUE AND deleted_at IS NULL",
+                    ),
+                    // Partial presence & live-fleet indexes eliminating full scans.
+                    partial_index(
+                        "idx_agents_live_status",
+                        &["deleted_at", "status"],
+                        "deleted_at IS NULL",
+                    ),
+                    partial_index(
+                        "idx_agents_live_last_presence",
+                        &["deleted_at", "last_presence"],
+                        "deleted_at IS NULL",
+                    ),
+                    partial_index("idx_agents_tenant_live", &["tenant_id"], "deleted_at IS NULL"),
                 ],
+                retention: None,
             },
             IndexSet {
                 collection: "agent_crashes",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "agent_id": 1, "crashed_at_unix": -1 }),
-                    // FR-102 decision 15 (operator, 2026-10-17): 30 days, as the
-                    // privacy policy's §7 says. A report names the device's hostname
-                    // and carries a log tail. Every reader fits inside it: the
-                    // digest's 28-day window, the nightly per-day freeze, the
-                    // per-device list of the last 50.
-                    index_ttl(bson::doc! { "reported_at": 1 }, 30 * 24 * 60 * 60),
+                    btree_index(
+                        "idx_agent_crashes_tenant_agent_crashed",
+                        &["tenant_id", "agent_id", "crashed_at_unix DESC"],
+                    ),
+                    btree_index("idx_agent_crashes_reported_at", &["reported_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "agent_crashes",
+                    timestamp_column: "reported_at",
+                    ttl_secs: 30 * 24 * 60 * 60,
+                }),
             },
             IndexSet {
                 collection: "enrollment_keys",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "jti": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "created_at": -1 }),
+                    unique_index("uq_enrollment_keys_jti", &["jti"]),
+                    btree_index(
+                        "idx_enrollment_keys_tenant_created",
+                        &["tenant_id", "created_at DESC"],
+                    ),
                 ],
+                retention: None,
             },
-            // FR-51 P2 — one row per successful key use: the trail that
-            // survives the reap. 90-day TTL like the other audit collections.
+            // FR-51 P2 — one row per successful key use (90-day retention).
             IndexSet {
                 collection: "enrollment_key_uses",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "key_id": 1, "created_at": -1 }),
-                    index_ttl(bson::doc! { "created_at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index(
+                        "idx_enrollment_key_uses_tenant_key_created",
+                        &["tenant_id", "key_id", "created_at DESC"],
+                    ),
+                    btree_index("idx_enrollment_key_uses_agent_id", &["agent_id"]),
+                    btree_index("idx_enrollment_key_uses_created_at", &["created_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "enrollment_key_uses",
+                    timestamp_column: "created_at",
+                    ttl_secs: 90 * 24 * 60 * 60,
+                }),
             },
-            // FR-102 P3 — one row per standard enrollment token minted, `_id`
-            // the jti, marked at redemption. The digest reads a day range
-            // over `issued_at` with an exclusion filter on `tenant_id`; 90
-            // days like the other enrollment trails (spec §3p).
+            // FR-102 P3 — standard enrollment token issuance ledger (90-day retention).
             IndexSet {
                 collection: meshharbor_services::dao::enroll_token_issued::ENROLL_TOKEN_ISSUED,
                 pre_ops: Vec::new(),
-                indexes: vec![
-                    index(bson::doc! { "issued_at": 1, "tenant_id": 1 }),
-                    index_ttl(
-                        bson::doc! { "issued_at": 1 },
+                indexes: vec![btree_index(
+                    "idx_enroll_token_issued_issued_tenant",
+                    &["issued_at", "tenant_id"],
+                )],
+                retention: Some(RetentionRule {
+                    table: meshharbor_services::dao::enroll_token_issued::ENROLL_TOKEN_ISSUED,
+                    timestamp_column: "issued_at",
+                    ttl_secs:
                         meshharbor_services::dao::enroll_token_issued::ENROLL_TOKEN_ISSUED_TTL_SECS,
-                    ),
-                ],
+                }),
             },
-            // FR-102 P3b — the wizard's opt-in step diagnostics. `run` serves
-            // the per-run cap's count; the TTL index on `ts` doubles as the
-            // digest's and the nightly freeze's range scan. 90 days (spec
-            // §3p); the frozen daily counts in `growth_daily` outlive it.
+            // FR-102 P3b — opt-in setup wizard step diagnostics (90-day retention).
             IndexSet {
                 collection: meshharbor_services::dao::setup_diagnostics::SETUP_DIAGNOSTICS,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "run": 1 }),
-                    index_ttl(
-                        bson::doc! { "ts": 1 },
-                        meshharbor_services::dao::setup_diagnostics::SETUP_DIAGNOSTICS_TTL_SECS,
-                    ),
+                    btree_index("idx_setup_diagnostics_run", &["run"]),
+                    btree_index("idx_setup_diagnostics_ts", &["ts"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: meshharbor_services::dao::setup_diagnostics::SETUP_DIAGNOSTICS,
+                    timestamp_column: "ts",
+                    ttl_secs:
+                        meshharbor_services::dao::setup_diagnostics::SETUP_DIAGNOSTICS_TTL_SECS,
+                }),
             },
-            // FR-52 — the server's own record of every external-access
-            // decision, granted or refused. Same 90-day TTL and the same
-            // reason as exec_audit: the REFUSED rows are the point.
+            // FR-52 — external-access decision log (90-day retention).
             IndexSet {
                 collection: "external_rc_audit",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "user_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index("idx_external_rc_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_external_rc_audit_agent_at", &["agent_id", "at DESC"]),
+                    btree_index(
+                        "idx_external_rc_audit_tenant_user_at",
+                        &["tenant_id", "user_id", "at DESC"],
+                    ),
+                    btree_index("idx_external_rc_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "external_rc_audit",
+                    timestamp_column: "at",
+                    ttl_secs: 90 * 24 * 60 * 60,
+                }),
             },
             IndexSet {
                 collection: "exec_audit",
-                pre_ops: vec![IndexOp::UpdateTtlIfPresent {
-                    expected_name: "at_1",
-                    keys: bson::doc! { "at": 1 },
-                    expected_legacy_ttls_secs: &[90 * 24 * 60 * 60],
-                    expire_after_secs: 30 * 24 * 60 * 60,
-                    why: "shorten exec_audit TTL from 90d to 30d via collMod",
-                }],
+                pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "user_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 30 * 24 * 60 * 60),
+                    btree_index("idx_exec_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_exec_audit_agent_at", &["agent_id", "at DESC"]),
+                    btree_index(
+                        "idx_exec_audit_tenant_user_at",
+                        &["tenant_id", "user_id", "at DESC"],
+                    ),
+                    btree_index("idx_exec_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "exec_audit",
+                    timestamp_column: "at",
+                    ttl_secs: 30 * 24 * 60 * 60,
+                }),
             },
             // FR-94 — commands waiting for a Windows device's SYSTEM service.
-            // `request_id` is unique: the claim, the result, the cancel and
-            // the waiter's poll each address ONE row by it, and nothing lists
-            // a device's rows (the doorbell names the request). The TTL
-            // (`expires_at`, after `claim_by`) only keeps the collection
-            // small. Expiry is enforced by the claim's own `claim_by` filter,
-            // not by the TTL monitor, which runs once a minute.
             IndexSet {
                 collection: "exec_pending",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "request_id": 1 }),
-                    index_ttl(bson::doc! { "expires_at": 1 }, 0),
+                    unique_index("uq_exec_pending_request_id", &["request_id"]),
+                    btree_index("idx_exec_pending_expires_at", &["expires_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "exec_pending",
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
-            // A config change that opens exec is the same class of event as
-            // using it, so it must not age out sooner than exec_audit.
             IndexSet {
                 collection: "config_audit",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "user_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index("idx_config_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_config_audit_agent_at", &["agent_id", "at DESC"]),
+                    btree_index(
+                        "idx_config_audit_tenant_user_at",
+                        &["tenant_id", "user_id", "at DESC"],
+                    ),
+                    btree_index("idx_config_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "config_audit",
+                    timestamp_column: "at",
+                    ttl_secs: 90 * 24 * 60 * 60,
+                }),
             },
-            // FR-133 — device moves out of a tenant, and the refusals. No
-            // TTL: a device leaving an organization is its permanent record,
-            // like the tombstone it leaves.
+            // FR-133 — permanent device move audit.
             IndexSet {
                 collection: device_move::AUDIT_COLLECTION,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "created_at": -1 }),
-                    index(bson::doc! { "agent_id": 1, "created_at": -1 }),
+                    btree_index(
+                        "idx_device_move_audit_tenant_created",
+                        &["tenant_id", "created_at DESC"],
+                    ),
+                    btree_index(
+                        "idx_device_move_audit_agent_created",
+                        &["agent_id", "created_at DESC"],
+                    ),
                 ],
+                retention: None,
             },
             IndexSet {
                 collection: "agent_logs",
-                pre_ops: vec![
-                    IndexOp::DropTextIndexIfPresent {
-                        index: "lines.msg_text",
-                        field: "lines.msg",
-                        why: "drop unused full-text index to cut write amplification and WiredTiger cache pressure",
-                    },
-                    IndexOp::UpdateTtlIfPresent {
-                        expected_name: "created_at_1",
-                        keys: bson::doc! { "created_at": 1 },
-                        expected_legacy_ttls_secs: &[7 * 24 * 60 * 60],
-                        expire_after_secs: 3 * 24 * 60 * 60,
-                        why: "shorten agent_logs TTL from 7d to 3d via collMod",
-                    },
-                ],
+                pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "agent_id": 1, "created_at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "user_id": 1, "created_at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "source": 1, "created_at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "session_id": 1 }),
-                    index_ttl(bson::doc! { "created_at": 1 }, 3 * 24 * 60 * 60),
+                    btree_index(
+                        "idx_agent_logs_tenant_agent_created",
+                        &["tenant_id", "agent_id", "created_at DESC"],
+                    ),
+                    btree_index(
+                        "idx_agent_logs_tenant_user_created",
+                        &["tenant_id", "user_id", "created_at DESC"],
+                    ),
+                    btree_index(
+                        "idx_agent_logs_tenant_source_created",
+                        &["tenant_id", "source", "created_at DESC"],
+                    ),
+                    btree_index("idx_agent_logs_tenant_session", &["tenant_id", "session_id"]),
+                    btree_index("idx_agent_logs_created_at", &["created_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "agent_logs",
+                    timestamp_column: "created_at",
+                    ttl_secs: 3 * 24 * 60 * 60,
+                }),
             },
-            // FR-92 P7 — the keep-busy history. ⚠️ Deliberately NO TTL,
-            // unlike every audit collection above: the operator asked for a
-            // PERMANENT history (2026-10-11). Rows outlive the device (the
-            // name is denormalised), so there is no cascade to run either.
+            // FR-92 P7 — permanent keep-busy history (deliberately no TTL).
             IndexSet {
                 collection: "keep_busy_events",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "agent_id": 1, "at": -1 }),
+                    btree_index("idx_keep_busy_events_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index(
+                        "idx_keep_busy_events_tenant_agent_at",
+                        &["tenant_id", "agent_id", "at DESC"],
+                    ),
                 ],
+                retention: None,
             },
-            // Device login (`mh login`) requests: codes only as hashes, gone
-            // at their 10-minute expiry.
+            // Device login (`mh login`) requests.
             IndexSet {
                 collection: device_login::COLLECTION,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "user_code_hash": 1 }),
-                    index_unique(bson::doc! { "device_code_hash": 1 }),
-                    index(bson::doc! { "enrollment_jti": 1 }),
-                    index(bson::doc! { "client_hash": 1, "state": 1 }),
-                    index_ttl(bson::doc! { "expires_at": 1 }, 0),
+                    unique_index("uq_device_login_user_code_hash", &["user_code_hash"]),
+                    unique_index("uq_device_login_device_code_hash", &["device_code_hash"]),
+                    btree_index("idx_device_login_enrollment_jti", &["enrollment_jti"]),
+                    btree_index("idx_device_login_client_state", &["client_hash", "state"]),
+                    btree_index("idx_device_login_expires_at", &["expires_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: device_login::COLLECTION,
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
-            // Temporary-device invitations: one OPEN code per hash, the
-            // enrollment's jti lookup, the per-device grant lookup. No TTL:
-            // the rows ARE the invitation history, kept for good.
+            // Temporary-device invitations (permanent history, partial pending queues + GIN hosts).
             IndexSet {
                 collection: device_invite::COLLECTION,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique_partial(
-                        bson::doc! { "code_hash": 1 },
-                        bson::doc! { "state": device_invite::STATE_OPEN },
+                    unique_partial_index(
+                        "uq_device_invites_open_code_hash",
+                        &["code_hash"],
+                        "state = 'open'",
                     ),
-                    index(bson::doc! { "token_jti": 1 }),
-                    index(bson::doc! { "agent_id": 1, "state": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "created_at": -1 }),
-                    index(bson::doc! { "state": 1, "access_until": 1 }),
+                    btree_index("idx_device_invites_token_jti", &["token_jti"]),
+                    btree_index("idx_device_invites_agent_state", &["agent_id", "state"]),
+                    btree_index(
+                        "idx_device_invites_tenant_created",
+                        &["tenant_id", "created_at DESC"],
+                    ),
+                    btree_index(
+                        "idx_device_invites_state_access_until",
+                        &["state", "access_until"],
+                    ),
+                    gin_index("idx_device_invites_hosts_gin", &["hosts"]),
+                    partial_index(
+                        "idx_device_invites_removal_pending",
+                        &["id"],
+                        "removal_pending = TRUE",
+                    ),
+                    partial_index(
+                        "idx_device_invites_revocation_pending",
+                        &["id"],
+                        "revocation_pending = TRUE",
+                    ),
+                    partial_index(
+                        "idx_device_invites_projection_sync_pending",
+                        &["id"],
+                        "projection_sync_pending = TRUE",
+                    ),
+                    partial_index(
+                        "idx_device_invites_activation_pending",
+                        &["id"],
+                        "activation_pending = TRUE",
+                    ),
+                    partial_index(
+                        "idx_device_invites_device_proof_hash",
+                        &["device_proof_hash"],
+                        "device_proof_hash IS NOT NULL",
+                    ),
                 ],
+                retention: None,
             },
-            // FR-130 — the resume scope: one row per target, so the unique
-            // `(kind, id)` keeps a save idempotent (`all` has no id and keys
-            // as null, so there is one at most), and the hub's read at a
-            // device's registration is a lookup on it. No TTL: the platform
-            // admin's list.
+            // FR-130 — the resume scope: UNIQUE NULLS NOT DISTINCT (kind, target_id).
             IndexSet {
                 collection: meshharbor_services::dao::rc_resume_scope::RC_RESUME_SCOPE,
                 pre_ops: Vec::new(),
-                indexes: vec![index_unique(bson::doc! { "kind": 1, "id": 1 })],
+                indexes: vec![unique_nulls_not_distinct(
+                    "uq_rc_resume_scope_kind_target",
+                    &["kind", "target_id"],
+                )],
+                retention: None,
             },
-            // FR-139 — latest GPU telemetry snapshot per marked device (`_id = agent_id`).
+            // FR-139 — latest GPU telemetry snapshot per marked device.
             IndexSet {
                 collection: gpu::SNAPSHOT_COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index(bson::doc! { "tenant_id": 1 })],
+                indexes: vec![btree_index("idx_gpu_snapshot_tenant_id", &["tenant_id"])],
+                retention: None,
             },
-            // FR-139 — 1-minute GPU history buckets (3-day TTL).
+            // FR-139 — 1-minute GPU history buckets (3-day retention).
             IndexSet {
                 collection: gpu::history::COLL_1M,
-                pre_ops: vec![IndexOp::UpdateTtlIfPresent {
-                    expected_name: "ts_1",
-                    keys: bson::doc! { "ts": 1 },
-                    expected_legacy_ttls_secs: &[7 * 24 * 60 * 60],
-                    expire_after_secs: gpu::history::TTL_1M_SECS,
-                    why: "shorten stats_gpu 1m bucket TTL from 7d to 3d via collMod",
-                }],
+                pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "tenant_id": 1, "agent_id": 1, "uuid": 1, "ts": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "ts": 1 }),
-                    index_ttl(bson::doc! { "ts": 1 }, gpu::history::TTL_1M_SECS),
+                    unique_index(
+                        "uq_stats_gpu_key",
+                        &["tenant_id", "agent_id", "uuid", "ts"],
+                    ),
+                    btree_index("idx_stats_gpu_tenant_ts", &["tenant_id", "ts"]),
+                    btree_index("idx_stats_gpu_ts", &["ts"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: gpu::history::COLL_1M,
+                    timestamp_column: "ts",
+                    ttl_secs: gpu::history::TTL_1M_SECS,
+                }),
             },
-            // FR-139 — 1-hour GPU history rollups (90-day TTL).
+            // FR-139 — 1-hour GPU history rollups (90-day retention).
             IndexSet {
                 collection: gpu::history::COLL_1H,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "tenant_id": 1, "agent_id": 1, "uuid": 1, "ts": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "ts": 1 }),
-                    index_ttl(bson::doc! { "ts": 1 }, gpu::history::TTL_1H_SECS),
+                    unique_index(
+                        "uq_stats_gpu_1h_key",
+                        &["tenant_id", "agent_id", "uuid", "ts"],
+                    ),
+                    btree_index("idx_stats_gpu_1h_tenant_ts", &["tenant_id", "ts"]),
+                    btree_index("idx_stats_gpu_1h_ts", &["ts"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: gpu::history::COLL_1H,
+                    timestamp_column: "ts",
+                    ttl_secs: gpu::history::TTL_1H_SECS,
+                }),
             },
-            // FR-139 — 1-day GPU history rollups (730-day TTL).
+            // FR-139 — 1-day GPU history rollups (730-day retention).
             IndexSet {
                 collection: gpu::history::COLL_1D,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "tenant_id": 1, "agent_id": 1, "uuid": 1, "ts": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "ts": 1 }),
-                    index_ttl(bson::doc! { "ts": 1 }, gpu::history::TTL_1D_SECS),
+                    unique_index(
+                        "uq_stats_gpu_1d_key",
+                        &["tenant_id", "agent_id", "uuid", "ts"],
+                    ),
+                    btree_index("idx_stats_gpu_1d_tenant_ts", &["tenant_id", "ts"]),
+                    btree_index("idx_stats_gpu_1d_ts", &["ts"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: gpu::history::COLL_1D,
+                    timestamp_column: "ts",
+                    ttl_secs: gpu::history::TTL_1D_SECS,
+                }),
             },
             // FR-139 — per-user GPU alert rules (owner-only).
             IndexSet {
                 collection: gpu::alerts::RULES_COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index_unique(bson::doc! { "tenant_id": 1, "user_id": 1 })],
+                indexes: vec![unique_index(
+                    "uq_gpu_alert_rules_tenant_user",
+                    &["tenant_id", "user_id"],
+                )],
+                retention: None,
             },
             // FR-139 — per-user GPU bot channels (masked credentials, owner-only).
             IndexSet {
                 collection: gpu::bots::COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index(
-                    bson::doc! { "tenant_id": 1, "user_id": 1, "created_at": -1 },
+                indexes: vec![btree_index(
+                    "idx_gpu_alert_channels_tenant_user_created",
+                    &["tenant_id", "user_id", "created_at DESC"],
                 )],
+                retention: None,
             },
         ]
     }
 
-    /// Phase A-1 graceful shutdown: make this pod's death honest BEFORE the
-    /// process exits, so a roll never strands `agents.status = 'Online'` rows
-    /// and stale presence claims (the green-but-dead badge class). Fire every
-    /// registered agent's displacement-cancel notify — each read loop exits
-    /// within milliseconds and runs its OWN teardown; the bulk writes are
-    /// belt-and-braces for sockets that don't finish in time. Agents see a
-    /// plain socket close (never a Goodbye) and reconnect with backoff.
+    /// Phase A-1 graceful shutdown: cancel local agent sockets FIRST so
+    /// producers stop, run conditional bulk-offline + Redis presence release,
+    /// then flush all pending telemetry & heartbeat buffers (`P1-11`, `P1-13`).
     fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send {
         let state = self.clone();
         async move {
-            let ids = state.rc_hub.cancel_all_agents();
-            if ids.is_empty() {
-                return;
-            }
-            tracing::info!(
-                agents = ids.len(),
-                "shutdown: cancelling local agent sockets + bulk offline sweep"
-            );
-            // Give the per-socket teardowns a beat to do the fine-grained cleanup.
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            if let Err(e) = state
-                .agents
-                .mark_status_many(&ids, AgentStatus::Offline)
-                .await
-            {
-                tracing::warn!(%e, "shutdown: bulk mark_status(Offline) failed");
-            }
-            if let Some(redis) = &state.redis_pubsub {
-                for id in &ids {
-                    if let Some((_, token)) = state.agent_presence_tokens.remove(id)
-                        && let Err(e) = redis
-                            .agent_presence_del_if_owned(&id.to_hex(), &token)
-                            .await
-                    {
-                        tracing::debug!(agent = %id, %e, "shutdown: presence release failed");
-                    }
-                }
-            }
+            state.cancel_and_offline_agents().await;
+            state.flush_all_buffers().await;
+        }
+    }
+}
+
+/// Single process-wide 5 s batched agent admission reconciler.
+///
+/// Replaces per-socket periodic polling (`2 * N / interval` QPS) with at most
+/// 2 batched `WHERE id = ANY($1::text[])` queries every 5 s (**0.40 QPS** total
+/// regardless of fleet size, **0 QPS** when no agents are connected). Warms
+/// `core.control_cache.{agent_admission, user_admission}` and immediately wakes
+/// any revoked socket via its `LiveAgentAdmission::revoke` notifier. Transient
+/// PostgreSQL errors or timeouts fail open so a momentary DB blip never
+/// mass-disconnects an authenticated fleet.
+fn spawn_agent_admission_reconciler(state: FleetState) {
+    tokio::spawn(async move {
+        let cadence = meshharbor_core::admission::admission_watchdog_interval(
+            &state.settings.app.environment,
+        )
+        .min(std::time::Duration::from_secs(5));
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            reconcile_live_agent_admissions_once(&state).await;
+        }
+    });
+}
+
+async fn reconcile_live_agent_admissions_once(state: &FleetState) {
+    use sqlx::Row;
+    use std::collections::{HashMap, HashSet};
+
+    // Snapshot without holding any DashMap shard lock across `.await`.
+    let snapshot: Vec<(ObjectId, LiveAgentAdmission)> = state
+        .live_agent_admissions
+        .iter()
+        .map(|e| (*e.key(), e.value().clone()))
+        .collect();
+    if snapshot.is_empty() {
+        return;
+    }
+
+    // Fail-closed immediately on a misconfigured account-approval policy.
+    if state.settings.auth.account_approval.enabled
+        && meshharbor_core::admission::owner_id(&state.settings.auth.account_approval).is_err()
+    {
+        for (_, entry) in &snapshot {
+            entry.revoke.notify_one();
+        }
+        return;
+    }
+
+    let agent_ids: Vec<ObjectId> = snapshot.iter().map(|(id, _)| *id).collect();
+    let agent_rows = match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.agents.find_admission_facts_batch(&agent_ids),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => {
+            tracing::warn!(count = agent_ids.len(), %e, "batched agent admission reconciler lookup failed; retaining active sockets");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(count = agent_ids.len(), "batched agent admission reconciler timed out; retaining active sockets");
+            return;
+        }
+    };
+
+    let mut by_agent: HashMap<ObjectId, meshharbor_services::dao::agent::AgentAdmissionFacts> =
+        HashMap::with_capacity(agent_rows.len());
+    for facts in agent_rows {
+        state
+            .core
+            .control_cache
+            .agent_admission
+            .put_direct(facts.id, Some(facts.clone()));
+        by_agent.insert(facts.id, facts);
+    }
+
+    let mut survivors: Vec<(ObjectId, ObjectId, LiveAgentAdmission)> =
+        Vec::with_capacity(snapshot.len());
+    let mut owner_ids: HashSet<ObjectId> = HashSet::new();
+
+    for (agent_id, entry) in snapshot {
+        let Some(facts) = by_agent.get(&agent_id) else {
+            // Authoritative absence from `WHERE id = ANY($1::text[])` (hard-deleted / reaped).
+            state
+                .core
+                .control_cache
+                .agent_admission
+                .put_direct(agent_id, None);
+            state
+                .core
+                .control_cache
+                .invalidate_agent_row(entry.tenant_id, agent_id);
+            entry.revoke.notify_one();
+            continue;
+        };
+        let refused = facts.tenant_id != entry.tenant_id
+            || auth_agent::refusal_reason_parts(facts.deleted_at.is_some(), facts.status).is_some()
+            || auth_agent::generation_refusal(
+                entry.presented_generation,
+                facts.token_gen,
+                state.settings.rc.token_generation_check,
+            )
+            .is_some();
+        if refused {
+            state
+                .core
+                .control_cache
+                .invalidate_agent_row(entry.tenant_id, agent_id);
+            entry.revoke.notify_one();
+            continue;
+        }
+        // Keep tracked owner current if device ownership was reassigned.
+        if facts.owner_user_id != entry.owner_user_id
+            && let Some(mut slot) = state.live_agent_admissions.get_mut(&agent_id)
+            && slot.conn_id == entry.conn_id
+        {
+            slot.owner_user_id = facts.owner_user_id;
+        }
+        owner_ids.insert(facts.owner_user_id);
+        survivors.push((agent_id, facts.owner_user_id, entry));
+    }
+
+    if !state.settings.auth.account_approval.enabled || survivors.is_empty() {
+        return;
+    }
+
+    let owner_vec: Vec<ObjectId> = owner_ids.into_iter().collect();
+    let user_rows = match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        sqlx::query(
+            "SELECT id, account_approval, deleted_at \
+             FROM users \
+             WHERE id = ANY($1::text[])",
+        )
+        .bind(&owner_vec)
+        .fetch_all(state.core.db.pool()),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => {
+            tracing::warn!(owners = owner_vec.len(), %e, "batched user admission reconciler lookup failed; retaining active sockets");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(owners = owner_vec.len(), "batched user admission reconciler timed out; retaining active sockets");
+            return;
+        }
+    };
+
+    let mut by_user: HashMap<ObjectId, meshharbor_services::dao::user::UserAdmissionFacts> =
+        HashMap::with_capacity(user_rows.len());
+    for row in user_rows {
+        let Ok(id) = row.try_get::<ObjectId, _>("id") else {
+            continue;
+        };
+        let approval_json: serde_json::Value = row
+            .try_get("account_approval")
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let account_approval =
+            serde_json::from_value(approval_json).unwrap_or_default();
+        let deleted_at: Option<meshharbor_id::DbDateTime> =
+            row.try_get("deleted_at").unwrap_or(None);
+        let facts = meshharbor_services::dao::user::UserAdmissionFacts {
+            id,
+            account_approval,
+            deleted_at,
+        };
+        state
+            .core
+            .control_cache
+            .user_admission
+            .put_direct(id, facts.clone());
+        by_user.insert(id, facts);
+    }
+
+    for (_agent_id, owner_uid, entry) in survivors {
+        let authorized = match by_user.get(&owner_uid) {
+            Some(uf) => meshharbor_core::admission::require_user_facts(
+                &state.core,
+                uf.id,
+                uf.account_approval.state,
+                uf.deleted_at.is_some(),
+                uf.account_approval.revision,
+                None,
+            )
+            .is_ok(),
+            // Authoritative absence: owner row gone.
+            None => false,
+        };
+        if !authorized {
+            entry.revoke.notify_one();
         }
     }
 }
 
 /// Snapshot online `(agent_id, token)` entries out of `agent_presence_tokens`
-/// BEFORE running the async Redis refresh loop, so no `DashMap` shard read
-/// guard is ever held across an `.await` point.
+/// BEFORE running the pipelined async Redis refresh loop, so no `DashMap`
+/// shard read guard is ever held across an `.await` point.
 async fn refresh_agent_presence_tokens<O, F, Fut>(
     tokens: &DashMap<ObjectId, String>,
     is_online: O,
@@ -1121,14 +1732,21 @@ async fn refresh_agent_presence_tokens<O, F, Fut>(
     F: FnMut(ObjectId, String) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    use futures::StreamExt;
+
     let snapshot: Vec<(ObjectId, String)> = tokens
         .iter()
         .filter(|entry| is_online(*entry.key()))
         .map(|entry| (*entry.key(), entry.value().clone()))
         .collect();
-    for (agent_id, token) in snapshot {
-        refresh(agent_id, token).await;
-    }
+    futures::stream::iter(
+        snapshot
+            .into_iter()
+            .map(|(agent_id, token)| refresh(agent_id, token)),
+    )
+    .buffer_unordered(32)
+    .collect::<Vec<()>>()
+    .await;
 }
 
 #[cfg(test)]

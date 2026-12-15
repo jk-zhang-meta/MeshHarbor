@@ -4,7 +4,7 @@
 //! This is metadata only; each returned path must be reauthorized before use.
 
 use super::path_graph::EdgeGraph;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::business_authority::BusinessZone;
 use meshharbor_remote_control::signaling::{OrgRelayDiscoveryCursorWire, RelayPathWire};
 use std::collections::{HashMap, HashSet};

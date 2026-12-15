@@ -3,10 +3,10 @@
 //! Per-session state machine.
 //!
 //! Each `RemoteSession` has a lightweight in-memory state object held by the
-//! `Hub` while the session is non-terminal. The MongoDB `RemoteSession`
-//! document is the durable record; this struct is the live cache.
+//! `Hub` while the session is non-terminal. The PostgreSQL `RemoteSession`
+//! row is the durable record; this struct is the live cache.
 
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{DbDateTime as DateTime, ObjectId, now_ms_truncated};
 use std::collections::HashMap;
 use tokio::sync::mpsc;
 
@@ -423,7 +423,7 @@ impl LiveSession {
             shared_lease_epoch: None,
             shared_files_account: None,
             phase: SessionPhase::Pending,
-            created_at: DateTime::now(),
+            created_at: now_ms_truncated(),
             started_at: None,
             stats: SessionStats::default(),
             consent_slot: Some(slot),
@@ -512,7 +512,7 @@ impl LiveSession {
         }
         self.phase = to;
         if to == SessionPhase::Active {
-            self.started_at = Some(DateTime::now());
+            self.started_at = Some(now_ms_truncated());
         }
         Ok(())
     }
@@ -1102,7 +1102,7 @@ fn phase_name(p: SessionPhase) -> &'static str {
     }
 }
 
-/// Why a session ended (used by the Hub to write final Mongo state).
+/// Why a session ended (used by the Hub to write final persisted state).
 #[derive(Debug, Clone)]
 pub struct CloseRecord {
     pub session_id: ObjectId,

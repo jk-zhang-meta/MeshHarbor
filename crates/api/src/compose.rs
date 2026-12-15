@@ -37,6 +37,7 @@ use meshharbor_config::Settings;
 use meshharbor_core::{
     Core, IndexSet, Job, Module, Role, WsCtx, WsHandler, WsHandlerSpec, graph, job::Cadence,
 };
+use meshharbor_id::ObjectId;
 use tracing::{error, info, warn};
 
 /// The module ids whose crates exist — the switches that are effective.
@@ -246,7 +247,7 @@ impl Modules {
     #[allow(unused_variables)]
     pub fn register_controller(
         &self,
-        user_id: bson::oid::ObjectId,
+        user_id: ObjectId,
         sender: meshharbor_core::ws::storage::WsSender,
     ) -> Option<ControllerRegistration> {
         #[cfg(feature = "fleet")]
@@ -264,7 +265,7 @@ impl Modules {
     #[allow(unused_variables)]
     pub fn unregister_controller(
         &self,
-        user_id: bson::oid::ObjectId,
+        user_id: ObjectId,
         rc: Option<&ControllerRegistration>,
     ) {
         #[cfg(feature = "fleet")]
@@ -290,11 +291,11 @@ impl Modules {
             && let Some(tid) = ctrl
                 .get("tenant_id")
                 .and_then(|v| v.as_str())
-                .and_then(|s| bson::oid::ObjectId::parse_str(s).ok())
+                .and_then(|s| ObjectId::parse_str(s).ok())
             && let Some(ssid) = ctrl
                 .get("shared_session_id")
                 .and_then(|v| v.as_str())
-                .and_then(|s| bson::oid::ObjectId::parse_str(s).ok())
+                .and_then(|s| ObjectId::parse_str(s).ok())
         {
             meshharbor_mod_network::shared_ssh::admin_terminate(network, tid, ssid);
         }
@@ -486,9 +487,17 @@ impl Modules {
         }
     }
 
-    /// Orderly stop of every mounted module, in REVERSE composition order
-    /// (a module stops before the ones it depends on).
+    /// Orderly stop of every mounted module (`P1-11`):
+    /// 1. Cancel local agent sockets FIRST and run conditional offline/presence
+    ///    cleanup so socket producers stop emitting telemetry & watermarks.
+    /// 2. Stop network (releases cluster directory records + flushes buffered
+    ///    overlay watermarks, denial audits, and DERP bytes) and remote.
+    /// 3. Perform final drain/flush of all fleet telemetry & heartbeat buffers.
     pub async fn shutdown(&self) {
+        #[cfg(feature = "fleet")]
+        if let Some(fleet) = &self.fleet {
+            fleet.cancel_and_offline_agents().await;
+        }
         #[cfg(feature = "network")]
         if let Some(network) = &self.network {
             network.shutdown().await;
@@ -499,7 +508,7 @@ impl Modules {
         }
         #[cfg(feature = "fleet")]
         if let Some(fleet) = &self.fleet {
-            fleet.shutdown().await;
+            fleet.flush_all_buffers().await;
         }
     }
 
@@ -516,7 +525,7 @@ impl Modules {
     #[allow(clippy::too_many_arguments, unused_variables)]
     pub async fn remote_controller_frame(
         &self,
-        user_id: bson::oid::ObjectId,
+        user_id: ObjectId,
         controller_name: &str,
         controller_tx: &meshharbor_remote_control::session::ClientTx,
         text: &str,

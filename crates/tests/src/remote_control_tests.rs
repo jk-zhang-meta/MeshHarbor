@@ -317,7 +317,8 @@ async fn delete_agent_removes_from_list() {
 /// not land on a tombstone".
 #[tokio::test]
 async fn a_removed_device_is_a_404_on_every_per_device_route() {
-    use bson::{Bson, doc, oid::ObjectId};
+    use chrono::{DateTime, Utc};
+    use meshharbor_id::ObjectId;
     use reqwest::Method;
 
     let app = TestApp::spawn().await;
@@ -327,7 +328,6 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
     let base = format!("/api/tenant/{}/agent/{}", seeded.tenant_id, agent_id);
     let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
     let aid = ObjectId::parse_str(&agent_id).unwrap();
-    let agents = app.db.collection::<bson::Document>("agents");
 
     // Every per-device route this locks, with a body each accepts: the
     // writes (settings, the three policies, the config intent, the update
@@ -430,15 +430,14 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
     assert_eq!(body["deleted"], true);
 
     // The row is a TOMBSTONE, not gone — the case the bug lived in.
-    let row = agents
-        .find_one(doc! { "_id": aid })
-        .await
-        .unwrap()
-        .expect("a permanent device tombstones in place");
-    let removed_at = match row.get("deleted_at") {
-        Some(Bson::DateTime(at)) => *at,
-        other => panic!("tombstone must carry a removal time, got {other:?}"),
-    };
+    let (deleted_at,): (Option<DateTime<Utc>>,) =
+        sqlx::query_as("SELECT deleted_at FROM agents WHERE id = $1")
+            .bind(aid)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
+            .expect("a permanent device tombstones in place");
+    let removed_at = deleted_at.expect("tombstone must carry a removal time");
 
     // GET: 404, exactly like a bogus id.
     let resp = app.auth_get(&base, &admin).send().await.unwrap();
@@ -455,10 +454,14 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
     }
 
     // …and none of those writes reached the tombstone.
-    let row = agents.find_one(doc! { "_id": aid }).await.unwrap().unwrap();
+    let tags: Vec<String> = sqlx::query_scalar("SELECT tags FROM agents WHERE id = $1")
+        .bind(aid)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
     assert_eq!(
-        row.get_array("tags").unwrap(),
-        &vec![Bson::String("before".into())],
+        tags,
+        vec!["before".to_string()],
         "the settings write must not land on the tombstone"
     );
 
@@ -476,12 +479,14 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
     );
     // The removal time is written once: a repeat tombstoning is a no-op.
     assert!(!fleet.agents.soft_delete(tid, aid).await.unwrap());
-    let row = agents.find_one(doc! { "_id": aid }).await.unwrap().unwrap();
-    assert_eq!(row.get_datetime("deleted_at").unwrap(), &removed_at);
-    assert_eq!(
-        row.get_array("tags").unwrap(),
-        &vec![Bson::String("before".into())]
-    );
+    let (deleted_at, tags): (Option<DateTime<Utc>>, Vec<String>) =
+        sqlx::query_as("SELECT deleted_at, tags FROM agents WHERE id = $1")
+            .bind(aid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(deleted_at.unwrap(), removed_at);
+    assert_eq!(tags, vec!["before".to_string()]);
 
     // A repeat DELETE is a 404 — the same answer the listing gives, and the
     // one that leaves the state alone (re-finding the tombstone would re-run
@@ -509,7 +514,7 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
 /// every per-device route at once. Locked so a later "tidy" cannot do that.
 #[tokio::test]
 async fn a_live_device_whose_deleted_at_field_is_absent_is_still_live() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::ObjectId;
 
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("rcabsent").await;
@@ -518,9 +523,9 @@ async fn a_live_device_whose_deleted_at_field_is_absent_is_still_live() {
     let aid = ObjectId::parse_str(&agent_id).unwrap();
     let base = format!("/api/tenant/{}/agent/{}", seeded.tenant_id, agent_id);
 
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(doc! { "_id": aid }, doc! { "$unset": { "deleted_at": "" } })
+    sqlx::query("UPDATE agents SET deleted_at = NULL WHERE id = $1")
+        .bind(aid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -1103,9 +1108,9 @@ fn urlencode(s: &str) -> String {
 /// exactly the prod message in the 500 body.
 #[tokio::test]
 async fn session_audit_reads_back_rows_the_audit_sink_wrote() {
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use meshharbor_remote_control::audit::AuditSink;
-    use meshharbor_remote_control::models::{AuditKind, EndReason, RemoteAuditEvent};
+    use meshharbor_remote_control::models::{AuditKind, EndReason};
     use meshharbor_remote_control::permissions::Permissions;
 
     let app = TestApp::spawn().await;
@@ -1162,29 +1167,52 @@ async fn session_audit_reads_back_rows_the_audit_sink_wrote() {
     drop(sink);
     flusher.await.expect("audit flusher");
 
-    // Pin what is actually on disk: the driver's typed insert stores the
-    // bits (every `remote_audit` row in prod holds an Int32), while the
-    // `to_document` projection stores the names. Both must read, forever.
-    let audit_raw = app
-        .db
-        .collection::<bson::Document>(RemoteAuditEvent::COLLECTION)
-        .find_one(bson::doc! { "session_id": sid, "event.kind": "session_requested" })
-        .await
-        .unwrap()
-        .expect("audit row present");
-    let stored = audit_raw.get_document("event").unwrap().get("permissions");
-    assert_eq!(stored, Some(&bson::Bson::Int32(7)), "audit rows hold bits");
-    let session_raw = app
-        .db
-        .collection::<bson::Document>("remote_sessions")
-        .find_one(bson::doc! { "_id": sid })
-        .await
-        .unwrap()
-        .expect("session row projected");
+    // Pin what is actually on disk: PostgreSQL JSONB writes name-shaped
+    // permissions, and historical migrated rows may still hold integer bits.
+    // Verify what AuditSink wrote, then rewrite `session_requested` to raw
+    // integer bits (7) so the production reader proves both shapes read back.
+    let audit_event: Value = sqlx::query_scalar(
+        "SELECT event FROM remote_audit WHERE session_id = $1 AND event->>'kind' = 'session_requested' LIMIT 1",
+    )
+    .bind(sid)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .expect("audit row present");
     assert_eq!(
-        session_raw.get_str("permissions").ok(),
+        audit_event.get("permissions"),
+        Some(&json!("VIEW | INPUT | CLIPBOARD")),
+        "PostgreSQL JSONB audit sink writes human-readable names"
+    );
+    sqlx::query(
+        "UPDATE remote_audit \
+         SET event = jsonb_set(event, '{permissions}', '7'::jsonb, true) \
+         WHERE session_id = $1 AND event->>'kind' = 'session_requested'",
+    )
+    .bind(sid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+    let stored: Value = sqlx::query_scalar(
+        "SELECT event->'permissions' FROM remote_audit \
+         WHERE session_id = $1 AND event->>'kind' = 'session_requested' LIMIT 1",
+    )
+    .bind(sid)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(stored, json!(7), "migrated audit rows may hold integer bits");
+    let session_perms: Value =
+        sqlx::query_scalar("SELECT permissions FROM remote_sessions WHERE id = $1")
+            .bind(sid)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
+            .expect("session row projected");
+    assert_eq!(
+        session_perms.as_str(),
         Some("VIEW"),
-        "session rows hold names (the PermissionsChanged $set landed)"
+        "session rows hold names (the PermissionsChanged projection landed)"
     );
 
     // The production reader.
@@ -1241,7 +1269,7 @@ async fn session_audit_reads_back_rows_the_audit_sink_wrote() {
 /// This does not enable the production child capability or attest delegation.
 #[tokio::test]
 async fn file_child_local_controller_source_requires_http_authentication_and_actual_pdp() {
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use meshharbor_remote_control::{
         models::{EndReason, OsKind},
         permissions::Permissions,
@@ -1412,7 +1440,7 @@ async fn file_child_local_controller_source_requires_http_authentication_and_act
 /// revision revocation over the real controller WebSocket + MongoDB PDP.
 #[tokio::test]
 async fn file_child_upload_direction_default_off_opt_in_kill_switch_and_revocation_contract() {
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use meshharbor_remote_control::{
         models::{EndReason, OsKind},
         permissions::Permissions,
@@ -1714,13 +1742,10 @@ async fn file_child_upload_direction_default_off_opt_in_kill_switch_and_revocati
     assert_eq!(dl_still_ok["transfer_id"], "dl-unaffected");
     hub.set_file_child_direction_disabled(FileChildDirection::Upload, false);
 
-    // 4. Policy revision bump in MongoDB triggers `rc:file.child.revoke` within <= 5s.
-    app.db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            bson::doc! { "_id": tenant },
-            bson::doc! { "$inc": { "security_rev": 1_i64 } },
-        )
+    // 4. Policy revision bump in PostgreSQL triggers `rc:file.child.revoke` within <= 5s.
+    sqlx::query("UPDATE tenants SET security_rev = COALESCE(security_rev, 0) + 1 WHERE id = $1")
+        .bind(tenant)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let revoke_frame = frame_of_type(&mut owner_socket, "rc:file.child.revoke").await;

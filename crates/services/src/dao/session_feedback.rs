@@ -1,26 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 //! FR-102 P9b — `session_feedback`: a person's rating of one remote session
-//! (spec §3f, D10), the `remote` module's collection.
+//! (spec §3f, D10), the `remote` module's table.
 //!
 //! One row per session **per person** — the unique index on
 //! `(session_id, user_id)` is the arbiter, so two posts by one person for one
 //! session (a double click, two tabs) store one and answer the other
 //! `AlreadyRated`, while the controller and each watcher of a session rate it
 //! once each: a rating is one person's experience. Rows carry a thumb, reason
-//! codes and ids, never text. They expire after 25 months (the module's TTL
-//! on `ts`) and go with the user ([`SessionFeedbackDao::purge_user`] is the
-//! one call an account deletion makes for them; no account hard-delete path
-//! exists today, so the TTL is what bounds them for now).
+//! codes and ids, never text. They expire after 25 months (the retention
+//! sweeper on `ts`) and go with the user ([`SessionFeedbackDao::purge_user`]
+//! is the one call an account deletion makes for them; no account hard-delete
+//! path exists today, so retention is what bounds them for now).
 
-use bson::{doc, oid::ObjectId};
-use meshharbor_remote_control::models::SessionFeedback;
-use mongodb::Database;
+use meshharbor_db::{
+    Database,
+    sqlx::{self, Row, postgres::PgRow},
+};
+use meshharbor_id::ObjectId;
+use meshharbor_remote_control::models::{FeedbackRating, SessionFeedback};
 
-use super::base::{BaseDao, DaoError, DaoResult, duplicate_key_is_on};
+use super::base::{DaoError, DaoResult, map_pg_err};
+
+fn row_to_feedback(row: PgRow) -> DaoResult<SessionFeedback> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let rating_raw: String = row.try_get("rating").map_err(map_pg_err)?;
+    let rating = FeedbackRating::parse(&rating_raw)
+        .ok_or_else(|| DaoError::InvalidInput(format!("unknown feedback rating: {rating_raw}")))?;
+
+    Ok(SessionFeedback {
+        id: Some(id),
+        session_id: row.try_get("session_id").map_err(map_pg_err)?,
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        agent_id: row.try_get("agent_id").map_err(map_pg_err)?,
+        rating,
+        reasons: row.try_get("reasons").map_err(map_pg_err)?,
+        ts: row.try_get("ts").map_err(map_pg_err)?,
+    })
+}
 
 pub struct SessionFeedbackDao {
-    pub base: BaseDao<SessionFeedback>,
+    db: Database,
 }
 
 /// What [`SessionFeedbackDao::record`] did.
@@ -33,24 +54,41 @@ pub enum Recorded {
 
 impl SessionFeedbackDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, SessionFeedback::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
-    /// Insert one rating. A duplicate on `(session_id, user_id)` — the
-    /// dup-key document names both — is `AlreadyRated`; a duplicate on
+    /// Insert one rating. A duplicate on `(session_id, user_id)` —
+    /// `uq_session_feedback_session_user` — is `AlreadyRated`; a duplicate on
     /// anything else is the error it is.
     pub async fn record(&self, feedback: &SessionFeedback) -> DaoResult<Recorded> {
-        match self.base.insert_one(feedback).await {
-            Ok(id) => Ok(Recorded::Stored(id)),
-            Err(DaoError::DuplicateKey(msg))
-                if duplicate_key_is_on(&msg, "session_id")
-                    && duplicate_key_is_on(&msg, "user_id") =>
+        let id = feedback.id.unwrap_or_else(ObjectId::new);
+        let res = sqlx::query(
+            "INSERT INTO session_feedback ( \
+                id, session_id, tenant_id, user_id, agent_id, rating, reasons, ts \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(feedback.session_id)
+        .bind(feedback.tenant_id)
+        .bind(feedback.user_id)
+        .bind(feedback.agent_id)
+        .bind(feedback.rating.as_str())
+        .bind(&feedback.reasons)
+        .bind(feedback.ts)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err);
+
+        match res {
+            Ok(_) => Ok(Recorded::Stored(id)),
+            Err(err)
+                if err.is_duplicate_key_on("uq_session_feedback_session_user")
+                    || (err.is_duplicate_key_on("session_id")
+                        && err.is_duplicate_key_on("user_id")) =>
             {
                 Ok(Recorded::AlreadyRated)
             }
-            Err(e) => Err(e),
+            Err(err) => Err(err),
         }
     }
 
@@ -60,20 +98,36 @@ impl SessionFeedbackDao {
         session_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<Option<SessionFeedback>> {
-        self.base
-            .find_one(doc! { "session_id": session_id, "user_id": user_id })
-            .await
+        let row = sqlx::query(
+            "SELECT id, session_id, tenant_id, user_id, agent_id, rating, reasons, ts \
+             FROM session_feedback \
+             WHERE session_id = $1 AND user_id = $2",
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        row.map(row_to_feedback).transpose()
     }
 
     /// Everything one person ever answered, removed — spec principle 7: rows
     /// never outlive their owner. Idempotent.
     pub async fn purge_user(&self, user_id: ObjectId) -> DaoResult<u64> {
-        self.base.hard_delete(doc! { "user_id": user_id }).await
+        let res = sqlx::query("DELETE FROM session_feedback WHERE user_id = $1")
+            .bind(user_id)
+            .execute(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        Ok(res.rows_affected())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use meshharbor_id::{ObjectId, now_ms_truncated};
     use meshharbor_remote_control::models::{
         FEEDBACK_REASONS, FeedbackRating, SessionFeedback, SessionFeedbackRequest,
     };
@@ -131,18 +185,18 @@ mod tests {
     fn a_row_round_trips() {
         let row = SessionFeedback {
             id: None,
-            session_id: bson::oid::ObjectId::new(),
-            tenant_id: bson::oid::ObjectId::new(),
-            user_id: bson::oid::ObjectId::new(),
-            agent_id: bson::oid::ObjectId::new(),
+            session_id: ObjectId::new(),
+            tenant_id: ObjectId::new(),
+            user_id: ObjectId::new(),
+            agent_id: ObjectId::new(),
             rating: FeedbackRating::Down,
             reasons: vec!["lag".into()],
-            ts: bson::DateTime::now(),
+            ts: now_ms_truncated(),
         };
-        let doc = bson::to_document(&row).unwrap();
-        assert_eq!(doc.get_str("rating").unwrap(), "down");
-        assert!(doc.get("_id").is_none());
-        let back: SessionFeedback = bson::from_document(doc).unwrap();
+        let val = serde_json::to_value(&row).unwrap();
+        assert_eq!(val["rating"].as_str().unwrap(), "down");
+        assert!(val.get("_id").is_none());
+        let back: SessionFeedback = serde_json::from_value(val).unwrap();
         assert_eq!(back, row);
         assert_eq!(SessionFeedback::MIN_SESSION_SECS, 30);
         assert_eq!(SessionFeedback::TTL_SECONDS, 25 * 30 * 86_400);

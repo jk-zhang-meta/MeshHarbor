@@ -6,8 +6,26 @@ use meshharbor_db::{connect, indexes::ensure_indexes};
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let worker_threads = std::env::var("MESHHARBOR_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(default_workers);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(64)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(worker_threads))
+}
+
+async fn async_main(worker_threads: usize) -> anyhow::Result<()> {
     // Load .env file (silently ignore if missing)
     dotenvy::dotenv().ok();
 
@@ -47,16 +65,16 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 concat!(
                     "warn",
-                    ",meshharbor_api=debug",
-                    ",meshharbor_services=debug",
-                    ",meshharbor_db=debug",
-                    ",meshharbor_core=debug",
-                    ",meshharbor_mod_fleet=debug",
-                    ",meshharbor_mod_network=debug",
-                    ",meshharbor_mod_remote=debug",
-                    ",meshharbor_remote_control=debug",
-                    ",tunnel_core=debug",
-                    ",tower_http=debug",
+                    ",meshharbor_api=info",
+                    ",meshharbor_services=info",
+                    ",meshharbor_db=info",
+                    ",meshharbor_core=info",
+                    ",meshharbor_mod_fleet=info",
+                    ",meshharbor_mod_network=info",
+                    ",meshharbor_mod_remote=info",
+                    ",meshharbor_remote_control=info",
+                    ",tunnel_core=info",
+                    ",tower_http=info",
                 )
                 .into()
             }),
@@ -181,8 +199,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     info!(
-        "Starting MeshHarbor2 API on {}:{}",
-        settings.app.host, settings.app.port
+        host = %settings.app.host,
+        port = settings.app.port,
+        worker_threads,
+        "Starting MeshHarbor2 API"
     );
     info!(
         turn_url = ?settings.turn.url,
@@ -190,48 +210,51 @@ async fn main() -> anyhow::Result<()> {
         "TURN config"
     );
 
-    // Connect to MongoDB
+    // Connect to PostgreSQL 17, apply idempotent schema migrations, and verify indexes.
     let db = connect(&settings).await?;
-
-    // Ensure indexes
+    db.run_migrations().await?;
     ensure_indexes(&db, settings.overlay.multi_block_enabled).await?;
 
-    // Build app state (async: spawns mediasoup workers)
+    // Spawn the centralized advisory-locked batched TTL retention sweeper (60s, 5k rows/table).
+    let _retention_sweeper = meshharbor_db::retention::spawn_retention_sweeper(db.clone(), 60, 5_000);
+
+    // Build app state (async: spawns module subsystems)
     let app_state = AppState::new(db.clone(), settings.clone()).await?;
     // FR-69 — the module crates' index sets, after the core plan above. The
     // `[modules]` switches decide which crates initialised; a switched-off
     // module contributes nothing here either.
     meshharbor_db::indexes::apply_index_sets(&db, &app_state.modules.index_sets()).await?;
 
-    // S6 — leader-gate the startup maintenance below. With two pods, a
-    // restarting pod must NOT reset `in_progress` calls that are live on
-    // the OTHER pod's mediasoup. A short Mongo lease elects exactly one
-    // maintenance runner per window: the filtered upsert succeeds for one
-    // pod (fresh insert, or expired-lease takeover) and fails with a
-    // duplicate-key / zero-match for everyone else. A skipped reset is
-    // healed by the media:join get-or-create belt in ws/handler.rs.
+    // S6 — leader-gate the startup maintenance below. With two pods, an
+    // atomic PostgreSQL lease in `locks` elects exactly one maintenance runner
+    // per window: only a fresh insert or an expired-lease takeover returns a row.
     let startup_leader = {
-        let locks = db.collection::<bson::Document>("locks");
-        let now = bson::DateTime::now();
-        let lease_until = bson::DateTime::from_millis(now.timestamp_millis() + 120_000);
-        match locks
-            .update_one(
-                bson::doc! { "_id": "startup_maintenance", "expires_at": { "$lt": now } },
-                bson::doc! { "$set": { "expires_at": lease_until } },
-            )
-            .upsert(true)
-            .await
+        let now = meshharbor_id::now_ms_truncated();
+        let lease_until = meshharbor_id::from_millis(now.timestamp_millis() + 120_000);
+        match sqlx::query_scalar::<_, String>(
+            "INSERT INTO locks (id, expires_at) \
+             VALUES ($1, $2) \
+             ON CONFLICT (id) DO UPDATE \
+             SET expires_at = EXCLUDED.expires_at \
+             WHERE locks.expires_at < $3 \
+             RETURNING id",
+        )
+        .bind("startup_maintenance")
+        .bind(lease_until)
+        .bind(now)
+        .fetch_optional(db.pool())
+        .await
         {
-            Ok(r) => r.modified_count > 0 || r.upserted_id.is_some(),
-            // Concurrent upsert loser (E11000 on _id) or Mongo hiccup —
-            // either way, someone else owns maintenance this window.
-            Err(_) => false,
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => {
+                warn!(error = %e, "startup maintenance lease query failed; skipping leader tasks");
+                false
+            }
         }
     };
     if !startup_leader {
-        info!(
-            "Startup maintenance lease held elsewhere — skipping stale-call reset + thread migration"
-        );
+        info!("Startup maintenance lease held elsewhere — skipping leader startup jobs");
     }
 
     // FR-69 P4 — the modules' startup jobs under the same lease: the
@@ -293,58 +316,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Fix thread metadata for existing thread roots with null metadata
-    // (bug: MongoDB $inc fails on null subdocuments, so reply_count was never set)
-    if startup_leader {
-        let msgs_coll = db.collection::<bson::Document>("messages");
-        // Count replies per thread parent and rebuild metadata
-        use futures::TryStreamExt;
-        let pipeline = vec![
-            bson::doc! { "$match": { "thread_id": { "$ne": null } } },
-            bson::doc! { "$group": {
-                "_id": "$thread_id",
-                "reply_count": { "$sum": 1 },
-                "last_reply_at": { "$max": "$created_at" },
-                "last_reply_user_id": { "$last": "$author_id" },
-                "participant_ids": { "$addToSet": "$author_id" },
-            }},
-        ];
-        if let Ok(mut cursor) = msgs_coll.aggregate(pipeline).await {
-            let mut fixed = 0u64;
-            while let Ok(Some(doc)) = cursor.try_next().await {
-                if let (Some(parent_id), Some(count)) = (
-                    doc.get_object_id("_id").ok(),
-                    doc.get_i32("reply_count").ok(),
-                ) {
-                    let update = bson::doc! {
-                        "$set": {
-                            "is_thread_root": true,
-                            "thread_metadata": {
-                                "reply_count": count,
-                                "last_reply_at": doc.get("last_reply_at"),
-                                "last_reply_user_id": doc.get("last_reply_user_id"),
-                                "participant_ids": doc.get("participant_ids"),
-                            },
-                        },
-                    };
-                    if msgs_coll
-                        .update_one(bson::doc! { "_id": parent_id }, update)
-                        .await
-                        .is_ok()
-                    {
-                        fixed += 1;
-                    }
-                }
-            }
-            if fixed > 0 {
-                info!(
-                    "Rebuilt thread metadata for {} thread parent messages",
-                    fixed
-                );
-            }
-        }
-    }
-
     // One-off migration: a pre-S0 pod wrote uploads to the (ephemeral) local
     // dir; when the S3 backend is enabled, sweep whatever survived up to S3
     // so those file records resolve again. No-op on the local backend.
@@ -381,8 +352,16 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
-        info!("shutdown signal received — running presence cleanup");
-        state::shutdown_cleanup(&shutdown_state).await;
+        info!("shutdown signal received — cancelling agent sockets and draining buffers");
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state::shutdown_cleanup(&shutdown_state),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("shutdown cleanup exceeded 5 s deadline; proceeding to drain");
+        }
         let _ = cleanup_done_tx.send(());
     });
     tokio::select! {

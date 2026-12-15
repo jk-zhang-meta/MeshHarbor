@@ -30,12 +30,18 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{DateTime, oid::ObjectId};
-use meshharbor_remote_control::models::{OverlayAclMode, OverlayPolicy};
+use dashmap::{DashMap, DashSet};
+use meshharbor_core::control_cache::SingleFlightCache;
+use meshharbor_id::{ObjectId, now_ms_truncated};
+type DateTime = chrono::DateTime<chrono::Utc>;
+#[cfg(test)]
+use meshharbor_id::DateTimeExt;
+use meshharbor_remote_control::models::{OverlayAclMode, OverlayNetwork, OverlayPolicy};
 use meshharbor_remote_control::{
     models::{AgentStatus, NodeRef, OverlayNode, PeerRelayMode},
     signaling::{
@@ -46,7 +52,10 @@ use meshharbor_remote_control::{
     worker_pick::pick_worker_fnv1a,
 };
 use meshharbor_services::dao::base::DaoError;
-use meshharbor_services::dao::overlay_node::NewOverlayNode;
+use meshharbor_services::dao::overlay_node::{
+    AppliedWatermarkUpdate, KEY_PRE_EXPIRY_ROTATE_HORIZON_SECS, NewOverlayNode,
+};
+use sqlx::Row;
 use tokio::net::lookup_host;
 use tracing::{debug, warn};
 use tunnel_core::policy::{
@@ -57,6 +66,630 @@ use meshharbor_core::turn::build_turn_config;
 
 use crate::NetworkState;
 use crate::business_isolation::{self, Zones};
+
+/// WS-1: Instance-owned, per-key epoch-fenced overlay caches and coordination
+/// state held on [`NetworkState`]. Eliminates all process-global cache-gen
+/// nukes (`CURRENT_NODE_CACHE_GEN`, `OVERLAY_SOURCE_CACHE_GEN`,
+/// `AGENT_FRESH_CACHE_GEN`) so one node's mutation never invalidates unrelated
+/// nodes and parallel tests never cross-contaminate.
+pub struct OverlayCaches {
+    /// Per-key cached `(tenant_id, machine_id)` per `NodeIdentity`.
+    pub node_identity: SingleFlightCache<NodeIdentity, (ObjectId, String)>,
+    /// Per-key cached live `OverlayNode` per `(tenant_id, machine_id)`.
+    pub current_node: SingleFlightCache<(ObjectId, String), OverlayNode>,
+    /// Per-key cached live `OverlayNode` per `node_id`.
+    pub node_by_id: SingleFlightCache<ObjectId, OverlayNode>,
+    /// Per-key cached `OverlaySource` per `(tenant_id, is_agent, backing_id)`.
+    pub overlay_source: SingleFlightCache<(ObjectId, bool, ObjectId), OverlaySource>,
+    /// Per-key cached agent heartbeat freshness per `agent_id`.
+    pub agent_fresh: SingleFlightCache<ObjectId, bool>,
+    /// Per-key cached `AclCtx` per `(tenant_id, PolicyLoad)`.
+    pub acl: SingleFlightCache<(ObjectId, PolicyLoad), AclCtx>,
+    /// Last known-good ACL per tenant (fail-preserving on transient DB blips).
+    pub last_good_acl: DashMap<ObjectId, AclCtx>,
+    /// Per-key cached `TenantZoneSnapshot` per `tenant_id`.
+    pub zone_snapshot: SingleFlightCache<ObjectId, Arc<crate::network_zones::TenantZoneSnapshot>>,
+    /// Per-key cached `true` when tenant has 0 overlay services (WS-2d).
+    pub tenant_services_empty: SingleFlightCache<ObjectId, bool>,
+    /// Latest observed `auth_revision` per tenant for 0-DB refan loop checks (WS-2b).
+    pub tenant_auth_rev: DashMap<ObjectId, Arc<AtomicU64>>,
+    /// Coalesced per-tenant repair refan guard on supersede (WS-2b P0.15).
+    pub repair_refan_inflight: DashSet<ObjectId>,
+    /// Active access-barrier revision per `node_id` (WS-5 / WS-2e).
+    pub active_access_barriers: DashMap<ObjectId, u64>,
+    /// Event-driven waiters for `wait_access_applied` (WS-2e P0.14).
+    pub access_barrier_waiters: DashMap<ObjectId, Arc<tokio::sync::Notify>>,
+    /// Coalesced pure-watermark ACK queue (`node_id -> (epoch, auth_revision)`, WS-5).
+    pub pending_watermarks: DashMap<ObjectId, (u64, u64)>,
+    /// WS-3: Per-agent token bucket (`10/s`, burst `20`) on `handle_overlay_relay_request`.
+    pub relay_req_agent_buckets: DashMap<ObjectId, Mutex<(f64, Instant)>>,
+    /// WS-3: Per-denied `(self_id, peer_id)` pair cooldown (`1 req / 5s`).
+    pub relay_req_pair_denied: DashMap<(ObjectId, ObjectId), Instant>,
+    /// WS-3 (P0.16): Narrow carrier-policy negative memo keyed by
+    /// `(self_id, peer_id, zone_rev, auth_rev, eligibility_gen, derp_mux_failed)`.
+    pub relay_carrier_neg_memo: DashMap<(ObjectId, ObjectId, u64, u64, u64, bool), Instant>,
+    join_netmap_retry_slots: DashMap<(ObjectId, ObjectId), Arc<JoinNetmapRetrySlot>>,
+    derp_rebuild_slots: DashMap<(ObjectId, ObjectId), Arc<DerpRebuildSlot>>,
+    last_refanned_tenant_auth_rev: DashMap<ObjectId, u64>,
+    last_published_tenant_auth_rev: DashMap<ObjectId, u64>,
+    tenant_refan_locks: DashMap<ObjectId, Arc<tokio::sync::Mutex<()>>>,
+    receiver_retry_inflight: DashSet<ObjectId>,
+}
+
+const RELAY_REQ_RATE_PER_SEC: f64 = 10.0;
+const RELAY_REQ_BURST: f64 = 20.0;
+const RELAY_REQ_DENIED_PAIR_COOLDOWN: Duration = Duration::from_secs(5);
+const RELAY_CARRIER_NEG_MEMO_TTL: Duration = Duration::from_secs(30);
+const MAX_RELAY_MEMO_ENTRIES: usize = 4096;
+
+impl OverlayCaches {
+    /// Construct instance-owned caches with environment-appropriate TTLs:
+    /// 120s in `production` for authoritatively-invalidated node/identity maps
+    /// (`node_identity`, `current_node`, `node_by_id`), 60s for ACL/source/service
+    /// caches (15s for `agent_fresh`, 3s for `zone_snapshot`), or `0ms` in tests
+    /// unless `MESHHARBOR_HOT_CACHE_MS` overrides it.
+    pub fn new(environment: &str) -> Self {
+        let base_hot = meshharbor_core::admission::hot_cache_ttl(environment);
+        if base_hot.is_zero() {
+            return Self::with_ttl(Duration::ZERO);
+        }
+        let has_override = std::env::var("MESHHARBOR_HOT_CACHE_MS").is_ok();
+        let default_ttl = if has_override {
+            base_hot
+        } else {
+            Duration::from_secs(60)
+        };
+        let node_ttl = if has_override {
+            base_hot
+        } else {
+            Duration::from_secs(120)
+        };
+        Self {
+            node_identity: SingleFlightCache::new(node_ttl),
+            current_node: SingleFlightCache::new(node_ttl),
+            node_by_id: SingleFlightCache::new(node_ttl),
+            overlay_source: SingleFlightCache::new(default_ttl),
+            agent_fresh: SingleFlightCache::new(default_ttl.min(Duration::from_secs(15))),
+            acl: SingleFlightCache::new(default_ttl),
+            last_good_acl: DashMap::new(),
+            zone_snapshot: SingleFlightCache::new(base_hot.min(Duration::from_secs(3))),
+            tenant_services_empty: SingleFlightCache::new(default_ttl),
+            tenant_auth_rev: DashMap::new(),
+            repair_refan_inflight: DashSet::new(),
+            active_access_barriers: DashMap::new(),
+            access_barrier_waiters: DashMap::new(),
+            pending_watermarks: DashMap::new(),
+            relay_req_agent_buckets: DashMap::new(),
+            relay_req_pair_denied: DashMap::new(),
+            relay_carrier_neg_memo: DashMap::new(),
+            join_netmap_retry_slots: DashMap::new(),
+            derp_rebuild_slots: DashMap::new(),
+            last_refanned_tenant_auth_rev: DashMap::new(),
+            last_published_tenant_auth_rev: DashMap::new(),
+            tenant_refan_locks: DashMap::new(),
+            receiver_retry_inflight: DashSet::new(),
+        }
+    }
+
+    /// Construct with an explicit uniform TTL (used by unit tests).
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            node_identity: SingleFlightCache::new(ttl),
+            current_node: SingleFlightCache::new(ttl),
+            node_by_id: SingleFlightCache::new(ttl),
+            overlay_source: SingleFlightCache::new(ttl),
+            agent_fresh: SingleFlightCache::new(ttl),
+            acl: SingleFlightCache::new(ttl),
+            last_good_acl: DashMap::new(),
+            zone_snapshot: SingleFlightCache::new(ttl.min(Duration::from_secs(3))),
+            tenant_services_empty: SingleFlightCache::new(ttl),
+            tenant_auth_rev: DashMap::new(),
+            repair_refan_inflight: DashSet::new(),
+            active_access_barriers: DashMap::new(),
+            access_barrier_waiters: DashMap::new(),
+            pending_watermarks: DashMap::new(),
+            relay_req_agent_buckets: DashMap::new(),
+            relay_req_pair_denied: DashMap::new(),
+            relay_carrier_neg_memo: DashMap::new(),
+            join_netmap_retry_slots: DashMap::new(),
+            derp_rebuild_slots: DashMap::new(),
+            last_refanned_tenant_auth_rev: DashMap::new(),
+            last_published_tenant_auth_rev: DashMap::new(),
+            tenant_refan_locks: DashMap::new(),
+            receiver_retry_inflight: DashSet::new(),
+        }
+    }
+
+    pub fn tenant_auth_rev_atomic(&self, tenant_id: ObjectId) -> Arc<AtomicU64> {
+        if let Some(existing) = self.tenant_auth_rev.get(&tenant_id) {
+            return Arc::clone(existing.value());
+        }
+        Arc::clone(
+            self.tenant_auth_rev
+                .entry(tenant_id)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .value(),
+        )
+    }
+
+    pub fn record_tenant_auth_rev(&self, tenant_id: ObjectId, rev: u64) {
+        if rev == 0 {
+            return;
+        }
+        let atom = self.tenant_auth_rev_atomic(tenant_id);
+        atom.fetch_max(rev, Ordering::AcqRel);
+    }
+
+    pub fn cached_tenant_auth_rev(&self, tenant_id: ObjectId) -> u64 {
+        self.tenant_auth_rev
+            .get(&tenant_id)
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub fn notify_access_barrier(&self, node_id: ObjectId) {
+        if let Some(waiter) = self.access_barrier_waiters.get(&node_id) {
+            waiter.notify_waiters();
+        }
+    }
+
+    /// WS-5: Coalesce pure-watermark `(epoch, auth_revision)` updates in RAM
+    /// using lexicographic max on `(auth_revision, epoch)`. Bounded at 16,384
+    /// distinct nodes so an extended DB outage cannot grow memory without bound.
+    pub fn enqueue_watermark(&self, node_id: ObjectId, epoch: u64, auth_revision: u64) {
+        const MAX_PENDING_WATERMARKS: usize = 16_384;
+        if let Some(mut existing) = self.pending_watermarks.get_mut(&node_id) {
+            let (prev_epoch, prev_rev) = *existing;
+            if (auth_revision, epoch) > (prev_rev, prev_epoch) {
+                *existing = (epoch, auth_revision);
+            }
+            return;
+        }
+        if self.pending_watermarks.len() < MAX_PENDING_WATERMARKS {
+            self.pending_watermarks
+                .entry(node_id)
+                .and_modify(|(prev_epoch, prev_rev)| {
+                    if (auth_revision, epoch) > (*prev_rev, *prev_epoch) {
+                        *prev_epoch = epoch;
+                        *prev_rev = auth_revision;
+                    }
+                })
+                .or_insert((epoch, auth_revision));
+        }
+    }
+
+    /// WS-5: Atomically drain all coalesced pure watermarks for one batched PG write.
+    pub fn drain_watermarks(&self) -> Vec<AppliedWatermarkUpdate> {
+        let keys: Vec<ObjectId> = self.pending_watermarks.iter().map(|e| *e.key()).collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for node_id in keys {
+            if let Some((_, (netmap_epoch, auth_revision))) = self.pending_watermarks.remove(&node_id)
+            {
+                out.push(AppliedWatermarkUpdate {
+                    node_id,
+                    netmap_epoch,
+                    auth_revision,
+                });
+            }
+        }
+        out
+    }
+
+    /// WS-3: Per-agent inline token bucket (`10/s`, burst `20`).
+    pub fn check_relay_request_agent_bucket(&self, agent_key: ObjectId, now: Instant) -> bool {
+        if !self.relay_req_agent_buckets.contains_key(&agent_key)
+            && self.relay_req_agent_buckets.len() >= MAX_RELAY_MEMO_ENTRIES
+        {
+            self.relay_req_agent_buckets.retain(|_, m| {
+                m.lock()
+                    .map(|g| now.saturating_duration_since(g.1) < Duration::from_secs(60))
+                    .unwrap_or(false)
+            });
+        }
+        let entry = self
+            .relay_req_agent_buckets
+            .entry(agent_key)
+            .or_insert_with(|| Mutex::new((RELAY_REQ_BURST, now)));
+        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed = now.saturating_duration_since(guard.1).as_secs_f64();
+        guard.0 = (guard.0 + elapsed * RELAY_REQ_RATE_PER_SEC).min(RELAY_REQ_BURST);
+        guard.1 = now;
+        if guard.0 >= 1.0 {
+            guard.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// WS-3: Per-denied-pair cooldown (`1 req / 5s`), bypassed on `derp_mux_failed`.
+    pub fn is_relay_pair_denied_cooldown(
+        &self,
+        self_id: ObjectId,
+        peer_id: ObjectId,
+        now: Instant,
+    ) -> bool {
+        self.relay_req_pair_denied
+            .get(&(self_id, peer_id))
+            .is_some_and(|at| now.saturating_duration_since(*at) < RELAY_REQ_DENIED_PAIR_COOLDOWN)
+    }
+
+    pub fn note_relay_pair_denied(&self, self_id: ObjectId, peer_id: ObjectId, now: Instant) {
+        if !self.relay_req_pair_denied.contains_key(&(self_id, peer_id))
+            && self.relay_req_pair_denied.len() >= MAX_RELAY_MEMO_ENTRIES
+        {
+            self.relay_req_pair_denied.retain(|_, at| {
+                now.saturating_duration_since(*at) < RELAY_REQ_DENIED_PAIR_COOLDOWN
+            });
+        }
+        self.relay_req_pair_denied.insert((self_id, peer_id), now);
+    }
+
+    /// WS-3 (P0.16): Narrow carrier-policy negative memo lookup.
+    pub fn has_carrier_negative_memo(
+        &self,
+        key: &(ObjectId, ObjectId, u64, u64, u64, bool),
+        now: Instant,
+    ) -> bool {
+        self.relay_carrier_neg_memo
+            .get(key)
+            .is_some_and(|at| now.saturating_duration_since(*at) < RELAY_CARRIER_NEG_MEMO_TTL)
+    }
+
+    pub fn note_carrier_negative_memo(
+        &self,
+        key: (ObjectId, ObjectId, u64, u64, u64, bool),
+        now: Instant,
+    ) {
+        if !self.relay_carrier_neg_memo.contains_key(&key)
+            && self.relay_carrier_neg_memo.len() >= MAX_RELAY_MEMO_ENTRIES
+        {
+            self.relay_carrier_neg_memo.retain(|_, at| {
+                now.saturating_duration_since(*at) < RELAY_CARRIER_NEG_MEMO_TTL
+            });
+        }
+        self.relay_carrier_neg_memo.insert(key, now);
+    }
+}
+
+/// Read-only cached tenant `OverlayNetwork` lookup backed by
+/// `core.control_cache.overlay_network` (`find_for_tenant`, NEVER allocates a
+/// network row on GET/read paths; 0ms TTL in non-production tests).
+pub async fn find_overlay_network_cached(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> Result<Option<Arc<OverlayNetwork>>, DaoError> {
+    if state.overlay_caches.current_node.ttl().is_zero() {
+        let net = state.overlay_networks.find_for_tenant(tenant_id).await?;
+        if let Some(ref n) = net {
+            state
+                .overlay_caches
+                .record_tenant_auth_rev(tenant_id, n.auth_revision);
+        }
+        return Ok(net.map(Arc::new));
+    }
+    match state
+        .core
+        .control_cache
+        .overlay_network
+        .get_or_load(&tenant_id, || async {
+            match state.overlay_networks.find_for_tenant(tenant_id).await {
+                Ok(Some(n)) => Ok(Arc::new(n)),
+                Ok(None) => Err(DaoError::NotFound),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    {
+        Ok(net) => {
+            state
+                .overlay_caches
+                .record_tenant_auth_rev(tenant_id, net.auth_revision);
+            Ok(Some(net))
+        }
+        Err(DaoError::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Epoch-fenced batch warmer populating `current_node`, `node_by_id`, and
+/// `node_identity` from a freshly loaded active-nodes snapshot. Because every
+/// node/network invalidation bumps `control_cache.overlay_nodes_by_net` FIRST
+/// and then invalidates per-node slots, capturing per-node epochs before
+/// re-checking `overlay_nodes_by_net`'s epoch guarantees zero stale fills even
+/// under concurrent revocations, leaves, or key rotations.
+fn warm_node_caches_if_epoch_inner(
+    control_cache: &meshharbor_core::ControlCache,
+    overlay_caches: &OverlayCaches,
+    network_id: ObjectId,
+    expected_net_epoch: u64,
+    nodes: &[OverlayNode],
+) {
+    let warm_current = !overlay_caches.current_node.ttl().is_zero();
+    let warm_by_id = !overlay_caches.node_by_id.ttl().is_zero();
+    let warm_ident = !overlay_caches.node_identity.ttl().is_zero();
+    if !warm_current && !warm_by_id && !warm_ident {
+        return;
+    }
+    let now = now_ms_truncated();
+    for n in nodes {
+        if n.deleted_at.is_some() || !n.is_key_authorized_at(now) {
+            continue;
+        }
+        let cur_key = (n.tenant_id, n.machine_id.clone());
+        let ident = match &n.node_ref {
+            NodeRef::Agent { agent_id } => NodeIdentity::Agent(*agent_id),
+            NodeRef::TunnelClient { tunnel_client_id } => {
+                NodeIdentity::TunnelClient(*tunnel_client_id)
+            }
+        };
+        let cur_ep = warm_current.then(|| overlay_caches.current_node.capture_epoch(&cur_key));
+        let id_ep = n
+            .id
+            .filter(|_| warm_by_id)
+            .map(|id| (id, overlay_caches.node_by_id.capture_epoch(&id)));
+        let ident_ep = warm_ident.then(|| overlay_caches.node_identity.capture_epoch(&ident));
+
+        if control_cache.overlay_nodes_by_net.capture_epoch(&network_id) != expected_net_epoch {
+            return;
+        }
+        if let Some(ep) = cur_ep {
+            overlay_caches
+                .current_node
+                .put_if_epoch(cur_key, ep, n.clone());
+        }
+        if let Some((id, ep)) = id_ep {
+            overlay_caches.node_by_id.put_if_epoch(id, ep, n.clone());
+        }
+        if let Some(ep) = ident_ep {
+            overlay_caches
+                .node_identity
+                .put_if_epoch(ident, ep, (n.tenant_id, n.machine_id.clone()));
+        }
+    }
+}
+
+fn warm_node_caches_if_epoch(
+    state: &NetworkState,
+    network_id: ObjectId,
+    expected_net_epoch: u64,
+    nodes: &[OverlayNode],
+) {
+    warm_node_caches_if_epoch_inner(
+        &state.core.control_cache,
+        &state.overlay_caches,
+        network_id,
+        expected_net_epoch,
+        nodes,
+    );
+}
+
+/// Cached active `OverlayNode` list for `(tenant_id, network_id)` backed by
+/// `core.control_cache.overlay_nodes_by_net` (120s in production, invalidated
+/// on every node write / invalidation; 0ms TTL in non-production tests).
+/// On fresh load, epoch-fencedly warms `node_by_id`, `current_node`, and
+/// `node_identity` so `handle_overlay_relay_request` never triggers per-node
+/// `find_by_id` + `overlay_node_retired_keys` queries.
+pub async fn list_active_nodes_cached(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    network_id: ObjectId,
+) -> Result<Vec<OverlayNode>, DaoError> {
+    if state.overlay_caches.current_node.ttl().is_zero() {
+        return state
+            .overlay_nodes
+            .list_active_in_network(tenant_id, network_id)
+            .await;
+    }
+    let mut loaded_epoch: Option<u64> = None;
+    let nodes = state
+        .core
+        .control_cache
+        .overlay_nodes_by_net
+        .get_or_load(&network_id, || {
+            let ep = state
+                .core
+                .control_cache
+                .overlay_nodes_by_net
+                .capture_epoch(&network_id);
+            loaded_epoch = Some(ep);
+            async move {
+                state
+                    .overlay_nodes
+                    .list_active_in_network(tenant_id, network_id)
+                    .await
+                    .map(Arc::new)
+            }
+        })
+        .await?;
+    if let Some(ep) = loaded_epoch {
+        warm_node_caches_if_epoch(state, network_id, ep, &nodes);
+    }
+    Ok((*nodes).clone())
+}
+
+/// Cached tenant `OverlayNetwork` lookup backed by `core.control_cache.overlay_network`
+/// (60s in production, bypassed in non-production tests so direct DB mutations are
+/// immediately visible).
+pub(crate) async fn overlay_network_cached(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> Result<Arc<OverlayNetwork>, DaoError> {
+    if state.overlay_caches.current_node.ttl().is_zero() {
+        let net = state.overlay_networks.get_or_create(tenant_id).await?;
+        state
+            .overlay_caches
+            .record_tenant_auth_rev(tenant_id, net.auth_revision);
+        return Ok(Arc::new(net));
+    }
+    let net = state
+        .core
+        .control_cache
+        .overlay_network
+        .get_or_load(&tenant_id, || async {
+            let n = state.overlay_networks.get_or_create(tenant_id).await?;
+            Ok::<Arc<OverlayNetwork>, DaoError>(Arc::new(n))
+        })
+        .await?;
+    state
+        .overlay_caches
+        .record_tenant_auth_rev(tenant_id, net.auth_revision);
+    Ok(net)
+}
+
+/// Cached live `OverlayNode` lookup by `node_id` (0 DB reads on RAM hit).
+pub(crate) async fn node_by_id_cached(
+    state: &NetworkState,
+    node_id: ObjectId,
+) -> Result<OverlayNode, DaoError> {
+    if state.overlay_caches.node_by_id.ttl().is_zero() {
+        return state.overlay_nodes.find_by_id(node_id).await;
+    }
+    state
+        .overlay_caches
+        .node_by_id
+        .get_or_load(&node_id, || async {
+            state.overlay_nodes.find_by_id(node_id).await
+        })
+        .await
+}
+
+/// WS-2d: Returns `true` when `tenant_id` is known (from RAM cache) to have
+/// zero overlay services, avoiding unnecessary `OverlayServiceMap` queries and
+/// broadcasts on join/leave/refan.
+async fn tenant_has_no_overlay_services(state: &NetworkState, tenant_id: ObjectId) -> bool {
+    if state.overlay_caches.tenant_services_empty.ttl().is_zero() {
+        return state
+            .overlay_services
+            .list_for_tenant(tenant_id)
+            .await
+            .map(|v| v.is_empty())
+            .unwrap_or(false);
+    }
+    state
+        .overlay_caches
+        .tenant_services_empty
+        .get_or_load(&tenant_id, || async {
+            let empty = state.overlay_services.list_for_tenant(tenant_id).await?.is_empty();
+            Ok::<bool, DaoError>(empty)
+        })
+        .await
+        .unwrap_or(false)
+}
+
+fn watermark_flush_interval(state: &NetworkState) -> Duration {
+    static OVERRIDE_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let override_ms = *OVERRIDE_MS.get_or_init(|| {
+        std::env::var("MESHHARBOR_WATERMARK_FLUSH_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    if let Some(ms) = override_ms {
+        return Duration::from_millis(ms);
+    }
+    if state
+        .settings
+        .app
+        .environment
+        .eq_ignore_ascii_case("production")
+    {
+        Duration::from_secs(15)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Drain coalesced pure watermarks once and persist them via a single
+/// `batch_record_applied_watermarks` query under `telemetry_write_sem`.
+/// Acquires the write permit BEFORE draining and re-queues failed entries by
+/// lexicographic max `(auth_revision, epoch)` on DB error (`P1-10`, `P1-11`).
+pub async fn flush_pending_watermarks(state: &NetworkState) {
+    if state.overlay_caches.pending_watermarks.is_empty() {
+        return;
+    }
+    let Ok(_permit) = state
+        .core
+        .control_cache
+        .telemetry_write_sem
+        .acquire()
+        .await
+    else {
+        return;
+    };
+    let batch = state.overlay_caches.drain_watermarks();
+    if batch.is_empty() {
+        return;
+    }
+    if let Err(e) = state
+        .overlay_nodes
+        .batch_record_applied_watermarks(&batch)
+        .await
+    {
+        warn!(
+            count = batch.len(),
+            %e,
+            "overlay: batched watermark flush failed; re-queuing watermarks"
+        );
+        for item in batch {
+            state.overlay_caches.enqueue_watermark(
+                item.node_id,
+                item.netmap_epoch,
+                item.auth_revision,
+            );
+        }
+    }
+}
+
+/// WS-5: Spawn the single 15s background pure-watermark flusher draining
+/// `OverlayCaches::pending_watermarks` into `OverlayNodeDao::batch_record_applied_watermarks`
+/// under `core.control_cache.telemetry_write_sem` (`0.067 QPS`).
+pub fn spawn_watermark_flusher(state: NetworkState) {
+    tokio::spawn(async move {
+        let interval = watermark_flush_interval(&state);
+        let period = if interval.is_zero() {
+            Duration::from_secs(15)
+        } else {
+            interval
+        };
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            flush_pending_watermarks(&state).await;
+        }
+    });
+}
+
+fn relay_request_guard_enabled(state: &NetworkState) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let override_val = *OVERRIDE.get_or_init(|| {
+        std::env::var("MESHHARBOR_RELAY_REQUEST_GUARD")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
+    });
+    override_val.unwrap_or_else(|| {
+        state
+            .settings
+            .app
+            .environment
+            .eq_ignore_ascii_case("production")
+    })
+}
+
+/// Capability-gated denial frame stub (WS-3): NEVER emits unknown frames to
+/// legacy agents (so zero `"DROPPED a meshharbor frame"` WARN spam). Ready for
+/// explicit wire emission once the client protocol ships `OverlayRelayDenied`.
+#[inline]
+fn maybe_emit_relay_denied(
+    _state: &NetworkState,
+    _self_node: &OverlayNode,
+    _peer_node_id: ObjectId,
+    _reason: &'static str,
+) {
+    // Legacy agents ignore/warn on unrecognized ServerMsg variants; keep silent
+    // until client capability negotiation (`supports_relay_denied`) is wired.
+}
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
@@ -416,8 +1049,15 @@ pub async fn relay_overlay_msg_from_node(
     }
 }
 
-/// B3 — record a node's monotonic acknowledgement of the netmap epoch and
-/// tenant `auth_revision` it has applied locally.
+/// B3 + WS-5 — record a node's monotonic acknowledgement of the netmap epoch
+/// and tenant `auth_revision` it has applied locally.
+///
+/// - When an active access barrier matches (or in immediate-flush test mode),
+///   commits BOTH receipt and lexicographic watermark atomically in ONE PG
+///   query (`OverlayNodeDao::record_ack_and_receipt_atomic`), wakes any local
+///   `wait_access_applied` waiter, and publishes a cross-pod `access_ack` hint.
+/// - Otherwise (pure watermark update), coalesces into `pending_watermarks`
+///   drained every 15s by [`spawn_watermark_flusher`] (`0.067 QPS`).
 async fn handle_overlay_netmap_ack(
     state: &NetworkState,
     ident: NodeIdentity,
@@ -433,35 +1073,56 @@ async fn handle_overlay_netmap_ack(
         return;
     };
     let Some(node_id) = self_node.id else { return };
-    let mut receipt_filter = bson::doc! {
-        "_id":node_id,"deleted_at":null,"access_connection_id":connection_id,
-        "access_connection_origin":state.pod.origin(),
-        "access_sent_auth_revision":auth_revision as i64,
-    };
-    // Epoch 0 is how the daemon acks a FULL netmap: it re-anchors its delta
-    // baseline to 0 on a full table (tunnel-core `runtime.rs`, the Netmap
-    // arm) and never echoes the map's own epoch. The access barrier sends a
-    // full netmap, so requiring the epoch there made the receipt impossible
-    // and every online personal re-enroll answered 503 after 5 s (field
-    // 11-18). The connection and the freshly reserved auth_revision still
-    // bind the receipt: no netmap carrying this revision predates the new
-    // authority.
-    if epoch != 0 {
-        receipt_filter.insert("access_sent_epoch", epoch as i64);
-    }
-    let result=state.core.db.collection::<bson::Document>("overlay_nodes").update_one(receipt_filter,
-        bson::doc! {"$set":{"access_applied_connection_id":connection_id,"access_applied_origin":state.pod.origin(),
-        "access_applied_auth_revision":auth_revision as i64,"access_applied_epoch":epoch as i64}}).await;
-    if result.as_ref().is_ok_and(|r| r.matched_count == 1) {
-        debug!(%node_id,auth_revision,"exact-connection access netmap applied");
+    let has_active_barrier = state
+        .overlay_caches
+        .active_access_barriers
+        .get(&node_id)
+        .is_some_and(|rev| *rev == auth_revision)
+        || state
+            .overlay_caches
+            .access_barrier_waiters
+            .contains_key(&node_id);
+    if !has_active_barrier && !watermark_flush_interval(state).is_zero() {
+        state
+            .overlay_caches
+            .enqueue_watermark(node_id, epoch, auth_revision);
+        return;
     }
 
-    if let Err(e) = state
+    let origin = state.pod.origin();
+    match state
         .overlay_nodes
-        .record_applied_auth_revision(node_id, epoch, auth_revision)
+        .record_ack_and_receipt_atomic(node_id, connection_id, &origin, epoch, auth_revision)
         .await
     {
-        warn!(%node_id, epoch, auth_revision, %e, "overlay: failed to persist netmap_ack");
+        Ok(outcome) => {
+            if outcome.receipt_matched {
+                debug!(%node_id, auth_revision, "exact-connection access netmap applied");
+                state
+                    .overlay_caches
+                    .active_access_barriers
+                    .remove_if(&node_id, |_, rev| *rev == auth_revision);
+                state.overlay_caches.notify_access_barrier(node_id);
+                // Cross-pod barrier wakeup hint (WS-2e P0.14): wakes a remote
+                // pod's `wait_access_applied` immediately instead of waiting on
+                // the 300ms fallback poll.
+                meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
+                    state,
+                    "overlay_policy_sync",
+                    serde_json::json!({
+                        "db": state.core.db.name(),
+                        "tenant_id": self_node.tenant_id.to_hex(),
+                        "auth_revision": auth_revision,
+                        "reason": "access_ack",
+                        "node_id": node_id.to_hex(),
+                    }),
+                )
+                .await;
+            }
+        }
+        Err(e) => {
+            warn!(%node_id, epoch, auth_revision, %e, "overlay: failed to persist netmap_ack");
+        }
     }
 }
 
@@ -615,7 +1276,9 @@ async fn handle_overlay_join(
     let pause_gate_active = false;
     let join_deadline = (!pause_gate_active).then(|| Instant::now() + OVERLAY_JOIN_TOTAL_TIMEOUT);
 
-    NODE_IDENTITY_HOT_CACHE.remove(&ident);
+    state.overlay_caches.node_identity.invalidate(&ident);
+    let ident_ep = (!state.overlay_caches.node_identity.ttl().is_zero())
+        .then(|| state.overlay_caches.node_identity.capture_epoch(&ident));
     let resolved = if pause_gate_active {
         resolve_tenant_and_machine(state, ident).await
     } else {
@@ -640,6 +1303,12 @@ async fn handle_overlay_join(
         warn!(?ident, "overlay.join from an unknown node; ignoring");
         return;
     };
+    if let Some(ep) = ident_ep {
+        state
+            .overlay_caches
+            .node_identity
+            .put_if_epoch(ident, ep, (tenant_id, machine_id.clone()));
+    }
     // Phase 0 — the DNS-safe base label from the node's display name.
     let base_name = dns_label(&display_name, &machine_id);
     // Phase 1 — drop malformed CIDRs so a bad advertisement can't poison state.
@@ -764,7 +1433,7 @@ async fn handle_overlay_join(
             {
                 Ok(Ok(Some(mut same_node))) => {
                     if same_node.deleted_at.is_none()
-                        && !same_node.is_key_authorized_at(bson::DateTime::now())
+                        && !same_node.is_key_authorized_at(now_ms_truncated())
                         && let Some(id) = same_node.id
                     {
                         same_node = state
@@ -866,6 +1535,8 @@ async fn handle_overlay_join(
         }
     };
 
+    let mut was_created = false;
+    let mut key_changed = false;
     let mut self_node = match existing_node {
         Ok(Some(existing)) => {
             let Some(id) = existing.id else { return };
@@ -930,13 +1601,14 @@ async fn handle_overlay_join(
             {
                 Ok(n) => {
                     if prev_wg_key != n.wg_public_key {
+                        key_changed = true;
                         super::derp::evict_pubkey(state, network_id, &prev_wg_key);
                         crate::org_relay::revoke_node(state, id, "key_rotated").await;
                     }
                     n
                 }
                 Err(e) => {
-                    if !existing.is_key_authorized_at(bson::DateTime::now()) {
+                    if !existing.is_key_authorized_at(now_ms_truncated()) {
                         let evicted = state
                             .overlay_nodes
                             .revoke_current_key(id, "expired")
@@ -967,7 +1639,7 @@ async fn handle_overlay_join(
             // `join_deadline` BEFORE allocating a new IPAM host ordinal; once
             // `allocate_host*` runs below, allocation-through-create is NEVER
             // cancelled mid-flight so no host ordinal can ever leak.
-            let (name, blocks) = match await_with_join_budget(join_deadline, async {
+            let (mut name, blocks) = match await_with_join_budget(join_deadline, async {
                 let name = unique_node_name(state, tenant_id, network_id, &base_name, None).await;
                 let blocks = state.overlay_networks.block_list(&network).await;
                 (name, blocks)
@@ -996,94 +1668,95 @@ async fn handle_overlay_join(
             }
             const CREATE_ATTEMPTS: usize = 8;
             let mut created = None;
+            let mut allocated_host: Option<(u32, String)> = None;
+            let mut rejected_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for attempt in 1..=CREATE_ATTEMPTS {
-                // Multi-org P2a: the allocation is bounded by the network's
-                // OWN block ceiling — exhaustion refuses the join loudly
-                // instead of leasing into a neighbor tenant's block.
-                //
-                // FR-47 P5c: with multi-block on, a full space GROWS instead
-                // of refusing — a block is appended at the tail, which adds
-                // ordinals above everything already leased and moves no
-                // existing device. Off (the default), this is exactly the
-                // P2a call it replaces.
-                let alloc = if state.settings.overlay.multi_block_enabled {
-                    state
-                        .overlay_networks
-                        .allocate_host_or_grow(&network, state.settings.overlay.block_prefix)
-                        .await
-                } else {
-                    state
-                        .overlay_networks
-                        .allocate_host(network_id, blocks.capacity())
-                        .await
-                };
-                let host = match alloc {
-                    Ok(h) => h,
-                    Err(e) => {
-                        // Exhaustion vs a store fault are different problems
-                        // with different fixes: one needs a bigger block, the
-                        // other needs a retry. `allocate_host` reports
-                        // exhaustion as `Validation`, everything else as a
-                        // driver error.
-                        let reason = match e {
-                            DaoError::Validation(_) => OverlayJoinRefusal::AddressSpaceExhausted,
-                            _ => OverlayJoinRefusal::StoreUnavailable,
+                let (host, ip) = match allocated_host.as_ref() {
+                    Some((h, ip)) => (*h, ip.clone()),
+                    None => {
+                        // Multi-org P2a / FR-47 P5c: allocate a host ordinal
+                        // (growing with a secondary block when multi-block is enabled).
+                        let alloc = if state.settings.overlay.multi_block_enabled {
+                            state
+                                .overlay_networks
+                                .allocate_host_or_grow(
+                                    &network,
+                                    state.settings.overlay.block_prefix,
+                                )
+                                .await
+                        } else {
+                            state
+                                .overlay_networks
+                                .allocate_host(network_id, blocks.capacity())
+                                .await
                         };
-                        drop(tenant_join_guard.take());
-                        refuse(reason, format!("{e}")).await;
-                        return;
+                        let host = match alloc {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let reason = match e {
+                                    DaoError::Validation(_) => {
+                                        OverlayJoinRefusal::AddressSpaceExhausted
+                                    }
+                                    _ => OverlayJoinRefusal::StoreUnavailable,
+                                };
+                                drop(tenant_join_guard.take());
+                                refuse(reason, format!("{e}")).await;
+                                return;
+                            }
+                        };
+                        let blocks = state.overlay_networks.block_list(&network).await;
+                        let Some(ip) = blocks.ip_for_ordinal(host) else {
+                            let _ = state.overlay_networks.release_host(network_id, host).await;
+                            drop(tenant_join_guard.take());
+                            refuse(
+                                OverlayJoinRefusal::NetworkUnavailable,
+                                format!(
+                                    "the network's address space {:?} cannot express host \
+                                     ordinal {host}",
+                                    blocks.cidrs()
+                                ),
+                            )
+                            .await;
+                            return;
+                        };
+                        let existing_services =
+                            match state.overlay_services.list_for_tenant(tenant_id).await {
+                                Ok(svcs) => svcs,
+                                Err(e) => {
+                                    let _ = state
+                                        .overlay_networks
+                                        .release_host(network_id, host)
+                                        .await;
+                                    drop(tenant_join_guard.take());
+                                    refuse(
+                                        OverlayJoinRefusal::StoreUnavailable,
+                                        format!("overlay service VIP check failed: {e}"),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            };
+                        if existing_services.iter().any(|s| s.vip_v4 == ip) {
+                            warn!(%tenant_id, overlay_ip = %ip, attempt,
+                                "overlay.join: allocated address collides with live service VIP; skipping");
+                            if attempt == CREATE_ATTEMPTS {
+                                drop(tenant_join_guard.take());
+                                refuse(
+                                    OverlayJoinRefusal::AddressSpaceExhausted,
+                                    format!(
+                                        "allocated address {ip} collides with live service VIP"
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                            continue;
+                        }
+                        allocated_host = Some((host, ip.clone()));
+                        (host, ip)
                     }
                 };
-                // FR-47 P5c — resolve through the BLOCK LIST, not the
-                // network's single cidr: past the first block, ordinal N does
-                // not live in `network.cidr` at all. A single-block list is
-                // byte-for-byte `overlay_ip`, so this is unchanged for every
-                // network that has not grown.
-                //
-                // Re-read after a possible grow — `blocks` above was captured
-                // before the allocation, so it would not know about a block
-                // this very call appended.
-                let blocks = state.overlay_networks.block_list(&network).await;
-                let Some(ip) = blocks.ip_for_ordinal(host) else {
-                    drop(tenant_join_guard.take());
-                    refuse(
-                        OverlayJoinRefusal::NetworkUnavailable,
-                        format!(
-                            "the network's address space {:?} cannot express host \
-                             ordinal {host}",
-                            blocks.cidrs()
-                        ),
-                    )
-                    .await;
-                    return;
-                };
-                let existing_services = match state.overlay_services.list_for_tenant(tenant_id).await
-                {
-                    Ok(svcs) => svcs,
-                    Err(e) => {
-                        drop(tenant_join_guard.take());
-                        refuse(
-                            OverlayJoinRefusal::StoreUnavailable,
-                            format!("overlay service VIP check failed: {e}"),
-                        )
-                        .await;
-                        return;
-                    }
-                };
-                if existing_services.iter().any(|s| s.vip_v4 == ip) {
-                    warn!(%tenant_id, overlay_ip = %ip, attempt,
-                        "overlay.join: allocated address collides with live service VIP; skipping");
-                    if attempt == CREATE_ATTEMPTS {
-                        drop(tenant_join_guard.take());
-                        refuse(
-                            OverlayJoinRefusal::AddressSpaceExhausted,
-                            format!("allocated address {ip} collides with live service VIP"),
-                        )
-                        .await;
-                        return;
-                    }
-                    continue;
-                }
                 match state
                     .overlay_nodes
                     .create(NewOverlayNode {
@@ -1115,14 +1788,93 @@ async fn handle_overlay_join(
                     .await
                 {
                     Ok(n) => {
+                        was_created = true;
                         created = Some(n);
                         break;
                     }
-                    Err(DaoError::DuplicateKey(e)) if attempt < CREATE_ATTEMPTS => {
-                        warn!(%tenant_id, overlay_ip = %ip, attempt, %e,
-                            "overlay.join: allocated address is already taken; re-allocating");
+                    Err(DaoError::DuplicateKey { constraint, detail }) => {
+                        match classify_node_create_duplicate(constraint.as_deref(), &detail) {
+                            CreateDuplicateKind::Name if attempt < CREATE_ATTEMPTS => {
+                                // Keep our allocated `(host, ip)` and pick a fresh
+                                // unique name instead of leaking an IP address (`P1-25`).
+                                rejected_names.insert(name.clone());
+                                let candidate = unique_node_name(
+                                    state,
+                                    tenant_id,
+                                    network_id,
+                                    &base_name,
+                                    None,
+                                )
+                                .await;
+                                name = if rejected_names.contains(&candidate) {
+                                    format!("{base_name}-{}-{}", attempt + 1, next_epoch() % 10_000)
+                                } else {
+                                    candidate
+                                };
+                                warn!(
+                                    %tenant_id,
+                                    overlay_ip = %ip,
+                                    attempt,
+                                    next_name = %name,
+                                    %detail,
+                                    "overlay.join: node name conflicted; retrying with new name on same IP"
+                                );
+                            }
+                            CreateDuplicateKind::Machine => {
+                                // Concurrent join for the same machine won: release our
+                                // unused IP ordinal and re-read the existing live node.
+                                let _ =
+                                    state.overlay_networks.release_host(network_id, host).await;
+                                allocated_host = None;
+                                match state
+                                    .overlay_nodes
+                                    .find_live_by_tenant_and_machine(tenant_id, &machine_id)
+                                    .await
+                                {
+                                    Ok(Some(existing)) => {
+                                        created = Some(existing);
+                                        break;
+                                    }
+                                    Ok(None) if attempt < CREATE_ATTEMPTS => {
+                                        warn!(
+                                            %tenant_id,
+                                            attempt,
+                                            %detail,
+                                            "overlay.join: concurrent live machine conflict disappeared; retrying"
+                                        );
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        warn!(
+                                            %tenant_id,
+                                            attempt,
+                                            %detail,
+                                            "overlay.join: live machine conflict could not be re-read"
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            CreateDuplicateKind::Ip if attempt < CREATE_ATTEMPTS => {
+                                // The IP is genuinely occupied by another live row; drop it
+                                // (do not re-pool the poisoned slot) and allocate a fresh one.
+                                allocated_host = None;
+                                warn!(%tenant_id, overlay_ip = %ip, attempt, %detail,
+                                    "overlay.join: allocated address is already taken; re-allocating");
+                            }
+                            kind => {
+                                if !matches!(kind, CreateDuplicateKind::Ip) {
+                                    let _ = state
+                                        .overlay_networks
+                                        .release_host(network_id, host)
+                                        .await;
+                                }
+                                warn!(%tenant_id, ?kind, attempt, %detail, "overlay.join: node create exhausted retries");
+                                return;
+                            }
+                        }
                     }
                     Err(e) => {
+                        let _ = state.overlay_networks.release_host(network_id, host).await;
                         warn!(%tenant_id, %e, "overlay.join: node create failed");
                         return;
                     }
@@ -1138,31 +1890,60 @@ async fn handle_overlay_join(
             return;
         }
     };
+    // WS-2 (P0.12): Split semantic `auth_revision` from per-node `connection_seq`.
+    // Routine idempotent reconnects where membership, WG key, personal-owner
+    // ceiling, temporary-access posture, and deadline capability are unchanged
+    // rebind the connection in ONE PG UPDATE WITHOUT bumping `overlay_networks.auth_revision`
+    // (killing the 284,471 auth_revision runaway!). Any semantic change (or an
+    // active test pause hook) still reserves a fresh semantic `auth_revision`
+    // and runs the full `store_access_projection` barrier.
+    let mut semantic_changed = was_created || key_changed;
     let join_access_revision = if let NodeRef::Agent { agent_id } = node_ref {
         let result = async {
-            let revision = reserve_access_revision(state, tenant_id)
+            let (owner, mark) = resolve_agent_access_posture(state, &self_node, agent_id).await?;
+            let posture_changed = self_node.personal_access_owner_id != owner
+                || self_node.temporary != mark
+                || self_node.supports_invite_deadlines != supports_invite_deadlines
+                || owner == Some(ObjectId::from_bytes([0; 12]));
+            let needs_semantic_bump =
+                was_created || key_changed || posture_changed || pause_gate_active;
+            if needs_semantic_bump {
+                let revision = reserve_access_revision(state, tenant_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("overlay network disappeared"))?;
+                let node = store_access_projection(
+                    state,
+                    tenant_id,
+                    agent_id,
+                    revision,
+                    Some((
+                        connection_id,
+                        instance.as_deref().unwrap_or(""),
+                        supports_invite_deadlines,
+                    )),
+                )
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("overlay network disappeared"))?;
-            let node = store_access_projection(
-                state,
-                tenant_id,
-                agent_id,
-                revision,
-                Some((
+                .ok_or_else(|| anyhow::anyhow!("joining overlay node disappeared"))?;
+                Ok::<_, anyhow::Error>((Some(revision), node, true))
+            } else {
+                let node = rebind_unchanged_join_connection(
+                    state,
+                    &self_node,
+                    agent_id,
                     connection_id,
                     instance.as_deref().unwrap_or(""),
                     supports_invite_deadlines,
-                )),
-            )
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("joining overlay node disappeared"))?;
-            Ok::<_, anyhow::Error>((revision, node))
+                )
+                .await?;
+                Ok::<_, anyhow::Error>((None, node, false))
+            }
         }
         .await;
         match result {
-            Ok((revision, node)) => {
+            Ok((revision, node, changed)) => {
                 self_node = node;
-                Some(revision)
+                semantic_changed = changed;
+                revision
             }
             Err(error) => {
                 drop(tenant_join_guard.take());
@@ -1186,6 +1967,9 @@ async fn handle_overlay_join(
         Ok(Ok(Some(network)))
             if join_access_revision.is_none_or(|r| network.auth_revision == r) =>
         {
+            state
+                .overlay_caches
+                .record_tenant_auth_rev(tenant_id, network.auth_revision);
             network
         }
         Err(()) => {
@@ -1207,9 +1991,9 @@ async fn handle_overlay_join(
             return;
         }
     };
-    invalidate_current_node(tenant_id, &machine_id);
+    invalidate_current_node(state, tenant_id, &machine_id);
     if let NodeRef::Agent { agent_id } = &self_node.node_ref {
-        invalidate_agent_freshness(*agent_id);
+        invalidate_agent_freshness(state, *agent_id);
     }
     // FR-19 P3c — what the join said beyond the row, for the mint: whether
     // this is the device's PRIMARY org and which port its relay server
@@ -1270,7 +2054,7 @@ async fn handle_overlay_join(
         }
     }
 
-    let sweep_now = bson::DateTime::now();
+    let sweep_now = now_ms_truncated();
     let (expiring_soon, expired_due) = match await_with_join_budget(join_deadline, async {
         let expiring = state
             .overlay_nodes
@@ -1316,6 +2100,13 @@ async fn handle_overlay_join(
     // phases by `join_deadline` so a slow Mongo read never retains
     // `tenant_join_guard` indefinitely while subsequent joins time out.
     let pre_shaping = await_with_join_budget(join_deadline, async {
+        let net_ep = (!state.overlay_caches.current_node.ttl().is_zero()).then(|| {
+            state
+                .core
+                .control_cache
+                .overlay_nodes_by_net
+                .capture_epoch(&network_id)
+        });
         let all = match state
             .overlay_nodes
             .list_active_in_network(tenant_id, network_id)
@@ -1333,6 +2124,14 @@ async fn handle_overlay_join(
                 "overlay.join: node was tombstoned during join; aborting fan-out"
             );
             return Err(true);
+        }
+        if let Some(ep) = net_ep {
+            warm_node_caches_if_epoch(state, network_id, ep, &all);
+            state
+                .core
+                .control_cache
+                .overlay_nodes_by_net
+                .put_if_epoch(network_id, ep, Arc::new(all.clone()));
         }
         // P9 — presence: ghost rows (clean-leave Offline, or an agent whose
         // heartbeat went stale) ship `reachable = false` in the FULL netmap
@@ -1448,16 +2247,15 @@ async fn handle_overlay_join(
     }
 
     if let Some(self_id) = self_node.id {
-        cancel_join_netmap_retry(tenant_id, self_id).await;
+        cancel_join_netmap_retry(state, tenant_id, self_id).await;
     }
 
-    // Overlay ACL — refresh the DERP relay allow table off the join path. A
-    // join is when a NEW pubkey can enter the network, and the table is keyed by
-    // pubkey, so it would otherwise stay stale (fail-open) for that node until
-    // the next policy edit. Spawned: it re-reads every node, and the joiner must
-    // not wait on that to get its netmap. #21 enforce needs the table for its
-    // zones even when the ACL is off.
-    if acl.gating() || iso == business_isolation::Mode::Enforce || lines.has_network_zones() {
+    // Overlay ACL — refresh the DERP relay allow table off the join path.
+    // On unchanged routine reconnects where the network already has a live
+    // table in RAM, the node's pubkey and permissions are unchanged (WS-2d).
+    if (acl.gating() || iso == business_isolation::Mode::Enforce || lines.has_network_zones())
+        && (semantic_changed || !state.derp_acl.contains_key(&network_id))
+    {
         schedule_derp_acl_rebuild(state, tenant_id, network_id);
     }
 
@@ -1481,7 +2279,7 @@ async fn handle_overlay_join(
         let (magic_domain, nameservers) = if self_node.temporary.is_some() {
             magic_dns_for_node(&self_node, None, Vec::new())
         } else {
-            match state.tenants.base.find_by_id(tenant_id).await {
+            match state.tenants.find_by_id(tenant_id).await {
                 Ok(t) => magic_dns_for_node(
                     &self_node,
                     t.settings.magic_dns_domain.clone(),
@@ -1727,20 +2525,22 @@ async fn handle_overlay_join(
     // P1-3: reconcile serving relay backbone endpoints & authoritative probe
     // offers after an ordinary successful serving-relay rejoin (off the join lock).
     maybe_sync_serving_relay_backbone(state, &self_node, None).await;
-    if self_node.temporary.is_none()
-        && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
-        && !services.is_empty()
-        && (has_peer_deltas
-            || services.iter().any(|svc| {
-                svc.backends.iter().any(|b| {
-                    self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
-                        || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
-                })
-            }))
-    {
-        crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
-    } else {
-        crate::service_registry::push_service_map_for_node(state, &self_node).await;
+    if !tenant_has_no_overlay_services(state, tenant_id).await {
+        if self_node.temporary.is_none()
+            && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
+            && !services.is_empty()
+            && (has_peer_deltas
+                || services.iter().any(|svc| {
+                    svc.backends.iter().any(|b| {
+                        self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
+                            || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
+                    })
+                }))
+        {
+            crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
+        } else {
+            crate::service_registry::push_service_map_for_node(state, &self_node).await;
+        }
     }
 }
 
@@ -1751,7 +2551,15 @@ async fn offline_cap_netmap_fields(
     state: &NetworkState,
     tenant_id: ObjectId,
 ) -> (Vec<String>, Option<u64>, Option<u64>) {
-    let Ok(tenant) = state.core.tenants.base.find_by_id(tenant_id).await else {
+    let Ok(tenant) = state
+        .core
+        .control_cache
+        .tenants
+        .get_or_load(&tenant_id, || async {
+            state.core.tenants.find_by_id(tenant_id).await.map(Arc::new)
+        })
+        .await
+    else {
         return (Vec::new(), None, None);
     };
     if !tenant.settings.offline_access {
@@ -1769,28 +2577,33 @@ struct JoinNetmapRetrySlot {
     lock: tokio::sync::Mutex<()>,
 }
 
-static JOIN_NETMAP_RETRY_SLOTS: std::sync::LazyLock<
-    dashmap::DashMap<(ObjectId, ObjectId), std::sync::Arc<JoinNetmapRetrySlot>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 fn cleanup_join_netmap_retry_slot(
+    state: &NetworkState,
     key: (ObjectId, ObjectId),
     slot: std::sync::Arc<JoinNetmapRetrySlot>,
 ) {
     drop(slot);
-    JOIN_NETMAP_RETRY_SLOTS.remove_if(&key, |_, existing| {
-        std::sync::Arc::strong_count(existing) == 1
-    });
+    state
+        .overlay_caches
+        .join_netmap_retry_slots
+        .remove_if(&key, |_, existing| {
+            std::sync::Arc::strong_count(existing) == 1
+        });
 }
 
-async fn cancel_join_netmap_retry(tenant_id: ObjectId, self_id: ObjectId) {
+async fn cancel_join_netmap_retry(state: &NetworkState, tenant_id: ObjectId, self_id: ObjectId) {
     let key = (tenant_id, self_id);
-    if let Some(slot) = JOIN_NETMAP_RETRY_SLOTS.get(&key).map(|e| e.value().clone()) {
+    if let Some(slot) = state
+        .overlay_caches
+        .join_netmap_retry_slots
+        .get(&key)
+        .map(|e| e.value().clone())
+    {
         slot.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _guard = slot.lock.lock().await;
         drop(_guard);
-        cleanup_join_netmap_retry_slot(key, slot);
+        cleanup_join_netmap_retry_slot(state, key, slot);
     }
 }
 
@@ -1821,7 +2634,9 @@ fn schedule_join_netmap_retry(
     expected_connection_id: String,
 ) {
     let key = (tenant_id, self_id);
-    let slot = JOIN_NETMAP_RETRY_SLOTS
+    let slot = state
+        .overlay_caches
+        .join_netmap_retry_slots
         .entry(key)
         .or_insert_with(|| {
             std::sync::Arc::new(JoinNetmapRetrySlot {
@@ -1843,14 +2658,14 @@ fn schedule_join_netmap_retry(
                 || retry_state.org_relay.live_conn(connection_key).as_deref()
                     != Some(expected_connection_id.as_str())
             {
-                cleanup_join_netmap_retry_slot(key, slot);
+                cleanup_join_netmap_retry_slot(&retry_state, key, slot);
                 return;
             }
             // Resolve the joiner's business zone OFF `tenant_overlay_join_lock`
             // so the up-to-2s `JOIN_ZONE_WAIT` poll never stalls serialized joins.
             let iso = business_isolation::mode(&retry_state);
             if iso == business_isolation::Mode::Enforce
-                && let Ok(node) = retry_state.overlay_nodes.base.find_by_id(self_id).await
+                && let Ok(node) = retry_state.overlay_nodes.find_by_id(self_id).await
             {
                 let _ = business_isolation::joiner_zone(&retry_state, iso, &node).await;
             }
@@ -1867,7 +2682,7 @@ fn schedule_join_netmap_retry(
                 {
                     drop(_guard);
                     drop(_tenant_guard);
-                    cleanup_join_netmap_retry_slot(key, slot);
+                    cleanup_join_netmap_retry_slot(&retry_state, key, slot);
                     return;
                 }
                 try_complete_join_netmap(
@@ -1893,11 +2708,11 @@ fn schedule_join_netmap_retry(
                         attempt,
                         "overlay.join: deferred full netmap and peer fan-out succeeded on retry"
                     );
-                    cleanup_join_netmap_retry_slot(key, slot);
+                    cleanup_join_netmap_retry_slot(&retry_state, key, slot);
                     return;
                 }
                 JoinCompletionOutcome::Cancelled => {
-                    cleanup_join_netmap_retry_slot(key, slot);
+                    cleanup_join_netmap_retry_slot(&retry_state, key, slot);
                     return;
                 }
                 JoinCompletionOutcome::Retry => {}
@@ -1909,7 +2724,7 @@ fn schedule_join_netmap_retry(
             max_retries = MAX_JOIN_NETMAP_RETRIES,
             "overlay.join: deferred full netmap retry exhausted bounded budget"
         );
-        cleanup_join_netmap_retry_slot(key, slot);
+        cleanup_join_netmap_retry_slot(&retry_state, key, slot);
     });
 }
 
@@ -1918,27 +2733,31 @@ struct DerpRebuildSlot {
     active: std::sync::atomic::AtomicBool,
 }
 
-static DERP_REBUILD_RETRY_SLOTS: std::sync::LazyLock<
-    dashmap::DashMap<(ObjectId, ObjectId), std::sync::Arc<DerpRebuildSlot>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 fn cleanup_derp_rebuild_retry_slot(
+    state: &NetworkState,
     key: (ObjectId, ObjectId),
     slot: std::sync::Arc<DerpRebuildSlot>,
 ) {
     drop(slot);
-    DERP_REBUILD_RETRY_SLOTS.remove_if(&key, |_, existing| {
-        std::sync::Arc::strong_count(existing) == 1
-            && !existing.active.load(std::sync::atomic::Ordering::Acquire)
-    });
+    state
+        .overlay_caches
+        .derp_rebuild_slots
+        .remove_if(&key, |_, existing| {
+            std::sync::Arc::strong_count(existing) == 1
+                && !existing.active.load(std::sync::atomic::Ordering::Acquire)
+        });
 }
 
-/// Genuine single-flight dirty-generation DERP ACL rebuild scheduler: at most
-/// one active rebuild runs per `(tenant_id, network_id)`, and bursts arriving
-/// mid-rebuild coalesce into a single follow-up pass.
+/// Genuine single-flight dirty-generation DERP ACL rebuild scheduler (WS-2d):
+/// at most one active rebuild runs per `(tenant_id, network_id)`, bursts
+/// arriving mid-rebuild coalesce into a single follow-up pass, and a short
+/// production coalesce window (150ms) absorbs join-storm bursts without
+/// delaying synchronous restrictive revocation rebuilds.
 fn schedule_derp_acl_rebuild(state: &NetworkState, tenant_id: ObjectId, network_id: ObjectId) {
     let key = (tenant_id, network_id);
-    let slot = DERP_REBUILD_RETRY_SLOTS
+    let slot = state
+        .overlay_caches
+        .derp_rebuild_slots
         .entry(key)
         .or_insert_with(|| {
             std::sync::Arc::new(DerpRebuildSlot {
@@ -1963,7 +2782,15 @@ fn schedule_derp_acl_rebuild(state: &NetworkState, tenant_id: ObjectId, network_
         return;
     }
     let st = state.clone();
+    let coalesce_burst = state
+        .settings
+        .app
+        .environment
+        .eq_ignore_ascii_case("production");
     tokio::spawn(async move {
+        if coalesce_burst {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         loop {
             let seen_gen = slot.dirty_gen.load(std::sync::atomic::Ordering::Acquire);
             if !super::derp_acl::rebuild(&st, tenant_id, network_id).await {
@@ -1998,7 +2825,7 @@ fn schedule_derp_acl_rebuild(state: &NetworkState, tenant_id: ObjectId, network_
             }
             break;
         }
-        cleanup_derp_rebuild_retry_slot(key, slot);
+        cleanup_derp_rebuild_retry_slot(&st, key, slot);
     });
 }
 
@@ -2028,20 +2855,22 @@ async fn run_join_post_work(
     if has_network_zones {
         maybe_sync_serving_relay_backbone(state, &self_node, None).await;
     }
-    if self_node.temporary.is_none()
-        && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
-        && !services.is_empty()
-        && (has_peer_deltas
-            || services.iter().any(|svc| {
-                svc.backends.iter().any(|b| {
-                    self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
-                        || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
-                })
-            }))
-    {
-        crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
-    } else {
-        crate::service_registry::push_service_map_for_node(state, &self_node).await;
+    if !tenant_has_no_overlay_services(state, tenant_id).await {
+        if self_node.temporary.is_none()
+            && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
+            && !services.is_empty()
+            && (has_peer_deltas
+                || services.iter().any(|svc| {
+                    svc.backends.iter().any(|b| {
+                        self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
+                            || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
+                    })
+                }))
+        {
+            crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
+        } else {
+            crate::service_registry::push_service_map_for_node(state, &self_node).await;
+        }
     }
 }
 
@@ -2067,7 +2896,7 @@ async fn try_complete_join_netmap(
             JoinCompletionOutcome::Cancelled
         };
     }
-    let self_node = match state.overlay_nodes.base.find_by_id(self_id).await {
+    let self_node = match state.overlay_nodes.find_by_id(self_id).await {
         Ok(n) => n,
         Err(meshharbor_services::dao::base::DaoError::NotFound) => {
             return JoinCompletionOutcome::Completed(None);
@@ -2077,7 +2906,7 @@ async fn try_complete_join_netmap(
     if self_node.deleted_at.is_some() || !matches!(self_node.status, AgentStatus::Online) {
         return JoinCompletionOutcome::Completed(None);
     }
-    let Ok(network) = state.overlay_networks.get_or_create(tenant_id).await else {
+    let Ok(network) = overlay_network_cached(state, tenant_id).await else {
         return JoinCompletionOutcome::Retry;
     };
     let Ok(all) = state
@@ -2142,7 +2971,7 @@ async fn try_complete_join_netmap(
     let (magic_domain, nameservers) = if self_node.temporary.is_some() {
         magic_dns_for_node(&self_node, None, Vec::new())
     } else {
-        match state.tenants.base.find_by_id(tenant_id).await {
+        match state.tenants.find_by_id(tenant_id).await {
             Ok(t) => magic_dns_for_node(
                 &self_node,
                 t.settings.magic_dns_domain.clone(),
@@ -2265,13 +3094,29 @@ async fn try_complete_join_netmap(
         return JoinCompletionOutcome::Retry;
     }
     if let Some((connection, revision)) = access {
-        let written=state.core.db.collection::<bson::Document>("overlay_nodes").update_one(bson::doc! {
-            "_id":self_id,"deleted_at":null,"access_connection_id":connection,"access_connection_origin":state.pod.origin(),
-            "access_projection_revision":revision as i64,
-        },bson::doc! {"$set":{"access_sent_auth_revision":revision as i64,"access_sent_epoch":epoch as i64}}).await;
-        if !written.is_ok_and(|r| r.matched_count == 1) {
+        let written = sqlx::query(
+            "UPDATE overlay_nodes \
+             SET access_sent_auth_revision = $1, access_sent_epoch = $2 \
+             WHERE id = $3 \
+               AND deleted_at IS NULL \
+               AND access_connection_id = $4 \
+               AND access_connection_origin = $5 \
+               AND access_projection_revision = $1",
+        )
+        .bind(revision as i64)
+        .bind(epoch as i64)
+        .bind(self_id)
+        .bind(connection)
+        .bind(state.pod.origin())
+        .execute(state.core.db.pool())
+        .await;
+        if !written.is_ok_and(|r| r.rows_affected() == 1) {
             return JoinCompletionOutcome::Retry;
         }
+        state
+            .overlay_caches
+            .active_access_barriers
+            .insert(self_id, revision);
     }
     let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) =
         offline_cap_netmap_fields(state, tenant_id).await;
@@ -2361,29 +3206,25 @@ async fn stamp_join_netmap_delivered(
         && !conn.is_empty()
     {
         let origin = state.pod.origin();
-        let _ = state
-            .core
-            .db
-            .collection::<bson::Document>("overlay_nodes")
-            .update_one(
-                bson::doc! {
-                    "_id": node_id,
-                    "deleted_at": bson::Bson::Null,
-                    "access_connection_id": conn,
-                    "access_connection_origin": &origin,
-                },
-                bson::doc! { "$set": {
-                    "netmap_delivered_connection_id": conn,
-                    "netmap_delivered_origin": &origin,
-                } },
-            )
-            .await;
+        let _ = sqlx::query(
+            "UPDATE overlay_nodes \
+             SET netmap_delivered_connection_id = $1, netmap_delivered_origin = $2 \
+             WHERE id = $3 \
+               AND deleted_at IS NULL \
+               AND access_connection_id = $1 \
+               AND access_connection_origin = $2",
+        )
+        .bind(conn)
+        .bind(&origin)
+        .bind(node_id)
+        .execute(state.core.db.pool())
+        .await;
     }
     if let NodeRef::Agent { agent_id } = self_node.node_ref {
         let identity = meshharbor_remote_control::models::OverlayIdentity {
             public_key: self_node.wg_public_key.clone(),
             key_epoch: self_node.key_epoch,
-            joined_at: bson::DateTime::now(),
+            joined_at: now_ms_truncated(),
         };
         let st = state.clone();
         tokio::spawn(async move {
@@ -2407,30 +3248,40 @@ async fn maybe_sync_serving_relay_backbone(
     let NodeRef::Agent { agent_id } = node.node_ref else {
         return;
     };
-    let Ok(agent) = state.fleet.agents.base.find_by_id(agent_id).await else {
-        return;
-    };
-    if !agent.peer_relay_policy.serve || agent.deleted_at.is_some() {
-        return;
-    }
     let has_zones = match preloaded {
         Some(snapshot) => snapshot.has_zones(),
-        None => state
-            .overlay_networks
-            .find_for_tenant(node.tenant_id)
+        None => find_overlay_network_cached(state, node.tenant_id)
             .await
             .ok()
             .flatten()
             .is_some_and(|n| !n.zones.is_empty()),
     };
-    if has_zones {
-        // Trigger the async debounced, diff-suppressed reconciler OFF any
-        // join lock so dynamic endpoint updates coalesce cleanly.
-        crate::network_zones::schedule_relay_backbone_sync(state, node.tenant_id);
+    if !has_zones {
+        return;
     }
+    let is_serving_relay = if let Some(projs) = state
+        .core
+        .control_cache
+        .tenant_zone_agents
+        .get_cached(&node.tenant_id)
+        && let Some(proj) = projs.iter().find(|p| p.id == agent_id)
+    {
+        proj.peer_relay_serve
+    } else {
+        let Ok(agent) = state.fleet.agents.find_by_id(agent_id).await else {
+            return;
+        };
+        agent.peer_relay_policy.serve && agent.deleted_at.is_none()
+    };
+    if !is_serving_relay {
+        return;
+    }
+    // Trigger the async debounced, diff-suppressed reconciler OFF any
+    // join lock so dynamic endpoint updates coalesce cleanly.
+    crate::network_zones::schedule_relay_backbone_sync(state, node.tenant_id);
 }
 
-fn node_recently_seen_ms(last_seen: bson::DateTime, now_ms: i64) -> bool {
+fn node_recently_seen_ms(last_seen: DateTime, now_ms: i64) -> bool {
     now_ms.saturating_sub(last_seen.timestamp_millis()) < (NODE_STALE_AFTER_MS / 2)
 }
 
@@ -2462,6 +3313,11 @@ fn srflx_fanout_unchanged(
     })
 }
 
+/// Refresh persisted `caps_measured_at` when an unchanged capability vector
+/// arrives and the last measurement is at least 20 minutes old, preventing
+/// stable networks from aging past the 60-minute `fresh_caps` window (`P1-26`).
+const CAPS_REFRESH_INTERVAL_MS: i64 = 20 * 60 * 1000;
+
 fn netcheck_fanout_unchanged(
     previous: Option<&OverlayNode>,
     caps: meshharbor_remote_control::signaling::CapVectorWire,
@@ -2471,8 +3327,24 @@ fn netcheck_fanout_unchanged(
     })
 }
 
+fn netcheck_needs_persist(
+    previous: Option<&OverlayNode>,
+    caps: meshharbor_remote_control::signaling::CapVectorWire,
+    now_ms: i64,
+) -> bool {
+    if !netcheck_fanout_unchanged(previous, caps) {
+        return true;
+    }
+    previous
+        .and_then(|p| p.caps_measured_at)
+        .is_none_or(|at| now_ms.saturating_sub(at.timestamp_millis()) >= CAPS_REFRESH_INTERVAL_MS)
+}
+
 /// Trickle: update the node's candidates → fan an upsert delta so peers
 /// learn the new endpoints.
+/// WS-2c: Check-before-write against cached `self_node.endpoints` FIRST — if
+/// unchanged (and recently seen online), return immediately with 0 DB writes
+/// and 0 cache invalidations! On genuine change, write-through to RAM caches.
 async fn handle_overlay_endpoints(
     state: &NetworkState,
     ident: NodeIdentity,
@@ -2483,6 +3355,12 @@ async fn handle_overlay_endpoints(
         return;
     };
     let Some(self_id) = self_node.id else { return };
+    let now_ms = now_ms_truncated().timestamp_millis();
+    if probe_cutoff_on_change_enabled()
+        && endpoints_fanout_unchanged(Some(&self_node), &candidates, now_ms)
+    {
+        return;
+    }
     let previous = match state
         .overlay_nodes
         .update_endpoints(self_id, &candidates)
@@ -2497,26 +3375,35 @@ async fn handle_overlay_endpoints(
     let unchanged = endpoints_fanout_unchanged(
         previous.as_ref(),
         &candidates,
-        bson::DateTime::now().timestamp_millis(),
+        now_ms_truncated().timestamp_millis(),
     );
     let before = previous.clone().unwrap_or_else(|| self_node.clone());
     note_probe_addresses(state, self_id, previous, |n| {
         n.endpoints = candidates.clone()
     });
-    if unchanged {
-        if self_node.endpoints != candidates {
-            invalidate_current_node(self_node.tenant_id, &self_node.machine_id);
-        }
-        return;
-    }
-    invalidate_current_node(self_node.tenant_id, &self_node.machine_id);
     let mut updated = self_node;
     updated.endpoints = candidates;
+    updated.last_seen_at = now_ms_truncated();
+    updated.status = AgentStatus::Online;
+    write_through_current_node(state, &updated);
+    if unchanged {
+        return;
+    }
     let epoch = next_epoch();
     fan_upsert_shaped(state, &updated, epoch, true).await;
     if relay_addresses_moved(&before, &updated) {
         maybe_sync_serving_relay_backbone(state, &updated, None).await;
     }
+}
+
+fn probe_cutoff_on_change_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MESHHARBOR__OVERLAY__PROBE_CUTOFF_ON_CHANGE").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
 }
 
 /// Did a trickle change the addresses a serving relay is reached at
@@ -2628,6 +3515,18 @@ async fn handle_overlay_srflx(
             "overlay.srflx: node declared NOT dialer-capable (raw dials to relay-band ports don't land) — its pairs anchor from here"
         );
     }
+    let now_ms = now_ms_truncated().timestamp_millis();
+    if probe_cutoff_on_change_enabled()
+        && srflx_fanout_unchanged(
+            Some(&self_node),
+            &candidates,
+            nat.as_deref(),
+            udp_dialer_ok,
+            now_ms,
+        )
+    {
+        return;
+    }
     let previous = match state
         .overlay_nodes
         .update_srflx_endpoints(self_id, &candidates, nat.as_deref(), udp_dialer_ok)
@@ -2644,27 +3543,23 @@ async fn handle_overlay_srflx(
         &candidates,
         nat.as_deref(),
         udp_dialer_ok,
-        bson::DateTime::now().timestamp_millis(),
+        now_ms_truncated().timestamp_millis(),
     );
     let before = previous.clone().unwrap_or_else(|| self_node.clone());
     note_probe_addresses(state, self_id, previous, |n| {
         n.srflx_endpoints = candidates.clone()
     });
-    let cache_stale = self_node.srflx_endpoints != candidates
-        || self_node.srflx_nat != nat
-        || self_node.udp_dialer_ok != udp_dialer_ok;
     let mut updated = self_node;
     updated.srflx_endpoints = candidates;
     updated.srflx_nat = nat;
     updated.udp_dialer_ok = udp_dialer_ok;
+    updated.last_seen_at = now_ms_truncated();
+    updated.status = AgentStatus::Online;
     crate::org_relay::resolve_and_cache_node_bucket(state, &updated);
+    write_through_current_node(state, &updated);
     if unchanged {
-        if cache_stale {
-            invalidate_current_node(updated.tenant_id, &updated.machine_id);
-        }
         return;
     }
-    invalidate_current_node(updated.tenant_id, &updated.machine_id);
     let epoch = next_epoch();
     fan_upsert_shaped(state, &updated, epoch, true).await;
     // GEO-04 — a trickled address can contradict the zone the node's
@@ -2706,6 +3601,10 @@ async fn handle_overlay_netcheck(
             "overlay.netcheck: capability vector changed"
         );
     }
+    let now_ms = now_ms_truncated().timestamp_millis();
+    if !netcheck_needs_persist(Some(&self_node), caps, now_ms) {
+        return;
+    }
     let previous = match state
         .overlay_nodes
         .update_netcheck_caps(self_id, caps)
@@ -2719,8 +3618,10 @@ async fn handle_overlay_netcheck(
     };
     let mut updated = self_node;
     updated.caps = Some(caps);
-    updated.caps_measured_at = Some(bson::DateTime::now());
-    invalidate_current_node(updated.tenant_id, &updated.machine_id);
+    updated.caps_measured_at = Some(now_ms_truncated());
+    updated.last_seen_at = now_ms_truncated();
+    updated.status = AgentStatus::Online;
+    write_through_current_node(state, &updated);
     if netcheck_fanout_unchanged(previous.as_ref(), caps) {
         return;
     }
@@ -2734,7 +3635,7 @@ async fn handle_overlay_netcheck(
 fn fresh_caps(node: &OverlayNode) -> Option<meshharbor_remote_control::signaling::CapVectorWire> {
     const CAPS_FRESH_MS: i64 = 60 * 60 * 1000; // 3 × the 20-min cadence
     let at = node.caps_measured_at?;
-    let age_ms = bson::DateTime::now().timestamp_millis() - at.timestamp_millis();
+    let age_ms = now_ms_truncated().timestamp_millis() - at.timestamp_millis();
     if age_ms > CAPS_FRESH_MS {
         return None;
     }
@@ -2763,12 +3664,12 @@ pub fn revoke_agent_admission(state: &NetworkState, agent_id: ObjectId) {
         .filter(|entry| matches!(entry.node_ref, NodeRef::Agent { agent_id: id } if id == agent_id))
         .map(|entry| entry.value().clone())
         .collect();
-    invalidate_agent_freshness(agent_id);
+    invalidate_agent_freshness(state, agent_id);
     let mut affected_tenants = std::collections::HashSet::new();
     for node in victims {
         let Some(id) = node.id else { continue };
         affected_tenants.insert(node.tenant_id);
-        invalidate_current_node(node.tenant_id, &node.machine_id);
+        invalidate_current_node(state, node.tenant_id, &node.machine_id);
         state.admission_nodes.remove(&id);
         let msg = ServerMsg::OverlayNetmapDelta {
             epoch: next_epoch(),
@@ -2814,7 +3715,9 @@ pub fn revoke_agent_admission(state: &NetworkState, agent_id: ObjectId) {
         let st = state.clone();
         handle.spawn(async move {
             for tenant_id in affected_tenants {
-                crate::service_registry::broadcast_service_map_for_tenant(&st, tenant_id).await;
+                if !tenant_has_no_overlay_services(&st, tenant_id).await {
+                    crate::service_registry::broadcast_service_map_for_tenant(&st, tenant_id).await;
+                }
             }
         });
     }
@@ -2833,15 +3736,15 @@ pub async fn handle_overlay_disconnect(state: &NetworkState, ident: NodeIdentity
 }
 
 async fn overlay_leave(state: &NetworkState, ident: NodeIdentity, graceful: bool) {
-    NODE_IDENTITY_HOT_CACHE.remove(&ident);
+    state.overlay_caches.node_identity.invalidate(&ident);
     if let NodeIdentity::Agent(agent_id) = ident {
-        invalidate_agent_freshness(agent_id);
+        invalidate_agent_freshness(state, agent_id);
     }
     let Some((tenant_id, machine_id, _name)) = resolve_tenant_and_machine(state, ident).await
     else {
         return;
     };
-    invalidate_current_node(tenant_id, &machine_id);
+    invalidate_current_node(state, tenant_id, &machine_id);
     let Ok(Some(self_node)) = state
         .overlay_nodes
         .find_live_by_tenant_and_machine(tenant_id, &machine_id)
@@ -2864,7 +3767,7 @@ async fn overlay_leave(state: &NetworkState, ident: NodeIdentity, graceful: bool
         .overlay_nodes
         .mark_status(self_id, AgentStatus::Offline)
         .await;
-    if !self_node.is_key_authorized_at(bson::DateTime::now()) {
+    if !self_node.is_key_authorized_at(now_ms_truncated()) {
         let evicted = state
             .overlay_nodes
             .revoke_current_key(self_id, "expired")
@@ -2924,12 +3827,12 @@ async fn handle_org_relay_discover(
     {
         return;
     }
-    let peer = match state.overlay_nodes.base.find_by_id(peer_node_id).await {
+    let peer = match node_by_id_cached(state, peer_node_id).await {
         Ok(peer)
             if peer.tenant_id == requester.tenant_id
                 && peer_node_id != requester_id
                 && peer.deleted_at.is_none()
-                && peer.is_key_authorized_at(bson::DateTime::now()) =>
+                && peer.is_key_authorized_at(now_ms_truncated()) =>
         {
             peer
         }
@@ -2979,12 +3882,12 @@ async fn handle_org_relay_fallback_request(
     {
         return;
     }
-    let peer = match state.overlay_nodes.base.find_by_id(peer_node_id).await {
+    let peer = match node_by_id_cached(state, peer_node_id).await {
         Ok(peer)
             if peer.tenant_id == requester.tenant_id
                 && peer_node_id != requester_id
                 && peer.deleted_at.is_none()
-                && peer.is_key_authorized_at(bson::DateTime::now()) =>
+                && peer.is_key_authorized_at(now_ms_truncated()) =>
         {
             peer
         }
@@ -3022,43 +3925,114 @@ pub(crate) fn org_fallback_forced_derp(state: &NetworkState, pk: &str) -> bool {
 }
 
 /// Mint symmetric coturn creds for a relay leg to `peer_node_id`.
+/// WS-3: Protected by per-agent token bucket (10/s burst 20), per-denied-pair
+/// 5s cooldown, RAM cache resolution for node/peer/ACL/source/zones, and a
+/// narrow carrier-policy negative memo keyed by
+/// `(self_id, peer_id, zone_rev, auth_rev, eligibility_gen, derp_mux_failed)`.
 async fn handle_overlay_relay_request(
     state: &NetworkState,
     ident: NodeIdentity,
     peer_node_id: ObjectId,
     evidence: RelayRequestEvidence,
 ) {
+    let guard_on = relay_request_guard_enabled(state);
+    let req_now = Instant::now();
+    if guard_on
+        && !state
+            .overlay_caches
+            .check_relay_request_agent_bucket(ident.connection_key(), req_now)
+    {
+        debug!(?ident, peer = %peer_node_id, "overlay.relay_request: per-agent rate limit absorbed storm");
+        return;
+    }
+
     let Some(self_node) = current_node(state, ident).await else {
         debug!(?ident, "overlay.relay_request before join; ignoring");
         return;
     };
     let Some(self_id) = self_node.id else { return };
 
+    if guard_on
+        && !evidence.derp_mux_failed
+        && state
+            .overlay_caches
+            .is_relay_pair_denied_cooldown(self_id, peer_node_id, req_now)
+    {
+        maybe_emit_relay_denied(state, &self_node, peer_node_id, "pair_cooldown");
+        return;
+    }
+
     // Cross-tenant & live/authorized-key gate: the peer must be live and
-    // key-authorized in the requester's tenant.
-    let peer = match state.overlay_nodes.base.find_by_id(peer_node_id).await {
+    // key-authorized in the requester's tenant (resolved from RAM cache).
+    let now_dt = now_ms_truncated();
+    let peer = match node_by_id_cached(state, peer_node_id).await {
         Ok(p)
             if p.tenant_id == self_node.tenant_id
                 && peer_node_id != self_id
                 && p.deleted_at.is_none()
-                && p.is_key_authorized_at(bson::DateTime::now()) =>
+                && p.is_key_authorized_at(now_dt) =>
         {
             p
         }
         Ok(p) if p.tenant_id != self_node.tenant_id => {
             warn!(%self_id, peer = %peer_node_id, peer_tenant = %p.tenant_id,
                 "overlay.relay_request across tenants; refusing");
+            if guard_on {
+                state
+                    .overlay_caches
+                    .note_relay_pair_denied(self_id, peer_node_id, req_now);
+            }
+            maybe_emit_relay_denied(state, &self_node, peer_node_id, "cross_tenant");
             return;
         }
         Ok(_) => {
             debug!(peer = %peer_node_id, "overlay.relay_request: peer deleted or key unauthorized; refusing");
+            if guard_on {
+                state
+                    .overlay_caches
+                    .note_relay_pair_denied(self_id, peer_node_id, req_now);
+            }
+            maybe_emit_relay_denied(state, &self_node, peer_node_id, "peer_unauthorized");
             return;
         }
         Err(e) => {
             debug!(peer = %peer_node_id, %e, "overlay.relay_request: peer not found");
+            if guard_on {
+                state
+                    .overlay_caches
+                    .note_relay_pair_denied(self_id, peer_node_id, req_now);
+            }
             return;
         }
     };
+
+    // WS-3 (P0.16): Narrow carrier-policy negative memo checked against the
+    // exact `(self_id, peer_id, zone_rev, auth_rev, eligibility_gen, derp_mux_failed)`
+    // tuple so an eligible org_relay, zone change, ACL change, or derp_mux_failed
+    // recovery is NEVER suppressed.
+    let snap = crate::network_zones::TenantZoneSnapshot::load(state, self_node.tenant_id).await;
+    let auth_rev_fence = state
+        .overlay_caches
+        .cached_tenant_auth_rev(self_node.tenant_id);
+    let elig_fence = state.org_relay.eligibility_generation();
+    let neg_memo_key = (
+        self_id,
+        peer_node_id,
+        snap.revision,
+        auth_rev_fence,
+        elig_fence,
+        evidence.derp_mux_failed,
+    );
+    if guard_on
+        && !evidence.derp_mux_failed
+        && !snap.read_failed
+        && state
+            .overlay_caches
+            .has_carrier_negative_memo(&neg_memo_key, req_now)
+    {
+        maybe_emit_relay_denied(state, &self_node, peer_node_id, "carrier_policy_denied");
+        return;
+    }
 
     // Overlay ACL — a TURN grant is a carrier for the very pair the netmap may
     // have just denied. Without this check a denied pair simply asks for relay
@@ -3072,6 +4046,12 @@ async fn handle_overlay_relay_request(
             if acl.enforcing() {
                 warn!(%self_id, peer = %peer_node_id,
                     "overlay acl: relay_request for a peer this node may not reach; refusing");
+                if guard_on {
+                    state
+                        .overlay_caches
+                        .note_relay_pair_denied(self_id, peer_node_id, req_now);
+                }
+                maybe_emit_relay_denied(state, &self_node, peer_node_id, "acl_denied");
                 return;
             }
             debug!(%self_id, peer = %peer_node_id,
@@ -3086,7 +4066,10 @@ async fn handle_overlay_relay_request(
     // same-zone ORG/TURN coexistence.
     let org_outcome = crate::org_relay::maybe_mint(state, &self_node, &peer).await;
     if org_outcome == crate::org_relay::MintOutcome::Handled
-        && business_isolation::is_resolved_backbone_only_pair(state, &self_node, &peer).await
+        && business_isolation::is_resolved_backbone_only_pair_with_snapshot(
+            state, &snap, &self_node, &peer,
+        )
+        .await
     {
         return;
     }
@@ -3094,7 +4077,30 @@ async fn handle_overlay_relay_request(
     // #21 — no TURN or forced-DERP carrier across the mainland line, whatever
     // the ACL says. After the org offer, whose planner refuses (and audits)
     // the same pair on its own.
-    if business_isolation::refuses_pair(state, &self_node, &peer, "turn grant").await {
+    if business_isolation::refuses_pair_with_snapshot(
+        state,
+        &snap,
+        &self_node,
+        &peer,
+        "turn grant",
+    )
+    .await
+    {
+        if guard_on {
+            state
+                .overlay_caches
+                .note_relay_pair_denied(self_id, peer_node_id, req_now);
+            if !evidence.derp_mux_failed
+                && !snap.read_failed
+                && org_outcome != crate::org_relay::MintOutcome::Handled
+                && state.org_relay.eligibility_generation() == elig_fence
+            {
+                state
+                    .overlay_caches
+                    .note_carrier_negative_memo(neg_memo_key, req_now);
+            }
+        }
+        maybe_emit_relay_denied(state, &self_node, peer_node_id, "business_isolation");
         return;
     }
 
@@ -3173,7 +4179,6 @@ async fn handle_overlay_relay_request(
         needs_tls_relay(&self_node) || needs_tls_relay(&peer),
     )
     .await;
-    let snap = crate::network_zones::TenantZoneSnapshot::load(state, self_node.tenant_id).await;
     if snap.read_failed {
         warn!(%pair_key, requester = %self_id, "overlay relay: network zones unreadable; refusing grant");
         return;
@@ -3181,6 +4186,20 @@ async fn handle_overlay_relay_request(
     if snap.has_zones() {
         if snap.nodes_require_backbone_only_sync(&self_node, &peer) {
             warn!(%pair_key, requester = %self_id, "overlay relay: strict cross-zone pair cannot use TURN relay; refusing grant");
+            if guard_on {
+                state
+                    .overlay_caches
+                    .note_relay_pair_denied(self_id, peer_node_id, req_now);
+                if !evidence.derp_mux_failed
+                    && org_outcome != crate::org_relay::MintOutcome::Handled
+                    && state.org_relay.eligibility_generation() == elig_fence
+                {
+                    state
+                        .overlay_caches
+                        .note_carrier_negative_memo(neg_memo_key, req_now);
+                }
+            }
+            maybe_emit_relay_denied(state, &self_node, peer_node_id, "zone_backbone_only");
             return;
         }
         let pa = snap.ice_policy_for(snap.resolve_node_sync(&self_node));
@@ -3746,11 +4765,11 @@ async fn handle_org_relay_loss(
     ) {
         return;
     }
-    let peer = match state.overlay_nodes.base.find_by_id(peer_node_id).await {
+    let peer = match node_by_id_cached(state, peer_node_id).await {
         Ok(p)
             if p.tenant_id == reporter.tenant_id
                 && p.deleted_at.is_none()
-                && p.is_key_authorized_at(bson::DateTime::now()) =>
+                && p.is_key_authorized_at(now_ms_truncated()) =>
         {
             p
         }
@@ -3974,7 +4993,7 @@ pub async fn propagate_node_rename(
     };
     let updated = match write {
         Ok(n) => n,
-        Err(DaoError::DuplicateKey(_)) => {
+        Err(DaoError::DuplicateKey { .. }) => {
             // Lost the in-flight race the best-effort de-dup couldn't see —
             // an epoch suffix is unique by construction.
             let fallback = format!("{base}-{}", next_epoch());
@@ -4002,7 +5021,7 @@ pub async fn propagate_node_rename(
         }
     };
     let label = updated.name.clone();
-    invalidate_current_node(updated.tenant_id, &updated.machine_id);
+    invalidate_current_node(state, updated.tenant_id, &updated.machine_id);
     tracing::info!(node = %node_id.to_hex(), old = %node.name, new = %label,
         "overlay node renamed — refanning peers");
     refan_node(state, &updated).await;
@@ -4114,7 +5133,7 @@ pub async fn release_overlay_node(
     let before = match state.overlay_nodes.release(node_id).await {
         Ok(Some(b)) => b,
         Ok(None) => {
-            invalidate_current_node(node.tenant_id, &node.machine_id);
+            invalidate_current_node(state, node.tenant_id, &node.machine_id);
             debug!(%node_id, "overlay release: already released; no-op");
             return None;
         }
@@ -4123,19 +5142,20 @@ pub async fn release_overlay_node(
             return None;
         }
     };
-    invalidate_current_node(before.tenant_id, &before.machine_id);
+    invalidate_current_node(state, before.tenant_id, &before.machine_id);
     // FR-19 — trigger 4 of §7: a removed device's relay sessions (as member
     // or as relay) are torn down by push, not left to expire.
     crate::org_relay::revoke_node(state, node_id, "device_removed").await;
 
-    // 3 — pool the host. Best-effort: a failure leaks, never conflicts.
-    let host = state
-        .overlay_networks
-        .base
-        .find_by_id(before.network_id)
-        .await
-        .ok()
-        .and_then(|net| net.host_of_ip(&before.overlay_ip));
+    // 3 — pool the host across primary AND secondary overlay blocks (`P2-13`).
+    // Best-effort: a failure leaks, never conflicts.
+    let host = match state.overlay_networks.find_by_id(before.network_id).await {
+        Ok(net) => {
+            let blocks = state.overlay_networks.block_list(&net).await;
+            blocks.ordinal_for_ip(&before.overlay_ip)
+        }
+        Err(_) => None,
+    };
     let host_recycled = match host {
         Some(h) => state
             .overlay_networks
@@ -4156,6 +5176,13 @@ pub async fn release_overlay_node(
         .bump_auth_revision(before.tenant_id)
         .await
         .unwrap_or(1);
+    state
+        .overlay_caches
+        .record_tenant_auth_rev(before.tenant_id, auth_revision);
+    state
+        .core
+        .control_cache
+        .invalidate_overlay_key(before.tenant_id, node_id, Some(before.network_id));
     fan_delta_to(
         state,
         &peers,
@@ -4201,8 +5228,10 @@ pub async fn release_overlay_node(
         }),
     )
     .await;
-    crate::service_registry::broadcast_service_map_for_tenant_local(state, before.tenant_id)
-        .await;
+    if !tenant_has_no_overlay_services(state, before.tenant_id).await {
+        crate::service_registry::broadcast_service_map_for_tenant_local(state, before.tenant_id)
+            .await;
+    }
 
     // Drop any DERP registration this node holds. Already inert (it is keyed by
     // pubkey and no peer carries this node's key any more, and `handle_derp_socket`
@@ -4268,7 +5297,8 @@ pub async fn apply_removes_ctrl(state: &NetworkState, ctrl: &serde_json::Value) 
         .get("auth_revision")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    invalidate_current_node_by_id(node_id);
+    invalidate_current_node_by_id(state, node_id);
+    state.overlay_caches.record_tenant_auth_rev(tid, auth_revision);
 
     let peers = state
         .overlay_nodes
@@ -4285,7 +5315,7 @@ pub async fn apply_removes_ctrl(state: &NetworkState, ctrl: &serde_json::Value) 
         vec![node_id],
     )
     .await;
-    if let Ok(tombstone) = state.overlay_nodes.base.find_by_id(node_id).await {
+    if let Ok(tombstone) = state.overlay_nodes.find_by_id(node_id).await {
         send_to_node(
             state,
             &tombstone,
@@ -4298,15 +5328,21 @@ pub async fn apply_removes_ctrl(state: &NetworkState, ctrl: &serde_json::Value) 
         )
         .await;
     }
-    crate::service_registry::broadcast_service_map_for_tenant_local(state, tid).await;
+    if !tenant_has_no_overlay_services(state, tid).await {
+        crate::service_registry::broadcast_service_map_for_tenant_local(state, tid).await;
+    }
     debug!(%tid, %node_id, peers = peers.len(),
         "overlay: removes re-fanned from another pod's removal");
 }
 
 /// B3 — invalidate the local pod's cached tenant ACL so the next read queries
-/// MongoDB directly.
-pub fn invalidate_tenant_acl_cache(tenant_id: ObjectId) {
-    LAST_GOOD_ACL.remove(&tenant_id);
+/// PostgreSQL directly.
+pub fn invalidate_tenant_acl_cache(state: &NetworkState, tenant_id: ObjectId) {
+    state.overlay_caches.last_good_acl.remove(&tenant_id);
+    state
+        .overlay_caches
+        .acl
+        .invalidate_where(|(t, _)| *t == tenant_id);
 }
 
 /// B3 — re-fan local sockets, rebuild local DERP ACL, and reconcile local
@@ -4341,20 +5377,22 @@ async fn personal_owner(
         // trusted personal owner. Recomputed from the agent after ACK.
         return Ok(Some(ObjectId::from_bytes([0; 12])));
     }
-    let raw = state
-        .core
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(bson::doc! { "_id": agent_id })
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("agent missing"))?;
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT owner_user_id, personal_access_owner_id FROM agents WHERE id = $1",
+    )
+    .bind(agent_id)
+    .fetch_optional(state.core.db.pool())
+    .await?;
+    let (owner_user_id_str, personal_owner_str) =
+        row.ok_or_else(|| anyhow::anyhow!("agent missing"))?;
+    let owner_user_id = ObjectId::parse_str(&owner_user_id_str).ok();
     // Preserve the ceiling even when ownership changes; only an explicit reviewed
     // profile migration may move it. No administrative reassign bypass.
-    Ok(raw
-        .get_object_id("personal_access_owner_id")
-        .ok()
+    Ok(personal_owner_str
+        .as_deref()
+        .and_then(|s| ObjectId::parse_str(s).ok())
         .map(|owner| {
-            if raw.get_object_id("owner_user_id").ok() == Some(owner) {
+            if owner_user_id == Some(owner) {
                 owner
             } else {
                 ObjectId::from_bytes([0; 12])
@@ -4362,38 +5400,14 @@ async fn personal_owner(
         }))
 }
 
-/// Reserve the authority generation BEFORE reading any capability inputs.
-pub(crate) async fn reserve_access_revision(
+async fn resolve_agent_access_posture(
     state: &NetworkState,
-    tenant_id: ObjectId,
-) -> anyhow::Result<Option<u64>> {
-    if state
-        .overlay_networks
-        .find_for_tenant(tenant_id)
-        .await?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    Ok(Some(
-        state.overlay_networks.bump_auth_revision(tenant_id).await?,
-    ))
-}
-
-async fn store_access_projection(
-    state: &NetworkState,
-    tenant_id: ObjectId,
+    node: &OverlayNode,
     agent_id: ObjectId,
-    revision: u64,
-    connection: Option<(&str, &str, bool)>,
-) -> anyhow::Result<Option<OverlayNode>> {
-    let Some(node) = state
-        .overlay_nodes
-        .find_live_by_agent(tenant_id, agent_id)
-        .await?
-    else {
-        return Ok(None);
-    };
+) -> anyhow::Result<(
+    Option<ObjectId>,
+    Option<meshharbor_remote_control::models::TemporaryMark>,
+)> {
     let owner = personal_owner(state, agent_id).await?;
     // Always enforce existing temporary grants regardless of the issuance flag.
     let grant = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
@@ -4426,6 +5440,103 @@ async fn store_access_projection(
             None => None,
         },
     };
+    Ok((owner, mark))
+}
+
+/// WS-2 (P0.12): Rebind an unchanged routine reconnect's connection identity in
+/// ONE PG SQL UPDATE (clearing stale per-connection apply/sent/delivered receipts
+/// and bumping `connection_seq`) WITHOUT bumping tenant `auth_revision`!
+async fn rebind_unchanged_join_connection(
+    state: &NetworkState,
+    node: &OverlayNode,
+    agent_id: ObjectId,
+    conn: &str,
+    instance: &str,
+    supports_deadlines: bool,
+) -> anyhow::Result<OverlayNode> {
+    anyhow::ensure!(
+        state.org_relay.live_conn(agent_id).as_deref() == Some(conn),
+        "stale overlay join connection"
+    );
+    let id = node
+        .id
+        .ok_or_else(|| anyhow::anyhow!("overlay node missing id"))?;
+    let origin = state.pod.origin();
+    let res = sqlx::query(
+        "UPDATE overlay_nodes \
+         SET access_connection_id = $1, \
+             access_connection_origin = $2, \
+             access_process_instance = $3, \
+             supports_invite_deadlines = $4, \
+             connection_seq = connection_seq + 1, \
+             access_applied_connection_id = NULL, \
+             access_applied_origin = NULL, \
+             access_applied_auth_revision = NULL, \
+             access_applied_epoch = NULL, \
+             access_sent_auth_revision = NULL, \
+             access_sent_epoch = NULL, \
+             netmap_delivered_connection_id = NULL, \
+             netmap_delivered_origin = NULL \
+         WHERE id = $5 \
+           AND tenant_id = $6 \
+           AND deleted_at IS NULL",
+    )
+    .bind(conn)
+    .bind(&origin)
+    .bind(instance)
+    .bind(supports_deadlines)
+    .bind(id)
+    .bind(node.tenant_id)
+    .execute(state.core.db.pool())
+    .await?;
+    anyhow::ensure!(
+        res.rows_affected() == 1,
+        "joining overlay node disappeared"
+    );
+    state.overlay_caches.active_access_barriers.remove(&id);
+    let mut updated = node.clone();
+    updated.supports_invite_deadlines = supports_deadlines;
+    Ok(updated)
+}
+
+/// Reserve the authority generation BEFORE reading any capability inputs.
+pub(crate) async fn reserve_access_revision(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> anyhow::Result<Option<u64>> {
+    if state
+        .overlay_networks
+        .find_for_tenant(tenant_id)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let rev = state.overlay_networks.bump_auth_revision(tenant_id).await?;
+    state.overlay_caches.record_tenant_auth_rev(tenant_id, rev);
+    state
+        .core
+        .control_cache
+        .overlay_network
+        .invalidate(&tenant_id);
+    Ok(Some(rev))
+}
+
+async fn store_access_projection(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    revision: u64,
+    connection: Option<(&str, &str, bool)>,
+) -> anyhow::Result<Option<OverlayNode>> {
+    let Some(node) = state
+        .overlay_nodes
+        .find_live_by_agent(tenant_id, agent_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (owner, mark) = resolve_agent_access_posture(state, &node, agent_id).await?;
     access_projection_pause(state, agent_id).await;
     anyhow::ensure!(
         state
@@ -4435,49 +5546,90 @@ async fn store_access_projection(
             == revision,
         "stale access projection generation before commit"
     );
-    let mut set = bson::doc! {"personal_access_owner_id":bson::to_bson(&owner)?,
-    "temporary":bson::to_bson(&mark)?,"access_projection_revision":revision as i64};
-    let mut update = bson::doc! {};
-    if let Some((conn, instance, supports_deadlines)) = connection {
+    let id = node
+        .id
+        .ok_or_else(|| anyhow::anyhow!("overlay node missing id"))?;
+    let owner_hex = owner.map(|o| o.to_hex());
+    let mark_json = mark
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()?;
+    let prev_temp_json = node
+        .temporary
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()?;
+    let check_prev_temp = mark.is_none();
+
+    let rows_affected = if let Some((conn, instance, supports_deadlines)) = connection {
         anyhow::ensure!(
             state.org_relay.live_conn(agent_id).as_deref() == Some(conn),
             "stale overlay join connection"
         );
-        set.insert("access_connection_id", conn);
-        set.insert("access_connection_origin", state.pod.origin());
-        set.insert("access_process_instance", instance);
-        set.insert("supports_invite_deadlines", supports_deadlines);
-        update.insert("$unset",bson::doc! {"access_applied_connection_id":"","access_applied_origin":"",
-            "access_applied_auth_revision":"","access_applied_epoch":"","access_sent_auth_revision":"","access_sent_epoch":"","netmap_delivered_connection_id":"","netmap_delivered_origin":""});
-    }
-    update.insert("$set", set);
-    let id = node
-        .id
-        .ok_or_else(|| anyhow::anyhow!("overlay node missing id"))?;
-    // Fence against a concurrent staged `make_temporary` mark that landed
-    // AFTER we read `node.temporary == None` (even if our join reserved a
-    // higher revision): when writing `temporary = None`, require the node to
-    // still hold the same `temporary` state we read.
-    let mut filter = bson::doc! {
-        "_id": id,
-        "tenant_id": tenant_id,
-        "deleted_at": null,
-        "$or": [
-            { "access_projection_revision": { "$exists": false } },
-            { "access_projection_revision": { "$lt": revision as i64 } },
-        ],
+        let origin = state.pod.origin();
+        sqlx::query(
+            "UPDATE overlay_nodes \
+             SET personal_access_owner_id = $1, \
+                 temporary = $2, \
+                 access_projection_revision = $3, \
+                 access_connection_id = $4, \
+                 access_connection_origin = $5, \
+                 access_process_instance = $6, \
+                 supports_invite_deadlines = $7, \
+                 connection_seq = connection_seq + 1, \
+                 access_applied_connection_id = NULL, \
+                 access_applied_origin = NULL, \
+                 access_applied_auth_revision = NULL, \
+                 access_applied_epoch = NULL, \
+                 access_sent_auth_revision = NULL, \
+                 access_sent_epoch = NULL, \
+                 netmap_delivered_connection_id = NULL, \
+                 netmap_delivered_origin = NULL \
+             WHERE id = $8 \
+               AND tenant_id = $9 \
+               AND deleted_at IS NULL \
+               AND (access_projection_revision IS NULL OR access_projection_revision < $3) \
+               AND (NOT $10 OR temporary IS NOT DISTINCT FROM $11)",
+        )
+        .bind(&owner_hex)
+        .bind(&mark_json)
+        .bind(revision as i64)
+        .bind(conn)
+        .bind(&origin)
+        .bind(instance)
+        .bind(supports_deadlines)
+        .bind(id)
+        .bind(tenant_id)
+        .bind(check_prev_temp)
+        .bind(&prev_temp_json)
+        .execute(state.core.db.pool())
+        .await?
+        .rows_affected()
+    } else {
+        sqlx::query(
+            "UPDATE overlay_nodes \
+             SET personal_access_owner_id = $1, \
+                 temporary = $2, \
+                 access_projection_revision = $3 \
+             WHERE id = $4 \
+               AND tenant_id = $5 \
+               AND deleted_at IS NULL \
+               AND (access_projection_revision IS NULL OR access_projection_revision < $3) \
+               AND (NOT $6 OR temporary IS NOT DISTINCT FROM $7)",
+        )
+        .bind(&owner_hex)
+        .bind(&mark_json)
+        .bind(revision as i64)
+        .bind(id)
+        .bind(tenant_id)
+        .bind(check_prev_temp)
+        .bind(&prev_temp_json)
+        .execute(state.core.db.pool())
+        .await?
+        .rows_affected()
     };
-    if mark.is_none() {
-        filter.insert("temporary", bson::to_bson(&node.temporary)?);
-    }
-    let committed = state
-        .overlay_nodes
-        .base
-        .collection()
-        .update_one(filter, update)
-        .await?;
     anyhow::ensure!(
-        committed.matched_count == 1,
+        rows_affected == 1,
         "stale access projection writer rejected"
     );
     anyhow::ensure!(
@@ -4488,8 +5640,8 @@ async fn store_access_projection(
             == revision,
         "access authority changed during projection commit"
     );
-    invalidate_current_node_by_id(id);
-    Ok(Some(state.overlay_nodes.base.find_by_id(id).await?))
+    invalidate_current_node_by_id(state, id);
+    Ok(Some(state.overlay_nodes.find_by_id(id).await?))
 }
 
 pub async fn sync_temporary_mark(
@@ -4573,8 +5725,9 @@ async fn refresh_access_projection(
     state.org_relay.invalidate_mode(tenant_id);
     state.org_relay.invalidate_eligibility();
     crate::org_relay::invalidate_relay_approved_cache(tenant_id);
-    crate::network_zones::invalidate_tenant_cache(tenant_id);
-    invalidate_tenant_overlay_caches(tenant_id);
+    crate::network_zones::invalidate_tenant_cache(state, tenant_id);
+    invalidate_tenant_overlay_caches(state, tenant_id);
+    state.overlay_caches.record_tenant_auth_rev(tenant_id, revision);
     access_refresh_checkpoint(state, tenant_id, "network")?;
     let Some(network) = state.overlay_networks.find_for_tenant(tenant_id).await? else {
         return Ok(0);
@@ -4591,7 +5744,7 @@ async fn refresh_access_projection(
         "access authority generation changed before propagation"
     );
     let acl = try_load_acl(state, tenant_id, PolicyLoad::WhenGating).await?;
-    LAST_GOOD_ACL.insert(tenant_id, acl);
+    state.overlay_caches.last_good_acl.insert(tenant_id, acl);
     access_refresh_checkpoint(state, tenant_id, "nodes")?;
     let nodes = state
         .overlay_nodes
@@ -4626,7 +5779,9 @@ async fn refresh_access_projection(
             == revision,
         "access authority generation changed during propagation"
     );
-    crate::service_registry::broadcast_service_map_for_tenant_local(state, tenant_id).await;
+    if !tenant_has_no_overlay_services(state, tenant_id).await {
+        crate::service_registry::broadcast_service_map_for_tenant_local(state, tenant_id).await;
+    }
     Ok(revision)
 }
 
@@ -4713,13 +5868,54 @@ async fn wait_access_applied(
     let id = node
         .id
         .ok_or_else(|| anyhow::anyhow!("access target node missing id"))?;
-    let raw_nodes = state.core.db.collection::<bson::Document>("overlay_nodes");
-    let raw = raw_nodes
-        .find_one(bson::doc! {"_id":id,"deleted_at":null})
+
+    struct AccessBarrierRow {
+        access_connection_id: Option<String>,
+        access_connection_origin: Option<String>,
+        access_sent_auth_revision: Option<i64>,
+        access_sent_epoch: Option<i64>,
+        access_applied_connection_id: Option<String>,
+        access_applied_origin: Option<String>,
+        access_applied_auth_revision: Option<i64>,
+        access_applied_epoch: Option<i64>,
+    }
+
+    let load_barrier_row = || async {
+        let row = sqlx::query(
+            "SELECT access_connection_id, access_connection_origin, \
+                    access_sent_auth_revision, access_sent_epoch, \
+                    access_applied_connection_id, access_applied_origin, \
+                    access_applied_auth_revision, access_applied_epoch \
+             FROM overlay_nodes \
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(state.core.db.pool())
+        .await?;
+        match row {
+            None => Ok::<Option<AccessBarrierRow>, anyhow::Error>(None),
+            Some(r) => Ok(Some(AccessBarrierRow {
+                access_connection_id: r.try_get("access_connection_id")?,
+                access_connection_origin: r.try_get("access_connection_origin")?,
+                access_sent_auth_revision: r.try_get("access_sent_auth_revision")?,
+                access_sent_epoch: r.try_get("access_sent_epoch")?,
+                access_applied_connection_id: r.try_get("access_applied_connection_id")?,
+                access_applied_origin: r.try_get("access_applied_origin")?,
+                access_applied_auth_revision: r.try_get("access_applied_auth_revision")?,
+                access_applied_epoch: r.try_get("access_applied_epoch")?,
+            })),
+        }
+    };
+
+    let raw = load_barrier_row()
         .await?
         .ok_or_else(|| anyhow::anyhow!("access target disappeared"))?;
-    let connection = raw.get_str("access_connection_id")?.to_owned();
-    let origin = raw.get_str("access_connection_origin")?.to_owned();
+    let connection = raw
+        .access_connection_id
+        .ok_or_else(|| anyhow::anyhow!("access target missing access_connection_id"))?;
+    let origin = raw
+        .access_connection_origin
+        .ok_or_else(|| anyhow::anyhow!("access target missing access_connection_origin"))?;
     if let Some(token) = presence.as_deref() {
         let owner = meshharbor_core::cluster::directory::OwnerRecord::parse(token)
             .ok_or_else(|| anyhow::anyhow!("invalid connection owner record"))?;
@@ -4735,6 +5931,36 @@ async fn wait_access_applied(
             "online overlay target has no confirmed connection owner"
         );
     }
+
+    // WS-2e (P0.14): Register per-node Notify waiter on OverlayCaches BEFORE
+    // querying PG; clean up via RAII guard when done so 0 waiters linger at idle.
+    struct BarrierWaiterGuard {
+        caches: Arc<OverlayCaches>,
+        node_id: ObjectId,
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl Drop for BarrierWaiterGuard {
+        fn drop(&mut self) {
+            self.caches
+                .access_barrier_waiters
+                .remove_if(&self.node_id, |_, existing| {
+                    Arc::ptr_eq(existing, &self.notify)
+                });
+        }
+    }
+    let notify = state
+        .overlay_caches
+        .access_barrier_waiters
+        .entry(id)
+        .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+        .value()
+        .clone();
+    let _waiter_guard = BarrierWaiterGuard {
+        caches: Arc::clone(&state.overlay_caches),
+        node_id: id,
+        notify: Arc::clone(&notify),
+    };
+
     let timeout = if cfg!(feature = "access-authority-test-support") {
         std::time::Duration::from_millis(1200)
     } else {
@@ -4742,6 +5968,12 @@ async fn wait_access_applied(
     };
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        // P0.14 race-free registration: `.enable()` BEFORE querying PG so an
+        // ACK landing mid-query can NEVER be missed!
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         anyhow::ensure!(
             state
                 .overlay_networks
@@ -4750,13 +5982,12 @@ async fn wait_access_applied(
                 == revision,
             "authority changed while waiting for access apply"
         );
-        let raw = raw_nodes
-            .find_one(bson::doc! {"_id":id,"deleted_at":null})
+        let raw = load_barrier_row()
             .await?
             .ok_or_else(|| anyhow::anyhow!("access target disappeared during apply"))?;
         anyhow::ensure!(
-            raw.get_str("access_connection_id").ok() == Some(connection.as_str())
-                && raw.get_str("access_connection_origin").ok() == Some(origin.as_str()),
+            raw.access_connection_id.as_deref() == Some(connection.as_str())
+                && raw.access_connection_origin.as_deref() == Some(origin.as_str()),
             "access target connection changed during apply"
         );
         // Recheck the directory too: a reconnect whose new join has not yet
@@ -4770,22 +6001,25 @@ async fn wait_access_applied(
                 .flatten();
             anyhow::ensure!(now == presence, "access target owner changed during apply");
         }
-        let sent_epoch = raw.get_i64("access_sent_epoch").ok();
-        if raw.get_i64("access_sent_auth_revision").ok() == Some(revision as i64)
-            && raw.get_i64("access_applied_auth_revision").ok() == Some(revision as i64)
+        let sent_epoch = raw.access_sent_epoch;
+        if raw.access_sent_auth_revision == Some(revision as i64)
+            && raw.access_applied_auth_revision == Some(revision as i64)
             && sent_epoch.is_some()
             // A full-netmap ack carries epoch 0 (see `handle_overlay_netmap_ack`).
-            && matches!(raw.get_i64("access_applied_epoch").ok(), Some(e) if Some(e) == sent_epoch || e == 0)
-            && raw.get_str("access_applied_connection_id").ok() == Some(connection.as_str())
-            && raw.get_str("access_applied_origin").ok() == Some(origin.as_str())
+            && matches!(raw.access_applied_epoch, Some(e) if Some(e) == sent_epoch || e == 0)
+            && raw.access_applied_connection_id.as_deref() == Some(connection.as_str())
+            && raw.access_applied_origin.as_deref() == Some(origin.as_str())
         {
             return Ok(());
         }
+        let now_inst = tokio::time::Instant::now();
         anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
+            now_inst < deadline,
             "access target has not applied this connection-bound authority revision"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let remaining = deadline.saturating_duration_since(now_inst);
+        let fallback_wait = std::time::Duration::from_millis(300).min(remaining);
+        let _ = tokio::time::timeout(fallback_wait, notified).await;
     }
 }
 
@@ -4835,44 +6069,31 @@ fn access_refresh_checkpoint(
 
 const MAX_COALESCED_REFAN_TENANTS: usize = 2048;
 
-static LAST_REFANNED_TENANT_AUTH_REV: std::sync::LazyLock<
-    dashmap::DashMap<(String, String, ObjectId), u64>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-static LAST_PUBLISHED_TENANT_AUTH_REV: std::sync::LazyLock<
-    dashmap::DashMap<(String, String, ObjectId), u64>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-static TENANT_REFAN_LOCKS: std::sync::LazyLock<
-    dashmap::DashMap<(String, String, ObjectId), std::sync::Arc<tokio::sync::Mutex<()>>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-fn tenant_refan_coalesce_key(state: &NetworkState, tenant_id: ObjectId) -> (String, String, ObjectId) {
-    (
-        state.core.db.name().to_string(),
-        state.pod.origin(),
-        tenant_id,
-    )
-}
-
 fn acquire_tenant_refan_lock(
-    key: &(String, String, ObjectId),
+    state: &NetworkState,
+    tenant_id: ObjectId,
 ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    TENANT_REFAN_LOCKS
-        .entry(key.clone())
+    state
+        .overlay_caches
+        .tenant_refan_locks
+        .entry(tenant_id)
         .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
         .value()
         .clone()
 }
 
 fn cleanup_tenant_refan_lock(
-    key: &(String, String, ObjectId),
+    state: &NetworkState,
+    tenant_id: ObjectId,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) {
     drop(lock);
-    TENANT_REFAN_LOCKS.remove_if(key, |_, existing| {
-        std::sync::Arc::strong_count(existing) == 1
-    });
+    state
+        .overlay_caches
+        .tenant_refan_locks
+        .remove_if(&tenant_id, |_, existing| {
+            std::sync::Arc::strong_count(existing) == 1
+        });
 }
 
 fn should_coalesce_tenant_refan(
@@ -4889,14 +6110,11 @@ fn record_completed_tenant_refan(state: &NetworkState, tenant_id: ObjectId, auth
     if auth_revision == 0 {
         return;
     }
-    let key = tenant_refan_coalesce_key(state, tenant_id);
-    if !LAST_REFANNED_TENANT_AUTH_REV.contains_key(&key)
-        && LAST_REFANNED_TENANT_AUTH_REV.len() >= MAX_COALESCED_REFAN_TENANTS
-    {
-        LAST_REFANNED_TENANT_AUTH_REV.clear();
+    let map = &state.overlay_caches.last_refanned_tenant_auth_rev;
+    if !map.contains_key(&tenant_id) && map.len() >= MAX_COALESCED_REFAN_TENANTS {
+        map.clear();
     }
-    LAST_REFANNED_TENANT_AUTH_REV
-        .entry(key)
+    map.entry(tenant_id)
         .and_modify(|prev| *prev = (*prev).max(auth_revision))
         .or_insert(auth_revision);
 }
@@ -4905,16 +6123,33 @@ fn record_published_tenant_refan(state: &NetworkState, tenant_id: ObjectId, auth
     if auth_revision == 0 {
         return;
     }
-    let key = tenant_refan_coalesce_key(state, tenant_id);
-    if !LAST_PUBLISHED_TENANT_AUTH_REV.contains_key(&key)
-        && LAST_PUBLISHED_TENANT_AUTH_REV.len() >= MAX_COALESCED_REFAN_TENANTS
-    {
-        LAST_PUBLISHED_TENANT_AUTH_REV.clear();
+    let map = &state.overlay_caches.last_published_tenant_auth_rev;
+    if !map.contains_key(&tenant_id) && map.len() >= MAX_COALESCED_REFAN_TENANTS {
+        map.clear();
     }
-    LAST_PUBLISHED_TENANT_AUTH_REV
-        .entry(key)
+    map.entry(tenant_id)
         .and_modify(|prev| *prev = (*prev).max(auth_revision))
         .or_insert(auth_revision);
+}
+
+/// WS-2b (P0.15): Schedule 1 coalesced repair refan after a superseded refan
+/// aborts mid-loop so no peer retains a partially-fanned stale netmap.
+fn schedule_repair_refan(state: &NetworkState, tenant_id: ObjectId, reason: &str) {
+    if !state.overlay_caches.repair_refan_inflight.insert(tenant_id) {
+        return;
+    }
+    let st = state.clone();
+    let reason_owned = reason.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        st.overlay_caches.repair_refan_inflight.remove(&tenant_id);
+        let lock = acquire_tenant_refan_lock(&st, tenant_id);
+        {
+            let _guard = lock.lock().await;
+            let _ = refan_tenant_authority_local_checked(&st, tenant_id, &reason_owned).await;
+        }
+        cleanup_tenant_refan_lock(&st, tenant_id, lock);
+    });
 }
 
 fn build_consolidated_tenant_refan_deliveries(
@@ -5029,17 +6264,23 @@ async fn refan_tenant_authority_local_checked(
     state.org_relay.invalidate_mode(tenant_id);
     state.org_relay.invalidate_eligibility();
     crate::org_relay::invalidate_relay_approved_cache(tenant_id);
-    crate::network_zones::invalidate_tenant_cache(tenant_id);
-    invalidate_tenant_overlay_caches(tenant_id);
+    crate::network_zones::invalidate_tenant_cache(state, tenant_id);
+    invalidate_tenant_overlay_caches(state, tenant_id);
     let Ok(Some(network)) = state.overlay_networks.find_for_tenant(tenant_id).await else {
         return None;
     };
-    // B3 + #18 — Refresh `LAST_GOOD_ACL` in place only when MongoDB succeeds;
-    // never evict `LAST_GOOD_ACL` before reading, so a transient MongoDB blip
+    state
+        .overlay_caches
+        .record_tenant_auth_rev(tenant_id, network.auth_revision);
+    // B3 + #18 — Refresh `last_good_acl` in place only when PostgreSQL succeeds;
+    // never evict `last_good_acl` before reading, so a transient DB blip
     // during authority refan preserves the last known-good policy instead of
     // failing closed with an empty policy set and tearing down the mesh.
     if let Ok(fresh_acl) = try_load_acl(state, tenant_id, PolicyLoad::WhenGating).await {
-        LAST_GOOD_ACL.insert(tenant_id, fresh_acl);
+        state
+            .overlay_caches
+            .last_good_acl
+            .insert(tenant_id, fresh_acl);
     }
     let Some(network_id) = network.id else {
         return None;
@@ -5080,6 +6321,7 @@ async fn refan_tenant_authority_local_checked(
                 .await
             {
                 Ok(ctx_rev) => {
+                    state.overlay_caches.record_tenant_auth_rev(tenant_id, ctx_rev);
                     build_fan_batch_context(state, iso, tenant_id, ctx_rev, &nodes).await
                 }
                 Err(e) => Err(e),
@@ -5096,16 +6338,15 @@ async fn refan_tenant_authority_local_checked(
                         &batch_ctx,
                         epoch,
                     );
+                    // WS-2b (P0.15): Check atomic tenant `auth_revision` in RAM
+                    // inside the recipient loop (0 DB reads per recipient!),
+                    // then verify once against PG after the loop; if superseded,
+                    // abort immediately and schedule 1 coalesced repair refan.
+                    let rev_atomic = state.overlay_caches.tenant_auth_rev_atomic(tenant_id);
                     let mut superseded = false;
                     let mut delivery_failed = false;
                     for (recipient, msg) in deliveries {
-                        if state
-                            .overlay_networks
-                            .current_auth_revision(tenant_id)
-                            .await
-                            .ok()
-                            != Some(batch_ctx.auth_revision)
-                        {
+                        if rev_atomic.load(Ordering::Acquire) > batch_ctx.auth_revision {
                             superseded = true;
                             break;
                         }
@@ -5113,7 +6354,20 @@ async fn refan_tenant_authority_local_checked(
                             delivery_failed = true;
                         }
                     }
-                    if superseded || delivery_failed {
+                    if !superseded
+                        && state
+                            .overlay_networks
+                            .current_auth_revision(tenant_id)
+                            .await
+                            .ok()
+                            != Some(batch_ctx.auth_revision)
+                    {
+                        superseded = true;
+                    }
+                    if superseded {
+                        schedule_repair_refan(state, tenant_id, reason);
+                        completed_rev = None;
+                    } else if delivery_failed {
                         completed_rev = None;
                     } else if completed_rev.is_some() {
                         completed_rev = Some(batch_ctx.auth_revision);
@@ -5151,7 +6405,9 @@ async fn refan_tenant_authority_local_checked(
             crate::org_relay::recheck_zones(state, identity_id, reason).await;
         }
     }
-    crate::service_registry::broadcast_service_map_for_tenant_local(state, tenant_id).await;
+    if !tenant_has_no_overlay_services(state, tenant_id).await {
+        crate::service_registry::broadcast_service_map_for_tenant_local(state, tenant_id).await;
+    }
     if let Some(rev) = completed_rev {
         record_completed_tenant_refan(state, tenant_id, rev);
     }
@@ -5229,19 +6485,34 @@ async fn publish_and_refan_tenant_authority_inner(
             .await
             .unwrap_or(1)
     };
-    let key = tenant_refan_coalesce_key(state, tenant_id);
-    let refan_lock = acquire_tenant_refan_lock(&key);
+    state
+        .overlay_caches
+        .record_tenant_auth_rev(tenant_id, auth_revision);
+    state
+        .core
+        .control_cache
+        .overlay_network
+        .invalidate(&tenant_id);
+    let refan_lock = acquire_tenant_refan_lock(state, tenant_id);
     let all_ok = {
         let _guard = refan_lock.lock().await;
         let local_already_done = coalesce_same_revision
             && should_coalesce_tenant_refan(
-                LAST_REFANNED_TENANT_AUTH_REV.get(&key).map(|e| *e.value()),
+                state
+                    .overlay_caches
+                    .last_refanned_tenant_auth_rev
+                    .get(&tenant_id)
+                    .map(|e| *e.value()),
                 auth_revision,
                 false,
             );
         let cluster_already_published = coalesce_same_revision
             && should_coalesce_tenant_refan(
-                LAST_PUBLISHED_TENANT_AUTH_REV.get(&key).map(|e| *e.value()),
+                state
+                    .overlay_caches
+                    .last_published_tenant_auth_rev
+                    .get(&tenant_id)
+                    .map(|e| *e.value()),
                 auth_revision,
                 false,
             );
@@ -5297,7 +6568,7 @@ async fn publish_and_refan_tenant_authority_inner(
             local_ok && remote_ok
         }
     };
-    cleanup_tenant_refan_lock(&key, refan_lock);
+    cleanup_tenant_refan_lock(state, tenant_id, refan_lock);
     (auth_revision, all_ok)
 }
 
@@ -5333,13 +6604,27 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
         .get("reason")
         .and_then(|v| v.as_str())
         .unwrap_or("policy_sync");
+    state
+        .overlay_caches
+        .record_tenant_auth_rev(tid, auth_revision);
+    if reason == "access_ack" {
+        if let Some(nid) = ctrl
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| ObjectId::parse_str(s).ok())
+        {
+            state.overlay_caches.notify_access_barrier(nid);
+        }
+        return;
+    }
     if reason == "service_map_updated" {
+        state.overlay_caches.tenant_services_empty.invalidate(&tid);
         crate::service_registry::broadcast_service_map_for_tenant_local(state, tid).await;
     } else if reason == "backbone_probe_refresh" {
         state.org_relay.invalidate_mode(tid);
         state.org_relay.invalidate_eligibility();
         crate::org_relay::invalidate_relay_approved_cache(tid);
-        crate::network_zones::invalidate_tenant_cache(tid);
+        crate::network_zones::invalidate_tenant_cache(state, tid);
         if let Some(aid) = ctrl
             .get("agent_id")
             .and_then(|v| v.as_str())
@@ -5352,15 +6637,7 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
     } else if reason == "agent_access_changed" {
         if let Err(error) = refresh_access_projection(state, tid, auth_revision).await {
             warn!(%tid, %error, "capability policy sync failed on receiving pod; scheduling persistent catch-up retry");
-            // Keep one deduplicated background catch-up loop per tenant until
-            // this receiving pod succeeds against the latest authority revision
-            // (so peers on this pod never retain stale policy even across
-            // prolonged transient outages).
-            static RECEIVER_RETRY_INFLIGHT: std::sync::LazyLock<
-                dashmap::DashSet<(String, ObjectId)>,
-            > = std::sync::LazyLock::new(dashmap::DashSet::new);
-            let retry_key = (state.pod.origin(), tid);
-            if RECEIVER_RETRY_INFLIGHT.insert(retry_key.clone()) {
+            if state.overlay_caches.receiver_retry_inflight.insert(tid) {
                 let retry_state = state.clone();
                 tokio::spawn(async move {
                     let mut delay_secs: u64 = 1;
@@ -5376,7 +6653,10 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
                         };
                         match refresh_access_projection(&retry_state, tid, cur_rev).await {
                             Ok(_) => {
-                                RECEIVER_RETRY_INFLIGHT.remove(&retry_key);
+                                retry_state
+                                    .overlay_caches
+                                    .receiver_retry_inflight
+                                    .remove(&tid);
                                 break;
                             }
                             Err(_) => {
@@ -5397,13 +6677,16 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
             warn!(%tid,%error,"capability target apply barrier failed on receiving pod");
         }
     } else {
-        let key = tenant_refan_coalesce_key(state, tid);
-        let refan_lock = acquire_tenant_refan_lock(&key);
+        let refan_lock = acquire_tenant_refan_lock(state, tid);
         {
             let _guard = refan_lock.lock().await;
             let skip_coalesced = reason == "zone_policy"
                 && should_coalesce_tenant_refan(
-                    LAST_REFANNED_TENANT_AUTH_REV.get(&key).map(|e| *e.value()),
+                    state
+                        .overlay_caches
+                        .last_refanned_tenant_auth_rev
+                        .get(&tid)
+                        .map(|e| *e.value()),
                     auth_revision,
                     false,
                 );
@@ -5411,7 +6694,7 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
                 let _ = refan_tenant_authority_local_checked(state, tid, reason).await;
             }
         }
-        cleanup_tenant_refan_lock(&key, refan_lock);
+        cleanup_tenant_refan_lock(state, tid, refan_lock);
         if reason == "zone_policy"
             && let Some(aid) = ctrl
                 .get("agent_id")
@@ -6264,10 +7547,6 @@ pub async fn send_to_node_ref(state: &NetworkState, node_ref: &NodeRef, msg: Ser
     }
 }
 
-static NODE_IDENTITY_HOT_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<NodeIdentity, (std::time::Instant, (ObjectId, String))>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 /// Resolve the underlying `(tenant_id, machine_id)` for a node identity.
 /// Returns `(tenant_id, machine_id, display_name)` for the identity — the
 /// display name is the underlying agent/tunnel-client `name` (Phase 0, for the
@@ -6280,7 +7559,6 @@ async fn resolve_tenant_and_machine(
         NodeIdentity::Agent(id) => state.fleet.agents.find_identity_by_id(id).await.ok(),
         NodeIdentity::TunnelClient(id) => state
             .tunnel_clients
-            .base
             .find_by_id(id)
             .await
             .ok()
@@ -6288,167 +7566,160 @@ async fn resolve_tenant_and_machine(
     }
 }
 
-/// Short-TTL cached `(tenant_id, machine_id)` for hot post-join frame paths
-/// (`current_node`), invalidated on join/leave and disabled outside production.
+/// Instance-owned per-key cached `(tenant_id, machine_id)` for hot post-join
+/// frame paths (`current_node`), invalidated on join/leave and disabled outside
+/// production.
 async fn resolve_tenant_and_machine_cached(
     state: &NetworkState,
     ident: NodeIdentity,
 ) -> Option<(ObjectId, String)> {
-    let ttl = crate::hot_cache_ttl(state);
-    if !ttl.is_zero() {
-        let cached = NODE_IDENTITY_HOT_CACHE
-            .get(&ident)
-            .filter(|e| e.value().0.elapsed() < ttl)
-            .map(|e| e.value().1.clone());
-        if let Some(hit) = cached {
-            return Some(hit);
-        }
+    if state.overlay_caches.node_identity.ttl().is_zero() {
+        let (tenant_id, machine_id, _name) = resolve_tenant_and_machine(state, ident).await?;
+        return Some((tenant_id, machine_id));
     }
-    let (tenant_id, machine_id, _name) = resolve_tenant_and_machine(state, ident).await?;
-    if !ttl.is_zero() {
-        if NODE_IDENTITY_HOT_CACHE.len() > 4096 {
-            NODE_IDENTITY_HOT_CACHE.retain(|_, (at, _)| at.elapsed() < ttl);
-        }
-        NODE_IDENTITY_HOT_CACHE.insert(
-            ident,
-            (std::time::Instant::now(), (tenant_id, machine_id.clone())),
-        );
+    state
+        .overlay_caches
+        .node_identity
+        .get_or_load(&ident, || async {
+            let (tenant_id, machine_id, _name) = resolve_tenant_and_machine(state, ident)
+                .await
+                .ok_or(())?;
+            Ok::<(ObjectId, String), ()>((tenant_id, machine_id))
+        })
+        .await
+        .ok()
+}
+
+fn write_through_current_node(state: &NetworkState, node: &OverlayNode) {
+    state
+        .core
+        .control_cache
+        .overlay_nodes_by_net
+        .invalidate(&node.network_id);
+    if !state.overlay_caches.current_node.ttl().is_zero() {
+        state
+            .overlay_caches
+            .current_node
+            .put_direct((node.tenant_id, node.machine_id.clone()), node.clone());
     }
-    Some((tenant_id, machine_id))
-}
-
-static CURRENT_NODE_HOT_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<(ObjectId, String), (Instant, u64, OverlayNode)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-static AGENT_FRESH_HOT_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<ObjectId, (Instant, u64, bool)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-/// Dedicated monotonic invalidation epochs embedded inside every cache entry
-/// and validated on EVERY hit so a read suspended across `.await` before an
-/// invalidation can never be consumed even if it inserts before cleanup, while
-/// keeping each cache's invalidations independent of unrelated caches.
-static CURRENT_NODE_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static OVERLAY_SOURCE_CACHE_GEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static AGENT_FRESH_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-const MAX_HOT_CACHE_ENTRIES: usize = 4096;
-
-pub fn invalidate_current_node(tenant_id: ObjectId, machine_id: &str) {
-    CURRENT_NODE_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    CURRENT_NODE_HOT_CACHE.remove(&(tenant_id, machine_id.to_owned()));
-}
-
-pub fn invalidate_current_node_by_id(node_id: ObjectId) {
-    CURRENT_NODE_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    CURRENT_NODE_HOT_CACHE.retain(|_, (_, _, n)| n.id != Some(node_id));
-}
-
-pub fn invalidate_current_node_for_agent(agent_id: ObjectId) {
-    CURRENT_NODE_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    CURRENT_NODE_HOT_CACHE.retain(
-        |_, (_, _, n)| !matches!(n.node_ref, NodeRef::Agent { agent_id: id } if id == agent_id),
-    );
-}
-
-pub fn invalidate_agent_freshness(agent_id: ObjectId) {
-    AGENT_FRESH_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    AGENT_FRESH_HOT_CACHE.remove(&agent_id);
-}
-
-pub fn invalidate_tenant_overlay_caches(tenant_id: ObjectId) {
-    CURRENT_NODE_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    OVERLAY_SOURCE_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    ACL_HOT_CACHE.retain(|(t, _), _| *t != tenant_id);
-    OVERLAY_SOURCE_HOT_CACHE.retain(|(t, _, _), _| *t != tenant_id);
-    CURRENT_NODE_HOT_CACHE.retain(|(t, _), _| *t != tenant_id);
-}
-
-fn lookup_current_node_if_current(
-    key: &(ObjectId, String),
-    ttl: std::time::Duration,
-) -> Option<OverlayNode> {
-    if ttl.is_zero() {
-        return None;
-    }
-    let current_gen = CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    CURRENT_NODE_HOT_CACHE
-        .get(key)
-        .filter(|e| e.value().0.elapsed() < ttl && e.value().1 == current_gen)
-        .map(|e| e.value().2.clone())
-}
-
-fn store_current_node_if_current(
-    key: (ObjectId, String),
-    captured_gen: u64,
-    ttl: std::time::Duration,
-    node: OverlayNode,
-) -> bool {
-    if ttl.is_zero()
-        || CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) != captured_gen
+    if !state.overlay_caches.node_by_id.ttl().is_zero()
+        && let Some(id) = node.id
     {
-        return false;
+        state.overlay_caches.node_by_id.put_direct(id, node.clone());
     }
-    if CURRENT_NODE_HOT_CACHE.len() > MAX_HOT_CACHE_ENTRIES {
-        let current_gen = CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        CURRENT_NODE_HOT_CACHE.retain(|_, (at, g, _)| at.elapsed() < ttl && *g == current_gen);
-    }
-    CURRENT_NODE_HOT_CACHE.insert(key.clone(), (Instant::now(), captured_gen, node));
-    if CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) != captured_gen {
-        CURRENT_NODE_HOT_CACHE.remove(&key);
-        return false;
-    }
-    true
 }
 
-fn lookup_overlay_source_if_current(
-    key: &(ObjectId, bool, ObjectId),
-    ttl: std::time::Duration,
-) -> Option<OverlaySource> {
-    if ttl.is_zero() {
-        return None;
-    }
-    let current_gen = OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    OVERLAY_SOURCE_HOT_CACHE
-        .get(key)
-        .filter(|e| e.value().0.elapsed() < ttl && e.value().1 == current_gen)
-        .map(|e| e.value().2.clone())
-}
-
-fn store_overlay_source_if_current(
-    key: (ObjectId, bool, ObjectId),
-    captured_gen: u64,
-    ttl: std::time::Duration,
-    source: OverlaySource,
-) -> bool {
-    if ttl.is_zero()
-        || OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) != captured_gen
+pub fn invalidate_current_node(state: &NetworkState, tenant_id: ObjectId, machine_id: &str) {
+    let key = (tenant_id, machine_id.to_owned());
+    let evicted = state.overlay_caches.current_node.get_cached(&key);
+    let evicted_id = evicted.as_ref().and_then(|n| n.id);
+    if let Some(ref n) = evicted {
+        state
+            .core
+            .control_cache
+            .overlay_nodes_by_net
+            .invalidate(&n.network_id);
+    } else if let Some(net) = state
+        .core
+        .control_cache
+        .overlay_network
+        .get_cached(&tenant_id)
+        && let Some(nid) = net.id
     {
-        return false;
+        state
+            .core
+            .control_cache
+            .overlay_nodes_by_net
+            .invalidate(&nid);
+    } else {
+        state
+            .core
+            .control_cache
+            .overlay_nodes_by_net
+            .invalidate_all();
     }
-    if OVERLAY_SOURCE_HOT_CACHE.len() > MAX_HOT_CACHE_ENTRIES {
-        let current_gen = OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        OVERLAY_SOURCE_HOT_CACHE.retain(|_, (at, g, _)| at.elapsed() < ttl && *g == current_gen);
+    state.overlay_caches.current_node.invalidate(&key);
+    if let Some(id) = evicted_id {
+        state.overlay_caches.node_by_id.invalidate(&id);
+    } else {
+        state
+            .overlay_caches
+            .node_by_id
+            .invalidate_if_value(|n| n.tenant_id == tenant_id && n.machine_id == machine_id);
     }
-    OVERLAY_SOURCE_HOT_CACHE.insert(key, (Instant::now(), captured_gen, source));
-    if OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) != captured_gen {
-        OVERLAY_SOURCE_HOT_CACHE.remove(&key);
-        return false;
-    }
-    true
 }
 
-fn lookup_agent_fresh_if_current(agent_id: &ObjectId, ttl: std::time::Duration) -> Option<bool> {
-    if ttl.is_zero() {
-        return None;
+pub fn invalidate_current_node_by_id(state: &NetworkState, node_id: ObjectId) {
+    let evicted = state.overlay_caches.node_by_id.get_cached(&node_id);
+    if let Some(ref n) = evicted {
+        state
+            .core
+            .control_cache
+            .overlay_nodes_by_net
+            .invalidate(&n.network_id);
+    } else {
+        state
+            .core
+            .control_cache
+            .overlay_nodes_by_net
+            .invalidate_all();
     }
-    let current_gen = AGENT_FRESH_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    AGENT_FRESH_HOT_CACHE
-        .get(agent_id)
-        .filter(|e| e.value().0.elapsed() < ttl && e.value().1 == current_gen)
-        .map(|e| e.value().2)
+    state.overlay_caches.node_by_id.invalidate(&node_id);
+    if let Some(n) = evicted {
+        state
+            .overlay_caches
+            .current_node
+            .invalidate(&(n.tenant_id, n.machine_id));
+    } else {
+        state
+            .overlay_caches
+            .current_node
+            .invalidate_if_value(|n| n.id == Some(node_id));
+    }
+}
+
+pub fn invalidate_current_node_for_agent(state: &NetworkState, agent_id: ObjectId) {
+    state
+        .core
+        .control_cache
+        .overlay_nodes_by_net
+        .invalidate_all();
+    state
+        .overlay_caches
+        .current_node
+        .invalidate_if_value(|n| matches!(n.node_ref, NodeRef::Agent { agent_id: id } if id == agent_id));
+    state
+        .overlay_caches
+        .node_by_id
+        .invalidate_if_value(|n| matches!(n.node_ref, NodeRef::Agent { agent_id: id } if id == agent_id));
+}
+
+pub fn invalidate_agent_freshness(state: &NetworkState, agent_id: ObjectId) {
+    state.overlay_caches.agent_fresh.invalidate(&agent_id);
+}
+
+pub fn invalidate_tenant_overlay_caches(state: &NetworkState, tenant_id: ObjectId) {
+    state
+        .core
+        .control_cache
+        .invalidate_tenant_overlay(tenant_id, None);
+    state
+        .overlay_caches
+        .acl
+        .invalidate_where(|(t, _)| *t == tenant_id);
+    state
+        .overlay_caches
+        .overlay_source
+        .invalidate_where(|(t, _, _)| *t == tenant_id);
+    state
+        .overlay_caches
+        .current_node
+        .invalidate_where(|(t, _)| *t == tenant_id);
+    state
+        .overlay_caches
+        .node_by_id
+        .invalidate_if_value(|n| n.tenant_id == tenant_id);
+    state.overlay_caches.zone_snapshot.invalidate(&tenant_id);
 }
 
 /// Request-scoped batched resolution of [`OverlaySource`] for a slice of
@@ -6481,11 +7752,26 @@ pub(crate) async fn try_resolve_peer_sources_batch(
         }
     }
 
-    let agent_owners = if agent_ids.is_empty() {
-        HashMap::new()
-    } else {
-        state.fleet.agents.find_owner_user_ids(&agent_ids).await?
-    };
+    let mut agent_owners: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(agent_ids.len());
+    let mut missing_agents: Vec<ObjectId> = Vec::new();
+    for aid in agent_ids {
+        if let Some(Some(adm)) = state.core.control_cache.agent_admission.get_cached(&aid)
+            && adm.deleted_at.is_none()
+        {
+            agent_owners.insert(aid, adm.owner_user_id);
+        } else {
+            missing_agents.push(aid);
+        }
+    }
+    if !missing_agents.is_empty() {
+        agent_owners.extend(
+            state
+                .fleet
+                .agents
+                .find_owner_user_ids(&missing_agents)
+                .await?,
+        );
+    }
     let client_owners = if client_ids.is_empty() {
         HashMap::new()
     } else {
@@ -6502,20 +7788,41 @@ pub(crate) async fn try_resolve_peer_sources_batch(
 
     let mut owner_roles: HashMap<ObjectId, Vec<ObjectId>> =
         HashMap::with_capacity(distinct_owners.len());
-    if !distinct_owners.is_empty() {
-        let members = state
-            .tenants
-            .members
-            .find_many(
-                bson::doc! {
-                    "tenant_id": tenant_id,
-                    "user_id": { "$in": &distinct_owners },
-                },
-                None,
-            )
-            .await?;
-        for m in members {
-            owner_roles.insert(m.user_id, m.role_ids);
+    let mut missing_owners: Vec<ObjectId> = Vec::new();
+    for uid in distinct_owners {
+        if let Some(member_opt) = state
+            .core
+            .control_cache
+            .tenant_members
+            .get_cached(&(tenant_id, uid))
+        {
+            owner_roles.insert(uid, member_opt.map(|m| m.role_ids).unwrap_or_default());
+        } else {
+            missing_owners.push(uid);
+        }
+    }
+    if !missing_owners.is_empty() {
+        let rows = sqlx::query(
+            "SELECT user_id, role_ids FROM tenant_members \
+             WHERE tenant_id = $1 AND user_id = ANY($2::text[])",
+        )
+        .bind(tenant_id)
+        .bind(&missing_owners)
+        .fetch_all(state.core.db.pool())
+        .await
+        .map_err(|e| DaoError::Other(format!("tenant_members batch lookup: {e}")))?;
+        for row in rows {
+            let user_id: ObjectId = row
+                .try_get("user_id")
+                .map_err(|e| DaoError::Other(e.to_string()))?;
+            let role_strs: Vec<String> = row
+                .try_get("role_ids")
+                .map_err(|e| DaoError::Other(e.to_string()))?;
+            let role_ids: Vec<ObjectId> = role_strs
+                .into_iter()
+                .filter_map(|s| ObjectId::parse_str(&s).ok())
+                .collect();
+            owner_roles.insert(user_id, role_ids);
         }
     }
 
@@ -6572,7 +7879,7 @@ fn join_zone_probe_node(
     machine_id: &str,
     endpoints: &[String],
 ) -> OverlayNode {
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     OverlayNode {
         supports_invite_deadlines: false,
         personal_access_owner_id: None,
@@ -6636,11 +7943,10 @@ fn join_zone_probe_node(
 
 /// Uncached fresh `OverlayNode` lookup for initial admission/registration
 /// paths (e.g. `/derp` registration) that must immediately observe key
-/// rotations without waiting on `CURRENT_NODE_HOT_CACHE`.
+/// rotations without waiting on cached node entries.
 pub async fn current_node_fresh(state: &NetworkState, ident: NodeIdentity) -> Option<OverlayNode> {
     let (tenant_id, machine_id) = resolve_tenant_and_machine_cached(state, ident).await?;
-    let captured_gen = CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     let node = state
         .overlay_nodes
         .find_live_by_tenant_and_machine(tenant_id, &machine_id)
@@ -6648,17 +7954,9 @@ pub async fn current_node_fresh(state: &NetworkState, ident: NodeIdentity) -> Op
         .ok()
         .flatten()
         .filter(|n| n.is_key_authorized_at(now));
-    let ttl = crate::hot_cache_ttl(state);
-    if !ttl.is_zero() {
-        let key = (tenant_id, machine_id);
-        match &node {
-            Some(n) => {
-                store_current_node_if_current(key, captured_gen, ttl, n.clone());
-            }
-            None => {
-                CURRENT_NODE_HOT_CACHE.remove(&key);
-            }
-        }
+    match &node {
+        Some(n) => write_through_current_node(state, n),
+        None => invalidate_current_node(state, tenant_id, &machine_id),
     }
     node
 }
@@ -6666,34 +7964,49 @@ pub async fn current_node_fresh(state: &NetworkState, ident: NodeIdentity) -> Op
 /// Fetch the joined `OverlayNode` row for an identity (post-join ops).
 ///
 /// Live-only, so every post-join handler (endpoints, srflx, leave,
-/// relay_request) silently no-ops for a RELEASED node — which is correct:
-/// the release already fanned its `removes`. Uses a short-TTL (`3 s` in
-/// `production`, `0 ms` in tests) cache invalidated on every local/cross-pod
-/// node mutation while still enforcing `is_key_authorized_at(now)` on hits.
+/// relay_request) silently no-ops for a RELEASED node. Uses per-key
+/// epoch-fenced `OverlayCaches::current_node` (60s in production, 0ms in tests)
+/// while always enforcing `is_key_authorized_at(now)` on hits.
 pub async fn current_node(state: &NetworkState, ident: NodeIdentity) -> Option<OverlayNode> {
     let (tenant_id, machine_id) = resolve_tenant_and_machine_cached(state, ident).await?;
-    let now = bson::DateTime::now();
-    let ttl = crate::hot_cache_ttl(state);
+    let now = now_ms_truncated();
+    if state.overlay_caches.current_node.ttl().is_zero() {
+        return state
+            .overlay_nodes
+            .find_live_by_tenant_and_machine(tenant_id, &machine_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|n| n.is_key_authorized_at(now));
+    }
     let key = (tenant_id, machine_id.clone());
-    if let Some(hit) = lookup_current_node_if_current(&key, ttl) {
-        if hit.deleted_at.is_none() && hit.is_key_authorized_at(now) {
-            return Some(hit);
-        }
-        CURRENT_NODE_HOT_CACHE.remove(&key);
-        return None;
-    }
-    let captured_gen = CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let node = state
-        .overlay_nodes
-        .find_live_by_tenant_and_machine(tenant_id, &machine_id)
+    let loaded = state
+        .overlay_caches
+        .current_node
+        .get_or_load(&key, || async {
+            state
+                .overlay_nodes
+                .find_live_by_tenant_and_machine(tenant_id, &machine_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|n| n.is_key_authorized_at(now))
+                .ok_or(())
+        })
         .await
-        .ok()
-        .flatten()
-        .filter(|n| n.is_key_authorized_at(now));
-    if let Some(ref n) = node {
-        store_current_node_if_current(key, captured_gen, ttl, n.clone());
+        .ok()?;
+    if loaded.deleted_at.is_none() && loaded.is_key_authorized_at(now) {
+        if let Some(id) = loaded.id {
+            state
+                .overlay_caches
+                .node_by_id
+                .put_direct(id, loaded.clone());
+        }
+        Some(loaded)
+    } else {
+        invalidate_current_node(state, tenant_id, &machine_id);
+        None
     }
-    node
 }
 
 /// B4 — Immediately evict a node whose current WireGuard key has been revoked
@@ -6703,7 +8016,11 @@ pub async fn current_node(state: &NetworkState, ident: NodeIdentity) -> Option<O
 /// across pods), and clear the node's own peer list.
 pub async fn enforce_node_key_revocation_or_expiry(state: &NetworkState, node: &OverlayNode) {
     let Some(node_id) = node.id else { return };
-    invalidate_current_node(node.tenant_id, &node.machine_id);
+    invalidate_current_node(state, node.tenant_id, &node.machine_id);
+    state
+        .core
+        .control_cache
+        .invalidate_overlay_key(node.tenant_id, node_id, Some(node.network_id));
     state.admission_nodes.remove(&node_id);
     crate::org_relay::revoke_node(state, node_id, "key_revoked_or_expired").await;
     super::derp::evict_pubkey(state, node.network_id, &node.wg_public_key);
@@ -6720,6 +8037,9 @@ pub async fn enforce_node_key_revocation_or_expiry(state: &NetworkState, node: &
         .bump_auth_revision(node.tenant_id)
         .await
         .unwrap_or(1);
+    state
+        .overlay_caches
+        .record_tenant_auth_rev(node.tenant_id, auth_revision);
     let mut peer_ids_for_self = Vec::new();
     for peer in peers.iter().filter(|p| p.id != Some(node_id)) {
         if let Some(pid) = peer.id {
@@ -6784,7 +8104,7 @@ pub async fn order_auto_key_rotate_if_needed(
     else {
         return;
     };
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     if let Some(req) = &agent.key_rotation
         && !meshharbor_remote_control::models::order_is_satisfied(
             req,
@@ -6846,12 +8166,11 @@ pub async fn order_auto_key_rotate_if_needed(
         .await;
 }
 
-/// B4 — Background reaper that sweeps active networks for:
-/// 1. Pre-expiry make-before-break key rotation (`list_keys_expiring_soon`),
-///    pushing `ServerMsg::KeyRotate` to online agents before `key_expires_at`
-///    is reached so they rotate without losing connectivity or being evicted.
-/// 2. Hard expiration (`expire_keys_due`), evicting peers whose `key_expires_at`
-///    passed without rotating.
+/// B4 + WS-4 — Background reaper that sweeps active networks using ONE single
+/// cross-network indexed PostgreSQL query every 5s (`0.20 QPS` total across ALL
+/// networks!) against partial index `idx_overlay_nodes_key_expiry`. Only networks
+/// with an imminent pre-expiry rotation or due expiration invoke per-network
+/// rotation/eviction work.
 pub fn spawn_key_expiry_reaper(state: NetworkState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -6869,8 +8188,32 @@ pub fn spawn_key_expiry_reaper(state: NetworkState) {
             if network_ids.is_empty() {
                 continue;
             }
-            let now = bson::DateTime::now();
-            for network_id in network_ids {
+            let now = now_ms_truncated();
+            let horizon =
+                now + chrono::Duration::seconds(KEY_PRE_EXPIRY_ROTATE_HORIZON_SECS as i64);
+            let active_nets: Vec<ObjectId> = network_ids.into_iter().collect();
+            let due_networks: Vec<ObjectId> = match sqlx::query_scalar(
+                "SELECT DISTINCT network_id \
+                 FROM overlay_nodes \
+                 WHERE deleted_at IS NULL \
+                   AND reauth_required = FALSE \
+                   AND key_revoked_at IS NULL \
+                   AND key_expires_at IS NOT NULL \
+                   AND key_expires_at <= $1 \
+                   AND network_id = ANY($2::text[])",
+            )
+            .bind(horizon)
+            .bind(&active_nets)
+            .fetch_all(state.core.db.pool())
+            .await
+            {
+                Ok(nets) => nets,
+                Err(e) => {
+                    warn!(%e, "overlay key_expiry_reaper: cross-network sweep failed");
+                    continue;
+                }
+            };
+            for network_id in due_networks {
                 if let Ok(expiring_soon) = state
                     .overlay_nodes
                     .list_keys_expiring_soon(network_id, now)
@@ -6925,6 +8268,34 @@ fn dns_label(display: &str, fallback: &str) -> String {
     "node".to_string()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateDuplicateKind {
+    Name,
+    Machine,
+    Ip,
+}
+
+fn classify_node_create_duplicate(constraint: Option<&str>, detail: &str) -> CreateDuplicateKind {
+    match constraint {
+        Some("uq_overlay_nodes_live_name") => CreateDuplicateKind::Name,
+        Some("uq_overlay_nodes_live_machine") => CreateDuplicateKind::Machine,
+        Some("uq_overlay_nodes_live_ip") => CreateDuplicateKind::Ip,
+        _ => {
+            if detail.contains("(tenant_id, network_id, name)")
+                || detail.contains("uq_overlay_nodes_live_name")
+            {
+                CreateDuplicateKind::Name
+            } else if detail.contains("(tenant_id, machine_id)")
+                || detail.contains("uq_overlay_nodes_live_machine")
+            {
+                CreateDuplicateKind::Machine
+            } else {
+                CreateDuplicateKind::Ip
+            }
+        }
+    }
+}
+
 /// Make `base` unique among the network's node names (append `-2`, `-3`, …),
 /// ignoring `exclude` (self, when backfilling). Best-effort — a lost race is
 /// still caught by the unique `(tenant,network,name)` index.
@@ -6976,13 +8347,15 @@ const NODE_STALE_AFTER_MS: i64 = 120_000;
 /// periodic stale-sweep is the v2). FAIL-OPEN: a freshness-query error reads
 /// as "everything reachable" — a DB blip must not mark the fleet offline.
 pub async fn reachability(state: &NetworkState, nodes: &[OverlayNode]) -> HashMap<ObjectId, bool> {
-    let ttl = crate::hot_cache_ttl(state);
+    let caching = !state.overlay_caches.agent_fresh.ttl().is_zero();
     let mut fresh: HashMap<ObjectId, bool> = HashMap::new();
     let mut missing: Vec<ObjectId> = Vec::new();
     let mut seen_missing: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
     for n in nodes {
         if let NodeRef::Agent { agent_id } = &n.node_ref {
-            if let Some(is_fresh) = lookup_agent_fresh_if_current(agent_id, ttl) {
+            if caching
+                && let Some(is_fresh) = state.overlay_caches.agent_fresh.get_cached(agent_id)
+            {
                 fresh.insert(*agent_id, is_fresh);
                 continue;
             }
@@ -6993,7 +8366,6 @@ pub async fn reachability(state: &NetworkState, nodes: &[OverlayNode]) -> HashMa
     }
     let mut query_failed = false;
     if !missing.is_empty() {
-        let captured_gen = AGENT_FRESH_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
         match state
             .fleet
             .agents
@@ -7001,23 +8373,10 @@ pub async fn reachability(state: &NetworkState, nodes: &[OverlayNode]) -> HashMa
             .await
         {
             Ok(m) => {
-                let can_cache = !ttl.is_zero()
-                    && AGENT_FRESH_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire)
-                        == captured_gen;
-                if can_cache && AGENT_FRESH_HOT_CACHE.len() > MAX_HOT_CACHE_ENTRIES {
-                    AGENT_FRESH_HOT_CACHE
-                        .retain(|_, (at, g, _)| at.elapsed() < ttl && *g == captured_gen);
-                }
-                let now = Instant::now();
                 for id in missing {
                     let is_fresh = m.get(&id).copied().unwrap_or(false);
-                    if can_cache {
-                        AGENT_FRESH_HOT_CACHE.insert(id, (now, captured_gen, is_fresh));
-                        if AGENT_FRESH_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire)
-                            != captured_gen
-                        {
-                            AGENT_FRESH_HOT_CACHE.remove(&id);
-                        }
+                    if caching {
+                        state.overlay_caches.agent_fresh.put_direct(id, is_fresh);
                     }
                     fresh.insert(id, is_fresh);
                 }
@@ -7106,71 +8465,57 @@ pub enum PolicyLoad {
 /// while its author believed it refused (FR-19 §4). The relay mint uses this
 /// and answers `PolicyUnreadable`; the netmap path keeps its open posture via
 /// the wrapper below.
-static ACL_HOT_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<(ObjectId, PolicyLoad), (Instant, AclCtx)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 pub async fn try_load_acl(
     state: &NetworkState,
     tenant_id: ObjectId,
     load: PolicyLoad,
 ) -> Result<AclCtx, DaoError> {
-    let ttl = crate::hot_cache_ttl(state);
-    if !ttl.is_zero()
-        && let Some(entry) = ACL_HOT_CACHE.get(&(tenant_id, load))
-        && entry.value().0.elapsed() < ttl
-    {
-        return Ok(entry.value().1.clone());
-    }
-    let mode = state
-        .overlay_networks
-        .get_or_create(tenant_id)
-        .await?
-        .acl_mode;
-    if load == PolicyLoad::WhenGating && matches!(mode, OverlayAclMode::Off) {
-        let off = AclCtx::off();
-        if !ttl.is_zero() {
-            ACL_HOT_CACHE.insert((tenant_id, load), (Instant::now(), off.clone()));
+    let loader = || async {
+        let mode = overlay_network_cached(state, tenant_id).await?.acl_mode;
+        if load == PolicyLoad::WhenGating && matches!(mode, OverlayAclMode::Off) {
+            return Ok(AclCtx::off());
         }
-        return Ok(off);
+        let policies = state
+            .overlay_policies
+            .list_active_for_tenant(tenant_id)
+            .await?;
+        Ok::<AclCtx, DaoError>(AclCtx { mode, policies })
+    };
+    if state.overlay_caches.acl.ttl().is_zero() {
+        return loader().await;
     }
-    let policies = state
-        .overlay_policies
-        .list_active_for_tenant(tenant_id)
-        .await?;
-    let ctx = AclCtx { mode, policies };
-    if !ttl.is_zero() {
-        ACL_HOT_CACHE.insert((tenant_id, load), (Instant::now(), ctx.clone()));
-    }
-    Ok(ctx)
+    state
+        .overlay_caches
+        .acl
+        .get_or_load(&(tenant_id, load), loader)
+        .await
 }
 
 /// Load the tenant's ACL posture and rules for NETMAP shaping.
 ///
 /// A read failure never becomes "ACL off" (#18, v039 ACL-02: an unavailable
 /// policy must not turn into allow-all). It shapes with the last policy this
-/// process read for the tenant, which keeps the mesh as it was instead of
-/// tearing it down on a transient Mongo blip; with none read yet it fails
-/// CLOSED. Logged at ERROR either way. The relay mint refuses outright
-/// instead ([`try_load_acl`]).
+/// instance read for the tenant, which keeps the mesh as it was instead of
+/// tearing it down on a transient DB blip; with none read yet it fails CLOSED.
 pub async fn load_acl(state: &NetworkState, tenant_id: ObjectId) -> AclCtx {
     settle_acl(
+        &state.overlay_caches.last_good_acl,
         tenant_id,
         try_load_acl(state, tenant_id, PolicyLoad::WhenGating).await,
     )
 }
 
-/// The last ACL each tenant's netmap was shaped with, in this process.
-static LAST_GOOD_ACL: std::sync::LazyLock<dashmap::DashMap<ObjectId, AclCtx>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
-
-fn settle_acl<E: std::fmt::Display>(tenant_id: ObjectId, read: Result<AclCtx, E>) -> AclCtx {
+fn settle_acl<E: std::fmt::Display>(
+    last_good: &DashMap<ObjectId, AclCtx>,
+    tenant_id: ObjectId,
+    read: Result<AclCtx, E>,
+) -> AclCtx {
     match read {
         Ok(acl) => {
-            LAST_GOOD_ACL.insert(tenant_id, acl.clone());
+            last_good.insert(tenant_id, acl.clone());
             acl
         }
-        Err(e) => match LAST_GOOD_ACL.get(&tenant_id) {
+        Err(e) => match last_good.get(&tenant_id) {
             Some(last) => {
                 tracing::error!(%tenant_id, %e, "overlay acl: read failed; shaping with the last policy read");
                 last.clone()
@@ -7186,20 +8531,6 @@ fn settle_acl<E: std::fmt::Display>(tenant_id: ObjectId, read: Result<AclCtx, E>
     }
 }
 
-/// Resolve the identity a decision is being made FOR: the node itself, plus
-/// the owner + roles of its backing agent / tunnel client so `UserId` /
-/// `RoleId` selectors can match — or the read error, when the backing row or
-/// the membership could not be read.
-///
-/// The strict form. A `UserId`/`RoleId`-scoped grant cannot be evaluated for
-/// a node whose owner is unknown, and a caller deciding an affirmative
-/// capability (the FR-19 relay grant) must refuse rather than fall through to
-/// "matches only `AllNodes`". Netmap shaping keeps its degrading posture via
-/// [`overlay_source_of`].
-static OVERLAY_SOURCE_HOT_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<(ObjectId, bool, ObjectId), (Instant, u64, OverlaySource)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 fn overlay_source_cache_key(node: &OverlayNode) -> (ObjectId, bool, ObjectId) {
     match &node.node_ref {
         NodeRef::Agent { agent_id } => (node.tenant_id, true, *agent_id),
@@ -7211,53 +8542,77 @@ pub async fn try_overlay_source_of(
     state: &NetworkState,
     node: &OverlayNode,
 ) -> Result<OverlaySource, DaoError> {
-    let ttl = crate::hot_cache_ttl(state);
     let key = overlay_source_cache_key(node);
-    if let Some(mut hit) = lookup_overlay_source_if_current(&key, ttl) {
-        hit.node_id = node.id.unwrap_or_default();
-        return Ok(hit);
+    let node_id = node.id.unwrap_or_default();
+    let loader = || async {
+        let owner_user_id = match &node.node_ref {
+            NodeRef::Agent { agent_id } => {
+                if let Some(Some(adm)) = state.core.control_cache.agent_admission.get_cached(agent_id)
+                    && adm.deleted_at.is_none()
+                {
+                    adm.owner_user_id
+                } else {
+                    state.fleet.agents.find_owner_user_id(*agent_id).await?
+                }
+            }
+            NodeRef::TunnelClient { tunnel_client_id } => {
+                state
+                    .tunnel_clients
+                    .find_owner_user_id(*tunnel_client_id)
+                    .await?
+            }
+        };
+        let role_ids = state
+            .core
+            .control_cache
+            .tenant_members
+            .get_or_load(&(node.tenant_id, owner_user_id), || {
+                state.tenants.find_member(node.tenant_id, owner_user_id)
+            })
+            .await?
+            .map(|m| m.role_ids)
+            .unwrap_or_default();
+        Ok::<OverlaySource, DaoError>(OverlaySource {
+            node_id,
+            owner_user_id: Some(owner_user_id),
+            role_ids,
+        })
+    };
+    if state.overlay_caches.overlay_source.ttl().is_zero() {
+        return loader().await;
     }
-    let captured_gen = OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let owner_user_id = match &node.node_ref {
-        NodeRef::Agent { agent_id } => state.fleet.agents.find_owner_user_id(*agent_id).await?,
-        NodeRef::TunnelClient { tunnel_client_id } => {
-            state
-                .tunnel_clients
-                .find_owner_user_id(*tunnel_client_id)
-                .await?
-        }
-    };
-    let role_ids = state
-        .tenants
-        .member_role_ids(node.tenant_id, owner_user_id)
+    let mut hit = state
+        .overlay_caches
+        .overlay_source
+        .get_or_load(&key, loader)
         .await?;
-    let source = OverlaySource {
-        node_id: node.id.unwrap_or_default(),
-        owner_user_id: Some(owner_user_id),
-        role_ids,
-    };
-    store_overlay_source_if_current(key, captured_gen, ttl, source.clone());
-    Ok(source)
+    hit.node_id = node_id;
+    Ok(hit)
 }
 
 /// [`try_overlay_source_of`] for NETMAP shaping: degrades instead of failing —
 /// an unknown owner matches only `AllNodes` / `NodeId` rules and unreadable
 /// roles match none — because a spurious error here would withhold peers.
-///
-/// Each swallowed error is LOGGED. Before FR-19 this was `.ok()` and
-/// `unwrap_or_default()`: a scoped rule silently failing to match, with no
-/// trace to explain a peer that vanished from a netmap.
 pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> OverlaySource {
     let node_id = node.id.unwrap_or_default();
-    let ttl = crate::hot_cache_ttl(state);
     let key = overlay_source_cache_key(node);
-    if let Some(mut hit) = lookup_overlay_source_if_current(&key, ttl) {
+    let caching = !state.overlay_caches.overlay_source.ttl().is_zero();
+    if caching
+        && let Some(mut hit) = state.overlay_caches.overlay_source.get_cached(&key)
+    {
         hit.node_id = node_id;
         return hit;
     }
-    let captured_gen = OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
     let owner = match &node.node_ref {
-        NodeRef::Agent { agent_id } => state.fleet.agents.find_owner_user_id(*agent_id).await,
+        NodeRef::Agent { agent_id } => {
+            if let Some(Some(adm)) = state.core.control_cache.agent_admission.get_cached(agent_id)
+                && adm.deleted_at.is_none()
+            {
+                Ok(adm.owner_user_id)
+            } else {
+                state.fleet.agents.find_owner_user_id(*agent_id).await
+            }
+        }
         NodeRef::TunnelClient { tunnel_client_id } => {
             state
                 .tunnel_clients
@@ -7275,10 +8630,18 @@ pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> Over
     };
     let mut roles_ok = false;
     let role_ids = match owner_user_id {
-        Some(uid) => match state.tenants.member_role_ids(node.tenant_id, uid).await {
-            Ok(roles) => {
+        Some(uid) => match state
+            .core
+            .control_cache
+            .tenant_members
+            .get_or_load(&(node.tenant_id, uid), || {
+                state.tenants.find_member(node.tenant_id, uid)
+            })
+            .await
+        {
+            Ok(member_opt) => {
                 roles_ok = true;
-                roles
+                member_opt.map(|m| m.role_ids).unwrap_or_default()
             }
             Err(e) => {
                 warn!(%node_id, %e,
@@ -7293,8 +8656,11 @@ pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> Over
         owner_user_id,
         role_ids,
     };
-    if owner_user_id.is_some() && roles_ok {
-        store_overlay_source_if_current(key, captured_gen, ttl, source.clone());
+    if caching && owner_user_id.is_some() && roles_ok {
+        state
+            .overlay_caches
+            .overlay_source
+            .put_direct(key, source.clone());
     }
     source
 }
@@ -7536,7 +8902,7 @@ async fn shape_full_netmap_with_preloaded(
         }),
         _ => overlay_source_of(state, self_node).await,
     };
-    if !self_node.is_key_authorized_at(bson::DateTime::now()) {
+    if !self_node.is_key_authorized_at(now_ms_truncated()) {
         return ShapedNetmap {
             acl,
             self_src,
@@ -7840,7 +9206,7 @@ fn shape_peer_unprofiled(
     reachable: bool,
     zones: Zones,
 ) -> Option<NetmapPeer> {
-    if !peer.is_key_authorized_at(bson::DateTime::now()) {
+    if !peer.is_key_authorized_at(now_ms_truncated()) {
         return None;
     }
     let unbound_peer;
@@ -8170,7 +9536,7 @@ fn shape_temporary_pair(
                 let Some(deadline) = grant.access_until_ms else {
                     continue;
                 };
-                if deadline <= bson::DateTime::now().timestamp_millis().max(0) as u64 {
+                if deadline <= now_ms_truncated().timestamp_millis().max(0) as u64 {
                     continue;
                 }
                 let f = grant
@@ -8369,7 +9735,7 @@ pub fn pair_key(a: ObjectId, b: ObjectId) -> String {
 static LAST_NETMAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn next_epoch() -> u64 {
-    let now_ms = DateTime::now().timestamp_millis().max(0) as u64;
+    let now_ms = now_ms_truncated().timestamp_millis().max(0) as u64;
     let mut cur = LAST_NETMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     loop {
         let next = now_ms.max(cur.saturating_add(1));
@@ -8739,6 +10105,41 @@ pub async fn on_tenant_zones_changed(state: &NetworkState, tenant_id: ObjectId) 
     repush_full_netmap_for_tenant(state, tenant_id).await;
 }
 
+/// Cohort-wide data hoisted once per tenant-wide full-netmap repush (`P2-12`).
+struct PreloadedTenantRepush {
+    peer_sources: HashMap<ObjectId, OverlaySource>,
+    join_blocks: meshharbor_remote_control::models::BlockList,
+    offline_caps: (Vec<String>, Option<u64>, Option<u64>),
+    name_projections: HashMap<ObjectId, (String, Option<i64>)>,
+}
+
+async fn load_name_projections_for_network(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    network_id: ObjectId,
+) -> HashMap<ObjectId, (String, Option<i64>)> {
+    let Ok(rows) = sqlx::query(
+        "SELECT id, name, name_sync_revision \
+         FROM overlay_nodes \
+         WHERE tenant_id = $1 AND network_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(tenant_id)
+    .bind(network_id)
+    .fetch_all(state.core.db.pool())
+    .await
+    else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if let (Ok(id), Ok(name)) = (row.try_get::<ObjectId, _>("id"), row.try_get::<String, _>("name")) {
+            let rev: Option<i64> = row.try_get("name_sync_revision").ok().flatten();
+            map.insert(id, (name, rev));
+        }
+    }
+    map
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn repush_node_full_netmap_checked(
     state: &NetworkState,
@@ -8749,18 +10150,26 @@ async fn repush_node_full_netmap_checked(
     magic_domain: Option<String>,
     nameservers: Vec<String>,
     self_node: &OverlayNode,
+    preloaded: Option<&PreloadedTenantRepush>,
 ) -> bool {
-    let peer_sources = match try_resolve_peer_sources_batch(state, self_node.tenant_id, all).await {
-        Ok(map) => map,
-        Err(e) => {
-            warn!(
-                tenant_id = %self_node.tenant_id,
-                node = %self_node.name,
-                %e,
-                "overlay: batched peer source/role lookup failed during full-netmap repush; preserving existing client netmap"
-            );
-            return false;
-        }
+    let owned_peer_sources;
+    let peer_sources = match preloaded {
+        Some(p) => &p.peer_sources,
+        None => match try_resolve_peer_sources_batch(state, self_node.tenant_id, all).await {
+            Ok(map) => {
+                owned_peer_sources = map;
+                &owned_peer_sources
+            }
+            Err(e) => {
+                warn!(
+                    tenant_id = %self_node.tenant_id,
+                    node = %self_node.name,
+                    %e,
+                    "overlay: batched peer source/role lookup failed during full-netmap repush; preserving existing client netmap"
+                );
+                return false;
+            }
+        },
     };
     let ShapedNetmap { peers, .. } = shape_full_netmap_with_preloaded(
         state,
@@ -8768,18 +10177,30 @@ async fn repush_node_full_netmap_checked(
         all,
         reach,
         Some(lines),
-        Some(&peer_sources),
+        Some(peer_sources),
         None,
     )
     .await;
     let (magic_domain, nameservers) = magic_dns_for_node(self_node, magic_domain, nameservers);
-    let join_blocks = state.overlay_networks.block_list(network).await;
-    let self_name_projection = state
-        .overlay_nodes
-        .name_projection(self_node)
-        .await
-        .ok()
-        .flatten();
+    let owned_blocks;
+    let join_blocks = match preloaded {
+        Some(p) => &p.join_blocks,
+        None => {
+            owned_blocks = state.overlay_networks.block_list(network).await;
+            &owned_blocks
+        }
+    };
+    let self_name_projection = match preloaded {
+        Some(p) => self_node
+            .id
+            .and_then(|id| p.name_projections.get(&id).cloned()),
+        None => state
+            .overlay_nodes
+            .name_projection(self_node)
+            .await
+            .ok()
+            .flatten(),
+    };
     let relay_probe_targets = crate::org_relay::probe_targets(state, self_node, Some(lines)).await;
     let Ok(backbone_probe_targets) =
         crate::org_relay::try_backbone_probe_targets(state, self_node, Some(lines)).await
@@ -8787,8 +10208,10 @@ async fn repush_node_full_netmap_checked(
         return false;
     };
     let (stun_urls, strict_stun) = stun_policy_for_node(state, self_node, lines);
-    let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) =
-        offline_cap_netmap_fields(state, self_node.tenant_id).await;
+    let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) = match preloaded {
+        Some(p) => p.offline_caps.clone(),
+        None => offline_cap_netmap_fields(state, self_node.tenant_id).await,
+    };
     let epoch = next_epoch();
     let sent = send_to_node_checked(
         state,
@@ -8882,7 +10305,7 @@ pub async fn repush_full_netmap_for_agent_checked(
     if state.fleet.rc_hub.agent_org(agent_id) != Some(tenant_id) {
         return true;
     }
-    let network = match state.overlay_networks.find_for_tenant(tenant_id).await {
+    let network = match find_overlay_network_cached(state, tenant_id).await {
         Ok(Some(n)) => n,
         Ok(None) => return true,
         Err(_) => return false,
@@ -8924,7 +10347,15 @@ pub async fn repush_full_netmap_for_agent_checked(
     let (magic_domain, nameservers) = if self_node.temporary.is_some() {
         magic_dns_for_node(&self_node, None, Vec::new())
     } else {
-        match state.tenants.base.find_by_id(tenant_id).await {
+        match state
+            .core
+            .control_cache
+            .tenants
+            .get_or_load(&tenant_id, || async {
+                state.tenants.find_by_id(tenant_id).await.map(Arc::new)
+            })
+            .await
+        {
             Ok(t) => magic_dns_for_node(
                 &self_node,
                 t.settings.magic_dns_domain.clone(),
@@ -8942,6 +10373,7 @@ pub async fn repush_full_netmap_for_agent_checked(
         magic_domain,
         nameservers,
         &self_node,
+        None,
     )
     .await
 }
@@ -8958,13 +10390,15 @@ pub async fn repush_full_netmap_for_agent(
 }
 
 /// Push an updated full `OverlayNetmap` to all live overlay nodes in `tenant_id`
-/// when `OverlayNetwork.zones` changes.
+/// when `OverlayNetwork.zones` changes. Hoists cohort-wide reads (`peer_sources`,
+/// `block_list`, `name_projections`, `offline_caps`) once outside the per-node
+/// loop (`P2-12`).
 pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: ObjectId) {
-    let Ok(Some(network)) = state.overlay_networks.find_for_tenant(tenant_id).await else {
+    let Ok(Some(network)) = find_overlay_network_cached(state, tenant_id).await else {
         return;
     };
     let Some(network_id) = network.id else { return };
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     let Ok(all) = state
         .overlay_nodes
         .list_active_in_network(tenant_id, network_id)
@@ -8976,6 +10410,9 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
         .into_iter()
         .filter(|n| n.is_key_authorized_at(now))
         .collect();
+    if all.is_empty() {
+        return;
+    }
     let iso = business_isolation::mode(state);
     let lines = business_isolation::lines(state, iso, tenant_id).await;
     if lines.restricted_read_failed
@@ -8984,7 +10421,32 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
         return;
     }
     let reach = reachability(state, &all).await;
-    let (magic_domain, nameservers) = match state.tenants.base.find_by_id(tenant_id).await {
+    let peer_sources = match try_resolve_peer_sources_batch(state, tenant_id, &all).await {
+        Ok(map) => map,
+        Err(e) => {
+            warn!(
+                %tenant_id,
+                %e,
+                "overlay: batched peer source/role lookup failed during tenant full-netmap repush; preserving existing client netmaps"
+            );
+            return;
+        }
+    };
+    let preloaded = PreloadedTenantRepush {
+        peer_sources,
+        join_blocks: state.overlay_networks.block_list(&network).await,
+        offline_caps: offline_cap_netmap_fields(state, tenant_id).await,
+        name_projections: load_name_projections_for_network(state, tenant_id, network_id).await,
+    };
+    let (magic_domain, nameservers) = match state
+        .core
+        .control_cache
+        .tenants
+        .get_or_load(&tenant_id, || async {
+            state.tenants.find_by_id(tenant_id).await.map(Arc::new)
+        })
+        .await
+    {
         Ok(t) => (
             t.settings.magic_dns_domain.clone(),
             t.settings.magic_dns_nameservers.clone(),
@@ -9005,6 +10467,7 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
                 magic_domain.clone(),
                 nameservers.clone(),
                 node,
+                Some(&preloaded),
             )
             .await;
         }
@@ -9151,7 +10614,7 @@ mod tests {
 
     /// A node row with just enough shape for `to_netmap_peer`.
     fn node(name: &str, ip: &str) -> OverlayNode {
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         OverlayNode {
             supports_invite_deadlines: true,
             personal_access_owner_id: None,
@@ -9276,7 +10739,7 @@ mod tests {
         use meshharbor_remote_control::models::{
             OverlayRule, OverlaySelector, OverlayTarget, PortRange, ProtocolKind,
         };
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let acl = AclCtx {
             mode: OverlayAclMode::Enforce,
             policies: vec![OverlayPolicy {
@@ -9413,8 +10876,8 @@ mod tests {
         );
 
         // Expired key must be withheld from netmap shaping.
-        peer.key_expires_at = Some(bson::DateTime::from_millis(
-            bson::DateTime::now().timestamp_millis() - 1_000,
+        peer.key_expires_at = Some(DateTime::from_millis(
+            now_ms_truncated().timestamp_millis() - 1_000,
         ));
         assert!(
             shape_peer(&acl, &recipient, &src, &peer, None, true, Zones::OFF).is_none(),
@@ -9422,8 +10885,8 @@ mod tests {
         );
 
         // Future expiry restores shaping.
-        peer.key_expires_at = Some(bson::DateTime::from_millis(
-            bson::DateTime::now().timestamp_millis() + 60_000,
+        peer.key_expires_at = Some(DateTime::from_millis(
+            now_ms_truncated().timestamp_millis() + 60_000,
         ));
         assert!(shape_peer(&acl, &recipient, &src, &peer, None, true, Zones::OFF).is_some());
 
@@ -9431,7 +10894,7 @@ mod tests {
         peer.reauth_required = true;
         assert!(shape_peer(&acl, &recipient, &src, &peer, None, true, Zones::OFF).is_none());
         peer.reauth_required = false;
-        peer.key_revoked_at = Some(bson::DateTime::now());
+        peer.key_revoked_at = Some(now_ms_truncated());
         assert!(shape_peer(&acl, &recipient, &src, &peer, None, true, Zones::OFF).is_none());
     }
 
@@ -9444,7 +10907,7 @@ mod tests {
         use meshharbor_remote_control::models::{
             OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget, PortRange, ProtocolKind,
         };
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let mk = |name: &str, ip: &str| {
             let mut n = node(name, ip);
@@ -9515,7 +10978,7 @@ mod tests {
         use meshharbor_remote_control::models::{
             OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget, PortRange, ProtocolKind,
         };
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let mut node_a = node("node-a", "100.64.0.10");
         node_a.id = Some(ObjectId::new());
@@ -9649,14 +11112,15 @@ mod tests {
     #[test]
     fn an_unreadable_acl_is_never_allow_all() {
         let tenant = ObjectId::new();
-        let closed = settle_acl(tenant, Err::<AclCtx, _>("mongo down"));
+        let last_good = DashMap::new();
+        let closed = settle_acl(&last_good, tenant, Err::<AclCtx, _>("db down"));
         assert!(
             closed.enforcing() && closed.policies.is_empty(),
             "none read yet: closed"
         );
-        settle_acl::<&str>(tenant, Ok(AclCtx::off()));
+        settle_acl::<&str>(&last_good, tenant, Ok(AclCtx::off()));
         assert!(
-            !settle_acl(tenant, Err::<AclCtx, _>("blip")).gating(),
+            !settle_acl(&last_good, tenant, Err::<AclCtx, _>("blip")).gating(),
             "the last read stands"
         );
     }
@@ -9857,13 +11321,13 @@ mod tests {
             relay_band_udp: Some(false),
             derp_ws_ok: true,
         });
-        a.caps_measured_at = Some(bson::DateTime::now());
+        a.caps_measured_at = Some(now_ms_truncated());
         b.caps = Some(CapVectorWire {
             stun_udp: true,
             relay_band_udp: Some(true),
             derp_ws_ok: true,
         });
-        b.caps_measured_at = Some(bson::DateTime::now());
+        b.caps_measured_at = Some(now_ms_truncated());
         assert_eq!(
             verdict_from_nodes(&a, &b, false),
             Some(RelayStrategyWire::SingleRelayAnchor)
@@ -9900,9 +11364,9 @@ mod tests {
         a.srflx_endpoints = vec!["1.2.3.4:5".into()];
         b.srflx_endpoints = vec!["6.7.8.9:0".into()];
         a.caps = caps(Some(false));
-        a.caps_measured_at = Some(bson::DateTime::now());
+        a.caps_measured_at = Some(now_ms_truncated());
         b.caps = caps(Some(true));
-        b.caps_measured_at = Some(bson::DateTime::now());
+        b.caps_measured_at = Some(now_ms_truncated());
         assert_eq!(
             verdict_from_nodes(&a, &b, false),
             Some(RelayStrategyWire::SingleRelayAnchor),
@@ -9936,8 +11400,8 @@ mod tests {
         // engage the measured branch either.
         a.udp_dialer_ok = None;
         a.caps = caps(Some(false));
-        a.caps_measured_at = Some(bson::DateTime::from_millis(
-            bson::DateTime::now().timestamp_millis() - 61 * 60 * 1000,
+        a.caps_measured_at = Some(DateTime::from_millis(
+            now_ms_truncated().timestamp_millis() - 61 * 60 * 1000,
         ));
         b.caps = caps(Some(true));
         assert_eq!(
@@ -10429,7 +11893,7 @@ mod tests {
         use meshharbor_remote_control::models::{
             OverlayRule, OverlaySelector, OverlayTarget, PortRange, ProtocolKind,
         };
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let mut node_a = node("node-a-t93", "100.64.0.61");
         node_a.id = Some(ObjectId::new());
         let mut node_b = node("node-b-t93", "100.64.0.62");
@@ -10613,8 +12077,8 @@ mod tests {
                         },
                         proto: meshharbor_remote_control::models::ProtocolKind::Any,
                     }],
-                    created_at: bson::DateTime::now(),
-                    updated_at: bson::DateTime::now(),
+                    created_at: now_ms_truncated(),
+                    updated_at: now_ms_truncated(),
                     deleted_at: None,
                 }],
             },
@@ -10747,7 +12211,7 @@ mod tests {
         use meshharbor_remote_control::models::{DeviceAccessFeatures as F, DeviceFeatureGrant};
         let caller = ObjectId::new();
         let mut target = temporary_node(caller, vec![]);
-        let later = bson::DateTime::now().timestamp_millis() as u64 + 60000;
+        let later = now_ms_truncated().timestamp_millis() as u64 + 60000;
         target.temporary.as_mut().unwrap().feature_grants = vec![
             DeviceFeatureGrant {
                 inviter_user_id: caller,
@@ -11137,109 +12601,138 @@ mod tests {
         n2.machine_id = "m2".to_string();
         n2.node_ref = NodeRef::Agent { agent_id: a2 };
 
-        let ttl = std::time::Duration::from_secs(3);
-        let node_gen_before = CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        let src_gen_before = OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        let fresh_gen_before = AGENT_FRESH_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        assert!(store_current_node_if_current(
-            (t1, "m1".to_string()),
-            node_gen_before,
-            ttl,
-            n1.clone(),
-        ));
-        assert!(store_current_node_if_current(
-            (t2, "m2".to_string()),
-            node_gen_before,
-            ttl,
-            n2.clone(),
-        ));
+        let ttl = std::time::Duration::from_secs(60);
+        let caches = OverlayCaches::with_ttl(ttl);
+        caches
+            .current_node
+            .put_direct((t1, "m1".to_string()), n1.clone());
+        caches
+            .current_node
+            .put_direct((t2, "m2".to_string()), n2.clone());
+        caches.node_by_id.put_direct(n1_id, n1.clone());
+        caches.node_by_id.put_direct(n2.id.unwrap(), n2.clone());
         let src1 = OverlaySource {
             node_id: n1_id,
             owner_user_id: Some(u1),
             role_ids: vec![],
         };
-        assert!(store_overlay_source_if_current(
-            (t1, true, a1),
-            src_gen_before,
-            ttl,
-            src1.clone(),
-        ));
-        AGENT_FRESH_HOT_CACHE.insert(a1, (Instant::now(), fresh_gen_before, true));
+        caches
+            .overlay_source
+            .put_direct((t1, true, a1), src1.clone());
+        caches.agent_fresh.put_direct(a1, true);
 
-        // Real agent-scoped invalidation removes only that agent's cached node
-        // and bumps generation so concurrent pre-write reads cannot backfill.
-        invalidate_current_node_for_agent(a1);
-        assert!(!CURRENT_NODE_HOT_CACHE.contains_key(&(t1, "m1".to_string())));
-        assert!(CURRENT_NODE_HOT_CACHE.contains_key(&(t2, "m2".to_string())));
+        // WS-1 per-key isolation: invalidating node 1 NEVER wipes node 2's cache!
+        caches
+            .current_node
+            .invalidate_if_value(|n| matches!(n.node_ref, NodeRef::Agent { agent_id } if agent_id == a1));
+        caches
+            .node_by_id
+            .invalidate_if_value(|n| matches!(n.node_ref, NodeRef::Agent { agent_id } if agent_id == a1));
+        assert!(caches.current_node.get_cached(&(t1, "m1".to_string())).is_none());
+        assert!(caches.current_node.get_cached(&(t2, "m2".to_string())).is_some());
+        assert!(caches.node_by_id.get_cached(&n1_id).is_none());
+        assert!(caches.node_by_id.get_cached(&n2.id.unwrap()).is_some());
 
-        // Stale read captured before invalidation must NOT backfill current-node cache.
-        assert!(!store_current_node_if_current(
-            (t1, "m1".to_string()),
-            node_gen_before,
-            ttl,
-            n1.clone(),
-        ));
-        assert!(!CURRENT_NODE_HOT_CACHE.contains_key(&(t1, "m1".to_string())));
+        // Tenant-scoped invalidation removes t1 entries while preserving t2.
+        caches
+            .current_node
+            .put_direct((t1, "m1".to_string()), n1.clone());
+        caches.acl.invalidate_where(|(t, _)| *t == t1);
+        caches.overlay_source.invalidate_where(|(t, _, _)| *t == t1);
+        caches.current_node.invalidate_where(|(t, _)| *t == t1);
+        caches.node_by_id.invalidate_if_value(|n| n.tenant_id == t1);
+        assert!(caches.overlay_source.get_cached(&(t1, true, a1)).is_none());
+        assert!(caches.current_node.get_cached(&(t1, "m1".to_string())).is_none());
+        assert!(caches.current_node.get_cached(&(t2, "m2".to_string())).is_some());
 
-        // Exact post-invalidation race: even if a racing fill inserts a stale
-        // generation entry after invalidation, readers MUST reject it on lookup.
-        CURRENT_NODE_HOT_CACHE.insert(
-            (t1, "m1".to_string()),
-            (Instant::now(), node_gen_before, n1.clone()),
+        caches.agent_fresh.invalidate(&a1);
+        assert!(caches.agent_fresh.get_cached(&a1).is_none());
+
+        // Production TTL check (120s for authoritatively-invalidated node/identity caches,
+        // 0ms in non-production tests) and epoch-fenced batch warming from active-node lists.
+        if std::env::var("MESHHARBOR_HOT_CACHE_MS").is_err() {
+            let prod = OverlayCaches::new("production");
+            assert_eq!(prod.node_identity.ttl(), Duration::from_secs(120));
+            assert_eq!(prod.current_node.ttl(), Duration::from_secs(120));
+            assert_eq!(prod.node_by_id.ttl(), Duration::from_secs(120));
+            let dev = OverlayCaches::new("test");
+            assert!(dev.node_identity.ttl().is_zero());
+            assert!(dev.current_node.ttl().is_zero());
+            assert!(dev.node_by_id.ttl().is_zero());
+        }
+        let cc = meshharbor_core::ControlCache::new();
+        let warm_caches = OverlayCaches::with_ttl(Duration::from_secs(120));
+        let net_id = n1.network_id;
+        let ep = cc.overlay_nodes_by_net.capture_epoch(&net_id);
+        warm_node_caches_if_epoch_inner(&cc, &warm_caches, net_id, ep, &[n1.clone(), n2.clone()]);
+        assert!(warm_caches.node_by_id.get_cached(&n1_id).is_some());
+        assert!(warm_caches.current_node.get_cached(&(t1, "m1".to_string())).is_some());
+        assert_eq!(
+            warm_caches.node_identity.get_cached(&NodeIdentity::Agent(a1)),
+            Some((t1, "m1".to_string()))
         );
-        assert!(lookup_current_node_if_current(&(t1, "m1".to_string()), ttl).is_none());
-        CURRENT_NODE_HOT_CACHE.remove(&(t1, "m1".to_string()));
+        // Stale epoch after an invalidation MUST NOT repopulate evicted slots.
+        cc.overlay_nodes_by_net.invalidate(&net_id);
+        warm_caches.node_by_id.invalidate(&n1_id);
+        warm_node_caches_if_epoch_inner(&cc, &warm_caches, net_id, ep, std::slice::from_ref(&n1));
+        assert!(warm_caches.node_by_id.get_cached(&n1_id).is_none());
 
-        let node_gen_after = CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        assert!(store_current_node_if_current(
-            (t1, "m1".to_string()),
-            node_gen_after,
-            ttl,
-            n1.clone(),
+        // WS-3: Per-agent token bucket (burst 20, refill 10/s), per-denied-pair cooldown,
+        // and narrow carrier-policy negative memo fenced by (zone_rev, auth_rev, elig_gen, derp_mux_failed).
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            assert!(caches.check_relay_request_agent_bucket(a1, t0));
+        }
+        assert!(!caches.check_relay_request_agent_bucket(a1, t0));
+        // Unrelated agent a2 keeps its full independent burst.
+        assert!(caches.check_relay_request_agent_bucket(a2, t0));
+        // After 200ms at 10/s, 2 tokens refilled.
+        assert!(caches.check_relay_request_agent_bucket(a1, t0 + Duration::from_millis(200)));
+
+        assert!(!caches.is_relay_pair_denied_cooldown(n1_id, n2.id.unwrap(), t0));
+        caches.note_relay_pair_denied(n1_id, n2.id.unwrap(), t0);
+        assert!(caches.is_relay_pair_denied_cooldown(
+            n1_id,
+            n2.id.unwrap(),
+            t0 + Duration::from_secs(2)
         ));
-        invalidate_current_node_by_id(n1_id);
-        assert!(!CURRENT_NODE_HOT_CACHE.contains_key(&(t1, "m1".to_string())));
-        assert!(CURRENT_NODE_HOT_CACHE.contains_key(&(t2, "m2".to_string())));
-
-        let node_gen_t1 = CURRENT_NODE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        let src_gen_t1 = OVERLAY_SOURCE_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-        assert!(store_current_node_if_current(
-            (t1, "m1".to_string()),
-            node_gen_t1,
-            ttl,
-            n1,
+        assert!(!caches.is_relay_pair_denied_cooldown(
+            n1_id,
+            n2.id.unwrap(),
+            t0 + Duration::from_secs(6)
         ));
-        invalidate_tenant_overlay_caches(t1);
-        assert!(!OVERLAY_SOURCE_HOT_CACHE.contains_key(&(t1, true, a1)));
-        assert!(!CURRENT_NODE_HOT_CACHE.contains_key(&(t1, "m1".to_string())));
-        assert!(CURRENT_NODE_HOT_CACHE.contains_key(&(t2, "m2".to_string())));
-        // Stale source fill captured before tenant invalidation is rejected both on store and lookup.
-        assert!(!store_overlay_source_if_current(
-            (t1, true, a1),
-            src_gen_t1,
-            ttl,
-            src1.clone(),
+
+        let k1 = (n1_id, n2.id.unwrap(), 1u64, 10u64, 5u64, false);
+        caches.note_carrier_negative_memo(k1, t0);
+        assert!(caches.has_carrier_negative_memo(&k1, t0 + Duration::from_secs(5)));
+        // Changing eligibility_gen (org relay comes online) or derp_mux_failed misses immediately!
+        assert!(!caches.has_carrier_negative_memo(
+            &(n1_id, n2.id.unwrap(), 1, 10, 6, false),
+            t0 + Duration::from_secs(5)
         ));
-        OVERLAY_SOURCE_HOT_CACHE.insert((t1, true, a1), (Instant::now(), src_gen_t1, src1));
-        assert!(lookup_overlay_source_if_current(&(t1, true, a1), ttl).is_none());
-        OVERLAY_SOURCE_HOT_CACHE.remove(&(t1, true, a1));
+        assert!(!caches.has_carrier_negative_memo(
+            &(n1_id, n2.id.unwrap(), 1, 10, 5, true),
+            t0 + Duration::from_secs(5)
+        ));
 
-        invalidate_agent_freshness(a1);
-        assert!(!AGENT_FRESH_HOT_CACHE.contains_key(&a1));
-        AGENT_FRESH_HOT_CACHE.insert(a1, (Instant::now(), fresh_gen_before, true));
-        assert!(lookup_agent_fresh_if_current(&a1, ttl).is_none());
-        AGENT_FRESH_HOT_CACHE.remove(&a1);
-
-        // Clean up t2 entries so global statics stay tidy across tests.
-        invalidate_tenant_overlay_caches(t2);
+        // WS-5: Lexicographic watermark coalescing keeps max (auth_revision, epoch).
+        caches.enqueue_watermark(n1_id, 100, 5);
+        caches.enqueue_watermark(n1_id, 50, 6);
+        caches.enqueue_watermark(n1_id, 999, 4); // stale rev must not regress
+        let drained = caches.drain_watermarks();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].node_id, n1_id);
+        assert_eq!(drained[0].auth_revision, 6);
+        assert_eq!(drained[0].netmap_epoch, 50);
+        assert!(caches.drain_watermarks().is_empty());
     }
 
     #[test]
     fn unchanged_trickle_fanout_suppression_respects_status_freshness_and_changes() {
-        let now_ms = bson::DateTime::now().timestamp_millis();
+        let now_ms = now_ms_truncated().timestamp_millis();
         let mut prev = node("box-1", "100.64.0.10");
         prev.status = AgentStatus::Online;
-        prev.last_seen_at = bson::DateTime::from_millis(now_ms - 5_000);
+        prev.last_seen_at = DateTime::from_millis(now_ms - 5_000);
         prev.endpoints = vec!["198.51.100.1:41641".to_string()];
         prev.srflx_endpoints = vec!["203.0.113.2:41641".to_string()];
         prev.srflx_nat = Some("cone".to_string());
@@ -11250,7 +12743,7 @@ mod tests {
             derp_ws_ok: true,
         };
         prev.caps = Some(caps);
-        prev.caps_measured_at = Some(bson::DateTime::from_millis(now_ms - 60_000));
+        prev.caps_measured_at = Some(DateTime::from_millis(now_ms - 60_000));
 
         assert!(endpoints_fanout_unchanged(
             Some(&prev),
@@ -11308,7 +12801,7 @@ mod tests {
         assert!(!netcheck_fanout_unchanged(Some(&offline), caps));
 
         let mut stale_seen = prev.clone();
-        stale_seen.last_seen_at = bson::DateTime::from_millis(now_ms - NODE_STALE_AFTER_MS);
+        stale_seen.last_seen_at = DateTime::from_millis(now_ms - NODE_STALE_AFTER_MS);
         assert!(!endpoints_fanout_unchanged(
             Some(&stale_seen),
             &stale_seen.endpoints,
@@ -11322,10 +12815,51 @@ mod tests {
             now_ms
         ));
 
+        // Unchanged caps measured 25 min ago MUST persist to refresh `caps_measured_at`
+        // (preventing 60-min `fresh_caps` expiry, P1-26) while still suppressing peer fan-out.
+        let mut aging_caps = prev.clone();
+        aging_caps.caps_measured_at = Some(DateTime::from_millis(now_ms - 25 * 60 * 1000));
+        assert!(netcheck_fanout_unchanged(Some(&aging_caps), caps));
+        assert!(netcheck_needs_persist(Some(&aging_caps), caps, now_ms));
+
+        // Fresh unchanged caps (< 20 min old) skip both DB write and fan-out.
+        assert!(!netcheck_needs_persist(Some(&prev), caps, now_ms));
+
         // Expired caps_measured_at must NOT suppress netcheck fan-out.
         let mut stale_caps = prev;
-        stale_caps.caps_measured_at = Some(bson::DateTime::from_millis(now_ms - 90 * 60 * 1000));
+        stale_caps.caps_measured_at = Some(DateTime::from_millis(now_ms - 90 * 60 * 1000));
         assert!(!netcheck_fanout_unchanged(Some(&stale_caps), caps));
+        assert!(netcheck_needs_persist(Some(&stale_caps), caps, now_ms));
+    }
+
+    #[test]
+    fn p1_25_duplicate_key_classifier_separates_name_machine_and_ip() {
+        assert_eq!(
+            classify_node_create_duplicate(Some("uq_overlay_nodes_live_name"), ""),
+            CreateDuplicateKind::Name
+        );
+        assert_eq!(
+            classify_node_create_duplicate(Some("uq_overlay_nodes_live_machine"), ""),
+            CreateDuplicateKind::Machine
+        );
+        assert_eq!(
+            classify_node_create_duplicate(Some("uq_overlay_nodes_live_ip"), ""),
+            CreateDuplicateKind::Ip
+        );
+        assert_eq!(
+            classify_node_create_duplicate(
+                None,
+                "Key (tenant_id, network_id, name)=(a, b, laptop) already exists."
+            ),
+            CreateDuplicateKind::Name
+        );
+        assert_eq!(
+            classify_node_create_duplicate(
+                None,
+                "Key (tenant_id, machine_id)=(a, m1) already exists."
+            ),
+            CreateDuplicateKind::Machine
+        );
     }
 
     #[test]

@@ -23,15 +23,15 @@
 //! `controller_hangup`
 //! (`rc_resume_rejoin_tests::a_controllers_end_during_the_gap_is_enforced_at_the_claim`).
 
-use bson::{Document, oid::ObjectId};
+use meshharbor_id::ObjectId;
 use serde_json::json;
 
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::rc_resume_claim_tests::{
-    QUIET, REMOTE_CONTROL, RESUME, WINDOW, WITHIN, Ws, answer_for, detached, drop_socket,
-    end_reason, ended, enroll, give_member, hello, hello_with, next_of, one, open, row, scope_all,
-    wait_audit, wait_row,
+    QUIET, REMOTE_CONTROL, RESUME, SessionRow, WINDOW, WITHIN, Ws, answer_for, detached,
+    drop_socket, end_reason, ended, enroll, give_member, hello, hello_with, next_of, one, open,
+    row, scope_all, wait_audit, wait_row,
 };
 use crate::rc_resume_rejoin_tests::{controller, live_session, request, send, wait_bus};
 
@@ -64,7 +64,7 @@ struct Detached {
     token: String,
     sid: ObjectId,
     /// The row as the detach left it.
-    row: Document,
+    row: SessionRow,
 }
 
 /// Enroll a device that allows one session, take a session to it live as the
@@ -115,7 +115,7 @@ async fn a_redial_of_a_detached_session_ends_it_as_agent_disconnect_inferred() {
         sid,
         row: before,
     } = detached_session(&app, &seeded, "fr130-redial").await;
-    let detached_at = *before.get_datetime("detached_at").unwrap();
+    let detached_at = before.detached_at.unwrap();
 
     // Another person naming it, and the person naming it on a request to
     // another device: neither is this session's redial.
@@ -144,24 +144,24 @@ async fn a_redial_of_a_detached_session_ends_it_as_agent_disconnect_inferred() {
         "the session ended on its device's side, and nobody hung up: {r}"
     );
     assert_eq!(
-        r.get_str("end_source"),
-        Ok("redial"),
+        r.end_source.as_deref(),
+        Some("redial"),
         "an end nobody saw: {r}"
     );
-    assert_eq!(r.get_str("phase"), Ok("closed"), "{r}");
+    assert_eq!(r.phase.as_str(), "closed", "{r}");
     assert_eq!(
-        r.get_datetime("ended_at").unwrap(),
-        &detached_at,
+        r.ended_at.unwrap(),
+        detached_at,
         "dated by the row's own last clock, the detach: {r}"
     );
     let events = wait_audit(&app, sid, "session_ended").await;
     let trail = events
         .iter()
         .rev()
-        .find(|e| e.get_str("kind") == Ok("session_ended"))
+        .find(|e| e["kind"].as_str() == Some("session_ended"))
         .unwrap();
-    assert_eq!(trail.get_str("reason"), Ok("agent_disconnect"), "{trail}");
-    assert_eq!(trail.get_str("end_source"), Ok("redial"), "{trail}");
+    assert_eq!(trail["reason"].as_str(), Some("agent_disconnect"), "{trail}");
+    assert_eq!(trail["end_source"].as_str(), Some("redial"), "{trail}");
 
     // The device comes back claiming it: refused with the row's reason.
     let mut agent = hello_with(&app, &token, &[RESUME], &[sid], 1).await;
@@ -197,7 +197,7 @@ async fn the_devices_own_end_after_its_hello_replaces_a_redials_inferred_end() {
         sid,
         row: before,
     } = detached_session(&app, &seeded, "fr130-redial-host").await;
-    let detached_at = *before.get_datetime("detached_at").unwrap();
+    let detached_at = before.detached_at.unwrap();
 
     let answer = request(&mut ctl, agent_id, Some(sid)).await;
     assert_eq!(answer["t"], "rc:error", "{answer}");
@@ -220,14 +220,14 @@ async fn the_devices_own_end_after_its_hello_replaces_a_redials_inferred_end() {
         |r| end_reason(r) == Some("host_disconnect"),
     )
     .await;
-    assert_eq!(r.get_str("phase"), Ok("closed"), "{r}");
+    assert_eq!(r.phase.as_str(), "closed", "{r}");
     assert!(
-        !r.contains_key("end_source"),
+        r.end_source.is_none(),
         "the device saw the end, so it is no longer inferred: {r}"
     );
     assert_eq!(
-        r.get_datetime("ended_at").unwrap(),
-        &detached_at,
+        r.ended_at.unwrap(),
+        detached_at,
         "dated by the row's own last clock, the detach: {r}"
     );
 }
@@ -264,7 +264,7 @@ async fn a_redial_of_an_attached_session_held_on_another_pod_stays_controller_ha
     );
     let r = row(&app1, sid).await;
     assert!(
-        open(&r) && !r.contains_key("detached_at"),
+        open(&r) && r.detached_at.is_none(),
         "attached: its device is connected: {r}"
     );
 
@@ -275,7 +275,7 @@ async fn a_redial_of_an_attached_session_held_on_another_pod_stays_controller_ha
     let r = wait_row(&app1, sid, "the replaced session ends", ended).await;
     assert_eq!(end_reason(&r), Some("controller_hangup"), "{r}");
     assert!(
-        !r.contains_key("end_source"),
+        r.end_source.is_none(),
         "an end someone asked for: {r}"
     );
     let end = answer_for(&mut agent, sid, WITHIN)

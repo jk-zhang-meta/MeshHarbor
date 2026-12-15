@@ -18,7 +18,7 @@
 //! `api/ws/tunnel.rs`). The integration test in
 //! `crates/tests/src/tunnel_tests.rs` locks the cross-tenant gate.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 
 pub use meshharbor_remote_control::models::{
     Agent, AgentStatus, DestinationRule, HostPattern, PolicySubject, PolicyTarget, PortRange,
@@ -577,7 +577,7 @@ mod tests {
 
     // ─── Full eval_tcp() coverage (T2.3) ─────────────────────────────
 
-    use bson::DateTime;
+    use meshharbor_id::now_ms_truncated;
 
     fn policy(
         subjects: Vec<PolicySubject>,
@@ -593,8 +593,8 @@ mod tests {
             allowlist,
             max_concurrent_flows: None,
             max_bytes_per_session: None,
-            created_at: DateTime::now(),
-            updated_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            updated_at: now_ms_truncated(),
             deleted_at: None,
         }
     }
@@ -893,7 +893,7 @@ mod tests {
             vec![PolicyTarget::AllAgents],
             vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
         );
-        p.deleted_at = Some(DateTime::now());
+        p.deleted_at = Some(now_ms_truncated());
         // Even though the policy would otherwise match, the soft-
         // deleted flag stops it. Defence in depth — DAO's
         // list_active_for_tenant already filters, but a stale cache
@@ -1040,7 +1040,7 @@ mod tests {
             token_gen: 0,
             token_exp: None,
             status,
-            last_seen_at: DateTime::now(),
+            last_seen_at: now_ms_truncated(),
             last_presence: None,
             warm_relay_endpoint: None,
             displays: vec![],
@@ -1074,9 +1074,9 @@ mod tests {
             relay_rtt: None,
             gpu_server: false,
             gpu_inventory: None,
-            created_at: DateTime::now(),
-            updated_at: DateTime::now(),
-            deleted_at: deleted.then(DateTime::now),
+            created_at: now_ms_truncated(),
+            updated_at: now_ms_truncated(),
+            deleted_at: deleted.then(now_ms_truncated),
         }
     }
 
@@ -1090,8 +1090,8 @@ mod tests {
             allowlist: vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
             max_concurrent_flows: None,
             max_bytes_per_session: None,
-            created_at: DateTime::now(),
-            updated_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            updated_at: now_ms_truncated(),
             deleted_at: None,
         }
     }
@@ -1412,8 +1412,8 @@ mod tests {
                     proto: ProtocolKind::Any,
                 })
                 .collect(),
-            created_at: bson::DateTime::now(),
-            updated_at: bson::DateTime::now(),
+            created_at: now_ms_truncated(),
+            updated_at: now_ms_truncated(),
             deleted_at: None,
         }
     }
@@ -1567,7 +1567,7 @@ mod tests {
             vec![OverlayTarget::AllNodes],
             &["100.64.0.0/10"],
         );
-        deleted.deleted_at = Some(bson::DateTime::now());
+        deleted.deleted_at = Some(now_ms_truncated());
         assert!(!evaluate_overlay(&[deleted], &src, peer).visible);
     }
 

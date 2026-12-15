@@ -189,34 +189,48 @@ pub fn sample_process_vram_mb() -> HashMap<(u32, String), u32> {
             )
         };
         if st == PDH_MORE_DATA && buf_size > 0 && item_count > 0 {
-            let mut buf = vec![0u8; buf_size as usize];
-            let items_ptr = buf.as_mut_ptr() as *mut PdhFmtCountervalueItemW;
-            if unsafe {
-                get_arr(
-                    counter,
-                    PDH_FMT_LARGE,
-                    &mut buf_size,
-                    &mut item_count,
-                    items_ptr,
-                )
-            } == 0
-            {
-                let items = unsafe { std::slice::from_raw_parts(items_ptr, item_count as usize) };
-                for item in items {
-                    if item.sz_name.is_null() || item.fmt_value.c_status != 0 {
-                        continue;
-                    }
-                    let mut len = 0usize;
-                    while unsafe { *item.sz_name.add(len) } != 0 && len < 256 {
-                        len += 1;
-                    }
-                    let slice = unsafe { std::slice::from_raw_parts(item.sz_name, len) };
-                    let name = String::from_utf16_lossy(slice);
-                    if let Some((pid, luid)) = parse_pdh_gpu_instance(&name) {
-                        let bytes = unsafe { item.fmt_value.val.large_value }.max(0) as u64;
-                        let mb = (bytes / (1024 * 1024)) as u32;
-                        if mb > 0 {
-                            *out.entry((pid, luid)).or_insert(0) += mb;
+            // Allocate an array properly aligned for `PdhFmtCountervalueItemW`
+            // (not `Vec<u8>`, which only has 1-byte alignment and causes UB
+            // when cast to `*mut PdhFmtCountervalueItemW`), sized to cover the
+            // full `buf_size` including trailing UTF-16 instance-name strings.
+            let item_size = std::mem::size_of::<PdhFmtCountervalueItemW>();
+            let cap = (buf_size as usize)
+                .div_ceil(item_size)
+                .max(item_count as usize);
+            if let Ok(mut aligned_bytes) = u32::try_from(cap.saturating_mul(item_size)) {
+                let mut items_buf: Vec<std::mem::MaybeUninit<PdhFmtCountervalueItemW>> =
+                    vec![std::mem::MaybeUninit::uninit(); cap];
+                let items_ptr = items_buf.as_mut_ptr().cast::<PdhFmtCountervalueItemW>();
+                if unsafe {
+                    get_arr(
+                        counter,
+                        PDH_FMT_LARGE,
+                        &mut aligned_bytes,
+                        &mut item_count,
+                        items_ptr,
+                    )
+                } == 0
+                {
+                    let count = item_count as usize;
+                    if count <= cap {
+                        for item_slot in &items_buf[..count] {
+                            let item = unsafe { item_slot.assume_init_ref() };
+                            if item.sz_name.is_null() || item.fmt_value.c_status != 0 {
+                                continue;
+                            }
+                            let mut len = 0usize;
+                            while unsafe { *item.sz_name.add(len) } != 0 && len < 256 {
+                                len += 1;
+                            }
+                            let slice = unsafe { std::slice::from_raw_parts(item.sz_name, len) };
+                            let name = String::from_utf16_lossy(slice);
+                            if let Some((pid, luid)) = parse_pdh_gpu_instance(&name) {
+                                let bytes = unsafe { item.fmt_value.val.large_value }.max(0) as u64;
+                                let mb = (bytes / (1024 * 1024)) as u32;
+                                if mb > 0 {
+                                    *out.entry((pid, luid)).or_insert(0) += mb;
+                                }
+                            }
                         }
                     }
                 }

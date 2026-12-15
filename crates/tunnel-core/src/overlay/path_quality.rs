@@ -45,7 +45,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 
 /// How often a measured path gets a probe.
 pub(crate) const PROBE_EVERY: Duration = Duration::from_secs(1);

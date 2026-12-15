@@ -18,21 +18,20 @@
 //! * the digest's `quality.ratings` counts the thumbs and the reasons with
 //!   the exclusion set applied, and reads "off" with the switch off.
 
-use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{SessionFeedback, SessionFeedbackRequest};
 use meshharbor_services::dao::session_feedback::SessionFeedbackDao;
 use serde_json::{Value, json};
 
 use crate::fixtures::test_app::TestApp;
 
-const COLLECTION: &str = "session_feedback";
-
-fn ago_secs(secs: i64) -> DateTime {
-    DateTime::from_millis(DateTime::now().timestamp_millis() - secs * 1000)
+fn ago_secs(secs: i64) -> DateTime<Utc> {
+    from_millis(now_ms_truncated().timestamp_millis() - secs * 1000)
 }
 
-fn plus_secs(t: DateTime, secs: i64) -> DateTime {
-    DateTime::from_millis(t.timestamp_millis() + secs * 1000)
+fn plus_secs(t: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
+    from_millis(t.timestamp_millis() + secs * 1000)
 }
 
 /// A `remote_sessions` row as the audit projection leaves it after an end:
@@ -42,24 +41,34 @@ async fn session(
     tenant: ObjectId,
     controller: ObjectId,
     watchers: Vec<ObjectId>,
-    created: DateTime,
+    created: DateTime<Utc>,
     started: bool,
 ) -> (ObjectId, ObjectId) {
     let sid = ObjectId::new();
     let aid = ObjectId::new();
-    app.db
-        .collection::<Document>("remote_sessions")
-        .insert_one(doc! {
-            "_id": sid, "agent_id": aid, "tenant_id": tenant, "controller_user_id": controller,
-            "watchers": watchers, "permissions": 1_i32, "phase": "closed",
-            "created_at": created,
-            "started_at": if started { Bson::DateTime(plus_secs(created, 2)) } else { Bson::Null },
-            "ended_at": plus_secs(created, 20),
-            "end_reason": if started { "controller_hangup" } else { "consent_timeout" },
-            "recording_url": Bson::Null,
-        })
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_sessions ( \
+            id, agent_id, tenant_id, controller_user_id, watchers, permissions, phase, \
+            created_at, started_at, ended_at, end_reason, recording_url \
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'closed', $7, $8, $9, $10, NULL)",
+    )
+    .bind(sid)
+    .bind(aid)
+    .bind(tenant)
+    .bind(controller)
+    .bind(&watchers)
+    .bind(json!(1))
+    .bind(created)
+    .bind(started.then(|| plus_secs(created, 2)))
+    .bind(plus_secs(created, 20))
+    .bind(if started {
+        "controller_hangup"
+    } else {
+        "consent_timeout"
+    })
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     (sid, aid)
 }
 
@@ -77,16 +86,32 @@ async fn post(app: &TestApp, path: &str, token: &str, body: Value) -> (u16, Valu
     )
 }
 
-async fn rows(app: &TestApp) -> Vec<Document> {
-    use futures::TryStreamExt;
-    app.db
-        .collection::<Document>(COLLECTION)
-        .find(doc! {})
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap()
+struct FeedbackRow {
+    session_id: ObjectId,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    agent_id: ObjectId,
+    rating: String,
+}
+
+async fn rows(app: &TestApp) -> Vec<FeedbackRow> {
+    let raw: Vec<(ObjectId, ObjectId, ObjectId, ObjectId, String)> = sqlx::query_as(
+        "SELECT session_id, tenant_id, user_id, agent_id, rating FROM session_feedback",
+    )
+    .fetch_all(app.db.pool())
+    .await
+    .unwrap();
+    raw.into_iter()
+        .map(
+            |(session_id, tenant_id, user_id, agent_id, rating)| FeedbackRow {
+                session_id,
+                tenant_id,
+                user_id,
+                agent_id,
+                rating,
+            },
+        )
+        .collect()
 }
 
 #[tokio::test]
@@ -125,13 +150,19 @@ async fn a_party_rates_a_session_once_with_codes_only_and_everyone_else_is_refus
     let stored = rows(&app).await;
     assert_eq!(stored.len(), 1);
     let d = &stored[0];
-    let mut keys: Vec<&str> = d.keys().map(String::as_str).collect();
-    keys.sort_unstable();
+    let cols: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'session_feedback' \
+         ORDER BY column_name ASC",
+    )
+    .fetch_all(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
-        keys,
+        cols,
         [
-            "_id",
             "agent_id",
+            "id",
             "rating",
             "reasons",
             "session_id",
@@ -141,18 +172,10 @@ async fn a_party_rates_a_session_once_with_codes_only_and_everyone_else_is_refus
         ],
         "exactly the record"
     );
-    assert_eq!(
-        d.get_object_id("user_id").unwrap(),
-        admin,
-        "the person from the request"
-    );
-    assert_eq!(
-        d.get_object_id("agent_id").unwrap(),
-        a1,
-        "the device from the session row"
-    );
-    assert_eq!(d.get_object_id("tenant_id").unwrap(), tid);
-    assert_eq!(d.get_str("rating").unwrap(), "up");
+    assert_eq!(d.user_id, admin, "the person from the request");
+    assert_eq!(d.agent_id, a1, "the device from the session row");
+    assert_eq!(d.tenant_id, tid);
+    assert_eq!(d.rating, "up");
 
     // The same person's second post for s1 — a double click, another tab —
     // stores nothing.
@@ -197,8 +220,8 @@ async fn a_party_rates_a_session_once_with_codes_only_and_everyone_else_is_refus
     let s2_raters: Vec<ObjectId> = rows(&app)
         .await
         .iter()
-        .filter(|d| d.get_object_id("session_id").unwrap() == s2)
-        .map(|d| d.get_object_id("user_id").unwrap())
+        .filter(|d| d.session_id == s2)
+        .map(|d| d.user_id)
         .collect();
     assert_eq!(s2_raters.len(), 2, "two people, one row each");
     assert!(s2_raters.contains(&member) && s2_raters.contains(&admin));
@@ -415,7 +438,7 @@ async fn purge_user_takes_one_persons_ratings_and_nobody_elses() {
         agent_id: ObjectId::new(),
         rating: meshharbor_remote_control::models::FeedbackRating::Up,
         reasons: vec![],
-        ts: DateTime::now(),
+        ts: now_ms_truncated(),
     };
     for r in [row(a), row(a), row(b)] {
         dao.record(&r).await.unwrap();
@@ -424,5 +447,5 @@ async fn purge_user_takes_one_persons_ratings_and_nobody_elses() {
     assert_eq!(dao.purge_user(a).await.unwrap(), 0, "idempotent");
     let left = rows(&app).await;
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0].get_object_id("user_id").unwrap(), b);
+    assert_eq!(left[0].user_id, b);
 }

@@ -6,7 +6,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use ipnet::IpNet;
 use meshharbor_core::business_authority::BusinessZone;
 use meshharbor_db::models::overlay_service::{
@@ -248,7 +249,7 @@ pub struct ServiceCompileContext<'a> {
     pub temporary_agent_ids: &'a HashSet<ObjectId>,
     pub gateway_capable_agent_ids: &'a HashSet<ObjectId>,
     pub revision: u64,
-    pub now: DateTime,
+    pub now: DateTime<Utc>,
 }
 
 fn is_node_temporary(node: &OverlayNode, temporary_agent_ids: &HashSet<ObjectId>) -> bool {
@@ -329,7 +330,7 @@ pub fn consumer_can_reach_service_gateway(
     iso: business_isolation::Mode,
     lines: &business_isolation::Lines,
     temporary_agent_ids: &HashSet<ObjectId>,
-    now: DateTime,
+    now: DateTime<Utc>,
 ) -> bool {
     if is_node_temporary(consumer, temporary_agent_ids)
         || is_node_temporary(gateway, temporary_agent_ids)
@@ -570,7 +571,7 @@ pub struct TenantServiceSnapshot {
     pub temporary_agent_ids: HashSet<ObjectId>,
     pub gateway_capable_agent_ids: HashSet<ObjectId>,
     pub reach: HashMap<ObjectId, bool>,
-    pub now: DateTime,
+    pub now: DateTime<Utc>,
 }
 
 async fn load_service_gateway_capable_agents(
@@ -578,22 +579,6 @@ async fn load_service_gateway_capable_agents(
     tenant_id: ObjectId,
     active_nodes: &[OverlayNode],
 ) -> Result<HashSet<ObjectId>, String> {
-    use futures::TryStreamExt;
-
-    #[derive(serde::Deserialize)]
-    struct GatewayCapSubdoc {
-        #[serde(default)]
-        supports_service_gateway: bool,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct GatewayCapRow {
-        #[serde(rename = "_id")]
-        id: ObjectId,
-        #[serde(default)]
-        capabilities: Option<GatewayCapSubdoc>,
-    }
-
     let mut agent_ids = Vec::new();
     let mut seen = HashSet::new();
     for node in active_nodes {
@@ -607,38 +592,20 @@ async fn load_service_gateway_capable_agents(
         return Ok(HashSet::new());
     }
 
-    let mut cursor = state
-        .fleet
-        .agents
-        .base
-        .collection()
-        .clone_with_type::<GatewayCapRow>()
-        .find(bson::doc! {
-            "_id": { "$in": &agent_ids },
-            "tenant_id": tenant_id,
-            "deleted_at": bson::Bson::Null,
-        })
-        .projection(bson::doc! {
-            "_id": 1,
-            "capabilities.supports_service_gateway": 1,
-        })
-        .await
-        .map_err(|e| format!("gateway capability check failed: {e}"))?;
+    let ids: Vec<ObjectId> = sqlx::query_scalar(
+        "SELECT id FROM agents \
+         WHERE id = ANY($1::text[]) \
+           AND tenant_id = $2 \
+           AND deleted_at IS NULL \
+           AND COALESCE((capabilities->>'supports_service_gateway')::boolean, FALSE) = TRUE",
+    )
+    .bind(&agent_ids)
+    .bind(tenant_id)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(|e| format!("gateway capability check failed: {e}"))?;
 
-    let mut capable = HashSet::new();
-    while let Some(row) = cursor
-        .try_next()
-        .await
-        .map_err(|e| format!("gateway capability stream failed: {e}"))?
-    {
-        if row
-            .capabilities
-            .is_some_and(|c| c.supports_service_gateway)
-        {
-            capable.insert(row.id);
-        }
-    }
-    Ok(capable)
+    Ok(ids.into_iter().collect())
 }
 
 impl TenantServiceSnapshot {
@@ -701,7 +668,7 @@ impl TenantServiceSnapshot {
             temporary_agent_ids,
             gateway_capable_agent_ids,
             reach,
-            now: DateTime::now(),
+            now: now_ms_truncated(),
         }))
     }
 
@@ -914,6 +881,10 @@ pub async fn broadcast_service_map_for_tenant_local(state: &NetworkState, tenant
 /// Broadcast updated `ServerMsg::OverlayServiceMap` locally AND fan out
 /// cross-pod via `overlay_policy_sync` (`reason: "service_map_updated"`).
 pub async fn broadcast_service_map_for_tenant(state: &NetworkState, tenant_id: ObjectId) {
+    state
+        .overlay_caches
+        .tenant_services_empty
+        .invalidate(&tenant_id);
     broadcast_service_map_for_tenant_local(state, tenant_id).await;
     let auth_revision = state
         .overlay_networks
@@ -951,7 +922,7 @@ mod tests {
         key_byte: u8,
         temp: Option<TemporaryMark>,
     ) -> OverlayNode {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         OverlayNode {
             supports_invite_deadlines: true,
             personal_access_owner_id: None,
@@ -1451,7 +1422,7 @@ mod tests {
 
     #[test]
     fn compile_service_map_enforces_target_redaction_and_five_layer_guest_isolation() {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let nid = ObjectId::new();
         let alice = ObjectId::new();
@@ -1654,7 +1625,7 @@ mod tests {
 
     #[test]
     fn compile_service_map_respects_business_isolation_and_overlay_acl() {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let nid = ObjectId::new();
         let alice = ObjectId::new();
@@ -1825,7 +1796,7 @@ mod tests {
 
     #[test]
     fn gateway_capability_gating_excludes_unsupported_or_downgraded_gateways() {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let nid = ObjectId::new();
         let alice = ObjectId::new();

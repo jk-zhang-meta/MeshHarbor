@@ -8,11 +8,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use bson::{DateTime, doc, oid::ObjectId};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::{
     NativeSshAuditEvent, NativeSshAuthorization, NativeSshBinding, NativeSshScope,
 };
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::ssh_limits;
 use meshharbor_services::dao::{
     base::DaoResult,
@@ -98,7 +98,6 @@ async fn authorized_scope_with_expiry(
     let recipient = state
         .core
         .users
-        .base
         .find_by_id(recipient_id)
         .await
         .map_err(|_| refused())?;
@@ -108,7 +107,6 @@ async fn authorized_scope_with_expiry(
     let owner = state
         .core
         .users
-        .base
         .find_by_id(access.grant.owner_user_id)
         .await
         .map_err(|_| refused())?;
@@ -117,7 +115,6 @@ async fn authorized_scope_with_expiry(
     let owner_security_rev = owner.security_revision().ok_or_else(refused)?;
     let tenant = state
         .tenants
-        .base
         .find_by_id(access.grant.tenant_id)
         .await
         .map_err(|_| refused())?;
@@ -125,10 +122,7 @@ async fn authorized_scope_with_expiry(
     let membership = storage(
         state
             .tenants
-            .members
-            .find_one(doc! {
-                "tenant_id": access.grant.tenant_id, "user_id": access.grant.owner_user_id,
-            })
+            .find_member(access.grant.tenant_id, access.grant.owner_user_id)
             .await,
     )?
     .ok_or_else(refused)?;
@@ -146,7 +140,7 @@ async fn authorized_scope_with_expiry(
     {
         return Err(refused());
     }
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let request_expires_at = row.expires_at.min(access.effective_expires_at);
     if access.effective_expires_at <= now
         || (require_unexpired_request && request_expires_at <= now)
@@ -154,14 +148,16 @@ async fn authorized_scope_with_expiry(
         return Err(refused());
     }
     let os = serde_json::to_value(access.agent.os).map_err(|_| refused())?;
-    let security = doc! {
+    let security = json!({
         "recipient_security_rev": recipient_security_rev,
-        "recipient_approval": bson::to_document(&recipient.account_approval).map_err(|_| refused())?,
-        "recipient_verified": recipient.is_verified, "recipient_mfa": recipient.is_mfa_enabled,
+        "recipient_approval": serde_json::to_value(&recipient.account_approval).map_err(|_| refused())?,
+        "recipient_verified": recipient.is_verified,
+        "recipient_mfa": recipient.is_mfa_enabled,
         "recipient_deleted_at": recipient.deleted_at,
         "owner_security_rev": owner_security_rev,
-        "owner_approval": bson::to_document(&owner.account_approval).map_err(|_| refused())?,
-        "owner_verified": owner.is_verified, "owner_mfa": owner.is_mfa_enabled,
+        "owner_approval": serde_json::to_value(&owner.account_approval).map_err(|_| refused())?,
+        "owner_verified": owner.is_verified,
+        "owner_mfa": owner.is_mfa_enabled,
         "owner_deleted_at": owner.deleted_at,
         "owner_membership_id": owner_membership_id,
         "owner_membership_security_rev": owner_membership_security_rev,
@@ -169,17 +165,19 @@ async fn authorized_scope_with_expiry(
         "owner_role_ids": membership.role_ids,
         "device_security_rev": device_security_rev,
         "device_token_gen": device_token_gen,
-        "tenant_owner_id": tenant.owner_id, "tenant_security_rev": tenant_security_rev,
+        "tenant_owner_id": tenant.owner_id,
+        "tenant_security_rev": tenant_security_rev,
         "tenant_ssh_enabled": tenant.settings.remote_ssh_enabled,
-        "tenant_mfa_required": tenant.settings.mfa_required, "tenant_archived": tenant.is_archived,
+        "tenant_mfa_required": tenant.settings.mfa_required,
+        "tenant_archived": tenant.is_archived,
         "tenant_deleted_at": tenant.deleted_at,
-        "access_policy": bson::to_document(&access.agent.access_policy).map_err(|_| refused())?,
-        "share_permissions": bson::to_document(&access.grant.permissions).map_err(|_| refused())?,
-        "share_tcp_ports": bson::to_bson(&access.grant.tcp_ports).map_err(|_| refused())?,
+        "access_policy": serde_json::to_value(&access.agent.access_policy).map_err(|_| refused())?,
+        "share_permissions": serde_json::to_value(&access.grant.permissions).map_err(|_| refused())?,
+        "share_tcp_ports": serde_json::to_value(&access.grant.tcp_ports).map_err(|_| refused())?,
         "account_approval_enabled": state.settings.auth.account_approval.enabled,
         "bootstrap_owner_id": state.settings.auth.account_approval.owner_user_id.clone(),
         "max_session_secs": ssh_limits::MAX_SESSION_SECS as i64,
-    };
+    });
     Ok(NativeSshScope {
         device_id: access.grant.device_id,
         tenant_id: access.grant.tenant_id,
@@ -188,7 +186,7 @@ async fn authorized_scope_with_expiry(
         approval_revision: recipient.account_approval.revision,
         share_revision: access.grant.revision,
         ssh_account: access.grant.ssh_account.ok_or_else(refused)?,
-        ssh_policy: bson::to_document(&access.agent.ssh_policy).map_err(|_| refused())?,
+        ssh_policy: serde_json::to_value(&access.agent.ssh_policy).map_err(|_| refused())?,
         binding: Some(NativeSshBinding {
             authorization_id: row.authorization_id,
             share_grant_id: row.share_grant_id,
@@ -323,7 +321,7 @@ pub(crate) fn audit_from_row(
         stage: stage.into(),
         outcome: outcome.into(),
         reason: reason.map(str::to_owned),
-        at: DateTime::now(),
+        at: now_ms_truncated(),
     }
 }
 
@@ -333,7 +331,7 @@ pub(crate) async fn classify_scope_mismatch_reason(
     expected: &NativeSshScope,
     require_unexpired_request: bool,
 ) -> &'static str {
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     if let Some(binding) = expected.binding.as_ref()
         && (binding.share_expires_at <= now
             || (require_unexpired_request && binding.request_expires_at <= now))
@@ -341,7 +339,6 @@ pub(crate) async fn classify_scope_mismatch_reason(
         return "request_or_share_expired";
     }
     let Ok(grant) = meshharbor_services::dao::device_share::DeviceShareDao::new(&state.core.db)
-        .base
         .find_by_id(row.share_grant_id)
         .await
     else {
@@ -363,15 +360,21 @@ pub(crate) async fn classify_scope_mismatch_reason(
         return "share_revision_or_scope_changed";
     }
     let expected_sec = expected.binding.as_ref().map(|b| &b.security);
-    let Ok(tenant) = state.tenants.base.find_by_id(expected.tenant_id).await else {
+    let sec_i64 = |key: &str| expected_sec.and_then(|s| s.get(key)).and_then(Value::as_i64);
+    let sec_oid = |key: &str| {
+        expected_sec
+            .and_then(|s| s.get(key))
+            .and_then(Value::as_str)
+            .and_then(|raw| ObjectId::parse_str(raw).ok())
+    };
+    let Ok(tenant) = state.tenants.find_by_id(expected.tenant_id).await else {
         return "tenant_revision_or_policy_changed";
     };
     if tenant.deleted_at.is_some()
         || tenant.is_archived
         || !tenant.settings.remote_ssh_enabled
         || tenant.settings.mfa_required
-        || tenant.security_revision()
-            != expected_sec.and_then(|s| s.get_i64("tenant_security_rev").ok())
+        || tenant.security_revision() != sec_i64("tenant_security_rev")
     {
         return "tenant_revision_or_policy_changed";
     }
@@ -385,51 +388,32 @@ pub(crate) async fn classify_scope_mismatch_reason(
     }
     let Ok(Some(membership)) = state
         .tenants
-        .members
-        .find_one(doc! {
-            "tenant_id": expected.tenant_id,
-            "user_id": expected.owner_user_id,
-        })
+        .find_member(expected.tenant_id, expected.owner_user_id)
         .await
     else {
         return "membership_revision_changed";
     };
-    if membership.id != expected_sec.and_then(|s| s.get_object_id("owner_membership_id").ok())
-        || membership.security_revision()
-            != expected_sec.and_then(|s| s.get_i64("owner_membership_security_rev").ok())
+    if membership.id != sec_oid("owner_membership_id")
+        || membership.security_revision() != sec_i64("owner_membership_security_rev")
     {
         return "membership_revision_changed";
     }
-    let Ok(agent) = state.fleet.agents.base.find_by_id(expected.device_id).await else {
+    let Ok(agent) = state.fleet.agents.find_by_id(expected.device_id).await else {
         return "device_revision_or_policy_changed";
     };
     if agent.deleted_at.is_some()
         || agent.tenant_id != expected.tenant_id
         || agent.owner_user_id != expected.owner_user_id
-        || agent.access_policy_revision()
-            != expected_sec.and_then(|s| s.get_i64("device_security_rev").ok())
-        || Some(i64::from(agent.token_gen))
-            != expected_sec.and_then(|s| s.get_i64("device_token_gen").ok())
-        || bson::to_document(&agent.ssh_policy).ok().as_ref() != Some(&expected.ssh_policy)
+        || agent.access_policy_revision() != sec_i64("device_security_rev")
+        || Some(i64::from(agent.token_gen)) != sec_i64("device_token_gen")
+        || serde_json::to_value(&agent.ssh_policy).ok().as_ref() != Some(&expected.ssh_policy)
     {
         return "device_revision_or_policy_changed";
     }
-    let Ok(owner) = state
-        .core
-        .users
-        .base
-        .find_by_id(expected.owner_user_id)
-        .await
-    else {
+    let Ok(owner) = state.core.users.find_by_id(expected.owner_user_id).await else {
         return "account_revision_changed";
     };
-    let Ok(recipient) = state
-        .core
-        .users
-        .base
-        .find_by_id(expected.recipient_user_id)
-        .await
-    else {
+    let Ok(recipient) = state.core.users.find_by_id(expected.recipient_user_id).await else {
         return "account_revision_changed";
     };
     if owner.deleted_at.is_some()
@@ -438,10 +422,8 @@ pub(crate) async fn classify_scope_mismatch_reason(
         || !recipient.is_verified
         || recipient.is_mfa_enabled
         || recipient.account_approval.revision != expected.approval_revision
-        || owner.security_revision()
-            != expected_sec.and_then(|s| s.get_i64("owner_security_rev").ok())
-        || recipient.security_revision()
-            != expected_sec.and_then(|s| s.get_i64("recipient_security_rev").ok())
+        || owner.security_revision() != sec_i64("owner_security_rev")
+        || recipient.security_revision() != sec_i64("recipient_security_rev")
     {
         return "account_revision_changed";
     }
@@ -474,7 +456,7 @@ pub async fn start(
                     stage: "start".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_share_grant_id".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -509,7 +491,7 @@ pub async fn start(
                     stage: "start".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_start_parameters".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -539,7 +521,7 @@ pub async fn start(
         // Separate high-entropy human approval code; never a URL capability.
         let user_code = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 9]>());
         let id = ObjectId::new();
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let row = NativeSshAuthorization {
             id: None,
             authorization_id: id,
@@ -563,7 +545,7 @@ pub async fn start(
             used_at: None,
             updated_at: None,
             created_at: now,
-            expires_at: DateTime::from_millis(
+            expires_at: from_millis(
                 now.timestamp_millis() + NativeSshAuthorization::REQUEST_TTL_SECS * 1000,
             ),
         };
@@ -662,7 +644,7 @@ pub async fn decide(
                     stage: "decision".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_origin_or_decision_input".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -687,7 +669,7 @@ pub async fn decide(
                     stage: "decision".into(),
                     outcome: "refused".into(),
                     reason: Some("missing_expected_scope_revision".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -716,7 +698,7 @@ pub async fn decide(
                     stage: "decision".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_expected_scope_revision".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -743,7 +725,7 @@ pub async fn decide(
                     stage: "decision".into(),
                     outcome: "refused".into(),
                     reason: Some("pending_authorization_not_found".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -879,7 +861,7 @@ pub async fn exchange(
                     stage: "exchange".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_proof".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -907,7 +889,7 @@ pub async fn exchange(
                         stage: "exchange".into(),
                         outcome: "refused".into(),
                         reason: Some("poll_limit_exceeded".into()),
-                        at: DateTime::now(),
+                        at: now_ms_truncated(),
                     },
                 )
                 .await;
@@ -932,7 +914,7 @@ pub async fn exchange(
                         stage: "exchange".into(),
                         outcome: "refused".into(),
                         reason: Some("invalid_proof".into()),
-                        at: DateTime::now(),
+                        at: now_ms_truncated(),
                     },
                 )
                 .await;
@@ -1001,7 +983,7 @@ pub async fn exchange(
             .await;
             return Err(refused());
         }
-        let now = DateTime::now().timestamp_millis();
+        let now = now_ms_truncated().timestamp_millis();
         let expires_at = (now + NativeSshAuthorization::GRANT_TTL_SECS * 1000)
             .min(binding.request_expires_at.timestamp_millis())
             .min(binding.share_expires_at.timestamp_millis());
@@ -1021,7 +1003,7 @@ pub async fn exchange(
         }
         let grant = format!("mhssh_{}", random_code());
         if !storage(
-            dao.exchange(&row, &grant, DateTime::from_millis(expires_at))
+            dao.exchange(&row, &grant, from_millis(expires_at))
                 .await,
         )? {
             record_audit(
@@ -1113,7 +1095,7 @@ async fn verify_exchanged_grant_inner(
                     stage: "dispatch".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_grant_format".into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -1154,7 +1136,7 @@ async fn verify_exchanged_grant_inner(
                     stage: "dispatch".into(),
                     outcome: "refused".into(),
                     reason: Some(reason.into()),
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                 }
             };
             record_audit(state, event).await;
@@ -1209,7 +1191,7 @@ async fn verify_exchanged_grant_inner(
         }
         return Err(refused());
     };
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     if binding.authorization_id != row.authorization_id
         || binding.share_grant_id != share_id
         || binding.public_key != row.public_key
@@ -1298,7 +1280,7 @@ pub(crate) async fn live_session_scope_valid(
     let Some(binding) = scope.binding.as_ref() else {
         return false;
     };
-    if binding.share_expires_at <= DateTime::now() {
+    if binding.share_expires_at <= now_ms_truncated() {
         return false;
     }
     authorized_scope_with_expiry(
@@ -1320,7 +1302,7 @@ pub(crate) async fn classify_live_revocation_reason(
     if !state.settings.auth.native_share_ssh_authorization_enabled {
         return "feature_disabled";
     }
-    if DateTime::now().timestamp_millis() >= expires_at_ms {
+    if now_ms_truncated().timestamp_millis() >= expires_at_ms {
         return "session_expired";
     }
     let Some(scope) = row.scope.as_ref() else {

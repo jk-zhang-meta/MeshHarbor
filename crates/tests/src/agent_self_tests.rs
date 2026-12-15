@@ -19,8 +19,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -589,12 +589,14 @@ async fn a_node_less_device_lists_itself_and_never_creates_a_network() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("self-nonode").await;
     let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
-    let networks = app.db.collection::<bson::Document>("overlay_networks");
     let count = || async {
-        networks
-            .count_documents(doc! { "tenant_id": tid })
-            .await
-            .unwrap()
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)::BIGINT FROM overlay_networks WHERE tenant_id = $1",
+        )
+        .bind(tid)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap()
     };
 
     let (a_id, a_tok) = enroll(&app, &seeded, "self-nonode-a", "alpha-box").await;
@@ -769,10 +771,10 @@ async fn rows_never_carry_the_fleet_record_while_the_admin_list_does() {
 /// Insert one `stats_mesh` snapshot — what the agent socket persists from a
 /// heartbeat's `links` — for `from_agent` reporting `to_nodes`.
 async fn report_links(app: &TestApp, tid: ObjectId, from_agent: &str, to_nodes: &[&str]) {
-    let links: Vec<bson::Document> = to_nodes
+    let links: Vec<Value> = to_nodes
         .iter()
         .map(|n| {
-            doc! {
+            json!({
                 "node": *n,
                 "carrier": "direct",
                 "rtt_ms": 5_i64,
@@ -780,20 +782,20 @@ async fn report_links(app: &TestApp, tid: ObjectId, from_agent: &str, to_nodes: 
                 "tx": 0_i64,
                 "rx": 0_i64,
                 "relay": null,
-            }
+            })
         })
         .collect();
-    app.db
-        .collection::<bson::Document>("stats_mesh")
-        .insert_one(doc! {
-            "_id": from_agent,
-            "tenant_id": tid,
-            "agent_id": ObjectId::parse_str(from_agent).unwrap(),
-            "ts": bson::DateTime::now(),
-            "links": links,
-        })
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO stats_mesh (id, tenant_id, agent_id, ts, links) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(from_agent)
+    .bind(tid)
+    .bind(ObjectId::parse_str(from_agent).unwrap())
+    .bind(now_ms_truncated())
+    .bind(Value::Array(links))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 }
 
 /// The mesh over the visible set: under `enforce` A's graph has no C node
@@ -963,24 +965,18 @@ async fn auth_refuses_everything_but_a_live_agent_token() {
     assert_eq!(s, 200, "the control: the live token works");
 
     // Quarantined: the row is the revocation list.
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&a_id).unwrap() },
-            doc! { "$set": { "status": "quarantined" } },
-        )
+    sqlx::query("UPDATE agents SET status = 'quarantined' WHERE id = $1")
+        .bind(ObjectId::parse_str(&a_id).unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     let (s, body) = get_devices(&app, &a_tok, "").await;
     assert_eq!(s, 401, "quarantined: {body}");
     let (s, _) = get_mesh(&app, &a_tok).await;
     assert_eq!(s, 401);
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&a_id).unwrap() },
-            doc! { "$set": { "status": "online" } },
-        )
+    sqlx::query("UPDATE agents SET status = 'online' WHERE id = $1")
+        .bind(ObjectId::parse_str(&a_id).unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     let (s, _) = get_devices(&app, &a_tok, "").await;
@@ -1021,33 +1017,27 @@ async fn legacy_rdp_capabilities_are_omitted_and_capabilities_never_leak() {
     let rig = Rig::up("self-rdp-fields").await;
     let fp = "11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00";
 
-    rig.app
-        .db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&rig.b_id).unwrap() },
-            doc! { "$set": {
-                "capabilities.rdp_available": false,
-                "capabilities.rdp_port": 3389_i32,
-                "capabilities.rdp_cert_sha256": fp,
-                "capabilities.rdp_mesh_reachable": true,
-            } },
-        )
+    sqlx::query("UPDATE agents SET capabilities = capabilities || $1 WHERE id = $2")
+        .bind(json!({
+            "rdp_available": false,
+            "rdp_port": 3389_i32,
+            "rdp_cert_sha256": fp,
+            "rdp_mesh_reachable": true,
+        }))
+        .bind(ObjectId::parse_str(&rig.b_id).unwrap())
+        .execute(rig.app.db.pool())
         .await
         .unwrap();
 
-    rig.app
-        .db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&rig.c_id).unwrap() },
-            doc! { "$set": {
-                "capabilities.rdp_available": true,
-                "capabilities.rdp_port": 13389_i32,
-                "capabilities.rdp_cert_sha256": fp,
-                "capabilities.rdp_mesh_reachable": true,
-            } },
-        )
+    sqlx::query("UPDATE agents SET capabilities = capabilities || $1 WHERE id = $2")
+        .bind(json!({
+            "rdp_available": true,
+            "rdp_port": 13389_i32,
+            "rdp_cert_sha256": fp,
+            "rdp_mesh_reachable": true,
+        }))
+        .bind(ObjectId::parse_str(&rig.c_id).unwrap())
+        .execute(rig.app.db.pool())
         .await
         .unwrap();
 
@@ -1479,8 +1469,8 @@ async fn temporary_guest_without_node_stays_isolated_when_invitations_disabled_a
     })
     .await;
     let seeded = app.seed_tenant("self-inv-disabled").await;
-    let tid = bson::oid::ObjectId::parse_str(&seeded.tenant_id).unwrap();
-    let admin_uid = bson::oid::ObjectId::parse_str(&seeded.admin.id).unwrap();
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let admin_uid = ObjectId::parse_str(&seeded.admin.id).unwrap();
 
     let (perm_id, perm_tok) = enroll(&app, &seeded, "perm-mach-1", "perm-host").await;
     let (guest_id, guest_tok) = enroll(&app, &seeded, "guest-mach-1", "guest-host").await;
@@ -1491,12 +1481,11 @@ async fn temporary_guest_without_node_stays_isolated_when_invitations_disabled_a
     join(&mut perm_ws, 71).await;
 
     // Bind `guest_id` as an already-enrolled temporary invitee (with NO overlay node!).
-    let guest_oid = bson::oid::ObjectId::parse_str(&guest_id).unwrap();
+    let guest_oid = ObjectId::parse_str(&guest_id).unwrap();
     let guest_row = app
         .state
         .fleet()
         .agents
-        .base
         .find_by_id(guest_oid)
         .await
         .unwrap();
@@ -1558,12 +1547,9 @@ async fn temporary_guest_without_node_stays_isolated_when_invitations_disabled_a
 
     // 3. Corrupt `agent_id` in `device_invites` -> temporary lookup error MUST fail closed (5xx),
     //    never defaulting `self_temporary = false`!
-    app.db
-        .collection::<bson::Document>("device_invites")
-        .update_many(
-            bson::doc! { "tenant_id": tid },
-            bson::doc! { "$set": { "agent_id": "corrupted-non-oid" } },
-        )
+    sqlx::query("UPDATE device_invites SET agent_id = 'corrupted-non-oid' WHERE tenant_id = $1")
+        .bind(tid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let (err_status, err_body) = get_devices(&app, &guest_tok, "").await;
@@ -1648,12 +1634,15 @@ async fn permanent_caller_lists_nodeless_tunnel_clients_while_temporary_guest_hi
     assert_eq!(tc_row["reachable"], json!(false));
     assert!(tc_row.get("overlay_node_id").is_none());
     assert!(tc_row.get("overlay_ip").is_none());
+    let net_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM overlay_networks WHERE tenant_id = $1",
+    )
+    .bind(tid)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
-        app.db
-            .collection::<bson::Document>("overlay_networks")
-            .count_documents(doc! { "tenant_id": tid })
-            .await
-            .unwrap(),
+        net_count,
         0,
         "GET /api/agent/self/devices must not allocate an overlay_networks row"
     );
@@ -2084,15 +2073,13 @@ async fn overlay_joined_temporary_guest_cannot_see_inviter_devices_mesh_magicdns
     let admin = &seeded.admin.access_token;
 
     // Configure MagicDNS on the inviter's org.
-    app.db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            doc! { "_id": tid },
-            doc! { "$set": {
-                "settings.magic_dns_domain": "corp.meshharbor.internal",
-                "settings.magic_dns_nameservers": ["1.1.1.1"],
-            } },
-        )
+    sqlx::query("UPDATE tenants SET settings = settings || $1 WHERE id = $2")
+        .bind(json!({
+            "magic_dns_domain": "corp.meshharbor.internal",
+            "magic_dns_nameservers": ["1.1.1.1"],
+        }))
+        .bind(tid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -2105,22 +2092,23 @@ async fn overlay_joined_temporary_guest_cannot_see_inviter_devices_mesh_magicdns
         .set_gpu_server(tid, inv_oid, true)
         .await
         .unwrap();
-    app.db
-        .collection::<bson::Document>("stats_gpu")
-        .insert_one(doc! {
-            "tenant_id": tid,
-            "agent_id": inv_oid,
-            "uuid": "GPU-inviter-0",
-            "ts": bson::DateTime::now(),
-            "users": {
-                "alice-gpu": {
-                    "held_secs": 3600_i64,
-                    "busy_secs": 1800_i64,
-                }
-            },
-        })
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO stats_gpu (id, tenant_id, agent_id, uuid, ts, users) \
+         VALUES ($1, $2, $3, 'GPU-inviter-0', $4, $5)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind(inv_oid)
+    .bind(now_ms_truncated())
+    .bind(json!({
+        "alice-gpu": {
+            "held_secs": 3600_i64,
+            "busy_secs": 1800_i64,
+        }
+    }))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     // Inviter joins the overlay with invite-deadline support.
     let mut inv_ws = connect(&app, &inv_tok, "inviter-gpu-box").await;

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 //! X14 policy revision foundation only: no HTTP, WS, agent, or child transport.
-//! The runner must provide its own loopback MongoDB, never a configured service.
+//! The runner must provide its own loopback PostgreSQL, never a configured service.
 
-use bson::{Bson, Document, doc, oid::ObjectId};
+use meshharbor_db::Database;
 use meshharbor_db::models::RcFeaturePolicy;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{AccessPolicy, Agent, OsKind};
 use meshharbor_services::dao::{agent::AgentDao, tenant::TenantDao};
-use mongodb::{Client, Database, options::ClientOptions};
+use serde_json::{Value, json};
 use std::{future::Future, sync::Arc, time::Duration};
 
 async fn with_database<F, Fut>(exercise: F)
@@ -15,32 +16,39 @@ where
     F: FnOnce(Database) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let url = std::env::var("MESHHARBOR_X14_TEST_MONGO_URL")
+    let url = std::env::var("MESHHARBOR_X14_TEST_DATABASE_URL")
         .or_else(|_| std::env::var("MESHHARBOR__DATABASE__URL"))
-        .unwrap_or_else(|_| "mongodb://127.0.0.1:27019".to_string());
-    let port = url
-        .strip_prefix("mongodb://127.0.0.1:")
-        .or_else(|| url.strip_prefix("mongodb://localhost:"))
-        .and_then(|s| s.strip_suffix('/').or(Some(s)))
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|p| *p > 0)
-        .expect("X14 Mongo URL must be loopback-only, without credentials or options");
-    let mut options = ClientOptions::parse(format!("mongodb://127.0.0.1:{port}/"))
+        .unwrap_or_else(|_| {
+            "postgres://postgres:postgres@127.0.0.1:5432/meshharbor_test".to_string()
+        });
+    let parsed = url::Url::parse(&url).expect("X14 PostgreSQL URL must be a valid URL");
+    let host = parsed.host_str().unwrap_or("");
+    assert!(
+        matches!(host, "127.0.0.1" | "localhost" | "::1"),
+        "X14 PostgreSQL URL must be loopback-only, got host {host:?}"
+    );
+    let schema = format!("mh_x14_policy_{}", uuid::Uuid::new_v4().simple());
+    let database = Database::connect_with_schema(&url, &schema, 2)
         .await
-        .unwrap();
-    options.max_pool_size = Some(2);
-    options.server_selection_timeout = Some(Duration::from_secs(3));
-    let client = Client::with_options(options).unwrap();
-    let database = client.database(&format!("mh_x14_policy_{}", uuid::Uuid::new_v4().simple()));
+        .expect("connect X14 test PostgreSQL schema");
+    database
+        .run_migrations()
+        .await
+        .expect("apply PostgreSQL schema migrations");
     let mut task = tokio::spawn(exercise(database.clone()));
     let outcome = tokio::time::timeout(Duration::from_secs(45), &mut task).await;
     if outcome.is_err() {
         task.abort();
         let _ = task.await;
     }
-    // Reached even after an exercise panic; never delete any pre-existing DB.
-    let cleanup = tokio::time::timeout(Duration::from_secs(5), database.drop()).await;
-    client.shutdown().await;
+    // Reached even after an exercise panic; never delete any pre-existing schema.
+    let drop_sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+    let cleanup = tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query(&drop_sql).execute(database.pool()),
+    )
+    .await;
+    database.pool().close().await;
     cleanup.expect("X14 database cleanup timed out").unwrap();
     outcome.expect("X14 policy exercise timed out").unwrap();
 }
@@ -98,7 +106,6 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
         );
         assert_eq!(
             agents
-                .base
                 .find_by_id(aid)
                 .await
                 .unwrap()
@@ -113,7 +120,6 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
         );
         assert_eq!(
             agents
-                .base
                 .find_by_id(aid)
                 .await
                 .unwrap()
@@ -137,7 +143,6 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
         }
         assert_eq!(
             agents
-                .base
                 .find_by_id(aid)
                 .await
                 .unwrap()
@@ -147,7 +152,7 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
         let new_owner = ObjectId::new();
         assert!(agents.update_owner(tid, aid, new_owner).await.unwrap());
         assert!(agents.update_owner(tid, aid, owner).await.unwrap());
-        let row = agents.base.find_by_id(aid).await.unwrap();
+        let row = agents.find_by_id(aid).await.unwrap();
         assert_eq!(row.access_policy_revision(), Some(13));
         assert_eq!(row.owner_user_id, owner);
         assert!(
@@ -164,7 +169,6 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
         );
         assert_eq!(
             agents
-                .base
                 .find_by_id(aid)
                 .await
                 .unwrap()
@@ -174,7 +178,6 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
         assert!(agents.soft_delete(tid, aid).await.unwrap());
         assert_eq!(
             agents
-                .base
                 .find_by_id(aid)
                 .await
                 .unwrap()
@@ -188,7 +191,7 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
                 .unwrap()
         );
         assert!(!agents.update_owner(tid, aid, new_owner).await.unwrap());
-        let row = agents.base.find_by_id(aid).await.unwrap();
+        let row = agents.find_by_id(aid).await.unwrap();
         assert_eq!(row.access_policy_revision(), Some(14));
         assert_eq!(row.owner_user_id, owner);
     })
@@ -199,35 +202,25 @@ async fn x14_policy_revisions_advance_across_restore_and_concurrent_agent_writes
 async fn x14_invalid_agent_revisions_deny_authority_without_blocking_restrictions() {
     with_database(|db| async move {
         let agents = AgentDao::new(&db);
-        let raw = db.collection::<Document>(Agent::COLLECTION);
         let tid = ObjectId::new();
         let owner = ObjectId::new();
-        for invalid in [
-            Bson::Null,
-            Bson::Int32(1),
-            Bson::Int64(0),
-            Bson::Int64(-1),
-            Bson::Int64(i64::MAX),
-            Bson::Double(1.0),
-            Bson::String("1".into()),
-            Bson::Boolean(true),
-            Bson::Document(doc! { "value": 1_i64 }),
-            Bson::Array(vec![Bson::Int64(1)]),
-        ] {
+        // PostgreSQL `BIGINT` enforces integer typing natively; test every
+        // non-positive or exhausted counter value that must fail closed.
+        for invalid in [0_i64, -1_i64, i64::MIN, i64::MAX] {
             let aid = new_agent(&agents, tid, owner).await.id.unwrap();
-            raw.update_one(
-                doc! { "_id": aid },
-                doc! { "$set": { "access_policy_rev": invalid.clone() } },
-            )
-            .await
-            .unwrap();
-            let row = agents.base.find_by_id(aid).await.unwrap();
-            assert_eq!(row.access_policy_rev.as_ref(), Some(&invalid));
+            sqlx::query("UPDATE agents SET access_policy_rev = $1 WHERE id = $2")
+                .bind(invalid)
+                .bind(aid)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            let row = agents.find_by_id(aid).await.unwrap();
+            assert_eq!(row.access_policy_rev, Some(invalid));
             assert_eq!(row.access_policy_revision(), None);
-            // A full BSON round trip must preserve the invalid value too.
+            // A full JSON round trip must preserve the invalid value too.
             assert_eq!(
-                bson::to_document(&row).unwrap().get("access_policy_rev"),
-                Some(&invalid)
+                serde_json::to_value(&row).unwrap().get("access_policy_rev"),
+                Some(&json!(invalid))
             );
             let denied = AccessPolicy {
                 allowed_user_ids: vec![ObjectId::new()],
@@ -239,12 +232,14 @@ async fn x14_invalid_agent_revisions_deny_authority_without_blocking_restriction
                     .await
                     .unwrap()
             );
-            let stored = raw.find_one(doc! { "_id": aid }).await.unwrap().unwrap();
-            assert_eq!(stored.get("access_policy_rev"), Some(&invalid));
-            assert_eq!(
-                stored.get_document("access_policy").unwrap(),
-                &bson::to_document(&denied).unwrap()
-            );
+            let (stored_rev, stored_policy): (Option<i64>, Value) =
+                sqlx::query_as("SELECT access_policy_rev, access_policy FROM agents WHERE id = $1")
+                    .bind(aid)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(stored_rev, Some(invalid));
+            assert_eq!(stored_policy, serde_json::to_value(&denied).unwrap());
             assert!(
                 agents
                     .update_owner(tid, aid, ObjectId::new())
@@ -257,8 +252,8 @@ async fn x14_invalid_agent_revisions_deny_authority_without_blocking_restriction
                     .await
                     .unwrap()
             );
-            let row = agents.base.find_by_id(aid).await.unwrap();
-            assert_eq!(row.access_policy_rev.as_ref(), Some(&invalid));
+            let row = agents.find_by_id(aid).await.unwrap();
+            assert_eq!(row.access_policy_rev, Some(invalid));
             assert_eq!(row.access_policy_revision(), None);
         }
     })
@@ -269,29 +264,28 @@ async fn x14_invalid_agent_revisions_deny_authority_without_blocking_restriction
 async fn x14_legacy_and_exhausted_agent_revisions_fail_closed_without_read_repair() {
     with_database(|db| async move {
         let agents = AgentDao::new(&db);
-        let raw = db.collection::<Document>(Agent::COLLECTION);
         let tid = ObjectId::new();
         let aid = new_agent(&agents, tid, ObjectId::new()).await.id.unwrap();
-        raw.update_one(
-            doc! { "_id": aid },
-            doc! { "$unset": { "access_policy_rev": "" } },
-        )
-        .await
-        .unwrap();
-        let legacy = agents.base.find_by_id(aid).await.unwrap();
+        sqlx::query("UPDATE agents SET access_policy_rev = NULL WHERE id = $1")
+            .bind(aid)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let legacy = agents.find_by_id(aid).await.unwrap();
         assert_eq!(legacy.access_policy_revision(), None);
         assert!(
-            !bson::to_document(&legacy)
+            serde_json::to_value(&legacy)
                 .unwrap()
-                .contains_key("access_policy_rev")
+                .get("access_policy_rev")
+                .is_none()
         );
-        assert!(
-            !raw.find_one(doc! { "_id": aid })
+        let stored_rev: Option<i64> =
+            sqlx::query_scalar("SELECT access_policy_rev FROM agents WHERE id = $1")
+                .bind(aid)
+                .fetch_one(db.pool())
                 .await
-                .unwrap()
-                .unwrap()
-                .contains_key("access_policy_rev")
-        );
+                .unwrap();
+        assert_eq!(stored_rev, None);
         // Only an actual policy write initializes a missing legacy counter.
         assert!(
             agents
@@ -301,22 +295,20 @@ async fn x14_legacy_and_exhausted_agent_revisions_fail_closed_without_read_repai
         );
         assert_eq!(
             agents
-                .base
                 .find_by_id(aid)
                 .await
                 .unwrap()
                 .access_policy_revision(),
             Some(1)
         );
-        raw.update_one(
-            doc! { "_id": aid },
-            doc! { "$set": { "access_policy_rev": i64::MAX - 1 } },
-        )
-        .await
-        .unwrap();
+        sqlx::query("UPDATE agents SET access_policy_rev = $1 WHERE id = $2")
+            .bind(i64::MAX - 1)
+            .bind(aid)
+            .execute(db.pool())
+            .await
+            .unwrap();
         assert_eq!(
             agents
-                .base
                 .find_by_id(aid)
                 .await
                 .unwrap()
@@ -335,9 +327,9 @@ async fn x14_legacy_and_exhausted_agent_revisions_fail_closed_without_read_repai
                 .await
                 .unwrap()
         );
-        let exhausted = agents.base.find_by_id(aid).await.unwrap();
+        let exhausted = agents.find_by_id(aid).await.unwrap();
         assert_eq!(exhausted.access_policy_revision(), None);
-        assert_eq!(exhausted.access_policy_rev, Some(Bson::Int64(i64::MAX)));
+        assert_eq!(exhausted.access_policy_rev, Some(i64::MAX));
     })
     .await;
 }

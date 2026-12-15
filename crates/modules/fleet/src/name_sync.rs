@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::ApiError;
 use meshharbor_remote_control::{
     models::{Agent, DeviceNameState, RpcCap},
@@ -154,6 +154,7 @@ pub async fn propose(
         body["error"] = json!("name_revision_conflict");
         return Ok((StatusCode::CONFLICT, Json(body)).into_response());
     };
+    crate::invalidate_agent_row_cluster(&state, auth.tenant_id, auth.agent_id).await;
     after_change(&state, &a).await;
     Ok(Json(canonical(&a)).into_response())
 }
@@ -173,6 +174,9 @@ pub async fn broadcast(state: &FleetState, a: &Agent) {
 }
 
 pub async fn push(state: &FleetState, a: &Agent) {
+    if let Some(aid) = a.id {
+        state.rc_hub.bump_name_sync_generation(aid);
+    }
     if !a.capabilities.has_rpc(RpcCap::DeviceNameSync)
         || a.capabilities.has_rpc(RpcCap::OrganizationNameAlias)
     {
@@ -274,7 +278,13 @@ pub async fn acknowledge(
         .acknowledge_name(tenant, agent, conn, rev, name, applied, error)
         .await
     {
-        Ok(Some(a)) => broadcast(state, &a).await,
+        Ok(Some(a)) => {
+            state
+                .core
+                .control_cache
+                .invalidate_agent_row(tenant, agent);
+            broadcast(state, &a).await;
+        }
         Ok(None) => {}
         Err(error) => tracing::warn!(%error,"name ACK was not durably recorded"),
     }

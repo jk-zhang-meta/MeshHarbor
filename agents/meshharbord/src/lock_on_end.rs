@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::LockOnEnd;
 use tracing::{info, warn};
 

@@ -53,11 +53,11 @@
 
 use std::time::Duration;
 
-use bson::oid::ObjectId;
 use meshharbor_core::business_authority::BusinessZone;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{NodeRef, OverlayNode};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::NetworkState;
 
@@ -526,10 +526,10 @@ pub async fn lines(state: &NetworkState, mode: Mode, tenant_id: ObjectId) -> Lin
         meshharbor_core::business_authority::DeviceKind,
         ObjectId,
     )> = roles.into_keys().collect();
-    let links = match state.overlay_networks.find_for_tenant(tenant_id).await {
+    let links = match crate::overlay::find_overlay_network_cached(state, tenant_id).await {
         Ok(Some(n)) => n
             .server_links
-            .into_iter()
+            .iter()
             .filter(|l| l.enabled)
             .map(|l| (l.a, l.b))
             .collect(),
@@ -746,7 +746,43 @@ pub async fn is_resolved_backbone_only_pair(
     if a.tenant_id != b.tenant_id {
         return false;
     }
+    let snap = crate::network_zones::TenantZoneSnapshot::load(state, a.tenant_id).await;
+    is_resolved_backbone_only_pair_with_snapshot(state, &snap, a, b).await
+}
+
+/// Fast-path variant of [`is_resolved_backbone_only_pair`] that reuses an
+/// already-loaded [`crate::network_zones::TenantZoneSnapshot`] (0 DB reads when
+/// `business_isolation` is `Off`).
+pub async fn is_resolved_backbone_only_pair_with_snapshot(
+    state: &NetworkState,
+    snap: &crate::network_zones::TenantZoneSnapshot,
+    a: &OverlayNode,
+    b: &OverlayNode,
+) -> bool {
+    if a.tenant_id != b.tenant_id {
+        return false;
+    }
     let iso = mode(state);
+    if iso == Mode::Off {
+        if snap.read_failed {
+            return false;
+        }
+        if snap.has_zones() {
+            let ra = snap.resolve_ref(state, a.tenant_id, &a.node_ref).await;
+            let rb = snap.resolve_ref(state, b.tenant_id, &b.node_ref).await;
+            if matches!(
+                (ra, rb),
+                (
+                    meshharbor_remote_control::models::DeviceZoneResolution::Resolved(_),
+                    meshharbor_remote_control::models::DeviceZoneResolution::Resolved(_)
+                )
+            ) && crate::network_zones::TenantZoneSnapshot::pair_requires_backbone_only(ra, rb)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     let topo = lines(state, iso, a.tenant_id).await;
     if topo.restricted_read_failed {
         return false;
@@ -788,6 +824,35 @@ pub async fn is_resolved_backbone_only_pair(
         return true;
     }
     false
+}
+
+/// Fast-path variant of [`refuses_pair`] reusing an already-loaded
+/// [`crate::network_zones::TenantZoneSnapshot`] (avoids redundant snapshot /
+/// network / agent DB lookups on `router_only` refusals when `mode == Off`).
+pub async fn refuses_pair_with_snapshot(
+    state: &NetworkState,
+    snap: &crate::network_zones::TenantZoneSnapshot,
+    a: &OverlayNode,
+    b: &OverlayNode,
+    what: &str,
+) -> bool {
+    let iso = mode(state);
+    if iso == Mode::Off && a.tenant_id == b.tenant_id {
+        let topo = Lines {
+            network_zones: snap.clone(),
+            restricted_read_failed: snap.read_failed,
+            ..Lines::default()
+        };
+        return refuses_parties_with_lines(
+            state,
+            &topo,
+            (a.tenant_id, &a.node_ref),
+            (b.tenant_id, &b.node_ref),
+            what,
+        )
+        .await;
+    }
+    refuses_pair(state, a, b, what).await
 }
 
 /// Whether a carrier (`what`) between `a` and `b` must be refused: `true`
@@ -909,7 +974,7 @@ pub async fn refuses_parties_with_lines_and_fallback_zone(
                     "network zones: refusing direct/relay carrier across strict RouterOnly or unresolved zone"
                 );
             } else {
-                debug!(
+                trace!(
                     tenant_id = %a.0,
                     a = ?a.1,
                     b = ?b.1,

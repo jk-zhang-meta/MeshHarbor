@@ -175,15 +175,27 @@ async fn go_live(app: &TestApp, token: &str, agent_id: &str, agent: &mut Ws) -> 
 /// Write the org's limit straight into its row: the route accepts a minute at
 /// the least, and a test should not wait one.
 async fn store_max_secs(app: &TestApp, seeded: &SeededTenant, secs: i64) {
-    let tid = bson::oid::ObjectId::parse_str(&seeded.tenant_id).unwrap();
-    app.db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            bson::doc! { "_id": tid },
-            bson::doc! { "$set": { "settings.rc_limits.max_secs": secs } },
-        )
-        .await
-        .unwrap();
+    let tid = meshharbor_id::ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    sqlx::query(
+        "UPDATE tenants \
+         SET settings = jsonb_set(\
+             COALESCE(settings, '{}'::jsonb), \
+             '{rc_limits}', \
+             jsonb_set(\
+                 COALESCE(CASE WHEN jsonb_typeof(settings->'rc_limits') = 'object' THEN settings->'rc_limits' END, '{}'::jsonb), \
+                 '{max_secs}', \
+                 to_jsonb($1::bigint), \
+                 true\
+             ), \
+             true\
+         ) \
+         WHERE id = $2",
+    )
+    .bind(secs)
+    .bind(tid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 }
 
 /// The route: any member reads it, only `MANAGE_TENANT` writes it, `null`

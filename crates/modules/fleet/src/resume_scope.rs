@@ -26,7 +26,7 @@ use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
 };
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{DateTimeExt, DbDateTime as DateTime, ObjectId, now_ms_truncated};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_platform_admin};
 use meshharbor_remote_control::models::{AgentCaps, RpcCap};
 use meshharbor_services::dao::rc_resume_scope::{ResumeScopeEntry, ResumeScopeKind};
@@ -71,7 +71,7 @@ impl ScopeResponse {
                     id: e.id.map(|id| id.to_hex()),
                     note: e.note.clone(),
                     by: e.by.to_hex(),
-                    at: e.at.try_to_rfc3339_string().unwrap_or_default(),
+                    at: e.at.to_rfc3339_utc(),
                 })
                 .collect(),
         }
@@ -114,7 +114,7 @@ pub async fn put_scope(
 ) -> Result<Json<ScopeResponse>, ApiError> {
     require_platform_admin(&state, &auth)?;
     let Json(body) = body.map_err(|e| ApiError::BadRequest(e.body_text()))?;
-    let entries = validate_entries(body.entries, auth.user_id, DateTime::now())?;
+    let entries = validate_entries(body.entries, auth.user_id, now_ms_truncated())?;
     let before = state.rc_resume_scope.list().await?;
     state.rc_resume_scope.replace(&entries).await?;
     let after = state.rc_resume_scope.list().await?;
@@ -438,11 +438,7 @@ mod tests {
         use meshharbor_remote_control::models::OsKind;
         use meshharbor_remote_control::signaling::ServerMsg;
 
-        let client = mongodb::Client::with_uri_str("mongodb://localhost:27017")
-            .await
-            .expect("mongo for tests");
-        let (audit, _h) =
-            meshharbor_remote_control::audit::AuditSink::spawn(client.database("rc_test"));
+        let (audit, _rx) = meshharbor_remote_control::audit::AuditSink::channel_for_tests();
         let hub = Hub::new(audit, None);
         let org = ObjectId::new();
         let register = |agent: ObjectId, advertised: bool, window: Option<u32>| {
@@ -500,7 +496,7 @@ mod tests {
     }
 
     fn check(rows: Vec<PutEntry>) -> Result<Vec<ResumeScopeEntry>, ApiError> {
-        validate_entries(rows, ObjectId::new(), DateTime::now())
+        validate_entries(rows, ObjectId::new(), now_ms_truncated())
     }
 
     fn refused(rows: Vec<PutEntry>) -> String {

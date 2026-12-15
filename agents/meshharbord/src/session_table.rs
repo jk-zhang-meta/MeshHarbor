@@ -56,7 +56,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::{
     models::{EndReason, RpcCap},
     signaling::ClientMsg,

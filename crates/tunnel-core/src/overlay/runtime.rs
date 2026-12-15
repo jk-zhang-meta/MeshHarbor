@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -599,6 +599,95 @@ impl BusinessWatchSample {
             unanswered_since: None,
         }
     }
+
+    /// P2-4-02 — When the watcher initializes a sample after an idle period,
+    /// `tx_attempted` may already have incremented for the first isolated
+    /// outbound datagram that woke the watcher. Consult WireGuard's
+    /// `unanswered_for` timestamp so the pre-send baseline (`tx - 1`) and
+    /// unanswered start time are preserved instead of missing that send.
+    fn from_unanswered(
+        installed_at: Instant,
+        tx: u64,
+        rx: u64,
+        unanswered_for: Option<Duration>,
+        now: Instant,
+    ) -> Self {
+        match unanswered_for {
+            Some(elapsed) if tx > 0 => Self {
+                installed_at,
+                rx,
+                tx_at_rx: tx - 1,
+                unanswered_since: Some(now.checked_sub(elapsed).unwrap_or(now)),
+            },
+            _ => Self::new(installed_at, tx, rx),
+        }
+    }
+}
+
+/// P2-4-02 — Seed missing/reinstalled `BusinessWatchSample` entries for
+/// eligible direct peers using WireGuard's unanswered-business timestamp before
+/// `watch_business_traffic` samples counters.
+fn seed_business_watch_samples(
+    wg: &WgDevice,
+    by_node: &HashMap<ObjectId, Installed>,
+    samples: &mut HashMap<ObjectId, BusinessWatchSample>,
+    now: Instant,
+) {
+    for (nid, e) in by_node {
+        if wg.peer_is_dormant_or_waking(&e.pubkey) == Some(true)
+            || !e.is_direct
+            || !wg.peer_handshake_done(&e.pubkey).unwrap_or(false)
+            || now.saturating_duration_since(e.since) < crate::overlay::lifecycle::DIRECT_GRACE
+            || e.poke.is_some()
+        {
+            continue;
+        }
+        let needs_seed = match samples.get(nid) {
+            Some(existing) => existing.installed_at != e.since,
+            None => true,
+        };
+        if !needs_seed {
+            continue;
+        }
+        if let Some((tx, rx)) = wg.peer_business_traffic(&e.pubkey) {
+            samples.insert(
+                *nid,
+                BusinessWatchSample::from_unanswered(
+                    e.since,
+                    tx,
+                    rx,
+                    wg.peer_unanswered_for(&e.pubkey),
+                    now,
+                ),
+            );
+        }
+    }
+}
+
+/// P2-4-03 — Clear an expired or interrupted `netcheck_pending_since` latch
+/// AND schedule a bounded retry instead of waiting the full 20-minute normal
+/// measurement interval.
+fn reconcile_netcheck_pending(
+    outbound_closed: bool,
+    pending_since: &mut Option<Instant>,
+    netcheck_next: &mut Instant,
+    now: Instant,
+    deadline: Duration,
+    retry_delay: Duration,
+) -> bool {
+    if outbound_closed {
+        if pending_since.take().is_some() {
+            *netcheck_next = (*netcheck_next).min(now + retry_delay);
+            return true;
+        }
+        return false;
+    }
+    if pending_since.is_some_and(|at| now.saturating_duration_since(at) >= deadline) {
+        *pending_since = None;
+        *netcheck_next = (*netcheck_next).min(now + retry_delay);
+        return true;
+    }
+    false
 }
 
 /// F5 — one watch sample: `true` when business traffic on the carrier has
@@ -2891,8 +2980,8 @@ pub fn offline_continuity_max_age() -> Option<Duration> {
 #[cfg(test)]
 static TEST_JOIN_RETRY_BASE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// FR-47 — exponential backoff + jitter for retrying a transiently refused
-/// `OverlayJoin` (`StoreUnavailable`) on a still-open control-WS session.
+/// FR-47 — fast exponential backoff + jitter for retrying stale-netmap recovery
+/// (`auth_revision` lag) on a still-open control-WS session.
 fn join_retry_delay(attempt: u32) -> Duration {
     let shift = attempt.min(4);
     #[cfg(test)]
@@ -2911,6 +3000,145 @@ fn join_retry_delay(attempt: u32) -> Duration {
     let base_ms = 500u64.saturating_mul(1u64 << shift);
     let jitter_ms = rand::random::<u64>() % 351;
     Duration::from_millis(base_ms + jitter_ms)
+}
+
+/// Separate retry state for `JoinRefused { retryable: true }` (`StoreUnavailable`)
+/// using decorrelated jitter `uniform(500 ms, min(60 s, prev * 3))` so Mongo/store
+/// outage bursts desynchronize and back off up to 60 s without slowing down
+/// fast stale-netmap recovery (`join_retry_delay`).
+#[derive(Debug, Clone, Copy)]
+struct StoreUnavailableRetry {
+    attempt: u32,
+    prev_delay: Duration,
+}
+
+impl Default for StoreUnavailableRetry {
+    fn default() -> Self {
+        Self {
+            attempt: 0,
+            prev_delay: Duration::from_millis(500),
+        }
+    }
+}
+
+impl StoreUnavailableRetry {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let attempt = self.attempt;
+        self.attempt = self.attempt.saturating_add(1);
+        #[cfg(test)]
+        {
+            let test_ms = TEST_JOIN_RETRY_BASE_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if test_ms > 0 {
+                let d = Duration::from_millis(test_ms.saturating_mul(1u64 << attempt.min(4)));
+                self.prev_delay = d;
+                return d;
+            }
+        }
+        if let Some(base_ms) = crate::env::node_env("JOIN_RETRY_BASE_MS")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            let d = Duration::from_millis(base_ms.saturating_mul(1u64 << attempt.min(4)));
+            self.prev_delay = d;
+            return d;
+        }
+        use rand::Rng;
+        const BASE_MS: u64 = 500;
+        const CAP_MS: u64 = 60_000;
+        let upper_ms = (self.prev_delay.as_millis() as u64)
+            .saturating_mul(3)
+            .clamp(BASE_MS, CAP_MS);
+        let delay_ms = rand::rng().random_range(BASE_MS..=upper_ms);
+        let d = Duration::from_millis(delay_ms);
+        self.prev_delay = d;
+        d
+    }
+}
+
+/// Zero-allocation semantic fingerprint of the overlay state observed by the
+/// 5 s `fallback.tick()` sweep so idle ticks skip `publish_view` allocations
+/// and watch wakeups while keeping fallback recovery completely decoupled.
+#[allow(clippy::too_many_arguments)]
+fn fallback_view_fingerprint(
+    by_node: &HashMap<ObjectId, Installed>,
+    current_peers: &HashMap<ObjectId, NetmapPeer>,
+    upgrade_probes: &HashMap<ObjectId, UpgradeProbe>,
+    exit_state: &ExitRoutingState,
+    wg: &WgDevice,
+    disco_paths: &std::sync::Mutex<Vec<super::disco::PathSample>>,
+    dns_status: &Option<DnsStatus>,
+    srflx_status: &Option<crate::localapi::SrflxStatus>,
+    warm_relay_status: &Option<crate::localapi::WarmRelayStatus>,
+    service_views: &std::sync::Mutex<Vec<ServiceView>>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    by_node.len().hash(&mut h);
+    current_peers.len().hash(&mut h);
+    upgrade_probes.len().hash(&mut h);
+    exit_state.split_default_installed.hash(&mut h);
+    exit_state.v6_active.hash(&mut h);
+    exit_state.withheld_reason.hash(&mut h);
+    dns_status
+        .as_ref()
+        .map(|d| (d.resolver_bound, d.os_steer_active, d.os_steer_bypassed.as_deref()))
+        .hash(&mut h);
+    srflx_status
+        .as_ref()
+        .map(|s| (&s.nat, s.candidates.len()))
+        .hash(&mut h);
+    warm_relay_status
+        .as_ref()
+        .map(|w| (&w.state, w.relayed.as_deref(), w.flavor.as_deref()))
+        .hash(&mut h);
+    crate::evidence::DERP_INBOUND_UNROUTED
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .hash(&mut h);
+    crate::evidence::DERP_INBOUND_BACKPRESSURE
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .hash(&mut h);
+    disco_paths
+        .lock()
+        .map(|g| g.len())
+        .unwrap_or(0)
+        .hash(&mut h);
+    service_views
+        .lock()
+        .map(|g| g.len())
+        .unwrap_or(0)
+        .hash(&mut h);
+    // Order-independent combine over installed peers so HashMap iteration order
+    // never causes spurious fingerprint churn.
+    let mut peers_acc: u64 = 0;
+    for (nid, inst) in by_node {
+        let mut ph = std::collections::hash_map::DefaultHasher::new();
+        nid.hash(&mut ph);
+        inst.is_direct.hash(&mut ph);
+        (inst.tier as u8).hash(&mut ph);
+        inst.hs_done.hash(&mut ph);
+        inst.initiated.hash(&mut ph);
+        inst.stalled.hash(&mut ph);
+        inst.last_rx_at.hash(&mut ph);
+        inst.carrier_local.hash(&mut ph);
+        inst.carrier_dst.hash(&mut ph);
+        inst.relay_dst.hash(&mut ph);
+        inst.relay_kind.map(|k| k as u8).hash(&mut ph);
+        inst.last_traffic.hash(&mut ph);
+        inst.rx_denied.max(wg.peer_rx_denied(&inst.pubkey)).hash(&mut ph);
+        inst.rx_denied_noroute
+            .max(wg.peer_rx_denied_noroute(&inst.pubkey))
+            .hash(&mut ph);
+        inst.rx_would_deny
+            .max(wg.peer_rx_would_deny(&inst.pubkey))
+            .hash(&mut ph);
+        peers_acc = peers_acc.wrapping_add(ph.finish());
+    }
+    peers_acc.hash(&mut h);
+    h.finish()
 }
 
 /// One node's overlay runtime. Construct with [`OverlayRuntime::new`] (or
@@ -4195,7 +4423,7 @@ impl OverlayRuntime {
         // Phase 1 — wait for the first full netmap (it carries self_ip).
         let mut pending_self_name: Option<SelfNameUpdate> = None;
         let mut pending_service_map: Option<(u64, Vec<NetmapService>)> = None;
-        let mut pre_join_retry_attempt: u32 = 0;
+        let mut pre_store_retry = StoreUnavailableRetry::default();
         let mut pre_join_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let (
             self_ip,
@@ -4223,7 +4451,7 @@ impl OverlayRuntime {
                 } => {
                     pre_join_retry = None;
                     if self.outbound.send(self.make_join(advertised.clone())).await.is_ok() {
-                        info!(attempt = pre_join_retry_attempt, "overlay: rc:overlay.join re-sent after retryable refusal (pre-netmap)");
+                        info!(attempt = pre_store_retry.attempt, "overlay: rc:overlay.join re-sent after retryable refusal (pre-netmap)");
                     }
                     continue;
                 }
@@ -4301,7 +4529,7 @@ impl OverlayRuntime {
                 // re-bind + re-join on the fresh one, keep waiting.
                 Some(OverlayEvent::Reattach { outbound }) => {
                     pre_join_retry = None;
-                    pre_join_retry_attempt = 0;
+                    pre_store_retry.reset();
                     self.outbound.swap(outbound);
                     if self
                         .outbound
@@ -4317,8 +4545,7 @@ impl OverlayRuntime {
                 }
                 Some(OverlayEvent::JoinRefused { retryable }) => {
                     if retryable {
-                        let delay = join_retry_delay(pre_join_retry_attempt);
-                        pre_join_retry_attempt = pre_join_retry_attempt.saturating_add(1);
+                        let delay = pre_store_retry.next_delay();
                         pre_join_retry = Some(Box::pin(tokio::time::sleep(delay)));
                     } else {
                         pre_join_retry = None;
@@ -4328,7 +4555,7 @@ impl OverlayRuntime {
                 Some(OverlayEvent::NetmapDelta { .. }) => continue, // pre-netmap; ignore
                 Some(OverlayEvent::ControlDetached | OverlayEvent::ControlDetachedAt(_)) => {
                     pre_join_retry = None;
-                    pre_join_retry_attempt = 0;
+                    pre_store_retry.reset();
                     continue;
                 }
                 Some(OverlayEvent::RelayGrant { .. }) => continue, // pre-netmap; ignore
@@ -4366,6 +4593,7 @@ impl OverlayRuntime {
             cached_remaining_ttl.map(|ttl| Instant::now() + ttl);
         let mut offline_continuity_expired = false;
         let mut post_join_retry_attempt: u32 = 0;
+        let mut post_store_retry = StoreUnavailableRetry::default();
         let mut post_join_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let startup_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -4884,6 +5112,9 @@ impl OverlayRuntime {
         let mut business_watch = tokio::time::interval(BUSINESS_WATCH_TICK);
         business_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut business_watch_samples: HashMap<ObjectId, BusinessWatchSample> = HashMap::new();
+        let business_tx_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let business_tx_wake = Arc::new(tokio::sync::Notify::new());
+        let mut business_watch_armed = false;
         let mut standby_peers: HashMap<[u8; 32], Option<Instant>> = HashMap::new();
         let mut standby_watch = tokio::time::interval(STANDBY_WATCH_TICK);
         standby_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5065,10 +5296,11 @@ impl OverlayRuntime {
         // dedicated probe allocation alongside (never instead of) the warm
         // machinery. A netstate Major invalidates the vector and pulls the
         // next measurement close.
+        const NETCHECK_PENDING_DEADLINE: Duration = Duration::from_secs(30);
         let netcheck_enabled =
             super::direct::netcheck_enabled() && matches!(self.mode, CarrierMode::Relay);
         let mut netcheck_next = Instant::now() + super::netcheck::NETCHECK_STARTUP_DELAY;
-        let mut netcheck_pending = false;
+        let mut netcheck_pending_since: Option<Instant> = None;
         // The measurement clock — deliberately NOT the warm tick (see the
         // netcheck select arm): 15 s granularity against the minutes-scale
         // `netcheck_next` schedule.
@@ -5255,6 +5487,18 @@ impl OverlayRuntime {
 
         // Phase C (D8) — re-upgrade tick counter (see `REUPGRADE_EVERY_N_TICKS`).
         let mut reupgrade_ticks: u32 = 0;
+        let mut last_fallback_view_sig: Option<u64> = Some(fallback_view_fingerprint(
+            &by_node,
+            &current_peers,
+            &upgrade_probes,
+            &exit_state,
+            &wg,
+            &self.disco_paths,
+            &self.dns_status,
+            &self.srflx_status,
+            &self.warm_relay_status,
+            &self.service_views,
+        ));
 
         // rc.206 — serializes the DETACHED route-guard re-assert (see the
         // `route_guard.tick()` arm): an owned `try_lock` drops any tick whose
@@ -5333,6 +5577,8 @@ impl OverlayRuntime {
         // packet); either way the loop breaks and the agent's WS lifecycle
         // rebuilds the whole runtime.
         let sender = wg.sender();
+        let pump_tx_seen = Arc::clone(&business_tx_seen);
+        let pump_tx_wake = Arc::clone(&business_tx_wake);
         let mut outbound_pump = tokio::spawn(async move {
             let mut rx = tun_pkt_rx;
             let mut burst: Vec<Vec<u8>> = Vec::with_capacity(OUTBOUND_BURST_PKTS);
@@ -5346,6 +5592,9 @@ impl OverlayRuntime {
                     && let Ok(p) = rx.try_recv()
                 {
                     burst.push(p);
+                }
+                if !pump_tx_seen.swap(true, std::sync::atomic::Ordering::Release) {
+                    pump_tx_wake.notify_one();
                 }
                 let t0 = Instant::now();
                 let _ = sender.send_ip_batch(&burst).await;
@@ -5497,10 +5746,41 @@ impl OverlayRuntime {
                         });
                     }
                 },
+                // Wake the gated 250 ms business watcher on the first outbound
+                // business packet when peers or standby entries exist.
+                _ = business_tx_wake.notified(), if (business_watch_on || early_standby_on)
+                    && !business_watch_armed
+                    && (!by_node.is_empty() || !standby_peers.is_empty()) =>
+                {
+                    business_tx_seen.store(false, std::sync::atomic::Ordering::Relaxed);
+                    if business_watch_on {
+                        seed_business_watch_samples(
+                            &wg,
+                            &by_node,
+                            &mut business_watch_samples,
+                            Instant::now(),
+                        );
+                    }
+                    business_watch_armed = true;
+                    business_watch.reset();
+                },
                 // F5 — the business watch: lock-free counter reads every
-                // 250 ms; it may arm a proof (one forced initiation), never
-                // judge one. The verdict keeps F1's deadline and recheck.
-                _ = business_watch.tick(), if business_watch_on || early_standby_on => {
+                // 250 ms while armed by business TX or active pokes/standby;
+                // disarms completely at idle (0 wakeups/s).
+                _ = business_watch.tick(), if (business_watch_on || early_standby_on)
+                    && (!by_node.is_empty() || !standby_peers.is_empty())
+                    && (business_watch_armed
+                        || early_standby_fast
+                        || by_node.values().any(|e| e.poke.is_some() || e.early_standby)) =>
+                {
+                    if business_watch_on {
+                        seed_business_watch_samples(
+                            &wg,
+                            &by_node,
+                            &mut business_watch_samples,
+                            Instant::now(),
+                        );
+                    }
                     if business_watch_on
                         && self.watch_business_traffic(&mut wg, &mut by_node, &mut business_watch_samples)
                         && business_poke_fast()
@@ -5510,6 +5790,16 @@ impl OverlayRuntime {
                     }
                     if early_standby_on && !standby_peers.is_empty() {
                         early_standby_fast = self.early_standby_pass(&wg, &mut by_node, &relay);
+                    }
+                    let has_active_window = business_watch_samples
+                        .values()
+                        .any(|s| s.unanswered_since.is_some())
+                        || by_node.values().any(|e| e.poke.is_some() || e.early_standby)
+                        || early_standby_fast;
+                    if !business_tx_seen.swap(false, std::sync::atomic::Ordering::AcqRel)
+                        && !has_active_window
+                    {
+                        business_watch_armed = false;
                     }
                 },
                 // F6 — the early standby, while some direct carrier's business
@@ -6610,15 +6900,36 @@ impl OverlayRuntime {
                     self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state)
                         .await;
                     warn_if_slow("reconcile_exit_routing(sweep)", t0);
-                    // A direct→relay fallback (or relay refresh) changed how we
-                    // reach a peer (and maybe the exit status) — refresh the view.
-                    self.publish_view(
-                        &self_ip,
+                    // A direct→relay fallback (or relay refresh) may have changed
+                    // how we reach a peer (or the exit/DNS/drop state) — publish
+                    // only when the semantic view fingerprint actually changed so
+                    // idle 5 s fallback sweeps incur zero view allocations or
+                    // subscriber wakeups while fallback recovery stays decoupled.
+                    let fallback_sig = fallback_view_fingerprint(
                         &by_node,
                         &current_peers,
                         &upgrade_probes,
-                        exit_node_status(self.exit_node.as_deref(), &exit_state),
-                        &wg, &path_trials, server_path_trial_v1);
+                        &exit_state,
+                        &wg,
+                        &self.disco_paths,
+                        &self.dns_status,
+                        &self.srflx_status,
+                        &self.warm_relay_status,
+                        &self.service_views,
+                    );
+                    if carrier_lost || last_fallback_view_sig != Some(fallback_sig) {
+                        self.publish_view(
+                            &self_ip,
+                            &by_node,
+                            &current_peers,
+                            &upgrade_probes,
+                            exit_node_status(self.exit_node.as_deref(), &exit_state),
+                            &wg,
+                            &path_trials,
+                            server_path_trial_v1,
+                        );
+                        last_fallback_view_sig = Some(fallback_sig);
+                    }
                     warn_if_slow("arm:fallback_sweep", t_arm);
                 },
                 // rc.146 — re-assert every installed peer's /32 on the overlay
@@ -6781,6 +7092,7 @@ impl OverlayRuntime {
                                 // network that no longer exists; invalidate
                                 // and re-measure once the transition settles.
                                 super::netcheck::invalidate_on_network_change();
+                                netcheck_pending_since = None;
                                 netcheck_next = Instant::now() + Duration::from_secs(60);
                                 if let Some(coord) = relay.as_mut() {
                                     // FR-142 — the old network's UDP verdict
@@ -7039,24 +7351,43 @@ impl OverlayRuntime {
                 // spawns the probe when `netcheck_pending` rides it) — only
                 // the CLOCK is independent now.
                 _ = netcheck_tick.tick(), if netcheck_enabled => {
+                    const NETCHECK_RETRY_DELAY: Duration = Duration::from_secs(30);
                     let now = Instant::now();
+                    if reconcile_netcheck_pending(
+                        self.outbound.is_closed(),
+                        &mut netcheck_pending_since,
+                        &mut netcheck_next,
+                        now,
+                        NETCHECK_PENDING_DEADLINE,
+                        NETCHECK_RETRY_DELAY,
+                    ) {
+                        debug!(
+                            retry_in_s = NETCHECK_RETRY_DELAY.as_secs(),
+                            "netcheck: pending warm-relay grant expired or interrupted; clearing latch and scheduling bounded retry"
+                        );
+                    }
                     // B3 — a dialer-role conviction is a DETECTOR: it
                     // requests an immediate re-measure instead of (only)
                     // flipping roles through the latch.
-                    if super::dialer::take_probe_request() && !netcheck_pending {
+                    if super::dialer::take_probe_request() && netcheck_pending_since.is_none() {
                         info!("netcheck: dialer-role conviction — immediate re-measure scheduled");
                         netcheck_next = now;
                     }
-                    if !netcheck_pending && now >= netcheck_next {
-                        netcheck_pending = true;
-                        netcheck_next = now + super::netcheck::NETCHECK_INTERVAL;
+                    if netcheck_pending_since.is_none() && now >= netcheck_next && !self.outbound.is_closed() {
                         if self
                             .outbound
                             .send(ClientMsg::OverlayWarmRelayRequest {})
                             .await
                             .is_ok()
                         {
+                            netcheck_pending_since = Some(now);
+                            netcheck_next = now + super::netcheck::NETCHECK_INTERVAL;
                             debug!("netcheck: measurement due — creds requested");
+                        } else {
+                            // Control WS detached: never latch `netcheck_pending_since`,
+                            // and pace the next attempt until reattach.
+                            netcheck_pending_since = None;
+                            netcheck_next = now + Duration::from_secs(30);
                         }
                     }
                     // B3 — keep the coordinator's measured-verdict mirror in
@@ -7202,6 +7533,8 @@ impl OverlayRuntime {
                         self.control_ws_attached.store(false, std::sync::atomic::Ordering::Relaxed);
                         post_join_retry = None;
                         post_join_retry_attempt = 0;
+                        post_store_retry.reset();
+                        netcheck_pending_since = None;
                         if control_detached_at.is_none() {
                             control_detached_at = Some(Instant::now());
                             info!("overlay: control-WS detached — entering offline continuity window");
@@ -7211,6 +7544,8 @@ impl OverlayRuntime {
                         self.control_ws_attached.store(false, std::sync::atomic::Ordering::Relaxed);
                         post_join_retry = None;
                         post_join_retry_attempt = 0;
+                        post_store_retry.reset();
+                        netcheck_pending_since = None;
                         match &mut control_detached_at {
                             Some(prev) => {
                                 if at < *prev {
@@ -7232,8 +7567,7 @@ impl OverlayRuntime {
                             );
                         }
                         if retryable {
-                            let delay = join_retry_delay(post_join_retry_attempt);
-                            post_join_retry_attempt = post_join_retry_attempt.saturating_add(1);
+                            let delay = post_store_retry.next_delay();
                             post_join_retry = Some(Box::pin(tokio::time::sleep(delay)));
                         } else {
                             post_join_retry = None;
@@ -7246,6 +7580,8 @@ impl OverlayRuntime {
                         }
                         post_join_retry = None;
                         post_join_retry_attempt = 0;
+                        post_store_retry.reset();
+                        netcheck_pending_since = None;
                         path_trials.reset_observation(crate::localapi::PathTrialResetReason::Reattach);
                         path_trial::clear_observation_view(&self.peer_view,path_trials.observation_runtime_id());
                         server_path_trial_v1 = false;
@@ -7402,6 +7738,7 @@ impl OverlayRuntime {
                         offline_continuity_expired = false;
                         post_join_retry = None;
                         post_join_retry_attempt = 0;
+                        post_store_retry.reset();
                         // A re-join can only reconcile onto the SAME identity.
                         // A different self_ip (re-enroll / tenant renumber) or
                         // network shape (cidr → netmask/NAT guard, magic
@@ -7563,6 +7900,13 @@ impl OverlayRuntime {
                                 || direct_endpoints_changed(old, p) || (!old.supports_org_relay && p.supports_org_relay)
                                 || (!old.backbone_only && p.backbone_only)
                         )).map(|p| p.node_id).collect();
+                        // Narrow generic TURN backoff resets: entering `backbone_only`
+                        // (or any peer that is `backbone_only`) must NOT clear TURN
+                        // request backoff back to 0 s.
+                        let generic_backoff_reset: HashSet<_> = peers.iter().filter(|p| p.reachable && !p.backbone_only && current_peers.get(&p.node_id).is_some_and(|old|
+                            !old.reachable || org_peer_identity(old) != org_peer_identity(p)
+                                || direct_endpoints_changed(old, p) || old.backbone_only
+                        )).map(|p| p.node_id).collect();
                         org_discovery.invalidate(); // authoritative membership / key / ACL reconciliation
                         let old_peers = std::mem::take(&mut current_peers);
                         current_peers = peers.iter().map(|p| (p.node_id, p.clone())).collect();
@@ -7574,7 +7918,7 @@ impl OverlayRuntime {
                             }
                         }
                         if let Some(r) = relay.as_mut() {
-                            for nid in &positive {
+                            for nid in &generic_backoff_reset {
                                 r.reset_generic_request_backoff(nid);
                             }
                         }
@@ -7752,6 +8096,7 @@ impl OverlayRuntime {
                             ).await;
                             path_trials.on_peer_evicted(node_id, &self);
                         }
+                        let mut generic_backoff_reset: HashSet<ObjectId> = HashSet::new();
                         for p in &upserts {
                             if current_peers.get(&p.node_id).is_some_and(|old|
                                 org_peer_identity(old) != org_peer_identity(p))
@@ -7764,12 +8109,23 @@ impl OverlayRuntime {
                                 if !old.backbone_only && p.backbone_only && p.reachable {
                                     positive.insert(p.node_id);
                                 }
+                                if p.reachable
+                                    && !p.backbone_only
+                                    && (!old.reachable
+                                        || org_peer_identity(&old) != org_peer_identity(p)
+                                        || direct_endpoints_changed(&old, p)
+                                        || old.backbone_only)
+                                {
+                                    generic_backoff_reset.insert(p.node_id);
+                                }
                                 if direct_endpoints_changed(&old, p) {
                                     // P3 PR-A — same clean slate in the monitor
                                     // (penalties, strikes AND quality — F1).
                                     self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
                                     debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
                                 }
+                            } else if p.reachable && !p.backbone_only {
+                                generic_backoff_reset.insert(p.node_id);
                             }
                         }
                         org_discovery.reconcile_delta(&current_peers, &removes);
@@ -7778,10 +8134,13 @@ impl OverlayRuntime {
                         // install/removal, so the table is resynced here too.
                         wg.sync_peer_ingress(&current_peers);
                         if relay_changed {
+                            // ORG fallback may retry across peers when an ORG relay
+                            // target changed, but generic TURN backoff must NOT be
+                            // wiped to 0 s on generic `relay_changed` or `backbone_only`.
                             positive.extend(current_peers.keys().copied());
                         }
                         if let Some(r) = relay.as_mut() {
-                            for nid in &positive {
+                            for nid in &generic_backoff_reset {
                                 r.reset_generic_request_backoff(nid);
                             }
                         }
@@ -7885,8 +8244,8 @@ impl OverlayRuntime {
                         // publish the measured vector. Runs alongside the
                         // warm machinery below; allocation failure publishes
                         // an honest partial (relay_band unmeasured).
-                        if netcheck_pending {
-                            netcheck_pending = false;
+                        if netcheck_pending_since.take().is_some() {
+                            netcheck_next = Instant::now() + super::netcheck::NETCHECK_INTERVAL;
                             let stun_udp = !srflx_advertised.is_empty();
                             let nat = srflx_my_nat.clone();
                             let derp_ws_ok = relay
@@ -18849,5 +19208,176 @@ mod org_upgrade_tests {
             fallback_targets[0].endpoints,
             vec![new_b_ep.parse::<SocketAddr>().unwrap()]
         );
+    }
+
+    /// P2-4-01 — `fallback_view_fingerprint` must change when a peer's
+    /// `stalled` verdict or `last_rx_at` timestamp changes so `mh peers` never
+    /// hides carrier stall state or stale liveness.
+    #[test]
+    fn p2_4_01_fallback_view_fingerprint_reflects_stalled_and_last_rx_at() {
+        let nid = ObjectId::new();
+        let kp = WgKeypair::generate();
+        let self_kp = WgKeypair::generate();
+        let (wg, _wg_rx) = WgDevice::new(self_kp.secret);
+        let t0 = Instant::now();
+        let mut by_node = HashMap::new();
+        let mut inst = Installed::base(
+            kp.public.to_bytes(),
+            Ipv4Addr::new(100, 64, 0, 2),
+            DirectTier::Relay,
+            t0,
+        );
+        inst.initiated = true;
+        inst.relay_kind = Some(crate::overlay::relay_link::RelayKind::Derp);
+        by_node.insert(nid, inst);
+        let current_peers = HashMap::new();
+        let upgrade_probes = HashMap::new();
+        let exit_state = ExitRoutingState::default();
+        let disco_paths = std::sync::Mutex::new(Vec::new());
+        let service_views = std::sync::Mutex::new(Vec::new());
+
+        let sig_healthy = fallback_view_fingerprint(
+            &by_node,
+            &current_peers,
+            &upgrade_probes,
+            &exit_state,
+            &wg,
+            &disco_paths,
+            &None,
+            &None,
+            &None,
+            &service_views,
+        );
+
+        by_node.get_mut(&nid).unwrap().stalled = true;
+        let sig_stalled = fallback_view_fingerprint(
+            &by_node,
+            &current_peers,
+            &upgrade_probes,
+            &exit_state,
+            &wg,
+            &disco_paths,
+            &None,
+            &None,
+            &None,
+            &service_views,
+        );
+        assert_ne!(
+            sig_healthy, sig_stalled,
+            "carrier stall transition must change fallback_view_fingerprint"
+        );
+
+        by_node.get_mut(&nid).unwrap().last_rx_at = t0 + Duration::from_secs(12);
+        let sig_keepalive = fallback_view_fingerprint(
+            &by_node,
+            &current_peers,
+            &upgrade_probes,
+            &exit_state,
+            &wg,
+            &disco_paths,
+            &None,
+            &None,
+            &None,
+            &service_views,
+        );
+        assert_ne!(
+            sig_stalled, sig_keepalive,
+            "keepalive advancing last_rx_at must refresh fallback_view_fingerprint"
+        );
+    }
+
+    /// P2-4-02 — Seeding a fresh `BusinessWatchSample` after an isolated
+    /// outbound send from idle captures `tx_at_rx = tx - 1` and
+    /// `unanswered_since` from WireGuard so `business_watch_step` immediately
+    /// tracks and fires at `window` without needing a second send or the 1 s scout.
+    #[test]
+    fn p2_4_02_first_isolated_send_after_idle_arms_fast_business_watch() {
+        let t_install = Instant::now();
+        let t_send = t_install + Duration::from_secs(10);
+        let window = Duration::from_millis(400);
+
+        // First isolated send after idle bumped tx 5 -> 6 while rx stayed 5.
+        let mut s = BusinessWatchSample::from_unanswered(
+            t_install,
+            6,
+            5,
+            Some(Duration::from_millis(10)),
+            t_send,
+        );
+        assert_eq!(s.tx_at_rx, 5, "tx_at_rx must preserve pre-send baseline");
+        assert!(s.unanswered_since.is_some());
+
+        // Before 400 ms window: stays armed (`unanswered_since` kept), does not fire yet.
+        assert!(!business_watch_step(
+            &mut s,
+            t_install,
+            6,
+            5,
+            t_send + Duration::from_millis(200),
+            window,
+        ));
+        assert!(s.unanswered_since.is_some());
+
+        // Once 400 ms elapses with no second packet needed, fast validation fires!
+        assert!(business_watch_step(
+            &mut s,
+            t_install,
+            6,
+            5,
+            t_send + Duration::from_millis(400),
+            window,
+        ));
+    }
+
+    /// P2-4-03 — When a 30 s `netcheck_pending_since` grant expires (or control
+    /// WS closes while pending), the latch clears AND `netcheck_next` is pulled
+    /// back to a bounded retry rather than waiting the full 20-minute interval.
+    #[test]
+    fn p2_4_03_expired_netcheck_pending_reschedules_bounded_retry() {
+        let t0 = Instant::now();
+        let deadline = Duration::from_secs(30);
+        let retry = Duration::from_secs(30);
+        let mut pending = Some(t0);
+        let mut next = t0 + crate::overlay::netcheck::NETCHECK_INTERVAL;
+
+        // Before 30 s deadline: latch stays set, next stays at +20m.
+        assert!(!reconcile_netcheck_pending(
+            false,
+            &mut pending,
+            &mut next,
+            t0 + Duration::from_secs(20),
+            deadline,
+            retry,
+        ));
+        assert!(pending.is_some());
+        assert_eq!(next, t0 + crate::overlay::netcheck::NETCHECK_INTERVAL);
+
+        // At 30 s deadline: latch clears and next is rescheduled to now + 30 s!
+        let t_exp = t0 + Duration::from_secs(30);
+        assert!(reconcile_netcheck_pending(
+            false,
+            &mut pending,
+            &mut next,
+            t_exp,
+            deadline,
+            retry,
+        ));
+        assert!(pending.is_none());
+        assert_eq!(next, t_exp + retry);
+
+        // Control socket disconnect while pending also pulls next to bounded retry.
+        let mut pending2 = Some(t_exp);
+        let mut next2 = t_exp + crate::overlay::netcheck::NETCHECK_INTERVAL;
+        let t_disc = t_exp + Duration::from_secs(5);
+        assert!(reconcile_netcheck_pending(
+            true,
+            &mut pending2,
+            &mut next2,
+            t_disc,
+            deadline,
+            retry,
+        ));
+        assert!(pending2.is_none());
+        assert_eq!(next2, t_disc + retry);
     }
 }

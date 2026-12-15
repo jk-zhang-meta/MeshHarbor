@@ -2738,7 +2738,7 @@ mod derived_port_layout_lock {
             meshharbor_remote_control::signaling::ServerMsg::OverlaySelfName {
                 agent_id: agent.into(),
                 tenant_id: tenant.into(),
-                node_id: bson::oid::ObjectId::new(),
+                node_id: meshharbor_id::ObjectId::new(),
                 revision: "1".into(),
                 name: "alias-label".into(),
             }
@@ -2957,7 +2957,7 @@ fn bridge_source_is_local(
     bridge: &meshharbor_remote_control::signaling::RelayBridgeWire,
     local_agent_id: &str,
 ) -> bool {
-    bson::oid::ObjectId::parse_str(local_agent_id)
+    meshharbor_id::ObjectId::parse_str(local_agent_id)
         .is_ok_and(|local| local == bridge.source_agent_id)
 }
 
@@ -3569,7 +3569,7 @@ mod org_relay_discovery_dispatch_tests {
         use meshharbor_remote_control::signaling::RelayRevokeScopeWire;
         let (tx, mut rx) = overlay_event_channel(4);
         let scope = RelayRevokeScopeWire {
-            relay_node_id: bson::oid::ObjectId::new(),
+            relay_node_id: meshharbor_id::ObjectId::new(),
             generation: 7,
             peer_node_id: None,
         };
@@ -3593,7 +3593,7 @@ mod org_relay_discovery_dispatch_tests {
         );
 
         let member_scope = RelayRevokeScopeWire {
-            peer_node_id: Some(bson::oid::ObjectId::new()),
+            peer_node_id: Some(meshharbor_id::ObjectId::new()),
             ..scope
         };
         assert!(
@@ -3618,13 +3618,13 @@ mod org_relay_discovery_dispatch_tests {
 
     #[test]
     fn bridge_dispatch_checks_primary_enrollment_and_local_source() {
-        let local = bson::oid::ObjectId::new();
+        let local = meshharbor_id::ObjectId::new();
         let make = || ServerMsg::OverlayRelayBridgeServe {
             bridge: meshharbor_remote_control::signaling::RelayBridgeWire {
-                trial_id: bson::oid::ObjectId::new(),
+                trial_id: meshharbor_id::ObjectId::new(),
                 generation: 1,
                 source_agent_id: local,
-                target_agent_id: bson::oid::ObjectId::new(),
+                target_agent_id: meshharbor_id::ObjectId::new(),
                 local_vni: 1,
                 local_generation: 1,
                 local_bind_secret: String::new(),
@@ -3638,7 +3638,7 @@ mod org_relay_discovery_dispatch_tests {
         for (primary, identity, expected) in [
             (true, local.to_hex(), true),
             (false, local.to_hex(), false),
-            (true, bson::oid::ObjectId::new().to_hex(), false),
+            (true, meshharbor_id::ObjectId::new().to_hex(), false),
             (true, String::new(), false),
             (true, "not-an-object-id".into(), false),
         ] {
@@ -3672,7 +3672,7 @@ mod org_relay_discovery_dispatch_tests {
     #[tokio::test]
     async fn org_relay_discovery_signaling_candidates_reach_runtime_only_on_primary_org() {
         let (tx, mut rx) = overlay_event_channel(4);
-        let peer_node_id = bson::oid::ObjectId::new();
+        let peer_node_id = meshharbor_id::ObjectId::new();
         let msg = || ServerMsg::OverlayOrgRelayCandidates {
             peer_node_id,
             request_id: 17,
@@ -3777,7 +3777,7 @@ mod org_relay_discovery_dispatch_tests {
         for i in 0..2 {
             evt_tx2
                 .try_send(OverlayEvent::SelfName {
-                    node_id: bson::oid::ObjectId::new(),
+                    node_id: meshharbor_id::ObjectId::new(),
                     revision: i.to_string(),
                     name: format!("stall-{i}"),
                 })
@@ -3850,7 +3850,7 @@ mod org_relay_discovery_dispatch_tests {
         let (tx1, mut rx1) = overlay_event_channel(2);
         for i in 0..2 {
             tx1.try_send(OverlayEvent::SelfName {
-                node_id: bson::oid::ObjectId::new(),
+                node_id: meshharbor_id::ObjectId::new(),
                 revision: i.to_string(),
                 name: format!("stall-{i}"),
             })
@@ -3904,7 +3904,7 @@ mod org_relay_discovery_dispatch_tests {
         let (tx2, mut rx2) = overlay_event_channel(2);
         for i in 0..2 {
             tx2.try_send(OverlayEvent::SelfName {
-                node_id: bson::oid::ObjectId::new(),
+                node_id: meshharbor_id::ObjectId::new(),
                 revision: i.to_string(),
                 name: format!("stall2-{i}"),
             })
@@ -3999,9 +3999,9 @@ mod org_relay_discovery_dispatch_tests {
         //     `D(t0), Reattach(live), N100(empty), Delta101(upsert B), N100(empty) × 70`.
         //     `N100(empty)` MUST survive before `Delta101(upsert B)` so peer A is removed,
         //     peer B is installed, `rev == 101`, and `control_detached_at` is cleared (`None`)!
-        let peer_a = bson::oid::ObjectId::new();
-        let peer_b = bson::oid::ObjectId::new();
-        let make_peer = |id: bson::oid::ObjectId| -> signaling::NetmapPeer {
+        let peer_a = meshharbor_id::ObjectId::new();
+        let peer_b = meshharbor_id::ObjectId::new();
+        let make_peer = |id: meshharbor_id::ObjectId| -> signaling::NetmapPeer {
             serde_json::from_value(serde_json::json!({
                 "node_id": id.to_hex(),
                 "name": format!("peer-{id}"),
@@ -4014,7 +4014,7 @@ mod org_relay_discovery_dispatch_tests {
         let (tx3, mut rx3) = overlay_event_channel(64);
         for i in 0..2 {
             tx3.try_send(OverlayEvent::SelfName {
-                node_id: bson::oid::ObjectId::new(),
+                node_id: meshharbor_id::ObjectId::new(),
                 revision: i.to_string(),
                 name: format!("stall3-{i}"),
             })
@@ -4043,9 +4043,9 @@ mod org_relay_discovery_dispatch_tests {
         let mut cur_ep = 0u64;
         let mut cur_rev = 99u64;
         let mut cur_det: Option<std::time::Instant> = None;
-        let mut cur_peers: std::collections::BTreeSet<bson::oid::ObjectId> =
+        let mut cur_peers: std::collections::BTreeSet<meshharbor_id::ObjectId> =
             [peer_a].into_iter().collect();
-        let mut peer_vers: std::collections::HashMap<bson::oid::ObjectId, (u64, u64)> =
+        let mut peer_vers: std::collections::HashMap<meshharbor_id::ObjectId, (u64, u64)> =
             [(peer_a, (99, 0))].into_iter().collect();
         while let Some(e) = rx3.recv().await {
             match e {
@@ -4116,7 +4116,7 @@ mod org_relay_discovery_dispatch_tests {
             let (tx, mut rx) = overlay_event_channel(128);
             for i in 0..2 {
                 tx.try_send(OverlayEvent::SelfName {
-                    node_id: bson::oid::ObjectId::new(),
+                    node_id: meshharbor_id::ObjectId::new(),
                     revision: i.to_string(),
                     name: format!("s-{i}"),
                 })
@@ -4130,19 +4130,19 @@ mod org_relay_discovery_dispatch_tests {
                 Detach(std::time::Instant),
                 Reattach(usize),
                 Refused(std::time::Instant),
-                Netmap(u64, Vec<bson::oid::ObjectId>),
+                Netmap(u64, Vec<meshharbor_id::ObjectId>),
                 Delta {
                     epoch: u64,
                     rev: u64,
-                    upsert: Option<bson::oid::ObjectId>,
-                    remove: Option<bson::oid::ObjectId>,
+                    upsert: Option<meshharbor_id::ObjectId>,
+                    remove: Option<meshharbor_id::ObjectId>,
                 },
             }
             let pool = [
                 peer_a,
                 peer_b,
-                bson::oid::ObjectId::new(),
-                bson::oid::ObjectId::new(),
+                meshharbor_id::ObjectId::new(),
+                meshharbor_id::ObjectId::new(),
             ];
             let mut ref_log = Vec::new();
             let mut reattach_rxs = Vec::new();
@@ -4205,7 +4205,7 @@ mod org_relay_discovery_dispatch_tests {
                     _ => {
                         let rev = next_u64() % 13;
                         let mask = next_u64() & 0b1111;
-                        let ids: Vec<bson::oid::ObjectId> = pool
+                        let ids: Vec<meshharbor_id::ObjectId> = pool
                             .iter()
                             .enumerate()
                             .filter_map(|(i, p)| (((mask >> i) & 1) == 1).then_some(*p))
@@ -4263,13 +4263,13 @@ mod org_relay_discovery_dispatch_tests {
                 let mut ref_rev = mode.unwrap_or(0);
                 let mut ref_det: Option<std::time::Instant> = None;
                 let mut ref_rebuild = false;
-                let mut ref_peers: std::collections::BTreeSet<bson::oid::ObjectId> = if ref_in_main
+                let mut ref_peers: std::collections::BTreeSet<meshharbor_id::ObjectId> = if ref_in_main
                 {
                     [peer_a].into_iter().collect()
                 } else {
                     Default::default()
                 };
-                let mut ref_vers: std::collections::HashMap<bson::oid::ObjectId, (u64, u64)> =
+                let mut ref_vers: std::collections::HashMap<meshharbor_id::ObjectId, (u64, u64)> =
                     if ref_in_main {
                         [(peer_a, (ref_rev, 0))].into_iter().collect()
                     } else {
@@ -4317,7 +4317,7 @@ mod org_relay_discovery_dispatch_tests {
                             if ref_in_main {
                                 let mut ups: Vec<signaling::NetmapPeer> =
                                     upsert.iter().map(|p| make_peer(*p)).collect();
-                                let mut rems: Vec<bson::oid::ObjectId> =
+                                let mut rems: Vec<meshharbor_id::ObjectId> =
                                     remove.iter().copied().collect();
                                 if tunnel_core::overlay::runtime::filter_netmap_delta_by_peer(
                                     &mut ref_ep,
@@ -4345,13 +4345,13 @@ mod org_relay_discovery_dispatch_tests {
                 let mut act_rev = mode.unwrap_or(0);
                 let mut act_det: Option<std::time::Instant> = None;
                 let mut act_rebuild = false;
-                let mut act_peers: std::collections::BTreeSet<bson::oid::ObjectId> = if act_in_main
+                let mut act_peers: std::collections::BTreeSet<meshharbor_id::ObjectId> = if act_in_main
                 {
                     [peer_a].into_iter().collect()
                 } else {
                     Default::default()
                 };
-                let mut act_vers: std::collections::HashMap<bson::oid::ObjectId, (u64, u64)> =
+                let mut act_vers: std::collections::HashMap<meshharbor_id::ObjectId, (u64, u64)> =
                     if act_in_main {
                         [(peer_a, (act_rev, 0))].into_iter().collect()
                     } else {
@@ -4468,7 +4468,7 @@ mod org_relay_discovery_dispatch_tests {
         // Occupy `mpsc(1)` + pump's in-flight send so `ServiceMap` events coalesce inside `st.buf`.
         for i in 0..2 {
             tx.try_send(OverlayEvent::SelfName {
-                node_id: bson::oid::ObjectId::new(),
+                node_id: meshharbor_id::ObjectId::new(),
                 revision: i.to_string(),
                 name: format!("stall-{i}"),
             })
@@ -4477,7 +4477,7 @@ mod org_relay_discovery_dispatch_tests {
         tokio::task::yield_now().await;
 
         let make_svc = |name: &str, rev: u64| signaling::NetmapService {
-            service_id: bson::oid::ObjectId::new(),
+            service_id: meshharbor_id::ObjectId::new(),
             name: name.to_string(),
             vip_v4: "100.64.250.11".to_string(),
             listen_port: 443,
@@ -4516,7 +4516,7 @@ mod org_relay_discovery_dispatch_tests {
         let (tx2, mut rx2) = overlay_event_channel(2);
         for i in 0..2 {
             tx2.try_send(OverlayEvent::SelfName {
-                node_id: bson::oid::ObjectId::new(),
+                node_id: meshharbor_id::ObjectId::new(),
                 revision: i.to_string(),
                 name: format!("stall2-{i}"),
             })

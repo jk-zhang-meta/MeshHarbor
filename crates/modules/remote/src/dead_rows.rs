@@ -46,10 +46,10 @@ use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
 };
-use bson::DateTime;
-use bson::oid::ObjectId;
+use chrono::{DateTime, Utc};
 use meshharbor_core::cluster::directory::OwnerRecord;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_platform_admin};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated, try_from_millis};
 use meshharbor_mod_fleet::agent::fmt_dt;
 use meshharbor_mod_fleet::hub::RowEnd;
 use meshharbor_remote_control::models::{EndReason, EndSource, RemoteSession};
@@ -192,10 +192,11 @@ pub async fn close_dead(
         .unwrap_or(DEFAULT_MIN_AGE_HOURS)
         .max(MIN_AGE_HOURS_FLOOR);
     let after = body.after.as_deref().map(parse_cursor).transpose()?;
-    let now = DateTime::now();
-    let older_than = DateTime::from_millis(
+    let now = now_ms_truncated();
+    let older_than = from_millis(
         now.timestamp_millis()
-            .saturating_sub(i64::from(min_age_hours) * 3_600_000),
+            .saturating_sub(i64::from(min_age_hours).saturating_mul(3_600_000))
+            .max(0),
     );
 
     let mut page = state
@@ -439,10 +440,11 @@ fn parse_cursor(s: &str) -> Result<RowCursor, ApiError> {
     let (ms, id) = s.split_once('-').ok_or_else(bad)?;
     let ms: i64 = ms.parse().map_err(|_| bad())?;
     let id = ObjectId::parse_str(id).map_err(|_| bad())?;
-    Ok((DateTime::from_millis(ms), id))
+    let dt = try_from_millis(ms).ok_or_else(bad)?;
+    Ok((dt, id))
 }
 
-fn hours_between(from: DateTime, to: DateTime) -> f64 {
+fn hours_between(from: DateTime<Utc>, to: DateTime<Utc>) -> f64 {
     let ms = to
         .timestamp_millis()
         .saturating_sub(from.timestamp_millis());
@@ -451,7 +453,7 @@ fn hours_between(from: DateTime, to: DateTime) -> f64 {
 
 /// Hours from when the row went live (else was created) to `now`: what an
 /// open row has added to the digest's session hours so far.
-fn open_hours(row: &RemoteSession, now: DateTime) -> f64 {
+fn open_hours(row: &RemoteSession, now: DateTime<Utc>) -> f64 {
     hours_between(row.started_at.unwrap_or(row.created_at), now)
 }
 
@@ -463,7 +465,7 @@ mod tests {
     /// else is a 400.
     #[test]
     fn a_cursor_reads_back_and_a_bad_one_is_refused() {
-        let c = (DateTime::from_millis(1_762_000_000_123), ObjectId::new());
+        let c = (from_millis(1_762_000_000_123), ObjectId::new());
         assert_eq!(parse_cursor(&cursor_of(c)).unwrap(), c);
         for bad in ["", "123", "x-6a975e17971e2d55ddcdedb2", "123-nothex"] {
             assert!(

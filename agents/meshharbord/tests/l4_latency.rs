@@ -731,7 +731,7 @@ async fn run_cell(cell: Cell) -> Result<Run> {
     };
     let (tx, mut rx) = mpsc::channel::<ClientMsg>(1024);
     let agent = AgentPeer::new(
-        bson::oid::ObjectId::new(),
+        meshharbor_id::ObjectId::new(),
         &[],
         tx,
         EncoderPreference::Software,

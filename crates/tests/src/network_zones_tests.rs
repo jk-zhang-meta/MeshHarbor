@@ -12,7 +12,7 @@ use crate::peer_relay_mint_tests::{
     Ws, approve, audit_rows, connect_from, grant_relay, node_id, put, recv_t, set_mode,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use futures::SinkExt;
 use meshharbor_db::models::role::permissions::{DEFAULT_ADMIN, MANAGE_TENANT};
 use serde_json::{Value, json};
@@ -99,12 +99,15 @@ async fn network_zones_crud_permissions_gateway_redaction_and_validation_invaria
     let (s, init) = get_json(&app, &nz_path, admin).await;
     assert_eq!(s, 200, "{init}");
     assert_eq!(init, json!({ "revision": 0, "zones": [] }));
+    let net_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM overlay_networks WHERE tenant_id = $1",
+    )
+    .bind(tid)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
-        app.db
-            .collection::<bson::Document>("overlay_networks")
-            .count_documents(doc! { "tenant_id": tid })
-            .await
-            .unwrap(),
+        net_count,
         0,
         "GET /network-zones must never allocate an overlay_networks document"
     );
@@ -171,12 +174,10 @@ async fn network_zones_crud_permissions_gateway_redaction_and_validation_invaria
 
     // Transfer ownership of `member_dev_id` to `seeded.member`, and drop `ops-mgr` role
     // from `seeded.member` so `seeded.member` is an ordinary Member again!
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&member_dev_id).unwrap() },
-            doc! { "$set": { "owner_user_id": ObjectId::parse_str(&seeded.member.id).unwrap() } },
-        )
+    sqlx::query("UPDATE agents SET owner_user_id = $1 WHERE id = $2")
+        .bind(ObjectId::parse_str(&seeded.member.id).unwrap())
+        .bind(ObjectId::parse_str(&member_dev_id).unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -3809,12 +3810,15 @@ async fn zone_backbone_endpoint_permissions_and_empty_state() {
             "links": [],
         })
     );
+    let net_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM overlay_networks WHERE tenant_id = $1",
+    )
+    .bind(tid)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
-        app.db
-            .collection::<bson::Document>("overlay_networks")
-            .count_documents(doc! { "tenant_id": tid })
-            .await
-            .unwrap(),
+        net_count,
         0,
         "GET /network-zones/backbone must not allocate an overlay_networks document"
     );
@@ -3956,28 +3960,23 @@ async fn zone_backbone_endpoint_returns_zones_centre_live_entries_and_gateway_li
     let mut ws_centre = open_agent_ws(&app, &gw_centre_tok, "192.0.2.10", None, None).await;
     let mut ws_cn = open_agent_ws(&app, &gw_cn_tok, "203.0.113.50", Some(18443), None).await;
 
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&gw_eu_id).unwrap() },
-            doc! { "$set": { "capabilities.management_entry_port": 18443 } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET capabilities = jsonb_set(capabilities, '{management_entry_port}', '18443'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(ObjectId::parse_str(&gw_eu_id).unwrap())
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     // Sign a valid management-entry attestation from gw-cn for dev-cn and connect dev-cn through it.
-    let gw_cn_row = app
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(doc! { "_id": ObjectId::parse_str(&gw_cn_id).unwrap() })
+    let token_gen: i64 = sqlx::query_scalar("SELECT token_gen FROM agents WHERE id = $1")
+        .bind(ObjectId::parse_str(&gw_cn_id).unwrap())
+        .fetch_one(app.db.pool())
         .await
-        .unwrap()
         .unwrap();
-    let token_gen = match gw_cn_row.get("token_gen") {
-        Some(bson::Bson::Int32(v)) => *v as u32,
-        Some(bson::Bson::Int64(v)) => *v as u32,
-        _ => 0,
-    };
+    let token_gen = token_gen as u32;
     let entry_key = meshharbor_remote_control::management_entry::derive_key(
         app.settings.jwt.secret.as_bytes(),
         &gw_cn_id,
@@ -4008,45 +4007,46 @@ async fn zone_backbone_endpoint_returns_zones_centre_live_entries_and_gateway_li
 
     // Seed fresh stats_mesh snapshots for gw-centre and gw-cn (including a non-gateway link
     // to dev-cn that must be filtered out) plus a stale snapshot for gw-eu (> 180s old).
-    let now_dt = bson::DateTime::now();
-    let stale_dt = bson::DateTime::from_millis(now_dt.timestamp_millis() - 300 * 1000);
-    let mesh_coll = app
-        .db
-        .collection::<bson::Document>(meshharbor_services::dao::stats::STATS_MESH);
-    mesh_coll
-        .insert_many(vec![
-            doc! {
-                "_id": &gw_cn_id,
-                "tenant_id": tid,
-                "agent_id": ObjectId::parse_str(&gw_cn_id).unwrap(),
-                "ts": now_dt,
-                "links": [
-                    { "node": &node_centre, "carrier": "direct", "rtt_ms": 34_i64, "stalled": false },
-                    { "node": &node_dev, "carrier": "direct", "rtt_ms": 7_i64, "stalled": false }
-                ]
-            },
-            doc! {
-                "_id": &gw_centre_id,
-                "tenant_id": tid,
-                "agent_id": ObjectId::parse_str(&gw_centre_id).unwrap(),
-                "ts": now_dt,
-                "links": [
-                    { "node": &node_cn, "carrier": "relay", "relay": "org_relay", "rtt_ms": 46_i64, "stalled": true },
-                    { "node": &node_dev, "carrier": "derp", "rtt_ms": 95_i64, "stalled": false }
-                ]
-            },
-            doc! {
-                "_id": &gw_eu_id,
-                "tenant_id": tid,
-                "agent_id": ObjectId::parse_str(&gw_eu_id).unwrap(),
-                "ts": stale_dt,
-                "links": [
-                    { "node": &node_cn, "carrier": "direct", "rtt_ms": 120_i64, "stalled": false }
-                ]
-            },
-        ])
+    let now_dt = now_ms_truncated();
+    let stale_dt = from_millis(now_dt.timestamp_millis() - 300 * 1000);
+    for (id, ts, links) in [
+        (
+            &gw_cn_id,
+            now_dt,
+            json!([
+                { "node": &node_centre, "carrier": "direct", "rtt_ms": 34_i64, "stalled": false },
+                { "node": &node_dev, "carrier": "direct", "rtt_ms": 7_i64, "stalled": false }
+            ]),
+        ),
+        (
+            &gw_centre_id,
+            now_dt,
+            json!([
+                { "node": &node_cn, "carrier": "relay", "relay": "org_relay", "rtt_ms": 46_i64, "stalled": true },
+                { "node": &node_dev, "carrier": "derp", "rtt_ms": 95_i64, "stalled": false }
+            ]),
+        ),
+        (
+            &gw_eu_id,
+            stale_dt,
+            json!([
+                { "node": &node_cn, "carrier": "direct", "rtt_ms": 120_i64, "stalled": false }
+            ]),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO stats_mesh (id, tenant_id, agent_id, ts, links) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(tid)
+        .bind(ObjectId::parse_str(id).unwrap())
+        .bind(ts)
+        .bind(links)
+        .execute(app.db.pool())
         .await
         .unwrap();
+    }
 
     // Query GET /api/tenant/{tid}/network-zones/backbone.
     let (status, body) =

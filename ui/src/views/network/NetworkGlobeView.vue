@@ -147,9 +147,18 @@ function loadTenantData(tid: string): void {
   }
 }
 
+const meshPolling = usePolling(async (signal) => {
+  const tid = tenantId.value
+  if (!tid) return
+  await statsStore.fetchMesh(tid, { signal })
+}, 60_000, { immediate: false })
+
 watch(
   tenantId,
-  (tid) => {
+  (tid, prevTid) => {
+    if (prevTid && prevTid !== tid) {
+      meshPolling.start()
+    }
     loadTenantData(tid)
   },
   { immediate: true },
@@ -160,11 +169,6 @@ watch(showFleet, (fleet) => {
     void agentStore.fetchAgents(tenantId.value).catch(() => {})
   }
 })
-
-usePolling(async () => {
-  if (!tenantId.value) return
-  await statsStore.fetchMesh(tenantId.value)
-}, 60_000)
 
 function carrierTokenColor(carrier: string): string {
   const tok = getGlobeTokens(resolvedTheme.value)
@@ -184,9 +188,15 @@ function carrierTokenColor(carrier: string): string {
   }
 }
 
+const currentMesh = computed(() =>
+  statsStore.meshTenantId && statsStore.meshTenantId !== tenantId.value
+    ? null
+    : statsStore.mesh,
+)
+
 // Join real tenant mesh payload + fleet agents (full parity with TenantDashboard.vue).
 const globeNodes = computed<GlobeNode[]>(() => {
-  const m = statsStore.mesh
+  const m = currentMesh.value
   if (!m?.nodes?.length) return []
   const meshAgentById = new Map((m.agents ?? []).map((a) => [a.id, a]))
   const fleetAgentById = new Map(agentStore.agents.map((a) => [a.id, a]))
@@ -243,7 +253,7 @@ const globeNodes = computed<GlobeNode[]>(() => {
 })
 
 const globeArcs = computed<GlobeArc[]>(() =>
-  (statsStore.mesh?.edges ?? []).map((e) => {
+  (currentMesh.value?.edges ?? []).map((e) => {
     const sides = edgeSides(e.ends, e.from, e.to)
     const baseColor = carrierTokenColor(e.carrier)
     return {
@@ -267,7 +277,7 @@ const globeArcs = computed<GlobeArc[]>(() =>
 )
 
 const globeCenter = computed<GlobeCenter | null>(() => {
-  const c = statsStore.mesh?.center
+  const c = currentMesh.value?.center
   if (!c) return null
   return { id: c.id, name: c.name, countryCode: c.country_code ?? null }
 })

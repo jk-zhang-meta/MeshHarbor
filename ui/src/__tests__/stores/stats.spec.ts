@@ -14,6 +14,7 @@ vi.mock('@/api/client', () => ({
 
 import { api } from '@/api/client'
 import { useStatsStore } from '@/stores/stats'
+import { useTenantStore } from '@/stores/tenant'
 
 const mockApi = api as unknown as { get: ReturnType<typeof vi.fn> }
 
@@ -69,5 +70,68 @@ describe('stats store', () => {
     await store.fetchRelayCurrent()
     expect(mockApi.get).toHaveBeenCalledWith('/admin/stats/relay/current')
     expect(store.relayCurrent?.regions?.[0]?.id).toBe('us-east')
+  })
+
+  it('prevents late Tenant A overview/mesh resolve or reject from overwriting Tenant B (P1-25)', async () => {
+    const tenantStore = useTenantStore()
+    tenantStore.current = { id: 'ten_a', name: 'A', slug: 'a' }
+    const store = useStatsStore()
+
+    let resolveOverviewA!: (v: unknown) => void
+    let rejectMeshA!: (e: Error) => void
+    mockApi.get
+      .mockReturnValueOnce(new Promise((r) => { resolveOverviewA = r }))
+      .mockReturnValueOnce(new Promise((_, rej) => { rejectMeshA = rej }))
+      .mockResolvedValueOnce({ enabled: true, machines: { online: 7, total: 9 } })
+      .mockResolvedValueOnce({ enabled: true, nodes: [{ id: 'node-b1' }], edges: [] })
+
+    const pOverviewA = store.fetchOverview('ten_a')
+    const pMeshA = store.fetchMesh('ten_a')
+
+    // Switch active tenant A -> B while A's requests are in flight.
+    tenantStore.current = { id: 'ten_b', name: 'B', slug: 'b' }
+    await Promise.all([store.fetchOverview('ten_b'), store.fetchMesh('ten_b')])
+
+    expect(store.overview?.machines).toEqual({ online: 7, total: 9 })
+    expect(store.overviewTenantId).toBe('ten_b')
+    expect(store.mesh?.nodes?.[0]?.id).toBe('node-b1')
+    expect(store.meshTenantId).toBe('ten_b')
+
+    // Delayed Tenant A success + failure settle after Tenant B — both must be ignored!
+    resolveOverviewA({ enabled: true, machines: { online: 1, total: 1 } })
+    rejectMeshA(new Error('HTTP 404'))
+    await Promise.all([pOverviewA, pMeshA])
+
+    expect(store.overview?.machines).toEqual({ online: 7, total: 9 })
+    expect(store.overviewTenantId).toBe('ten_b')
+    expect(store.mesh?.nodes?.[0]?.id).toBe('node-b1')
+    expect(store.meshTenantId).toBe('ten_b')
+    expect(store.error).toBeNull()
+  })
+
+  it('clears cached Tenant A stats immediately on tenant switch and rejects detached Tenant A calls (P1-25)', async () => {
+    const tenantStore = useTenantStore()
+    tenantStore.current = { id: 'ten_a', name: 'A', slug: 'a' }
+    const store = useStatsStore()
+
+    mockApi.get
+      .mockResolvedValueOnce({ enabled: true, machines: { online: 3, total: 4 } })
+      .mockResolvedValueOnce({ enabled: true, nodes: [{ id: 'node-a1' }], edges: [] })
+    await Promise.all([store.fetchOverview('ten_a'), store.fetchMesh('ten_a')])
+    expect(store.overviewTenantId).toBe('ten_a')
+    expect(store.meshTenantId).toBe('ten_a')
+
+    // Switching tenant clears old-tenant cached snapshots synchronously.
+    tenantStore.current = { id: 'ten_b', name: 'B', slug: 'b' }
+    expect(store.overview).toBeNull()
+    expect(store.mesh).toBeNull()
+    expect(store.overviewTenantId).toBeNull()
+    expect(store.meshTenantId).toBeNull()
+
+    // Detached Tenant A call while Tenant B is active must not issue HTTP calls.
+    const callsBefore = mockApi.get.mock.calls.length
+    expect(await store.fetchOverview('ten_a')).toBeNull()
+    expect(await store.fetchMesh('ten_a')).toBeNull()
+    expect(mockApi.get.mock.calls.length).toBe(callsBefore)
   })
 })

@@ -39,7 +39,7 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 
 # ObjectId for session keys (matches the rc:* wire format)
-bson = { workspace = true }
+meshharbor-id = { workspace = true }
 
 # WebRTC peer (vendored — gains SettingEngine::set_sctp_max_receive_buffer_size)
 webrtc = { workspace = true }

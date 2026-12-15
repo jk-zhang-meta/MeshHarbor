@@ -143,7 +143,7 @@ enum WgControl {
 }
 
 struct TcpFlowState {
-    to_app: mpsc::Sender<Vec<u8>>,
+    to_app: Option<mpsc::Sender<Vec<u8>>>,
     from_app: mpsc::Receiver<Vec<u8>>,
     write_waker: Arc<AtomicWaker>,
     pending_tx: Vec<u8>,
@@ -152,11 +152,13 @@ struct TcpFlowState {
     connect_resp: Option<oneshot::Sender<Result<WgTcpStream>>>,
     connect_stream: Option<WgTcpStream>,
     started: Instant,
+    half_closed_at: Option<Instant>,
 }
 
 struct UdpFlowState {
     to_app: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     from_app: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    pending_tx: Option<(SocketAddr, Vec<u8>)>,
 }
 
 struct WgActorHandle {
@@ -429,7 +431,10 @@ async fn run_wg_actor(
 
             // P0-3: Reserve channel permit BEFORE sock.recv_slice() so bytes are NEVER lost!
             while sock.can_recv() {
-                let Ok(permit) = flow.to_app.try_reserve() else {
+                let Some(ref to_app) = flow.to_app else {
+                    break;
+                };
+                let Ok(permit) = to_app.try_reserve() else {
                     break;
                 };
                 let mut tmp = vec![0u8; 4096];
@@ -441,6 +446,16 @@ async fn run_wg_actor(
                     }
                     _ => break,
                 }
+            }
+            // P1-17: Propagate TCP receive EOF on remote half-close (`CloseWait`/`TimeWait`/etc.)
+            // once all buffered RX bytes have been drained into `to_app`!
+            if flow.to_app.is_some()
+                && flow.connect_resp.is_none()
+                && !sock.may_recv()
+                && sock.recv_queue() == 0
+            {
+                flow.to_app = None;
+                flow.half_closed_at.get_or_insert_with(Instant::now);
             }
 
             // App -> Stack (wake AtomicWaker on channel drain so Poll::Pending writers resume!)
@@ -467,6 +482,7 @@ async fn run_wg_actor(
                         Err(mpsc::error::TryRecvError::Disconnected) => {
                             if !flow.app_closed {
                                 flow.app_closed = true;
+                                flow.half_closed_at.get_or_insert_with(Instant::now);
                                 sock.close();
                             }
                             break;
@@ -476,7 +492,16 @@ async fn run_wg_actor(
                 }
             }
 
-            if sock.state() == tcp::State::Closed {
+            let abandoned_half_close = flow
+                .half_closed_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(60));
+            if sock.state() == tcp::State::Closed
+                || (flow.to_app.is_none()
+                    && flow.app_closed
+                    && sock.state() == tcp::State::TimeWait
+                    && sock.send_queue() == 0)
+                || abandoned_half_close
+            {
                 remove_tcp.push(handle);
             }
         }
@@ -487,40 +512,71 @@ async fn run_wg_actor(
             sockets.remove(h);
         }
 
-        let mut remove_udp = Vec::new();
-        for (&handle, flow) in &mut udp_flows {
-            let sock = sockets.get_mut::<udp::Socket>(handle);
-            while let Ok((dst, data)) = flow.from_app.try_recv() {
-                last_activity = Instant::now();
-                let ep = IpEndpoint::new(IpAddress::from(dst.ip()), dst.port());
-                let _ = sock.send_slice(&data, ep);
-            }
-            while sock.can_recv() {
-                let Ok(permit) = flow.to_app.try_reserve() else {
-                    break;
-                };
-                if let Ok((data, meta)) = sock.recv() {
-                    last_activity = Instant::now();
-                    let src_ip: IpAddr = match meta.endpoint.addr {
-                        IpAddress::Ipv4(v4) => IpAddr::V4(v4),
-                        IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+        // P1-18: Hold back unsent UDP datagrams on smoltcp `BufferFull`, poll interface
+        // to drain TX capacity, and retry instead of silently dropping!
+        let mut any_udp_tx_pending = false;
+        for _pass in 0..4 {
+            any_udp_tx_pending = false;
+            let mut remove_udp = Vec::new();
+            for (&handle, flow) in &mut udp_flows {
+                let sock = sockets.get_mut::<udp::Socket>(handle);
+                loop {
+                    let (dst, data) = if let Some(held) = flow.pending_tx.take() {
+                        held
+                    } else {
+                        match flow.from_app.try_recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        }
                     };
-                    let src = SocketAddr::new(src_ip, meta.endpoint.port);
-                    permit.send((src, data.to_vec()));
-                } else {
-                    break;
+                    let ep = IpEndpoint::new(IpAddress::from(dst.ip()), dst.port());
+                    match sock.send_slice(&data, ep) {
+                        Ok(()) => {
+                            last_activity = Instant::now();
+                        }
+                        Err(udp::SendError::BufferFull) => {
+                            flow.pending_tx = Some((dst, data));
+                            any_udp_tx_pending = true;
+                            break;
+                        }
+                        Err(udp::SendError::Unaddressable) => {
+                            tracing::debug!(%dst, "WireGuard UDP unaddressable target dropped");
+                        }
+                    }
+                }
+                while sock.can_recv() {
+                    let Ok(permit) = flow.to_app.try_reserve() else {
+                        break;
+                    };
+                    if let Ok((data, meta)) = sock.recv() {
+                        last_activity = Instant::now();
+                        let src_ip: IpAddr = match meta.endpoint.addr {
+                            IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+                            IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+                        };
+                        let src = SocketAddr::new(src_ip, meta.endpoint.port);
+                        permit.send((src, data.to_vec()));
+                    } else {
+                        break;
+                    }
+                }
+                if flow.to_app.is_closed() && flow.pending_tx.is_none() {
+                    remove_udp.push(handle);
                 }
             }
-            if flow.to_app.is_closed() {
-                remove_udp.push(handle);
+            for h in remove_udp {
+                udp_flows.remove(&h);
+                sockets.remove(h);
+            }
+
+            let _ = iface.poll(now_smol(base), &mut device, &mut sockets);
+            if !any_udp_tx_pending {
+                break;
             }
         }
-        for h in remove_udp {
-            udp_flows.remove(&h);
-            sockets.remove(h);
+        if any_udp_tx_pending {
+            wake.notify_one();
         }
-
-        let _ = iface.poll(now_smol(base), &mut device, &mut sockets);
 
         // P0-6: Patch WARP 3-byte reserved header IN-PLACE inside wg_scratch (zero to_vec!)
         while let Some(ip_pkt) = device.tx_queue.pop_front() {
@@ -543,10 +599,26 @@ async fn run_wg_actor(
             return;
         }
 
-        // P0-6: Schedule smoltcp purely via iface.poll_delay() (no fixed 250ms busy spin!)
+        // P1.1: Schedule smoltcp purely via iface.poll_delay() AND pending TCP dial deadlines
+        // (zero fixed 250ms busy spin; missing read/drop/UDP wakeups fixed below!).
         let smol_wait = iface
             .poll_delay(now_smol(base), &sockets)
-            .map(|d| Duration::from_micros(d.total_micros().max(1000)).min(Duration::from_millis(250)));
+            .map(|d| Duration::from_micros(d.total_micros().max(1_000)));
+        let now_inst = Instant::now();
+        let pending_dial_wait = tcp_flows
+            .values()
+            .filter(|f| f.connect_resp.is_some())
+            .map(|f| (f.started + DEFAULT_DIAL_TIMEOUT).saturating_duration_since(now_inst))
+            .min();
+        let half_close_wait = tcp_flows
+            .values()
+            .filter_map(|f| f.half_closed_at)
+            .map(|t| (t + Duration::from_secs(60)).saturating_duration_since(now_inst))
+            .min();
+        let next_wait = [smol_wait, pending_dial_wait, half_close_wait]
+            .into_iter()
+            .flatten()
+            .min();
 
         let idle_deadline = if is_idle {
             Some(WG_ACTOR_IDLE_TIMEOUT.saturating_sub(last_activity.elapsed()))
@@ -598,7 +670,7 @@ async fn run_wg_actor(
             }
             _ = wake.notified() => {}
             _ = async {
-                match smol_wait {
+                match next_wait {
                     Some(d) => tokio::time::sleep(d).await,
                     None => std::future::pending::<()>().await,
                 }
@@ -641,10 +713,11 @@ fn handle_wg_ctl(
     match cmd {
         WgControl::Shutdown => return false,
         WgControl::DialTcp { dst, resp } => {
-            let sock = tcp::Socket::new(
+            let mut sock = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0u8; tcp_buf_bytes]),
                 tcp::SocketBuffer::new(vec![0u8; tcp_buf_bytes]),
             );
+            sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
             let handle = sockets.add(sock);
             let port = *next_port;
             *next_port = next_port.wrapping_add(1).max(EPHEMERAL_START);
@@ -665,7 +738,7 @@ fn handle_wg_ctl(
                 let write_waker = Arc::new(AtomicWaker::new());
                 let stream = WgTcpStream {
                     rx: to_app_rx,
-                    tx: from_app_tx,
+                    tx: Some(from_app_tx),
                     wake: Arc::clone(wake),
                     write_waker: Arc::clone(&write_waker),
                     rx_buf: VecDeque::new(),
@@ -673,7 +746,7 @@ fn handle_wg_ctl(
                 tcp_flows.insert(
                     handle,
                     TcpFlowState {
-                        to_app: to_app_tx,
+                        to_app: Some(to_app_tx),
                         from_app: from_app_rx,
                         write_waker,
                         pending_tx: Vec::new(),
@@ -682,6 +755,7 @@ fn handle_wg_ctl(
                         connect_resp: Some(resp),
                         connect_stream: Some(stream),
                         started: Instant::now(),
+                        half_closed_at: None,
                     },
                 );
             }
@@ -707,10 +781,11 @@ fn handle_wg_ctl(
                     UdpFlowState {
                         to_app: to_app_tx,
                         from_app: from_app_rx,
+                        pending_tx: None,
                     },
                 );
                 let _ = resp.send(Ok(WgUdpHandle {
-                    tx: from_app_tx,
+                    tx: Some(from_app_tx),
                     rx: Mutex::new(to_app_rx),
                     wake: Arc::clone(wake),
                 }));
@@ -722,10 +797,20 @@ fn handle_wg_ctl(
 
 pub struct WgTcpStream {
     rx: mpsc::Receiver<Vec<u8>>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
     wake: Arc<Notify>,
     write_waker: Arc<AtomicWaker>,
     rx_buf: VecDeque<u8>,
+}
+
+impl Drop for WgTcpStream {
+    fn drop(&mut self) {
+        // Close both channels BEFORE notifying the WireGuard actor so it immediately
+        // observes closed halves and reaps the smoltcp socket without waiting for a timer.
+        self.rx.close();
+        self.tx = None;
+        self.wake.notify_one();
+    }
 }
 
 impl AsyncRead for WgTcpStream {
@@ -745,6 +830,8 @@ impl AsyncRead for WgTcpStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(Ok(())),
             Poll::Ready(Some(chunk)) => {
+                // P1.1: Notify actor so smoltcp can immediately drain more RX bytes into `to_app`.
+                this.wake.notify_one();
                 let n = chunk.len().min(buf.remaining());
                 buf.put_slice(&chunk[..n]);
                 if n < chunk.len() {
@@ -762,9 +849,15 @@ impl AsyncWrite for WgTcpStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "WireGuard TCP stream shut down",
+            )));
+        };
         let chunk = buf[..buf.len().min(8192)].to_vec();
         let len = chunk.len();
-        match self.tx.try_send(chunk) {
+        match tx.try_send(chunk) {
             Ok(()) => {
                 self.wake.notify_one();
                 Poll::Ready(Ok(len))
@@ -773,7 +866,7 @@ impl AsyncWrite for WgTcpStream {
                 // P0-3: Register waker BEFORE re-checking capacity so writer NEVER deadlocks!
                 self.write_waker.register(cx.waker());
                 self.wake.notify_one();
-                match self.tx.try_send(returned) {
+                match tx.try_send(returned) {
                     Ok(()) => {
                         self.wake.notify_one();
                         Poll::Ready(Ok(len))
@@ -798,15 +891,25 @@ impl AsyncWrite for WgTcpStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.wake.notify_one();
+        let this = self.get_mut();
+        this.tx = None;
+        this.wake.notify_one();
         Poll::Ready(Ok(()))
     }
 }
 
 struct WgUdpHandle {
-    tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     rx: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     wake: Arc<Notify>,
+}
+
+impl Drop for WgUdpHandle {
+    fn drop(&mut self) {
+        self.rx.get_mut().close();
+        self.tx = None;
+        self.wake.notify_one();
+    }
 }
 
 struct WgUdpSocket {
@@ -830,9 +933,12 @@ impl OutboundUdpSocket for WgUdpSocket {
                     .ok_or_else(|| anyhow!("no IPv4 for WG UDP target {host}:{port}"))?
             }
         };
-        self.handle
+        let tx = self
+            .handle
             .tx
-            .send((dst, payload.to_vec()))
+            .as_ref()
+            .ok_or_else(|| anyhow!("WireGuard UDP tunnel closed"))?;
+        tx.send((dst, payload.to_vec()))
             .await
             .map_err(|_| anyhow!("WireGuard UDP tunnel closed"))?;
         self.handle.wake.notify_one();
@@ -845,6 +951,8 @@ impl OutboundUdpSocket for WgUdpSocket {
             .recv()
             .await
             .ok_or_else(|| anyhow!("WireGuard UDP socket closed"))?;
+        // P1.1: Wake actor after dequeue so smoltcp can immediately drain queued UDP datagrams.
+        self.handle.wake.notify_one();
         let n = data.len().min(buf.len());
         buf[..n].copy_from_slice(&data[..n]);
         Ok((n, TargetAddr::Socket(src)))

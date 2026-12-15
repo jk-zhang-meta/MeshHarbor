@@ -13,24 +13,24 @@
 //! `ssh_audit`, which records the decision and not the session.
 //!
 //! Writes are best-effort and must never gate the request; the caller logs a
-//! failed insert and proceeds. Rows TTL out after 90 days
-//! (`crates/db/src/indexes.rs`), matching `exec_audit` / `ssh_audit`.
+//! failed insert and proceeds. Retention (90 days) is enforced by
+//! `crates/db/src/retention.rs`.
 
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{ConfigAuditEvent, DesiredConfig};
-use mongodb::Database;
+use sqlx::{Row, postgres::PgRow};
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err};
 
 pub struct ConfigAuditDao {
-    pub base: BaseDao<ConfigAuditEvent>,
+    db: Database,
 }
 
 impl ConfigAuditDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, ConfigAuditEvent::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
     /// Record one decision. `denied` carries the refusal's wire string, or
@@ -44,16 +44,27 @@ impl ConfigAuditDao {
         requested: &DesiredConfig,
         denied: Option<&str>,
     ) -> DaoResult<ObjectId> {
-        let event = ConfigAuditEvent {
-            id: None,
-            tenant_id,
-            agent_id,
-            user_id,
-            at: DateTime::now(),
-            requested: requested.clone(),
-            denied: denied.map(|s| s.to_string()),
-        };
-        self.base.insert_one(&event).await
+        let id = ObjectId::new();
+        let at = meshharbor_id::now_ms_truncated();
+        let requested_json = PgDaoHelpers::to_jsonb(requested)?;
+
+        sqlx::query(
+            "INSERT INTO config_audit \
+             (id, tenant_id, agent_id, user_id, at, requested, denied) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(user_id)
+        .bind(at)
+        .bind(requested_json)
+        .bind(denied)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(id)
     }
 
     /// Org-wide, newest first.
@@ -62,13 +73,40 @@ impl ConfigAuditDao {
         tenant_id: ObjectId,
         pagination: &PaginationParams,
     ) -> DaoResult<PaginatedResult<ConfigAuditEvent>> {
-        self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id },
-                Some(doc! { "at": -1 }),
-                pagination,
-            )
-            .await
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM config_audit WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_one(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, agent_id, user_id, at, requested, denied \
+             FROM config_audit \
+             WHERE tenant_id = $1 \
+             ORDER BY at DESC, id DESC \
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id)
+        .bind(pagination.limit())
+        .bind(pagination.offset())
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let items = rows
+            .iter()
+            .map(row_to_event)
+            .collect::<DaoResult<Vec<_>>>()?;
+        let total_u64 = u64::try_from(total).unwrap_or(0);
+        let per_page = pagination.clamped_per_page();
+        Ok(PaginatedResult {
+            items,
+            total: total_u64,
+            page: pagination.page.max(1),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total_u64, per_page),
+        })
     }
 
     /// "Who has been changing this device's config?", newest first.
@@ -78,12 +116,63 @@ impl ConfigAuditDao {
         agent_id: ObjectId,
         pagination: &PaginationParams,
     ) -> DaoResult<PaginatedResult<ConfigAuditEvent>> {
-        self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id, "agent_id": agent_id },
-                Some(doc! { "at": -1 }),
-                pagination,
-            )
-            .await
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM config_audit WHERE tenant_id = $1 AND agent_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, agent_id, user_id, at, requested, denied \
+             FROM config_audit \
+             WHERE tenant_id = $1 AND agent_id = $2 \
+             ORDER BY at DESC, id DESC \
+             LIMIT $3 OFFSET $4",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(pagination.limit())
+        .bind(pagination.offset())
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let items = rows
+            .iter()
+            .map(row_to_event)
+            .collect::<DaoResult<Vec<_>>>()?;
+        let total_u64 = u64::try_from(total).unwrap_or(0);
+        let per_page = pagination.clamped_per_page();
+        Ok(PaginatedResult {
+            items,
+            total: total_u64,
+            page: pagination.page.max(1),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total_u64, per_page),
+        })
     }
+}
+
+fn row_to_event(row: &PgRow) -> DaoResult<ConfigAuditEvent> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+    let agent_id: ObjectId = row.try_get("agent_id").map_err(map_pg_err)?;
+    let user_id: ObjectId = row.try_get("user_id").map_err(map_pg_err)?;
+    let at: DateTime<Utc> = row.try_get("at").map_err(map_pg_err)?;
+    let requested_val: serde_json::Value = row.try_get("requested").map_err(map_pg_err)?;
+    let requested: DesiredConfig = PgDaoHelpers::from_jsonb(requested_val)?;
+    let denied: Option<String> = row.try_get("denied").map_err(map_pg_err)?;
+
+    Ok(ConfigAuditEvent {
+        id: Some(id),
+        tenant_id,
+        agent_id,
+        user_id,
+        at,
+        requested,
+        denied,
+    })
 }

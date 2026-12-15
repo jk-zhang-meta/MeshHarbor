@@ -121,7 +121,7 @@ pub(super) async fn check(state: &NetworkState, session: &OrgRelaySession) -> De
                     .approved_backbone_edges
                     .iter()
                     .find(|e| {
-                        bson::oid::ObjectId::parse_str(&e.relay_agent_id).ok()
+                        meshharbor_id::ObjectId::parse_str(&e.relay_agent_id).ok()
                             == Some(hop.relay_agent_id)
                     });
                 let has_edge = match explicit_for_target {

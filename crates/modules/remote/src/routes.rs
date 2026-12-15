@@ -12,9 +12,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use bson::{DateTime, oid::ObjectId};
 use meshharbor_core::guards::require_permission;
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::agent::fmt_dt;
 use meshharbor_remote_control::{
     models::{RemoteAuditEvent, RemoteSession, SessionFeedback, SessionFeedbackRequest},
@@ -275,7 +275,7 @@ async fn feedback_inner(
             "Only a person who was in the session may rate it".to_string(),
         ));
     }
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let age_secs = (now.timestamp_millis() - session.created_at.timestamp_millis()) / 1000;
     if age_secs < SessionFeedback::MIN_SESSION_SECS {
         return Ok(refuse(StatusCode::CONFLICT, "too_early"));
@@ -508,7 +508,7 @@ fn to_session_response(s: RemoteSession) -> SessionResponse {
 }
 
 /// FR-85 P3 — one remote-recording activity row, as the UI reads it (hex ids,
-/// RFC 3339 time — never a raw BSON `{"$date":…}` object).
+/// RFC 3339 time).
 #[derive(Debug, Serialize)]
 pub struct RecordingActivityDto {
     pub id: String,

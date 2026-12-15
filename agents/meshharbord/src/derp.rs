@@ -209,6 +209,18 @@ pub fn spawn_regional(
     ));
 }
 
+/// Apply ±25% jitter clamped to `[250 ms, DERP_BACKOFF_MAX]` so a DERP restart
+/// or registration rejection does not synchronize fleet reconnect waves, while
+/// preserving the 10 s last-resort carrier recovery ceiling.
+fn jitter_backoff(backoff: Duration) -> Duration {
+    use rand::Rng;
+    let cap_ms = DERP_BACKOFF_MAX.as_millis() as u64;
+    let base_ms = (backoff.as_millis().min(u128::from(u64::MAX)) as u64).min(cap_ms);
+    let min_ms = (base_ms * 3 / 4).max(250).min(cap_ms);
+    let max_ms = (base_ms * 5 / 4).min(cap_ms).max(min_ms);
+    Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
+}
+
 async fn run(
     relay: String,
     is_central: bool,
@@ -241,7 +253,7 @@ async fn run(
                 "overlay derp: no usable credential (no admission ticket yet, or the server \
                  refuses this enrollment's token); delaying connect"
             );
-            tokio::time::sleep(backoff).await;
+            tokio::time::sleep(jitter_backoff(backoff)).await;
             backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
             continue;
         };
@@ -260,7 +272,6 @@ async fn run(
         };
         match dial_res {
             Ok(Ok((ws, _))) => {
-                backoff = Duration::from_secs(1);
                 // FR-18 — bound the KERNEL's send buffer too. Shedding stale
                 // frames above is pointless if a frame we did choose to send
                 // then sits for seconds in a socket buffer the age check can no
@@ -270,7 +281,10 @@ async fn run(
                 // (3 Mbps × 200 ms ≈ 75 KB), so this cap costs no throughput.
                 cap_send_buffer(&ws, &relay);
                 let (mut tx, mut rx) = ws.split();
-                // Register our pubkey as the first frame.
+                // Register our pubkey as the first frame. Backoff is reset ONLY
+                // after registration succeeds so a server that upgrades WS and
+                // immediately closes/rejects registration cannot trigger a
+                // flat 1 s reconnect spin.
                 if tx
                     .send(Message::Binary(reg_frame.clone().into()))
                     .await
@@ -280,9 +294,11 @@ async fn run(
                     if let Some(m) = mux.upgrade() {
                         m.mark_down();
                     }
-                    tokio::time::sleep(backoff).await;
+                    tokio::time::sleep(jitter_backoff(backoff)).await;
+                    backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
                     continue;
                 }
+                backoff = Duration::from_secs(1);
                 if let Some(m) = mux.upgrade() {
                     m.mark_up();
                 } else {
@@ -443,7 +459,7 @@ async fn run(
             Ok(Err(e)) => warn!(%relay, %e, "overlay derp: /derp connect failed"),
             Err(_) => warn!(%relay, "overlay derp: /derp connect timed out"),
         }
-        tokio::time::sleep(backoff).await;
+        tokio::time::sleep(jitter_backoff(backoff)).await;
         backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
     }
 }
@@ -464,6 +480,17 @@ mod tests {
         );
         // Non-/ws override: swap the last path segment.
         assert_eq!(derp_url_from_ws("wss://host/control"), "wss://host/derp");
+    }
+
+    #[test]
+    fn derp_jitter_backoff_stays_bounded_within_10s() {
+        for secs in [1, 2, 4, 8, 10, 30] {
+            for _ in 0..32 {
+                let d = jitter_backoff(Duration::from_secs(secs));
+                assert!(d >= Duration::from_millis(250), "too small: {d:?}");
+                assert!(d <= DERP_BACKOFF_MAX, "exceeded 10s ceiling: {d:?}");
+            }
+        }
     }
 
     /// FR-103 — a token renewed after the owner was spawned is the one its

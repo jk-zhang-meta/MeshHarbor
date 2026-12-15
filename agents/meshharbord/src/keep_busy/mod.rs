@@ -72,7 +72,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 
 use engine::{Engine, Host, Reason, Settings, Snapshot};
 
@@ -161,9 +161,25 @@ pub enum Command {
     },
 }
 
+struct DormantState {
+    engine: Engine,
+    out: tokio::sync::watch::Sender<Snapshot>,
+    path: Option<std::path::PathBuf>,
+    stored: state::Stored,
+    active_org_policies: std::collections::BTreeMap<String, bool>,
+    enrolled_tenants: Vec<String>,
+    published: u64,
+}
+
+enum Runner {
+    Dormant(Box<DormantState>),
+    Live(SyncSender<Command>),
+}
+
 struct Service {
-    tx: SyncSender<Command>,
+    runner: std::sync::Mutex<Runner>,
     state: tokio::sync::watch::Receiver<Snapshot>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 static SERVICE: OnceLock<Service> = OnceLock::new();
@@ -190,39 +206,142 @@ pub(crate) fn wall_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Start the engine thread — once per process, from inside the tokio
+/// Start the keep-busy service — once per process, from inside the tokio
 /// runtime. `device_enabled` is the owner's `keep_busy_enabled`;
 /// `enrolled_tenants` is every org this device is enrolled in (the primary
 /// and each `[[orgs]]` entry, enabled or not). Only those stored policies
 /// apply here; another configuration's policies stay in the shared store.
 ///
-/// ⚠️ It initialises the input arbiter FIRST: `arbiter::global()` captures
-/// the tokio handle at its first call, and the engine thread (a plain std
-/// thread) must never be that first caller.
+/// Eagerly creates the service, policy state, and watch channel so
+/// [`advertised`] stays true, while deferring BOTH the `"keep-busy"` OS thread
+/// AND `input::arbiter::global()` until active demand (restored persisted
+/// activation, a person who left it on, or a `Set` command).
 pub fn start(device_enabled: bool, enrolled_tenants: Vec<String>) {
     DEVICE_ENABLED.store(device_enabled, Ordering::Relaxed);
     if !supported_here() {
         return;
     }
     SERVICE.get_or_init(|| {
-        let _ = crate::input::arbiter::global();
-        let (tx, rx) = sync_channel::<Command>(64);
         let now = Instant::now();
         let mut engine = Engine::new(wall_ms() ^ u64::from(std::process::id()));
         engine.set_device_enabled(device_enabled, now);
-        let (out, state) = tokio::sync::watch::channel(engine.snapshot(now));
-        std::thread::Builder::new()
-            .name("keep-busy".into())
-            .spawn(move || run(engine, rx, out, enrolled_tenants))
-            .expect("spawn keep-busy thread");
-        Service { tx, state }
+        let path = state::default_path();
+        let stored = path.as_deref().map(state::load_from).unwrap_or_default();
+        let active_org_policies = scoped_org_policies(&stored.org_denied, &enrolled_tenants);
+        if org_denied(&active_org_policies) {
+            engine.set_org_denied(true, now);
+        }
+        let mut needs_thread = false;
+        if let Some(act) = stored.activation(wall_ms()) {
+            tracing::info!(
+                pattern = act.settings.pattern.wire(),
+                set_by = %act.set_by,
+                "keep-busy: restored from the per-person store — waiting for an unlocked session"
+            );
+            engine.restore(act, now);
+            needs_thread = true;
+        } else if state::person_can_change() && state::someone_left_it_on() {
+            needs_thread = true;
+        }
+        let initial_snap = engine.snapshot(now);
+        let published = engine.rev();
+        let (out, state) = tokio::sync::watch::channel(initial_snap);
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let dormant = Box::new(DormantState {
+            engine,
+            out,
+            path,
+            stored,
+            active_org_policies,
+            enrolled_tenants,
+            published,
+        });
+        let runner = if needs_thread {
+            Runner::Live(spawn_engine_thread(dormant, runtime.as_ref()))
+        } else {
+            Runner::Dormant(dormant)
+        };
+        Service {
+            runner: std::sync::Mutex::new(runner),
+            state,
+            runtime,
+        }
     });
 }
 
+fn spawn_engine_thread(
+    dormant: Box<DormantState>,
+    runtime: Option<&tokio::runtime::Handle>,
+) -> SyncSender<Command> {
+    // Initialise the input arbiter inside a Tokio runtime context FIRST:
+    // `arbiter::global()` captures `Handle::current()` on its first call, and
+    // the plain std `"keep-busy"` thread must never be that first caller.
+    if let Some(rt) = runtime {
+        let _guard = rt.enter();
+        let _ = crate::input::arbiter::global();
+    } else {
+        let _ = crate::input::arbiter::global();
+    }
+    let (tx, rx) = sync_channel::<Command>(64);
+    std::thread::Builder::new()
+        .name("keep-busy".into())
+        .spawn(move || run(*dormant, rx))
+        .expect("spawn keep-busy thread");
+    tx
+}
+
 fn submit(cmd: Command) {
-    if let Some(s) = SERVICE.get()
-        && s.tx.try_send(cmd).is_err()
-    {
+    let Some(s) = SERVICE.get() else {
+        return;
+    };
+    let live_tx = {
+        let mut runner = s.runner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *runner {
+            Runner::Live(tx) => tx.clone(),
+            Runner::Dormant(dormant) => {
+                if matches!(cmd, Command::Set { .. }) {
+                    // Promote dormant service -> live OS engine thread on demand.
+                    let placeholder = SyncSender::clone(&sync_channel::<Command>(1).0);
+                    let prev = std::mem::replace(&mut *runner, Runner::Live(placeholder));
+                    let Runner::Dormant(owned) = prev else {
+                        unreachable!();
+                    };
+                    let tx = spawn_engine_thread(owned, s.runtime.as_ref());
+                    *runner = Runner::Live(tx.clone());
+                    tx
+                } else {
+                    let now = Instant::now();
+                    match cmd {
+                        Command::OrgPolicy { tenant, denied } => {
+                            dormant.active_org_policies.insert(tenant.clone(), denied);
+                            if dormant.stored.org_denied.get(&tenant) != Some(&denied) {
+                                dormant.stored.org_denied.insert(tenant, denied);
+                                if let Some(p) = dormant.path.as_deref()
+                                    && let Err(e) = state::save_to(p, &dormant.stored)
+                                {
+                                    tracing::warn!(
+                                        path = %p.display(),
+                                        error = %e,
+                                        "keep-busy: could not save the store"
+                                    );
+                                }
+                            }
+                            dormant
+                                .engine
+                                .set_org_denied(org_denied(&dormant.active_org_policies), now);
+                        }
+                        other => apply(&mut dormant.engine, other, now),
+                    }
+                    if dormant.engine.rev() != dormant.published {
+                        dormant.published = dormant.engine.rev();
+                        let _ = dormant.out.send(dormant.engine.snapshot(Instant::now()));
+                    }
+                    return;
+                }
+            }
+        }
+    };
+    if live_tx.try_send(cmd).is_err() {
         tracing::warn!("keep-busy: command queue full — command dropped");
     }
 }
@@ -458,53 +577,27 @@ pub fn state_json(refused: Option<&str>) -> String {
 /// How often host warnings (focus-follows-mouse, …) are re-read.
 const WARNINGS_EVERY: Duration = Duration::from_secs(300);
 
-fn run(
-    engine: Engine,
-    rx: Receiver<Command>,
-    out: tokio::sync::watch::Sender<Snapshot>,
-    enrolled_tenants: Vec<String>,
-) {
+fn run(init: DormantState, rx: Receiver<Command>) {
     #[cfg(all(target_os = "windows", feature = "enigo-input"))]
     {
-        run_with(
-            engine,
-            rx,
-            out,
-            host_win::WinHost::new(),
-            host_win::warnings,
-            &enrolled_tenants,
-        );
+        run_with(init, rx, host_win::WinHost::new(), host_win::warnings);
     }
     #[cfg(all(target_os = "linux", feature = "enigo-input"))]
     {
         // X11 where this process holds a real X display; otherwise (a root
         // daemon, Xwayland) a GNOME session through uinput — FR-92 P9.
-        run_with(
-            engine,
-            rx,
-            out,
-            host_linux::LinuxHost::new(),
-            host_x11::warnings,
-            &enrolled_tenants,
-        );
+        run_with(init, rx, host_linux::LinuxHost::new(), host_x11::warnings);
     }
     #[cfg(all(target_os = "macos", feature = "enigo-input"))]
     {
-        run_with(
-            engine,
-            rx,
-            out,
-            host_mac::MacHost::new(),
-            host_mac::warnings,
-            &enrolled_tenants,
-        );
+        run_with(init, rx, host_mac::MacHost::new(), host_mac::warnings);
     }
     #[cfg(not(all(
         any(target_os = "windows", target_os = "linux", target_os = "macos"),
         feature = "enigo-input"
     )))]
     {
-        let _ = (engine, rx, out, enrolled_tenants);
+        let _ = (init, rx);
     }
 }
 
@@ -547,38 +640,30 @@ pub fn person_switch(
     allow(dead_code)
 )]
 fn run_with<H: Host>(
-    mut engine: Engine,
+    init: DormantState,
     rx: Receiver<Command>,
-    out: tokio::sync::watch::Sender<Snapshot>,
     mut host: H,
     warnings: fn() -> Vec<&'static str>,
-    enrolled_tenants: &[String],
 ) {
+    let DormantState {
+        mut engine,
+        out,
+        mut path,
+        mut stored,
+        mut active_org_policies,
+        enrolled_tenants: _enrolled_tenants,
+        mut published,
+    } = init;
     // Whose store this is can change under a running process (a SYSTEM
     // worker, a root Linux daemon): then the person is looked up again.
     let person_moves = state::person_can_change();
-    let mut path = state::default_path();
-    let mut stored = path.as_deref().map(state::load_from).unwrap_or_default();
     let start = Instant::now();
     let mut person_at = start + PERSON_EVERY;
     // The running keep busy was turned on while nobody was signed in.
     let mut set_while_nobody = false;
-    let mut active_org_policies = scoped_org_policies(&stored.org_denied, enrolled_tenants);
-    if org_denied(&active_org_policies) {
-        engine.set_org_denied(true, start);
-    }
-    if let Some(act) = stored.activation(wall_ms()) {
-        tracing::info!(
-            pattern = act.settings.pattern.wire(),
-            set_by = %act.set_by,
-            "keep-busy: restored from the per-person store — waiting for an unlocked session"
-        );
-        engine.restore(act, start);
-    }
     engine.set_warnings(warnings());
     let mut warnings_at = start + WARNINGS_EVERY;
     let mut last_act = engine.activation().cloned();
-    let mut published = 0u64;
     let mut last_logged = (engine.snapshot(start).phase, engine.snapshot(start).reason);
 
     loop {

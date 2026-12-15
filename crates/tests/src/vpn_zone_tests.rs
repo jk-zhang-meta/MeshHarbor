@@ -24,7 +24,7 @@
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 use crate::peer_relay_mint_tests::{Ws, approve, put, recv_t, set_mode};
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::ObjectId;
 use futures::SinkExt;
 use meshharbor_remote_control::management_entry::{derive_key, sign};
 use serde_json::{Value, json};
@@ -692,15 +692,10 @@ async fn fr138_vpn_flag_security_invariant_no_clean_history_and_cannot_move_zone
 
     // Even if last_clean_zone_id is absent or tampered to a non-existent zone, default_route_vpn=true
     // can never move the device into `cn`.
-    let _ = app
-        .state
-        .core
-        .db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": dev_oid },
-            doc! { "$set": { "last_clean_zone_id": "nonexistent" } },
-        )
+    let _ = sqlx::query("UPDATE agents SET last_clean_zone_id = $1 WHERE id = $2")
+        .bind("nonexistent")
+        .bind(dev_oid)
+        .execute(app.state.core.db.pool())
         .await;
     let after: Value = app
         .auth_get(&tenant_url(&seeded, &format!("/agent/{dev_id}")), admin)

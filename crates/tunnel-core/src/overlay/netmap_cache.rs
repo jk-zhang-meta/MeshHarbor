@@ -30,8 +30,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use bson::oid::ObjectId;
 use hmac::{Hmac, Mac};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::{NetmapPeer, OverlayNetworkInfo};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;

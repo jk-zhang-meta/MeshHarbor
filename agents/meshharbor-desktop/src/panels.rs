@@ -58,6 +58,110 @@ const FIRST_SHOW: Duration = Duration::from_millis(4000);
 /// The watch's tick: the Windows badge's timer.
 const TICK: Duration = Duration::from_millis(120);
 
+/// How long after a logical session/prompt end (`panels::hide`) an idle panel
+/// stays warm before its WebView is destroyed to reclaim memory.
+const PANEL_EVICT_DELAY: Duration = Duration::from_secs(30);
+/// Post-`WindowEvent::Destroyed` cooldown (`>= 150 ms`) before rebuilding a
+/// panel window with the same label.
+const PANEL_DESTROY_COOLDOWN: Duration = Duration::from_millis(180);
+
+#[derive(Default)]
+struct PanelSlot {
+    logical_gen: u64,
+    logical_active: bool,
+    last_destroyed_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct PanelLifecycle {
+    consent: PanelSlot,
+    viewing: PanelSlot,
+}
+
+impl PanelLifecycle {
+    fn slot_mut(&mut self, label: &str) -> Option<&mut PanelSlot> {
+        match label {
+            CONSENT => Some(&mut self.consent),
+            VIEWING => Some(&mut self.viewing),
+            _ => None,
+        }
+    }
+
+    fn slot(&self, label: &str) -> Option<&PanelSlot> {
+        match label {
+            CONSENT => Some(&self.consent),
+            VIEWING => Some(&self.viewing),
+            _ => None,
+        }
+    }
+}
+
+static PANEL_LIFECYCLE: Mutex<PanelLifecycle> = Mutex::new(PanelLifecycle {
+    consent: PanelSlot {
+        logical_gen: 0,
+        logical_active: false,
+        last_destroyed_at: None,
+    },
+    viewing: PanelSlot {
+        logical_gen: 0,
+        logical_active: false,
+        last_destroyed_at: None,
+    },
+});
+
+/// Outcome of presenting a consent prompt so `consent_watch_loop` distinguishes
+/// a confirmed panel show from a cold-main fallback or a hard failure (never
+/// silently suppressing retries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentPresentation {
+    PanelShown,
+    MainFallbackRequested,
+    Failed,
+}
+
+/// Record panel destruction so rapid re-creation honours the `>= 150 ms` cooldown.
+pub fn notify_panel_destroyed(label: &str) {
+    let mut lc = PANEL_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = lc.slot_mut(label) {
+        slot.last_destroyed_at = Some(Instant::now());
+    }
+}
+
+fn mark_panel_logical_active(label: &str) -> Option<Duration> {
+    let mut lc = PANEL_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = lc.slot_mut(label)?;
+    slot.logical_gen = slot.logical_gen.saturating_add(1);
+    slot.logical_active = true;
+    slot.last_destroyed_at.and_then(|at| {
+        let elapsed = at.elapsed();
+        if elapsed < PANEL_DESTROY_COOLDOWN {
+            Some(PANEL_DESTROY_COOLDOWN - elapsed)
+        } else {
+            None
+        }
+    })
+}
+
+fn mark_panel_logical_ended(label: &str) -> Option<u64> {
+    let mut lc = PANEL_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = lc.slot_mut(label)?;
+    slot.logical_gen = slot.logical_gen.saturating_add(1);
+    slot.logical_active = false;
+    Some(slot.logical_gen)
+}
+
+fn should_evict_panel(label: &str, expected_gen: u64) -> bool {
+    if label == VIEWING {
+        let wanted = BANNER_SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *wanted {
+            return false;
+        }
+    }
+    let lc = PANEL_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    lc.slot(label)
+        .is_some_and(|slot| !slot.logical_active && slot.logical_gen == expected_gen)
+}
+
 /// A session wants the banner (the session watch in `main.rs` says so).
 /// Paired with a [`Condvar`] so `reveal_watch` parks completely with zero CPU
 /// wakeups whenever no remote-control banner is active.
@@ -93,8 +197,15 @@ pub fn banner_enabled() -> bool {
 /// Bring the consent prompt up. Idempotent — a second pending request while
 /// one is already shown just re-focuses; the page renders whatever the daemon
 /// currently lists.
-pub fn show_consent<R: Runtime>(app: &AppHandle<R>) {
-    show(
+///
+/// If panel creation fails (even while `"main"` is absent/evicted), routes
+/// through `window_mgr::request_show(OpenIntent::consent_fallback())` so the
+/// operator still sees the consent modal instead of silently losing the prompt.
+pub async fn show_consent<R: Runtime>(app: &AppHandle<R>) -> ConsentPresentation {
+    if let Some(wait) = mark_panel_logical_active(CONSENT) {
+        tokio::time::sleep(wait).await;
+    }
+    match show_on_main_thread(
         app,
         CONSENT,
         "panel-consent.html",
@@ -104,7 +215,23 @@ pub fn show_consent<R: Runtime>(app: &AppHandle<R>) {
         // Focused: this one is a question, and a prompt nobody's keyboard can
         // reach is the failure mode we are here to fix.
         true,
-    );
+    )
+    .await
+    {
+        Ok(()) => ConsentPresentation::PanelShown,
+        Err(e) => {
+            tracing::error!(
+                label = CONSENT,
+                %e,
+                "could not create the consent panel — requesting cold/warm main window fallback"
+            );
+            if crate::window_mgr::request_show(app, crate::window_mgr::OpenIntent::consent_fallback()) {
+                ConsentPresentation::MainFallbackRequested
+            } else {
+                ConsentPresentation::Failed
+            }
+        }
+    }
 }
 
 /// Bring the session banner up. Never focused and never in the taskbar — it is
@@ -114,8 +241,11 @@ pub fn show_consent<R: Runtime>(app: &AppHandle<R>) {
 /// [`FIRST_SHOW`], comes back when the pointer rests at the top edge, and
 /// stays while anything records. The red frame comes up with it (macOS) and
 /// stays for the whole session.
-pub fn show_banner<R: Runtime>(app: &AppHandle<R>) {
-    show(
+pub async fn show_banner<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(wait) = mark_panel_logical_active(VIEWING) {
+        tokio::time::sleep(wait).await;
+    }
+    if let Err(e) = show_on_main_thread(
         app,
         VIEWING,
         "panel-viewing.html",
@@ -123,7 +253,11 @@ pub fn show_banner<R: Runtime>(app: &AppHandle<R>) {
         360.0,
         76.0,
         false,
-    );
+    )
+    .await
+    {
+        tracing::error!(label = VIEWING, %e, "could not create the session banner panel");
+    }
     // #2286 — on KDE, KWin places it: at the top, above everything. Off this
     // thread, because it is a blocking D-Bus round trip.
     #[cfg(target_os = "linux")]
@@ -142,6 +276,10 @@ pub fn show_banner<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// Logical end of a consent prompt or remote-control session: hides the panel
+/// immediately and schedules eviction 30 s later if no new logical prompt or
+/// session reactivates it. Active-session visual auto-hide (`reveal_watch`)
+/// never calls this function and never evicts a live banner.
 pub fn hide<R: Runtime>(app: &AppHandle<R>, label: &str) {
     if label == VIEWING {
         // The session is over: park the reveal watch immediately and hide the frame.
@@ -154,6 +292,27 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>, label: &str) {
     }
     if let Some(w) = app.get_webview_window(label) {
         crate::hide_webview_window(&w);
+    }
+    if let Some(evict_gen) = mark_panel_logical_ended(label) {
+        let app_evict = app.clone();
+        let label_owned = label.to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(PANEL_EVICT_DELAY).await;
+            if !should_evict_panel(&label_owned, evict_gen) {
+                return;
+            }
+            let app_main = app_evict.clone();
+            let label_main = label_owned.clone();
+            let _ = app_evict.run_on_main_thread(move || {
+                if !should_evict_panel(&label_main, evict_gen) {
+                    return;
+                }
+                if let Some(win) = app_main.get_webview_window(&label_main) {
+                    tracing::info!(label = %label_main, "panels: evicting idle panel after logical end");
+                    let _ = win.destroy();
+                }
+            });
+        });
     }
 }
 
@@ -357,7 +516,7 @@ impl PanelGeometry {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show<R: Runtime>(
+async fn show_on_main_thread<R: Runtime>(
     app: &AppHandle<R>,
     label: &str,
     page: &str,
@@ -365,10 +524,34 @@ fn show<R: Runtime>(
     w: f64,
     h: f64,
     focus: bool,
-) {
+) -> Result<(), String> {
+    let app_main = app.clone();
+    let label = label.to_string();
+    let page = page.to_string();
+    let title = title.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let res = show_sync(&app_main, &label, &page, &title, w, h, focus);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("scheduling panel on main thread: {e}"))?;
+    rx.await
+        .map_err(|_| "panel creation task cancelled".to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_sync<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    page: &str,
+    title: &str,
+    w: f64,
+    h: f64,
+    focus: bool,
+) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(label) {
         present(&win, focus);
-        return;
+        return Ok(());
     }
     let geom = PanelGeometry::for_panel(label, w, h);
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
@@ -395,22 +578,9 @@ fn show<R: Runtime>(
     if let Some((max_w, max_h)) = geom.max_size {
         builder = builder.max_inner_size(max_w, max_h);
     }
-    let built = builder.build();
-    let win = match built {
-        Ok(win) => win,
-        Err(e) => {
-            // Loud: the fallback for a failed panel is the in-window modal the
-            // SPA still carries, and a silent failure here would look exactly
-            // like "consent does not work" — the bug this FR exists to close.
-            tracing::error!(%label, %e, "could not create the panel window — falling back to the main window's modal");
-            if let Some(main) = app.get_webview_window("main") {
-                let _ = main.unminimize();
-                crate::show_webview_window(&main);
-                let _ = main.set_focus();
-            }
-            return;
-        }
-    };
+    let win = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    crate::web_proxy::apply_to_webview_window(&win);
     exclude_from_capture(&win);
     // #2286 — on Linux only the banner sits at the top. The daemon's own X11
     // consent panel already holds the top centre there, and with the
@@ -423,6 +593,7 @@ fn show<R: Runtime>(
         position_centre(&win, w, h);
     }
     present(&win, focus);
+    Ok(())
 }
 
 /// #2286 — the middle of the primary monitor, computed as the top centre is.

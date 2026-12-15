@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { api } from '@/api/client'
+import { useTenantStore } from './tenant'
 
 // Wire shapes mirror crates/api/src/routes/stats.rs. Every series point
 // carries `t` (unix SECONDS) plus plain numbers — the server never leaks
@@ -269,21 +270,84 @@ export const useStatsStore = defineStore('stats', () => {
   // are returned to the caller (view-local state) — they're range-keyed
   // and short-lived, caching them here would just go stale.
   const overview = ref<TenantOverview | null>(null)
+  const overviewTenantId = ref<string | null>(null)
   const relayCurrent = ref<RelayCurrent | null>(null)
   const mesh = ref<MeshPayload | null>(null)
+  const meshTenantId = ref<string | null>(null)
   const error = ref<string | null>(null)
 
-  async function fetchOverview(tenantId: string): Promise<TenantOverview | null> {
+  const tenantStore = useTenantStore()
+
+  // P1-25: Independent per-resource request generations + tenant ownership so
+  // switching Tenant A -> B never lets delayed Tenant A stats (resolve or reject)
+  // overwrite or clear Tenant B's cached dashboard/globe statistics.
+  let overviewSeq = 0
+  let overviewRequestedTenantId: string | null = null
+  let meshSeq = 0
+  let meshRequestedTenantId: string | null = null
+  let relayCurrentSeq = 0
+
+  watch(
+    () => tenantStore.current?.id ?? null,
+    (nextTid) => {
+      if (overviewTenantId.value !== null && overviewTenantId.value !== nextTid) {
+        overview.value = null
+        overviewTenantId.value = null
+      }
+      if (overviewRequestedTenantId !== null && overviewRequestedTenantId !== nextTid) {
+        overviewSeq += 1
+        overviewRequestedTenantId = null
+      }
+      if (meshTenantId.value !== null && meshTenantId.value !== nextTid) {
+        mesh.value = null
+        meshTenantId.value = null
+      }
+      if (meshRequestedTenantId !== null && meshRequestedTenantId !== nextTid) {
+        meshSeq += 1
+        meshRequestedTenantId = null
+      }
+    },
+    { flush: 'sync' },
+  )
+
+  async function fetchOverview(
+    tenantId: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<TenantOverview | null> {
+    const currentTidAtStart = tenantStore.current?.id ?? null
+    if (currentTidAtStart !== null && currentTidAtStart !== tenantId) {
+      return null
+    }
+    const seq = ++overviewSeq
+    overviewRequestedTenantId = tenantId
+    if (overviewTenantId.value !== null && overviewTenantId.value !== tenantId) {
+      overview.value = null
+      overviewTenantId.value = null
+    }
+    const isStale = () => {
+      if (seq !== overviewSeq || overviewRequestedTenantId !== tenantId) return true
+      const currentTid = tenantStore.current?.id ?? null
+      return currentTid !== null && currentTid !== tenantId
+    }
     try {
-      overview.value = await api.get<TenantOverview>(`/tenant/${tenantId}/stats/overview`)
+      const path = `/tenant/${tenantId}/stats/overview`
+      const data = opts?.signal
+        ? await api.get<TenantOverview>(path, { signal: opts.signal })
+        : await api.get<TenantOverview>(path)
+      if (isStale()) return null
+      overview.value = data
+      overviewTenantId.value = tenantId
       error.value = null
+      return overview.value
     } catch (e) {
+      if (isStale()) return null
       // 404 = not a member / stats hidden — treat as "no panel", never throw
       // into the dashboard.
       error.value = e instanceof Error ? e.message : 'overview failed'
       overview.value = null
+      overviewTenantId.value = null
+      return null
     }
-    return overview.value
   }
 
   async function fetchMachines(tenantId: string, range: string): Promise<SeriesPayload> {
@@ -294,28 +358,63 @@ export const useStatsStore = defineStore('stats', () => {
   }
 
   /** Overlay topology for the dashboard mesh graph (member-visible). */
-  async function fetchMesh(tenantId: string): Promise<MeshPayload | null> {
+  async function fetchMesh(
+    tenantId: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MeshPayload | null> {
+    const currentTidAtStart = tenantStore.current?.id ?? null
+    if (currentTidAtStart !== null && currentTidAtStart !== tenantId) {
+      return null
+    }
+    const seq = ++meshSeq
+    meshRequestedTenantId = tenantId
+    if (meshTenantId.value !== null && meshTenantId.value !== tenantId) {
+      mesh.value = null
+      meshTenantId.value = null
+    }
+    const isStale = () => {
+      if (seq !== meshSeq || meshRequestedTenantId !== tenantId) return true
+      const currentTid = tenantStore.current?.id ?? null
+      return currentTid !== null && currentTid !== tenantId
+    }
     try {
-      mesh.value = await api.get<MeshPayload>(`/tenant/${tenantId}/stats/mesh`)
+      const path = `/tenant/${tenantId}/stats/mesh`
+      const data = opts?.signal
+        ? await api.get<MeshPayload>(path, { signal: opts.signal })
+        : await api.get<MeshPayload>(path)
+      if (isStale()) return null
+      mesh.value = data
+      meshTenantId.value = tenantId
       error.value = null
+      return mesh.value
     } catch (e) {
+      if (isStale()) return null
       // 404 = not a member / stats off — the panel just doesn't render.
       error.value = e instanceof Error ? e.message : 'mesh failed'
       mesh.value = null
+      meshTenantId.value = null
+      return null
     }
-    return mesh.value
   }
 
   // ── platform admin ────────────────────────────────────────────────────
-  async function fetchRelayCurrent(): Promise<RelayCurrent | null> {
+  async function fetchRelayCurrent(opts?: { signal?: AbortSignal }): Promise<RelayCurrent | null> {
+    const seq = ++relayCurrentSeq
     try {
-      relayCurrent.value = await api.get<RelayCurrent>('/admin/stats/relay/current')
+      const path = '/admin/stats/relay/current'
+      const data = opts?.signal
+        ? await api.get<RelayCurrent>(path, { signal: opts.signal })
+        : await api.get<RelayCurrent>(path)
+      if (seq !== relayCurrentSeq) return null
+      relayCurrent.value = data
       error.value = null
+      return relayCurrent.value
     } catch (e) {
+      if (seq !== relayCurrentSeq) return null
       error.value = e instanceof Error ? e.message : 'relay current failed'
       relayCurrent.value = null
+      return null
     }
-    return relayCurrent.value
   }
   async function fetchRelayHistory(region: string, range: string): Promise<SeriesPayload> {
     return api.get<SeriesPayload>(
@@ -363,8 +462,10 @@ export const useStatsStore = defineStore('stats', () => {
 
   return {
     overview,
+    overviewTenantId,
     relayCurrent,
     mesh,
+    meshTenantId,
     error,
     fetchOverview,
     fetchMachines,

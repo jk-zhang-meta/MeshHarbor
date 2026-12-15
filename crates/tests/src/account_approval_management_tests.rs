@@ -2,8 +2,8 @@
 //! Real HTTP/Mongo coverage for central account management, not a mocked DAO.
 //! Uses TestApp's isolated database and loopback listener; never a production host.
 use crate::fixtures::test_app::TestApp;
-use bson::{DateTime, doc, oid::ObjectId};
 use meshharbor_db::models::{AccountApprovalState, User};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -54,17 +54,18 @@ async fn actor(
     user.id = Some(id);
     user.is_verified = true;
     user.account_approval.state = state;
-    user.created_at = DateTime::from_millis(created_at);
-    let users = app.db.collection::<User>("users");
-    if id != generated_id {
-        users
-            .delete_one(doc! { "_id": generated_id })
-            .await
-            .unwrap();
-        users.insert_one(&user).await.unwrap();
-    } else {
-        users.replace_one(doc! { "_id": id }, &user).await.unwrap();
-    }
+    user.created_at = from_millis(created_at);
+    let approval_json = serde_json::to_value(&user.account_approval).unwrap();
+    sqlx::query(
+        "UPDATE users SET id = $1, is_verified = TRUE, account_approval = $2, created_at = $3 WHERE id = $4",
+    )
+    .bind(id)
+    .bind(&approval_json)
+    .bind(user.created_at)
+    .bind(generated_id)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let tokens = app
         .state
         .auth
@@ -106,12 +107,7 @@ fn ids(page: &Value) -> BTreeSet<String> {
 }
 
 async fn stored(app: &TestApp, id: ObjectId) -> User {
-    app.db
-        .collection::<User>("users")
-        .find_one(doc! { "_id": id })
-        .await
-        .unwrap()
-        .unwrap()
+    app.state.users.find_by_id(id).await.unwrap()
 }
 
 #[tokio::test]
@@ -196,19 +192,15 @@ async fn approval_management_queue_default_and_each_state_use_real_mongo_filters
     let rejected = actor(&app, "rejected", None, AccountApprovalState::Rejected, 6).await;
     let suspended = actor(&app, "suspended", None, AccountApprovalState::Suspended, 7).await;
     let deleted = actor(&app, "deleted", None, AccountApprovalState::Pending, 8).await;
-    let users = app.db.collection::<bson::Document>("users");
-    users
-        .update_one(
-            doc! { "_id": missing.id },
-            doc! { "$unset": { "account_approval": "" } },
-        )
+    sqlx::query("UPDATE users SET account_approval = '{}'::jsonb WHERE id = $1")
+        .bind(missing.id)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    users
-        .update_one(
-            doc! { "_id": deleted.id },
-            doc! { "$set": { "deleted_at": DateTime::now() } },
-        )
+    sqlx::query("UPDATE users SET deleted_at = $1 WHERE id = $2")
+        .bind(now_ms_truncated())
+        .bind(deleted.id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let default = queue(&app, &owner, "?page=1&per_page=20").await;
@@ -523,14 +515,15 @@ async fn approval_management_suspension_fences_enrollment_renewal_and_live_agent
     })
     .await
     .unwrap();
-    app.db
-        .collection::<bson::Document>("users")
-        .update_one(
-            doc! {"_id": device_owner.id},
-            doc! {"$set": {"account_approval.state": "suspended", "account_approval.revision": 1}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE users \
+         SET account_approval = account_approval || '{\"state\":\"suspended\",\"revision\":1}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(device_owner.id)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         app.auth_post("/api/agent/self/renew", token)
             .send()

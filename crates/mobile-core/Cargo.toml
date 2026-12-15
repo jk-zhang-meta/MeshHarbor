@@ -21,7 +21,7 @@ android-jni = ["vpn-core", "dep:jni"]
 rc-webrtc = ["vpn-core", "dep:webrtc", "dep:rtp"]
 
 [dependencies]
-# Shared wire types only (default-features = false drops server/mongodb).
+# Shared wire types only (default-features = false drops server/sqlx).
 meshharbor-remote-control = { path = "../remote_control", default-features = false }
 # Shared WebRTC-free Smart Mesh VPN Engine (strictly zero webrtc deps).
 meshharbor-vpn-core = { workspace = true, features = ["client-outbounds", "subscriptions", "templates", "smart-route", "local-proxy"] }
@@ -38,7 +38,7 @@ parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
-bson = { workspace = true }
+meshharbor-id = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 url = "2"

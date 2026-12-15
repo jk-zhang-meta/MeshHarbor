@@ -1,13 +1,73 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_db::{
+    Database,
+    connection::OVERLAY_BLOCKS_SINGLE_ASSIGNED_INDEX,
+    sqlx::{self, Postgres, Row, Transaction},
+};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
     OVERLAY_BLOCK_FIRST_SLOT, OVERLAY_BLOCK_SLOT_COUNT, OverlayBlock, OverlayBlockState,
     block_align_slot, block_cidr_for_slot, block_slots_for_prefix,
 };
-use mongodb::Database;
 
-use super::base::{BaseDao, DaoError, DaoResult};
+use super::base::{DaoError, DaoResult, map_pg_err};
+
+const SELECT_COLS: &str = "id, slot, slots, end_slot, cidr, seq, tenant_id, network_id, state, \
+                           released_reason, released_at, created_at, updated_at";
+
+fn state_to_str(state: OverlayBlockState) -> &'static str {
+    match state {
+        OverlayBlockState::Assigned => "assigned",
+        OverlayBlockState::Quarantined => "quarantined",
+        OverlayBlockState::Reclaimed => "reclaimed",
+    }
+}
+
+fn str_to_state(raw: &str) -> DaoResult<OverlayBlockState> {
+    match raw {
+        "assigned" => Ok(OverlayBlockState::Assigned),
+        "quarantined" => Ok(OverlayBlockState::Quarantined),
+        "reclaimed" => Ok(OverlayBlockState::Reclaimed),
+        other => Err(DaoError::Other(format!(
+            "unknown overlay_blocks.state value: {other:?}"
+        ))),
+    }
+}
+
+fn row_to_block(row: &sqlx::postgres::PgRow) -> DaoResult<OverlayBlock> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let slot_i32: i32 = row.try_get("slot").map_err(map_pg_err)?;
+    let slots_i32: i32 = row.try_get("slots").map_err(map_pg_err)?;
+    let end_slot_i32: i32 = row.try_get("end_slot").map_err(map_pg_err)?;
+    let cidr: String = row.try_get("cidr").map_err(map_pg_err)?;
+    let seq_i32: i32 = row.try_get("seq").map_err(map_pg_err)?;
+    let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+    let network_id: ObjectId = row.try_get("network_id").map_err(map_pg_err)?;
+    let state_raw: String = row.try_get("state").map_err(map_pg_err)?;
+    let state = str_to_state(&state_raw)?;
+    let released_reason: Option<String> = row.try_get("released_reason").map_err(map_pg_err)?;
+    let released_at: Option<DateTime<Utc>> = row.try_get("released_at").map_err(map_pg_err)?;
+    let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_pg_err)?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_pg_err)?;
+
+    Ok(OverlayBlock {
+        id: Some(id),
+        slot: u32::try_from(slot_i32).unwrap_or(0),
+        slots: u32::try_from(slots_i32).unwrap_or(0),
+        end_slot: u32::try_from(end_slot_i32).unwrap_or(0),
+        cidr,
+        seq: u32::try_from(seq_i32).unwrap_or(0),
+        tenant_id,
+        network_id,
+        state,
+        released_reason,
+        released_at,
+        created_at,
+        updated_at,
+    })
+}
 
 /// Fleet-wide slot accounting — see [`OverlayBlockDao::headroom`].
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -26,21 +86,9 @@ pub struct BlockHeadroom {
 }
 
 /// Fraction of the slot space above which a fresh carve warns.
-///
-/// FR-47 — pressure is reported at the moment it is *created* rather than by a
-/// poller, because a carve is the only event that moves the cursor and it
-/// happens at most once per organization. The alternative — a periodic
-/// `headroom()` sweep — would add a query loop to every pod to observe a value
-/// that changes a handful of times a year.
 const REGISTRY_PRESSURE_WARN_PCT: u32 = 80;
 
 /// WARN once the monotonic cursor crosses [`REGISTRY_PRESSURE_WARN_PCT`].
-///
-/// Worth a distinct signal because the failure it precedes is not a refusal:
-/// when the registry runs out, `ensure_block` falls back to the shared `/10`,
-/// and tenants that land there silently overlap one another. By the time that
-/// shows up as "a device cannot enroll in both orgs", the addresses have
-/// already been handed out.
 fn warn_if_registry_is_filling(end_slot: u32) {
     let (used, total, pct) = registry_pressure(end_slot);
     if pct >= REGISTRY_PRESSURE_WARN_PCT {
@@ -56,95 +104,119 @@ fn warn_if_registry_is_filling(end_slot: u32) {
     }
 }
 
-/// `(used, total, percent)` for a cursor sitting at `end_slot`. Split out from
-/// the logging so the arithmetic is testable: a threshold that never fires and
-/// a threshold that never needs to fire look identical in production.
+/// `(used, total, percent)` for a cursor sitting at `end_slot`.
 fn registry_pressure(end_slot: u32) -> (u32, u32, u32) {
     let total = OVERLAY_BLOCK_SLOT_COUNT - OVERLAY_BLOCK_FIRST_SLOT;
     let used = end_slot.saturating_sub(OVERLAY_BLOCK_FIRST_SLOT);
-    // `used * 100` overflows u32 above ~42 M; the slot space is 4 032, so a
-    // u64 widen is not needed — but the saturating form documents the bound.
     let pct = used.saturating_mul(100) / total.max(1);
     (used, total, pct)
 }
 
 /// Multi-org P2b — the GLOBAL registry of overlay address blocks.
 ///
-/// One row per carved range. Unlike every other DAO here this collection is
+/// One row per carved range. Unlike every other DAO here this table is
 /// deliberately NOT tenant-scoped: its job is to guarantee that two tenants
 /// can never be handed overlapping slices of `100.64.0.0/10`, and that
 /// guarantee only holds if the uniqueness is global.
+#[derive(Clone)]
 pub struct OverlayBlockDao {
-    pub base: BaseDao<OverlayBlock>,
+    db: Database,
 }
 
 impl OverlayBlockDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, OverlayBlock::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
-    /// The block currently backing `network_id`, if it has one. Legacy
-    /// networks (still on the shared `100.64.0.0/10`) have none.
+    /// The first assigned block currently backing `network_id`, if it has one.
+    /// Legacy networks (still on the shared `100.64.0.0/10`) have none.
     pub async fn find_assigned_for_network(
         &self,
         network_id: ObjectId,
     ) -> DaoResult<Option<OverlayBlock>> {
-        self.base
-            .find_one(doc! {
-                "network_id": network_id,
-                "state": bson::to_bson(&OverlayBlockState::Assigned).unwrap_or(bson::Bson::Null),
-            })
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_blocks \
+             WHERE network_id = $1 AND state = $2 \
+             ORDER BY seq ASC \
+             LIMIT 1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(network_id)
+            .bind(state_to_str(OverlayBlockState::Assigned))
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_block).transpose()
+    }
+
+    /// Locate the assigned block for an exact `(network_id, seq)` pair.
+    pub async fn find_assigned_for_network_and_seq(
+        &self,
+        network_id: ObjectId,
+        seq: u32,
+    ) -> DaoResult<Option<OverlayBlock>> {
+        let seq_i32 = i32::try_from(seq)
+            .map_err(|_| DaoError::Validation(format!("overlay block seq overflow: {seq}")))?;
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_blocks \
+             WHERE network_id = $1 AND seq = $2 AND state = $3 \
+             LIMIT 1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(network_id)
+            .bind(seq_i32)
+            .bind(state_to_str(OverlayBlockState::Assigned))
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_block).transpose()
     }
 
     /// FR-47 P5b — every ASSIGNED block backing `network_id`, in allocation
     /// order (`seq` ascending). This is the network's address space.
     ///
-    /// ⚠️ Sorted on `seq`, never on `slot` or `created_at`. Both of those are
-    /// wrong for a re-issued [`OverlayBlockState::Reclaimed`] range: it comes
-    /// from below the allocation cursor (so its slot is low) and it reuses the
-    /// original row (so its `created_at` is old). Ordering by either would put
-    /// a newly-added block ahead of the blocks already in use and shift every
-    /// ordinal above it onto a different address.
+    /// ⚠️ Sorted on `seq`, never on `slot` or `created_at`.
     pub async fn find_assigned_for_network_ordered(
         &self,
         network_id: ObjectId,
     ) -> DaoResult<Vec<OverlayBlock>> {
-        self.base
-            .find_many(
-                doc! {
-                    "network_id": network_id,
-                    "state": bson::to_bson(&OverlayBlockState::Assigned)
-                        .unwrap_or(bson::Bson::Null),
-                },
-                Some(doc! { "seq": 1 }),
-            )
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_blocks \
+             WHERE network_id = $1 AND state = $2 \
+             ORDER BY seq ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(network_id)
+            .bind(state_to_str(OverlayBlockState::Assigned))
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_block).collect()
     }
 
     /// Every block ever carved for a tenant, newest first — the assigned one
     /// plus its quarantined predecessors (the renumber trail).
     pub async fn list_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<Vec<OverlayBlock>> {
-        self.base
-            .find_many(doc! { "tenant_id": tenant_id }, Some(doc! { "slot": -1 }))
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_blocks \
+             WHERE tenant_id = $1 \
+             ORDER BY slot DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_block).collect()
     }
 
-    /// Carve a fresh block of `prefix` for `(tenant_id, network_id)`.
+    /// Carve a fresh block of `prefix` for `(tenant_id, network_id)` at sequence
+    /// position `seq`.
     ///
-    /// Monotonic-upward allocation: take the highest `end_slot` in the whole
-    /// registry, round it up to this block's alignment, insert with a unique
-    /// `slot`. Quarantined rows still occupy their slots, so a freed range is
-    /// never re-issued (see [`OverlayBlockState::Quarantined`]).
-    ///
-    /// The `DuplicateKey` retry is what makes this safe without a lock: two
-    /// concurrent allocations computed off the same "highest end" produce
-    /// either the SAME start (one loses the unique index, retries, and lands
-    /// above the winner) or buddy-aligned disjoint starts. There is no
-    /// interleaving that yields a partial overlap — see
-    /// `aligned_starts_are_never_partially_overlapping` in the models crate.
+    /// Global slot carving is serialized across pods via PostgreSQL
+    /// transaction-scoped advisory lock `pg_advisory_xact_lock(hashtext('overlay_block_carve'))`.
+    /// Duplicate-key recovery strictly checks `(network_id, seq)` (never returning
+    /// an already-assigned block for a different `seq` under `multi_block=true`).
     pub async fn allocate(
         &self,
         tenant_id: ObjectId,
@@ -157,10 +229,45 @@ impl OverlayBlockDao {
                 "unsupported overlay block prefix /{prefix} (supported: /16 … /22)"
             ))
         })?;
+        let seq_i32 = i32::try_from(seq)
+            .map_err(|_| DaoError::Validation(format!("overlay block seq overflow: {seq}")))?;
 
         const ATTEMPTS: usize = 8;
         for attempt in 1..=ATTEMPTS {
-            let after = self.highest_end_slot().await?.max(OVERLAY_BLOCK_FIRST_SLOT);
+            let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('overlay_block_carve'))")
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+
+            // Idempotent race check under the carve lock: if another pod already
+            // assigned `(network_id, seq)`, return that exact block without
+            // burning a second slot.
+            let existing_sql = format!(
+                "SELECT {SELECT_COLS} FROM overlay_blocks \
+                 WHERE network_id = $1 AND seq = $2 AND state = $3 \
+                 LIMIT 1"
+            );
+            if let Some(existing) = sqlx::query(&existing_sql)
+                .bind(network_id)
+                .bind(seq_i32)
+                .bind(state_to_str(OverlayBlockState::Assigned))
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?
+            {
+                tx.commit().await.map_err(map_pg_err)?;
+                return row_to_block(&existing);
+            }
+
+            let highest_end: i32 =
+                sqlx::query_scalar("SELECT COALESCE(MAX(end_slot), 0) FROM overlay_blocks")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+            let after = u32::try_from(highest_end)
+                .unwrap_or(0)
+                .max(OVERLAY_BLOCK_FIRST_SLOT);
             let slot = block_align_slot(after, slots);
             let cidr = match block_cidr_for_slot(slot, slots) {
                 Some(c) => c,
@@ -169,9 +276,10 @@ impl OverlayBlockDao {
                 // the alternative is handing the tenant no address at all.
                 None => {
                     if let Some(b) = self
-                        .take_reclaimed(tenant_id, network_id, slots, seq)
+                        .take_reclaimed_in_tx(&mut tx, tenant_id, network_id, slots, seq_i32)
                         .await?
                     {
+                        tx.commit().await.map_err(map_pg_err)?;
                         tracing::warn!(
                             %tenant_id, cidr = %b.cidr, slot = b.slot,
                             "overlay blocks: monotonic space exhausted; re-issued a \
@@ -186,42 +294,70 @@ impl OverlayBlockDao {
                     )));
                 }
             };
-            let now = DateTime::now();
-            let block = OverlayBlock {
-                id: None,
-                slot,
-                slots,
-                end_slot: slot + slots,
-                cidr,
-                seq,
-                tenant_id,
-                network_id,
-                state: OverlayBlockState::Assigned,
-                released_reason: None,
-                released_at: None,
-                created_at: now,
-                updated_at: now,
-            };
-            match self.base.insert_one(&block).await {
-                Ok(id) => {
-                    warn_if_registry_is_filling(slot + slots);
-                    return self.base.find_by_id(id).await;
+
+            let id = ObjectId::new();
+            let now = now_ms_truncated();
+            let end_slot = slot + slots;
+            let insert_sql = format!(
+                "INSERT INTO overlay_blocks \
+                     (id, slot, slots, end_slot, cidr, seq, tenant_id, network_id, state, \
+                      released_reason, released_at, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL, $10, $10) \
+                 RETURNING {SELECT_COLS}"
+            );
+            let insert_res = sqlx::query(&insert_sql)
+                .bind(id)
+                .bind(slot as i32)
+                .bind(slots as i32)
+                .bind(end_slot as i32)
+                .bind(&cidr)
+                .bind(seq_i32)
+                .bind(tenant_id)
+                .bind(network_id)
+                .bind(state_to_str(OverlayBlockState::Assigned))
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await;
+
+            match insert_res {
+                Ok(row) => {
+                    tx.commit().await.map_err(map_pg_err)?;
+                    warn_if_registry_is_filling(end_slot);
+                    return row_to_block(&row);
                 }
-                Err(DaoError::DuplicateKey(e)) if attempt < ATTEMPTS => {
-                    // Either another allocator took this slot (retry lands
-                    // above it) or this network already holds an assigned
-                    // block — the partial-unique index on `network_id`. The
-                    // caller's own `find_assigned_for_network` check makes the
-                    // second case a lost race, so re-reading is correct.
-                    if let Some(existing) = self.find_assigned_for_network(network_id).await? {
-                        return Ok(existing);
+                Err(err) => {
+                    let dao_err = map_pg_err(err);
+                    // Drop the aborted TX before any recovery read or retry.
+                    drop(tx);
+                    if dao_err.is_duplicate_key() && attempt < ATTEMPTS {
+                        // CodexDesign-1 P0.6: recover ONLY by `(network_id, seq)` or
+                        // retry carving on a slot collision; NEVER return an already-
+                        // assigned block for a different `seq` under `multi_block=true`.
+                        if let Some(existing) = self
+                            .find_assigned_for_network_and_seq(network_id, seq)
+                            .await?
+                        {
+                            return Ok(existing);
+                        }
+                        if dao_err.is_duplicate_key_on(OVERLAY_BLOCKS_SINGLE_ASSIGNED_INDEX) {
+                            if seq == 0
+                                && let Some(existing) =
+                                    self.find_assigned_for_network(network_id).await?
+                            {
+                                return Ok(existing);
+                            }
+                            return Err(dao_err);
+                        }
+                        if dao_err.is_duplicate_key_on("uq_overlay_blocks_slot") {
+                            tracing::debug!(
+                                %tenant_id, slot, attempt, %dao_err,
+                                "overlay block: slot taken; re-allocating"
+                            );
+                            continue;
+                        }
                     }
-                    tracing::debug!(
-                        %tenant_id, slot, attempt, %e,
-                        "overlay block: slot taken; re-allocating"
-                    );
+                    return Err(dao_err);
                 }
-                Err(e) => return Err(e),
             }
         }
         Err(DaoError::Validation(
@@ -231,11 +367,6 @@ impl OverlayBlockDao {
 
     /// The range [`Self::allocate`] would hand out RIGHT NOW for `prefix`,
     /// without consuming it — the dry-run's view.
-    ///
-    /// Advisory by construction: another tenant migrating in between takes
-    /// the range first. The apply path always echoes the block it actually
-    /// got, and the plan is ordinal-based, so a different range shifts only
-    /// the network part of every address.
     pub async fn preview_next_cidr(&self, prefix: u8) -> DaoResult<String> {
         let slots = block_slots_for_prefix(prefix).ok_or_else(|| {
             DaoError::Validation(format!(
@@ -252,170 +383,158 @@ impl OverlayBlockDao {
         })
     }
 
-    /// Exhaustion fallback — take over a RECLAIMED row of exactly `slots`.
-    ///
-    /// Reuses the row rather than inserting a new one: the `slot` index is
-    /// unique, so a reclaimed row occupying that slot would collide with any
-    /// fresh insert there. The CAS on `state` is what makes two racing
-    /// allocators safe — the loser sees zero modified and asks for another.
-    ///
-    /// Exact-size only, deliberately. Splitting a reclaimed run or merging
-    /// adjacent ones is real allocator work, and the payoff is nil for a
-    /// registry that has to be 4032 blocks deep before it gets here at all.
-    async fn take_reclaimed(
+    /// Exhaustion fallback — take over a RECLAIMED row of exactly `slots`
+    /// inside the caller's advisory-locked allocation transaction.
+    async fn take_reclaimed_in_tx(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         tenant_id: ObjectId,
         network_id: ObjectId,
         slots: u32,
-        seq: u32,
+        seq: i32,
     ) -> DaoResult<Option<OverlayBlock>> {
-        let now = DateTime::now();
-        let candidates = self
-            .base
-            .find_many(
-                doc! {
-                    "state": bson::to_bson(&OverlayBlockState::Reclaimed)
-                        .unwrap_or(bson::Bson::Null),
-                    "slots": slots,
-                },
-                Some(doc! { "slot": 1 }),
-            )
-            .await?;
-        for c in candidates {
-            let Some(id) = c.id else { continue };
-            let claimed = self
-                .base
-                .update_one(
-                    doc! {
-                        "_id": id,
-                        "state": bson::to_bson(&OverlayBlockState::Reclaimed)
-                            .unwrap_or(bson::Bson::Null),
-                    },
-                    doc! { "$set": {
-                        "state": bson::to_bson(&OverlayBlockState::Assigned)
-                            .unwrap_or(bson::Bson::Null),
-                        "tenant_id": tenant_id,
-                        "network_id": network_id,
-                        "released_reason": bson::Bson::Null,
-                        "released_at": bson::Bson::Null,
-                        // FR-47 P5b — a reclaimed row is REUSED, so its old
-                        // `seq` belongs to whatever network held it before.
-                        // Restamp it or the block lands at the wrong position
-                        // in its new network's list and shifts every ordinal
-                        // above it.
-                        "seq": seq,
-                        "updated_at": now,
-                    }},
-                )
-                .await?;
-            if claimed {
-                return self.base.find_by_id(id).await.map(Some);
-            }
-        }
-        Ok(None)
+        let candidate_id: Option<ObjectId> = sqlx::query_scalar(
+            "SELECT id FROM overlay_blocks \
+             WHERE state = $1 AND slots = $2 \
+             ORDER BY slot ASC \
+             LIMIT 1 \
+             FOR UPDATE",
+        )
+        .bind(state_to_str(OverlayBlockState::Reclaimed))
+        .bind(slots as i32)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let Some(id) = candidate_id else {
+            return Ok(None);
+        };
+
+        let now = now_ms_truncated();
+        let update_sql = format!(
+            "UPDATE overlay_blocks \
+             SET state = $2, \
+                 tenant_id = $3, \
+                 network_id = $4, \
+                 released_reason = NULL, \
+                 released_at = NULL, \
+                 seq = $5, \
+                 updated_at = $6 \
+             WHERE id = $1 AND state = $7 \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&update_sql)
+            .bind(id)
+            .bind(state_to_str(OverlayBlockState::Assigned))
+            .bind(tenant_id)
+            .bind(network_id)
+            .bind(seq)
+            .bind(now)
+            .bind(state_to_str(OverlayBlockState::Reclaimed))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_block).transpose()
     }
 
     /// Mark a QUARANTINED block reclaimable — see
     /// [`OverlayBlockState::Reclaimed`]. Refuses anything not currently
     /// quarantined, so an assigned block can never be reclaimed by mistake.
     pub async fn reclaim(&self, block_id: ObjectId, reason: &str) -> DaoResult<bool> {
-        let now = DateTime::now();
-        self.base
-            .update_one(
-                doc! {
-                    "_id": block_id,
-                    "state": bson::to_bson(&OverlayBlockState::Quarantined)
-                        .unwrap_or(bson::Bson::Null),
-                },
-                doc! { "$set": {
-                    "state": bson::to_bson(&OverlayBlockState::Reclaimed)
-                        .unwrap_or(bson::Bson::Null),
-                    "released_reason": reason,
-                    "updated_at": now,
-                }},
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE overlay_blocks \
+             SET state = $2, \
+                 released_reason = $3, \
+                 updated_at = $4 \
+             WHERE id = $1 AND state = $5",
+        )
+        .bind(block_id)
+        .bind(state_to_str(OverlayBlockState::Reclaimed))
+        .bind(reason)
+        .bind(now)
+        .bind(state_to_str(OverlayBlockState::Quarantined))
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Every quarantined row, oldest release first — the reclaim candidate
     /// list, which the route then filters by age and live occupancy.
     pub async fn list_quarantined(&self) -> DaoResult<Vec<OverlayBlock>> {
-        self.base
-            .find_many(
-                doc! { "state": bson::to_bson(&OverlayBlockState::Quarantined)
-                .unwrap_or(bson::Bson::Null) },
-                Some(doc! { "released_at": 1 }),
-            )
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_blocks \
+             WHERE state = $1 \
+             ORDER BY released_at ASC NULLS FIRST"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(state_to_str(OverlayBlockState::Quarantined))
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_block).collect()
     }
 
     /// Retire a block: it stops backing its network and its slots are never
     /// handed out again. `reason` lands in the row for the audit trail.
     pub async fn quarantine(&self, block_id: ObjectId, reason: &str) -> DaoResult<bool> {
-        let now = DateTime::now();
-        self.base
-            .update_one(
-                doc! { "_id": block_id },
-                doc! { "$set": {
-                    "state": bson::to_bson(&OverlayBlockState::Quarantined)
-                        .unwrap_or(bson::Bson::Null),
-                    "released_reason": reason,
-                    "released_at": now,
-                    "updated_at": now,
-                }},
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE overlay_blocks \
+             SET state = $2, \
+                 released_reason = $3, \
+                 released_at = $4, \
+                 updated_at = $4 \
+             WHERE id = $1",
+        )
+        .bind(block_id)
+        .bind(state_to_str(OverlayBlockState::Quarantined))
+        .bind(reason)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Fleet-wide slot accounting for the block space.
-    ///
-    /// Quarantined blocks are never re-issued: retiring one BURNS its slots
-    /// for the life of the deployment. That is deliberate — a re-issued
-    /// range could collide with an agent still holding stale peers from the
-    /// previous tenant — and with 4032 slots it is nowhere near mattering.
-    /// "Nowhere near" should be a number an operator can read, though, not a
-    /// belief, so it is reported: the day `burned` becomes a meaningful
-    /// fraction of `total` is the day a reclaim path earns its risk
-    /// (docs/multi-org.md §12).
-    ///
-    /// `used` is the allocation cursor, not a live count — allocation only
-    /// ever moves upward, so it already includes everything burned below it.
     pub async fn headroom(&self) -> DaoResult<BlockHeadroom> {
-        let cursor = self.highest_end_slot().await?.max(OVERLAY_BLOCK_FIRST_SLOT);
-        let quarantined = self
-            .base
-            .find_many(
-                doc! { "state": bson::to_bson(&OverlayBlockState::Quarantined)
-                .unwrap_or(bson::Bson::Null) },
-                None,
-            )
-            .await?;
-        let reclaimed = self
-            .base
-            .find_many(
-                doc! { "state": bson::to_bson(&OverlayBlockState::Reclaimed)
-                .unwrap_or(bson::Bson::Null) },
-                None,
-            )
-            .await?;
+        let row = sqlx::query(
+            "SELECT \
+                 COALESCE(MAX(end_slot), 0)::bigint AS max_end_slot, \
+                 COALESCE(SUM(CASE WHEN state = $1 THEN slots ELSE 0 END), 0)::bigint AS burned, \
+                 COALESCE(SUM(CASE WHEN state = $2 THEN slots ELSE 0 END), 0)::bigint AS reclaimed \
+             FROM overlay_blocks",
+        )
+        .bind(state_to_str(OverlayBlockState::Quarantined))
+        .bind(state_to_str(OverlayBlockState::Reclaimed))
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let max_end_i64: i64 = row.try_get("max_end_slot").map_err(map_pg_err)?;
+        let burned_i64: i64 = row.try_get("burned").map_err(map_pg_err)?;
+        let reclaimed_i64: i64 = row.try_get("reclaimed").map_err(map_pg_err)?;
+        let cursor = u32::try_from(max_end_i64)
+            .unwrap_or(0)
+            .max(OVERLAY_BLOCK_FIRST_SLOT);
+
         Ok(BlockHeadroom {
             total: OVERLAY_BLOCK_SLOT_COUNT - OVERLAY_BLOCK_FIRST_SLOT,
             used: cursor - OVERLAY_BLOCK_FIRST_SLOT,
-            burned: quarantined.iter().map(|b| b.slots).sum(),
-            reclaimed: reclaimed.iter().map(|b| b.slots).sum(),
+            burned: u32::try_from(burned_i64).unwrap_or(u32::MAX),
+            reclaimed: u32::try_from(reclaimed_i64).unwrap_or(u32::MAX),
         })
     }
 
-    /// Highest `slot + slots` in the registry, or 0 when it is empty. One
-    /// indexed `sort + limit 1`.
+    /// Highest `slot + slots` in the registry, or 0 when it is empty.
     async fn highest_end_slot(&self) -> DaoResult<u32> {
-        let top = self
-            .base
-            .collection()
-            .find_one(doc! {})
-            .sort(doc! { "end_slot": -1 })
-            .await?;
-        Ok(top.map(|b| b.end_slot).unwrap_or(0))
+        let top: i32 = sqlx::query_scalar("SELECT COALESCE(MAX(end_slot), 0) FROM overlay_blocks")
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        Ok(u32::try_from(top).unwrap_or(0))
     }
 }
 
@@ -435,14 +554,6 @@ mod tests {
         assert_eq!(registry_pressure(OVERLAY_BLOCK_FIRST_SLOT).2, 0);
         assert!(registry_pressure(OVERLAY_BLOCK_FIRST_SLOT + 1).2 < REGISTRY_PRESSURE_WARN_PCT);
 
-        // Just below the threshold stays quiet; at it, and above, it fires.
-        //
-        // `div_ceil`, not `* 80 / 100`: the percentage itself truncates, so the
-        // first slot count that REPORTS 80% is ceil(4032 × 0.8) = 3226, and
-        // 3225 still reports 79. Computing the crossing point with the same
-        // truncating division the code uses put this assert one slot low and
-        // the test failed — which is the whole reason the arithmetic is pulled
-        // out of the log line and pinned here.
         let at = OVERLAY_BLOCK_FIRST_SLOT + (total * REGISTRY_PRESSURE_WARN_PCT).div_ceil(100);
         assert_eq!(registry_pressure(at - 1).2, REGISTRY_PRESSURE_WARN_PCT - 1);
         assert!(registry_pressure(at).2 >= REGISTRY_PRESSURE_WARN_PCT);

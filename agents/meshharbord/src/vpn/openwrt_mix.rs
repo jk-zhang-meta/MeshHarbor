@@ -35,250 +35,19 @@ pub const BYPASS_SO_MARK: u32 = 0x1ed8;
 
 pub const RECONCILE_SCRIPT_PATH: &str = "/tmp/meshharbor/gateway-reconcile.sh";
 pub const CLEANUP_SCRIPT_PATH: &str = "/tmp/meshharbor/gateway-cleanup.sh";
+pub const FIREWALL_LOCK_DIR: &str = "/tmp/meshharbor/gateway-fw.lock";
 
-/// Compact China IPv4 CIDR table mirrored from `meshharbor_vpn_core::geoip_cn`
-/// for kernel-level `ipset mh_cn_ip` fast-path bypass on OpenWrt routers.
-pub const CN_IPV4_CIDRS: &[&str] = &[
-    "1.0.1.0/24",
-    "1.0.2.0/23",
-    "1.0.8.0/21",
-    "1.0.32.0/19",
-    "1.1.0.0/24",
-    "1.1.2.0/23",
-    "1.1.4.0/22",
-    "1.1.8.0/21",
-    "1.1.16.0/20",
-    "1.1.32.0/19",
-    "1.2.0.0/16",
-    "1.4.0.0/16",
-    "1.8.0.0/16",
-    "1.12.0.0/14",
-    "1.24.0.0/13",
-    "1.45.0.0/16",
-    "1.48.0.0/13",
-    "1.56.0.0/13",
-    "1.68.0.0/14",
-    "1.80.0.0/13",
-    "1.88.0.0/14",
-    "1.92.0.0/14",
-    "1.116.0.0/15",
-    "1.119.0.0/16",
-    "1.180.0.0/14",
-    "1.188.0.0/14",
-    "1.192.0.0/13",
-    "1.202.0.0/15",
-    "1.204.0.0/14",
-    "14.16.0.0/12",
-    "14.104.0.0/13",
-    "14.112.0.0/12",
-    "14.144.0.0/12",
-    "14.204.0.0/14",
-    "14.208.0.0/12",
-    "27.8.0.0/13",
-    "27.16.0.0/12",
-    "27.36.0.0/14",
-    "27.40.0.0/13",
-    "27.50.128.0/17",
-    "27.112.0.0/15",
-    "27.128.0.0/16",
-    "27.148.0.0/14",
-    "27.152.0.0/13",
-    "27.184.0.0/13",
-    "27.192.0.0/11",
-    "36.0.0.0/12",
-    "36.16.0.0/12",
-    "36.32.0.0/11",
-    "36.96.0.0/11",
-    "36.128.0.0/10",
-    "36.192.0.0/11",
-    "36.248.0.0/13",
-    "39.64.0.0/10",
-    "39.128.0.0/10",
-    "42.4.0.0/14",
-    "42.48.0.0/13",
-    "42.56.0.0/14",
-    "42.80.0.0/12",
-    "42.96.0.0/14",
-    "42.120.0.0/15",
-    "42.176.0.0/12",
-    "42.192.0.0/14",
-    "42.224.0.0/12",
-    "42.240.0.0/13",
-    "43.128.0.0/12",
-    "47.92.0.0/14",
-    "47.96.0.0/14",
-    "47.100.0.0/14",
-    "47.104.0.0/13",
-    "47.112.0.0/13",
-    "49.64.0.0/11",
-    "49.112.0.0/12",
-    "49.232.0.0/14",
-    "58.16.0.0/12",
-    "58.32.0.0/11",
-    "58.64.0.0/13",
-    "58.100.0.0/15",
-    "58.128.0.0/13",
-    "58.192.0.0/10",
-    "59.32.0.0/11",
-    "59.64.0.0/11",
-    "59.108.0.0/14",
-    "59.172.0.0/14",
-    "60.0.0.0/11",
-    "60.160.0.0/11",
-    "60.192.0.0/11",
-    "61.48.0.0/13",
-    "61.128.0.0/10",
-    "61.232.0.0/13",
-    "101.16.0.0/12",
-    "101.32.0.0/12",
-    "101.64.0.0/11",
-    "101.128.0.0/12",
-    "101.192.0.0/10",
-    "106.0.0.0/11",
-    "106.32.0.0/11",
-    "106.80.0.0/12",
-    "106.112.0.0/12",
-    "110.16.0.0/12",
-    "110.40.0.0/13",
-    "110.52.0.0/14",
-    "110.80.0.0/12",
-    "110.152.0.0/13",
-    "110.176.0.0/12",
-    "110.240.0.0/12",
-    "111.0.0.0/10",
-    "111.112.0.0/12",
-    "111.128.0.0/10",
-    "111.192.0.0/10",
-    "112.0.0.0/10",
-    "112.64.0.0/10",
-    "112.128.0.0/11",
-    "112.224.0.0/11",
-    "113.0.0.0/10",
-    "113.64.0.0/10",
-    "113.128.0.0/11",
-    "113.192.0.0/10",
-    "114.64.0.0/11",
-    "114.96.0.0/11",
-    "114.216.0.0/13",
-    "114.224.0.0/11",
-    "115.16.0.0/12",
-    "115.192.0.0/10",
-    "116.0.0.0/11",
-    "116.112.0.0/12",
-    "116.128.0.0/10",
-    "116.192.0.0/10",
-    "117.0.0.0/10",
-    "117.64.0.0/10",
-    "117.128.0.0/10",
-    "118.24.0.0/14",
-    "118.72.0.0/13",
-    "118.112.0.0/12",
-    "118.144.0.0/12",
-    "118.176.0.0/12",
-    "118.248.0.0/13",
-    "119.0.0.0/11",
-    "119.32.0.0/11",
-    "119.96.0.0/11",
-    "119.128.0.0/10",
-    "120.0.0.0/11",
-    "120.32.0.0/11",
-    "120.64.0.0/11",
-    "120.192.0.0/10",
-    "121.0.0.0/10",
-    "121.64.0.0/11",
-    "121.192.0.0/10",
-    "122.64.0.0/10",
-    "122.136.0.0/13",
-    "122.188.0.0/14",
-    "122.192.0.0/10",
-    "123.0.0.0/11",
-    "123.52.0.0/14",
-    "123.56.0.0/13",
-    "123.64.0.0/11",
-    "123.112.0.0/12",
-    "123.128.0.0/10",
-    "123.206.0.0/15",
-    "123.232.0.0/13",
-    "124.64.0.0/11",
-    "124.112.0.0/12",
-    "124.128.0.0/11",
-    "124.160.0.0/12",
-    "124.192.0.0/10",
-    "125.32.0.0/11",
-    "125.64.0.0/10",
-    "125.192.0.0/12",
-    "139.129.0.0/16",
-    "139.159.0.0/16",
-    "139.196.0.0/14",
-    "139.208.0.0/12",
-    "139.224.0.0/15",
-    "140.143.0.0/16",
-    "140.205.0.0/16",
-    "140.206.0.0/15",
-    "140.240.0.0/12",
-    "150.109.0.0/16",
-    "150.138.0.0/15",
-    "150.158.0.0/16",
-    "153.0.0.0/11",
-    "153.32.0.0/11",
-    "163.125.0.0/16",
-    "163.177.0.0/16",
-    "166.111.0.0/16",
-    "171.8.0.0/13",
-    "171.34.0.0/15",
-    "171.80.0.0/12",
-    "171.104.0.0/12",
-    "171.208.0.0/12",
-    "175.0.0.0/10",
-    "175.144.0.0/12",
-    "175.160.0.0/11",
-    "180.76.0.0/16",
-    "180.96.0.0/11",
-    "180.128.0.0/10",
-    "182.32.0.0/11",
-    "182.64.0.0/10",
-    "182.128.0.0/11",
-    "182.240.0.0/12",
-    "183.0.0.0/10",
-    "183.64.0.0/11",
-    "183.128.0.0/10",
-    "183.192.0.0/10",
-    "202.96.0.0/12",
-    "202.112.0.0/12",
-    "210.21.0.0/16",
-    "210.25.0.0/16",
-    "210.32.0.0/12",
-    "210.72.0.0/13",
-    "211.64.0.0/12",
-    "211.80.0.0/12",
-    "211.96.0.0/12",
-    "211.136.0.0/13",
-    "211.144.0.0/12",
-    "211.160.0.0/13",
-    "218.0.0.0/11",
-    "218.56.0.0/13",
-    "218.64.0.0/11",
-    "218.96.0.0/12",
-    "218.192.0.0/11",
-    "219.128.0.0/11",
-    "219.216.0.0/12",
-    "219.232.0.0/12",
-    "220.160.0.0/11",
-    "220.192.0.0/11",
-    "220.248.0.0/13",
-    "221.0.0.0/11",
-    "221.128.0.0/10",
-    "221.192.0.0/10",
-    "222.16.0.0/12",
-    "222.32.0.0/11",
-    "222.64.0.0/10",
-    "222.128.0.0/10",
-    "222.192.0.0/10",
-    "223.0.0.0/11",
-    "223.64.0.0/10",
-    "223.128.0.0/10",
-    "223.192.0.0/10",
-];
+/// Iterate China IPv4 CIDRs directly from `meshharbor_vpn_core::geoip_cn::CN_IPV4_RANGES`
+/// (single source of truth — zero duplicated CIDR tables).
+#[cfg(feature = "vpn-client")]
+pub fn cn_ipv4_cidrs() -> impl Iterator<Item = (std::net::Ipv4Addr, u8)> {
+    meshharbor_vpn_core::geoip_cn::cn_ipv4_cidrs()
+}
+
+#[cfg(not(feature = "vpn-client"))]
+pub fn cn_ipv4_cidrs() -> impl Iterator<Item = (std::net::Ipv4Addr, u8)> {
+    std::iter::empty()
+}
 
 /// Hard non-overridable local/overlay bypass CIDRs.
 /// Deliberately EXCLUDES Fake-IP `198.18.0.0/15` so Fake-IP flows are intercepted!
@@ -332,31 +101,148 @@ pub fn is_openwrt_host() -> bool {
 /// Render an idempotent POSIX `/bin/sh` cleanup script that flushes all
 /// `mh_vpn_*` iptables chains, policy routing rules, and `mh_cn_ip` ipset so
 /// household LAN Internet recovers immediately.
+///
+/// Hardened for CodexAudit-4 `P0-3`:
+/// - Serializes against concurrent `fw3` reload / `gateway-reconcile.sh` via atomic lockdir.
+/// - Distinguishes already-absent (`ENOENT` / no chain / bad rule) from operational errors.
+/// - Retries transient lock/busy failures instead of treating failure as success.
+/// - Verifies postcondition absence of all `mh_vpn_*` jumps/chains and fwmark rules
+///   before exiting `0` (so recovery scripts are NEVER deleted after partial cleanup!).
 pub fn render_cleanup_script() -> String {
     format!(
         r#"#!/bin/sh
-# MeshHarbor Smart VPN Router Mix firewall cleanup (idempotent).
+# MeshHarbor Smart VPN Router Mix firewall cleanup (idempotent, postcondition-verified).
 set -u
+LOCK_DIR="{lock_dir}"
+mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+LOCK_HELD=0
+_i=0
+while [ "$_i" -lt 40 ]; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+        LOCK_HELD=1
+        break
+    fi
+    if [ -f "$LOCK_DIR/pid" ]; then
+        _holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+        if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            continue
+        fi
+    fi
+    sleep 1 2>/dev/null || true
+    _i=$((_i + 1))
+done
+if [ "$LOCK_HELD" -ne 1 ]; then
+    echo "meshharbor cleanup: timed out waiting for firewall lock $LOCK_DIR" >&2
+    exit 1
+fi
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+
+RC=0
+
+is_absent_err() {{
+    printf '%s' "$1" | grep -qiE 'no chain/target/match|does not exist|doesn.t exist|bad rule|no such file|not found|enoent|cannot delete|no such process|set with the given name does not exist'
+}}
+
+is_busy_err() {{
+    printf '%s' "$1" | grep -qiE 'xtables lock|resource temporarily unavailable|another app is currently holding|try again|ebusy|device or resource busy'
+}}
+
+run_cmd_retry() {{
+    _tries=0
+    _out=""
+    _st=1
+    while [ "$_tries" -lt 4 ]; do
+        _out=$("$@" 2>&1)
+        _st=$?
+        if [ "$_st" -eq 0 ]; then
+            return 0
+        fi
+        if is_absent_err "$_out"; then
+            return 2
+        fi
+        if is_busy_err "$_out"; then
+            _tries=$((_tries + 1))
+            sleep 1 2>/dev/null || true
+            continue
+        fi
+        printf '%s\n' "$_out" >&2
+        return 1
+    done
+    printf '%s\n' "$_out" >&2
+    return 1
+}}
+
 if command -v iptables >/dev/null 2>&1; then
-    while iptables -t nat -D PREROUTING -j mh_vpn_tcp 2>/dev/null; do :; done
-    while iptables -t nat -D PREROUTING -j mh_vpn_dns 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -j mh_vpn_udp 2>/dev/null; do :; done
-    iptables -t nat -F mh_vpn_tcp 2>/dev/null || true
-    iptables -t nat -X mh_vpn_tcp 2>/dev/null || true
-    iptables -t nat -F mh_vpn_dns 2>/dev/null || true
-    iptables -t nat -X mh_vpn_dns 2>/dev/null || true
-    iptables -t mangle -F mh_vpn_udp 2>/dev/null || true
-    iptables -t mangle -X mh_vpn_udp 2>/dev/null || true
+    _del_jump_all() {{
+        _tbl="$1"
+        _chn="$2"
+        _n=0
+        while [ "$_n" -lt 16 ]; do
+            run_cmd_retry iptables -t "$_tbl" -D PREROUTING -j "$_chn"
+            _r=$?
+            if [ "$_r" -eq 0 ]; then
+                _n=$((_n + 1))
+                continue
+            elif [ "$_r" -eq 2 ]; then
+                return 0
+            else
+                RC=1
+                return 1
+            fi
+        done
+    }}
+    _del_jump_all nat mh_vpn_tcp
+    _del_jump_all nat mh_vpn_dns
+    _del_jump_all mangle mh_vpn_udp
+
+    run_cmd_retry iptables -t nat -F mh_vpn_tcp; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t nat -X mh_vpn_tcp; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t nat -F mh_vpn_dns; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t nat -X mh_vpn_dns; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t mangle -F mh_vpn_udp; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t mangle -X mh_vpn_udp; [ $? -eq 1 ] && RC=1
+
+    # Postcondition verification: none of our jumps or chains may remain installed.
+    if iptables -t nat -C PREROUTING -j mh_vpn_tcp 2>/dev/null; then RC=1; fi
+    if iptables -t nat -C PREROUTING -j mh_vpn_dns 2>/dev/null; then RC=1; fi
+    if iptables -t mangle -C PREROUTING -j mh_vpn_udp 2>/dev/null; then RC=1; fi
+    if iptables -t nat -S mh_vpn_tcp >/dev/null 2>&1; then RC=1; fi
+    if iptables -t nat -S mh_vpn_dns >/dev/null 2>&1; then RC=1; fi
+    if iptables -t mangle -S mh_vpn_udp >/dev/null 2>&1; then RC=1; fi
 fi
+
 if command -v ip >/dev/null 2>&1; then
-    while ip rule del fwmark 0x{fwmark:x} table {table} 2>/dev/null; do :; done
-    ip route flush table {table} 2>/dev/null || true
+    _n=0
+    while [ "$_n" -lt 16 ]; do
+        run_cmd_retry ip rule del fwmark 0x{fwmark:x} table {table}
+        _r=$?
+        if [ "$_r" -eq 0 ]; then
+            _n=$((_n + 1))
+            continue
+        elif [ "$_r" -eq 2 ]; then
+            break
+        else
+            RC=1
+            break
+        fi
+    done
+    run_cmd_retry ip route flush table {table}; [ $? -eq 1 ] && RC=1
+
+    # Postcondition verification: our fwmark policy rule must be absent.
+    if ip rule show 2>/dev/null | grep -qiE 'fwmark 0x{fwmark:x}.*(lookup|table) {table}\b'; then
+        RC=1
+    fi
 fi
+
 if command -v ipset >/dev/null 2>&1; then
-    ipset destroy mh_cn_ip 2>/dev/null || true
+    run_cmd_retry ipset destroy mh_cn_ip; [ $? -eq 1 ] && RC=1
 fi
-exit 0
+
+exit "$RC"
 "#,
+        lock_dir = FIREWALL_LOCK_DIR,
         fwmark = TPROXY_FWMARK,
         table = TPROXY_ROUTE_TABLE,
     )
@@ -369,23 +255,59 @@ pub fn render_reconcile_script(cfg: &OpenWrtMixConfig) -> String {
     let _ = writeln!(s, "#!/bin/sh");
     let _ = writeln!(
         s,
-        "# MeshHarbor Smart VPN Router Mix firewall reconciler (idempotent)."
+        "# MeshHarbor Smart VPN Router Mix firewall reconciler (idempotent, lock-serialized)."
     );
-    let _ = writeln!(s, "set -u");
+    let _ = writeln!(s, "set -eu");
     let _ = writeln!(s, "CLEANUP=\"{CLEANUP_SCRIPT_PATH}\"");
+    let _ = writeln!(s, "RECONCILE=\"{RECONCILE_SCRIPT_PATH}\"");
+    let _ = writeln!(s, "LOCK_DIR=\"{FIREWALL_LOCK_DIR}\"");
 
     // AvailabilityFirst guard: if meshharbord died or was OOM-killed and fw3 triggers
     // boot.sh, immediately flush all transparent rules so household Internet never blackholes.
     if cfg.availability_first {
         let _ = writeln!(
             s,
-            "if ! pidof meshharbord >/dev/null 2>&1; then\n    [ -x \"$CLEANUP\" ] && \"$CLEANUP\"\n    exit 0\nfi"
+            "if ! pidof meshharbord >/dev/null 2>&1; then\n    if [ -x \"$CLEANUP\" ]; then\n        \"$CLEANUP\"\n        exit $?\n    fi\n    exit 0\nfi"
         );
     }
 
+    // Fail explicitly if required firewall utilities are absent (P0-3).
     let _ = writeln!(
         s,
-        "command -v iptables >/dev/null 2>&1 || exit 0\ncommand -v ip >/dev/null 2>&1 || exit 0"
+        "command -v iptables >/dev/null 2>&1 || {{ echo 'iptables not found' >&2; exit 1; }}\ncommand -v ip >/dev/null 2>&1 || {{ echo 'ip not found' >&2; exit 1; }}"
+    );
+
+    // Serialize against concurrent teardown / fw3 reload via shared lockdir (P0-3).
+    let _ = writeln!(
+        s,
+        r#"mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+LOCK_HELD=0
+_i=0
+while [ "$_i" -lt 40 ]; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+        LOCK_HELD=1
+        break
+    fi
+    if [ -f "$LOCK_DIR/pid" ]; then
+        _holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+        if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            continue
+        fi
+    fi
+    sleep 1 2>/dev/null || true
+    _i=$((_i + 1))
+done
+if [ "$LOCK_HELD" -ne 1 ]; then
+    echo "meshharbor reconcile: timed out waiting for firewall lock $LOCK_DIR" >&2
+    exit 1
+fi
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+# If teardown removed this script while we waited for the lock, exit cleanly without re-installing.
+if [ ! -e "$RECONCILE" ]; then
+    exit 0
+fi"#
     );
 
     // Optional ipset mh_cn_ip for fast CN bypass
@@ -397,8 +319,8 @@ pub fn render_reconcile_script(cfg: &OpenWrtMixConfig) -> String {
             "    if ipset create mh_cn_ip hash:net -exist 2>/dev/null && ipset flush mh_cn_ip 2>/dev/null; then"
         );
         let _ = writeln!(s, "        ipset restore -! <<'MH_CN_EOF'");
-        for cidr in CN_IPV4_CIDRS {
-            let _ = writeln!(s, "add mh_cn_ip {cidr}");
+        for (net, prefix) in cn_ipv4_cidrs() {
+            let _ = writeln!(s, "add mh_cn_ip {net}/{prefix}");
         }
         let _ = writeln!(s, "MH_CN_EOF");
         let _ = writeln!(s, "        HAS_CN_IPSET=1");
@@ -540,37 +462,355 @@ fn write_executable_script(path: &Path, content: &str) -> anyhow::Result<()> {
 
 /// Synchronous crash-recovery hook called by [`crate::purge_exit_routes`].
 /// Executes `/tmp/meshharbor/gateway-cleanup.sh` if present so no stale `mh_vpn_*`
-/// iptables rules survive an unclean daemon exit.
+/// iptables rules survive an unclean daemon exit; preserves scripts if cleanup fails (P0-3).
 pub fn purge_firewall_rules() {
     #[cfg(target_os = "linux")]
     {
         let cleanup = Path::new(CLEANUP_SCRIPT_PATH);
         if cleanup.is_file() {
-            let _ = std::process::Command::new("/bin/sh")
+            let ok = std::process::Command::new("/bin/sh")
                 .arg(cleanup)
-                .status();
-            let _ = std::fs::remove_file(RECONCILE_SCRIPT_PATH);
-            let _ = std::fs::remove_file(CLEANUP_SCRIPT_PATH);
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                let _ = std::fs::remove_file(RECONCILE_SCRIPT_PATH);
+                let _ = std::fs::remove_file(CLEANUP_SCRIPT_PATH);
+            }
         }
     }
 }
 
-/// Live OpenWrt / Linux Router `Mix` gateway controller holding the transparent
-/// TCP REDIRECT, UDP TPROXY, and local DNS handles + installed firewall scripts.
+/// Execute firewall script apply synchronously (MUST be called from `spawn_blocking`,
+/// NEVER while holding an async state mutex!).
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+pub fn apply_firewall_blocking(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
+    let reconcile_path = Path::new(RECONCILE_SCRIPT_PATH);
+    let cleanup_path = Path::new(CLEANUP_SCRIPT_PATH);
+    let cleanup_script = render_cleanup_script();
+    let reconcile_script = render_reconcile_script(cfg);
+    write_executable_script(cleanup_path, &cleanup_script)?;
+    write_executable_script(reconcile_path, &reconcile_script)?;
+
+    let status = std::process::Command::new("/bin/sh")
+        .arg(reconcile_path)
+        .status();
+    match status {
+        Ok(st) if st.success() => {
+            tracing::info!(
+                tcp_port = cfg.tcp_redirect_port,
+                udp_port = cfg.udp_tproxy_port,
+                dns_port = cfg.dns_port,
+                cn_bypass = cfg.cn_bypass,
+                "openwrt_mix: applied transparent firewall chains"
+            );
+            Ok(())
+        }
+        Ok(st) => {
+            if cfg.availability_first {
+                let _ = std::process::Command::new("/bin/sh")
+                    .arg(cleanup_path)
+                    .status();
+            }
+            anyhow::bail!("gateway-reconcile.sh exited with {st}")
+        }
+        Err(e) => {
+            if cfg.availability_first {
+                let _ = std::process::Command::new("/bin/sh")
+                    .arg(cleanup_path)
+                    .status();
+            }
+            Err(anyhow::anyhow!("failed to execute gateway-reconcile.sh: {e}"))
+        }
+    }
+}
+
+/// Execute firewall cleanup synchronously (MUST be called from `spawn_blocking`).
+/// Retries transient busy failures and preserves script files until postcondition-verified
+/// cleanup actually exits `0` so retries remain idempotent (P0-3).
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+pub fn teardown_firewall_blocking() -> anyhow::Result<()> {
+    let reconcile_path = Path::new(RECONCILE_SCRIPT_PATH);
+    let cleanup_path = Path::new(CLEANUP_SCRIPT_PATH);
+    // Ensure a fresh postcondition-verified cleanup script exists even if only reconcile existed.
+    if !cleanup_path.is_file() && reconcile_path.is_file() {
+        let _ = write_executable_script(cleanup_path, &render_cleanup_script());
+    }
+    if cleanup_path.is_file() {
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..3 {
+            match std::process::Command::new("/bin/sh")
+                .arg(cleanup_path)
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    last_err = None;
+                    break;
+                }
+                Ok(status) => {
+                    last_err = Some(anyhow::anyhow!(
+                        "gateway-cleanup.sh exited with {status} (attempt {})",
+                        attempt + 1
+                    ));
+                }
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!(
+                        "failed to execute gateway-cleanup.sh: {e} (attempt {})",
+                        attempt + 1
+                    ));
+                }
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    // Only remove recovery scripts AFTER postcondition-verified cleanup succeeded!
+    let _ = std::fs::remove_file(reconcile_path);
+    let _ = std::fs::remove_file(cleanup_path);
+    Ok(())
+}
+
+/// Desired firewall operation queued onto the serialized [`OpenWrtFirewallWorker`].
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+#[derive(Debug, Clone)]
+pub enum OpenWrtFirewallTarget {
+    Apply(OpenWrtMixConfig),
+    Teardown,
+}
+
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirewallTargetKind {
+    Apply,
+    Teardown,
+}
+
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+impl OpenWrtFirewallTarget {
+    fn kind(&self) -> FirewallTargetKind {
+        match self {
+            Self::Apply(_) => FirewallTargetKind::Apply,
+            Self::Teardown => FirewallTargetKind::Teardown,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+struct FirewallWorkerInner {
+    generation: u64,
+    lifecycle_epoch: u64,
+    desired: Option<OpenWrtFirewallTarget>,
+    waiters: Vec<(
+        u64,
+        FirewallTargetKind,
+        tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    )>,
+    worker_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Serialized background firewall reconciler (`CodexDesign-4` P1.9 + `CodexAudit-4` P0-2):
+/// - Never runs blocking `iptables`/`ipset`/`ip` subprocesses while holding the async state mutex.
+/// - Tags every waiter with its requested target kind (`Apply` vs `Teardown`) so a `Teardown`
+///   waiter is NEVER satisfied by a superseding `Apply` result!
+/// - Fences fire-and-forget topology refreshes against `lifecycle_epoch` and active teardowns.
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+pub struct OpenWrtFirewallWorker {
+    inner: std::sync::Arc<std::sync::Mutex<FirewallWorkerInner>>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+impl OpenWrtFirewallWorker {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(FirewallWorkerInner {
+                generation: 0,
+                lifecycle_epoch: 0,
+                desired: None,
+                waiters: Vec::new(),
+                worker_task: None,
+            })),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn ensure_started(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.worker_task
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+        {
+            return;
+        }
+        let inner = std::sync::Arc::clone(&self.inner);
+        let notify = std::sync::Arc::clone(&self.notify);
+        let handle = tokio::spawn(async move {
+            let mut last_completed_gen: u64 = 0;
+            loop {
+                let job = {
+                    let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.generation > last_completed_gen {
+                        g.desired.clone().map(|target| (g.generation, target))
+                    } else {
+                        None
+                    }
+                };
+                let Some((job_gen, target)) = job else {
+                    notify.notified().await;
+                    continue;
+                };
+                let completed_kind = target.kind();
+
+                let res = tokio::task::spawn_blocking(move || match target {
+                    OpenWrtFirewallTarget::Apply(cfg) => apply_firewall_blocking(&cfg),
+                    OpenWrtFirewallTarget::Teardown => teardown_firewall_blocking(),
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("openwrt firewall worker panicked: {e}")));
+
+                let to_notify: Vec<(
+                    FirewallTargetKind,
+                    tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+                )> = {
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.generation > job_gen {
+                        // A newer desired update arrived while this subprocess ran; fence stale
+                        // completion and immediately coalesce onto the newer generation!
+                        continue;
+                    }
+                    last_completed_gen = job_gen;
+                    let mut ready = Vec::new();
+                    let mut pending = Vec::new();
+                    for (wgen, wkind, tx) in g.waiters.drain(..) {
+                        if wgen <= job_gen {
+                            ready.push((wkind, tx));
+                        } else {
+                            pending.push((wgen, wkind, tx));
+                        }
+                    }
+                    g.waiters = pending;
+                    ready
+                };
+
+                match res {
+                    Ok(()) => {
+                        for (wkind, tx) in to_notify {
+                            if wkind == completed_kind {
+                                let _ = tx.send(Ok(()));
+                            } else {
+                                // P0-2: NEVER satisfy a Teardown waiter with an Apply result (or vice versa)!
+                                let _ = tx.send(Err(anyhow::anyhow!(
+                                    "openwrt firewall {:?} superseded by {:?}",
+                                    wkind,
+                                    completed_kind
+                                )));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for (_wkind, tx) in to_notify {
+                            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+                        }
+                    }
+                }
+            }
+        });
+        g.worker_task = Some(handle);
+    }
+
+    /// Enqueue a desired firewall target at `lifecycle_epoch` and wait until a matching
+    /// target at or after its generation completes (P0-2).
+    pub async fn apply_and_wait_for_epoch(
+        &self,
+        lifecycle_epoch: u64,
+        target: OpenWrtFirewallTarget,
+    ) -> anyhow::Result<()> {
+        self.ensure_started();
+        let kind = target.kind();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.lifecycle_epoch = g.lifecycle_epoch.max(lifecycle_epoch);
+            g.generation = g.generation.wrapping_add(1).max(1);
+            let generation = g.generation;
+            g.desired = Some(target);
+            g.waiters.push((generation, kind, tx));
+        }
+        self.notify.notify_one();
+        rx.await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("openwrt firewall worker stopped")))
+    }
+
+    /// Fire-and-forget coalesced `Apply` refresh (e.g. topology bypass IP refresh) fenced by
+    /// `lifecycle_epoch` and rejected whenever a `Teardown` is pending (P0-2).
+    pub fn enqueue_apply_for_epoch(&self, expected_epoch: u64, cfg: OpenWrtMixConfig) -> bool {
+        let accepted = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.lifecycle_epoch != expected_epoch
+                || matches!(g.desired, Some(OpenWrtFirewallTarget::Teardown))
+            {
+                false
+            } else {
+                g.generation = g.generation.wrapping_add(1).max(1);
+                g.desired = Some(OpenWrtFirewallTarget::Apply(cfg));
+                true
+            }
+        };
+        if accepted {
+            self.ensure_started();
+            self.notify.notify_one();
+        }
+        accepted
+    }
+
+    /// Explicitly stop the background worker task (called during manager shutdown / Drop).
+    pub fn stop_worker(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = g.worker_task.take() {
+            t.abort();
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+impl Drop for OpenWrtFirewallWorker {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
+/// Live OpenWrt / Linux Router `Mix` gateway async listeners (`REDIRECT` TCP, `TPROXY` UDP,
+/// and `LocalDnsServer`). Firewall subprocess execution is decoupled onto [`OpenWrtFirewallWorker`].
 #[cfg(all(target_os = "linux", feature = "vpn-client"))]
 pub struct OpenWrtMixController {
-    cfg: OpenWrtMixConfig,
+    tcp_redirect_port: u16,
+    udp_tproxy_port: u16,
+    dns_port: u16,
     redirect_tcp: Option<meshharbor_vpn_core::local_proxy::LocalServerHandle>,
     tproxy_udp: Option<meshharbor_vpn_core::local_proxy::LocalServerHandle>,
     local_dns: Option<meshharbor_vpn_core::local_proxy::LocalDnsHandle>,
-    reconcile_path: std::path::PathBuf,
-    cleanup_path: std::path::PathBuf,
 }
 
 #[cfg(all(target_os = "linux", feature = "vpn-client"))]
 impl OpenWrtMixController {
-    pub async fn start(
-        cfg: OpenWrtMixConfig,
+    /// Returns `true` if the effective listener ports match `cfg` and all owned listeners are
+    /// still alive, allowing unchanged reloads to preserve established LAN sessions (P1-4).
+    pub fn matches_listener_ports(&self, cfg: &OpenWrtMixConfig) -> bool {
+        let ports_match = self.tcp_redirect_port == cfg.tcp_redirect_port
+            && self.udp_tproxy_port == cfg.udp_tproxy_port
+            && self.dns_port == cfg.dns_port;
+        let tcp_alive = self.redirect_tcp.as_ref().is_some_and(|h| !h.is_finished());
+        let udp_alive = self.tproxy_udp.as_ref().is_none_or(|h| !h.is_finished());
+        let dns_alive = self.local_dns.as_ref().is_some_and(|h| !h.is_finished());
+        ports_match && tcp_alive && udp_alive && dns_alive
+    }
+
+    pub async fn start_listeners(
+        cfg: &OpenWrtMixConfig,
         engine: &meshharbor_vpn_core::VpnEngine,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
@@ -595,85 +835,41 @@ impl OpenWrtMixController {
                 None
             }
         };
-        let local_dns = LocalDnsServer::start(dns_addr, engine.dns())
+        // Explicit rollback guard on partial startup failure so bound TCP/UDP listeners are
+        // stopped & joined cleanly instead of leaking occupied ports (P1-3).
+        let local_dns = match LocalDnsServer::start(dns_addr, engine.dns())
             .await
-            .context("start LocalDnsServer for router_mix")?;
+            .context("start LocalDnsServer for router_mix")
+        {
+            Ok(h) => h,
+            Err(e) => {
+                redirect_tcp.stop_and_wait().await;
+                if let Some(u) = tproxy_udp {
+                    u.stop_and_wait().await;
+                }
+                return Err(e);
+            }
+        };
 
-        let reconcile_path = std::path::PathBuf::from(RECONCILE_SCRIPT_PATH);
-        let cleanup_path = std::path::PathBuf::from(CLEANUP_SCRIPT_PATH);
-
-        let ctrl = Self {
-            cfg,
+        Ok(Self {
+            tcp_redirect_port: cfg.tcp_redirect_port,
+            udp_tproxy_port: cfg.udp_tproxy_port,
+            dns_port: cfg.dns_port,
             redirect_tcp: Some(redirect_tcp),
             tproxy_udp,
             local_dns: Some(local_dns),
-            reconcile_path,
-            cleanup_path,
-        };
-        ctrl.apply_firewall()?;
-        Ok(ctrl)
+        })
     }
 
-    pub fn update_firewall(&mut self, cfg: OpenWrtMixConfig) -> anyhow::Result<()> {
-        self.cfg = cfg;
-        self.apply_firewall()
-    }
-
-    fn apply_firewall(&self) -> anyhow::Result<()> {
-        let cleanup_script = render_cleanup_script();
-        let reconcile_script = render_reconcile_script(&self.cfg);
-        write_executable_script(&self.cleanup_path, &cleanup_script)?;
-        write_executable_script(&self.reconcile_path, &reconcile_script)?;
-
-        let status = std::process::Command::new("/bin/sh")
-            .arg(&self.reconcile_path)
-            .status();
-        match status {
-            Ok(st) if st.success() => {
-                tracing::info!(
-                    tcp_port = self.cfg.tcp_redirect_port,
-                    udp_port = self.cfg.udp_tproxy_port,
-                    dns_port = self.cfg.dns_port,
-                    cn_bypass = self.cfg.cn_bypass,
-                    "openwrt_mix: applied transparent firewall chains"
-                );
-                Ok(())
-            }
-            Ok(st) => {
-                if self.cfg.availability_first {
-                    let _ = std::process::Command::new("/bin/sh")
-                        .arg(&self.cleanup_path)
-                        .status();
-                }
-                anyhow::bail!("gateway-reconcile.sh exited with {st}")
-            }
-            Err(e) => {
-                if self.cfg.availability_first {
-                    let _ = std::process::Command::new("/bin/sh")
-                        .arg(&self.cleanup_path)
-                        .status();
-                }
-                Err(anyhow::anyhow!("failed to execute gateway-reconcile.sh: {e}"))
-            }
-        }
-    }
-
-    pub fn stop(mut self) {
-        if self.cleanup_path.is_file() {
-            let _ = std::process::Command::new("/bin/sh")
-                .arg(&self.cleanup_path)
-                .status();
-        }
-        let _ = std::fs::remove_file(&self.reconcile_path);
-        let _ = std::fs::remove_file(&self.cleanup_path);
+    pub async fn stop_listeners(mut self) {
         if let Some(h) = self.redirect_tcp.take() {
-            h.stop();
+            h.stop_and_wait().await;
         }
         if let Some(h) = self.tproxy_udp.take() {
-            h.stop();
+            h.stop_and_wait().await;
         }
         if let Some(h) = self.local_dns.take() {
-            h.stop();
+            h.stop_and_wait().await;
         }
     }
 }
@@ -681,6 +877,7 @@ impl OpenWrtMixController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "vpn-client")]
     use std::net::Ipv4Addr;
 
     #[test]
@@ -715,30 +912,55 @@ mod tests {
         assert!(clean.contains("iptables -t nat -X mh_vpn_dns"));
         assert!(clean.contains("ip rule del fwmark 0x1ed4 table 100"));
         assert!(clean.contains("ip route flush table 100"));
+        // P0-3: Cleanup script distinguishes already-absent errors from operational failures,
+        // retries transient busy errors, and verifies postcondition absence before exit 0.
+        assert!(clean.contains("is_absent_err"));
+        assert!(clean.contains("is_busy_err"));
+        assert!(clean.contains("iptables -t nat -S mh_vpn_tcp"));
+        assert!(clean.contains("ip rule show"));
+        assert!(clean.contains("exit \"$RC\""));
+        assert!(rec.contains("exit 1"));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vpn-client"))]
+    #[test]
+    fn firewall_worker_rejects_stale_epoch_or_teardown_collision() {
+        let worker = OpenWrtFirewallWorker::new();
+        {
+            let mut g = worker.inner.lock().unwrap();
+            g.lifecycle_epoch = 5;
+            g.desired = Some(OpenWrtFirewallTarget::Teardown);
+        }
+        // Stale epoch Apply MUST be rejected (P0-2)
+        assert!(!worker.enqueue_apply_for_epoch(4, OpenWrtMixConfig::default()));
+        // Same epoch Apply while Teardown is desired MUST ALSO be rejected (P0-2)
+        assert!(!worker.enqueue_apply_for_epoch(5, OpenWrtMixConfig::default()));
     }
 
     #[cfg(feature = "vpn-client")]
     #[test]
     fn cn_ipset_table_matches_vpn_core_geoip_cn() {
-        assert!(CN_IPV4_CIDRS.len() >= 150);
-        for raw in CN_IPV4_CIDRS {
-            let net: ipnet::Ipv4Net = raw.parse().expect("valid IPv4 CIDR");
+        let cidrs: Vec<(Ipv4Addr, u8)> = cn_ipv4_cidrs().collect();
+        assert_eq!(cidrs.len(), meshharbor_vpn_core::geoip_cn::CN_IPV4_RANGES.len());
+        assert!(cidrs.len() >= 150);
+        for (net_ip, prefix) in &cidrs {
+            let net = ipnet::Ipv4Net::new(*net_ip, *prefix).expect("valid IPv4 CIDR");
             assert!(
                 meshharbor_vpn_core::geoip_cn::is_cn_ipv4(net.network()),
-                "CIDR {raw} network IP should match vpn_core::geoip_cn::is_cn_ipv4"
+                "CIDR {net} network IP should match vpn_core::geoip_cn::is_cn_ipv4"
             );
         }
-        // Verify public overseas IPs are NOT in CN_IPV4_CIDRS
+        // Verify public overseas IPs are NOT in cn_ipv4_cidrs()
         for overseas in [
             Ipv4Addr::new(1, 1, 1, 1),
             Ipv4Addr::new(8, 8, 8, 8),
             Ipv4Addr::new(198, 18, 0, 1),
         ] {
-            let covered = CN_IPV4_CIDRS.iter().any(|raw| {
-                let net: ipnet::Ipv4Net = raw.parse().unwrap();
+            let covered = cidrs.iter().any(|&(net_ip, prefix)| {
+                let net = ipnet::Ipv4Net::new(net_ip, prefix).unwrap();
                 net.contains(&overseas)
             });
-            assert!(!covered, "{overseas} must not be in CN_IPV4_CIDRS");
+            assert!(!covered, "{overseas} must not be in cn_ipv4_cidrs");
         }
     }
 }

@@ -33,8 +33,7 @@
 
 use std::time::Duration;
 
-use bson::DateTime;
-use bson::oid::ObjectId;
+use meshharbor_id::{DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_core::cluster::session_slots::Lease;
 use meshharbor_remote_control::error::{Error, Result};
 use meshharbor_remote_control::models::{EndReason, SessionPhase};
@@ -63,8 +62,8 @@ pub(super) fn held_for_viewer(s: &LiveSession) -> bool {
 
 /// When a hold that starts now ends: `window_secs` from now.
 pub(super) fn due_in(window_secs: u32) -> DateTime {
-    DateTime::from_millis(
-        DateTime::now()
+    from_millis(
+        now_ms_truncated()
             .timestamp_millis()
             .saturating_add(i64::from(window_secs) * 1000),
     )
@@ -369,21 +368,15 @@ impl Hub {
 mod tests {
     use super::super::{DispatchCtx, OrgPolicy, ResumeHello, Resumed, ResumedSession};
     use super::*;
-    use bson::DateTime;
     use meshharbor_remote_control::audit::AuditSink;
     use meshharbor_remote_control::models::{ConsentMode, OsKind, SessionPolicy};
     use meshharbor_remote_control::permissions::Permissions;
     use meshharbor_remote_control::signaling::{ClientMsg, Role};
-    use mongodb::Client;
     use tokio::sync::mpsc;
 
     async fn hub() -> Hub {
-        // As the hub's own tests: Mongo is never contacted unless the sink
-        // flushes, and a failed write there is only logged.
-        let client = Client::with_uri_str("mongodb://localhost:27017")
-            .await
-            .expect("mongo for tests");
-        let (audit, _h) = AuditSink::spawn(client.database("rc_test"));
+        let (audit, rx) = AuditSink::channel_for_tests();
+        std::mem::forget(rx);
         Hub::new(audit, None)
     }
 
@@ -529,7 +522,7 @@ mod tests {
         // Until the window from now: what a rejoin the gate could not decide
         // is told.
         let until = hub.held_parties(held).unwrap().held_until.unwrap();
-        let left = until.timestamp_millis() - DateTime::now().timestamp_millis();
+        let left = until.timestamp_millis() - now_ms_truncated().timestamp_millis();
         assert!((59_000..=60_000).contains(&left), "{left} ms");
         assert!(
             hub.session_snapshot(pending).is_none(),
@@ -877,8 +870,8 @@ mod tests {
                 tenant_id: tenant,
                 controller_user_id: user,
                 permissions: Permissions::VIEW,
-                created_at: DateTime::now(),
-                started_at: DateTime::now(),
+                created_at: now_ms_truncated(),
+                started_at: now_ms_truncated(),
                 attach_seq: 1,
                 max_duration: None,
                 external: false,
@@ -1007,8 +1000,8 @@ mod tests {
                 tenant_id: tenant,
                 controller_user_id: user,
                 permissions: Permissions::VIEW,
-                created_at: DateTime::now(),
-                started_at: DateTime::now(),
+                created_at: now_ms_truncated(),
+                started_at: now_ms_truncated(),
                 attach_seq: 1,
                 max_duration: None,
                 external: false,

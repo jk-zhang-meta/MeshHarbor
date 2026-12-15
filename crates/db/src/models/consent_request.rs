@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 /// A remote-control consent request routed to a device OWNER out-of-band
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// `hub.deliver_consent`. TTL-swept on `expires_at`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsentRequest {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     /// The live remote-control session awaiting a decision. Resolving this
@@ -27,9 +28,9 @@ pub struct ConsentRequest {
     pub token: String,
     #[serde(default)]
     pub status: ConsentRequestStatus,
-    pub expires_at: DateTime,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

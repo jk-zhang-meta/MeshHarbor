@@ -1,17 +1,26 @@
 services:
-  mongo:
-    image: mongo:7
+  postgres:
+    image: postgres:17-alpine
     ports:
-      - "27019:27017"
+      - "5432:5432"
     volumes:
-      - meshharbor_mongo_data:/data/db
+      - meshharbor_pg_data:/var/lib/postgresql/data
     # LOCAL DEVELOPMENT ONLY. These defaults exist so `docker compose up` works
     # with no setup; they are published in this repo and must never reach a
     # reachable deployment. Override per-environment via a local .env
     # (gitignored) rather than editing this file.
     environment:
-      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-meshharbor}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-local-dev-only-CHANGE-ME}
+      POSTGRES_USER: ${POSTGRES_USER:-meshharbor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only-CHANGE-ME}
+      POSTGRES_DB: ${POSTGRES_DB:-meshharbor}
+    command:
+      - postgres
+      - -c
+      - max_connections=32
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - jit=off
 
   redis:
     image: redis:7-alpine
@@ -28,7 +37,7 @@ services:
     ports:
       - "9000:9000"
       - "9001:9001"
-    # LOCAL DEVELOPMENT ONLY — see the note on the mongo service above.
+    # LOCAL DEVELOPMENT ONLY — see the note on the postgres service above.
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-local-dev-only-CHANGE-ME}
@@ -42,7 +51,7 @@ services:
       - ./turnserver.conf:/etc/turnserver.conf:ro
 
 volumes:
-  meshharbor_mongo_data:
+  meshharbor_pg_data:
   minio_data:
 
 networks:

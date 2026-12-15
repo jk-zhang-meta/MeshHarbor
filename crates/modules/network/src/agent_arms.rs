@@ -7,7 +7,7 @@
 //! controller's `rc:*` path is the remote module's since P6; what is left
 //! here leaves with `network` (P7).
 
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::signaling::{ClientMsg, RelayRegionRtt, ServerMsg};
 use tracing::{debug, info, warn};
 
@@ -73,7 +73,7 @@ pub async fn record_ssh_activity(
         detail,
         exit_code,
         allowed,
-        at: bson::DateTime::now(),
+        at: now_ms_truncated(),
     };
     if let Err(e) = state.ssh_activity.record(event).await {
         warn!(%agent_id, %e, "ssh_activity insert failed");
@@ -116,7 +116,7 @@ pub async fn record_key_rotation_report(
         new_public_key: new_public_key.map(|k| clamp(k, MAX_KEY)),
         key_epoch,
         detail: detail.map(|d| clamp(d, KeyRotationReport::MAX_DETAIL)),
-        reported_at: bson::DateTime::now(),
+        reported_at: now_ms_truncated(),
     };
     info!(
         %agent_id, request_id = %report.request_id, outcome = ?report.outcome,
@@ -142,8 +142,8 @@ pub async fn record_key_rotation_report(
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_agent_ssh_request(
     state: &NetworkState,
-    tenant_id: bson::oid::ObjectId,
-    origin_agent_id: bson::oid::ObjectId,
+    tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
     request_id: String,
     target: String,
     public_key: String,
@@ -200,7 +200,6 @@ pub async fn handle_agent_ssh_request(
     // both the human accountable and the box the request came from.
     let who = state
         .users
-        .base
         .find_by_id(accountable)
         .await
         .map(|u| u.display_name)
@@ -281,7 +280,7 @@ async fn maybe_mint_ssh_offline_cap(
         DEFAULT_OFFLINE_CAP_TTL_SECS, OFFLINE_CAP_AUDIENCE, OfflineCapClaims, VERB_SSH,
     };
     let target_id = target_agent.id?;
-    let tenant = state.core.tenants.base.find_by_id(tenant_id).await.ok()?;
+    let tenant = state.core.tenants.find_by_id(tenant_id).await.ok()?;
     if !tenant.settings.offline_access {
         return None;
     }
@@ -698,7 +697,7 @@ pub async fn relay_tunnel_msg_from_agent(
 /// Push a `ServerMsg` to the tunnel-client registered for
 /// `session_id`. No-op when the client has gone away (peer torn
 /// down between agent emit + relay).
-async fn relay_to_client(state: &NetworkState, session_id: bson::oid::ObjectId, msg: ServerMsg) {
+async fn relay_to_client(state: &NetworkState, session_id: ObjectId, msg: ServerMsg) {
     let Some(tx) = state
         .tunnel_clients_by_session
         .get(&session_id)
@@ -712,7 +711,7 @@ async fn relay_to_client(state: &NetworkState, session_id: bson::oid::ObjectId, 
         if let Some(dir) = state.cluster_directory.clone() {
             static LAST_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-            let now = bson::DateTime::now().timestamp_millis();
+            let now = now_ms_truncated().timestamp_millis();
             let last = LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
             if now - last >= 5_000
                 && LAST_MS

@@ -2641,6 +2641,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { takeExternalSession } from '@/composables/useExternalLogin'
+import { useVisibleClock } from '@/composables/useVisibleClock'
 import { useAgentStore, type Agent } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
@@ -5172,9 +5173,10 @@ const floorRequester = computed(() => rc.controlState.value?.pendingRequest ?? n
 const iAmWaitingForTheFloor = computed(
   () => !!floorRequester.value && floorRequester.value.session === rc.sessionId.value,
 )
-/** 1 s ticker so still ghosts fade out (5 s) without a paint loop. */
-const ghostNow = ref(Date.now())
-let ghostTicker: ReturnType<typeof setInterval> | null = null
+/** 1 s ticker so still ghosts fade out (5 s) without a paint loop — armed ONLY
+ *  while at least one peer ghost cursor is visible and the tab is visible. */
+const ghostClockEnabled = ref(false)
+const ghostNow = useVisibleClock(1000, ghostClockEnabled)
 /** Other sessions' pointers mapped through the same letterbox math as
  *  the OS cursor. Ghost coords are NORMALIZED 0..1 of the source frame
  *  (`cursor:peer`), so source pixels = (x·srcW, y·srcH). */
@@ -5193,6 +5195,13 @@ const ghostCursors = computed(() => {
       top: m.offsetY + g.y * srcH * m.sy,
     }))
 })
+watch(
+  () => ghostCursors.value.length > 0,
+  (active) => {
+    ghostClockEnabled.value = active
+  },
+  { immediate: true },
+)
 
 // Paint the current cursor shape onto the canvas every time the
 // shape or pos changes. drawImage is cheap (O(cursor pixels), ≤32×32
@@ -5840,8 +5849,6 @@ onMounted(() => {
   agentStatusTimer = setInterval(() => void refreshAgentStatus(), AGENT_STATUS_POLL_MS)
   // FR-52 P4e — the login on `/connect` WAS the gesture: start at once.
   if (isExternal) startSession()
-  // P6 — ghost-cursor staleness ticker (cheap; drives the 5 s fade).
-  ghostTicker = setInterval(() => { ghostNow.value = Date.now() }, 1000)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   // Drawer-scope Ctrl+V / Ctrl+C handlers attached at window-level
   // (not on the drawer element) so they fire regardless of which
@@ -5855,10 +5862,6 @@ onBeforeUnmount(() => {
   if (agentStatusTimer !== null) {
     clearInterval(agentStatusTimer)
     agentStatusTimer = null
-  }
-  if (ghostTicker !== null) {
-    clearInterval(ghostTicker)
-    ghostTicker = null
   }
   if (detachInput) detachInput()
   stopFitResizeObserver()

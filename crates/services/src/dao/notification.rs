@@ -1,20 +1,64 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, doc, oid::ObjectId};
-use meshharbor_db::models::{Notification, NotificationSource, NotificationType};
-use mongodb::Database;
+use meshharbor_db::{
+    Database,
+    models::{Notification, NotificationSource, NotificationType},
+    sqlx::{self, Row, postgres::PgRow},
+};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{
+    DaoError, DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err,
+};
 
+const NOTIFICATION_COLUMNS: &str =
+    "id, tenant_id, user_id, notification_type, title, body, link, source, is_read, read_at, created_at";
+
+fn notification_type_to_str(kind: &NotificationType) -> DaoResult<String> {
+    let val = serde_json::to_value(kind)?;
+    Ok(val.as_str().unwrap_or("other").to_string())
+}
+
+fn row_to_notification(row: &PgRow) -> DaoResult<Notification> {
+    let raw_type: String = row.try_get("notification_type").map_err(map_pg_err)?;
+    let notification_type: NotificationType =
+        serde_json::from_value(serde_json::Value::String(raw_type))?;
+    let source_val: serde_json::Value = row.try_get("source").map_err(map_pg_err)?;
+
+    Ok(Notification {
+        id: Some(row.try_get("id").map_err(map_pg_err)?),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        notification_type,
+        title: row.try_get("title").map_err(map_pg_err)?,
+        body: row.try_get("body").map_err(map_pg_err)?,
+        link: row.try_get("link").map_err(map_pg_err)?,
+        source: PgDaoHelpers::from_jsonb(source_val)?,
+        is_read: row.try_get("is_read").map_err(map_pg_err)?,
+        read_at: row.try_get("read_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+    })
+}
+
+#[derive(Clone)]
 pub struct NotificationDao {
-    pub base: BaseDao<Notification>,
+    db: Database,
 }
 
 impl NotificationDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, Notification::COLLECTION),
-        }
+        Self { db: db.clone() }
+    }
+
+    pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<Notification> {
+        let sql = format!("SELECT {NOTIFICATION_COLUMNS} FROM notifications WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_notification(&row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -28,21 +72,31 @@ impl NotificationDao {
         link: Option<String>,
         source: NotificationSource,
     ) -> DaoResult<Notification> {
-        let notification = Notification {
-            id: None,
-            tenant_id,
-            user_id,
-            notification_type,
-            title,
-            body,
-            link,
-            source,
-            is_read: false,
-            read_at: None,
-            created_at: DateTime::now(),
-        };
-        let id = self.base.insert_one(&notification).await?;
-        self.base.find_by_id(id).await
+        let id = ObjectId::new();
+        let now = now_ms_truncated();
+        let type_str = notification_type_to_str(&notification_type)?;
+        let source_json = PgDaoHelpers::to_jsonb(&source)?;
+
+        let sql = format!(
+            "INSERT INTO notifications ({NOTIFICATION_COLUMNS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, NULL, $9) \
+             RETURNING {NOTIFICATION_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(type_str)
+            .bind(&title)
+            .bind(&body)
+            .bind(link.as_deref())
+            .bind(source_json)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        row_to_notification(&row)
     }
 
     pub async fn find_for_user(
@@ -50,13 +104,45 @@ impl NotificationDao {
         user_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<Notification>> {
-        self.base
-            .find_paginated(
-                doc! { "user_id": user_id },
-                Some(doc! { "created_at": -1 }),
-                params,
-            )
+        let per_page = params.clamped_per_page();
+
+        let total_row = sqlx::query("SELECT COUNT(*)::BIGINT AS total FROM notifications WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        let total = total_row
+            .try_get::<i64, _>("total")
+            .map_err(map_pg_err)?
+            .max(0) as u64;
+
+        let list_sql = format!(
+            "SELECT {NOTIFICATION_COLUMNS} \
+             FROM notifications \
+             WHERE user_id = $1 \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $2 OFFSET $3"
+        );
+        let rows = sqlx::query(&list_sql)
+            .bind(user_id)
+            .bind(params.limit())
+            .bind(params.offset())
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        let items = rows
+            .iter()
+            .map(row_to_notification)
+            .collect::<DaoResult<Vec<_>>>()?;
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: params.clamped_page(),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total, per_page),
+        })
     }
 
     pub async fn find_unread_for_user(
@@ -64,42 +150,90 @@ impl NotificationDao {
         user_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<Notification>> {
-        self.base
-            .find_paginated(
-                doc! { "user_id": user_id, "is_read": false },
-                Some(doc! { "created_at": -1 }),
-                params,
-            )
+        let per_page = params.clamped_per_page();
+
+        let total_row = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS total FROM notifications WHERE user_id = $1 AND NOT is_read",
+        )
+        .bind(user_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let total = total_row
+            .try_get::<i64, _>("total")
+            .map_err(map_pg_err)?
+            .max(0) as u64;
+
+        let list_sql = format!(
+            "SELECT {NOTIFICATION_COLUMNS} \
+             FROM notifications \
+             WHERE user_id = $1 AND NOT is_read \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $2 OFFSET $3"
+        );
+        let rows = sqlx::query(&list_sql)
+            .bind(user_id)
+            .bind(params.limit())
+            .bind(params.offset())
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+
+        let items = rows
+            .iter()
+            .map(row_to_notification)
+            .collect::<DaoResult<Vec<_>>>()?;
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: params.clamped_page(),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total, per_page),
+        })
     }
 
     pub async fn unread_count(&self, user_id: ObjectId) -> DaoResult<u64> {
-        self.base
-            .collection()
-            .count_documents(doc! { "user_id": user_id, "is_read": false })
-            .await
-            .map_err(Into::into)
+        let row = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS total FROM notifications WHERE user_id = $1 AND NOT is_read",
+        )
+        .bind(user_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(row
+            .try_get::<i64, _>("total")
+            .map_err(map_pg_err)?
+            .max(0) as u64)
     }
 
     pub async fn mark_read(&self, notification_id: ObjectId, user_id: ObjectId) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                doc! { "_id": notification_id, "user_id": user_id },
-                doc! { "$set": { "is_read": true, "read_at": DateTime::now() } },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE notifications SET is_read = TRUE, read_at = $1 \
+             WHERE id = $2 AND user_id = $3",
+        )
+        .bind(now)
+        .bind(notification_id)
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn mark_all_read(&self, user_id: ObjectId) -> DaoResult<u64> {
-        let result = self
-            .base
-            .collection()
-            .update_many(
-                doc! { "user_id": user_id, "is_read": false },
-                doc! { "$set": { "is_read": true, "read_at": DateTime::now() } },
-            )
-            .await?;
-        Ok(result.modified_count)
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE notifications SET is_read = TRUE, read_at = $1 \
+             WHERE user_id = $2 AND NOT is_read",
+        )
+        .bind(now)
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected())
     }
 
     /// P4 — one aggregation feeding `/api/user/unread-summary`: the user's
@@ -107,29 +241,37 @@ impl NotificationDao {
     /// sub-counts split out (the discriminants are the snake_case serde
     /// names of [`NotificationType`]).
     pub async fn unread_by_tenant(&self, user_id: ObjectId) -> DaoResult<Vec<TenantUnread>> {
-        use futures::TryStreamExt;
+        let rows = sqlx::query(
+            "SELECT tenant_id, \
+                    COUNT(*)::BIGINT AS total, \
+                    COUNT(*) FILTER (WHERE notification_type = 'mention')::BIGINT AS mentions, \
+                    COUNT(*) FILTER (WHERE notification_type = 'consent_request')::BIGINT AS consents \
+             FROM notifications \
+             WHERE user_id = $1 AND NOT is_read \
+             GROUP BY tenant_id",
+        )
+        .bind(user_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
 
-        let pipeline = vec![
-            doc! { "$match": { "user_id": user_id, "is_read": false } },
-            doc! { "$group": {
-                "_id": "$tenant_id",
-                "total": { "$sum": 1 },
-                "mentions": { "$sum": { "$cond": [ { "$eq": ["$notification_type", "mention"] }, 1, 0 ] } },
-                "consents": { "$sum": { "$cond": [ { "$eq": ["$notification_type", "consent_request"] }, 1, 0 ] } },
-            }},
-        ];
-
-        let mut cursor = self.base.collection().aggregate(pipeline).await?;
-        let mut results = Vec::new();
-        while let Some(d) = cursor.try_next().await? {
-            if let Ok(tenant_id) = d.get_object_id("_id") {
-                results.push(TenantUnread {
-                    tenant_id,
-                    total: d.get_i32("total").unwrap_or(0).max(0) as u64,
-                    mentions: d.get_i32("mentions").unwrap_or(0).max(0) as u64,
-                    consents: d.get_i32("consents").unwrap_or(0).max(0) as u64,
-                });
-            }
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            results.push(TenantUnread {
+                tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+                total: row
+                    .try_get::<i64, _>("total")
+                    .map_err(map_pg_err)?
+                    .max(0) as u64,
+                mentions: row
+                    .try_get::<i64, _>("mentions")
+                    .map_err(map_pg_err)?
+                    .max(0) as u64,
+                consents: row
+                    .try_get::<i64, _>("consents")
+                    .map_err(map_pg_err)?
+                    .max(0) as u64,
+            });
         }
         Ok(results)
     }

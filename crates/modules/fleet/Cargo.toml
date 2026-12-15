@@ -14,7 +14,7 @@ path = "src/lib.rs"
 # `network` depend on THIS crate (the Hub, the agent row, presence); it depends
 # on `meshharbor-core` and the crates below it, never on the api crate. The Hub
 # came here from `meshharbor-remote-control`, which is wire-only for the
-# server now (its `server` feature keeps just the Mongo audit sink).
+# server now (its `server` feature keeps just the PostgreSQL audit sink).
 [features]
 # Read-only synthetic-fixture observations; never enabled by production dependencies.
 test-fixtures = ["meshharbor-remote-control/test-fixtures"]
@@ -23,6 +23,7 @@ test-fixtures = ["meshharbor-remote-control/test-fixtures"]
 meshharbor-core = { path = "../../core" }
 meshharbor-config = { path = "../../config" }
 meshharbor-db = { path = "../../db" }
+meshharbor-id = { workspace = true, features = ["sqlx"] }
 meshharbor-services = { path = "../../services" }
 meshharbor-remote-control = { path = "../../remote_control" }
 
@@ -30,7 +31,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
-bson.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
 futures.workspace = true
@@ -38,12 +38,12 @@ hex.workspace = true
 hmac.workspace = true
 # Static-endpoint / subnet validation in the agent routes (not a workspace dep).
 ipnet = "2"
-mongodb.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url = "2"
@@ -53,8 +53,7 @@ uuid.workspace = true
 # Source-only architecture guard; no production dependency or parser runtime.
 syn = { version = "=2.0.117", features = ["full", "visit"] }
 meshharbor-remote-control = { path = "../../remote_control", features = ["test-fixtures"] }
-# The Hub's unit tests build their audit sink on a `mongodb::Client` (the
-# wire crate carried the driver behind its `server` feature; only the tests
-# here name it directly) and drive the negotiating-timeout reaper on a paused
-# clock (`#[tokio::test(start_paused = true)]` needs `test-util`).
+# The Hub's unit tests use an in-memory audit sink channel and drive the
+# negotiating-timeout reaper on a paused clock (`#[tokio::test(start_paused = true)]`
+# needs `test-util`).
 tokio = { workspace = true, features = ["test-util"] }

@@ -84,6 +84,7 @@ import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
+import { useVisibleClock } from '@/composables/useVisibleClock'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import { sharedRemotePermissions, shareLive, shareRecordState, shareLifetime, sharePermanent, SHARE_UNITS, type DeviceShare, type ShareUnit } from '@/utils/deviceShare'
@@ -92,10 +93,10 @@ const auth = useAuthStore(), route = useRoute(), { t, te, locale } = useI18n()
 function fmtTs(ms: number) { return new Date(ms).toLocaleString(String(locale.value)) }
 function deviceStatusLabel(status: string) { const key = `mh.shares.deviceStatus.${status}`; return te(key) ? t(key) : status }
 const nativeDesktop = computed(() => route.query.desktop === '1')
-const now = ref(Date.now()), recordClock = setInterval(() => { now.value = Date.now() }, 1000)
 function sharedRemoteUrl(share: DeviceShare) { return `${appOrigin(window.location.origin).replace(/\/$/, '')}/device-shares/${encodeURIComponent(share.id)}/remote` }
 const direction = ref<'received' | 'sent'>(route.query.direction === 'sent' ? 'sent' : 'received'), page = ref(1), total = ref(0)
 const items = ref<DeviceShare[]>([]), loading = ref(false), saving = ref(false), error = ref('')
+const now = useVisibleClock(1000, () => items.value.length > 0)
 const deviceId = ref(''), recipientId = ref(''), amount = ref(1), unit = ref<ShareUnit>('days'), desktopView = ref(true), desktopControl = ref(false), files = ref(false), ssh = ref(false), sshAccount = ref('')
 // A recipient's file transfers never run as root/SYSTEM: on a Linux/macOS device they run as a
 // chosen account, exactly as SSH does; a Windows device runs them as its own (per-user) user.
@@ -228,5 +229,5 @@ watch(page, () => { void load() })
 watch([needsAccount, deviceId], () => { void loadAccounts() })
 watch(() => auth.user?.id, () => { clearIdentity(); owned.value = []; void load(); void loadOwned(); preselect() }, { immediate: true })
 watch(() => route.query.share_device, () => preselect())
-onBeforeUnmount(() => { alive = false; clearInterval(recordClock); clearIdentity() })
+onBeforeUnmount(() => { alive = false; clearIdentity() })
 </script>

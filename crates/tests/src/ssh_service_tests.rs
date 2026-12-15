@@ -20,7 +20,7 @@
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use futures::{SinkExt, StreamExt};
 use meshharbor_remote_control::models::NodeRef;
 use meshharbor_services::dao::overlay_network::OverlayNetworkDao;
@@ -787,16 +787,17 @@ async fn a_sessions_grant_is_claimed_only_by_a_service_that_holds_one_command() 
 
     // The record holds what the service said of one command.
     let held = || async {
-        let row = app
-            .db
-            .collection::<bson::Document>("agents")
-            .find_one(bson::doc! { "_id": aid })
-            .await
-            .unwrap()
-            .expect("the device's row");
-        row.get_document("ssh_service")
+        let ssh_service: Option<Value> =
+            sqlx::query_scalar("SELECT ssh_service FROM agents WHERE id = $1")
+                .bind(aid)
+                .fetch_optional(app.db.pool())
+                .await
+                .unwrap()
+                .expect("the device's row");
+        ssh_service
             .expect("an endpoint")
-            .get_bool("one_command")
+            .get("one_command")
+            .and_then(Value::as_bool)
             .unwrap_or(false)
     };
     assert!(!held().await, "published without the word");
@@ -809,8 +810,8 @@ async fn a_sessions_grant_is_claimed_only_by_a_service_that_holds_one_command() 
     assert_eq!(republished.status(), 200);
     assert!(held().await, "published with it");
 
-    let now = bson::DateTime::now();
-    let at = |secs: i64| bson::DateTime::from_millis(now.timestamp_millis() + secs * 1000);
+    let now = now_ms_truncated();
+    let at = |secs: i64| from_millis(now.timestamp_millis() + secs * 1000);
     let row = |grant_id: &str, one_command: bool| SshPending {
         id: None,
         grant_id: grant_id.to_string(),

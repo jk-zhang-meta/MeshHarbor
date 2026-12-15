@@ -39,6 +39,8 @@ export const BACKBONE_DEVICES_SOURCE_ID = 'mh-backbone-devices'
 export const BACKBONE_MGMT_PATHS_SOURCE_ID = 'mh-backbone-mgmt-paths'
 export const BACKBONE_LINKS_SOURCE_ID = 'mh-backbone-links'
 export const BACKBONE_ARROWS_SOURCE_ID = 'mh-backbone-arrows'
+export const HOVER_LINKS_SOURCE_ID = 'mh-hover-links'
+export const HOVER_BADGES_SOURCE_ID = 'mh-hover-badges'
 
 export const SURFACE_LINK_LAYER_IDS = [
   'mh-links-rest',
@@ -196,6 +198,14 @@ export function buildGlobeStyle(
         data: EMPTY_FC,
       },
       [BACKBONE_ARROWS_SOURCE_ID]: {
+        type: 'geojson',
+        data: EMPTY_FC,
+      },
+      [HOVER_LINKS_SOURCE_ID]: {
+        type: 'geojson',
+        data: EMPTY_FC,
+      },
+      [HOVER_BADGES_SOURCE_ID]: {
         type: 'geojson',
         data: EMPTY_FC,
       },
@@ -564,6 +574,71 @@ export function buildGlobeStyle(
           'icon-opacity': ['get', 'opacity'],
         },
       },
+      // Lightweight dedicated hover-highlight link overlay (avoids rebuilding all 6 main GeoJSON sources on pointer hover)
+      {
+        id: 'mh-hover-link-solid',
+        type: 'line',
+        source: HOVER_LINKS_SOURCE_ID,
+        filter: ['==', ['get', 'hoverPattern'], 'solid'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['case', ['==', ['get', 'hoverKind'], 'backbone'], t.labelPrimary, buildRestLinkColorExpr(t)],
+          'line-width': ['get', 'width'],
+          'line-opacity': 1,
+        },
+      },
+      {
+        id: 'mh-hover-link-tunnel',
+        type: 'line',
+        source: HOVER_LINKS_SOURCE_ID,
+        filter: ['==', ['get', 'hoverPattern'], 'tunnel'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': t.tunnel,
+          'line-width': 0.9,
+          'line-gap-width': 1.8,
+          'line-opacity': 1,
+        },
+      },
+      {
+        id: 'mh-hover-link-relay',
+        type: 'line',
+        source: HOVER_LINKS_SOURCE_ID,
+        filter: ['==', ['get', 'hoverPattern'], 'relay'],
+        layout: { 'line-cap': 'butt', 'line-join': 'round' },
+        paint: {
+          'line-color': t.relay,
+          'line-width': ['get', 'width'],
+          'line-opacity': 1,
+          'line-dasharray': [4, 3],
+        },
+      },
+      {
+        id: 'mh-hover-link-derp',
+        type: 'line',
+        source: HOVER_LINKS_SOURCE_ID,
+        filter: ['==', ['get', 'hoverPattern'], 'derp'],
+        layout: { 'line-cap': 'butt', 'line-join': 'round' },
+        paint: {
+          'line-color': ['case', ['==', ['get', 'hoverKind'], 'backbone'], t.offline, t.derp],
+          'line-width': ['get', 'width'],
+          'line-opacity': 1,
+          'line-dasharray': [2, 2],
+        },
+      },
+      {
+        id: 'mh-hover-link-dotted',
+        type: 'line',
+        source: HOVER_LINKS_SOURCE_ID,
+        filter: ['==', ['get', 'hoverPattern'], 'dotted'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['case', ['==', ['get', 'stalled'], true], t.stalled, t.blocked],
+          'line-width': ['get', 'width'],
+          'line-opacity': 1,
+          'line-dasharray': [0, 2],
+        },
+      },
       // Basemap labels — rendered BELOW `mh-label-blockers` and `mh-marker-labels-*` so
       // MapLibre's reverse-order collision engine gives cluster/device labels 100% priority (Fix #2).
       // District/county names (z9-11+): lowest priority basemap symbol layer
@@ -663,6 +738,25 @@ export function buildGlobeStyle(
         paint: {
           'text-color': buildLinkBadgeColorExpr(t),
           'text-opacity': ['match', ['get', 'colorKind'], 'mixed', 0.65, 1],
+          'text-halo-color': t.labelHalo,
+          'text-halo-width': 1.5,
+        },
+      },
+      {
+        id: 'mh-hover-badges',
+        type: 'symbol',
+        source: HOVER_BADGES_SOURCE_ID,
+        layout: {
+          'text-field': ['get', 'badge'],
+          'text-font': MAPLIBRE_LOCAL_TEXT_FONT,
+          'text-size': ['match', ['get', 'colorKind'], 'mixed', 8, 10],
+          'text-padding': 4,
+          'text-allow-overlap': true,
+          'text-ignore-placement': true,
+        },
+        paint: {
+          'text-color': buildLinkBadgeColorExpr(t),
+          'text-opacity': 1,
           'text-halo-color': t.labelHalo,
           'text-halo-width': 1.5,
         },
@@ -863,6 +957,36 @@ export function applyThemeToMap(map: MapLibreMap, theme: GlobeThemeMode): void {
   if (map.getLayer('mh-backbone-links-stalled')) {
     map.setPaintProperty('mh-backbone-links-stalled', 'line-color', t.stalled)
   }
+  if (map.getLayer('mh-hover-link-solid')) {
+    map.setPaintProperty('mh-hover-link-solid', 'line-color', [
+      'case',
+      ['==', ['get', 'hoverKind'], 'backbone'],
+      t.labelPrimary,
+      buildRestLinkColorExpr(t),
+    ])
+  }
+  if (map.getLayer('mh-hover-link-tunnel')) {
+    map.setPaintProperty('mh-hover-link-tunnel', 'line-color', t.tunnel)
+  }
+  if (map.getLayer('mh-hover-link-relay')) {
+    map.setPaintProperty('mh-hover-link-relay', 'line-color', t.relay)
+  }
+  if (map.getLayer('mh-hover-link-derp')) {
+    map.setPaintProperty('mh-hover-link-derp', 'line-color', [
+      'case',
+      ['==', ['get', 'hoverKind'], 'backbone'],
+      t.offline,
+      t.derp,
+    ])
+  }
+  if (map.getLayer('mh-hover-link-dotted')) {
+    map.setPaintProperty('mh-hover-link-dotted', 'line-color', [
+      'case',
+      ['==', ['get', 'stalled'], true],
+      t.stalled,
+      t.blocked,
+    ])
+  }
 
   if (map.getLayer('label-admin2')) {
     map.setPaintProperty('label-admin2', 'text-color', t.labelMuted)
@@ -877,6 +1001,10 @@ export function applyThemeToMap(map: MapLibreMap, theme: GlobeThemeMode): void {
 
   map.setPaintProperty('mh-link-badges', 'text-color', buildLinkBadgeColorExpr(t))
   map.setPaintProperty('mh-link-badges', 'text-halo-color', t.labelHalo)
+  if (map.getLayer('mh-hover-badges')) {
+    map.setPaintProperty('mh-hover-badges', 'text-color', buildLinkBadgeColorExpr(t))
+    map.setPaintProperty('mh-hover-badges', 'text-halo-color', t.labelHalo)
+  }
 
   for (const id of MARKER_LABEL_LAYER_IDS) {
     if (map.getLayer(id)) {

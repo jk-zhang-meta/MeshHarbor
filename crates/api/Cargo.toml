@@ -29,6 +29,7 @@ network = ["dep:meshharbor-mod-network", "fleet"]
 [dependencies]
 meshharbor-config = { path = "../config" }
 meshharbor-db = { path = "../db" }
+meshharbor-id = { workspace = true, features = ["sqlx"] }
 meshharbor-services = { path = "../services" }
 meshharbor-remote-control = { path = "../remote_control" }
 meshharbor-core = { path = "../core" }
@@ -43,8 +44,7 @@ tower-http.workspace = true
 tower_governor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-mongodb.workspace = true
-bson.workspace = true
+sqlx = { workspace = true }
 chrono.workspace = true
 uuid.workspace = true
 tracing.workspace = true
@@ -56,6 +56,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 jsonwebtoken.workspace = true
 dashmap.workspace = true
+redis.workspace = true
 rand.workspace = true
 futures.workspace = true
 validator.workspace = true

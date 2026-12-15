@@ -2,33 +2,27 @@
 // Copyright (C) 2026 G ROX EOOD
 //! Serde helpers to pin ObjectId fields on the `rc:*` wire format to raw
 //! 24-character hex strings — matching the REST responses and what the
-//! browser/agent code can reasonably produce.
+//! browser/agent code produces.
 //!
-//! Why this exists: `bson::oid::ObjectId` has a `Serialize` impl that, when
-//! asked for human-readable output (serde_json), emits bson-extended JSON
-//! `{"$oid":"<hex>"}`. That's correct for bson tooling but awkward for a
-//! plain WS protocol where every other id is a hex string. The default
-//! `Deserialize` already accepts both forms, so we only need to override
-//! serialization.
-//!
-//! These helpers are ONLY for the wire protocol types (`signaling::*`).
-//! Do not apply them to Mongo-backed model types — MongoDB relies on native
-//! ObjectId encoding for indexes.
+//! [`meshharbor_id::ObjectId`] now serializes directly as a 24-character
+//! lowercase hex string and deserializes both `"<hex>"` and legacy Extended
+//! JSON `{"$oid":"<hex>"}`. These helper modules are kept as thin
+//! pass-throughs so every existing `#[serde(with = "...")]` annotation and
+//! downstream caller keeps working unchanged.
 
-use bson::oid::ObjectId;
-use serde::{Deserialize, Deserializer, Serializer};
+use meshharbor_id::ObjectId;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub mod oid_hex {
     use super::*;
 
     pub fn serialize<S: Serializer>(oid: &ObjectId, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&oid.to_hex())
+        oid.serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectId, D::Error> {
         // Delegates to ObjectId's own impl, which accepts both `"hex"` and
-        // `{"$oid":"hex"}`. We only care about pinning the serialize side;
-        // inbound parsing stays lenient.
+        // `{"$oid":"hex"}`. Inbound parsing stays lenient.
         ObjectId::deserialize(d)
     }
 }
@@ -37,10 +31,7 @@ pub mod option_oid_hex {
     use super::*;
 
     pub fn serialize<S: Serializer>(oid: &Option<ObjectId>, s: S) -> Result<S::Ok, S::Error> {
-        match oid {
-            Some(o) => s.serialize_str(&o.to_hex()),
-            None => s.serialize_none(),
-        }
+        oid.serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ObjectId>, D::Error> {
@@ -50,14 +41,9 @@ pub mod option_oid_hex {
 
 pub mod vec_oid_hex {
     use super::*;
-    use serde::ser::SerializeSeq;
 
     pub fn serialize<S: Serializer>(oids: &[ObjectId], s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(oids.len()))?;
-        for oid in oids {
-            seq.serialize_element(&oid.to_hex())?;
-        }
-        seq.end()
+        oids.serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ObjectId>, D::Error> {

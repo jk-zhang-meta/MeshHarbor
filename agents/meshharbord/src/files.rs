@@ -714,12 +714,12 @@ struct X14CommittedReceipt {
 }
 
 static X14_COMMITTED_RECEIPTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(bson::oid::ObjectId, String), X14CommittedReceipt>>,
+    std::sync::Mutex<std::collections::HashMap<(meshharbor_id::ObjectId, String), X14CommittedReceipt>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[allow(clippy::too_many_arguments)]
 fn record_x14_committed_receipt(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: String,
     path: PathBuf,
     bytes: u64,
@@ -760,7 +760,7 @@ fn record_x14_committed_receipt(
 /// committed transfer (preventing an old receipt from falsely completing a
 /// different upload that reused a transfer ID).
 pub fn lookup_x14_committed_receipt_matching(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: &str,
     expected_size: u64,
     expected_sha256: &str,
@@ -792,7 +792,7 @@ pub fn lookup_x14_committed_receipt_matching(
 }
 
 pub fn lookup_x14_committed_receipt(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: &str,
 ) -> Option<(PathBuf, u64, String)> {
     let now = std::time::Instant::now();
@@ -2998,7 +2998,7 @@ impl FilesHandler {
 
     /// Fallback unshared org channel scoped to its session when no stable
     /// tenant/user principal was attached.
-    pub(crate) fn for_org_session(session_id: bson::oid::ObjectId) -> Self {
+    pub(crate) fn for_org_session(session_id: meshharbor_id::ObjectId) -> Self {
         Self {
             scope_tag: Some(format!("org:session:{}", session_id.to_hex())),
             ..Self::new()
@@ -3007,7 +3007,7 @@ impl FilesHandler {
 
     /// A channel whose every filesystem step runs as `who`, scoped to a specific
     /// authenticated share grant (`grant_id`).
-    pub(crate) fn acting_as_grant(who: FsAs, grant_id: bson::oid::ObjectId) -> Self {
+    pub(crate) fn acting_as_grant(who: FsAs, grant_id: meshharbor_id::ObjectId) -> Self {
         let base = owner_scope_for(Some(&who));
         Self {
             who: Some(who),
@@ -6975,7 +6975,7 @@ impl Drop for ChildUploadSession {
     }
 }
 
-type ChildUploadKey = (bson::oid::ObjectId, String);
+type ChildUploadKey = (meshharbor_id::ObjectId, String);
 
 static CHILD_UPLOAD_SESSIONS: std::sync::LazyLock<
     tokio::sync::Mutex<
@@ -6987,12 +6987,12 @@ static CHILD_UPLOAD_SESSIONS: std::sync::LazyLock<
 /// `CHILD_UPLOAD_SESSIONS` BEFORE admitting or inserting any new child upload so
 /// an already-dispatched `files:upload.begin` can never race `revoke_file_children`.
 static REVOKED_CHILD_UPLOAD_SESSIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<bson::oid::ObjectId, std::time::Instant>>,
+    std::sync::Mutex<std::collections::HashMap<meshharbor_id::ObjectId, std::time::Instant>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 const REVOKED_CHILD_UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-pub fn mark_session_child_uploads_revoked(session_id: bson::oid::ObjectId) {
+pub fn mark_session_child_uploads_revoked(session_id: meshharbor_id::ObjectId) {
     let now = std::time::Instant::now();
     let mut g = REVOKED_CHILD_UPLOAD_SESSIONS
         .lock()
@@ -7001,7 +7001,7 @@ pub fn mark_session_child_uploads_revoked(session_id: bson::oid::ObjectId) {
     g.insert(session_id, now);
 }
 
-fn is_session_child_uploads_revoked(session_id: bson::oid::ObjectId) -> bool {
+fn is_session_child_uploads_revoked(session_id: meshharbor_id::ObjectId) -> bool {
     let now = std::time::Instant::now();
     let mut g = REVOKED_CHILD_UPLOAD_SESSIONS
         .lock()
@@ -7053,7 +7053,7 @@ pub enum ChildUploadEofOutcome {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn begin_child_upload_stripe(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: String,
     stripe_id: String,
     stripe_index: u8,
@@ -7458,7 +7458,7 @@ pub async fn begin_child_upload_stripe(
 }
 
 pub async fn write_child_upload_chunk(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: &str,
     stripe_id: &str,
     data: &[u8],
@@ -7642,7 +7642,7 @@ pub async fn write_child_upload_chunk(
 }
 
 pub async fn finish_child_upload_stripe(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: &str,
     stripe_id: &str,
     reported_bytes: u64,
@@ -7995,7 +7995,7 @@ pub const CHILD_UPLOAD_STALE_TTL: std::time::Duration = std::time::Duration::fro
 /// child connection. Drains any in-flight positioned writes on the retired
 /// stripe before returning so a replacement stripe can never race old I/O.
 pub async fn drop_child_upload_stripe(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: &str,
     stripe_id: Option<&str>,
 ) -> bool {
@@ -8086,7 +8086,7 @@ pub async fn sweep_stale_child_uploads(ttl: std::time::Duration) -> u32 {
 /// Immediately abort a single child upload transfer, signalling any pending
 /// publication to abort, draining in-flight I/O or commit, deleting its
 /// temporary `.part` file under `who`, and releasing its target-path lock.
-pub async fn abort_child_upload(session_id: bson::oid::ObjectId, transfer_id: &str) -> bool {
+pub async fn abort_child_upload(session_id: meshharbor_id::ObjectId, transfer_id: &str) -> bool {
     let key = (session_id, transfer_id.to_string());
     // Keep `key` in `CHILD_UPLOAD_SESSIONS` UNTIL AFTER `io_rwlock.write()`
     // drains any in-flight positioned write or publication, so a concurrent
@@ -8120,7 +8120,7 @@ pub async fn abort_child_upload(session_id: bson::oid::ObjectId, transfer_id: &s
 /// `rc:file.child.revoke` and parent session close), draining in-flight I/O
 /// and pending publication and deleting all temporary `.part` files under
 /// their staged identity before returning.
-pub async fn abort_session_child_uploads(session_id: bson::oid::ObjectId) -> u32 {
+pub async fn abort_session_child_uploads(session_id: meshharbor_id::ObjectId) -> u32 {
     // Snapshot entries WITHOUT removing them yet so a concurrent `close()` or
     // `revoke_file_children()` caller can NEVER observe an empty map while a
     // publication is still draining under `io_rwlock`!
@@ -10627,7 +10627,7 @@ mod x14_child_upload_tests {
         set_test_available_disk_bytes_override(None);
         let dir = test_upload_tempdir();
         let dest_str = dir.path().to_str().unwrap().to_string();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
 
         // Create 400 KiB payload across 4 stripes (100 KiB each), written in reverse stripe order.
         let total_size = 400 * 1024usize;
@@ -10773,7 +10773,7 @@ mod x14_child_upload_tests {
         set_test_available_disk_bytes_override(None);
         let dir = test_upload_tempdir();
         let dest_str = dir.path().to_str().unwrap().to_string();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
 
         // 1. SHA-256 mismatch -> error + temp `.part` deleted + no final file.
         let data = b"tampered-bytes-on-wire";
@@ -10838,7 +10838,7 @@ mod x14_child_upload_tests {
         );
 
         let dup_err = begin_child_upload_stripe(
-            bson::oid::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
             "tx-active-2".into(),
             "tx-active-2-s0".into(),
             0,
@@ -10904,7 +10904,7 @@ mod x14_child_upload_tests {
         let _lock = FILES_DIR_TEST_LOCK.lock().await;
         let dir = test_upload_tempdir();
         let dest_str = dir.path().to_str().unwrap().to_string();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let valid_sha = sha256_hex(b"hello");
 
         // 1. Disk space check: simulate only 1024 bytes free, attempt 4096-byte upload.
@@ -11046,7 +11046,7 @@ mod x14_child_upload_tests {
         set_test_available_disk_bytes_override(None);
         let dir = test_upload_tempdir();
         let dest_str = dir.path().to_str().unwrap().to_string();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
 
         // Reject stripe_count = 9 (> MAX_UPLOAD_CHILD_STRIPES = 8) and stripe_index = 8 when stripe_count = 8.
         let valid_sha = sha256_hex(b"hello-world");
@@ -11300,7 +11300,7 @@ mod x14_child_upload_tests {
         set_test_available_disk_bytes_override(None);
         let dir = test_upload_tempdir();
         let dest_str = dir.path().to_str().unwrap().to_string();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
 
         let stripe_len = 64 * 1024usize;
         let payload: Vec<u8> = (0..(stripe_len * 2))
@@ -11603,8 +11603,8 @@ mod x14_child_upload_tests {
             "grant-iso-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
-        let grant_a = FilesHandler::acting_as_grant(FsAs::Daemon, bson::oid::ObjectId::new());
-        let grant_b = FilesHandler::acting_as_grant(FsAs::Daemon, bson::oid::ObjectId::new());
+        let grant_a = FilesHandler::acting_as_grant(FsAs::Daemon, meshharbor_id::ObjectId::new());
+        let grant_b = FilesHandler::acting_as_grant(FsAs::Daemon, meshharbor_id::ObjectId::new());
 
         grant_a
             .begin(id.clone(), "a.bin".into(), 8, None, Some(&dest))
@@ -11725,7 +11725,7 @@ mod x14_child_upload_tests {
         );
 
         // X14 committed receipt must require matching size/sha256/name/rel_path/dest_path.
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let sha = "a".repeat(64);
         record_x14_committed_receipt(
             sid,
@@ -11787,7 +11787,7 @@ mod x14_child_upload_tests {
             "r3-meta-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
-        let grant_a = FilesHandler::acting_as_grant(FsAs::Daemon, bson::oid::ObjectId::new());
+        let grant_a = FilesHandler::acting_as_grant(FsAs::Daemon, meshharbor_id::ObjectId::new());
         grant_a
             .begin(id.clone(), "orig.bin".into(), 16, None, Some(&dest))
             .await
@@ -11841,7 +11841,7 @@ mod x14_child_upload_tests {
             "unexpected error: {err}"
         );
 
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let sha = "a".repeat(64);
         let x14_err = begin_child_upload_stripe(
             sid,
@@ -11938,7 +11938,7 @@ mod x14_child_upload_tests {
         set_remote_browse_enabled(true);
         let dir = test_upload_tempdir();
         let dest = dir.path().to_string_lossy().to_string();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         mark_session_child_uploads_revoked(sid);
 
         let err = begin_child_upload_stripe(

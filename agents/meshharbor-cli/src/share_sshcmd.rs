@@ -28,7 +28,7 @@ pub async fn run(
     session_secs: u64,
     args: &[String],
 ) -> Result<i32> {
-    let share = bson::oid::ObjectId::parse_str(share).context("share must be an exact grant ID")?;
+    let share = meshharbor_id::ObjectId::parse_str(share).context("share must be an exact grant ID")?;
     let bytes = std::fs::metadata(&token_file)
         .context("access-token file metadata")?
         .len();
@@ -66,7 +66,7 @@ pub(crate) async fn run_with_session_key(
     session_secs: u64,
     args: &[String],
 ) -> Result<i32> {
-    let share = bson::oid::ObjectId::parse_str(share).context("share must be an exact grant ID")?;
+    let share = meshharbor_id::ObjectId::parse_str(share).context("share must be an exact grant ID")?;
     let server = crate::native_auth::legacy_server_base(server)?;
     let http = crate::native_auth::http_client(&server)?;
     let r = http
@@ -85,7 +85,7 @@ pub(crate) async fn run_with_session_key(
         );
     }
     let device: Device = crate::native_auth::bounded_json(r).await?;
-    let agent = bson::oid::ObjectId::parse_str(&device.id)
+    let agent = meshharbor_id::ObjectId::parse_str(&device.id)
         .context("server returned an invalid device ID")?;
     let host =
         ssh_key::PublicKey::from_openssh(&device.host_pubkey).context("device SSH host key")?;

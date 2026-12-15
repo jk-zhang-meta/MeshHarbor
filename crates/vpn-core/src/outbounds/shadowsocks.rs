@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit};
 use aes_gcm::aes::cipher::{BlockDecrypt, BlockEncrypt, generic_array::GenericArray};
 use aes_gcm::aes::{Aes128, Aes256};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
@@ -140,6 +140,133 @@ pub(crate) fn unix_timestamp_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Pre-expanded per-connection Shadowsocks AEAD cipher (avoids re-expanding AES-GCM
+/// round keys / GHASH tables on every TCP chunk and encrypts/decrypts in place).
+pub(crate) enum ExpandedSsAead {
+    Aes128Gcm(Box<Aes128Gcm>),
+    Aes256Gcm(Box<Aes256Gcm>),
+    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+}
+
+impl ExpandedSsAead {
+    pub(crate) fn new(kind: SsCipherKind, key: &[u8]) -> Result<Self> {
+        match kind {
+            SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm2022 => {
+                let c = Aes128Gcm::new_from_slice(key)
+                    .map_err(|_| anyhow!("invalid AES-128-GCM key len"))?;
+                Ok(Self::Aes128Gcm(Box::new(c)))
+            }
+            SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm2022 => {
+                let c = Aes256Gcm::new_from_slice(key)
+                    .map_err(|_| anyhow!("invalid AES-256-GCM key len"))?;
+                Ok(Self::Aes256Gcm(Box::new(c)))
+            }
+            SsCipherKind::ChaCha20Poly1305 | SsCipherKind::Blake3ChaCha20Poly13052022 => {
+                let c = ChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|_| anyhow!("invalid ChaCha20-Poly1305 key len"))?;
+                Ok(Self::ChaCha20Poly1305(Box::new(c)))
+            }
+        }
+    }
+
+    pub(crate) fn encrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+    ) -> Result<[u8; AEAD_TAG_LEN]> {
+        let mut tag_out = [0u8; AEAD_TAG_LEN];
+        match self {
+            Self::Aes128Gcm(c) => {
+                let tag = c
+                    .encrypt_in_place_detached(Nonce::from_slice(nonce), b"", buf)
+                    .map_err(|_| anyhow!("AES-128-GCM encrypt failed"))?;
+                tag_out.copy_from_slice(tag.as_slice());
+            }
+            Self::Aes256Gcm(c) => {
+                let tag = c
+                    .encrypt_in_place_detached(Nonce::from_slice(nonce), b"", buf)
+                    .map_err(|_| anyhow!("AES-256-GCM encrypt failed"))?;
+                tag_out.copy_from_slice(tag.as_slice());
+            }
+            Self::ChaCha20Poly1305(c) => {
+                let tag = c
+                    .encrypt_in_place_detached(
+                        chacha20poly1305::Nonce::from_slice(nonce),
+                        b"",
+                        buf,
+                    )
+                    .map_err(|_| anyhow!("ChaCha20-Poly1305 encrypt failed"))?;
+                tag_out.copy_from_slice(tag.as_slice());
+            }
+        }
+        Ok(tag_out)
+    }
+
+    pub(crate) fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> Result<()> {
+        match self {
+            Self::Aes128Gcm(c) => c
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(nonce),
+                    b"",
+                    buf,
+                    aes_gcm::Tag::from_slice(tag),
+                )
+                .map_err(|_| anyhow!("AES-128-GCM decrypt authentication failed")),
+            Self::Aes256Gcm(c) => c
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(nonce),
+                    b"",
+                    buf,
+                    aes_gcm::Tag::from_slice(tag),
+                )
+                .map_err(|_| anyhow!("AES-256-GCM decrypt authentication failed")),
+            Self::ChaCha20Poly1305(c) => c
+                .decrypt_in_place_detached(
+                    chacha20poly1305::Nonce::from_slice(nonce),
+                    b"",
+                    buf,
+                    chacha20poly1305::Tag::from_slice(tag),
+                )
+                .map_err(|_| anyhow!("ChaCha20-Poly1305 decrypt authentication failed")),
+        }
+    }
+
+    /// Encrypt `plaintext` directly onto the end of `out` in place (zero intermediate Vecs!).
+    pub(crate) fn encrypt_append(
+        &self,
+        nonce: &[u8; 12],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        let tag = self.encrypt_in_place_detached(nonce, &mut out[start..])?;
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Decrypt `buf[..len_with_tag]` in place, returning the decrypted payload slice length.
+    pub(crate) fn decrypt_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        if buf.len() < AEAD_TAG_LEN {
+            bail!("AEAD ciphertext shorter than tag");
+        }
+        let plain_len = buf.len() - AEAD_TAG_LEN;
+        let mut tag = [0u8; AEAD_TAG_LEN];
+        tag.copy_from_slice(&buf[plain_len..]);
+        self.decrypt_in_place_detached(nonce, &mut buf[..plain_len], &tag)?;
+        Ok(plain_len)
+    }
 }
 
 pub(crate) fn aead_encrypt(
@@ -431,12 +558,13 @@ impl Outbound for ShadowsocksOutbound {
         tcp.write_all(&init_wire).await?;
         tcp.flush().await?;
 
+        let tx_aead = ExpandedSsAead::new(self.cipher, &tx_subkey)?;
         Ok(Box::new(SsTcpStream::new(
             tcp,
             self.cipher,
             self.master_key.clone(),
             req_salt,
-            tx_subkey,
+            tx_aead,
             tx_nonce,
         )))
     }
@@ -474,25 +602,10 @@ impl Outbound for ShadowsocksOutbound {
 }
 
 enum RxState {
-    ReadSalt { buf: Vec<u8>, pos: usize },
-    Read2022FixedResp {
-        subkey: Vec<u8>,
-        nonce: [u8; 12],
-        buf: Vec<u8>,
-        pos: usize,
-    },
-    ReadChunkLen {
-        subkey: Vec<u8>,
-        nonce: [u8; 12],
-        buf: [u8; 2 + AEAD_TAG_LEN],
-        pos: usize,
-    },
-    ReadChunkBody {
-        subkey: Vec<u8>,
-        nonce: [u8; 12],
-        buf: Vec<u8>,
-        pos: usize,
-    },
+    ReadSalt { pos: usize },
+    Read2022FixedResp { target_len: usize, pos: usize },
+    ReadChunkLen { pos: usize },
+    ReadChunkBody { target_len: usize, pos: usize },
 }
 
 struct SsTcpStream<S> {
@@ -500,10 +613,13 @@ struct SsTcpStream<S> {
     cipher: SsCipherKind,
     master_key: Vec<u8>,
     req_salt: Vec<u8>,
-    tx_subkey: Vec<u8>,
+    tx_aead: ExpandedSsAead,
     tx_nonce: [u8; 12],
     tx_pending: Vec<u8>,
     tx_pending_pos: usize,
+    rx_aead: Option<ExpandedSsAead>,
+    rx_nonce: [u8; 12],
+    rx_buf: Vec<u8>,
     rx_state: RxState,
     rx_plain: VecDeque<u8>,
 }
@@ -514,7 +630,7 @@ impl<S> SsTcpStream<S> {
         cipher: SsCipherKind,
         master_key: Vec<u8>,
         req_salt: Vec<u8>,
-        tx_subkey: Vec<u8>,
+        tx_aead: ExpandedSsAead,
         tx_nonce: [u8; 12],
     ) -> Self {
         let salt_len = cipher.salt_len();
@@ -523,14 +639,14 @@ impl<S> SsTcpStream<S> {
             cipher,
             master_key,
             req_salt,
-            tx_subkey,
+            tx_aead,
             tx_nonce,
             tx_pending: Vec::new(),
             tx_pending_pos: 0,
-            rx_state: RxState::ReadSalt {
-                buf: vec![0u8; salt_len],
-                pos: 0,
-            },
+            rx_aead: None,
+            rx_nonce: [0u8; 12],
+            rx_buf: vec![0u8; salt_len],
+            rx_state: RxState::ReadSalt { pos: 0 },
             rx_plain: VecDeque::new(),
         }
     }
@@ -553,9 +669,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsTcpStream<S> {
             }
 
             match &mut this.rx_state {
-                RxState::ReadSalt { buf, pos } => {
-                    while *pos < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                RxState::ReadSalt { pos } => {
+                    let target_len = this.cipher.salt_len();
+                    if this.rx_buf.len() != target_len {
+                        this.rx_buf.resize(target_len, 0);
+                    }
+                    while *pos < target_len {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[*pos..target_len]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -575,34 +695,28 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsTcpStream<S> {
                             }
                         }
                     }
-                    let subkey = derive_subkey(this.cipher, &this.master_key, buf)
-                        .map_err(io::Error::other)?;
-                    let nonce = [0u8; 12];
+                    let subkey =
+                        derive_subkey(this.cipher, &this.master_key, &this.rx_buf[..target_len])
+                            .map_err(io::Error::other)?;
+                    this.rx_aead =
+                        Some(ExpandedSsAead::new(this.cipher, &subkey).map_err(io::Error::other)?);
+                    this.rx_nonce = [0u8; 12];
                     if this.cipher.is_2022() {
                         let fixed_len = 1 + 8 + this.cipher.salt_len() + 2 + AEAD_TAG_LEN;
+                        this.rx_buf.resize(fixed_len, 0);
                         this.rx_state = RxState::Read2022FixedResp {
-                            subkey,
-                            nonce,
-                            buf: vec![0u8; fixed_len],
+                            target_len: fixed_len,
                             pos: 0,
                         };
                     } else {
-                        this.rx_state = RxState::ReadChunkLen {
-                            subkey,
-                            nonce,
-                            buf: [0u8; 2 + AEAD_TAG_LEN],
-                            pos: 0,
-                        };
+                        this.rx_buf.resize(2 + AEAD_TAG_LEN, 0);
+                        this.rx_state = RxState::ReadChunkLen { pos: 0 };
                     }
                 }
-                RxState::Read2022FixedResp {
-                    subkey,
-                    nonce,
-                    buf,
-                    pos,
-                } => {
-                    while *pos < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                RxState::Read2022FixedResp { target_len, pos } => {
+                    let target = *target_len;
+                    while *pos < target {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[*pos..target]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -618,9 +732,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsTcpStream<S> {
                             }
                         }
                     }
-                    let plain = aead_decrypt(this.cipher, subkey, nonce, buf)
+                    let rx_aead = this.rx_aead.as_ref().expect("rx_aead initialized");
+                    let plain_len = rx_aead
+                        .decrypt_in_place(&this.rx_nonce, &mut this.rx_buf[..target])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    increment_nonce_le(nonce);
+                    increment_nonce_le(&mut this.rx_nonce);
+                    let plain = &this.rx_buf[..plain_len];
 
                     let salt_len = this.cipher.salt_len();
                     if plain.len() != 1 + 8 + salt_len + 2 || plain[0] != SIP022_HEADER_TYPE_SERVER
@@ -651,32 +768,22 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsTcpStream<S> {
                     }
                     let init_len =
                         u16::from_be_bytes([plain[9 + salt_len], plain[10 + salt_len]]) as usize;
-                    let subkey = std::mem::take(subkey);
-                    let nonce = *nonce;
                     if init_len > 0 {
+                        let next_len = init_len + AEAD_TAG_LEN;
+                        this.rx_buf.resize(next_len, 0);
                         this.rx_state = RxState::ReadChunkBody {
-                            subkey,
-                            nonce,
-                            buf: vec![0u8; init_len + AEAD_TAG_LEN],
+                            target_len: next_len,
                             pos: 0,
                         };
                     } else {
-                        this.rx_state = RxState::ReadChunkLen {
-                            subkey,
-                            nonce,
-                            buf: [0u8; 2 + AEAD_TAG_LEN],
-                            pos: 0,
-                        };
+                        this.rx_buf.resize(2 + AEAD_TAG_LEN, 0);
+                        this.rx_state = RxState::ReadChunkLen { pos: 0 };
                     }
                 }
-                RxState::ReadChunkLen {
-                    subkey,
-                    nonce,
-                    buf,
-                    pos,
-                } => {
-                    while *pos < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                RxState::ReadChunkLen { pos } => {
+                    let target = 2 + AEAD_TAG_LEN;
+                    while *pos < target {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[*pos..target]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -696,10 +803,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsTcpStream<S> {
                             }
                         }
                     }
-                    let plain_len = aead_decrypt(this.cipher, subkey, nonce, buf)
+                    let rx_aead = this.rx_aead.as_ref().expect("rx_aead initialized");
+                    rx_aead
+                        .decrypt_in_place(&this.rx_nonce, &mut this.rx_buf[..target])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    increment_nonce_le(nonce);
-                    let raw_len = u16::from_be_bytes([plain_len[0], plain_len[1]]) as usize;
+                    increment_nonce_le(&mut this.rx_nonce);
+                    let raw_len = u16::from_be_bytes([this.rx_buf[0], this.rx_buf[1]]) as usize;
                     let payload_len = if this.cipher.is_2022() {
                         raw_len
                     } else {
@@ -709,23 +818,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsTcpStream<S> {
                         *pos = 0;
                         continue;
                     }
-                    let subkey = std::mem::take(subkey);
-                    let nonce = *nonce;
+                    let next_len = payload_len + AEAD_TAG_LEN;
+                    this.rx_buf.resize(next_len, 0);
                     this.rx_state = RxState::ReadChunkBody {
-                        subkey,
-                        nonce,
-                        buf: vec![0u8; payload_len + AEAD_TAG_LEN],
+                        target_len: next_len,
                         pos: 0,
                     };
                 }
-                RxState::ReadChunkBody {
-                    subkey,
-                    nonce,
-                    buf,
-                    pos,
-                } => {
-                    while *pos < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                RxState::ReadChunkBody { target_len, pos } => {
+                    let target = *target_len;
+                    while *pos < target {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[*pos..target]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -741,18 +844,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsTcpStream<S> {
                             }
                         }
                     }
-                    let plain = aead_decrypt(this.cipher, subkey, nonce, buf)
+                    let rx_aead = this.rx_aead.as_ref().expect("rx_aead initialized");
+                    let plain_len = rx_aead
+                        .decrypt_in_place(&this.rx_nonce, &mut this.rx_buf[..target])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    increment_nonce_le(nonce);
-                    this.rx_plain.extend(plain);
-                    let subkey = std::mem::take(subkey);
-                    let nonce = *nonce;
-                    this.rx_state = RxState::ReadChunkLen {
-                        subkey,
-                        nonce,
-                        buf: [0u8; 2 + AEAD_TAG_LEN],
-                        pos: 0,
-                    };
+                    increment_nonce_le(&mut this.rx_nonce);
+                    this.rx_plain.extend(&this.rx_buf[..plain_len]);
+                    this.rx_buf.resize(2 + AEAD_TAG_LEN, 0);
+                    this.rx_state = RxState::ReadChunkLen { pos: 0 };
                 }
             }
         }
@@ -796,17 +895,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsTcpStream<S> {
         };
         let chunk = &buf[..buf.len().min(max_chunk)];
 
+        // Encrypt chunk length + payload directly into `tx_pending` in-place using pre-expanded AEAD!
         let len_be = (chunk.len() as u16).to_be_bytes();
-        let enc_len = aead_encrypt(this.cipher, &this.tx_subkey, &this.tx_nonce, &len_be)
+        this.tx_pending
+            .reserve(2 + AEAD_TAG_LEN + chunk.len() + AEAD_TAG_LEN);
+        this.tx_aead
+            .encrypt_append(&this.tx_nonce, &len_be, &mut this.tx_pending)
             .map_err(io::Error::other)?;
         increment_nonce_le(&mut this.tx_nonce);
-        let enc_payload = aead_encrypt(this.cipher, &this.tx_subkey, &this.tx_nonce, chunk)
+        this.tx_aead
+            .encrypt_append(&this.tx_nonce, chunk, &mut this.tx_pending)
             .map_err(io::Error::other)?;
         increment_nonce_le(&mut this.tx_nonce);
-
-        this.tx_pending.reserve(enc_len.len() + enc_payload.len());
-        this.tx_pending.extend_from_slice(&enc_len);
-        this.tx_pending.extend_from_slice(&enc_payload);
 
         while this.tx_pending_pos < this.tx_pending.len() {
             match Pin::new(&mut this.inner)

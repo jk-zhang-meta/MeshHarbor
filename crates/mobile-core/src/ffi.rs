@@ -6,9 +6,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-#[cfg(feature = "rc-webrtc")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use base64::Engine as _;
 use meshharbor_remote_control::models::{
@@ -218,6 +216,11 @@ pub struct MhMobileHandle {
     native_selection_fence: Arc<RwLock<Option<NativeSelectionFence>>>,
     last_applied_native_key: Arc<RwLock<Option<AppliedNativeTopologyKey>>>,
     account_generation: Arc<AtomicU64>,
+    /// Authoritative native VPN active flag & monotonic lifecycle epoch serialized with
+    /// `native_apply_lock` so OFF-state topology fetches NEVER install runtime state after
+    /// `vpn_stop` and ON-state startup always reconciles newly fetched/cached topology (P1-20).
+    vpn_active: Arc<AtomicBool>,
+    vpn_lifecycle_epoch: Arc<AtomicU64>,
     native_apply_lock: Arc<tokio::sync::Mutex<()>>,
     vpn_profile_write_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "rc-webrtc")]
@@ -251,7 +254,7 @@ impl MhMobileHandle {
 
         let store = Arc::new(ConfigStore::open(Path::new(storage_dir))?);
         let auth = Arc::new(AuthManager::new(Arc::clone(&store), os)?);
-        let overlay = OverlayEngine::new(Arc::clone(&protector));
+        let overlay = OverlayEngine::new_with_profile(Arc::clone(&protector), memory_profile);
         let control = ControlPlane::new(
             auth.http().clone(),
             os,
@@ -261,6 +264,14 @@ impl MhMobileHandle {
         );
         let overlay_bridge: SharedOverlayBridge = overlay.clone();
         let vpn = VpnEngine::new(memory_profile, overlay_bridge, Arc::clone(&protector));
+        {
+            let vpn_w = Arc::downgrade(&vpn);
+            overlay.set_netmap_updated_callback(Some(Arc::new(move || {
+                if let Some(v) = vpn_w.upgrade() {
+                    v.inner().policy_groups().sync_mesh_exit_nodes();
+                }
+            })));
+        }
         let storage_dir_buf = PathBuf::from(storage_dir);
         let native_vpn_state: Arc<RwLock<Option<CachedNativeVpnState>>> =
             Arc::new(RwLock::new(None));
@@ -271,6 +282,8 @@ impl MhMobileHandle {
         let last_applied_native_key: Arc<RwLock<Option<AppliedNativeTopologyKey>>> =
             Arc::new(RwLock::new(None));
         let account_generation: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        let vpn_active: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let vpn_lifecycle_epoch: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         let native_apply_lock: Arc<tokio::sync::Mutex<()>> =
             Arc::new(tokio::sync::Mutex::new(()));
         let vpn_profile_write_lock: Arc<tokio::sync::Mutex<()>> =
@@ -279,8 +292,9 @@ impl MhMobileHandle {
         // Automatically apply live `rc:vpn.topology` pushes from the control WS when running
         // in zero-subscription native mode (without overriding an imported external subscription).
         // Serialized under `native_apply_lock` and fenced by BOTH originating `(account_id, conn_generation)`
-        // and `account_generation` + `native_selection_fence` so cross-account or delayed pushes
-        // NEVER overwrite another account or newer selections.
+        // and `account_generation` + `native_selection_fence` + `vpn_active` so cross-account,
+        // delayed, or OFF-state pushes NEVER overwrite another account, newer selections, or
+        // repopulate a stopped VPN engine (P1-20).
         {
             let rt_handle = rt.handle().clone();
             let store_c = Arc::clone(&store);
@@ -292,6 +306,7 @@ impl MhMobileHandle {
             let fence_c = Arc::clone(&native_selection_fence);
             let last_key_c = Arc::clone(&last_applied_native_key);
             let acc_gen_c = Arc::clone(&account_generation);
+            let vpn_active_c = Arc::clone(&vpn_active);
             let apply_lock_c = Arc::clone(&native_apply_lock);
             let control_w = Arc::downgrade(&control);
             control.set_vpn_topology_callback(Some(Arc::new(
@@ -305,6 +320,7 @@ impl MhMobileHandle {
                     let fence_c = Arc::clone(&fence_c);
                     let last_key_c = Arc::clone(&last_key_c);
                     let acc_gen_c = Arc::clone(&acc_gen_c);
+                    let vpn_active_c = Arc::clone(&vpn_active_c);
                     let apply_lock_c = Arc::clone(&apply_lock_c);
                     let tpl_cache_c = Arc::clone(&tpl_cache_c);
                     let storage_dir_c = storage_dir_c.clone();
@@ -446,7 +462,10 @@ impl MhMobileHandle {
                             .as_deref()
                             .is_some_and(|s| !s.trim().is_empty());
 
-                        if !has_external_sub {
+                        // P1-20: Only compile/apply into `VpnEngine` when VPN is actually active;
+                        // when inactive, persist metadata & disk template only and drop in-memory
+                        // template cache so OFF-state stays lean and `vpn_start_fd` reconciles!
+                        if vpn_active_c.load(Ordering::SeqCst) && !has_external_sub {
                             let already_applied = last_key_c.read().as_ref() == Some(&applied_key);
                             if !already_applied {
                                 if let Err(e) = vpn_c
@@ -464,6 +483,10 @@ impl MhMobileHandle {
                                     *last_key_c.write() = Some(applied_key);
                                 }
                             }
+                        } else if !vpn_active_c.load(Ordering::SeqCst) {
+                            let mut tc = tpl_cache_c.write();
+                            tc.clear();
+                            tc.shrink_to_fit();
                         }
 
                         // Advance fence if server revision moved strictly forward for this account.
@@ -521,6 +544,8 @@ impl MhMobileHandle {
             native_selection_fence,
             last_applied_native_key,
             account_generation,
+            vpn_active,
+            vpn_lifecycle_epoch,
             native_apply_lock,
             vpn_profile_write_lock,
             #[cfg(feature = "rc-webrtc")]
@@ -567,6 +592,9 @@ impl MhMobileHandle {
             .is_some_and(|s| !s.trim().is_empty());
 
         self.rt.block_on(async {
+            // Serialize VPN lifecycle transitions with async topology/profile commits (P1-20).
+            let _apply_guard = self.native_apply_lock.lock().await;
+
             // Bring up single-owner Agent WS + WireGuard/DERP overlay if an account is active.
             if let Some(acc) = self.store.active_account()
                 && acc.agent_token.as_deref().is_some_and(|t| !t.is_empty())
@@ -609,11 +637,13 @@ impl MhMobileHandle {
                 self.vpn.start_packet_bridge(mtu, cfg, write_cb).await?;
             }
 
-            // `start_tun_fd` / `start_packet_bridge` initialized `VpnEngine` from `cfg`, so any
-            // previously applied native topology fingerprint must be re-evaluated before reapply.
+            // Advance authoritative native VPN activity flag & lifecycle epoch under
+            // `native_apply_lock` and reconcile any cached native topology immediately (P1-20).
+            self.vpn_active.store(true, Ordering::SeqCst);
+            self.vpn_lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
             *self.last_applied_native_key.write() = None;
             if !has_external_sub {
-                self.reapply_cached_native_topology_if_present().await;
+                self.reapply_cached_native_topology_locked().await;
             }
             Ok(())
         })
@@ -657,8 +687,18 @@ impl MhMobileHandle {
 
     pub(crate) fn vpn_stop(&self) {
         self.clear_overlay_tun_writer();
-        *self.last_applied_native_key.write() = None;
         self.rt.block_on(async {
+            // Serialize stop with in-flight topology/profile commits and advance lifecycle epoch
+            // so a completing HTTP sync can NEVER reinstall compiled runtime state after OFF (P1-20).
+            let _apply_guard = self.native_apply_lock.lock().await;
+            self.vpn_active.store(false, Ordering::SeqCst);
+            self.vpn_lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+            *self.last_applied_native_key.write() = None;
+            {
+                let mut tc = self.vpn_template_cache.write();
+                tc.clear();
+                tc.shrink_to_fit();
+            }
             self.vpn.stop().await;
         });
     }
@@ -986,9 +1026,41 @@ impl MhMobileHandle {
                 if snap.last_error.is_none() {
                     snap.last_error = ov.last_error;
                 }
-                let proxies = self.vpn.list_groups_and_outbounds();
-                self.enrich_native_status_snapshot(&mut snap, &proxies);
+                // Side-effect-free lightweight enrichment: avoids serializing full group/outbound
+                // JSON trees or taking write locks on 1s mobile telemetry polls (CodexDesign-4 P1.8).
+                self.enrich_native_status_snapshot_fast(&mut snap);
                 Ok(serde_json::to_value(snap)?)
+            }
+            "vpn.set_route_mode" => {
+                #[derive(Deserialize)]
+                struct P {
+                    #[serde(alias = "mode")]
+                    route_mode: String,
+                }
+                let p: P = serde_json::from_value(params)?;
+                let (mode, mode_wire) = match p.route_mode.trim().to_ascii_lowercase().as_str() {
+                    "rule" => (crate::types::RouteMode::Rule, "rule"),
+                    "global" => (crate::types::RouteMode::Global, "global"),
+                    "direct" => (crate::types::RouteMode::Direct, "direct"),
+                    other => {
+                        return Err(MobileError::InvalidArgument(format!(
+                            "invalid route_mode '{other}' (expected 'rule', 'global', or 'direct')"
+                        )));
+                    }
+                };
+                let changed = {
+                    let _apply_guard = self.native_apply_lock.lock().await;
+                    let changed = self.vpn.set_route_mode(mode)?;
+                    let mut cfg = self.store.vpn_config();
+                    cfg.route_mode = mode;
+                    self.store.set_vpn_config(cfg)?;
+                    changed
+                };
+                Ok(json!({
+                    "ok": true,
+                    "route_mode": mode_wire,
+                    "changed": changed,
+                }))
             }
             "vpn.update_config" => {
                 let cfg: VpnStartConfig = serde_json::from_value(params)?;
@@ -1440,6 +1512,15 @@ impl MhMobileHandle {
 
     async fn reapply_cached_native_topology_if_present(&self) {
         let _apply_guard = self.native_apply_lock.lock().await;
+        if self.vpn_lifecycle_epoch.load(Ordering::SeqCst) > 0
+            && !self.vpn_active.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        self.reapply_cached_native_topology_locked().await;
+    }
+
+    async fn reapply_cached_native_topology_locked(&self) {
         let has_external_sub = self
             .store
             .vpn_config()
@@ -1544,8 +1625,11 @@ impl MhMobileHandle {
         acc: &crate::types::AccountProfile,
         tenant_id: Option<&str>,
         apply_native_profile: bool,
-    ) -> Result<CachedNativeVpnState> {
+        only_if_vpn_active: bool,
+    ) -> Result<(CachedNativeVpnState, bool)> {
         let start_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let start_vpn_active = self.vpn_active.load(Ordering::SeqCst);
+        let start_vpn_epoch = self.vpn_lifecycle_epoch.load(Ordering::SeqCst);
         let raw_val = if acc
             .user_access_token
             .as_deref()
@@ -1621,7 +1705,23 @@ impl MhMobileHandle {
             .compiled_profile_json
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let should_apply = apply_native_profile && !has_external_sub;
+        // P1-20: Revalidate authoritative VPN activity & lifecycle epoch at commit time
+        // under `native_apply_lock` so:
+        // - ON -> OFF mid-fetch NEVER installs compiled runtime state after `vpn_stop`!
+        // - OFF -> ON mid-fetch IMMEDIATELY compiles & applies the newly fetched topology!
+        let cur_vpn_active = self.vpn_active.load(Ordering::SeqCst);
+        let cur_vpn_epoch = self.vpn_lifecycle_epoch.load(Ordering::SeqCst);
+        let transitioned_off_to_on =
+            !start_vpn_active && cur_vpn_active && cur_vpn_epoch != start_vpn_epoch;
+        let should_apply = if has_external_sub {
+            false
+        } else if only_if_vpn_active {
+            cur_vpn_active && (apply_native_profile || transitioned_off_to_on)
+        } else if cur_vpn_epoch > 0 && !cur_vpn_active {
+            false
+        } else {
+            apply_native_profile || transitioned_off_to_on
+        };
 
         if should_apply {
             let already_applied = self.last_applied_native_key.read().as_ref() == Some(&applied_key);
@@ -1642,6 +1742,12 @@ impl MhMobileHandle {
                     .await?;
                 *self.last_applied_native_key.write() = Some(applied_key);
             }
+        } else {
+            // When VPN is OFF, templates are persisted to disk by `ensure_vpn_template_cached`;
+            // release in-memory template copies to keep idle RAM minimal.
+            let mut tc = self.vpn_template_cache.write();
+            tc.clear();
+            tc.shrink_to_fit();
         }
 
         {
@@ -1666,7 +1772,7 @@ impl MhMobileHandle {
             preset,
         };
         *self.native_vpn_state.write() = Some(cached.clone());
-        Ok(cached)
+        Ok((cached, should_apply))
     }
 
     async fn rpc_vpn_list_templates(&self, params: Value) -> Result<Value> {
@@ -1717,12 +1823,19 @@ impl MhMobileHandle {
             apply_native_profile: Option<bool>,
             #[serde(default)]
             apply: Option<bool>,
+            #[serde(default)]
+            only_if_vpn_active: bool,
         }
         let p: P = serde_json::from_value(params)?;
         let acc = self.require_active_account()?;
         let requested_apply = p.apply_native_profile.or(p.apply).unwrap_or(true);
-        let cached = self
-            .fetch_and_apply_topology(&acc, p.tenant_id.as_deref(), requested_apply)
+        let (cached, applied_native) = self
+            .fetch_and_apply_topology(
+                &acc,
+                p.tenant_id.as_deref(),
+                requested_apply,
+                p.only_if_vpn_active,
+            )
             .await?;
 
         let proxies = self.vpn.list_groups_and_outbounds();
@@ -1734,6 +1847,7 @@ impl MhMobileHandle {
             "topology": redact_topology_for_ui(&cached.payload),
             "profile": cached.profile,
             "template_preset": template_wire,
+            "applied_native_profile": applied_native,
             "groups": proxies.get("groups").cloned().unwrap_or_else(|| json!([])),
             "selected_paths": proxies.get("selected_paths").cloned().unwrap_or_else(|| json!([])),
             "proxies": proxies,
@@ -1923,7 +2037,7 @@ impl MhMobileHandle {
             .is_some_and(|s| s.account_id == acc.id);
         if !has_cached_for_acc {
             let _ = self
-                .fetch_and_apply_topology(&acc, p.tenant_id.as_deref(), false)
+                .fetch_and_apply_topology(&acc, p.tenant_id.as_deref(), false, true)
                 .await;
         }
 
@@ -2093,6 +2207,8 @@ impl MhMobileHandle {
             apply_native_profile: Option<bool>,
             #[serde(default)]
             apply: Option<bool>,
+            #[serde(default)]
+            only_if_vpn_active: bool,
         }
         let p: P = serde_json::from_value(params)?;
         let preset_wire = validate_template_id(&p.preset).map_err(MobileError::InvalidArgument)?;
@@ -2106,6 +2222,8 @@ impl MhMobileHandle {
         let _write_guard = self.vpn_profile_write_lock.lock().await;
         let acc = self.require_active_account()?;
         let start_acc_gen = self.account_generation.load(Ordering::SeqCst);
+        let start_vpn_active = self.vpn_active.load(Ordering::SeqCst);
+        let start_vpn_epoch = self.vpn_lifecycle_epoch.load(Ordering::SeqCst);
         let existing = self
             .native_vpn_state
             .read()
@@ -2114,8 +2232,9 @@ impl MhMobileHandle {
         let fallback_state = match existing {
             Some(st) => st,
             None => {
-                self.fetch_and_apply_topology(&acc, p.tenant_id.as_deref(), false)
+                self.fetch_and_apply_topology(&acc, p.tenant_id.as_deref(), false, true)
                     .await?
+                    .0
             }
         };
 
@@ -2187,7 +2306,19 @@ impl MhMobileHandle {
             latest_state.profile = saved_profile.clone();
             latest_state.payload.profile = Some(saved_profile.clone());
 
-            let should_apply = requested_apply && !self.has_external_subscription();
+            let cur_vpn_active = self.vpn_active.load(Ordering::SeqCst);
+            let cur_vpn_epoch = self.vpn_lifecycle_epoch.load(Ordering::SeqCst);
+            let transitioned_off_to_on =
+                !start_vpn_active && cur_vpn_active && cur_vpn_epoch != start_vpn_epoch;
+            let should_apply = if self.has_external_subscription() {
+                false
+            } else if p.only_if_vpn_active {
+                cur_vpn_active && (requested_apply || transitioned_off_to_on)
+            } else if cur_vpn_epoch > 0 && !cur_vpn_active {
+                false
+            } else {
+                requested_apply || transitioned_off_to_on
+            };
             if should_apply {
                 let expected_sha = latest_state
                     .payload
@@ -2338,11 +2469,34 @@ impl MhMobileHandle {
             .await
     }
 
+    /// Lightweight side-effect-free status enrichment for 1s `vpn.status` polling.
+    /// Avoids serializing full `groups`/`outbounds` JSON trees or acquiring write locks.
+    fn enrich_native_status_snapshot_fast(&self, snap: &mut EngineStatusSnapshot) {
+        let (leaf_target, selected_paths) =
+            self.vpn.active_leaf_and_paths_readonly("🚀 节点选择");
+        self.enrich_native_status_snapshot_with_parts(snap, leaf_target, &selected_paths);
+    }
+
     /// Resolve the real active Smart Path & human-friendly exit display label
     /// from the live policy group selection chain and cached native topology so
     /// raw internal candidate tags (`direct:<hex>:<proto>:<port>`) NEVER leak to
     /// mobile UI and switching exits immediately updates `active_path`.
     fn enrich_native_status_snapshot(&self, snap: &mut EngineStatusSnapshot, proxies: &Value) {
+        let selected_paths: Vec<SelectedPathSummary> = proxies
+            .get("selected_paths")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let leaf_target = resolve_group_selection_leaf(proxies, "🚀 节点选择");
+        self.enrich_native_status_snapshot_with_parts(snap, leaf_target, &selected_paths);
+    }
+
+    fn enrich_native_status_snapshot_with_parts(
+        &self,
+        snap: &mut EngineStatusSnapshot,
+        resolved_leaf: Option<String>,
+        selected_paths: &[SelectedPathSummary],
+    ) {
         let has_external_sub = self
             .store
             .vpn_config()
@@ -2362,15 +2516,9 @@ impl MhMobileHandle {
             return;
         };
 
-        let selected_paths: Vec<SelectedPathSummary> = proxies
-            .get("selected_paths")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-
         // 1. Follow policy group chain starting at `🚀 节点选择` to find the actual chosen leaf.
-        let leaf_target = resolve_group_selection_leaf(proxies, "🚀 节点选择")
-            .or_else(|| st.profile.group_selections.get("🚀 节点选择").cloned());
+        let leaf_target =
+            resolved_leaf.or_else(|| st.profile.group_selections.get("🚀 节点选择").cloned());
 
         // 2. Determine exit node ID from:
         //    (a) leaf target matching a topology exit display name / name / node_id,

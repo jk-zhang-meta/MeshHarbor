@@ -26,20 +26,26 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use bson::{DateTime, doc, oid::ObjectId};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_services::dao::native_ssh_authorization::{
     code_challenge, hash_secret, random_code,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::{Row, postgres::PgRow};
 use std::net::{IpAddr, SocketAddr};
 
 use crate::FleetState;
 
-/// Mongo collection; its indexes are declared in `FleetModule::indexes`.
+/// PostgreSQL table; its indexes are declared in `FleetModule::indexes`.
 pub const COLLECTION: &str = "device_login_requests";
+
+const SELECT_COLS: &str = "id, purpose, user_code_hash, device_code_hash, code_challenge, \
+    device_name, device_os, client_hash, client_display, state, tenant_id, approved_by, \
+    enrollment_jti, polls, created_at, expires_at, decided_at, browser_closed_at, \
+    browser_oauth_until";
 /// How long a request may wait for its approval and exchange.
 pub const REQUEST_TTL_SECS: i64 = 600;
 /// The enrollment token handed out on exchange (same lifetime as an
@@ -168,10 +174,28 @@ pub struct Presence {
     state: String,
 }
 
-macro_rules! coll {
-    ($state:expr) => {
-        $state.core.db.collection::<DeviceLoginRow>(COLLECTION)
-    };
+fn row_from_pg(row: PgRow) -> Result<DeviceLoginRow, sqlx::Error> {
+    Ok(DeviceLoginRow {
+        id: row.try_get("id")?,
+        purpose: row.try_get("purpose")?,
+        user_code_hash: row.try_get("user_code_hash")?,
+        device_code_hash: row.try_get("device_code_hash")?,
+        code_challenge: row.try_get("code_challenge")?,
+        device_name: row.try_get("device_name")?,
+        device_os: row.try_get("device_os")?,
+        client_hash: row.try_get("client_hash")?,
+        client_display: row.try_get("client_display")?,
+        state: row.try_get("state")?,
+        tenant_id: row.try_get("tenant_id")?,
+        approved_by: row.try_get("approved_by")?,
+        enrollment_jti: row.try_get("enrollment_jti")?,
+        polls: row.try_get("polls")?,
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+        decided_at: row.try_get("decided_at")?,
+        browser_closed_at: row.try_get("browser_closed_at")?,
+        browser_oauth_until: row.try_get("browser_oauth_until")?,
+    })
 }
 
 fn enabled(state: &FleetState) -> Result<(), ApiError> {
@@ -343,17 +367,33 @@ pub async fn start(
     .ok_or_else(|| ApiError::Forbidden("Device login refused".into()))?;
     let client_hash = hash_secret("device-login-client", &client.to_string());
 
-    let c = coll!(state);
-    let now = DateTime::now();
-    // Reclaim explicit expiry even before Mongo's TTL monitor runs, so the
+    let pool = state.core.db.pool();
+    let now = now_ms_truncated();
+    // Reclaim explicit expiry even before the retention sweeper runs, so the
     // pending counts below measure only live requests.
-    storage(c.delete_many(doc! { "expires_at": { "$lte": now } }).await)?;
-    let mine = storage(
-        c.count_documents(doc! { "client_hash": &client_hash, "state": "pending" })
+    storage(
+        sqlx::query("DELETE FROM device_login_requests WHERE expires_at <= NOW()")
+            .execute(pool)
             .await,
     )?;
-    let total = storage(c.count_documents(doc! { "state": "pending" }).await)?;
-    if mine >= MAX_PENDING_PER_CLIENT || total >= MAX_PENDING_TOTAL {
+    let mine: i64 = storage(
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM device_login_requests \
+             WHERE client_hash = $1 AND state = 'pending' AND expires_at > NOW()",
+        )
+        .bind(&client_hash)
+        .fetch_one(pool)
+        .await,
+    )?;
+    let total: i64 = storage(
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM device_login_requests \
+             WHERE state = 'pending' AND expires_at > NOW()",
+        )
+        .fetch_one(pool)
+        .await,
+    )?;
+    if mine.max(0) as u64 >= MAX_PENDING_PER_CLIENT || total.max(0) as u64 >= MAX_PENDING_TOTAL {
         let mut r = response(
             StatusCode::TOO_MANY_REQUESTS,
             json!({ "error": "slow_down" }),
@@ -382,14 +422,45 @@ pub async fn start(
         enrollment_jti: None,
         polls: 0,
         created_at: now,
-        expires_at: DateTime::from_millis(now.timestamp_millis() + REQUEST_TTL_SECS * 1000),
+        expires_at: from_millis(now.timestamp_millis() + REQUEST_TTL_SECS * 1000),
         decided_at: None,
         browser_closed_at: None,
         browser_oauth_until: None,
     };
     // A user-code collision is a unique-index error: astronomically rare at
     // 20^10, and answered like any storage failure (the device just retries).
-    storage(c.insert_one(&row).await)?;
+    storage(
+        sqlx::query(
+            "INSERT INTO device_login_requests \
+             (id, purpose, user_code_hash, device_code_hash, code_challenge, \
+              device_name, device_os, client_hash, client_display, state, \
+              tenant_id, approved_by, enrollment_jti, polls, created_at, \
+              expires_at, decided_at, browser_closed_at, browser_oauth_until) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+                     $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+        )
+        .bind(row.id)
+        .bind(&row.purpose)
+        .bind(&row.user_code_hash)
+        .bind(&row.device_code_hash)
+        .bind(&row.code_challenge)
+        .bind(&row.device_name)
+        .bind(&row.device_os)
+        .bind(&row.client_hash)
+        .bind(&row.client_display)
+        .bind(&row.state)
+        .bind(row.tenant_id)
+        .bind(row.approved_by)
+        .bind(&row.enrollment_jti)
+        .bind(row.polls)
+        .bind(row.created_at)
+        .bind(row.expires_at)
+        .bind(row.decided_at)
+        .bind(row.browser_closed_at)
+        .bind(row.browser_oauth_until)
+        .execute(pool)
+        .await,
+    )?;
     tracing::info!(
         request = %row.id, device = %row.device_name, os = %row.device_os,
         client = %row.client_display, "device-login: request started"
@@ -414,15 +485,17 @@ async fn pending_by_user_code(
     let Some(code) = normalize_user_code(raw) else {
         return Ok(None);
     };
-    storage(
-        coll!(state)
-            .find_one(doc! {
-                "user_code_hash": hash_secret("device-login-user", &code),
-                "state": "pending",
-                "expires_at": { "$gt": DateTime::now() },
-            })
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM device_login_requests \
+         WHERE user_code_hash = $1 AND state = 'pending' AND expires_at > NOW()"
+    );
+    let row = storage(
+        sqlx::query(&sql)
+            .bind(hash_secret("device-login-user", &code))
+            .fetch_optional(state.core.db.pool())
             .await,
-    )
+    )?;
+    row.map(|r| storage(row_from_pg(r))).transpose()
 }
 
 /// `POST /api/native/device-login/preview` — what the approval page shows.
@@ -480,7 +553,7 @@ pub async fn decide(
         .ok_or_else(|| ApiError::BadRequest("Invalid device login purpose".into()))?;
     let tenant = if body.approve {
         if purpose.needs_user_session() {
-            let user = state.users.base.find_by_id(auth.user_id).await?;
+            let user = state.users.find_by_id(auth.user_id).await?;
             meshharbor_core::admission::require_user(
                 &state.core,
                 &user,
@@ -515,26 +588,25 @@ pub async fn decide(
     } else {
         None
     };
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let next = if body.approve { "approved" } else { "denied" };
+    let sql = format!(
+        "UPDATE device_login_requests \
+         SET state = $2, tenant_id = $3, approved_by = $4, decided_at = $5 \
+         WHERE id = $1 AND state = 'pending' AND expires_at > NOW() \
+         RETURNING {SELECT_COLS}"
+    );
     let updated = storage(
-        coll!(state)
-            .find_one_and_update(
-                doc! {
-                    "_id": pending.id,
-                    "state": "pending",
-                    "expires_at": { "$gt": now },
-                },
-                doc! { "$set": {
-                    "state": next,
-                    "tenant_id": tenant,
-                    "approved_by": body.approve.then_some(auth.user_id),
-                    "decided_at": now,
-                } },
-            )
+        sqlx::query(&sql)
+            .bind(pending.id)
+            .bind(next)
+            .bind(tenant)
+            .bind(body.approve.then_some(auth.user_id))
+            .bind(now)
+            .fetch_optional(state.core.db.pool())
             .await,
     )?;
-    let Some(row) = updated else {
+    let Some(row) = updated.map(|r| storage(row_from_pg(r))).transpose()? else {
         return Err(ApiError::NotFound(
             "No pending device login with that code (it may have expired)".into(),
         ));
@@ -564,42 +636,45 @@ pub async fn presence(
     let Some(normalized) = normalize_user_code(&body.user_code) else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    let c = coll!(state);
-    let now = DateTime::now();
+    let pool = state.core.db.pool();
+    let now = now_ms_truncated();
     let hash = hash_secret("device-login-user", &normalized);
     match body.state.as_str() {
         "open" => {
-            let _ = c
-                .update_one(
-                    doc! { "user_code_hash": &hash, "state": "pending" },
-                    doc! { "$set": { "browser_closed_at": null, "browser_oauth_until": null } },
-                )
-                .await;
+            let _ = sqlx::query(
+                "UPDATE device_login_requests \
+                 SET browser_closed_at = NULL, browser_oauth_until = NULL \
+                 WHERE user_code_hash = $1 AND state = 'pending' AND expires_at > NOW()",
+            )
+            .bind(&hash)
+            .execute(pool)
+            .await;
         }
         "oauth" => {
-            let until = DateTime::from_millis(now.timestamp_millis() + BROWSER_OAUTH_GRACE_MS);
-            let _ = c
-                .update_one(
-                    doc! { "user_code_hash": &hash, "state": "pending" },
-                    doc! { "$set": { "browser_closed_at": null, "browser_oauth_until": until } },
-                )
-                .await;
+            let until = from_millis(now.timestamp_millis() + BROWSER_OAUTH_GRACE_MS);
+            let _ = sqlx::query(
+                "UPDATE device_login_requests \
+                 SET browser_closed_at = NULL, browser_oauth_until = $2 \
+                 WHERE user_code_hash = $1 AND state = 'pending' AND expires_at > NOW()",
+            )
+            .bind(&hash)
+            .bind(until)
+            .execute(pool)
+            .await;
         }
         "closed" => {
-            let _ = c
-                .update_one(
-                    doc! {
-                        "user_code_hash": &hash,
-                        "state": "pending",
-                        "$or": [
-                            { "browser_oauth_until": null },
-                            { "browser_oauth_until": { "$exists": false } },
-                            { "browser_oauth_until": { "$lte": now } },
-                        ],
-                    },
-                    doc! { "$set": { "browser_closed_at": now } },
-                )
-                .await;
+            let _ = sqlx::query(
+                "UPDATE device_login_requests \
+                 SET browser_closed_at = $2 \
+                 WHERE user_code_hash = $1 \
+                   AND state = 'pending' \
+                   AND expires_at > NOW() \
+                   AND (browser_oauth_until IS NULL OR browser_oauth_until <= $2)",
+            )
+            .bind(&hash)
+            .bind(now)
+            .execute(pool)
+            .await;
         }
         _ => {}
     }
@@ -616,12 +691,17 @@ pub async fn exchange(
     if body.device_code.len() != 43 || !(43..=128).contains(&body.code_verifier.len()) {
         return Ok(oauth_error("invalid_request"));
     }
-    let c = coll!(state);
-    let now = DateTime::now();
+    let pool = state.core.db.pool();
+    let now = now_ms_truncated();
     let key = hash_secret("device-login-device", &body.device_code);
-    let Some(row) = storage(c.find_one(doc! { "device_code_hash": &key }).await)? else {
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM device_login_requests \
+         WHERE device_code_hash = $1 AND expires_at > NOW()"
+    );
+    let Some(pg_row) = storage(sqlx::query(&sql).bind(&key).fetch_optional(pool).await)? else {
         return Ok(oauth_error("expired_token"));
     };
+    let row = storage(row_from_pg(pg_row))?;
     if row.expires_at <= now {
         return Ok(oauth_error("expired_token"));
     }
@@ -631,24 +711,34 @@ pub async fn exchange(
                 && now.timestamp_millis() - closed_at.timestamp_millis() >= BROWSER_CLOSE_GRACE_MS
             {
                 let _ = storage(
-                    c.update_one(
-                        doc! { "_id": row.id, "state": "pending" },
-                        doc! { "$set": { "state": "cancelled", "decided_at": now } },
+                    sqlx::query(
+                        "UPDATE device_login_requests \
+                         SET state = 'cancelled', decided_at = $2 \
+                         WHERE id = $1 AND state = 'pending' AND expires_at > NOW()",
                     )
+                    .bind(row.id)
+                    .bind(now)
+                    .execute(pool)
                     .await,
                 )?;
                 return Ok(oauth_error("cancelled"));
             }
-            let polls = row.polls + 1;
-            let set = if polls > MAX_POLLS {
-                doc! { "$set": { "state": "denied", "decided_at": now }, "$inc": { "polls": 1 } }
-            } else {
-                doc! { "$inc": { "polls": 1 } }
-            };
-            storage(
-                c.update_one(doc! { "_id": row.id, "state": "pending" }, set)
-                    .await,
+            let updated_polls: Option<i32> = storage(
+                sqlx::query_scalar(
+                    "UPDATE device_login_requests \
+                     SET polls = polls + 1, \
+                         state = CASE WHEN polls + 1 > $2 THEN 'denied' ELSE state END, \
+                         decided_at = CASE WHEN polls + 1 > $2 THEN $3 ELSE decided_at END \
+                     WHERE id = $1 AND state = 'pending' AND expires_at > NOW() \
+                     RETURNING polls",
+                )
+                .bind(row.id)
+                .bind(MAX_POLLS)
+                .bind(now)
+                .fetch_optional(pool)
+                .await,
             )?;
+            let polls = updated_polls.unwrap_or(row.polls + 1);
             return Ok(oauth_error(if polls > MAX_POLLS {
                 "access_denied"
             } else {
@@ -676,17 +766,21 @@ pub async fn exchange(
     }
     // The one-time step: whoever wins this compare-and-set gets the grant.
     let won = storage(
-        c.update_one(
-            doc! { "_id": row.id, "state": "approved" },
-            doc! { "$set": { "state": "consumed", "decided_at": now } },
+        sqlx::query(
+            "UPDATE device_login_requests \
+             SET state = 'consumed', decided_at = $2 \
+             WHERE id = $1 AND state = 'approved' AND expires_at > NOW()",
         )
+        .bind(row.id)
+        .bind(now)
+        .execute(pool)
         .await,
     )?;
-    if won.modified_count != 1 {
+    if won.rows_affected() != 1 {
         return Ok(oauth_error("expired_token"));
     }
 
-    let user = state.users.base.find_by_id(approver).await?;
+    let user = state.users.find_by_id(approver).await?;
     if user.deleted_at.is_some() {
         return Err(ApiError::Unauthorized("Account unavailable".into()));
     }
@@ -714,21 +808,28 @@ pub async fn exchange(
             .map_err(|_| {
                 ApiError::ServiceUnavailable("Could not mint an enrollment token".into())
             })?;
+        let enroll_exp =
+            from_millis(now_ms_truncated().timestamp_millis() + (ENROLLMENT_TTL_SECS as i64) * 1000);
         let stamped = storage(
-            c.update_one(
-                doc! { "_id": row.id, "state": "consumed" },
-                doc! { "$set": { "enrollment_jti": &jti, "expires_at": DateTime::from_millis(DateTime::now().timestamp_millis() + (ENROLLMENT_TTL_SECS as i64) * 1000) } },
+            sqlx::query(
+                "UPDATE device_login_requests \
+                 SET enrollment_jti = $2, expires_at = $3 \
+                 WHERE id = $1 AND state = 'consumed'",
             )
+            .bind(row.id)
+            .bind(&jti)
+            .bind(enroll_exp)
+            .execute(pool)
             .await,
         )?;
-        if stamped.modified_count != 1 {
+        if stamped.rows_affected() != 1 {
             return Err(ApiError::ServiceUnavailable(
                 "Could not bind personal device approval".into(),
             ));
         }
         if let Err(e) = state
             .enroll_tokens
-            .record_issued(&jti, tenant, approver, DateTime::now())
+            .record_issued(&jti, tenant, approver, now_ms_truncated())
             .await
         {
             tracing::warn!(%tenant, %jti, error = %e, "device-login: could not record the issued enrollment token");
@@ -754,8 +855,8 @@ pub async fn exchange(
             ApiError::ServiceUnavailable("Account frontend origin unavailable".into())
         })?;
         let sid = ObjectId::new();
-        let issued_at = DateTime::now();
-        let expires_at = DateTime::from_millis(
+        let issued_at = now_ms_truncated();
+        let expires_at = from_millis(
             issued_at.timestamp_millis()
                 + (state.settings.jwt.refresh_token_ttl_secs as i64) * 1000,
         );
@@ -813,15 +914,23 @@ pub async fn is_personal_enrollment(
     tenant: ObjectId,
     owner: ObjectId,
 ) -> Result<bool, ApiError> {
-    Ok(storage(
-        coll!(state)
-            .find_one(doc! {
-                "enrollment_jti": jti, "state": "consumed", "tenant_id": tenant,
-                "approved_by": owner, "expires_at": { "$gt": DateTime::now() },
-            })
-            .await,
-    )?
-    .is_some())
+    storage(
+        sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM device_login_requests \
+                 WHERE enrollment_jti = $1 \
+                   AND state = 'consumed' \
+                   AND tenant_id = $2 \
+                   AND approved_by = $3 \
+                   AND expires_at > NOW() \
+             )",
+        )
+        .bind(jti)
+        .bind(tenant)
+        .bind(owner)
+        .fetch_one(state.core.db.pool())
+        .await,
+    )
 }
 
 #[cfg(test)]

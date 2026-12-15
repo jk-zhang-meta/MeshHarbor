@@ -6,16 +6,18 @@
 //! location-transparent. FR-69 P5a — moved from the host's `ws/remote_control.rs`:
 //! the publisher needs only the core (Redis), the applier only the Hub.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::Core;
 use tracing::{debug, info};
 
 use crate::Hub;
 
-/// Weak process-local registry mapping Mongo database name -> the network
+/// Weak process-local registry mapping database/schema name -> the network
 /// module's local `overlay_ctrl_tx` channel. Because Redis skips the publishing
 /// pod's own envelope (`self-echo guard`), fleet-initiated `overlay_policy_sync`
 /// events can deliver locally through this sink in addition to cross-pod Redis.
+/// Dead weak senders are pruned on every registration and failed upgrade so
+/// ephemeral test databases never accumulate stale entries.
 static LOCAL_OVERLAY_CTRL_SINKS: std::sync::LazyLock<
     dashmap::DashMap<String, tokio::sync::mpsc::WeakSender<serde_json::Value>>,
 > = std::sync::LazyLock::new(dashmap::DashMap::new);
@@ -25,6 +27,7 @@ pub fn register_local_overlay_ctrl_sink(
     db_name: impl Into<String>,
     tx: &tokio::sync::mpsc::Sender<serde_json::Value>,
 ) {
+    LOCAL_OVERLAY_CTRL_SINKS.retain(|_, w| w.upgrade().is_some());
     LOCAL_OVERLAY_CTRL_SINKS.insert(db_name.into(), tx.downgrade());
 }
 
@@ -120,6 +123,7 @@ pub fn apply_rc_ctrl(hub: &Hub, ctrl: &serde_json::Value) {
                 message @ meshharbor_remote_control::signaling::ServerMsg::DeviceNameSync { .. },
             ) = serde_json::from_value(msg.clone())
             {
+                hub.bump_name_sync_generation(aid);
                 let _ = hub.send_to_agent_in_tenant(aid, tid, message);
             }
         }
@@ -527,9 +531,55 @@ pub fn apply_rc_ctrl(hub: &Hub, ctrl: &serde_json::Value) {
 /// arrives late or twice applies the newest list, and a pod at window 0
 /// announces nothing.
 pub fn apply_rc_ctrl_on(state: &crate::FleetState, ctrl: &serde_json::Value) {
-    if ctrl.get("evt").and_then(|v| v.as_str()) == Some("resume_scope") {
-        crate::resume_scope::nudge(state);
-    } else {
-        apply_rc_ctrl(&state.rc_hub, ctrl);
+    let oid = |k: &str| {
+        ctrl.get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| ObjectId::parse_str(s).ok())
+    };
+    match ctrl.get("evt").and_then(|v| v.as_str()) {
+        Some("resume_scope") => crate::resume_scope::nudge(state),
+        Some("invite_cache_invalidate") => state.invite_cache.invalidate(),
+        Some("agent_cache_invalidate") => {
+            let revoke = ctrl
+                .get("revoke")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match (oid("tenant_id"), oid("agent_id")) {
+                (Some(tid), Some(aid)) if revoke => {
+                    state.core.control_cache.invalidate_agent(tid, aid);
+                }
+                (Some(tid), Some(aid)) => {
+                    state.core.control_cache.invalidate_agent_row(tid, aid);
+                }
+                (None, Some(aid)) => {
+                    if revoke {
+                        state.core.control_cache.agent_admission.invalidate(&aid);
+                    }
+                    state.core.control_cache.invalidate_agent_row_by_id(aid);
+                }
+                (Some(tid), None) => {
+                    state.core.control_cache.invalidate_tenant_agents(tid);
+                }
+                (None, None) => {}
+            }
+        }
+        Some("kick") => {
+            if let Some(aid) = oid("agent_id") {
+                if let Some(tid) = oid("tenant_id") {
+                    state.core.control_cache.invalidate_agent(tid, aid);
+                } else {
+                    state.core.control_cache.agent_admission.invalidate(&aid);
+                    state.core.control_cache.invalidate_agent_row_by_id(aid);
+                }
+            }
+            apply_rc_ctrl(&state.rc_hub, ctrl);
+        }
+        Some("device_name_sync") => {
+            if let (Some(tid), Some(aid)) = (oid("tenant_id"), oid("agent_id")) {
+                state.core.control_cache.invalidate_agent_row(tid, aid);
+            }
+            apply_rc_ctrl(&state.rc_hub, ctrl);
+        }
+        _ => apply_rc_ctrl(&state.rc_hub, ctrl),
     }
 }

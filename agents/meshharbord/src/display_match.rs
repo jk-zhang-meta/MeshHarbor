@@ -162,7 +162,9 @@ mod lin {
     use std::sync::atomic::Ordering;
 
     struct State {
+        generation: u64,
         display: String,
+        xauthority: Option<std::path::PathBuf>,
         output: String,
         start: String,
         added: Vec<String>,
@@ -171,12 +173,17 @@ mod lin {
     /// `None` until the first switch, and again after the restore.
     static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-    fn xrandr(dpy: &str, args: &[&str]) -> Result<String, String> {
-        let out = Command::new("xrandr")
-            .env("DISPLAY", dpy)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
+    fn xrandr(
+        dpy: &str,
+        xauth: Option<&std::path::Path>,
+        args: &[&str],
+    ) -> Result<String, String> {
+        let mut cmd = Command::new("xrandr");
+        cmd.env("DISPLAY", dpy);
+        if let Some(a) = xauth {
+            cmd.env("XAUTHORITY", a);
+        }
+        let out = cmd.args(args).output().map_err(|e| e.to_string())?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -185,15 +192,26 @@ mod lin {
     }
 
     /// `(output, current mode, current WxH)`.
-    pub fn current(dpy: &str) -> Option<(String, String, (u32, u32))> {
-        super::parse_xrandr_current(&xrandr(dpy, &["--current"]).ok()?)
+    pub fn current(dpy: &str, xauth: Option<&std::path::Path>) -> Option<(String, String, (u32, u32))> {
+        super::parse_xrandr_current(&xrandr(dpy, xauth, &["--current"]).ok()?)
     }
 
-    pub fn apply_mode(dpy: &str, w: u32, h: u32) -> Result<(), i32> {
-        let (output, cur_mode, _) = current(dpy).ok_or(-2)?;
+    pub fn apply_mode(
+        generation: u64,
+        dpy: &str,
+        xauth: Option<&std::path::Path>,
+        w: u32,
+        h: u32,
+    ) -> Result<(), i32> {
+        let (output, cur_mode, _) = current(dpy, xauth).ok_or(-2)?;
         let mut st = super::lock(&STATE);
+        if st.as_ref().is_some_and(|s| s.generation != generation || s.display != dpy) {
+            *st = None;
+        }
         let state = st.get_or_insert_with(|| State {
+            generation,
             display: dpy.to_string(),
+            xauthority: xauth.map(std::path::Path::to_path_buf),
             output: output.clone(),
             start: cur_mode,
             added: Vec::new(),
@@ -203,12 +221,12 @@ mod lin {
         newmode.extend(timings.split_whitespace());
         // A mode of that name left from an earlier switch refuses `--newmode`
         // harmlessly, and `--addmode` then finds it.
-        let _ = xrandr(dpy, &newmode);
-        let _ = xrandr(dpy, &["--addmode", &output, &name]);
+        let _ = xrandr(dpy, xauth, &newmode);
+        let _ = xrandr(dpy, xauth, &["--addmode", &output, &name]);
         if name != state.start && !state.added.contains(&name) {
             state.added.push(name.clone());
         }
-        let switched = xrandr(dpy, &["--output", &output, "--mode", &name]);
+        let switched = xrandr(dpy, xauth, &["--output", &output, "--mode", &name]);
         super::MODE_GENERATION.fetch_add(1, Ordering::AcqRel);
         if let Err(e) = switched {
             // ⚠️ The parameter is `dpy`, never `display`: tracing's macros
@@ -218,7 +236,7 @@ mod lin {
             tracing::warn!(dpy = %dpy, %name, %e, "display-match: xrandr refused the mode");
             return Err(-3);
         }
-        match current(dpy) {
+        match current(dpy, xauth) {
             Some((_, _, wh)) if wh == (w, h) => Ok(()),
             other => {
                 tracing::warn!(dpy = %dpy, %name, ?other, "display-match: the screen did not follow the mode");
@@ -228,18 +246,40 @@ mod lin {
     }
 
     /// Back to the start mode, then the added modes removed. No-op when no
-    /// switch happened.
-    pub fn restore() {
-        let Some(st) = super::lock(&STATE).take() else {
+    /// switch happened or when `expected_gen` no longer matches the active VD
+    /// generation.
+    pub fn restore_for_gen(expected_gen: Option<u64>) {
+        let st = {
+            let mut guard = super::lock(&STATE);
+            if let Some(want) = expected_gen {
+                if guard.as_ref().is_none_or(|s| s.generation != want) {
+                    return;
+                }
+                if crate::virtual_desktop::current_generation() != want {
+                    *guard = None;
+                    return;
+                }
+            }
+            guard.take()
+        };
+        let Some(st) = st else {
             return;
         };
-        if let Err(e) = xrandr(&st.display, &["--output", &st.output, "--mode", &st.start]) {
+        let xa = st.xauthority.as_deref();
+        if let Err(e) = xrandr(&st.display, xa, &["--output", &st.output, "--mode", &st.start]) {
             tracing::warn!(display = %st.display, start = %st.start, %e, "display-match: restore failed");
         }
         for name in &st.added {
-            let _ = xrandr(&st.display, &["--delmode", &st.output, name]);
-            let _ = xrandr(&st.display, &["--rmmode", name]);
+            let _ = xrandr(&st.display, xa, &["--delmode", &st.output, name]);
+            let _ = xrandr(&st.display, xa, &["--rmmode", name]);
         }
+        super::MODE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Clear cached VD display-match state on teardown without running `xrandr`
+    /// against an already-terminated X server.
+    pub fn reset_without_xrandr() {
+        *super::lock(&STATE) = None;
         super::MODE_GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -265,6 +305,7 @@ pub fn x11_offered() -> bool {
         && std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
         && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|w| w.is_empty())
         && !crate::virtual_desktop::active()
+        && !crate::virtual_desktop::armed()
 }
 
 /// FR-97 P3e-2 — one output, as `xrandr --current` lists it.
@@ -763,6 +804,13 @@ pub fn apply(req_w: u32, req_h: u32) -> Result<(u32, u32), ApplyError> {
             }
             return Err(ApplyError::Unsupported);
         };
+        let target = crate::virtual_desktop::current_target();
+        let xauth = target
+            .as_ref()
+            .and_then(|t| t.xauthority.as_deref())
+            .map(std::path::Path::to_path_buf)
+            .or_else(crate::virtual_desktop::xauthority);
+        let vd_gen = target.as_ref().map_or(0, |t| t.generation);
         let Some((w, h)) =
             virtual_mode_for(req_w, req_h, crate::virtual_desktop::XORG_VIDEO_RAM_KIB)
         else {
@@ -772,10 +820,10 @@ pub fn apply(req_w: u32, req_h: u32) -> Result<(u32, u32), ApplyError> {
                 modes: 0,
             });
         };
-        if lin::current(&dpy).map(|c| c.2) == Some((w, h)) {
+        if lin::current(&dpy, xauth.as_deref()).map(|c| c.2) == Some((w, h)) {
             return Ok((w, h)); // already there — nothing to change/restore
         }
-        lin::apply_mode(&dpy, w, h)
+        lin::apply_mode(vd_gen, &dpy, xauth.as_deref(), w, h)
             .map(|_| (w, h))
             .map_err(ApplyError::SwitchFailed)
     }
@@ -788,12 +836,25 @@ pub fn apply(req_w: u32, req_h: u32) -> Result<(u32, u32), ApplyError> {
 
 /// Restore the original display mode (safe to call when nothing changed).
 pub fn restore() {
+    restore_with_vd_gen(None);
+}
+
+fn restore_with_vd_gen(expected_vd_gen: Option<u64>) {
     #[cfg(target_os = "windows")]
-    win::restore();
+    {
+        let _ = expected_vd_gen;
+        win::restore();
+    }
     #[cfg(target_os = "linux")]
     {
-        lin::restore();
-        x11::restore();
+        lin::restore_for_gen(expected_vd_gen);
+        if expected_vd_gen.is_none() {
+            x11::restore();
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = expected_vd_gen;
     }
 }
 
@@ -808,31 +869,72 @@ pub fn restore() {
 // as the underlying `rc:display-match` semantics). The CDS_FULLSCREEN
 // process-exit auto-restore is untouched.
 
-static DM_OWNER: std::sync::Mutex<Option<bson::oid::ObjectId>> = std::sync::Mutex::new(None);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DmOwner {
+    session: meshharbor_id::ObjectId,
+    vd_gen: Option<u64>,
+}
+
+static DM_OWNER: std::sync::Mutex<Option<DmOwner>> = std::sync::Mutex::new(None);
 
 /// [`apply`] with ownership: on success the session becomes the owner.
 pub fn apply_for(
-    session: bson::oid::ObjectId,
+    session: meshharbor_id::ObjectId,
     req_w: u32,
     req_h: u32,
 ) -> Result<(u32, u32), ApplyError> {
     let picked = apply(req_w, req_h)?;
-    *DM_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    let vd_gen = {
+        let g = crate::virtual_desktop::current_generation();
+        (g != 0).then_some(g)
+    };
+    *DM_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(DmOwner { session, vd_gen });
     Ok(picked)
 }
 
 /// [`restore`] gated on ownership: restores (and clears the owner) only when
 /// `session` is the current owner. `true` when a restore actually ran.
-pub fn restore_for(session: bson::oid::ObjectId) -> bool {
+pub fn restore_for(session: meshharbor_id::ObjectId) -> bool {
+    restore_for_generation(session, None)
+}
+
+/// Generation-fenced [`restore_for`]: when `expected_vd_gen` is `Some(g)`,
+/// refuses to mutate a newer VD generation (preventing a detached peer-drop
+/// restore thread from reverting the display mode of generation `g + 1`).
+pub fn restore_for_generation(
+    session: meshharbor_id::ObjectId,
+    expected_vd_gen: Option<u64>,
+) -> bool {
+    if let Some(g) = expected_vd_gen
+        && crate::virtual_desktop::current_generation() != g
+    {
+        return false;
+    }
     let mut owner = DM_OWNER.lock().unwrap_or_else(|e| e.into_inner());
-    if *owner == Some(session) {
+    let matches = owner.is_some_and(|o| {
+        o.session == session
+            && expected_vd_gen.is_none_or(|g| o.vd_gen == Some(g))
+    });
+    if matches {
         *owner = None;
         drop(owner);
-        restore();
+        restore_with_vd_gen(expected_vd_gen);
         true
     } else {
         false
     }
+}
+
+/// Clear display-match ownership, pending requests, and cached VD xrandr state
+/// when a Linux virtual desktop generation stops.
+pub fn reset_for_vd_teardown() {
+    *DM_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    #[cfg(target_os = "linux")]
+    lin::reset_without_xrandr();
 }
 
 // ── FR-108: the device decides, and answers ─────────────────────────────────
@@ -949,7 +1051,7 @@ fn hands_the_screen_back(r: Refusal) -> bool {
 /// FR-108 — a viewer asked to match `req_w × req_h`. Blocks on OS calls: run
 /// it off the async threads. A request answered `locked` is kept for the
 /// session's unlock (P1b, [`on_unlock`]); any other answer drops it.
-pub fn request_for(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answer {
+pub fn request_for(session: meshharbor_id::ObjectId, req_w: u32, req_h: u32) -> Answer {
     let answer = decide_request(session, req_w, req_h);
     if answer == Answer::Refused(Refusal::Locked) {
         pending_set(session, req_w, req_h);
@@ -959,7 +1061,7 @@ pub fn request_for(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answ
     answer
 }
 
-fn decide_request(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answer {
+fn decide_request(session: meshharbor_id::ObjectId, req_w: u32, req_h: u32) -> Answer {
     // FR-108 P2 — a Linux virtual desktop on Xorg with the dummy driver can
     // switch. It is this daemon's own display, so nobody can be at its screen:
     // unattended by construction, and the owner's `never` still holds.
@@ -1004,23 +1106,23 @@ fn decide_request(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answe
 // ── FR-108 P1b: the locked host at the unlock, the person coming back ──────
 
 /// Requests answered `locked`, kept per session for its unlock.
-static PENDING: std::sync::Mutex<Vec<(bson::oid::ObjectId, u32, u32)>> =
+static PENDING: std::sync::Mutex<Vec<(meshharbor_id::ObjectId, u32, u32)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn pending_set(session: bson::oid::ObjectId, w: u32, h: u32) {
+fn pending_set(session: meshharbor_id::ObjectId, w: u32, h: u32) {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     p.retain(|(s, _, _)| *s != session);
     p.push((session, w, h));
 }
 
-fn pending_take(session: bson::oid::ObjectId) -> Option<(u32, u32)> {
+fn pending_take(session: meshharbor_id::ObjectId) -> Option<(u32, u32)> {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let i = p.iter().position(|(s, _, _)| *s == session)?;
     let (_, w, h) = p.remove(i);
     Some((w, h))
 }
 
-fn pending_forget(session: bson::oid::ObjectId) {
+fn pending_forget(session: meshharbor_id::ObjectId) {
     PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1031,14 +1133,17 @@ fn pending_forget(session: bson::oid::ObjectId) {
 /// for is decided again, now. Unlocked by the controller (machine input) with
 /// no person since the lock, that switches; unlocked by the person, that is
 /// `attended`. `None` when nothing was waiting. Blocks on OS calls.
-pub fn on_unlock(session: bson::oid::ObjectId) -> Option<Answer> {
+pub fn on_unlock(session: meshharbor_id::ObjectId) -> Option<Answer> {
     let (w, h) = pending_take(session)?;
     Some(request_for(session, w, h))
 }
 
 /// P1b — does this session hold the mode it applied?
-pub fn owns_mode(session: bson::oid::ObjectId) -> bool {
-    *DM_OWNER.lock().unwrap_or_else(|e| e.into_inner()) == Some(session)
+pub fn owns_mode(session: meshharbor_id::ObjectId) -> bool {
+    DM_OWNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|o| o.session == session)
 }
 
 /// P1b — should a mode this session holds go back now, and why? Pure. The
@@ -1067,7 +1172,7 @@ pub fn hand_back(
 /// a person who came back, or the owner's `never`, gets the screen back at
 /// once, and the viewer is told. It is not re-applied until the viewer asks
 /// again. Blocks on OS calls.
-pub fn on_tick(session: bson::oid::ObjectId) -> Option<Answer> {
+pub fn on_tick(session: meshharbor_id::ObjectId) -> Option<Answer> {
     // The virtual desktop is the daemon's own: nobody comes back to it.
     let presence = || {
         if crate::virtual_desktop::switchable_display().is_some() {
@@ -1085,7 +1190,7 @@ pub fn on_tick(session: bson::oid::ObjectId) -> Option<Answer> {
 }
 
 /// P1b — the session ended: drop what it was waiting for.
-pub fn forget(session: bson::oid::ObjectId) {
+pub fn forget(session: meshharbor_id::ObjectId) {
     pending_forget(session);
 }
 
@@ -1439,8 +1544,8 @@ mod fr108_tests {
     /// latest one per session, taken once, and dropped when the session ends.
     #[test]
     fn a_locked_request_waits_for_its_session() {
-        let a = bson::oid::ObjectId::new();
-        let b = bson::oid::ObjectId::new();
+        let a = meshharbor_id::ObjectId::new();
+        let b = meshharbor_id::ObjectId::new();
         pending_set(a, 946, 598);
         pending_set(a, 1600, 900);
         pending_set(b, 800, 600);
@@ -1455,7 +1560,7 @@ mod fr108_tests {
     #[cfg(not(target_os = "windows"))]
     fn elsewhere_every_request_is_unsupported() {
         assert_eq!(
-            request_for(bson::oid::ObjectId::new(), 1600, 900),
+            request_for(meshharbor_id::ObjectId::new(), 1600, 900),
             Answer::Refused(Refusal::Unsupported)
         );
     }
@@ -1470,18 +1575,44 @@ mod ownership_tests {
     /// Off-Windows `apply` errs, so drive the slot directly where needed.
     #[test]
     fn restore_is_owner_gated_and_takeover_moves_ownership() {
-        let a = bson::oid::ObjectId::new();
-        let b = bson::oid::ObjectId::new();
+        let a = meshharbor_id::ObjectId::new();
+        let b = meshharbor_id::ObjectId::new();
+        let own_a = DmOwner {
+            session: a,
+            vd_gen: None,
+        };
+        let own_b = DmOwner {
+            session: b,
+            vd_gen: None,
+        };
         // Seed ownership as a successful apply_for(a) would.
-        *DM_OWNER.lock().unwrap() = Some(a);
+        *DM_OWNER.lock().unwrap() = Some(own_a);
         assert!(!restore_for(b), "non-owner must not restore");
-        assert_eq!(*DM_OWNER.lock().unwrap(), Some(a), "owner unchanged");
+        assert_eq!(*DM_OWNER.lock().unwrap(), Some(own_a), "owner unchanged");
         // Takeover: B applies (simulate the post-apply ownership write).
-        *DM_OWNER.lock().unwrap() = Some(b);
+        *DM_OWNER.lock().unwrap() = Some(own_b);
         assert!(!restore_for(a), "displaced owner must not restore");
         assert!(restore_for(b), "current owner restores");
         assert_eq!(*DM_OWNER.lock().unwrap(), None, "slot cleared");
         assert!(!restore_for(b), "idempotent once cleared");
+    }
+
+    #[test]
+    fn restore_for_generation_fences_stale_generation_and_teardown_resets() {
+        let a = meshharbor_id::ObjectId::new();
+        *DM_OWNER.lock().unwrap() = Some(DmOwner {
+            session: a,
+            vd_gen: Some(42),
+        });
+        // Current VD generation is 0 (not 42): stale generation restore must
+        // refuse without mutating DM_OWNER.
+        assert!(
+            !restore_for_generation(a, Some(42)),
+            "mismatched VD generation must be fenced"
+        );
+        assert!(owns_mode(a));
+        reset_for_vd_teardown();
+        assert!(!owns_mode(a), "teardown reset must clear owner");
     }
 }
 

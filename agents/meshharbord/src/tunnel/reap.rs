@@ -24,7 +24,7 @@
 //! than lost. Per org, not per process: a process-global sender would land a
 //! secondary org's reap in the primary's maps.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use tokio::sync::mpsc;
 
 /// Which transport event reported the client gone. Carried for the one log

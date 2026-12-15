@@ -130,7 +130,22 @@ struct Conn {
 
 impl Conn {
     fn open() -> Result<Conn, (NoDisplay, String)> {
-        let (conn, n) = x11rb::connect(None).map_err(|e| (classify(&e), e.to_string()))?;
+        let (conn, n) = if let Some(target) = crate::virtual_desktop::current_target() {
+            crate::virtual_desktop::connect_x11_target(&target.display, target.xauthority.as_deref())
+                .ok_or_else(|| {
+                    (
+                        NoDisplay::Unreachable,
+                        format!("virtual desktop {} is unreachable", target.display),
+                    )
+                })?
+        } else if crate::virtual_desktop::armed() {
+            return Err((
+                NoDisplay::Unreachable,
+                "virtual desktop is currently stopped".to_string(),
+            ));
+        } else {
+            x11rb::connect(None).map_err(|e| (classify(&e), e.to_string()))?
+        };
         let s = conn
             .setup()
             .roots
@@ -301,6 +316,7 @@ impl SessionFacts {
 
 pub struct X11Host {
     conn: Option<Conn>,
+    vd_gen: u64,
     next_connect: Option<Instant>,
     /// Why the last connect failed, while backing off.
     no_display: NoDisplay,
@@ -311,6 +327,7 @@ impl X11Host {
     pub fn new() -> X11Host {
         X11Host {
             conn: None,
+            vd_gen: 0,
             next_connect: None,
             no_display: NoDisplay::Unreachable,
             facts: SessionFacts::default(),
@@ -321,6 +338,12 @@ impl X11Host {
     /// server restarts with every login, so a dead connection is dropped and
     /// opened again rather than kept.
     fn conn(&mut self) -> Result<&Conn, NoDisplay> {
+        let cur_gen = crate::virtual_desktop::current_generation();
+        if cur_gen != self.vd_gen {
+            self.conn = None;
+            self.next_connect = None;
+            self.vd_gen = cur_gen;
+        }
         if self.conn.is_none() {
             let now = Instant::now();
             if self.next_connect.is_some_and(|t| now < t) {
@@ -387,13 +410,22 @@ impl Host for X11Host {
     }
 
     fn session(&mut self) -> SessionState {
-        if std::env::var_os("DISPLAY").is_none() {
-            // A Wayland-only session, or a root daemon nobody gave a display.
-            return SessionState::Unsupported(if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                Reason::Wayland
-            } else {
-                Reason::Unsupported
-            });
+        let vd_target = crate::virtual_desktop::current_target();
+        if vd_target.is_none() {
+            if crate::virtual_desktop::armed() {
+                if self.conn.is_some() {
+                    self.conn = None;
+                }
+                return SessionState::Absent;
+            }
+            if std::env::var_os("DISPLAY").is_none() {
+                // A Wayland-only session, or a root daemon nobody gave a display.
+                return SessionState::Unsupported(if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    Reason::Wayland
+                } else {
+                    Reason::Unsupported
+                });
+            }
         }
         let c = match self.conn() {
             Ok(c) => c,
@@ -406,6 +438,11 @@ impl Host for X11Host {
         }
         if !c.has_idle {
             return SessionState::Unsupported(Reason::NoIdleClock);
+        }
+        if vd_target.is_some() {
+            // The daemon's own virtual desktop has no logind session or screen
+            // lock; never consult an unrelated host/xrdp session's lock state.
+            return SessionState::Present;
         }
         self.facts.refresh(Instant::now());
         match &self.facts.current {

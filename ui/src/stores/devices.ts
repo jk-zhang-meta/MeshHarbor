@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '@/api/client'
 import type { GeoLevel } from '@/utils/deviceLocation'
-import { mergeNameSync, type NameSync } from '@/utils/nameSync'
+import { mergeNameSync, replaceNameSyncSnapshot, type NameSync } from '@/utils/nameSync'
+import { useTenantStore } from './tenant'
 import type { ZoneSource } from '@/utils/deviceLocation'
 import type { InviteWindow } from '@/utils/inviteWindow'
 
@@ -172,13 +173,43 @@ export const useDeviceStore = defineStore('devices', () => {
   const totalPages = ref(1)
   const loading = ref(false)
   const error = ref<string | null>(null)
+  // Bumped whenever a WS `device:presence` event actually changes a visible
+  // row or references an off-page agent so filtered grids & facets reconcile.
+  const presenceDirtySeq = ref(0)
   // Monotonic guard: a slow page-1 response must not clobber page-2 rows.
   let fetchSeq = 0
 
-  async function fetchDevices(tenantId: string, opts: DeviceFetchOpts = {}) {
+  // O(1) lookup maps over reactive grid rows (only rebuild when rows/ids/kinds change).
+  const agentRowById = computed(() => {
+    const map = new Map<string, DeviceRow>()
+    for (const row of items.value) {
+      if (row.kind === 'agent' && !map.has(row.id)) map.set(row.id, row)
+    }
+    return map
+  })
+
+  const rowById = computed(() => {
+    const map = new Map<string, DeviceRow>()
+    for (const row of items.value) {
+      if (!map.has(row.id)) map.set(row.id, row)
+    }
+    return map
+  })
+
+  async function fetchDevices(tenantId: string, opts: DeviceFetchOpts = {}): Promise<boolean> {
+    const tenantStore = useTenantStore()
+    const currentTidAtStart = tenantStore.current?.id ?? null
+    if (currentTidAtStart !== null && currentTidAtStart !== tenantId) {
+      return false
+    }
     loading.value = true
     error.value = null
     const seq = ++fetchSeq
+    const isStaleFetch = () => {
+      if (seq !== fetchSeq) return true
+      const currentTid = tenantStore.current?.id ?? null
+      return currentTid !== null && currentTid !== tenantId
+    }
     try {
       const params = new URLSearchParams()
       params.set('page', String(opts.page ?? page.value))
@@ -207,10 +238,14 @@ export const useDeviceStore = defineStore('devices', () => {
       const data = await api.get<DeviceListResponse>(
         `/tenant/${tenantId}/device?${params.toString()}`,
       )
-      if (seq !== fetchSeq) return // a newer fetch superseded this one
+      if (isStaleFetch()) return false // a newer fetch or tenant switch superseded this one
+      const existingByKey = new Map<string, DeviceRow>()
+      for (const row of items.value) {
+        existingByKey.set(`${row.kind}\0${row.id}`, row)
+      }
       items.value = data.items.map((incoming) => {
-        const current = items.value.find((row) => row.id === incoming.id && row.kind === incoming.kind)
-        return current ? mergeNameSync(current, incoming) : incoming
+        const current = existingByKey.get(`${incoming.kind}\0${incoming.id}`)
+        return current ? replaceNameSyncSnapshot(current, incoming) : incoming
       })
       owners.value = Array.isArray(data.owners) ? data.owners : []
       facets.value = data.facets ?? null
@@ -218,8 +253,10 @@ export const useDeviceStore = defineStore('devices', () => {
       page.value = data.page
       perPage.value = data.per_page
       totalPages.value = data.total_pages
+      return true
     } catch (e) {
-      if (seq === fetchSeq) error.value = (e as Error).message
+      if (isStaleFetch()) return false
+      error.value = (e as Error).message
       throw e
     } finally {
       if (seq === fetchSeq) loading.value = false
@@ -227,22 +264,38 @@ export const useDeviceStore = defineStore('devices', () => {
   }
 
   /** Patch presence in place from the `device:presence` WS event (agents
-   *  only — tunnel clients never appear in it). Unknown ids are ignored;
-   *  the next fetch converges. */
+   *  only — tunnel clients never appear in it). Unknown ids or real presence
+   *  transitions bump `presenceDirtySeq` so filtered views & facet counts
+   *  schedule a full reconciliation. */
   function applyPresence(updates?: Array<{ agent_id: string; presence?: DevicePresence }>) {
     if (!updates?.length) return
+    const byId = agentRowById.value
+    let changed = false
     for (const u of updates) {
-      const row = items.value.find((r) => r.kind === 'agent' && r.id === u.agent_id)
-      if (row && u.presence) {
-        row.presence = u.presence
-        row.is_online = u.presence === 'online'
+      if (!u.presence) continue
+      const row = byId.get(u.agent_id)
+      if (!row) {
+        changed = true
+        continue
       }
+      const isOnline = u.presence === 'online'
+      if (row.presence !== u.presence) {
+        row.presence = u.presence
+        changed = true
+      }
+      if (row.is_online !== isOnline) {
+        row.is_online = isOnline
+        changed = true
+      }
+    }
+    if (changed) {
+      presenceDirtySeq.value += 1
     }
   }
 
   /** Merge a fresh row (e.g. from an edit response) into the current page. */
   function patchRow(partial: Partial<DeviceRow> & { id: string }, unverifiedSave = false) {
-    const row = items.value.find((r) => r.id === partial.id)
+    const row = rowById.value.get(partial.id)
     if (row) {
       if (unverifiedSave) Object.assign(row, partial, { name_sync: undefined })
       else Object.assign(row, mergeNameSync(row, partial))
@@ -259,6 +312,7 @@ export const useDeviceStore = defineStore('devices', () => {
     totalPages,
     loading,
     error,
+    presenceDirtySeq,
     fetchDevices,
     applyPresence,
     patchRow,

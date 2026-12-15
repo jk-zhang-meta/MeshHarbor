@@ -772,9 +772,7 @@ pub const SW_PACE_FLOOR_FPS: u32 = 30;
     allow(dead_code)
 )]
 pub(crate) fn transport_is_constrained() -> bool {
-    node_env("ICE_RELAY_TCP")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    crate::virtual_desktop::prefer_ice_relay_tcp()
 }
 
 /// Bitrate ceiling (bps) for a constrained relay-TCP transport. Default 3 Mbps;

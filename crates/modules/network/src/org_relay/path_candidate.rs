@@ -9,7 +9,7 @@ use super::{
     peer_relay_mode, plan_mint_candidates_with_trial_diagnostics,
 };
 use crate::NetworkState;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::business_authority::BusinessZone;
 use meshharbor_remote_control::models::{
     NodeRef, OverlayNode, PeerRelayDenyReason as Deny, PeerRelayMode, peer_relay_limits as limits,
@@ -101,36 +101,56 @@ pub(super) async fn prepare_reusing(
     for_trial: bool,
     reuse: Option<&OrgRelaySession>,
 ) -> Result<PreparedGraph, Deny> {
+    prepare_with_pair_fallback(state, requester, peer, for_trial, reuse)
+        .await
+        .map(|(graph, _)| graph)
+        .map_err(|(deny, _)| deny)
+}
+
+/// Snapshot a path graph and, whenever the exact `ZoneScope::Pair` verdict was
+/// already determined at the same eligibility epoch, return it so callers like
+/// `maybe_mint` / `maybe_mint_fallback` do not run a redundant second
+/// `plan_mint_candidates` pass.
+pub(super) async fn prepare_with_pair_fallback(
+    state: &NetworkState,
+    requester: &OverlayNode,
+    peer: &OverlayNode,
+    for_trial: bool,
+    reuse: Option<&OrgRelaySession>,
+) -> Result<
+    (PreparedGraph, Option<(u64, Result<Plan, Deny>)>),
+    (Deny, Option<(u64, Deny)>),
+> {
     if requester.tenant_id != peer.tenant_id {
-        return Err(Deny::CrossTenant);
+        return Err((Deny::CrossTenant, None));
     }
     if requester.network_id != peer.network_id || requester.node_ref == peer.node_ref {
-        return Err(Deny::RequesterUnsupported);
+        return Err((Deny::RequesterUnsupported, None));
     }
     let (Some(a), Some(b)) = (requester.id, peer.id) else {
-        return Err(Deny::RequesterUnsupported);
+        return Err((Deny::RequesterUnsupported, None));
     };
     if a == b {
-        return Err(Deny::RequesterUnsupported);
+        return Err((Deny::RequesterUnsupported, None));
     }
     let epoch = state.org_relay.eligibility_generation();
     let mode = peer_relay_mode(state, requester.tenant_id).await;
     if mode == PeerRelayMode::Off {
-        return Err(Deny::OrgDisabled);
+        return Err((Deny::OrgDisabled, Some((epoch, Deny::OrgDisabled))));
     }
     let (a_extra, b_extra) = (
         state.org_relay.join_extras(a),
         state.org_relay.join_extras(b),
     );
     if for_trial && (!a_extra.supports_path_backbone_v1 || !b_extra.supports_path_backbone_v1) {
-        return Err(Deny::RequesterUnsupported);
+        return Err((Deny::RequesterUnsupported, None));
     }
     use crate::business_isolation::{self as iso, Mode};
     let iso_mode = iso::mode(state);
     let enforce_zone = iso_mode == Mode::Enforce;
     let nz_snap = crate::network_zones::TenantZoneSnapshot::load(state, requester.tenant_id).await;
     if nz_snap.read_failed {
-        return Err(Deny::PolicyUnreadable);
+        return Err((Deny::PolicyUnreadable, None));
     }
     let network_zones_active = nz_snap.has_zones();
     let (requester_gateways, peer_gateways, network_zones_backbone_only) = if network_zones_active {
@@ -143,12 +163,12 @@ pub(super) async fn prepare_reusing(
             peer_res,
             meshharbor_remote_control::models::DeviceZoneResolution::UnresolvedStrict
         ) {
-            return Err(Deny::ZoneDenied);
+            return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
         }
         let req_gw = nz_snap.gateway_set_for(req_res).unwrap_or_default();
         let peer_gw = nz_snap.gateway_set_for(peer_res).unwrap_or_default();
         if req_gw.is_empty() || peer_gw.is_empty() {
-            return Err(Deny::ZoneDenied);
+            return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
         }
         let bb_only = crate::network_zones::TenantZoneSnapshot::pair_requires_backbone_only(
             req_res, peer_res,
@@ -157,7 +177,7 @@ pub(super) async fn prepare_reusing(
             && req_gw.is_disjoint(&peer_gw)
             && (!a_extra.supports_backbone_only_v1 || !b_extra.supports_backbone_only_v1)
         {
-            return Err(Deny::ZoneDenied);
+            return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
         }
         (Some(req_gw), Some(peer_gw), bb_only)
     } else {
@@ -188,7 +208,7 @@ pub(super) async fn prepare_reusing(
         {
             Ok(roles) => (unknown_role_mode != Mode::Off).then_some(roles),
             Err(_) if enforce_zone => {
-                return Err(Deny::PolicyUnreadable);
+                return Err((Deny::PolicyUnreadable, None));
             }
             Err(_) => None,
         };
@@ -204,7 +224,7 @@ pub(super) async fn prepare_reusing(
                     unknown_devices.push(iso::Lines::node_label(peer));
                 }
                 if enforce_zone && unknown_role_mode == Mode::Enforce {
-                    return Err(Deny::ZoneDenied);
+                    return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
                 }
                 iso::log_unknown_role_with_peers(
                     requester.tenant_id,
@@ -236,16 +256,13 @@ pub(super) async fn prepare_reusing(
                     requester.tenant_id,
                 )
                 .await
-                .map_err(|_| Deny::PolicyUnreadable)?;
+                .map_err(|_| (Deny::PolicyUnreadable, None))?;
                 if servers.iter().any(|agent| agent.id == Some(*a))
                     && servers.iter().any(|agent| agent.id == Some(*b))
                 {
-                    let network = state
-                        .overlay_networks
-                        .find_for_tenant(requester.tenant_id)
+                    let network = crate::overlay::overlay_network_cached(state, requester.tenant_id)
                         .await
-                        .map_err(|_| Deny::PolicyUnreadable)?
-                        .ok_or(Deny::PolicyUnreadable)?;
+                        .map_err(|_| (Deny::PolicyUnreadable, None))?;
                     let pair = meshharbor_remote_control::models::ServerLink::ordered(*a, *b);
                     Some(
                         network
@@ -263,29 +280,27 @@ pub(super) async fn prepare_reusing(
         None
     };
     if server_pair == Some(false) {
-        return Err(Deny::ZoneDenied);
+        return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
     }
     let linked_servers = enforce_zone && !known_crossing && server_pair == Some(true);
     if enforce_pair_zone && !linked_servers && (za.is_none() || zb.is_none()) {
-        return Err(Deny::ZoneDenied);
+        return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
     }
     if enforce_pair_zone
         && !linked_servers
         && za != zb
         && (!a_extra.supports_backbone_only_v1 || !b_extra.supports_backbone_only_v1)
     {
-        return Err(Deny::ZoneDenied);
+        return Err((Deny::ZoneDenied, None));
     }
-    let network = state
-        .overlay_networks
-        .get_or_create(requester.tenant_id)
+    let network = crate::overlay::overlay_network_cached(state, requester.tenant_id)
         .await
-        .map_err(|_| Deny::PolicyUnreadable)?;
+        .map_err(|_| (Deny::PolicyUnreadable, None))?;
     if network.id != Some(requester.network_id) || network.peer_relay_mode != mode {
-        return Err(Deny::PolicyUnreadable);
+        return Err((Deny::PolicyUnreadable, None));
     }
     if network.mtu > limits::BACKBONE_MAX_OVERLAY_MTU {
-        return Err(Deny::RequesterUnsupported);
+        return Err((Deny::RequesterUnsupported, None));
     }
 
     // Outside Enforce, preserve the existing Pair gate's Off/Warn behavior (or
@@ -300,9 +315,11 @@ pub(super) async fn prepare_reusing(
             }
             (true, false, Some(a), Some(_)) => vec![(ZoneScope::Pair, Some(a))],
             (false, _, _, _) => vec![(ZoneScope::Pair, None)],
-            _ => return Err(Deny::ZoneDenied),
+            _ => return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied)))),
         }
     };
+    let single_scope = scopes.len() == 1;
+    let mut cached_pair_verdict: Option<(u64, Result<Plan, Deny>)> = None;
     let mut inputs = Vec::new();
     let mut plans = HashMap::new();
     let mut trial_diagnostic = TrialUnknownZoneDiagnostics::default();
@@ -312,7 +329,7 @@ pub(super) async fn prepare_reusing(
         } else {
             None
         };
-        let candidates = plan_mint_candidates_with_trial_diagnostics(
+        let candidates = match plan_mint_candidates_with_trial_diagnostics(
             state,
             requester,
             peer,
@@ -321,7 +338,40 @@ pub(super) async fn prepare_reusing(
             network_zones_active,
             diagnostic,
         )
-        .await?;
+        .await
+        {
+            Ok(c) => c,
+            Err(d) => {
+                let cacheable = single_scope
+                    && reuse.is_none()
+                    && matches!(scope, ZoneScope::Pair | ZoneScope::NetworkZoneGraph)
+                    && !matches!(d, Deny::PolicyUnreadable);
+                return Err((d, cacheable.then_some((epoch, d))));
+            }
+        };
+        if single_scope && reuse.is_none() {
+            match scope {
+                ZoneScope::Pair => {
+                    cached_pair_verdict =
+                        Some((epoch, candidates.first().cloned().ok_or(Deny::NoRelay)));
+                }
+                ZoneScope::NetworkZoneGraph => {
+                    if let (Some(req_gw), Some(peer_gw)) = (&requester_gateways, &peer_gateways) {
+                        if req_gw.is_disjoint(peer_gw) {
+                            cached_pair_verdict = Some((epoch, Err(Deny::ZoneDenied)));
+                        } else if let Some(plan) = candidates.iter().find(|p| {
+                            p.relay.id != Some(a)
+                                && p.relay.id != Some(b)
+                                && req_gw.contains(&p.relay_agent_id)
+                                && peer_gw.contains(&p.relay_agent_id)
+                        }) {
+                            cached_pair_verdict = Some((epoch, Ok(plan.clone())));
+                        }
+                    }
+                }
+                ZoneScope::Side(_) => {}
+            }
+        }
         for plan in candidates {
             let relay_zone = node_zone(state, &plan.relay).await;
             if enforce_pair_zone && !linked_servers && relay_zone != expected_zone {
@@ -341,14 +391,14 @@ pub(super) async fn prepare_reusing(
                 && (plan.relay.node_ref == requester.node_ref
                     || plan.relay.node_ref == peer.node_ref)
             {
-                return Err(Deny::PolicyUnreadable);
+                return Err((Deny::PolicyUnreadable, None));
             }
             if ((enforce_pair_zone && !linked_servers && za != zb) || network_zones_active)
                 && plan.implicit
             {
-                return Err(Deny::PolicyUnreadable);
+                return Err((Deny::PolicyUnreadable, None));
             }
-            let node_id = plan.relay.id.ok_or(Deny::PolicyUnreadable)?;
+            let node_id = plan.relay.id.ok_or((Deny::PolicyUnreadable, None))?;
             let ready = state.org_relay.join_extras(node_id).relay_backbone_ready;
             let mut eligible = eligible_from_plan(
                 &plan,
@@ -356,20 +406,24 @@ pub(super) async fn prepare_reusing(
                 requester.network_id,
                 relay_zone,
                 ready,
-            )?;
+            )
+            .map_err(|d| (d, None))?;
             if network_zones_active && !enforce_zone && !eligible.implicit {
                 for edge in &mut eligible.approved_edges {
                     edge.cross_border = true;
                 }
             }
             if plans.insert(eligible.node_id, plan).is_some() {
-                return Err(Deny::PolicyUnreadable);
+                return Err((Deny::PolicyUnreadable, None));
             }
             inputs.push(eligible);
         }
     }
     if inputs.is_empty() {
-        return Err(Deny::NoRelay);
+        let cached_err = cached_pair_verdict
+            .as_ref()
+            .and_then(|(ep, r)| r.as_ref().err().map(|&d| (*ep, d)));
+        return Err((Deny::NoRelay, cached_err));
     }
     // Same-zone routers auto-mesh: when Logical Network Zones are configured,
     // two approved routers in the SAME resolved NetworkZone may forward directly
@@ -495,36 +549,39 @@ pub(super) async fn prepare_reusing(
         (a, requester_gateways),
         (b, peer_gateways),
     );
-    let graph =
-        path_graph::build(inputs, &network.cidr, iso_mode).map_err(|_| Deny::PolicyUnreadable)?;
+    let graph = path_graph::build(inputs, &network.cidr, iso_mode)
+        .map_err(|_| (Deny::PolicyUnreadable, None))?;
     // This detects known policy/join changes during reads, not all races; a
     // future mint must validate again under its own reservation boundary.
     if epoch != state.org_relay.eligibility_generation() {
-        return Err(Deny::PolicyUnreadable);
+        return Err((Deny::PolicyUnreadable, None));
     }
-    Ok(PreparedGraph {
-        graph,
-        requester_id: a,
-        peer_id: b,
-        requester_identity: match &requester.node_ref {
-            NodeRef::Agent { agent_id } => *agent_id,
-            NodeRef::TunnelClient { tunnel_client_id } => *tunnel_client_id,
+    Ok((
+        PreparedGraph {
+            graph,
+            requester_id: a,
+            peer_id: b,
+            requester_identity: match &requester.node_ref {
+                NodeRef::Agent { agent_id } => *agent_id,
+                NodeRef::TunnelClient { tunnel_client_id } => *tunnel_client_id,
+            },
+            peer_identity: match &peer.node_ref {
+                NodeRef::Agent { agent_id } => *agent_id,
+                NodeRef::TunnelClient { tunnel_client_id } => *tunnel_client_id,
+            },
+            plans,
+            requester_zone: za,
+            peer_zone: zb,
+            restrict_ends: enforce_pair_zone && !linked_servers,
+            network_zones_active,
+            network_zones_backbone_only,
+            requester_gateways,
+            peer_gateways,
+            eligibility_epoch: epoch,
+            warn_only: mode == PeerRelayMode::Warn,
         },
-        peer_identity: match &peer.node_ref {
-            NodeRef::Agent { agent_id } => *agent_id,
-            NodeRef::TunnelClient { tunnel_client_id } => *tunnel_client_id,
-        },
-        plans,
-        requester_zone: za,
-        peer_zone: zb,
-        restrict_ends: enforce_pair_zone && !linked_servers,
-        network_zones_active,
-        network_zones_backbone_only,
-        requester_gateways,
-        peer_gateways,
-        eligibility_epoch: epoch,
-        warn_only: mode == PeerRelayMode::Warn,
-    })
+        cached_pair_verdict,
+    ))
 }
 
 /// A pair member that is itself an approved relay may end its own path at
@@ -597,14 +654,13 @@ pub(super) fn member_self_end_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::DateTime;
     use meshharbor_core::business_authority::BusinessZone::Mainland;
     fn plan(tenant: ObjectId, agent: ObjectId, node_id: ObjectId, implicit: bool) -> Plan {
         let mut node: OverlayNode = serde_json::from_value(serde_json::json!({
             "tenant_id": tenant, "node_ref": {"kind":"agent", "id": agent},
             "network_id":ObjectId::new(), "machine_id":"m", "name":"n", "overlay_ip":"100.64.0.9",
-            "wg_public_key":"k", "status":"online", "last_seen_at":DateTime::now(),
-            "created_at":DateTime::now(), "updated_at":DateTime::now()
+            "wg_public_key":"k", "status":"online", "last_seen_at":meshharbor_id::now_ms_truncated(),
+            "created_at":meshharbor_id::now_ms_truncated(), "updated_at":meshharbor_id::now_ms_truncated()
         }))
         .unwrap();
         node.id = Some(node_id);

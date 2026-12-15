@@ -265,6 +265,7 @@ describe('NetworkGlobeView', () => {
     expect(stub.attributes('data-lang')).toBe('zh-CN')
     expect(stub.attributes('data-standalone')).toBe('1')
     expect(stub.attributes('data-node-count')).toBe('1')
+    expect(mockFetchMesh).toHaveBeenCalledTimes(1)
     expect(mockFetchMesh).toHaveBeenCalledWith('65f000000000000000000001')
     expect(mockFetchAgents).toHaveBeenCalledWith('65f000000000000000000001')
     wrapper.unmount()

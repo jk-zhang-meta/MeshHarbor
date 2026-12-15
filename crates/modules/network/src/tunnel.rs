@@ -31,7 +31,7 @@
 //! audit log (see `crates/services/src/dao/tunnel_audit.rs`).
 
 use axum::extract::ws::{Message, WebSocket};
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use futures::{SinkExt, StreamExt, stream::SplitSink};
 use meshharbor_remote_control::{
     models::{AgentStatus, NodeRef, OsKind, RelayMode, TunnelAuditEvent, TunnelAuditKind},
@@ -175,7 +175,7 @@ pub async fn handle_tunnel_client_socket(
     presented_generation: u32,
 ) {
     info!(%tunnel_client_id, %tenant_id, %owner_user_id, "tunnel-client WS connected");
-    let conn_established_ms = bson::DateTime::now().timestamp_millis();
+    let conn_established_ms = now_ms_truncated().timestamp_millis();
     let connection_id = uuid::Uuid::new_v4().to_string();
     let overlay_lock = tunnel_overlay_lock(&state, tunnel_client_id);
 
@@ -767,7 +767,7 @@ async fn handle_tunnel_open(
     // the cross-tenant gate ourselves). `find_in_tenant` is wrong
     // here because it scopes by tenant — we need the agent's actual
     // tenant_id to compare. Use a direct lookup via the base DAO.
-    let agent = match state.fleet.agents.base.find_by_id(agent_id).await {
+    let agent = match state.fleet.agents.find_by_id(agent_id).await {
         Ok(a) => a,
         Err(_) => {
             send_msg(
@@ -906,7 +906,7 @@ async fn handle_tunnel_open(
     // a mid-session quarantine from spawning a fresh tunnel.
     if let Principal::Agent(origin_id) = orig.principal {
         let origin_ok = matches!(
-            state.fleet.agents.base.find_by_id(origin_id).await,
+            state.fleet.agents.find_by_id(origin_id).await,
             Ok(a) if a.deleted_at.is_none() && !matches!(a.status, AgentStatus::Quarantined)
         );
         if !origin_ok {
@@ -1225,7 +1225,7 @@ async fn handle_tunnel_open(
             origin_agent_id: orig.origin_agent_id(),
             agent_id,
             user_id: orig.owner_user_id,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             kind: TunnelAuditKind::PeerOpen,
             flow_id: None,
             dst_host: None,
@@ -1364,7 +1364,7 @@ async fn handle_forward_request(
 
     // Re-fetch the agent row each time so a quarantine that lands
     // mid-session bites the next forward.
-    let agent = match state.fleet.agents.base.find_by_id(s.agent_id).await {
+    let agent = match state.fleet.agents.find_by_id(s.agent_id).await {
         Ok(a) => a,
         Err(_) => {
             audit_tcp_reject(
@@ -1618,7 +1618,7 @@ async fn audit_tcp_accept(
             origin_agent_id: orig.origin_agent_id(),
             agent_id: session.agent_id,
             user_id: orig.owner_user_id,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             kind: TunnelAuditKind::TcpAccept,
             flow_id: Some(flow_id),
             dst_host: Some(dst_host.to_string()),
@@ -1660,7 +1660,7 @@ async fn audit_tcp_reject(
             origin_agent_id: orig.origin_agent_id(),
             agent_id: session.agent_id,
             user_id: orig.owner_user_id,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             kind: TunnelAuditKind::TcpReject,
             flow_id: Some(flow_id),
             dst_host: Some(dst_host.to_string()),
@@ -1692,7 +1692,7 @@ async fn audit_peer_close(state: &NetworkState, session: &TunnelSession, orig: &
             origin_agent_id: orig.origin_agent_id(),
             agent_id: session.agent_id,
             user_id: orig.owner_user_id,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             kind: TunnelAuditKind::PeerClose,
             flow_id: None,
             dst_host: None,
@@ -1976,7 +1976,7 @@ async fn audit_tcp_close(
             origin_agent_id: orig.origin_agent_id(),
             agent_id: session.agent_id,
             user_id: orig.owner_user_id,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             kind: TunnelAuditKind::TcpClosed,
             flow_id: Some(flow_id),
             dst_host: None,
@@ -2707,9 +2707,16 @@ async fn temporary_flow_refusal(
         Ok(Some(grant)) => {
             let user = orig.owner_user_id;
             let roles = state
-                .tenants
-                .member_role_ids(s.agent_tenant_id, user)
+                .core
+                .control_cache
+                .tenant_members
+                .get_or_load(&(s.agent_tenant_id, user), || {
+                    state.tenants.find_member(s.agent_tenant_id, user)
+                })
                 .await
+                .ok()
+                .flatten()
+                .map(|m| m.role_ids)
                 .unwrap_or_default();
             (!grant.allows(Some(user), &roles)).then_some("temporary_device")
         }

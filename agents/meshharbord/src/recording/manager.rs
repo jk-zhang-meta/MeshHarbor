@@ -67,6 +67,11 @@ struct Active {
     /// Flips to `true` when the child reported `stopped`/`refused`/`error`, or
     /// its stdout closed.
     ended: watch::Receiver<bool>,
+    /// Keeps an on-demand Linux virtual desktop alive for the full lifetime of
+    /// this recording (past viewer disconnect for unattended/remote recordings).
+    /// Cleared immediately when the recorder exits or stops.
+    #[cfg(target_os = "linux")]
+    _vd_lease: Arc<StdMutex<Option<crate::virtual_desktop::VdLease>>>,
 }
 
 /// A folder the recorder decided, for the identity and `record_dir` it was
@@ -84,8 +89,8 @@ struct WhereCache {
 /// session ids).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteInitiator {
-    pub session_id: bson::oid::ObjectId,
-    pub controller_user_id: bson::oid::ObjectId,
+    pub session_id: meshharbor_id::ObjectId,
+    pub controller_user_id: meshharbor_id::ObjectId,
     pub controller_name: String,
 }
 
@@ -203,7 +208,7 @@ impl RecordingManager {
     /// FR-85 P3b-3 — move the remote recording in progress from session
     /// `from` to session `to` (its controller's next one). `false` when it is
     /// not `from`'s any more: idle, local, or already moved.
-    pub fn retarget_remote(&self, from: bson::oid::ObjectId, to: bson::oid::ObjectId) -> bool {
+    pub fn retarget_remote(&self, from: meshharbor_id::ObjectId, to: meshharbor_id::ObjectId) -> bool {
         if !self.snapshot().active {
             return false;
         }
@@ -577,7 +582,28 @@ impl RecordingManager {
             args.push(format!("--remote-user-id={}", r.controller_user_id.to_hex()).into());
             args.push(format!("--remote-user-name={}", r.controller_name).into());
         }
-        let launched = match launch::spawn(identity, &self.exe, &args, &self.child_env()) {
+        // Acquire & hold a virtual-desktop lease BEFORE spawning the recorder
+        // child so an armed on-demand Linux VD starts cleanly and stays alive
+        // for the full duration of unattended/remote recordings even after a
+        // viewer disconnects.
+        #[cfg(target_os = "linux")]
+        let vd_lease = match crate::virtual_desktop::acquire_lease().await {
+            Ok(lease) => lease,
+            Err(e) => {
+                return Err(StartError::Failed(format!(
+                    "could not start virtual desktop for recording: {e:#}"
+                )));
+            }
+        };
+        let mut child_env = self.child_env();
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = vd_lease.as_ref() {
+            child_env.push(("DISPLAY".to_string(), lease.display().to_string()));
+            if let Some(xa) = lease.xauthority() {
+                child_env.push(("XAUTHORITY".to_string(), xa.to_string_lossy().into_owned()));
+            }
+        }
+        let launched = match launch::spawn(identity, &self.exe, &args, &child_env) {
             Ok(l) => l,
             Err(e) => {
                 return Err(StartError::Failed(format!(
@@ -590,6 +616,10 @@ impl RecordingManager {
             stdout,
             child,
         } = launched;
+        #[cfg(target_os = "linux")]
+        let vd_lease_slot = Arc::new(StdMutex::new(vd_lease));
+        #[cfg(target_os = "linux")]
+        let vd_lease_for_reader = vd_lease_slot.clone();
 
         // A fresh state for this recording; the last one's ending stays.
         if let Ok(mut s) = self.state.lock() {
@@ -657,12 +687,25 @@ impl RecordingManager {
                 });
             }
             let _ = ended_tx.send(true);
+            // Release the virtual-desktop lease as soon as the recorder child
+            // finishes so the 15-minute warm-idle grace window starts even if
+            // the recording ended naturally (`--max-minutes`, error, crash)
+            // without an explicit `stop()` call.
+            #[cfg(target_os = "linux")]
+            {
+                let _ = vd_lease_for_reader
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+            }
         });
 
         *guard = Some(Active {
             stdin,
             child,
             ended: ended_rx.clone(),
+            #[cfg(target_os = "linux")]
+            _vd_lease: vd_lease_slot,
         });
         drop(guard);
 

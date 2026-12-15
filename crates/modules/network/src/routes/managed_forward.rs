@@ -13,14 +13,14 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use bson::{DateTime, doc, oid::ObjectId};
 use meshharbor_core::guards::require_permission;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use serde::{Deserialize, Serialize};
 
 use crate::NetworkState;
-use crate::managed_forward::{self, COLLECTION, Desired, ForwardSpec, ManagedForward, Plan};
+use crate::managed_forward::{self, Desired, ForwardSpec, ManagedForward, Plan};
 
 async fn gate(
     state: &NetworkState,
@@ -87,8 +87,8 @@ impl From<&ManagedForward> for ForwardView {
                     verified: "unverified",
                 }
             },
-            created_at: f.created_at.try_to_rfc3339_string().unwrap_or_default(),
-            updated_at: f.updated_at.try_to_rfc3339_string().unwrap_or_default(),
+            created_at: f.created_at.to_rfc3339_utc(),
+            updated_at: f.updated_at.to_rfc3339_utc(),
         }
     }
 }
@@ -118,7 +118,7 @@ fn verify(
     else {
         return;
     };
-    let Some(row) = inv.filter(|r| r.fresh(DateTime::now()) && r.received_at > a.at) else {
+    let Some(row) = inv.filter(|r| r.fresh(now_ms_truncated()) && r.received_at > a.at) else {
         return;
     };
     let bind: Option<std::net::IpAddr> = f.spec.bind_addr.parse().ok();
@@ -244,7 +244,7 @@ pub async fn create(
             }),
         ));
     }
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let f = ManagedForward {
         id: ObjectId::new(),
         tenant_id: tid,
@@ -256,13 +256,24 @@ pub async fn create(
         deleted_at: None,
         applied: None,
     };
-    state
-        .core
-        .db
-        .collection::<ManagedForward>(COLLECTION)
-        .insert_one(&f)
-        .await
-        .map_err(internal)?;
+    let spec_json = serde_json::to_value(&f.spec).map_err(internal)?;
+    sqlx::query(
+        "INSERT INTO managed_forwards \
+             (id, tenant_id, revision, spec, created_by, created_at, updated_at, deleted_at, applied) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(f.id)
+    .bind(f.tenant_id)
+    .bind(i64::try_from(f.revision).unwrap_or(1))
+    .bind(spec_json)
+    .bind(f.created_by)
+    .bind(f.created_at)
+    .bind(f.updated_at)
+    .bind(f.deleted_at)
+    .bind(Option::<serde_json::Value>::None)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(internal)?;
     managed_forward::audit(&state, tid, f.id, auth.user_id, "create", 1, Some(&plan)).await;
     push_ingress(&state, tid, &f.spec.ingress_agent_id);
     Ok((
@@ -309,19 +320,23 @@ pub async fn update(
         ));
     }
     let next = cur.revision + 1;
-    let spec = bson::to_bson(&body.spec).map_err(internal)?;
+    let spec_json = serde_json::to_value(&body.spec).map_err(internal)?;
     // Conditional on the revision read, so two racing editors cannot both win.
-    let res = state
-        .core
-        .db
-        .collection::<ManagedForward>(COLLECTION)
-        .update_one(
-            doc! { "_id": id, "tenant_id": tid, "revision": cur.revision as i64, "deleted_at": null },
-            doc! { "$set": { "spec": spec, "revision": next as i64, "updated_at": DateTime::now() } },
-        )
-        .await
-        .map_err(internal)?;
-    if res.matched_count == 0 {
+    let res = sqlx::query(
+        "UPDATE managed_forwards \
+         SET spec = $1, revision = $2, updated_at = $3 \
+         WHERE id = $4 AND tenant_id = $5 AND revision = $6 AND deleted_at IS NULL",
+    )
+    .bind(spec_json)
+    .bind(i64::try_from(next).unwrap_or(i64::MAX))
+    .bind(now_ms_truncated())
+    .bind(id)
+    .bind(tid)
+    .bind(i64::try_from(cur.revision).unwrap_or(i64::MAX))
+    .execute(state.core.db.pool())
+    .await
+    .map_err(internal)?;
+    if res.rows_affected() == 0 {
         return Err(ApiError::Conflict("stale revision".to_string()));
     }
     managed_forward::audit(&state, tid, id, auth.user_id, "update", next, Some(&plan)).await;
@@ -355,17 +370,20 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let tid = gate(&state, &tenant_id, &auth).await?;
     let id = parse_id(&id)?;
-    let res = state
-        .core
-        .db
-        .collection::<ManagedForward>(COLLECTION)
-        .update_one(
-            doc! { "_id": id, "tenant_id": tid, "revision": q.expected_revision as i64, "deleted_at": null },
-            doc! { "$set": { "deleted_at": DateTime::now() } },
-        )
-        .await
-        .map_err(internal)?;
-    if res.matched_count == 0 {
+    let ingress_agent_id: Option<String> = sqlx::query_scalar(
+        "UPDATE managed_forwards \
+         SET deleted_at = $1 \
+         WHERE id = $2 AND tenant_id = $3 AND revision = $4 AND deleted_at IS NULL \
+         RETURNING spec->>'ingress_agent_id'",
+    )
+    .bind(now_ms_truncated())
+    .bind(id)
+    .bind(tid)
+    .bind(i64::try_from(q.expected_revision).unwrap_or(i64::MAX))
+    .fetch_optional(state.core.db.pool())
+    .await
+    .map_err(internal)?;
+    let Some(ingress_agent_id) = ingress_agent_id else {
         return match managed_forward::get(&state, tid, id)
             .await
             .map_err(internal)?
@@ -376,7 +394,7 @@ pub async fn delete(
             ))),
             None => Err(ApiError::NotFound("Managed forward not found".to_string())),
         };
-    }
+    };
     managed_forward::audit(
         &state,
         tid,
@@ -387,14 +405,8 @@ pub async fn delete(
         None,
     )
     .await;
-    if let Ok(Some(f)) = state
-        .core
-        .db
-        .collection::<ManagedForward>(COLLECTION)
-        .find_one(doc! { "_id": id, "tenant_id": tid })
-        .await
-    {
-        push_ingress(&state, tid, &f.spec.ingress_agent_id);
+    if !ingress_agent_id.is_empty() {
+        push_ingress(&state, tid, &ingress_agent_id);
     }
     Ok(StatusCode::NO_CONTENT)
 }

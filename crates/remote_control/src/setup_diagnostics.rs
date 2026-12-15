@@ -424,16 +424,17 @@ mod tests {
     #[test]
     fn a_record_serialises_exactly_seven_keys() {
         let v = serde_json::to_value(valid()).unwrap();
-        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
         assert_eq!(
             keys,
             [
-                "run",
-                "step",
-                "outcome",
                 "elapsed_ms",
                 "error_code",
                 "os",
+                "outcome",
+                "run",
+                "step",
                 "wizard_version"
             ]
         );

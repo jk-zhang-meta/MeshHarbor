@@ -187,16 +187,16 @@ mod tests {
                 .is_none()
         );
 
-        let doc = bson::doc! { "desktop_view": true, "rdp": true };
-        let from_bson: DeviceAccessFeatures = bson::from_document(doc).unwrap();
+        let doc = serde_json::json!({ "desktop_view": true, "rdp": true });
+        let from_stored: DeviceAccessFeatures = serde_json::from_value(doc).unwrap();
         assert_eq!(
-            from_bson,
+            from_stored,
             DeviceAccessFeatures {
                 desktop_view: true,
                 ..DeviceAccessFeatures::none()
             }
         );
-        assert!(!from_bson.network);
+        assert!(!from_stored.network);
     }
     #[test]
     fn control_and_clipboard_require_view() {
@@ -224,7 +224,7 @@ mod tests {
 pub struct DeviceFeatureGrant {
     #[serde(default)]
     pub access_until_ms: Option<u64>,
-    pub inviter_user_id: bson::oid::ObjectId,
-    pub allow_role_ids: Vec<bson::oid::ObjectId>,
+    pub inviter_user_id: meshharbor_id::ObjectId,
+    pub allow_role_ids: Vec<meshharbor_id::ObjectId>,
     pub features: Option<DeviceAccessFeatures>,
 }

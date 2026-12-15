@@ -142,7 +142,7 @@ async fn email_change_requires_password_and_confirms_same_account_once() {
 
 #[tokio::test]
 async fn email_change_atomic_collision_supersede_and_concurrent_consume() {
-    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
     use meshharbor_services::dao::{
         email_change::{self, PendingEmailChange},
         user::UserDao,
@@ -170,7 +170,6 @@ async fn email_change_atomic_collision_supersede_and_concurrent_consume() {
         .await;
     let dao = UserDao::new(&app.db);
     let user = dao
-        .base
         .find_by_id(ObjectId::parse_str(&one.id).unwrap())
         .await
         .unwrap();
@@ -178,7 +177,7 @@ async fn email_change_atomic_collision_supersede_and_concurrent_consume() {
         request_id: ObjectId::new(),
         email: email.into(),
         token_hash: "fixture-hash".into(),
-        expires_at: DateTime::from_millis(DateTime::now().timestamp_millis() + 60_000),
+        expires_at: from_millis(now_ms_truncated().timestamp_millis() + 60_000),
         security_revision: user.security_revision().unwrap(),
         approval_revision: user.account_approval.revision,
         new_password_hash: None,
@@ -189,11 +188,10 @@ async fn email_change_atomic_collision_supersede_and_concurrent_consume() {
             .await
             .unwrap()
     );
-    let collection = app.db.collection::<bson::Document>("users");
-    let before = collection
-        .find_one(doc! {"_id":user.id})
+    let before: Value = sqlx::query_scalar("SELECT row_to_json(u) FROM users u WHERE id = $1")
+        .bind(user.id.unwrap())
+        .fetch_one(app.db.pool())
         .await
-        .unwrap()
         .unwrap();
     assert!(
         email_change::confirm(&app.db, collision.request_id, "fixture-hash")
@@ -201,13 +199,14 @@ async fn email_change_atomic_collision_supersede_and_concurrent_consume() {
             .is_err(),
         "normalized email uniqueness must be atomic at write, not check-then-write"
     );
-    assert_eq!(
-        collection
-            .find_one(doc! {"_id":user.id})
+    let after_collision: Value =
+        sqlx::query_scalar("SELECT row_to_json(u) FROM users u WHERE id = $1")
+            .bind(user.id.unwrap())
+            .fetch_one(app.db.pool())
             .await
-            .unwrap()
-            .unwrap(),
-        before,
+            .unwrap();
+    assert_eq!(
+        after_collision, before,
         "collision consumes nothing and changes no credential"
     );
     let old = pending("superseded@example.test");
@@ -236,7 +235,7 @@ async fn email_change_atomic_collision_supersede_and_concurrent_consume() {
         usize::from(a.unwrap().is_some()) + usize::from(b.unwrap().is_some()),
         1
     );
-    let final_user = dao.base.find_by_id(user.id.unwrap()).await.unwrap();
+    let final_user = dao.find_by_id(user.id.unwrap()).await.unwrap();
     assert_eq!(final_user.id, user.id);
     assert_eq!(final_user.email, "latest@example.test");
     assert_eq!(
@@ -289,7 +288,7 @@ async fn email_stepup_budget_cannot_be_reset_by_changing_destination() {
 
 #[tokio::test]
 async fn email_change_write_rejection_preserves_pending_and_credentials() {
-    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
     use meshharbor_services::dao::{
         email_change::{self, PendingEmailChange},
         user::UserDao,
@@ -306,7 +305,6 @@ async fn email_change_write_rejection_preserves_pending_and_credentials() {
         )
         .await;
     let user = UserDao::new(&app.db)
-        .base
         .find_by_id(ObjectId::parse_str(&u.id).unwrap())
         .await
         .unwrap();
@@ -314,7 +312,7 @@ async fn email_change_write_rejection_preserves_pending_and_credentials() {
         request_id: ObjectId::new(),
         email: "blocked@example.test".into(),
         token_hash: "known-test-only".into(),
-        expires_at: DateTime::from_millis(DateTime::now().timestamp_millis() + 60_000),
+        expires_at: from_millis(now_ms_truncated().timestamp_millis() + 60_000),
         security_revision: user.security_revision().unwrap(),
         approval_revision: user.account_approval.revision,
         new_password_hash: Some("test-new-hash".into()),
@@ -324,21 +322,31 @@ async fn email_change_write_rejection_preserves_pending_and_credentials() {
             .await
             .unwrap()
     );
-    let c = app.db.collection::<bson::Document>("users");
-    let before = c.find_one(doc! {"_id":user.id}).await.unwrap().unwrap();
-    // Isolated database validator rejects the entire Mongo write. No global failpoint.
-    app.db.run_command(doc!{"collMod":"users","validator":{"email":{"$ne":"blocked@example.test"}},"validationLevel":"strict"}).await.unwrap();
+    let before: Value = sqlx::query_scalar("SELECT row_to_json(u) FROM users u WHERE id = $1")
+        .bind(user.id.unwrap())
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
+    // Isolated table CHECK constraint rejects the entire PostgreSQL write. No global failpoint.
+    sqlx::query(
+        "ALTER TABLE users ADD CONSTRAINT test_block_email CHECK (email <> 'blocked@example.test')",
+    )
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert!(
         email_change::confirm(&app.db, pending.request_id, "known-test-only")
             .await
             .is_err()
     );
-    assert_eq!(
-        c.find_one(doc! {"_id":user.id}).await.unwrap().unwrap(),
-        before
-    );
-    app.db
-        .run_command(doc! {"collMod":"users","validator":{}})
+    let during: Value = sqlx::query_scalar("SELECT row_to_json(u) FROM users u WHERE id = $1")
+        .bind(user.id.unwrap())
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(during, before);
+    sqlx::query("ALTER TABLE users DROP CONSTRAINT test_block_email")
+        .execute(app.db.pool())
         .await
         .unwrap();
     let after = email_change::confirm(&app.db, pending.request_id, "known-test-only")

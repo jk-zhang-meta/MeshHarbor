@@ -311,11 +311,14 @@ impl NvmlBackend {
         &mut self,
         include_procs: bool,
         proc_lookup: &ProcLookup,
-        #[cfg(windows)] pdh_vram: &HashMap<(u32, String), u32>,
     ) -> (GpuHostStatus, Vec<GpuSample>) {
         let now_s = chrono::Utc::now().timestamp();
         #[cfg(target_os = "linux")]
         self.drain_xid_events(now_s);
+        // Lazy Windows PDH fallback: sampled at most once per cycle and ONLY
+        // when NVML actually returns `UsedGpuMemory::Unavailable` (WDDM).
+        #[cfg(windows)]
+        let mut pdh_vram: Option<HashMap<(u32, String), u32>> = None;
 
         let count = match self.nvml.device_count() {
             Ok(c) => c,
@@ -508,8 +511,11 @@ impl NvmlBackend {
                             UsedGpuMemory::Unavailable => {
                                 #[cfg(windows)]
                                 {
+                                    let map = pdh_vram.get_or_insert_with(
+                                        super::windows_pdh::sample_process_vram_mb,
+                                    );
                                     super::windows_pdh::lookup_unambiguous_vram_mb(
-                                        pdh_vram,
+                                        map,
                                         p.pid,
                                         usize::try_from(count).unwrap_or(2),
                                     )
@@ -548,8 +554,11 @@ impl NvmlBackend {
                             UsedGpuMemory::Unavailable => {
                                 #[cfg(windows)]
                                 {
+                                    let map = pdh_vram.get_or_insert_with(
+                                        super::windows_pdh::sample_process_vram_mb,
+                                    );
                                     super::windows_pdh::lookup_unambiguous_vram_mb(
-                                        pdh_vram,
+                                        map,
                                         p.pid,
                                         usize::try_from(count).unwrap_or(2),
                                     )

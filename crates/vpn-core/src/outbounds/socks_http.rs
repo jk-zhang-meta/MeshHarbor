@@ -2,7 +2,7 @@
 //! HTTP CONNECT (with optional Basic auth & TLS) outbounds.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -33,6 +33,7 @@ pub struct Socks5Outbound {
     udp: bool,
     binder: SharedSocketBinder,
     domestic_dns: Vec<String>,
+    tls_cfg: OnceLock<Arc<rustls::ClientConfig>>,
 }
 
 impl Socks5Outbound {
@@ -62,7 +63,17 @@ impl Socks5Outbound {
             udp,
             binder,
             domestic_dns,
+            tls_cfg: OnceLock::new(),
         }
+    }
+
+    fn client_tls_config(&self) -> Result<Arc<rustls::ClientConfig>> {
+        if let Some(existing) = self.tls_cfg.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_rustls_client_config(&[], self.skip_cert_verify, false)?);
+        let _ = self.tls_cfg.set(Arc::clone(&built));
+        Ok(built)
     }
 
     async fn dial_transport(&self) -> Result<OutboundStream> {
@@ -76,8 +87,7 @@ impl Socks5Outbound {
         )
         .await?;
         if self.tls {
-            let tls_cfg = build_rustls_client_config(&[], self.skip_cert_verify, false)?;
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let connector = TlsConnector::from(self.client_tls_config()?);
             let sni = self.sni.as_deref().unwrap_or(&self.server);
             let tls_stream = connector
                 .connect(server_name_from_host(sni)?, tcp)
@@ -157,67 +167,77 @@ impl Outbound for Socks5Outbound {
     }
 
     async fn dial_tcp(&self, target: &TargetAddr) -> Result<OutboundStream> {
-        let mut stream = self.dial_transport().await?;
-        self.handshake(&mut stream).await?;
+        tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, async {
+            let mut stream = self.dial_transport().await?;
+            self.handshake(&mut stream).await?;
 
-        let mut req = Vec::with_capacity(32);
-        req.extend_from_slice(&[0x05, 0x01, 0x00]);
-        target.encode_socks5(&mut req)?;
-        stream.write_all(&req).await?;
-        stream.flush().await?;
+            let mut req = Vec::with_capacity(32);
+            req.extend_from_slice(&[0x05, 0x01, 0x00]);
+            target.encode_socks5(&mut req)?;
+            stream.write_all(&req).await?;
+            stream.flush().await?;
 
-        let mut hdr = [0u8; 3];
-        stream.read_exact(&mut hdr).await?;
-        if hdr[0] != 0x05 {
-            bail!("SOCKS5 CONNECT reply invalid version");
-        }
-        if hdr[1] != 0x00 {
-            bail!("SOCKS5 CONNECT failed with reply code 0x{:02x}", hdr[1]);
-        }
-        let _bound = TargetAddr::read_socks5(&mut stream).await?;
-        Ok(stream)
+            let mut hdr = [0u8; 3];
+            stream.read_exact(&mut hdr).await?;
+            if hdr[0] != 0x05 {
+                bail!("SOCKS5 CONNECT reply invalid version");
+            }
+            if hdr[1] != 0x00 {
+                bail!("SOCKS5 CONNECT failed with reply code 0x{:02x}", hdr[1]);
+            }
+            let _bound = TargetAddr::read_socks5(&mut stream).await?;
+            Ok(stream)
+        })
+        .await
+        .map_err(|_| anyhow!("SOCKS5 TCP dial/handshake timed out"))?
     }
 
     async fn dial_udp(&self, _target: &TargetAddr) -> Result<Box<dyn OutboundUdpSocket>> {
         if !self.udp {
             bail!("SOCKS5 outbound '{}' has UDP disabled", self.name);
         }
-        let mut ctrl = self.dial_transport().await?;
-        self.handshake(&mut ctrl).await?;
+        let (ctrl, relay_addr) = tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, async {
+            let mut ctrl = self.dial_transport().await?;
+            self.handshake(&mut ctrl).await?;
 
-        let req = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-        ctrl.write_all(&req).await?;
-        ctrl.flush().await?;
+            let req = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+            ctrl.write_all(&req).await?;
+            ctrl.flush().await?;
 
-        let mut hdr = [0u8; 3];
-        ctrl.read_exact(&mut hdr).await?;
-        if hdr[0] != 0x05 || hdr[1] != 0x00 {
-            bail!("SOCKS5 UDP ASSOCIATE rejected (reply=0x{:02x})", hdr[1]);
-        }
-        let bound = TargetAddr::read_socks5(&mut ctrl).await?;
-        let mut relay_addr = match bound {
-            TargetAddr::Socket(sa) => sa,
-            TargetAddr::Domain(h, p) => {
-                let addrs =
-                    resolve_host_protected(&h, p, &self.domestic_dns, &self.binder, true).await?;
-                *addrs
-                    .first()
-                    .ok_or_else(|| anyhow!("cannot resolve SOCKS5 UDP relay host '{h}'"))?
+            let mut hdr = [0u8; 3];
+            ctrl.read_exact(&mut hdr).await?;
+            if hdr[0] != 0x05 || hdr[1] != 0x00 {
+                bail!("SOCKS5 UDP ASSOCIATE rejected (reply=0x{:02x})", hdr[1]);
             }
-        };
-        if relay_addr.ip().is_unspecified() {
-            let server_addrs = resolve_host_protected(
-                &self.server,
-                relay_addr.port(),
-                &self.domestic_dns,
-                &self.binder,
-                true,
-            )
-            .await?;
-            if let Some(&sa) = server_addrs.first() {
-                relay_addr = SocketAddr::new(sa.ip(), relay_addr.port());
+            let bound = TargetAddr::read_socks5(&mut ctrl).await?;
+            let mut relay_addr = match bound {
+                TargetAddr::Socket(sa) => sa,
+                TargetAddr::Domain(h, p) => {
+                    let addrs =
+                        resolve_host_protected(&h, p, &self.domestic_dns, &self.binder, true)
+                            .await?;
+                    *addrs
+                        .first()
+                        .ok_or_else(|| anyhow!("cannot resolve SOCKS5 UDP relay host '{h}'"))?
+                }
+            };
+            if relay_addr.ip().is_unspecified() {
+                let server_addrs = resolve_host_protected(
+                    &self.server,
+                    relay_addr.port(),
+                    &self.domestic_dns,
+                    &self.binder,
+                    true,
+                )
+                .await?;
+                if let Some(&sa) = server_addrs.first() {
+                    relay_addr = SocketAddr::new(sa.ip(), relay_addr.port());
+                }
             }
-        }
+            Ok::<(OutboundStream, SocketAddr), anyhow::Error>((ctrl, relay_addr))
+        })
+        .await
+        .map_err(|_| anyhow!("SOCKS5 UDP ASSOCIATE dial/handshake timed out"))??;
 
         let udp = Arc::new(bind_udp_protected(unspecified_for(relay_addr), &self.binder)?);
         Ok(Box::new(Socks5UdpSocket {
@@ -270,6 +290,7 @@ pub struct HttpConnectOutbound {
     skip_cert_verify: bool,
     binder: SharedSocketBinder,
     domestic_dns: Vec<String>,
+    tls_cfg: OnceLock<Arc<rustls::ClientConfig>>,
 }
 
 impl HttpConnectOutbound {
@@ -297,7 +318,17 @@ impl HttpConnectOutbound {
             skip_cert_verify,
             binder,
             domestic_dns,
+            tls_cfg: OnceLock::new(),
         }
+    }
+
+    fn client_tls_config(&self) -> Result<Arc<rustls::ClientConfig>> {
+        if let Some(existing) = self.tls_cfg.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_rustls_client_config(&[], self.skip_cert_verify, false)?);
+        let _ = self.tls_cfg.set(Arc::clone(&built));
+        Ok(built)
     }
 }
 
@@ -325,79 +356,83 @@ impl Outbound for HttpConnectOutbound {
     }
 
     async fn dial_tcp(&self, target: &TargetAddr) -> Result<OutboundStream> {
-        let tcp = connect_tcp_host_protected(
-            &self.server,
-            self.port,
-            &self.domestic_dns,
-            &self.binder,
-            DEFAULT_DIAL_TIMEOUT,
-            true,
-        )
-        .await?;
+        tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, async {
+            let tcp = connect_tcp_host_protected(
+                &self.server,
+                self.port,
+                &self.domestic_dns,
+                &self.binder,
+                DEFAULT_DIAL_TIMEOUT,
+                true,
+            )
+            .await?;
 
-        let mut stream: OutboundStream = if self.tls {
-            let tls_cfg = build_rustls_client_config(&[], self.skip_cert_verify, false)?;
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
-            let sni = self.sni.as_deref().unwrap_or(&self.server);
-            let tls_stream = connector
-                .connect(server_name_from_host(sni)?, tcp)
-                .await
-                .context("HTTPS proxy TLS handshake failed")?;
-            Box::new(tls_stream)
-        } else {
-            Box::new(tcp)
-        };
+            let mut stream: OutboundStream = if self.tls {
+                let connector = TlsConnector::from(self.client_tls_config()?);
+                let sni = self.sni.as_deref().unwrap_or(&self.server);
+                let tls_stream = connector
+                    .connect(server_name_from_host(sni)?, tcp)
+                    .await
+                    .context("HTTPS proxy TLS handshake failed")?;
+                Box::new(tls_stream)
+            } else {
+                Box::new(tcp)
+            };
 
-        let authority = target.host_port_string();
-        let mut req = format!(
-            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
-        );
-        if let Some(ref user) = self.username {
-            let pass = self.password.as_deref().unwrap_or("");
-            let cred = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-            req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
-        }
-        req.push_str("\r\n");
-
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
-
-        let mut buf = Vec::with_capacity(512);
-        let mut tmp = [0u8; 256];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                bail!("HTTP proxy closed connection before sending CONNECT response");
+            let authority = target.host_port_string();
+            let mut req = format!(
+                "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+            );
+            if let Some(ref user) = self.username {
+                let pass = self.password.as_deref().unwrap_or("");
+                let cred =
+                    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+                req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
             }
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            if buf.len() > 8192 {
-                bail!("HTTP CONNECT response header exceeded 8 KiB");
-            }
-        };
+            req.push_str("\r\n");
 
-        let status_line = std::str::from_utf8(&buf[..header_end])
-            .context("non-UTF8 HTTP CONNECT response")?
-            .lines()
-            .next()
-            .unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        if status_code != 200 {
-            bail!("HTTP CONNECT rejected: '{status_line}'");
-        }
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await?;
 
-        let leftover = buf[header_end..].to_vec();
-        if leftover.is_empty() {
-            Ok(stream)
-        } else {
-            Ok(Box::new(PrefixedStream::new(leftover, stream)))
-        }
+            let mut buf = Vec::with_capacity(512);
+            let mut tmp = [0u8; 256];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    bail!("HTTP proxy closed connection before sending CONNECT response");
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > 8192 {
+                    bail!("HTTP CONNECT response header exceeded 8 KiB");
+                }
+            };
+
+            let status_line = std::str::from_utf8(&buf[..header_end])
+                .context("non-UTF8 HTTP CONNECT response")?
+                .lines()
+                .next()
+                .unwrap_or("");
+            let status_code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if status_code != 200 {
+                bail!("HTTP CONNECT rejected: '{status_line}'");
+            }
+
+            let leftover = buf[header_end..].to_vec();
+            if leftover.is_empty() {
+                Ok(stream)
+            } else {
+                Ok(Box::new(PrefixedStream::new(leftover, stream)))
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("HTTP CONNECT dial/handshake timed out"))?
     }
 
     async fn dial_udp(&self, _target: &TargetAddr) -> Result<Box<dyn OutboundUdpSocket>> {

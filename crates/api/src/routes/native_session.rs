@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_core::ApiError;
 use meshharbor_services::{
     dao::native_session::{self, NativeHandoffTicket},
@@ -161,6 +161,16 @@ pub async fn revoke(
     if !revoked {
         return Err(ApiError::Unauthorized("Native session unavailable".into()));
     }
+    state.control_cache.invalidate_native_session(sid, user_id);
+    crate::state::publish_cache_invalidation(
+        &state.core,
+        serde_json::json!({
+            "kind": "native_session_revoked",
+            "session_id": sid.to_hex(),
+            "user_id": user_id.to_hex(),
+        }),
+    )
+    .await;
     Ok((StatusCode::NO_CONTENT, no_store_headers()).into_response())
 }
 
@@ -431,7 +441,6 @@ async fn verify_remote_target(
     };
     let agent = fleet
         .agents
-        .base
         .find_by_id(agent_id)
         .await
         .map_err(|_| ApiError::Forbidden("Device access denied".into()))?;
@@ -443,7 +452,6 @@ async fn verify_remote_target(
     }
     let tenant = state
         .tenants
-        .base
         .find_by_id(tenant_id)
         .await
         .map_err(|_| ApiError::Forbidden("Organization access denied".into()))?;
@@ -531,7 +539,6 @@ async fn verify_share_remote_target(
     }
     let tenant = state
         .tenants
-        .base
         .find_by_id(tenant_id)
         .await
         .map_err(|_| ApiError::Forbidden("Organization access denied".into()))?;
@@ -598,7 +605,7 @@ pub async fn handoff_issue(
             })?;
 
     let ticket = random_code();
-    let now_ms = DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let row = NativeHandoffTicket {
         id: ObjectId::new(),
         ticket_hash: native_session::hash_ticket(&ticket),
@@ -609,8 +616,8 @@ pub async fn handoff_issue(
         tenant_id: verified.tenant_id,
         agent_id: verified.agent_id,
         share_id: verified.share_id,
-        created_at: DateTime::from_millis(now_ms),
-        expires_at: DateTime::from_millis(now_ms + (HANDOFF_TTL_SECS as i64) * 1000),
+        created_at: from_millis(now_ms),
+        expires_at: from_millis(now_ms + (HANDOFF_TTL_SECS as i64) * 1000),
         consumed_at: None,
     };
     native_session::issue_handoff(&state.db, &row)
@@ -650,13 +657,13 @@ pub async fn handoff_consume(
         return Err(ApiError::Unauthorized("Invalid handoff ticket".into()));
     }
 
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let row = native_session::consume_handoff(&state.db, &form.ticket, &form_origin, now)
         .await
         .map_err(|_| ApiError::ServiceUnavailable("Handoff storage unavailable".into()))?
         .ok_or_else(|| ApiError::Unauthorized("Invalid or expired handoff ticket".into()))?;
 
-    let user = state.users.base.find_by_id(row.user_id).await?;
+    let user = state.users.find_by_id(row.user_id).await?;
     let sid_hex = row.native_sid.to_hex();
     let tokens = state.auth.generate_tokens_with_native_sid(
         row.user_id,
@@ -741,7 +748,7 @@ pub async fn handoff_complete(
         .ok_or_else(|| ApiError::Forbidden("Native session cookie required".into()))?;
 
     let handoff_id = parse_strict_oid(&req.handoff_id, "handoff_id")?;
-    let row = native_session::find_consumed_handoff(&state.db, handoff_id, DateTime::now())
+    let row = native_session::find_consumed_handoff(&state.db, handoff_id, now_ms_truncated())
         .await
         .map_err(|_| ApiError::ServiceUnavailable("Handoff storage unavailable".into()))?
         .ok_or_else(|| ApiError::Unauthorized("Handoff receipt unavailable or expired".into()))?;
@@ -754,7 +761,7 @@ pub async fn handoff_complete(
 
     let spec = TargetSpec::from_row(&row)?;
     let verified = verify_target(&state, caller_user_id, &spec).await?;
-    let user = state.users.base.find_by_id(caller_user_id).await?;
+    let user = state.users.find_by_id(caller_user_id).await?;
     let is_platform_admin = state.platform_admins.contains(&caller_user_id);
 
     let body = CompleteResponse {

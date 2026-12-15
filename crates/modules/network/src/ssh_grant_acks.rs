@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use meshharbor_remote_control::models::SshGrantRefusal;
 use tokio::sync::oneshot;

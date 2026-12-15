@@ -38,7 +38,7 @@
 
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use dashmap::DashMap;
 use meshharbor_remote_control::models::OverlayNode;
 use tracing::{debug, info};
@@ -683,14 +683,13 @@ async fn pair_rows(
         .filter(|n| n.id == Some(reporter_id))?;
     let peer = state
         .overlay_nodes
-        .base
         .find_by_id(peer_node_id)
         .await
         .ok()?;
     (peer.tenant_id == reporter.tenant_id
         && peer.network_id == reporter.network_id
         && peer.deleted_at.is_none()
-        && peer.is_key_authorized_at(bson::DateTime::now())
+        && peer.is_key_authorized_at(now_ms_truncated())
         && reporter.supports_derp
         && peer.supports_derp)
         .then_some((reporter, peer))

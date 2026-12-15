@@ -27,7 +27,7 @@
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use bson::{Document, doc, oid::ObjectId};
+use meshharbor_id::ObjectId;
 use futures::SinkExt;
 use meshharbor_remote_control::signaling::{peer_auth_fingerprint, peer_auth_key_is_well_formed};
 use meshharbord::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
@@ -135,17 +135,13 @@ async fn hello(app: &TestApp, token: &str, peer_auth_key: Option<&str>) -> Ws {
 /// The key on the device's row, `None` for an empty one or none at all.
 async fn stored_key(app: &TestApp, agent_id: &str) -> Option<String> {
     let id = ObjectId::parse_str(agent_id).unwrap();
-    let row: Document = app
-        .db
-        .collection::<Document>("agents")
-        .find_one(doc! { "_id": id })
+    let key: String = sqlx::query_scalar("SELECT peer_auth_key FROM agents WHERE id = $1")
+        .bind(id)
+        .fetch_optional(app.db.pool())
         .await
         .unwrap()
         .expect("the agent row");
-    row.get_str("peer_auth_key")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .map(str::to_string)
+    (!key.is_empty()).then_some(key)
 }
 
 /// Wait until the row holds `want`, failing with what it held instead.
@@ -563,21 +559,19 @@ fn signed_ask(
 /// The verdict on session `sid`'s `session_started` audit row, once the hub's
 /// sink has flushed it (every 200 ms). `None` = recorded without one.
 async fn recorded_verdict(app: &TestApp, sid: &str) -> Option<String> {
-    use meshharbor_remote_control::models::RemoteAuditEvent;
     let sid = ObjectId::parse_str(sid).unwrap();
     for _ in 0..50 {
-        if let Some(row) = app
-            .db
-            .collection::<Document>(RemoteAuditEvent::COLLECTION)
-            .find_one(doc! { "session_id": sid, "event.kind": "session_started" })
-            .await
-            .unwrap()
+        if let Some(event) = sqlx::query_scalar::<_, Value>(
+            "SELECT event FROM remote_audit WHERE session_id = $1 AND event->>'kind' = 'session_started' LIMIT 1",
+        )
+        .bind(sid)
+        .fetch_optional(app.db.pool())
+        .await
+        .unwrap()
         {
-            return row
-                .get_document("event")
-                .unwrap()
-                .get_str("peer_auth")
-                .ok()
+            return event
+                .get("peer_auth")
+                .and_then(Value::as_str)
                 .map(str::to_string);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

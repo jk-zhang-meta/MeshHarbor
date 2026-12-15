@@ -4,7 +4,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_db::models::role::permissions;
 use serde::{Deserialize, Serialize};
 
@@ -86,7 +86,6 @@ pub(crate) async fn check_grant_roles(
     for rid in role_ids {
         let role = state
             .roles
-            .base
             .find_by_id_in_tenant(tenant_id, *rid)
             .await?;
         requested |= role.permissions;
@@ -190,7 +189,7 @@ pub async fn update(
     // Read the role's CURRENT mask so only the delta is gated. Tenant-scoped,
     // so a role id from another org is a 404 rather than a cross-tenant read.
     if let Some(requested) = body.permissions {
-        let existing = state.roles.base.find_by_id_in_tenant(tid, rid).await?;
+        let existing = state.roles.find_by_id_in_tenant(tid, rid).await?;
         check_grant(held, existing.permissions, requested)?;
     }
 
@@ -206,6 +205,10 @@ pub async fn update(
             body.position,
         )
         .await?;
+    state
+        .control_cache
+        .tenant_members
+        .invalidate_where(|(t, _)| *t == tid);
 
     Ok(Json(serde_json::json!({ "updated": true })))
 }
@@ -223,6 +226,10 @@ pub async fn delete(
     require_manage_roles(&state, tid, auth.user_id).await?;
 
     state.roles.delete(rid, tid).await?;
+    state
+        .control_cache
+        .tenant_members
+        .invalidate_where(|(t, _)| *t == tid);
 
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
@@ -250,6 +257,7 @@ pub async fn assign(
     check_grant_roles(&state, tid, held, &[rid]).await?;
 
     state.tenants.assign_role(tid, uid, rid).await?;
+    state.control_cache.invalidate_tenant_member(tid, uid);
 
     Ok(Json(serde_json::json!({ "assigned": true })))
 }
@@ -269,6 +277,7 @@ pub async fn unassign(
     require_manage_roles(&state, tid, auth.user_id).await?;
 
     state.tenants.remove_role(tid, uid, rid).await?;
+    state.control_cache.invalidate_tenant_member(tid, uid);
 
     Ok(Json(serde_json::json!({ "removed": true })))
 }

@@ -650,9 +650,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { useVisibleClock } from '@/composables/useVisibleClock'
 import {
   GPU_CADENCE_OPTIONS,
   useGpuStore,
@@ -707,9 +708,8 @@ const findDialogOpen = ref(false)
 const copiedUuid = ref<string | null>(null)
 const copiedHostId = ref<string | null>(null)
 const expandedProcs = reactive(new Set<string>())
-const nowTick = ref(Date.now())
+const nowTick = useVisibleClock(1000)
 
-let tickHandle: ReturnType<typeof setInterval> | null = null
 let usersRefreshHandle: ReturnType<typeof setInterval> | null = null
 
 const sortItems = computed(() => [
@@ -1276,16 +1276,9 @@ watch(
   { immediate: true },
 )
 
-onMounted(() => {
-  tickHandle = setInterval(() => {
-    nowTick.value = Date.now()
-  }, 1000)
-})
-
 onBeforeUnmount(() => {
   gpuStore.stopLivePolling()
   stopUsersTimer()
-  if (tickHandle !== null) clearInterval(tickHandle)
 })
 </script>
 

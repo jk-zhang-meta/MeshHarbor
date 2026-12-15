@@ -32,8 +32,11 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use meshharbor_id::{ObjectId, now_ms_truncated};
+#[cfg(test)]
+use meshharbor_id::from_millis;
 use tracing::{debug, info, warn};
 
 use crate::NetworkState;
@@ -104,7 +107,7 @@ pub use meshharbor_services::relay_allowance::{month_start, rate_for};
 /// Month-to-date relayed bytes per org (`StatsDao::relay_month_to_date`).
 pub async fn month_to_date(
     state: &NetworkState,
-    now: DateTime,
+    now: DateTime<Utc>,
 ) -> anyhow::Result<HashMap<ObjectId, u64>> {
     Ok(state.stats.relay_month_to_date(None, now).await?)
 }
@@ -113,7 +116,7 @@ pub async fn month_to_date(
 /// every org past its allowance.
 pub async fn compute(
     state: &NetworkState,
-    now: DateTime,
+    now: DateTime<Utc>,
 ) -> anyhow::Result<HashMap<ObjectId, u64>> {
     let s = &state.settings.relay_allowance;
     let used = month_to_date(state, now).await?;
@@ -121,11 +124,7 @@ pub async fn compute(
         return Ok(HashMap::new());
     }
     let ids: Vec<ObjectId> = used.keys().copied().collect();
-    let tenants = state
-        .tenants
-        .base
-        .find_many(doc! { "_id": { "$in": &ids } }, None)
-        .await?;
+    let tenants = state.tenants.find_by_ids(&ids).await?;
     let mut rate_of_org: HashMap<ObjectId, u64> = HashMap::new();
     for t in tenants {
         let Some(id) = t.id else { continue };
@@ -140,14 +139,15 @@ pub async fn compute(
         return Ok(HashMap::new());
     }
     let orgs: Vec<ObjectId> = rate_of_org.keys().copied().collect();
-    let networks = state
-        .overlay_networks
-        .base
-        .find_many(doc! { "tenant_id": { "$in": &orgs } }, None)
-        .await?;
+    let networks: Vec<(ObjectId, ObjectId)> = sqlx::query_as(
+        "SELECT id, tenant_id FROM overlay_networks WHERE tenant_id = ANY($1::text[])",
+    )
+    .bind(&orgs)
+    .fetch_all(state.core.db.pool())
+    .await?;
     Ok(networks
         .into_iter()
-        .filter_map(|n| Some((n.id?, *rate_of_org.get(&n.tenant_id)?)))
+        .filter_map(|(net_id, tid)| Some((net_id, *rate_of_org.get(&tid)?)))
         .collect())
 }
 
@@ -189,7 +189,7 @@ pub fn apply(next: HashMap<ObjectId, u64>) {
 
 /// One run of the job, if this pod wins the tick (a Redis claim; without
 /// Redis this pod is the only one and always runs it).
-pub async fn run_job_once(state: &NetworkState, now: DateTime) -> Option<usize> {
+pub async fn run_job_once(state: &NetworkState, now: DateTime<Utc>) -> Option<usize> {
     if let Some(redis) = &state.redis_pubsub {
         let claim = format!("meshharbor:relay_allowance_job:{}", state.db.name());
         match redis
@@ -211,7 +211,7 @@ pub async fn run_job_once(state: &NetworkState, now: DateTime) -> Option<usize> 
 /// (an empty one deletes the key, so every pod lifts its throttles).
 /// Without Redis it applies the set here, since this pod is the only one.
 /// `None` when the month-to-date read failed and the published set stands.
-pub async fn publish(state: &NetworkState, now: DateTime) -> Option<usize> {
+pub async fn publish(state: &NetworkState, now: DateTime<Utc>) -> Option<usize> {
     let s = &state.settings.relay_allowance;
     // The kill switch, and a server that sells no plans (self-hosting is
     // unlimited): an empty set.
@@ -280,7 +280,7 @@ pub fn spawn(state: NetworkState) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            run_job_once(&job, DateTime::now()).await;
+            run_job_once(&job, now_ms_truncated()).await;
         }
     });
     tokio::spawn(async move {
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn the_month_starts_on_the_first_utc() {
         let at = |y, mo, d, h, mi| {
-            DateTime::from_millis(
+            from_millis(
                 Utc.with_ymd_and_hms(y, mo, d, h, mi, 0)
                     .single()
                     .unwrap()

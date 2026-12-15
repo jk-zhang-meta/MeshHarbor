@@ -14,8 +14,8 @@
 //! record of it, which is all there is to assert yet.
 
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
-use bson::{doc, oid::ObjectId};
 use meshharbor_db::models::role::permissions::MANAGE_AGENTS;
+use meshharbor_id::ObjectId;
 use meshharbord::{config::AgentConfig, enrollment};
 use serde_json::{Value, json};
 
@@ -81,14 +81,15 @@ async fn enrol(app: &TestApp, seeded: &SeededTenant, machine_id: &str) -> AgentC
 /// `capabilities.rpc` list a hello writes.
 async fn mark_supported(app: &TestApp, agent_id: &str) {
     let oid = ObjectId::parse_str(agent_id).unwrap();
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": oid },
-            doc! { "$set": { "capabilities.rpc": ["external-access"] } },
-        )
-        .await
-        .expect("stamp the capability");
+    sqlx::query(
+        "UPDATE agents \
+         SET capabilities = jsonb_set(capabilities, '{rpc}', '[\"external-access\"]'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(oid)
+    .execute(app.db.pool())
+    .await
+    .expect("stamp the capability");
 }
 
 async fn create_role(app: &TestApp, seeded: &SeededTenant, name: &str, permissions: u64) -> String {
@@ -314,14 +315,15 @@ async fn an_unsupported_device_cannot_be_approved_but_can_always_be_cleared() {
 
     // Now take the capability away, as an agent downgrade would. The approval
     // must still be clearable.
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&cfg.agent_id).unwrap() },
-            doc! { "$set": { "capabilities.rpc": Vec::<String>::new() } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET capabilities = jsonb_set(capabilities, '{rpc}', '[]'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(ObjectId::parse_str(&cfg.agent_id).unwrap())
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let (s, body) = put(&app, &policy, owner, json!({ "approved": false })).await;
     assert_eq!(
         s, 200,
@@ -461,7 +463,7 @@ async fn an_expiry_in_the_past_is_refused_before_anything_is_written() {
     let audit = url(&seeded, "/external-rc-audit");
 
     // ⚠️ An RFC3339 STRING, because that is what `Date.toISOString()` gives
-    // the dialog. A body typed as `bson::DateTime` would refuse this shape and
+    // the dialog. A body typed with an extended-JSON date would refuse this shape and
     // answer 4xx for the wrong reason — asserted here as well as in the unit
     // tests, so the route and the client cannot drift apart.
     let (s, _) = put(
@@ -485,7 +487,7 @@ async fn an_expiry_in_the_past_is_refused_before_anything_is_written() {
     );
 
     // A FUTURE expiry goes through, and comes back as a STRING the dialog can
-    // put straight into the next PUT. A `bson::DateTime` here would serialise
+    // put straight into the next PUT. An extended-JSON date here would serialise
     // as `{"$date":…}` — truthy, so a presence check passes and the display
     // renders `[object Object]`.
     let (s, _) = put(

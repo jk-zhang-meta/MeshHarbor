@@ -21,15 +21,61 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use bson::{DateTime, doc, oid::ObjectId};
 use hmac::{Hmac, Mac};
-use mongodb::Database;
+use meshharbor_db::Database;
+use meshharbor_id::{DateTimeExt, DbDateTime as DateTime, ObjectId, now_ms_truncated};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use sqlx::{Row, postgres::PgRow};
 use tokio::sync::Mutex;
 use url::Url;
 
 pub const COLLECTION: &str = "gpu_alert_channels";
+
+pub(crate) const CHANNEL_SELECT_COLS: &str = "id, tenant_id, user_id, kind, label, webhook_url, \
+    secret, include_users, lang, enabled, last_error, last_sent_at, created_at, updated_at";
+
+pub(crate) fn encode_bot_kind(kind: BotKind) -> &'static str {
+    match kind {
+        BotKind::Feishu => "feishu",
+        BotKind::Dingtalk => "dingtalk",
+        BotKind::Wecom => "wecom",
+        BotKind::Webhook => "webhook",
+    }
+}
+
+pub(crate) fn decode_bot_kind(raw: &str) -> Result<BotKind, sqlx::Error> {
+    match raw {
+        "feishu" => Ok(BotKind::Feishu),
+        "dingtalk" => Ok(BotKind::Dingtalk),
+        "wecom" => Ok(BotKind::Wecom),
+        "webhook" => Ok(BotKind::Webhook),
+        other => Err(sqlx::Error::Decode(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown gpu bot kind: {other}"),
+        )))),
+    }
+}
+
+pub(crate) fn channel_from_pg(row: &PgRow) -> Result<GpuAlertChannel, sqlx::Error> {
+    let kind_str: String = row.try_get("kind")?;
+    Ok(GpuAlertChannel {
+        id: Some(row.try_get("id")?),
+        tenant_id: row.try_get("tenant_id")?,
+        user_id: row.try_get("user_id")?,
+        kind: decode_bot_kind(&kind_str)?,
+        label: row.try_get("label")?,
+        webhook_url: row.try_get("webhook_url")?,
+        secret: row.try_get("secret")?,
+        include_users: row.try_get("include_users")?,
+        lang: row.try_get("lang")?,
+        enabled: row.try_get("enabled")?,
+        last_error: row.try_get("last_error")?,
+        last_sent_at: row.try_get("last_sent_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -104,8 +150,8 @@ impl From<GpuAlertChannel> for ChannelView {
             lang: c.lang,
             enabled: c.enabled,
             last_error: c.last_error,
-            last_sent_at: c.last_sent_at.and_then(|d| d.try_to_rfc3339_string().ok()),
-            created_at: c.created_at.try_to_rfc3339_string().unwrap_or_default(),
+            last_sent_at: c.last_sent_at.map(|d| d.to_rfc3339_utc()),
+            created_at: c.created_at.to_rfc3339_utc(),
         }
     }
 }
@@ -627,7 +673,11 @@ async fn deliver_with_retries(
         Duration::from_secs(30),
         Duration::from_secs(120),
     ];
-    let coll = db.collection::<GpuAlertChannel>(COLLECTION);
+    let pool = db.pool();
+    let select_sql = format!(
+        "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
+         WHERE id = $1 AND tenant_id = $2 AND user_id = $3 AND enabled = TRUE"
+    );
     let mut last_err: Option<String> = None;
     let mut attempted = false;
     for delay in delays {
@@ -636,15 +686,16 @@ async fn deliver_with_retries(
         }
         // Reload and re-authorize the live channel config before every send or
         // retry so edits, disables, or deletions take effect immediately.
-        let Ok(Some(live_ch)) = coll
-            .find_one(doc! {
-                "_id": channel_id,
-                "tenant_id": tenant_id,
-                "user_id": owner_id,
-                "enabled": true,
-            })
+        let Ok(Some(pg_row)) = sqlx::query(&select_sql)
+            .bind(channel_id)
+            .bind(tenant_id)
+            .bind(owner_id)
+            .fetch_optional(pool)
             .await
         else {
+            return;
+        };
+        let Ok(live_ch) = channel_from_pg(&pg_row) else {
             return;
         };
         attempted = true;
@@ -661,27 +712,36 @@ async fn deliver_with_retries(
     }
 
     if attempted {
-        let update = match last_err {
-            None => doc! {
-                "$set": {
-                    "last_sent_at": DateTime::now(),
-                    "updated_at": DateTime::now(),
-                },
-                "$unset": { "last_error": "" },
-            },
-            Some(err) => doc! {
-                "$set": {
-                    "last_error": err,
-                    "updated_at": DateTime::now(),
-                },
-            },
-        };
-        let _ = coll
-            .update_one(
-                doc! { "_id": channel_id, "tenant_id": tenant_id, "user_id": owner_id },
-                update,
-            )
-            .await;
+        let now = now_ms_truncated();
+        match last_err {
+            None => {
+                let _ = sqlx::query(
+                    "UPDATE gpu_alert_channels \
+                     SET last_sent_at = $4, last_error = NULL, updated_at = $4 \
+                     WHERE id = $1 AND tenant_id = $2 AND user_id = $3",
+                )
+                .bind(channel_id)
+                .bind(tenant_id)
+                .bind(owner_id)
+                .bind(now)
+                .execute(pool)
+                .await;
+            }
+            Some(err) => {
+                let _ = sqlx::query(
+                    "UPDATE gpu_alert_channels \
+                     SET last_error = $4, updated_at = $5 \
+                     WHERE id = $1 AND tenant_id = $2 AND user_id = $3",
+                )
+                .bind(channel_id)
+                .bind(tenant_id)
+                .bind(owner_id)
+                .bind(err)
+                .bind(now)
+                .execute(pool)
+                .await;
+            }
+        }
     }
 }
 

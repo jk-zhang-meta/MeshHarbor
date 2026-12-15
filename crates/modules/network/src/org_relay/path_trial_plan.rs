@@ -125,13 +125,11 @@ pub(super) async fn plan_reusing(
     let epoch = state.org_relay.eligibility_generation();
     let fresh_a = state
         .overlay_nodes
-        .base
         .find_by_id(a)
         .await
         .map_err(|_| D::PolicyUnreadable)?;
     let fresh_b = state
         .overlay_nodes
-        .base
         .find_by_id(b)
         .await
         .map_err(|_| D::PolicyUnreadable)?;
@@ -143,7 +141,7 @@ pub(super) async fn plan_reusing(
     if fresh_a.tenant_id != fresh_b.tenant_id {
         return Err(D::CrossTenant);
     }
-    let now_dt = bson::DateTime::now();
+    let now_dt = meshharbor_id::now_ms_truncated();
     if fresh_a.deleted_at.is_some() || !fresh_a.is_key_authorized_at(now_dt) {
         return Err(D::RequesterUnsupported);
     }

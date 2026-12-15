@@ -29,8 +29,9 @@
 
 use std::time::{Duration, Instant};
 
-use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_services::dao::rc_resume_scope::{ResumeScopeEntry, ResumeScopeKind};
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -64,20 +65,19 @@ pub(crate) fn urlencode(s: &str) -> String {
 /// missing one, so the operator named in `stats.platform_admins` is given a
 /// row under that id, once per database.
 pub(crate) async fn operator_token(app: &TestApp, operator: ObjectId) -> String {
-    let users = app.db.collection::<meshharbor_db::models::User>("users");
-    if users
-        .find_one(doc! { "_id": operator })
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
+        .bind(operator)
+        .fetch_one(app.db.pool())
         .await
-        .unwrap()
-        .is_none()
-    {
+        .unwrap();
+    if !exists {
         let hash = app
             .state
             .auth
             .hash_password("fixture-only-not-a-real-password")
             .unwrap();
         let tag = operator.to_hex();
-        let mut user = app
+        let user = app
             .state
             .users
             .create(
@@ -90,10 +90,12 @@ pub(crate) async fn operator_token(app: &TestApp, operator: ObjectId) -> String 
             .await
             .unwrap();
         let generated = user.id.unwrap();
-        user.id = Some(operator);
-        user.is_verified = true;
-        users.delete_one(doc! { "_id": generated }).await.unwrap();
-        users.insert_one(&user).await.unwrap();
+        sqlx::query("UPDATE users SET id = $1, is_verified = TRUE WHERE id = $2")
+            .bind(operator)
+            .bind(generated)
+            .execute(app.db.pool())
+            .await
+            .unwrap();
     }
     app.state
         .auth
@@ -107,7 +109,7 @@ pub(crate) fn oid(hex: &str) -> ObjectId {
 }
 
 pub(crate) fn now_ms() -> i64 {
-    DateTime::now().timestamp_millis()
+    now_ms_truncated().timestamp_millis()
 }
 
 /// Two pods over one database, each with the window `window`.
@@ -136,7 +138,7 @@ pub(crate) async fn scope(app: &TestApp, entries: &[(ResumeScopeKind, Option<Obj
             id: *id,
             note: None,
             by: ObjectId::new(),
-            at: DateTime::now(),
+            at: now_ms_truncated(),
         })
         .collect();
     app.state
@@ -312,14 +314,105 @@ pub(crate) async fn go_live(
     (ctl, oid(&sid))
 }
 
-/// The session's row as stored (empty when there is none).
-pub(crate) async fn row(app: &TestApp, sid: ObjectId) -> Document {
-    app.db
-        .collection::<Document>("remote_sessions")
-        .find_one(doc! { "_id": sid })
-        .await
-        .unwrap()
-        .unwrap_or_default()
+/// Typed projection of a `remote_sessions` row for FR-130 assertions.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SessionRow {
+    pub exists: bool,
+    pub id: ObjectId,
+    pub agent_id: ObjectId,
+    pub tenant_id: ObjectId,
+    pub controller_user_id: ObjectId,
+    pub watchers: Vec<ObjectId>,
+    pub permissions: Value,
+    pub phase: String,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub end_reason: Option<String>,
+    pub recording_url: Option<String>,
+    pub stats: Value,
+    pub carrier: Option<String>,
+    pub attach_seq: i32,
+    pub detached_at: Option<DateTime<Utc>>,
+    pub resume_by: Option<DateTime<Utc>>,
+    pub stats_at: Option<DateTime<Utc>>,
+    pub end_source: Option<String>,
+    pub external: bool,
+}
+
+impl SessionRow {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.exists
+    }
+}
+
+impl std::fmt::Display for SessionRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// The session's row as stored (`exists == false` when there is none).
+pub(crate) async fn row(app: &TestApp, sid: ObjectId) -> SessionRow {
+    use sqlx::Row as _;
+    let opt = sqlx::query(
+        "SELECT id, agent_id, tenant_id, controller_user_id, watchers, permissions, phase, \
+                created_at, started_at, ended_at, end_reason, recording_url, stats, carrier, \
+                attach_seq, detached_at, resume_by, stats_at, end_source, external \
+         FROM remote_sessions WHERE id = $1",
+    )
+    .bind(sid)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap();
+    let Some(r) = opt else {
+        return SessionRow {
+            exists: false,
+            id: sid,
+            agent_id: ObjectId::from_bytes([0; 12]),
+            tenant_id: ObjectId::from_bytes([0; 12]),
+            controller_user_id: ObjectId::from_bytes([0; 12]),
+            watchers: Vec::new(),
+            permissions: Value::Null,
+            phase: String::new(),
+            created_at: DateTime::UNIX_EPOCH,
+            started_at: None,
+            ended_at: None,
+            end_reason: None,
+            recording_url: None,
+            stats: Value::Null,
+            carrier: None,
+            attach_seq: 0,
+            detached_at: None,
+            resume_by: None,
+            stats_at: None,
+            end_source: None,
+            external: false,
+        };
+    };
+    SessionRow {
+        exists: true,
+        id: r.get("id"),
+        agent_id: r.get("agent_id"),
+        tenant_id: r.get("tenant_id"),
+        controller_user_id: r.get("controller_user_id"),
+        watchers: r.get("watchers"),
+        permissions: r.get("permissions"),
+        phase: r.get("phase"),
+        created_at: r.get("created_at"),
+        started_at: r.get("started_at"),
+        ended_at: r.get("ended_at"),
+        end_reason: r.get("end_reason"),
+        recording_url: r.get("recording_url"),
+        stats: r.get("stats"),
+        carrier: r.get("carrier"),
+        attach_seq: r.get("attach_seq"),
+        detached_at: r.get("detached_at"),
+        resume_by: r.get("resume_by"),
+        stats_at: r.get("stats_at"),
+        end_source: r.get("end_source"),
+        external: r.get("external"),
+    }
 }
 
 /// The row once `pred` holds, within [`WITHIN`]; panics with `what` otherwise.
@@ -327,8 +420,8 @@ pub(crate) async fn wait_row(
     app: &TestApp,
     sid: ObjectId,
     what: &str,
-    pred: impl Fn(&Document) -> bool,
-) -> Document {
+    pred: impl Fn(&SessionRow) -> bool,
+) -> SessionRow {
     let deadline = Instant::now() + WITHIN;
     loop {
         let r = row(app, sid).await;
@@ -340,61 +433,46 @@ pub(crate) async fn wait_row(
     }
 }
 
-/// The row's fencing number: absent reads 0, whichever integer type a write
-/// left it in.
-pub(crate) fn attach_seq(r: &Document) -> i64 {
-    match r.get("attach_seq") {
-        None | Some(Bson::Null) => 0,
-        Some(Bson::Int32(n)) => i64::from(*n),
-        Some(Bson::Int64(n)) => *n,
-        Some(other) => panic!("attach_seq is {other}"),
-    }
+/// The row's fencing number.
+pub(crate) fn attach_seq(r: &SessionRow) -> i64 {
+    i64::from(r.attach_seq)
 }
 
-pub(crate) fn ended(r: &Document) -> bool {
-    !matches!(r.get("ended_at"), None | Some(Bson::Null))
+pub(crate) fn ended(r: &SessionRow) -> bool {
+    r.exists && r.ended_at.is_some()
 }
 
 /// Live: Active and not ended.
-pub(crate) fn open(r: &Document) -> bool {
-    r.get_str("phase") == Ok("active") && !ended(r)
+pub(crate) fn open(r: &SessionRow) -> bool {
+    r.exists && r.phase == "active" && !ended(r)
 }
 
-pub(crate) fn detached(r: &Document) -> bool {
-    open(r) && r.get_datetime("detached_at").is_ok() && r.get_datetime("resume_by").is_ok()
+pub(crate) fn detached(r: &SessionRow) -> bool {
+    open(r) && r.detached_at.is_some() && r.resume_by.is_some()
 }
 
-pub(crate) fn end_reason(r: &Document) -> Option<&str> {
-    r.get_str("end_reason").ok()
+pub(crate) fn end_reason(r: &SessionRow) -> Option<&str> {
+    r.end_reason.as_deref()
 }
 
 /// The `event` of every audit row of `sid`, oldest first.
-pub(crate) async fn audit(app: &TestApp, sid: ObjectId) -> Vec<Document> {
-    let mut cursor = app
-        .db
-        .collection::<Document>("remote_audit")
-        .find(doc! { "session_id": sid })
-        .sort(doc! { "at": 1 })
+pub(crate) async fn audit(app: &TestApp, sid: ObjectId) -> Vec<Value> {
+    sqlx::query_scalar("SELECT event FROM remote_audit WHERE session_id = $1 ORDER BY at ASC")
+        .bind(sid)
+        .fetch_all(app.db.pool())
         .await
-        .unwrap();
-    let mut out = Vec::new();
-    while let Some(ev) = cursor.next().await {
-        if let Ok(e) = ev.unwrap().get_document("event") {
-            out.push(e.clone());
-        }
-    }
-    out
+        .unwrap()
 }
 
-pub(crate) fn kinds(events: &[Document]) -> Vec<String> {
+pub(crate) fn kinds(events: &[Value]) -> Vec<String> {
     events
         .iter()
-        .map(|e| e.get_str("kind").unwrap_or("?").to_string())
+        .map(|e| e["kind"].as_str().unwrap_or("?").to_string())
         .collect()
 }
 
 /// Poll until the audit of `sid` holds an event of `kind`; its events then.
-pub(crate) async fn wait_audit(app: &TestApp, sid: ObjectId, kind: &str) -> Vec<Document> {
+pub(crate) async fn wait_audit(app: &TestApp, sid: ObjectId, kind: &str) -> Vec<Value> {
     let deadline = Instant::now() + WITHIN;
     loop {
         let events = audit(app, sid).await;
@@ -421,39 +499,78 @@ pub(crate) fn tenant_of(seeded: &SeededTenant) -> ObjectId {
 }
 
 /// A row an earlier connection left open, as a pod that died writes none of
-/// its end: Active, no `ended_at`, `extra` on top.
+/// its end: Active, no `ended_at`, customized by `customize`.
 pub(crate) fn leftover(
     sid: ObjectId,
     agent: ObjectId,
     tenant: ObjectId,
     controller: ObjectId,
     created_ms: i64,
-    extra: Document,
-) -> Document {
-    let mut d = doc! {
-        "_id": sid,
-        "agent_id": agent,
-        "tenant_id": tenant,
-        "controller_user_id": controller,
-        "watchers": [],
-        "permissions": "VIEW | INPUT",
-        "phase": "active",
-        "created_at": DateTime::from_millis(created_ms),
-        "started_at": DateTime::from_millis(created_ms),
-        "ended_at": Bson::Null,
-        "end_reason": Bson::Null,
-        "recording_url": Bson::Null,
+    customize: impl FnOnce(&mut SessionRow),
+) -> SessionRow {
+    let created = from_millis(created_ms);
+    let mut r = SessionRow {
+        exists: true,
+        id: sid,
+        agent_id: agent,
+        tenant_id: tenant,
+        controller_user_id: controller,
+        watchers: Vec::new(),
+        permissions: json!("VIEW | INPUT"),
+        phase: "active".to_string(),
+        created_at: created,
+        started_at: Some(created),
+        ended_at: None,
+        end_reason: None,
+        recording_url: None,
+        stats: json!({}),
+        carrier: None,
+        attach_seq: 0,
+        detached_at: None,
+        resume_by: None,
+        stats_at: None,
+        end_source: None,
+        external: false,
     };
-    d.extend(extra);
-    d
+    customize(&mut r);
+    r
 }
 
-pub(crate) async fn insert(app: &TestApp, row: Document) {
-    app.db
-        .collection::<Document>("remote_sessions")
-        .insert_one(row)
-        .await
-        .expect("the row inserts");
+pub(crate) async fn insert(app: &TestApp, r: SessionRow) {
+    sqlx::query(
+        "INSERT INTO remote_sessions ( \
+            id, agent_id, tenant_id, controller_user_id, watchers, permissions, phase, \
+            created_at, started_at, ended_at, end_reason, recording_url, stats, carrier, \
+            attach_seq, detached_at, resume_by, stats_at, end_source, external \
+         ) VALUES ( \
+            $1, $2, $3, $4, $5, $6, $7, \
+            $8, $9, $10, $11, $12, $13, $14, \
+            $15, $16, $17, $18, $19, $20 \
+         )",
+    )
+    .bind(r.id)
+    .bind(r.agent_id)
+    .bind(r.tenant_id)
+    .bind(r.controller_user_id)
+    .bind(&r.watchers)
+    .bind(&r.permissions)
+    .bind(&r.phase)
+    .bind(r.created_at)
+    .bind(r.started_at)
+    .bind(r.ended_at)
+    .bind(r.end_reason.as_deref())
+    .bind(r.recording_url.as_deref())
+    .bind(&r.stats)
+    .bind(r.carrier.as_deref())
+    .bind(r.attach_seq)
+    .bind(r.detached_at)
+    .bind(r.resume_by)
+    .bind(r.stats_at)
+    .bind(r.end_source.as_deref())
+    .bind(r.external)
+    .execute(app.db.pool())
+    .await
+    .expect("the row inserts");
 }
 
 /// A role carrying `mask`, given to the org's member (as
@@ -491,14 +608,26 @@ pub(crate) const REMOTE_CONTROL: u64 = 1 << 25;
 /// The org's maximum session length, written straight into its row: the
 /// route accepts a minute at the least, and a test should not wait one.
 async fn store_max_secs(app: &TestApp, seeded: &SeededTenant, secs: i64) {
-    app.db
-        .collection::<Document>("tenants")
-        .update_one(
-            doc! { "_id": tenant_of(seeded) },
-            doc! { "$set": { "settings.rc_limits.max_secs": secs } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tenants \
+         SET settings = jsonb_set(\
+             COALESCE(settings, '{}'::jsonb), \
+             '{rc_limits}', \
+             jsonb_set(\
+                 COALESCE(CASE WHEN jsonb_typeof(settings->'rc_limits') = 'object' THEN settings->'rc_limits' END, '{}'::jsonb), \
+                 '{max_secs}', \
+                 to_jsonb($1::bigint), \
+                 true\
+             ), \
+             true\
+         ) \
+         WHERE id = $2",
+    )
+    .bind(secs)
+    .bind(tenant_of(seeded))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 }
 
 /// The agent's `PEER_CLOSE_BUDGET` (`agents/meshharbord/src/signaling.rs`), in
@@ -586,7 +715,7 @@ async fn a_session_whose_device_comes_back_on_the_other_pod_is_resumed_there() {
     );
     let r = wait_row(&app1, sid, "the row records the detach", detached).await;
     assert_eq!(
-        r.get_datetime("resume_by").unwrap().timestamp_millis(),
+        r.resume_by.unwrap().timestamp_millis(),
         resume_by,
         "the row and the viewer hold one resume_by: {r}"
     );
@@ -620,10 +749,10 @@ async fn a_session_whose_device_comes_back_on_the_other_pod_is_resumed_there() {
         "the claim committed the next number: {r}"
     );
     assert!(
-        !r.contains_key("detached_at") && !r.contains_key("resume_by"),
+        r.detached_at.is_none() && r.resume_by.is_none(),
         "the claim cleared the detach: {r}"
     );
-    assert!(!r.contains_key("end_source"), "{r}");
+    assert!(r.end_source.is_none(), "{r}");
     let admin = oid(&seeded.admin.id);
     assert_eq!(
         app2.state.fleet().rc_hub.session_snapshot(sid),
@@ -665,7 +794,7 @@ async fn a_device_without_the_verb_ends_its_session_at_the_socket_loss_as_today(
     let r = wait_row(&app, sid, "the row ends as today", ended).await;
     assert_eq!(end_reason(&r), Some("agent_disconnect"), "{r}");
     assert!(
-        !r.contains_key("detached_at") && !r.contains_key("end_source"),
+        r.detached_at.is_none() && r.end_source.is_none(),
         "{r}"
     );
     assert!(
@@ -702,7 +831,7 @@ async fn a_device_outside_the_scope_ends_its_session_as_today_and_its_claim_is_r
         .expect("the viewer is told the session ended, as today");
     assert_eq!(end["reason"], "agent_disconnect", "{end}");
     let before = wait_row(&app, sid, "the row ends as today", ended).await;
-    assert!(!before.contains_key("detached_at"), "{before}");
+    assert!(before.detached_at.is_none(), "{before}");
 
     let mut agent = hello(&app, &token, &[RESUME], &[sid]).await;
     let answer = answer_for(&mut agent, sid, WITHIN)
@@ -802,7 +931,7 @@ async fn an_admins_end_during_the_gap_ends_the_session_at_the_claim() {
     let after = now_ms();
     let r = wait_row(&app2, sid, "the route ends the row", ended).await;
     assert_eq!(end_reason(&r), Some("admin_terminated"), "{r}");
-    let ended_at = *r.get_datetime("ended_at").unwrap();
+    let ended_at = r.ended_at.unwrap();
     assert!(
         (before..=after).contains(&ended_at.timestamp_millis()),
         "the end is dated when the admin asked: {r}"
@@ -821,12 +950,12 @@ async fn an_admins_end_during_the_gap_ends_the_session_at_the_claim() {
     let r = row(&app2, sid).await;
     assert_eq!(end_reason(&r), Some("admin_terminated"), "{r}");
     assert_eq!(
-        r.get_datetime("ended_at").unwrap(),
-        &ended_at,
+        r.ended_at.unwrap(),
+        ended_at,
         "the end is the admin's: {r}"
     );
     assert_eq!(attach_seq(&r), 0, "nothing committed: {r}");
-    assert!(!r.contains_key("end_source"), "{r}");
+    assert!(r.end_source.is_none(), "{r}");
     assert!(
         !kinds(&audit(&app2, sid).await)
             .iter()
@@ -869,13 +998,10 @@ async fn a_resume_on_the_other_pod_survives_the_first_pods_late_detach() {
     let events = wait_audit(&app1, sid, "session_detached").await;
     let late = events
         .iter()
-        .find(|e| e.get_str("kind") == Ok("session_detached"))
+        .find(|e| e["kind"].as_str() == Some("session_detached"))
         .unwrap();
     assert!(
-        matches!(
-            late.get("attach_seq"),
-            None | Some(Bson::Int32(0)) | Some(Bson::Int64(0))
-        ),
+        late.get("attach_seq").and_then(Value::as_i64).unwrap_or(0) == 0,
         "pod 1 wrote the number it held, 0: {late}"
     );
     // The sink batches for up to 200 ms: give the late write time to land.
@@ -884,7 +1010,7 @@ async fn a_resume_on_the_other_pod_survives_the_first_pods_late_detach() {
     assert!(open(&r), "{r}");
     assert_eq!(attach_seq(&r), 1, "{r}");
     assert!(
-        !r.contains_key("detached_at") && !r.contains_key("resume_by"),
+        r.detached_at.is_none() && r.resume_by.is_none(),
         "the late detach did not touch the resumed row: {r}"
     );
     assert!(app2.state.fleet().rc_hub.session_snapshot(sid).is_some());
@@ -918,7 +1044,7 @@ async fn with_the_window_at_zero_a_socket_loss_ends_as_today_and_a_dead_pods_row
     assert_eq!(end["reason"], "agent_disconnect", "{end}");
     let r = wait_row(&app, sid, "the row ends as today", ended).await;
     assert_eq!(end_reason(&r), Some("agent_disconnect"), "{r}");
-    assert!(!r.contains_key("detached_at"), "{r}");
+    assert!(r.detached_at.is_none(), "{r}");
 
     // A row a dead pod left open, two hours old.
     let dead = ObjectId::new();
@@ -929,7 +1055,9 @@ async fn with_the_window_at_zero_a_socket_loss_ends_as_today_and_a_dead_pods_row
         tenant_of(&seeded),
         oid(&seeded.admin.id),
         created,
-        doc! { "stats_at": DateTime::from_millis(created + 600_000) },
+        |r| {
+            r.stats_at = Some(from_millis(created + 600_000));
+        },
     );
     insert(&app, left).await;
     let before = row(&app, dead).await;
@@ -965,7 +1093,7 @@ async fn an_inferred_end_is_dated_by_the_rows_own_clock_and_marked() {
     let ctl = oid(&seeded.admin.id);
     let h = 3600 * 1000;
     let base = now_ms() - 3 * h;
-    let at = DateTime::from_millis;
+    let at = from_millis;
 
     let (
         detached_row,
@@ -989,71 +1117,52 @@ async fn an_inferred_end_is_dated_by_the_rows_own_clock_and_marked() {
     // A — detached, its window long past.
     insert(
         &app,
-        leftover(
-            detached_row,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            doc! {
-                "stats_at": at(base + h),
-                "detached_at": at(base + 2 * h),
-                "resume_by": at(base + 2 * h + 60_000),
-            },
-        ),
+        leftover(detached_row, agent_id, tenant, ctl, base, |r| {
+            r.stats_at = Some(at(base + h));
+            r.detached_at = Some(at(base + 2 * h));
+            r.resume_by = Some(at(base + 2 * h + 60_000));
+        }),
     )
     .await;
     // B — never detached: its last stats merge.
     insert(
         &app,
-        leftover(
-            stats_row,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            doc! { "stats_at": at(base + h + 15_000) },
-        ),
+        leftover(stats_row, agent_id, tenant, ctl, base, |r| {
+            r.stats_at = Some(at(base + h + 15_000));
+        }),
     )
     .await;
     // C — neither: when it went live.
-    let mut row_c = leftover(started_row, agent_id, tenant, ctl, base, doc! {});
-    row_c.insert("started_at", at(base + 30_000));
-    insert(&app, row_c).await;
+    insert(
+        &app,
+        leftover(started_row, agent_id, tenant, ctl, base, |r| {
+            r.started_at = Some(at(base + 30_000));
+        }),
+    )
+    .await;
     // D — another device's open row.
     insert(
         &app,
-        leftover(others_row, other_agent, tenant, ctl, base, doc! {}),
+        leftover(others_row, other_agent, tenant, ctl, base, |_| {}),
     )
     .await;
     // E — this device's row that already ended.
     insert(
         &app,
-        leftover(
-            ended_row,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            doc! {
-                "phase": "closed",
-                "ended_at": at(base + h),
-                "end_reason": "controller_hangup",
-            },
-        ),
+        leftover(ended_row, agent_id, tenant, ctl, base, |r| {
+            r.phase = "closed".into();
+            r.ended_at = Some(at(base + h));
+            r.end_reason = Some("controller_hangup".into());
+        }),
     )
     .await;
     // F — this device's row that never went live.
     insert(
         &app,
-        leftover(
-            pending_row,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            doc! { "phase": "awaiting_consent", "started_at": Bson::Null },
-        ),
+        leftover(pending_row, agent_id, tenant, ctl, base, |r| {
+            r.phase = "awaiting_consent".into();
+            r.started_at = None;
+        }),
     )
     .await;
     // G — this device's open row created after the registration (a later clock).
@@ -1065,24 +1174,17 @@ async fn an_inferred_end_is_dated_by_the_rows_own_clock_and_marked() {
             tenant,
             ctl,
             now_ms() + 600_000,
-            doc! {},
+            |_| {},
         ),
     )
     .await;
     // I — detached, its window past, and claimed by the hello below.
     insert(
         &app,
-        leftover(
-            claimed_row,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            doc! {
-                "detached_at": at(base + 2 * h + 5_000),
-                "resume_by": at(base + 2 * h + 65_000),
-            },
-        ),
+        leftover(claimed_row, agent_id, tenant, ctl, base, |r| {
+            r.detached_at = Some(at(base + 2 * h + 5_000));
+            r.resume_by = Some(at(base + 2 * h + 65_000));
+        }),
     )
     .await;
     let untouched = [
@@ -1110,12 +1212,12 @@ async fn an_inferred_end_is_dated_by_the_rows_own_clock_and_marked() {
         ),
     ] {
         let r = wait_row(&app, sid, what, ended).await;
-        assert_eq!(r.get_str("phase"), Ok("closed"), "{what}: {r}");
+        assert_eq!(r.phase.as_str(), "closed", "{what}: {r}");
         assert_eq!(end_reason(&r), Some("agent_disconnect"), "{what}: {r}");
-        assert_eq!(r.get_str("end_source"), Ok("registration"), "{what}: {r}");
+        assert_eq!(r.end_source.as_deref(), Some("registration"), "{what}: {r}");
         assert_eq!(
-            r.get_datetime("ended_at").unwrap(),
-            &last_clock,
+            r.ended_at.unwrap(),
+            last_clock,
             "{what}: dated by the row's own clock, never the reader's: {r}"
         );
     }
@@ -1168,7 +1270,7 @@ async fn a_controller_removed_from_the_org_during_the_gap_is_refused_at_the_clai
     let r = wait_row(&app2, sid, "the refusal ends the row", ended).await;
     assert_eq!(end_reason(&r), Some("admin_terminated"), "{r}");
     assert!(
-        !r.contains_key("end_source"),
+        r.end_source.is_none(),
         "a refusal is an end someone saw: {r}"
     );
 }
@@ -1313,11 +1415,11 @@ async fn a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_sessio
         .await;
         assert_eq!(end_reason(&r), Some("admin_terminated"), "{kind}: {r}");
         assert!(
-            !r.contains_key("end_source"),
+            r.end_source.is_none(),
             "{kind}: an end the server decided, not one it inferred: {r}"
         );
         assert_eq!(attach_seq(&r), 0, "{kind}: nothing claimed it: {r}");
-        let ended_at = r.get_datetime("ended_at").unwrap().timestamp_millis();
+        let ended_at = r.ended_at.unwrap().timestamp_millis();
         assert!(
             (removed_at..=refused_at + 5_000).contains(&ended_at),
             "{kind}: AC4: the end lands after the removal and within 5 s of the refused redial: {r}"
@@ -1410,7 +1512,7 @@ async fn a_scope_that_cannot_be_read_at_the_hello_announces_no_window() {
     assert_eq!(end["reason"], "agent_disconnect", "{end}");
     let r = wait_row(&app, sid, "the row ends as today", ended).await;
     assert_eq!(end_reason(&r), Some("agent_disconnect"), "{r}");
-    assert!(!r.contains_key("detached_at"), "{r}");
+    assert!(r.detached_at.is_none(), "{r}");
 
     readable_scope_all(&app).await;
     let mut agent = hello(&app, &token, &[RESUME], &[]).await;
@@ -1420,32 +1522,31 @@ async fn a_scope_that_cannot_be_read_at_the_hello_announces_no_window() {
     assert_eq!(window["secs"], WINDOW, "{window}");
 }
 
-/// The resume scope's collection replaced by a view whose pipeline fails on
-/// every read. Its one row is `all`, so a read that worked would cover every
-/// device.
+/// The resume scope's table replaced by a view whose query fails on every
+/// read. Its one row is `all`, so a read that worked would cover every device.
 async fn unreadable_scope(app: &TestApp) {
-    use meshharbor_services::dao::rc_resume_scope::RC_RESUME_SCOPE;
-    const SOURCE: &str = "fr130_unreadable_scope";
-    app.db
-        .collection::<Document>(RC_RESUME_SCOPE)
-        .drop()
+    sqlx::query("ALTER TABLE rc_resume_scope RENAME TO rc_resume_scope_saved")
+        .execute(app.db.pool())
         .await
-        .expect("the scope's collection drops");
-    app.db
-        .collection::<Document>(SOURCE)
-        .insert_one(doc! { "kind": "all", "zero": 0 })
+        .expect("rename rc_resume_scope");
+    sqlx::query("CREATE TABLE fr130_unreadable_scope (zero INT NOT NULL)")
+        .execute(app.db.pool())
         .await
-        .expect("the row the view fails on");
-    // A field, not a constant, so the division fails on each read, never at
-    // the view's creation; in a `$match`, so no projection can skip it.
-    app.db
-        .run_command(doc! {
-            "create": RC_RESUME_SCOPE,
-            "viewOn": SOURCE,
-            "pipeline": [ { "$match": { "$expr": { "$gt": [ { "$divide": [1, "$zero"] }, 0 ] } } } ],
-        })
+        .expect("create helper source table");
+    sqlx::query("INSERT INTO fr130_unreadable_scope (zero) VALUES (0)")
+        .execute(app.db.pool())
         .await
-        .expect("the failing view");
+        .expect("insert helper row");
+    sqlx::query(
+        "CREATE VIEW rc_resume_scope AS \
+         SELECT 'all'::text AS kind, NULL::text AS target_id, NULL::text AS note, \
+                '000000000000000000000000'::text AS by, NOW() AS at \
+         FROM fr130_unreadable_scope \
+         WHERE (1 / zero) > 0",
+    )
+    .execute(app.db.pool())
+    .await
+    .expect("create failing view");
     assert!(
         app.state
             .fleet()
@@ -1457,14 +1558,20 @@ async fn unreadable_scope(app: &TestApp) {
     );
 }
 
-/// The view gone, and the scope `all` again, as a collection.
+/// The view gone, and the scope `all` again, as a table.
 async fn readable_scope_all(app: &TestApp) {
-    use meshharbor_services::dao::rc_resume_scope::RC_RESUME_SCOPE;
-    app.db
-        .collection::<Document>(RC_RESUME_SCOPE)
-        .drop()
+    sqlx::query("DROP VIEW rc_resume_scope")
+        .execute(app.db.pool())
         .await
-        .expect("the view drops");
+        .expect("drop failing view");
+    sqlx::query("DROP TABLE fr130_unreadable_scope")
+        .execute(app.db.pool())
+        .await
+        .expect("drop helper source table");
+    sqlx::query("ALTER TABLE rc_resume_scope_saved RENAME TO rc_resume_scope")
+        .execute(app.db.pool())
+        .await
+        .expect("restore rc_resume_scope");
     scope_all(app).await;
     assert!(
         app.state

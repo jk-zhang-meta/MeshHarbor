@@ -20,8 +20,9 @@ use crate::peer_relay_mint_tests::{
     Ws, approve, audit_rows, connect_from, grant_relay, join, node_id, put, recv_t, set_mode,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::oid::ObjectId;
 use futures::{SinkExt, StreamExt};
+use meshharbor_db::sqlx;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -1092,7 +1093,7 @@ async fn staged_graph_rejects_probe_from_displaced_agent_socket() {
             &[(hk, endpoint.into(), true, Some(30))]
         )
     );
-    let node = net.overlay_nodes.base.find_by_id(us).await.unwrap();
+    let node = net.overlay_nodes.find_by_id(us).await.unwrap();
     let identity = match node.node_ref {
         meshharbor_remote_control::models::NodeRef::Agent { agent_id } => agent_id,
         _ => panic!("fixture must be an agent"),
@@ -2318,8 +2319,8 @@ async fn staged_graph_unknown_zone_parity_unlinked_servers_fail_closed() {
         meshharbor_remote_control::models::NodeRef::Agent { agent_id } => agent_id.to_hex(),
         _ => panic!("fixture member must be an agent"),
     };
-    let cn_agent = agent_id(&net.overlay_nodes.base.find_by_id(cn).await.unwrap());
-    let us_agent = agent_id(&net.overlay_nodes.base.find_by_id(us).await.unwrap());
+    let cn_agent = agent_id(&net.overlay_nodes.find_by_id(cn).await.unwrap());
+    let us_agent = agent_id(&net.overlay_nodes.find_by_id(us).await.unwrap());
     l.rig.set_role(&cn_agent, "server").await;
     l.rig.set_role(&us_agent, "server").await;
     l.rig.link(&cn_agent, &us_agent, false).await;
@@ -2975,7 +2976,6 @@ async fn staged_graph_actual_three_relay_mint_audits_and_revokes_each_edge() {
     });
     let ip_a: Ipv4Addr = network
         .overlay_nodes
-        .base
         .find_by_id(a)
         .await
         .unwrap()
@@ -2984,7 +2984,6 @@ async fn staged_graph_actual_three_relay_mint_audits_and_revokes_each_edge() {
         .unwrap();
     let ip_b: Ipv4Addr = network
         .overlay_nodes
-        .base
         .find_by_id(b)
         .await
         .unwrap()
@@ -4485,7 +4484,6 @@ async fn staged_graph_off_warn_cross_zone_actual_wg_and_warn_only() {
         });
         let ip_a: Ipv4Addr = network
             .overlay_nodes
-            .base
             .find_by_id(a_id)
             .await
             .unwrap()
@@ -4494,7 +4492,6 @@ async fn staged_graph_off_warn_cross_zone_actual_wg_and_warn_only() {
             .unwrap();
         let ip_b: Ipv4Addr = network
             .overlay_nodes
-            .base
             .find_by_id(b_id)
             .await
             .unwrap()
@@ -6526,7 +6523,6 @@ async fn staged_graph_multihop_discovery_actual_client_request_and_middle_fence(
         .state
         .network()
         .overlay_nodes
-        .base
         .find_by_id(id)
         .await
         .unwrap();
@@ -7018,7 +7014,7 @@ async fn staged_graph_specified_trial_path_rechecks_all_nodes_and_edges() {
     let before_delete = support::plan_trial_path_fixture(network, a, b, nodes.clone(), false)
         .await
         .expect("capacity restored");
-    assert!(network.overlay_nodes.base.soft_delete(b).await.unwrap());
+    assert!(network.overlay_nodes.soft_delete(b).await.unwrap());
     assert!(
         support::plan_trial_path_fixture(network, a, b, nodes, false)
             .await
@@ -8067,7 +8063,6 @@ async fn staged_nhop_trial_zone_fixture_rechecks_middle_and_members() {
                 assert!(
                     network
                         .overlay_nodes
-                        .base
                         .soft_delete(node_ids[1])
                         .await
                         .unwrap()
@@ -8078,8 +8073,7 @@ async fn staged_nhop_trial_zone_fixture_rechecks_middle_and_members() {
                     network
                         .fleet
                         .agents
-                        .base
-                        .soft_delete(agent_ids[1])
+                        .soft_delete(session.tenant_id, agent_ids[1])
                         .await
                         .unwrap()
                 );
@@ -8092,8 +8086,7 @@ async fn staged_nhop_trial_zone_fixture_rechecks_middle_and_members() {
                     network
                         .fleet
                         .agents
-                        .base
-                        .soft_delete(ObjectId::parse_str(&a_agent).unwrap())
+                        .soft_delete(session.tenant_id, ObjectId::parse_str(&a_agent).unwrap())
                         .await
                         .unwrap()
                 );
@@ -8353,8 +8346,8 @@ async fn run_multihop_discovery_bilateral_client_wg(flipped: bool, restart_liste
                 {"relay_agent_id":agents[index+1],"endpoint":native[index+1].underlay_endpoint().to_string(),"cross_border":index==2}]})).await;
             assert_eq!(status,200,"{body}");
         }
-        let a_ip:Ipv4Addr=network.overlay_nodes.base.find_by_id(a_id).await.unwrap().overlay_ip.parse().unwrap();
-        let b_ip:Ipv4Addr=network.overlay_nodes.base.find_by_id(b_id).await.unwrap().overlay_ip.parse().unwrap();
+        let a_ip:Ipv4Addr=network.overlay_nodes.find_by_id(a_id).await.unwrap().overlay_ip.parse().unwrap();
+        let b_ip:Ipv4Addr=network.overlay_nodes.find_by_id(b_id).await.unwrap().overlay_ip.parse().unwrap();
         let socket_a=Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let socket_b=Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let direct=CompositeDirectLink::new(socket_a.local_addr().unwrap(),socket_b.local_addr().unwrap()).await;
@@ -8839,7 +8832,6 @@ async fn staged_nhop_trial_actual_wg_commit_and_bilateral_return() {
     });
     let ip_a: Ipv4Addr = network
         .overlay_nodes
-        .base
         .find_by_id(a_id)
         .await
         .unwrap()
@@ -8848,7 +8840,6 @@ async fn staged_nhop_trial_actual_wg_commit_and_bilateral_return() {
         .unwrap();
     let ip_b: Ipv4Addr = network
         .overlay_nodes
-        .base
         .find_by_id(b_id)
         .await
         .unwrap()
@@ -9499,7 +9490,6 @@ async fn staged_graph_same_zone_actual_wg_and_bridge_revocation() {
     });
     let ip_a: Ipv4Addr = network
         .overlay_nodes
-        .base
         .find_by_id(a_id)
         .await
         .unwrap()
@@ -9508,7 +9498,6 @@ async fn staged_graph_same_zone_actual_wg_and_bridge_revocation() {
         .unwrap();
     let ip_b: Ipv4Addr = network
         .overlay_nodes
-        .base
         .find_by_id(b_id)
         .await
         .unwrap()
@@ -9789,46 +9778,43 @@ async fn unknown_role_enforce_denies_all_business_connectivity_until_approved_an
     let _ = deltas(&mut us_a, Duration::from_millis(400)).await;
 
     // Seed a mesh link row between us_a and us_b so `/api/agent/self/mesh` has an edge to filter.
-    rig.app
-        .db
-        .collection::<bson::Document>("stats_mesh")
-        .insert_one(bson::doc! {
-            "_id": &us_a_id,
-            "tenant_id": tid_oid,
-            "agent_id": ObjectId::parse_str(&us_a_id).unwrap(),
-            "ts": bson::DateTime::now(),
-            "links": [{
-                "node": &us_b_node,
-                "carrier": "direct",
-                "rtt_ms": 4_i64,
-                "stalled": false,
-                "tx": 0_i64,
-                "rx": 0_i64,
-                "relay": null,
-            }],
-        })
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO stats_mesh (id, tenant_id, agent_id, ts, links) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(&us_a_id)
+    .bind(tid_oid)
+    .bind(ObjectId::parse_str(&us_a_id).unwrap())
+    .bind(now_ms_truncated())
+    .bind(json!([{
+        "node": &us_b_node,
+        "carrier": "direct",
+        "rtt_ms": 4_i64,
+        "stalled": false,
+        "tx": 0_i64,
+        "rx": 0_i64,
+        "relay": null,
+    }]))
+    .execute(rig.app.db.pool())
+    .await
+    .unwrap();
 
     // Report listener on us_a for managed-forward checks.
     report_listener(&rig.app, &mut us_a, &tid, &admin, &us_a_id, 22).await;
     let ip_a = net
         .overlay_nodes
-        .base
         .find_by_id(ObjectId::parse_str(&us_a_node).unwrap())
         .await
         .unwrap()
         .overlay_ip;
     let ip_b = net
         .overlay_nodes
-        .base
         .find_by_id(ObjectId::parse_str(&us_b_node).unwrap())
         .await
         .unwrap()
         .overlay_ip;
     let ip_tc = net
         .overlay_nodes
-        .base
         .find_by_id(ObjectId::parse_str(&tc_node).unwrap())
         .await
         .unwrap()
@@ -10560,7 +10546,6 @@ async fn unknown_role_warn_logs_without_blocking_same_zone_or_relaxing_zone_enfo
     report_listener(&rig.app, &mut us_a, &tid, &admin, &us_a_id, 22).await;
     let ip_b = net
         .overlay_nodes
-        .base
         .find_by_id(ObjectId::parse_str(&us_b_node).unwrap())
         .await
         .unwrap()
@@ -10633,7 +10618,6 @@ async fn unknown_role_warn_logs_without_blocking_same_zone_or_relaxing_zone_enfo
     );
     let us_a_row = net
         .overlay_nodes
-        .base
         .find_by_id(ObjectId::parse_str(&us_a_node).unwrap())
         .await
         .unwrap();
@@ -10832,14 +10816,12 @@ async fn unknown_role_enforce_transient_role_read_failure_preserves_live_state_a
     report_listener(&rig.app, &mut us_a, &tid, &admin, &us_a_id, 22).await;
     let ip_b = net
         .overlay_nodes
-        .base
         .find_by_id(us_b_oid)
         .await
         .unwrap()
         .overlay_ip;
     let ip_tc = net
         .overlay_nodes
-        .base
         .find_by_id(ObjectId::parse_str(&tc_node).unwrap())
         .await
         .unwrap()
@@ -10909,7 +10891,7 @@ async fn unknown_role_enforce_transient_role_read_failure_preserves_live_state_a
         !meshharbor_mod_network::managed_forward::reconcile_tenant_forwards(net, tid_oid).await,
         "reconcile_tenant_forwards must return false on role read failure"
     );
-    let us_a_row = net.overlay_nodes.base.find_by_id(us_a_oid).await.unwrap();
+    let us_a_row = net.overlay_nodes.find_by_id(us_a_oid).await.unwrap();
     assert!(
         !meshharbor_mod_network::overlay::refan_node(net, &us_a_row).await,
         "refan_node must return false on role read failure"
@@ -11916,13 +11898,17 @@ async fn legacy_three_relay_runtime_recovers_automatically_after_middle_restart(
             loop {
                 let gone=identities.iter().all(|id|!network.fleet.rc_hub.is_agent_online(*id)
                     &&meshharbor_mod_network::org_relay::candidate_test_support::current_connection_id(network,*id).is_none());
-                // socket.rs closes its observation LAST, after the Mongo
+                // socket.rs closes its observation LAST, after the DB
                 // Offline/presence writes. Hub removal alone precedes those
                 // awaits and cannot certify that DB cleanup has finished.
-                let open_observations=rig.app.db.collection::<bson::Document>(
-                    meshharbor_core::business_authority::OBSERVATIONS_COLLECTION)
-                    .count_documents(bson::doc!{"identity.device_id":{"$in":identities.clone()},"closed_at":bson::Bson::Null})
-                    .await.expect("read owned socket cleanup observations");
+                let open_observations: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT FROM business_connection_observations \
+                     WHERE device_id = ANY($1) AND closed_at IS NULL",
+                )
+                .bind(&identities)
+                .fetch_one(rig.app.db.pool())
+                .await
+                .expect("read owned socket cleanup observations");
                 if gone&&open_observations==0 {break;}
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -12085,15 +12071,13 @@ async fn tunnel_roster_without_ws_uses_request_origin_inner() {
             zones_gen_before,
             "stateless roster check must not mutate LiveZones"
         );
-        let tc_obs_count = rig
-            .app
-            .db
-            .collection::<bson::Document>(
-                meshharbor_core::business_authority::OBSERVATIONS_COLLECTION,
-            )
-            .count_documents(bson::doc! { "identity.device_id": tc_oid })
-            .await
-            .unwrap();
+        let tc_obs_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM business_connection_observations WHERE device_id = $1",
+        )
+        .bind(tc_oid)
+        .fetch_one(rig.app.db.pool())
+        .await
+        .unwrap();
         assert_eq!(
             tc_obs_count, 0,
             "stateless roster check must not persist a connection observation row"

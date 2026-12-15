@@ -28,7 +28,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use tracing::{debug, info, warn};
 

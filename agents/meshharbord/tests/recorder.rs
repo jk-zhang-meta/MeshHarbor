@@ -1228,8 +1228,8 @@ mod process {
         )
         .with_identity(Ok(Identity::Inherit));
         let initiator = RemoteInitiator {
-            session_id: bson::oid::ObjectId::new(),
-            controller_user_id: bson::oid::ObjectId::new(),
+            session_id: meshharbor_id::ObjectId::new(),
+            controller_user_id: meshharbor_id::ObjectId::new(),
             controller_name: "Tester".into(),
         };
         match m.start_remote(initiator, false, Identity::Unattended).await {
@@ -1255,8 +1255,8 @@ mod process {
         )
         .with_identity(Err(Refusal::LoginScreen));
         let initiator = RemoteInitiator {
-            session_id: bson::oid::ObjectId::new(),
-            controller_user_id: bson::oid::ObjectId::new(),
+            session_id: meshharbor_id::ObjectId::new(),
+            controller_user_id: meshharbor_id::ObjectId::new(),
             controller_name: "Tester".into(),
         };
         match m.start_remote(initiator, false, Identity::Unattended).await {

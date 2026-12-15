@@ -250,7 +250,7 @@ async fn open_files_dc() -> Result<DcSide> {
         .await
         .map_err(|_| anyhow!("agent on_data_channel timed out"))?
         .map_err(|e| anyhow!("agent_dc_rx: {e}"))?;
-    let session_id = bson::oid::ObjectId::new();
+    let session_id = meshharbor_id::ObjectId::new();
     meshharbord::peer::attach_files_handler(
         agent_dc,
         session_id,

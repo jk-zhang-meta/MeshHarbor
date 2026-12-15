@@ -12,10 +12,21 @@
 (function () {
   'use strict';
   const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView, formatDisplayVersion } = window.MeshHarbor;
+  function formatUpdateVersion(raw) {
+    if (!raw) return '';
+    const stripped = String(raw).trim().replace(/^agent-v/i, '').trim();
+    if (!stripped) return '';
+    const d =
+      typeof formatDisplayVersion === 'function'
+        ? formatDisplayVersion(stripped)
+        : stripped
+            .replace(/^v/i, '')
+            .replace(/^([1-9]\d*)\.0\.0$/, '$1')
+            .replace(/^([1-9]\d*\.[1-9]\d*)\.0$/, '$1');
+    return /^[1-9]\d*(\.\d+)*$/.test(d) ? 'v' + d : d;
+  }
   function fmtVer(raw) {
-    if (!raw) return '—';
-    const d = typeof formatDisplayVersion === 'function' ? formatDisplayVersion(raw) : String(raw);
-    return /^[1-9]\d*(\.[1-9]\d*)?$/.test(d) ? 'v' + d : d;
+    return raw ? formatUpdateVersion(raw) : '—';
   }
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
@@ -1254,8 +1265,8 @@
     const tr = translate || t;
     const s = info || { stage: 'idle', current: '' };
     const stage = String(s.stage || 'idle');
-    const current = stripAgentTag(s.current);
-    const latest = stripAgentTag(s.latest);
+    const current = formatUpdateVersion(s.current);
+    const latest = formatUpdateVersion(s.latest);
     const done = typeof s.downloaded_bytes === 'number' ? s.downloaded_bytes : null;
     const total = typeof s.total_bytes === 'number' && s.total_bytes > 0 ? s.total_bytes : null;
     const pct = done !== null && total !== null
@@ -1584,6 +1595,7 @@
     describeUpdate,
     fmtBytes,
     stripAgentTag,
+    formatUpdateVersion,
   };
 
   /* ── FR-84 D4: what this device can encode ─────────────────────────
@@ -2405,21 +2417,53 @@
       bannerApplyBtn.addEventListener('click', () => void triggerApplyUpdate());
     }
 
-    // Read cached daemon update state on load & when returning to Overview so a
+    // Read cached daemon update state on load, on daemon push/reconnect events
+    // (P1-12), and when returning to Overview / warm-restoring from tray so a
     // silently pre-downloaded update immediately reveals the Install banner.
+    let updateDirty = false;
+    const isOverviewHidden = () =>
+      typeof document !== 'undefined' &&
+      (document.hidden === true || document.visibilityState === 'hidden');
+    const isOverviewActive = () =>
+      !isOverviewHidden() &&
+      (typeof currentView !== 'function' || currentView() === 'overview');
+
     void pollUpdateStatus();
     window.addEventListener('focus', () => {
       if (!updatePollTimer) void pollUpdateStatus();
+    });
+    document.addEventListener('meshharbor:daemon-events', (ev) => {
+      const detail = ev && ev.detail;
+      if (!detail || (!detail.update && !detail.reconnected)) return;
+      updateDirty = true;
+      if (isOverviewActive()) {
+        updateDirty = false;
+        void pollUpdateStatus();
+      }
+    });
+    document.addEventListener('meshharbor:view', (ev) => {
+      if (ev.detail === 'overview' && (updateDirty || !updatePollTimer) && !isOverviewHidden()) {
+        updateDirty = false;
+        void pollUpdateStatus();
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (isOverviewActive() && (updateDirty || !updatePollTimer)) {
+        updateDirty = false;
+        void pollUpdateStatus();
+      }
     });
     document.addEventListener('meshharbor:lang', () => {
       if (lastUpdateInfo) paintUpdate(lastUpdateInfo);
     });
 
-    // Tray's "Check for Updates" menu item evals a global + dispatches this
-    // event (tray.rs) — surface the structured status or error immediately.
-    window.addEventListener('meshharbor-update-check', () => {
+    // Tray's "Check for Updates" queues a structured payload via `window_mgr`
+    // (replayed via `cmd_window_ready` on cold boot or `"meshharbor:window-intent"`
+    // when warm) and dispatches this event.
+    function consumePendingUpdateCheckResult() {
       const r = window.__meshharbor_check_update_result;
       if (!r) return;
+      window.__meshharbor_check_update_result = null;
       navigate('overview');
       if (r.status) {
         paintUpdate(r.status);
@@ -2438,7 +2482,9 @@
           show($('btn-apply-update'));
         }
       }
-    });
+    }
+    window.addEventListener('meshharbor-update-check', consumePendingUpdateCheckResult);
+    consumePendingUpdateCheckResult();
 
     // tunnels.js broadcasts its route list; the overview only needs the count.
     document.addEventListener('meshharbor:routes', (ev) => {

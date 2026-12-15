@@ -60,38 +60,52 @@ pub fn seen_is_x11() -> bool {
 }
 
 /// Start the refresher (once per process; a second call does nothing).
+/// Runs on the Tokio runtime as an async timer (skipping completely when
+/// systemd/logind is absent or on headless virtual-desktop-only hosts).
 pub fn start() {
     #[cfg(target_os = "linux")]
     {
+        if !std::path::Path::new("/run/systemd/system").exists()
+            || crate::virtual_desktop::requested()
+        {
+            tracing::debug!(
+                "desktop brief: skipping refresher (no systemd or virtual-desktop-only host)"
+            );
+            return;
+        }
         static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         STARTED.get_or_init(|| {
-            let spawned = std::thread::Builder::new()
-                .name("desktop-brief".into())
-                .spawn(|| {
-                    loop {
-                        let prev = current();
-                        let brief = linux::gather(prev.as_ref());
-                        let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
-                        // Said once per change, so the journal shows what the
-                        // hello and the heartbeat carry.
-                        if latest.as_ref() != Some(&brief) {
-                            tracing::info!(
-                                session = %brief.session,
-                                kind = %brief.kind,
-                                desktop = brief.desktop.as_deref().unwrap_or("-"),
-                                capture_arm = %brief.capture_arm,
-                                input_reach = %brief.input_reach,
-                                "desktop brief (FR-93 P2b)"
-                            );
-                        }
-                        *latest = Some(brief);
-                        drop(latest);
-                        std::thread::sleep(REFRESH);
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                tracing::debug!("desktop brief: no tokio runtime handle; skipping refresher");
+                return;
+            };
+            handle.spawn(async move {
+                let mut tick = tokio::time::interval(REFRESH);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let prev = current();
+                    let Ok(brief) =
+                        tokio::task::spawn_blocking(move || linux::gather(prev.as_ref())).await
+                    else {
+                        continue;
+                    };
+                    let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+                    // Said once per change, so the journal shows what the
+                    // hello and the heartbeat carry.
+                    if latest.as_ref() != Some(&brief) {
+                        tracing::info!(
+                            session = %brief.session,
+                            kind = %brief.kind,
+                            desktop = brief.desktop.as_deref().unwrap_or("-"),
+                            capture_arm = %brief.capture_arm,
+                            input_reach = %brief.input_reach,
+                            "desktop brief (FR-93 P2b)"
+                        );
                     }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(%e, "desktop brief: no refresher thread; the hello carries none");
-            }
+                    *latest = Some(brief);
+                }
+            });
         });
     }
 }

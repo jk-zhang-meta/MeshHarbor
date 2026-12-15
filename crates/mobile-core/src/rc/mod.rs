@@ -301,8 +301,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        use bson::oid::ObjectId;
         use futures::{SinkExt, StreamExt};
+        use meshharbor_id::ObjectId;
         use tokio::net::TcpListener;
         use tokio::sync::mpsc;
         use tokio_tungstenite::accept_hdr_async;

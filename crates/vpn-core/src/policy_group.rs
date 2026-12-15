@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use futures::stream::{self, StreamExt};
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, watch};
 
 use crate::flow_proto::MhvfRejectionError;
 use crate::outbounds::direct::DirectOutbound;
@@ -33,8 +34,10 @@ use crate::outbounds::{
     Outbound, OutboundStream, OutboundUdpSocket, TargetAddr, TransportCaps, build_outbound,
 };
 use crate::socket_protect::connect_tcp_protected;
+#[cfg(test)]
+use crate::subscription::PolicyGroupConfig;
 use crate::subscription::{
-    CompiledProfile, MESHHARBOR_EXIT_GROUP, PolicyGroupConfig, PolicyGroupKind,
+    CompiledProfile, MESHHARBOR_EXIT_GROUP, PolicyGroupKind,
 };
 use crate::types::{
     ExitNodeCandidate, MemoryProfile, SelectedPathSummary, SharedOverlayBridge, SharedSocketBinder,
@@ -63,22 +66,42 @@ pub struct OutboundLatency {
 }
 
 struct GroupRuntime {
-    config: PolicyGroupConfig,
+    name: Arc<str>,
+    kind: PolicyGroupKind,
+    /// Shared interned member list (`Arc<[Arc<str>]>`) deduplicated across groups
+    /// that share common region/exit candidate lists (saves heap RAM on iOS/OpenWrt).
+    proxies: Arc<[Arc<str>]>,
+    url: Option<Arc<str>>,
+    tolerance_ms: u32,
     selected: Option<String>,
     latencies: HashMap<String, OutboundLatency>,
     lb_cursor: AtomicUsize,
 }
 
 impl GroupRuntime {
-    fn new(config: PolicyGroupConfig, selected: Option<String>) -> Self {
+    fn new(
+        name: Arc<str>,
+        kind: PolicyGroupKind,
+        proxies: Arc<[Arc<str>]>,
+        url: Option<Arc<str>>,
+        tolerance_ms: u32,
+        selected: Option<String>,
+    ) -> Self {
         Self {
-            config,
+            name,
+            kind,
+            proxies,
+            url,
+            tolerance_ms,
             selected,
             latencies: HashMap::new(),
             lb_cursor: AtomicUsize::new(0),
         }
     }
 }
+
+type ProbeFlightResult = std::result::Result<Vec<OutboundLatency>, String>;
+type ProbeFlightTx = watch::Sender<Option<ProbeFlightResult>>;
 
 pub struct PolicyGroupManager {
     overlay: SharedOverlayBridge,
@@ -87,10 +110,19 @@ pub struct PolicyGroupManager {
     direct: Arc<DirectOutbound>,
     #[cfg(feature = "smart-route")]
     smart_route: Arc<SmartPathSelector>,
+    /// Shared concurrency cap across all concurrent group latency probes.
+    probe_sem: Arc<Semaphore>,
+    /// Shared cross-listener proxy flow semaphore for constrained routers (P0-4) so combined
+    /// MixedProxy + REDIRECT TCP + TPROXY UDP flows stay below a 1,024-FD ceiling with headroom.
+    router_flow_sem: Option<Arc<Semaphore>>,
+    /// Single-flight deduplication keyed by `(profile_epoch, group_name)` so overlapping
+    /// UI/timer probe requests share one in-flight probe without crossing profile reloads (P1-11).
+    inflight_group_probes: SyncMutex<HashMap<(u64, String), ProbeFlightTx>>,
     inner: RwLock<PolicyGroupState>,
 }
 
 struct PolicyGroupState {
+    profile_epoch: u64,
     outbounds: HashMap<String, Arc<dyn Outbound>>,
     exit_outbounds: HashMap<String, Arc<MeshExitOutbound>>,
     /// Maps profile outbound name (e.g. `"📍 HK-BGP-01"`) -> `exit_node_id` for smart-route lookup.
@@ -121,6 +153,10 @@ impl PolicyGroupManager {
             Arc::clone(&binder),
             domestic_dns.clone(),
         ));
+        let probe_concurrency = memory_profile.max_concurrent_probes().max(1);
+        let router_flow_sem = memory_profile
+            .shared_router_flow_limit()
+            .map(|cap| Arc::new(Semaphore::new(cap)));
         let mgr = Arc::new(Self {
             overlay,
             binder,
@@ -128,7 +164,11 @@ impl PolicyGroupManager {
             direct,
             #[cfg(feature = "smart-route")]
             smart_route: SmartPathSelector::new(HysteresisConfig::default()),
+            probe_sem: Arc::new(Semaphore::new(probe_concurrency)),
+            router_flow_sem,
+            inflight_group_probes: SyncMutex::new(HashMap::new()),
             inner: RwLock::new(PolicyGroupState {
+                profile_epoch: 1,
                 outbounds: HashMap::new(),
                 exit_outbounds: HashMap::new(),
                 exit_name_to_id: HashMap::new(),
@@ -154,6 +194,18 @@ impl PolicyGroupManager {
 
     pub fn direct_outbound(&self) -> Arc<dyn Outbound> {
         self.direct.clone()
+    }
+
+    pub fn memory_profile(&self) -> MemoryProfile {
+        self.memory_profile
+    }
+
+    pub fn router_flow_semaphore(&self) -> Option<Arc<Semaphore>> {
+        self.router_flow_sem.as_ref().map(Arc::clone)
+    }
+
+    pub fn profile_epoch(&self) -> u64 {
+        self.inner.read().profile_epoch
     }
 
     #[cfg(feature = "smart-route")]
@@ -199,12 +251,47 @@ impl PolicyGroupManager {
             }
         }
 
-        let mut groups = HashMap::new();
-        let mut group_order = Vec::new();
+        let mut groups = HashMap::with_capacity(profile.groups.len());
+        let mut group_order = Vec::with_capacity(profile.groups.len());
+        // Intern individual member names and deduplicate identical candidate lists via `Arc<[Arc<str>]>`.
+        let mut str_intern: HashSet<Arc<str>> = HashSet::new();
+        let mut list_intern: HashMap<Vec<Arc<str>>, Arc<[Arc<str>]>> = HashMap::new();
+        let mut intern_str = |s: &str| -> Arc<str> {
+            if let Some(existing) = str_intern.get(s) {
+                Arc::clone(existing)
+            } else {
+                let arc: Arc<str> = Arc::from(s);
+                str_intern.insert(Arc::clone(&arc));
+                arc
+            }
+        };
         for gc in &profile.groups {
             let default_sel = gc.proxies.first().cloned();
+            let interned_members: Vec<Arc<str>> =
+                gc.proxies.iter().map(|m| intern_str(m.as_str())).collect();
+            let shared_proxies: Arc<[Arc<str>]> = if let Some(existing) =
+                list_intern.get(&interned_members)
+            {
+                Arc::clone(existing)
+            } else {
+                let slice: Arc<[Arc<str>]> = Arc::from(interned_members.clone().into_boxed_slice());
+                list_intern.insert(interned_members, Arc::clone(&slice));
+                slice
+            };
+            let gname_arc = intern_str(gc.name.as_str());
+            let url_arc = gc.url.as_deref().map(&mut intern_str);
             group_order.push(gc.name.clone());
-            groups.insert(gc.name.clone(), GroupRuntime::new(gc.clone(), default_sel));
+            groups.insert(
+                gc.name.clone(),
+                GroupRuntime::new(
+                    gname_arc,
+                    gc.kind,
+                    shared_proxies,
+                    url_arc,
+                    gc.tolerance_ms,
+                    default_sel,
+                ),
+            );
         }
 
         if let (Some(gname), Some(ob_name)) = (active_group, active_outbound) {
@@ -213,8 +300,10 @@ impl PolicyGroupManager {
             }
         }
 
-        let prev_mesh_exit_sel = {
+        let (prev_mesh_exit_sel, new_epoch) = {
             let mut st = self.inner.write();
+            st.profile_epoch = st.profile_epoch.wrapping_add(1).max(1);
+            let new_ep = st.profile_epoch;
             let prev = st
                 .groups
                 .get(MESHHARBOR_EXIT_GROUP)
@@ -224,8 +313,11 @@ impl PolicyGroupManager {
             st.groups = groups;
             st.group_order = group_order;
             st.remote_dns = remote_dns;
-            prev
+            (prev, new_ep)
         };
+        self.inflight_group_probes
+            .lock()
+            .retain(|(ep, _), _| *ep >= new_epoch);
 
         self.sync_mesh_exit_nodes_with_prev(prev_mesh_exit_sel);
 
@@ -307,10 +399,18 @@ impl PolicyGroupManager {
             }
         }
 
-        let mut st = self.inner.write();
-        st.smart_endpoint_outbounds = smart_obs;
-        st.smart_candidate_exit_id = smart_exit_ids;
-        st.smart_candidate_display_name = smart_display_names;
+        let new_epoch = {
+            let mut st = self.inner.write();
+            st.profile_epoch = st.profile_epoch.wrapping_add(1).max(1);
+            st.smart_endpoint_outbounds = smart_obs;
+            st.smart_candidate_exit_id = smart_exit_ids;
+            st.smart_candidate_display_name = smart_display_names;
+            st.profile_epoch
+        };
+        self.inflight_group_probes
+            .lock()
+            .retain(|(ep, _), _| *ep >= new_epoch);
+        self.sync_mesh_exit_nodes();
     }
 
     pub fn update_dns(&self, domestic_dns: Vec<String>, remote_dns: Vec<String>) {
@@ -384,15 +484,17 @@ impl PolicyGroupManager {
             st.group_order.push(MESHHARBOR_EXIT_GROUP.to_string());
         }
 
+        let exit_proxies: Arc<[Arc<str>]> = exit_member_names
+            .into_iter()
+            .map(Arc::<str>::from)
+            .collect::<Vec<_>>()
+            .into();
         let mut rt = GroupRuntime::new(
-            PolicyGroupConfig {
-                name: MESHHARBOR_EXIT_GROUP.to_string(),
-                kind: PolicyGroupKind::Select,
-                proxies: exit_member_names,
-                url: None,
-                interval_secs: 60,
-                tolerance_ms: 50,
-            },
+            Arc::from(MESHHARBOR_EXIT_GROUP),
+            PolicyGroupKind::Select,
+            exit_proxies,
+            None,
+            50,
             selected,
         );
         rt.latencies = latencies;
@@ -419,26 +521,25 @@ impl PolicyGroupManager {
         if req.is_empty() {
             bail!("member name cannot be empty for policy group '{group_name}'");
         }
-        let offered: Vec<String> = st
-            .groups
-            .get(group_name)
-            .ok_or_else(|| anyhow!("unknown policy group '{group_name}'"))?
-            .config
-            .proxies
-            .clone();
+        let offered: Arc<[Arc<str>]> = Arc::clone(
+            &st.groups
+                .get(group_name)
+                .ok_or_else(|| anyhow!("unknown policy group '{group_name}'"))?
+                .proxies,
+        );
 
         // 1. Exact offered member match
         let matched = offered
             .iter()
-            .find(|p| p.as_str() == req)
-            .cloned()
+            .find(|p| p.as_ref() == req)
+            .map(|p| p.to_string())
             // 2. Case-insensitive DIRECT / REJECT when explicitly offered in this group
             .or_else(|| {
                 if req.eq_ignore_ascii_case("DIRECT") || req.eq_ignore_ascii_case("REJECT") {
                     offered
                         .iter()
                         .find(|p| p.eq_ignore_ascii_case(req))
-                        .cloned()
+                        .map(|p| p.to_string())
                 } else {
                     None
                 }
@@ -447,18 +548,23 @@ impl PolicyGroupManager {
             .or_else(|| {
                 let req_exit_id = resolve_canonical_exit_alias(&st, req);
                 let req_stripped = req.trim_start_matches("📍").trim();
-                offered.iter().find(|cand| {
-                    let cand_stripped = cand.trim_start_matches("📍").trim();
-                    if !req_stripped.is_empty() && cand_stripped.eq_ignore_ascii_case(req_stripped) {
-                        return true;
-                    }
-                    if let (Some(rid), Some(cid)) =
-                        (&req_exit_id, resolve_canonical_exit_alias(&st, cand))
-                    {
-                        return rid == &cid;
-                    }
-                    false
-                }).cloned()
+                offered
+                    .iter()
+                    .find(|cand| {
+                        let cand_stripped = cand.trim_start_matches("📍").trim();
+                        if !req_stripped.is_empty()
+                            && cand_stripped.eq_ignore_ascii_case(req_stripped)
+                        {
+                            return true;
+                        }
+                        if let (Some(rid), Some(cid)) =
+                            (&req_exit_id, resolve_canonical_exit_alias(&st, cand))
+                        {
+                            return rid == &cid;
+                        }
+                        false
+                    })
+                    .map(|p| p.to_string())
             });
 
         let Some(canonical_member) = matched else {
@@ -477,12 +583,12 @@ impl PolicyGroupManager {
 
     /// Return a deterministic sorted snapshot of `(group_name, selected_member, proxies)`
     /// across all loaded policy groups (used for change detection on topology syncs).
-    pub fn routing_selections_snapshot(&self) -> Vec<(String, Option<String>, Vec<String>)> {
+    pub fn routing_selections_snapshot(&self) -> Vec<(String, Option<String>, Arc<[Arc<str>]>)> {
         let st = self.inner.read();
-        let mut snap: Vec<(String, Option<String>, Vec<String>)> = st
+        let mut snap: Vec<(String, Option<String>, Arc<[Arc<str>]>)> = st
             .groups
             .iter()
-            .map(|(name, grp)| (name.clone(), grp.selected.clone(), grp.config.proxies.clone()))
+            .map(|(name, grp)| (name.clone(), grp.selected.clone(), Arc::clone(&grp.proxies)))
             .collect();
         snap.sort_by(|a, b| a.0.cmp(&b.0));
         snap
@@ -743,7 +849,11 @@ impl PolicyGroupManager {
         dst: &TargetAddr,
     ) -> Result<Box<dyn OutboundUdpSocket>> {
         match plan {
-            ResolvedDialPlan::Direct(ob) | ResolvedDialPlan::Single(ob) => ob.dial_udp(dst).await,
+            ResolvedDialPlan::Direct(ob) | ResolvedDialPlan::Single(ob) => {
+                tokio::time::timeout(Duration::from_secs(10), ob.dial_udp(dst))
+                    .await
+                    .map_err(|_| anyhow!("UDP outbound '{}' dial timed out", ob.name()))?
+            }
             ResolvedDialPlan::Reject => bail!("blocked by policy group (REJECT)"),
             ResolvedDialPlan::SmartExit {
                 exit_id,
@@ -932,19 +1042,19 @@ impl PolicyGroupManager {
         }
 
         if let Some(grp) = st.groups.get(target) {
-            if grp.config.kind == PolicyGroupKind::LoadBalance {
-                let healthy: Vec<&String> = if grp.latencies.is_empty() {
-                    grp.config.proxies.iter().collect()
+            if grp.kind == PolicyGroupKind::LoadBalance {
+                let healthy: Vec<&str> = if grp.latencies.is_empty() {
+                    grp.proxies.iter().map(Arc::as_ref).collect()
                 } else {
-                    grp.config
-                        .proxies
+                    grp.proxies
                         .iter()
                         .filter(|m| {
                             grp.latencies
-                                .get(*m)
+                                .get(m.as_ref())
                                 .map(|l| l.rtt_ms.is_some())
                                 .unwrap_or(true)
                         })
+                        .map(Arc::as_ref)
                         .collect()
                 };
                 if healthy.is_empty() {
@@ -1090,19 +1200,19 @@ impl PolicyGroupManager {
         }
 
         if let Some(grp) = st.groups.get(target) {
-            if grp.config.kind == PolicyGroupKind::LoadBalance {
-                let healthy: Vec<&String> = if grp.latencies.is_empty() {
-                    grp.config.proxies.iter().collect()
+            if grp.kind == PolicyGroupKind::LoadBalance {
+                let healthy: Vec<&str> = if grp.latencies.is_empty() {
+                    grp.proxies.iter().map(Arc::as_ref).collect()
                 } else {
-                    grp.config
-                        .proxies
+                    grp.proxies
                         .iter()
                         .filter(|m| {
                             grp.latencies
-                                .get(*m)
+                                .get(m.as_ref())
                                 .map(|l| l.rtt_ms.is_some())
                                 .unwrap_or(true)
                         })
+                        .map(Arc::as_ref)
                         .collect()
                 };
                 if healthy.is_empty() {
@@ -1580,26 +1690,169 @@ impl PolicyGroupManager {
         }
     }
 
+    /// Release compiled policy groups, outbounds, exit candidates, and smart-route state
+    /// (shrinking backing maps) when VPN is stopped/OFF so idle memory stays minimal.
+    pub fn purge_idle_state(&self) {
+        #[cfg(feature = "smart-route")]
+        self.smart_route.purge_idle_state();
+        let new_epoch = {
+            let mut st = self.inner.write();
+            st.profile_epoch = st.profile_epoch.wrapping_add(1).max(1);
+            st.outbounds.clear();
+            st.outbounds.shrink_to_fit();
+            st.exit_outbounds.clear();
+            st.exit_outbounds.shrink_to_fit();
+            st.exit_name_to_id.clear();
+            st.exit_name_to_id.shrink_to_fit();
+            st.smart_endpoint_outbounds.clear();
+            st.smart_endpoint_outbounds.shrink_to_fit();
+            st.smart_candidate_exit_id.clear();
+            st.smart_candidate_exit_id.shrink_to_fit();
+            st.smart_candidate_display_name.clear();
+            st.smart_candidate_display_name.shrink_to_fit();
+            st.exit_candidates.clear();
+            st.exit_candidates.shrink_to_fit();
+            st.groups.clear();
+            st.groups.shrink_to_fit();
+            st.group_order.clear();
+            st.group_order.shrink_to_fit();
+            st.profile_epoch
+        };
+        self.inflight_group_probes
+            .lock()
+            .retain(|(ep, _), _| *ep >= new_epoch);
+    }
+
+    /// Lightweight, side-effect-free read-only helper for 1s mobile `vpn.status` telemetry:
+    /// follows the group selection chain starting at `root_group` and collects selected smart
+    /// paths WITHOUT acquiring a write lock, syncing mesh exits, or building JSON trees.
+    pub fn active_leaf_and_paths_readonly(
+        &self,
+        root_group: &str,
+    ) -> (Option<String>, Vec<SelectedPathSummary>) {
+        let leaf = {
+            let st = self.inner.read();
+            let mut cur = root_group;
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut found: Option<String> = None;
+            for _ in 0..MAX_GROUP_DEPTH {
+                if !visited.insert(cur) {
+                    break;
+                }
+                if let Some(grp) = st.groups.get(cur) {
+                    if let Some(sel) = grp.selected.as_deref() {
+                        found = Some(sel.to_string());
+                        cur = sel;
+                        continue;
+                    }
+                }
+                break;
+            }
+            found
+        };
+        #[cfg(feature = "smart-route")]
+        let selected_paths = self.smart_route.all_selected_summaries();
+        #[cfg(not(feature = "smart-route"))]
+        let selected_paths: Vec<SelectedPathSummary> = Vec::new();
+        (leaf, selected_paths)
+    }
+
     /// Probe members in `group_name` via `GET /generate_204` (or live netmap RTT for
-    /// MeshHarbor Exit Nodes) with **bounded concurrency** (`MemoryProfile::max_concurrent_probes`,
-    /// Codex P0-5) and update selection for `url-test` / `fallback` / `load-balance` groups.
+    /// MeshHarbor Exit Nodes) with **single-flight deduplication** and **shared bounded
+    /// concurrency** (`MemoryProfile::max_concurrent_probes`, Codex P0-5) and update
+    /// selection for `url-test` / `fallback` / `load-balance` groups.
     pub async fn probe_group_latencies(&self, group_name: &str) -> Result<Vec<OutboundLatency>> {
+        // Key single-flight probes by `(profile_epoch, group_name)` so probes NEVER cross
+        // profile reloads or select removed outbounds (P1-11), and publish via `send_replace`
+        // under the map lock to eliminate the zero-receiver late-subscriber race (P2-8).
+        let profile_epoch = self.inner.read().profile_epoch;
+        let flight_key = (profile_epoch, group_name.to_string());
+        let (flight_tx, maybe_rx) = {
+            let mut map = self.inflight_group_probes.lock();
+            if let Some(existing) = map.get(&flight_key) {
+                (None, Some(existing.subscribe()))
+            } else {
+                let (tx, _rx) = watch::channel(None);
+                map.insert(flight_key.clone(), tx.clone());
+                (Some(tx), None)
+            }
+        };
+
+        if let Some(mut rx) = maybe_rx {
+            let waited = rx.wait_for(|v| v.is_some()).await;
+            return match waited {
+                Ok(guard) => match guard.as_ref() {
+                    Some(Ok(results)) => Ok(results.clone()),
+                    Some(Err(msg)) => Err(anyhow!("{msg}")),
+                    None => Err(anyhow!("group latency probe did not produce a result")),
+                },
+                Err(_) => Err(anyhow!("in-flight group latency probe was cancelled")),
+            };
+        }
+
+        // RAII cleanup guard guarantees waiters are released and map entry removed atomically
+        // even if the leader future is dropped/cancelled mid-probe.
+        struct FlightGuard<'a> {
+            mgr: &'a PolicyGroupManager,
+            key: (u64, String),
+            tx: Option<ProbeFlightTx>,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut map = self.mgr.inflight_group_probes.lock();
+                if let Some(tx) = self.tx.take() {
+                    tx.send_replace(Some(Err("group latency probe cancelled".to_string())));
+                }
+                map.remove(&self.key);
+            }
+        }
+        let mut guard = FlightGuard {
+            mgr: self,
+            key: flight_key,
+            tx: flight_tx,
+        };
+
+        let result = self
+            .probe_group_latencies_inner(group_name, profile_epoch)
+            .await;
+        {
+            let mut map = self.inflight_group_probes.lock();
+            if let Some(tx) = guard.tx.take() {
+                let broadcast = match &result {
+                    Ok(v) => Ok(v.clone()),
+                    Err(e) => Err(e.to_string()),
+                };
+                tx.send_replace(Some(broadcast));
+            }
+            map.remove(&guard.key);
+        }
+        result
+    }
+
+    async fn probe_group_latencies_inner(
+        &self,
+        group_name: &str,
+        expected_epoch: u64,
+    ) -> Result<Vec<OutboundLatency>> {
         self.sync_mesh_exit_nodes();
 
         let (kind, members, probe_url, tolerance_ms) = {
             let st = self.inner.read();
+            if st.profile_epoch != expected_epoch {
+                bail!("policy profile changed while preparing latency probe for '{group_name}'");
+            }
             let grp = st
                 .groups
                 .get(group_name)
                 .ok_or_else(|| anyhow!("policy group '{group_name}' not found"))?;
             (
-                grp.config.kind,
-                grp.config.proxies.clone(),
-                grp.config
-                    .url
-                    .clone()
+                grp.kind,
+                Arc::clone(&grp.proxies),
+                grp.url
+                    .as_deref()
+                    .map(str::to_string)
                     .unwrap_or_else(|| st.default_probe_url.clone()),
-                grp.config.tolerance_ms,
+                grp.tolerance_ms,
             )
         };
 
@@ -1621,7 +1874,8 @@ impl PolicyGroupManager {
         // instead of launching redundant concurrent handshakes that race on `record_probe`.
         let mut work: Vec<ProbeWork> = Vec::with_capacity(members.len());
         let mut mesh_exit_slot: HashMap<String, usize> = HashMap::new();
-        for member in members {
+        for member_arc in members.iter() {
+            let member = member_arc.to_string();
             let resolved = self.resolve(&member);
             match resolved {
                 Ok(ResolvedRoute::Reject) => work.push(ProbeWork::Immediate(OutboundLatency {
@@ -1682,13 +1936,16 @@ impl PolicyGroupManager {
         }
 
         let concurrency = self.memory_profile.max_concurrent_probes().max(1);
+        let probe_sem = Arc::clone(&self.probe_sem);
         let batches: Vec<Vec<OutboundLatency>> = stream::iter(work)
             .map(|item| {
                 let probe_url = probe_url.clone();
+                let sem = Arc::clone(&probe_sem);
                 async move {
                     match item {
                         ProbeWork::Immediate(lat) => vec![lat],
                         ProbeWork::SingleOutbound { member, ob } => {
+                            let _permit = sem.acquire_owned().await;
                             vec![probe_single_outbound(member, ob, &probe_url).await]
                         }
                         ProbeWork::MeshExit {
@@ -1696,6 +1953,7 @@ impl PolicyGroupManager {
                             primary_member,
                             members,
                         } => {
+                            let _permit = sem.acquire_owned().await;
                             let base = self
                                 .probe_mesh_exit_member(primary_member, &exit_id, &probe_url)
                                 .await;
@@ -1718,14 +1976,21 @@ impl PolicyGroupManager {
 
         {
             let mut st = self.inner.write();
+            // Reject stale probe commits if the profile/topology changed or was purged mid-probe (P1-11).
+            if st.profile_epoch != expected_epoch {
+                return Ok(results);
+            }
             if let Some(grp) = st.groups.get_mut(group_name) {
                 for r in &results {
-                    grp.latencies.insert(r.name.clone(), r.clone());
+                    if grp.proxies.iter().any(|m| m.as_ref() == r.name) {
+                        grp.latencies.insert(r.name.clone(), r.clone());
+                    }
                 }
                 match kind {
                     PolicyGroupKind::UrlTest => {
                         let best = results
                             .iter()
+                            .filter(|r| grp.proxies.iter().any(|m| m.as_ref() == r.name))
                             .filter_map(|r| r.rtt_ms.map(|ms| (r.name.clone(), ms)))
                             .min_by_key(|&(_, ms)| ms);
                         if let Some((best_name, best_ms)) = best {
@@ -1745,15 +2010,14 @@ impl PolicyGroupManager {
                     }
                     PolicyGroupKind::Fallback => {
                         let first_ok = grp
-                            .config
                             .proxies
                             .iter()
                             .find(|m| {
                                 results
                                     .iter()
-                                    .any(|r| r.name == **m && r.rtt_ms.is_some())
+                                    .any(|r| r.name == m.as_ref() && r.rtt_ms.is_some())
                             })
-                            .cloned();
+                            .map(|m| m.to_string());
                         grp.selected = first_ok;
                     }
                     PolicyGroupKind::Select | PolicyGroupKind::LoadBalance => {}
@@ -1833,6 +2097,7 @@ impl PolicyGroupManager {
     ) -> OutboundLatency {
         #[cfg(feature = "smart-route")]
         {
+            let smart_epoch = self.smart_route.topology_epoch();
             let overlay_reachable = self.overlay.overlay_tcp_reachable();
             self.smart_route.set_overlay_reachable(overlay_reachable);
             let candidates: Vec<CandidatePath> = self
@@ -1873,11 +2138,22 @@ impl PolicyGroupManager {
                     let now = Instant::now();
                     match probe_res {
                         Ok(ms) => {
-                            self.smart_route.record_probe(&cand.id, Some(ms), 0, now);
+                            let _ = self.smart_route.record_probe_for_epoch(
+                                smart_epoch,
+                                &cand.id,
+                                Some(ms),
+                                0,
+                                now,
+                            );
                         }
                         Err(e) => {
-                            self.smart_route
-                                .record_probe(&cand.id, None, 1_000_000, now);
+                            let _ = self.smart_route.record_probe_for_epoch(
+                                smart_epoch,
+                                &cand.id,
+                                None,
+                                1_000_000,
+                                now,
+                            );
                             last_err = Some(e.to_string());
                         }
                     }
@@ -1926,8 +2202,11 @@ impl PolicyGroupManager {
     }
 
     /// Serialize groups, outbounds, TransportCaps, and approved MeshHarbor Exit Nodes for UI.
+    ///
+    /// Strictly read-only (CodexDesign-4 P1.8): does NOT invoke `sync_mesh_exit_nodes()` or
+    /// rebuild `MeshExitOutbound`s on status polls; exit synchronization happens exclusively
+    /// on topology/profile/overlay updates and probes.
     pub fn list_groups_and_outbounds(&self) -> Value {
-        self.sync_mesh_exit_nodes();
         let st = self.inner.read();
 
         let groups_json: Vec<Value> = st
@@ -1935,27 +2214,26 @@ impl PolicyGroupManager {
             .iter()
             .filter_map(|name| st.groups.get(name))
             .map(|g| {
-                let kind_str = match g.config.kind {
+                let kind_str = match g.kind {
                     PolicyGroupKind::Select => "select",
                     PolicyGroupKind::UrlTest => "url-test",
                     PolicyGroupKind::Fallback => "fallback",
                     PolicyGroupKind::LoadBalance => "load-balance",
                 };
                 let members: Vec<Value> = g
-                    .config
                     .proxies
                     .iter()
                     .map(|m| {
-                        let lat = g.latencies.get(m);
+                        let lat = g.latencies.get(m.as_ref());
                         json!({
-                            "name": m,
+                            "name": m.as_ref(),
                             "rtt_ms": lat.and_then(|l| l.rtt_ms),
                             "error": lat.and_then(|l| l.error.as_ref()),
                         })
                     })
                     .collect();
                 json!({
-                    "name": g.config.name,
+                    "name": g.name.as_ref(),
                     "type": kind_str,
                     "selected": g.selected,
                     "members": members,
@@ -2236,7 +2514,7 @@ async fn probe_single_outbound_timeout(
 
     let started = Instant::now();
     let res: Result<()> = tokio::time::timeout(timeout, async {
-        let mut stream = outbound.dial_tcp(&target).await?;
+        let mut stream = outbound.dial_tcp_probe(&target).await?;
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: MeshHarbor/1.0\r\nConnection: close\r\n\r\n"
         );

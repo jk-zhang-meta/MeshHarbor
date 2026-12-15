@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 //! Bounded discovery METADATA only. No sockets, secrets, sessions, or carrier decisions.
 use crate::overlay::runtime::ControlTx;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::{
     ClientMsg, NetmapPeer, OrgRelayCandidateWire, OrgRelayDiscoveryCursorWire,
     OrgRelayDiscoveryScanWire, RelayPathWire,

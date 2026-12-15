@@ -345,6 +345,8 @@
   let lastJoinProgressRepaint = null;
   let localLoginApproval = null;
   let localSwitchApproval = null;
+  let loginWaiting = false;
+  let switchWaiting = false;
   let loginOpSeq = 0;
   let activeLoginOpId = null;
   let switchOpSeq = 0;
@@ -1589,7 +1591,21 @@
     }
   }
 
+  function syncLoginInteractiveLease() {
+    const setLease = window.MeshHarbor && window.MeshHarbor.setLifecycleLease;
+    if (typeof setLease !== 'function') return;
+    const shared =
+      typeof window.MeshHarbor.getPendingApproval === 'function'
+        ? window.MeshHarbor.getPendingApproval()
+        : null;
+    const active = Boolean(
+      loginWaiting || switchWaiting || localLoginApproval || localSwitchApproval || shared,
+    );
+    setLease('login_interactive', active);
+  }
+
   function paintPendingApprovals() {
+    syncLoginInteractiveLease();
     const shared =
       typeof window.MeshHarbor.getPendingApproval === 'function'
         ? window.MeshHarbor.getPendingApproval()
@@ -1649,8 +1665,8 @@
     const loginBtn = $('btn-login');
     const switchBtn = $('btn-switch-account');
     const obSignOutBtn = $('btn-ob-signout');
-    let loginWaiting = false;
-    let switchWaiting = false;
+    loginWaiting = false;
+    switchWaiting = false;
 
     function paintLoginBtn() {
       if (!loginBtn || loginBtn.disabled) return;
@@ -1942,33 +1958,74 @@
             switchWaiting = false;
             switchBtn.disabled = false;
             paintSwitchCard();
+            syncLoginInteractiveLease();
           }
         }
       });
+    }
+
+    let invCountdownTimer = null;
+
+    function isDocHidden() {
+      return (
+        typeof document !== 'undefined' &&
+        (document.hidden === true || document.visibilityState === 'hidden')
+      );
+    }
+
+    function stopInvCountdownTimer() {
+      if (invCountdownTimer !== null) {
+        clearInterval(invCountdownTimer);
+        invCountdownTimer = null;
+      }
+    }
+
+    function syncInvCountdownTimer() {
+      const onOnboarding =
+        typeof currentView === 'function' && currentView() === 'onboarding';
+      if (!onOnboarding || isDocHidden()) {
+        stopInvCountdownTimer();
+        return;
+      }
+      if (invCountdownTimer !== null) return;
+      // Keep countdowns fresh every 60s ONLY while actively viewing onboarding and visible.
+      invCountdownTimer = setInterval(() => {
+        if (isDocHidden()) {
+          stopInvCountdownTimer();
+          return;
+        }
+        if (window.MeshHarbor.currentView && window.MeshHarbor.currentView() === 'onboarding') {
+          const held = $('held-invitations');
+          const hasOpenEditor = held && held.querySelector && held.querySelector('.inv-editor-drawer:not([hidden])');
+          const hasOpenConfirm = held && held.querySelector && held.querySelector('.inv-leave-confirm:not([hidden])');
+          if (!hasOpenEditor && !hasOpenConfirm) void refreshInvitations();
+        } else {
+          stopInvCountdownTimer();
+        }
+      }, 60_000);
     }
 
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'onboarding') {
         void refreshInvitations();
         applyOnboardingIntent();
+        syncInvCountdownTimer();
       } else {
         stopProgressPoll();
+        stopInvCountdownTimer();
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (isDocHidden()) {
+        stopInvCountdownTimer();
+      } else {
+        syncInvCountdownTimer();
       }
     });
     if (typeof currentView === 'function' && currentView() === 'onboarding') {
       applyOnboardingIntent();
+      syncInvCountdownTimer();
     }
-
-    // Keep countdowns fresh every 60s when viewing onboarding.
-    setInterval(() => {
-      if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return;
-      if (window.MeshHarbor.currentView && window.MeshHarbor.currentView() === 'onboarding') {
-        const held = $('held-invitations');
-        const hasOpenEditor = held && held.querySelector && held.querySelector('.inv-editor-drawer:not([hidden])');
-        const hasOpenConfirm = held && held.querySelector && held.querySelector('.inv-leave-confirm:not([hidden])');
-        if (!hasOpenEditor && !hasOpenConfirm) void refreshInvitations();
-      }
-    }, 60_000);
 
     // Device login flow (first-time sign-in and browser-based re-auth recovery).
     if (loginBtn) loginBtn.addEventListener('click', async () => {
@@ -2073,6 +2130,7 @@
           loginWaiting = false;
           loginBtn.disabled = false;
           paintLoginBtn();
+          syncLoginInteractiveLease();
         }
       }
     });

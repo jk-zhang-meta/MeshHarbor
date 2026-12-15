@@ -1171,7 +1171,7 @@ fn handle_offline_ssh_grant(
     } else {
         requested_session_secs.min(cap_max_secs)
     };
-    let grant_id = bson::oid::ObjectId::new().to_hex();
+    let grant_id = meshharbor_id::ObjectId::new().to_hex();
     let expires_at_ms = now_unix_ms().saturating_add(OFFLINE_SSH_GRANT_REDEEM_MS);
     let consent_mode = parse_consent_mode(claims.consent_mode.as_deref());
 
@@ -1411,7 +1411,7 @@ async fn handle_offline_exec(
 
     // Never pass peer-supplied `request_id` into consent broker filenames: use
     // a freshly generated target-local identifier for consent/indicator state.
-    let local_consent_id = format!("p2p-{}", bson::oid::ObjectId::new().to_hex());
+    let local_consent_id = format!("p2p-{}", meshharbor_id::ObjectId::new().to_hex());
 
     let admitted = match crate::exec::admit(
         crate::exec::ExecAdmitInput {
@@ -1982,7 +1982,7 @@ pub async fn ssh_session_offline(
     }
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
-        let request_id = bson::oid::ObjectId::new().to_hex();
+        let request_id = meshharbor_id::ObjectId::new().to_hex();
         let Some((tenant_id, self_secret, peer, socks_port)) = ({
             let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
             let dir = guard.get(org_key);
@@ -2104,7 +2104,7 @@ pub async fn exec_offline(
     }
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
-        let request_id = bson::oid::ObjectId::new().to_hex();
+        let request_id = meshharbor_id::ObjectId::new().to_hex();
         let Some((tenant_id, self_secret, peer, socks_port)) = ({
             let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
             let dir = guard.get(org_key);
@@ -2251,7 +2251,7 @@ mod tests {
 
     fn make_peer_entry(kp: &WgKeypair, ip: Ipv4Addr, supports_p2pctl: bool) -> PeerEntry {
         PeerEntry {
-            node_id: bson::oid::ObjectId::new().to_hex(),
+            node_id: meshharbor_id::ObjectId::new().to_hex(),
             agent_id: Some("660000000000000000000004".into()),
             name: "peer-a".into(),
             overlay_ip: ip,
@@ -2264,7 +2264,7 @@ mod tests {
     }
 
     fn test_net(
-        net_id: bson::oid::ObjectId,
+        net_id: meshharbor_id::ObjectId,
         keys: Vec<String>,
         not_before_ms: Option<u64>,
     ) -> OverlayNetworkInfo {
@@ -2298,7 +2298,7 @@ mod tests {
         signer: &OfflineCapSigner,
         verb: &str,
         tid: &str,
-        net_id: bson::oid::ObjectId,
+        net_id: meshharbor_id::ObjectId,
         tgt: &str,
         opk: &str,
         iat: u64,
@@ -2315,7 +2315,7 @@ mod tests {
                 org: "660000000000000000000004".into(),
                 opk: opk.into(),
                 caller: "alice (via peer-a)".into(),
-                jti: bson::oid::ObjectId::new().to_hex(),
+                jti: meshharbor_id::ObjectId::new().to_hex(),
                 iat,
                 exp,
                 ssh_account_mode: (verb == VERB_SSH).then(|| "daemon".into()),
@@ -2490,11 +2490,11 @@ mod tests {
         let origin_kp = WgKeypair::generate();
         let legacy_kp = WgKeypair::generate();
         let legacy_ip = Ipv4Addr::new(100, 64, 0, 99);
-        let tid = format!("tenant-legacy-{}", bson::oid::ObjectId::new().to_hex());
+        let tid = format!("tenant-legacy-{}", meshharbor_id::ObjectId::new().to_hex());
 
-        let net = test_net(bson::oid::ObjectId::new(), Vec::new(), None);
+        let net = test_net(meshharbor_id::ObjectId::new(), Vec::new(), None);
         let legacy_peer = NetmapPeer {
-            node_id: bson::oid::ObjectId::new(),
+            node_id: meshharbor_id::ObjectId::new(),
             overlay_ip: legacy_ip.to_string(),
             name: "legacy".into(),
             wg_public_key: legacy_kp.public_base64(),
@@ -2518,7 +2518,7 @@ mod tests {
             relay_strategy: None,
             prefer_relay_ms: None,
             routes: vec![],
-            agent_id: Some(bson::oid::ObjectId::new()),
+            agent_id: Some(meshharbor_id::ObjectId::new()),
             ingress_rules: None,
             ingress_rules_preview: None,
             backbone_only: false,
@@ -2556,7 +2556,7 @@ mod tests {
         let origin_kp = WgKeypair::generate();
         let target_kp = WgKeypair::generate();
         let origin_ip = Ipv4Addr::new(100, 64, 0, 21);
-        let net_id = bson::oid::ObjectId::new();
+        let net_id = meshharbor_id::ObjectId::new();
         let tid = "6600000000000000000000a1";
         let tgt = "6600000000000000000000b1";
         let now = now_unix_secs();
@@ -2694,7 +2694,7 @@ mod tests {
             &signer,
             VERB_SSH,
             tid,
-            bson::oid::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
             tgt,
             &origin_kp.public_base64(),
             now - 60,
@@ -2797,7 +2797,7 @@ mod tests {
         let origin_kp = WgKeypair::generate();
         let target_kp = WgKeypair::generate();
         let origin_ip = Ipv4Addr::new(100, 64, 0, 31);
-        let net_id = bson::oid::ObjectId::new();
+        let net_id = meshharbor_id::ObjectId::new();
         let tid = "6600000000000000000000c1";
         let tgt = "6600000000000000000000d1";
         let now = now_unix_secs();

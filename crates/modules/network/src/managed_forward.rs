@@ -39,7 +39,8 @@
 
 use std::net::IpAddr;
 
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{NodeRef, RpcCap};
 use meshharbor_remote_control::net_inventory::{FirewallOwner, L4, SectionState, truncate_str};
 pub use meshharbor_remote_control::signaling::ForwardBackend;
@@ -47,6 +48,7 @@ use meshharbor_remote_control::signaling::{
     ManagedForwardAssignment, ManagedForwardStatusWire, ServerMsg,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
 use crate::NetworkState;
 use crate::business_isolation::{self, Mode};
@@ -106,10 +108,10 @@ pub struct ManagedForward {
     pub revision: u64,
     pub spec: ForwardSpec,
     pub created_by: ObjectId,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     #[serde(default)]
-    pub deleted_at: Option<DateTime>,
+    pub deleted_at: Option<DateTime<Utc>>,
     /// The applied layer, written only from the ingress agent's own ack.
     #[serde(default)]
     pub applied: Option<Applied>,
@@ -122,7 +124,7 @@ pub struct Applied {
     pub listening: bool,
     #[serde(default)]
     pub error: Option<String>,
-    pub at: DateTime,
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,7 +316,7 @@ pub fn check_input(spec: &ForwardSpec, checks: &mut Vec<Check>) {
         );
     }
     if let Some(at) = spec.expires_at_ms {
-        let future = at > DateTime::now().timestamp_millis();
+        let future = at > now_ms_truncated().timestamp_millis();
         check(
             checks,
             "expiry",
@@ -377,7 +379,7 @@ pub async fn plan(
             .map(|f| (f.spec.proto, f.spec.port))
             .collect();
         match crate::net_inventory::get(state, tenant_id, id).await {
-            Ok(Some(row)) if row.fresh(DateTime::now()) => {
+            Ok(Some(row)) if row.fresh(now_ms_truncated()) => {
                 let l = &row.inventory.listeners;
                 let clash = l.items.iter().find(|x| {
                     let ours = matches!(x.process.as_deref(), Some("meshharbord"))
@@ -1262,7 +1264,7 @@ async fn native_checks(
         },
     );
     let inv = match crate::net_inventory::get(state, tenant_id, id).await {
-        Ok(Some(row)) if row.fresh(DateTime::now()) => row.inventory,
+        Ok(Some(row)) if row.fresh(now_ms_truncated()) => row.inventory,
         _ => {
             check(
                 checks,
@@ -1375,23 +1377,48 @@ async fn native_checks(
     }
 }
 
+pub(crate) fn row_to_managed_forward(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ManagedForward, String> {
+    let rev_i64: i64 = row.try_get("revision").map_err(|e| e.to_string())?;
+    let spec_json: serde_json::Value = row.try_get("spec").map_err(|e| e.to_string())?;
+    let spec: ForwardSpec = serde_json::from_value(spec_json).map_err(|e| e.to_string())?;
+    let applied_json: Option<serde_json::Value> =
+        row.try_get("applied").map_err(|e| e.to_string())?;
+    let applied: Option<Applied> = applied_json
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    Ok(ManagedForward {
+        id: row.try_get("id").map_err(|e| e.to_string())?,
+        tenant_id: row.try_get("tenant_id").map_err(|e| e.to_string())?,
+        revision: u64::try_from(rev_i64).unwrap_or(0),
+        spec,
+        created_by: row.try_get("created_by").map_err(|e| e.to_string())?,
+        created_at: row.try_get("created_at").map_err(|e| e.to_string())?,
+        updated_at: row.try_get("updated_at").map_err(|e| e.to_string())?,
+        deleted_at: row.try_get("deleted_at").map_err(|e| e.to_string())?,
+        applied,
+    })
+}
+
 pub async fn list(
     state: &NetworkState,
     tenant_id: ObjectId,
 ) -> Result<Vec<ManagedForward>, String> {
-    use futures::TryStreamExt;
-    state
-        .core
-        .db
-        .collection::<ManagedForward>(COLLECTION)
-        .find(doc! { "tenant_id": tenant_id, "deleted_at": null })
-        .sort(doc! { "created_at": 1 })
-        .limit(1000)
-        .await
-        .map_err(|e| e.to_string())?
-        .try_collect()
-        .await
-        .map_err(|e| e.to_string())
+    let rows = sqlx::query(
+        "SELECT id, tenant_id, revision, spec, created_by, created_at, updated_at, \
+                deleted_at, applied \
+         FROM managed_forwards \
+         WHERE tenant_id = $1 AND deleted_at IS NULL \
+         ORDER BY created_at ASC \
+         LIMIT 1000",
+    )
+    .bind(tenant_id)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+    rows.iter().map(row_to_managed_forward).collect()
 }
 
 pub async fn get(
@@ -1399,13 +1426,18 @@ pub async fn get(
     tenant_id: ObjectId,
     id: ObjectId,
 ) -> Result<Option<ManagedForward>, String> {
-    state
-        .core
-        .db
-        .collection::<ManagedForward>(COLLECTION)
-        .find_one(doc! { "_id": id, "tenant_id": tenant_id, "deleted_at": null })
-        .await
-        .map_err(|e| e.to_string())
+    let row = sqlx::query(
+        "SELECT id, tenant_id, revision, spec, created_by, created_at, updated_at, \
+                deleted_at, applied \
+         FROM managed_forwards \
+         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .fetch_optional(state.core.db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_managed_forward).transpose()
 }
 
 /// One audit row per mutation: who, what, which revision, the plan verdict.
@@ -1418,22 +1450,34 @@ pub async fn audit(
     revision: u64,
     plan: Option<&Plan>,
 ) {
-    let row = doc! {
+    let now = now_ms_truncated();
+    let payload = serde_json::json!({
         "tenant_id": tenant_id,
         "forward_id": forward_id,
         "actor": actor,
         "action": action,
         "revision": revision as i64,
         "plan_ok": plan.map(|p| p.ok),
-        "failed": plan.map(|p| p.checks.iter().filter(|c| matches!(c.verdict, Verdict::Fail | Verdict::Unknown)).map(|c| c.name).collect::<Vec<_>>()),
-        "at": DateTime::now(),
-    };
-    if let Err(e) = state
-        .core
-        .db
-        .collection::<bson::Document>(AUDIT_COLLECTION)
-        .insert_one(row)
-        .await
+        "failed": plan.map(|p| {
+            p.checks
+                .iter()
+                .filter(|c| matches!(c.verdict, Verdict::Fail | Verdict::Unknown))
+                .map(|c| c.name)
+                .collect::<Vec<_>>()
+        }),
+        "at": now,
+    });
+    if let Err(e) = sqlx::query(
+        "INSERT INTO managed_forward_audit (id, tenant_id, forward_id, at, payload) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(ObjectId::new())
+    .bind(tenant_id)
+    .bind(forward_id)
+    .bind(now)
+    .bind(payload)
+    .execute(state.core.db.pool())
+    .await
     {
         tracing::warn!(%forward_id, %e, "managed forward: audit write failed");
     }
@@ -1533,7 +1577,7 @@ async fn push_to_checked(state: &NetworkState, tenant_id: ObjectId, agent_id: Ob
     let Ok(all) = list(state, tenant_id).await else {
         return false;
     };
-    let (hex, now) = (agent_id.to_hex(), DateTime::now().timestamp_millis());
+    let (hex, now) = (agent_id.to_hex(), now_ms_truncated().timestamp_millis());
     let mut forwards = Vec::new();
     for f in all.iter().filter(|f| {
         f.spec.ingress_agent_id == hex
@@ -1603,7 +1647,7 @@ pub async fn record_status(
     agent_id: ObjectId,
     statuses: Vec<ManagedForwardStatusWire>,
 ) {
-    let rows = state.core.db.collection::<ManagedForward>(COLLECTION);
+    let pool = state.core.db.pool();
     let hex = agent_id.to_hex();
     for s in statuses.into_iter().take(1000) {
         let Ok(id) = ObjectId::parse_str(&s.id) else {
@@ -1617,18 +1661,27 @@ pub async fn record_status(
             revision: s.revision,
             listening: s.listening,
             error,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
         };
-        let Ok(applied) = bson::to_bson(&applied) else {
+        let Ok(applied_json) = serde_json::to_value(&applied) else {
             continue;
         };
-        let filter = doc! {
-            "_id": id, "tenant_id": tenant_id, "spec.ingress_agent_id": &hex,
-            "revision": s.revision as i64, "deleted_at": null,
-        };
-        if let Err(e) = rows
-            .update_one(filter, doc! { "$set": { "applied": applied } })
-            .await
+        if let Err(e) = sqlx::query(
+            "UPDATE managed_forwards \
+             SET applied = $1 \
+             WHERE id = $2 \
+               AND tenant_id = $3 \
+               AND spec->>'ingress_agent_id' = $4 \
+               AND revision = $5 \
+               AND deleted_at IS NULL",
+        )
+        .bind(applied_json)
+        .bind(id)
+        .bind(tenant_id)
+        .bind(&hex)
+        .bind(i64::try_from(s.revision).unwrap_or(i64::MAX))
+        .execute(pool)
+        .await
         {
             tracing::warn!(forward = %id, %e, "managed forward: status write failed");
         }
@@ -1871,7 +1924,7 @@ mod tests {
         use meshharbor_remote_control::models::{
             AgentStatus, NodeRef, OverlayNode, TemporaryMark,
         };
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let net_id = ObjectId::new();
         let mark = TemporaryMark {

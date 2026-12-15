@@ -1,25 +1,73 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_db::{
+    Database,
+    sqlx::{self, Row},
+};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
     OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget,
 };
-use mongodb::Database;
+use serde::{Deserialize, Serialize};
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{
+    DaoError, DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err,
+};
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize)]
+struct OverlayPolicyPayload {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    sources: Vec<OverlaySelector>,
+    #[serde(default)]
+    via: Vec<OverlayTarget>,
+    #[serde(default)]
+    destinations: Vec<OverlayRule>,
+}
+
+const SELECT_COLS: &str = "id, tenant_id, name, payload, created_at, updated_at, deleted_at";
+
+fn row_to_policy(row: &sqlx::postgres::PgRow) -> DaoResult<OverlayPolicy> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+    let name: String = row.try_get("name").map_err(map_pg_err)?;
+    let payload_val: serde_json::Value = row.try_get("payload").map_err(map_pg_err)?;
+    let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_pg_err)?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_pg_err)?;
+    let deleted_at: Option<DateTime<Utc>> = row.try_get("deleted_at").map_err(map_pg_err)?;
+
+    let payload: OverlayPolicyPayload = PgDaoHelpers::from_jsonb(payload_val)?;
+    Ok(OverlayPolicy {
+        id: Some(id),
+        tenant_id,
+        name,
+        enabled: payload.enabled,
+        sources: payload.sources,
+        via: payload.via,
+        destinations: payload.destinations,
+        created_at,
+        updated_at,
+        deleted_at,
+    })
+}
 
 /// CRUD for the overlay L3 ACL. Mirrors [`super::tunnel_policy::TunnelPolicyDao`]
 /// deliberately — same soft-delete + tenant-scoping conventions — but the rows
 /// drive netmap shaping rather than per-flow forward decisions.
+#[derive(Clone)]
 pub struct OverlayPolicyDao {
-    pub base: BaseDao<OverlayPolicy>,
+    db: Database,
 }
 
 impl OverlayPolicyDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, OverlayPolicy::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
     pub async fn create(
@@ -31,21 +79,31 @@ impl OverlayPolicyDao {
         via: Vec<OverlayTarget>,
         destinations: Vec<OverlayRule>,
     ) -> DaoResult<OverlayPolicy> {
-        let now = DateTime::now();
-        let policy = OverlayPolicy {
-            id: None,
-            tenant_id,
-            name,
+        let id = ObjectId::new();
+        let now = now_ms_truncated();
+        let payload = PgDaoHelpers::to_jsonb(&OverlayPolicyPayload {
             enabled,
             sources,
             via,
             destinations,
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-        };
-        let id = self.base.insert_one(&policy).await?;
-        self.base.find_by_id(id).await
+        })?;
+
+        let sql = format!(
+            "INSERT INTO overlay_policies \
+                 (id, tenant_id, name, payload, created_at, updated_at, deleted_at) \
+             VALUES ($1, $2, $3, $4, $5, $5, NULL) \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(tenant_id)
+            .bind(&name)
+            .bind(payload)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_policy(&row)
     }
 
     /// All live policies for a tenant, newest first.
@@ -58,12 +116,17 @@ impl OverlayPolicyDao {
         &self,
         tenant_id: ObjectId,
     ) -> DaoResult<Vec<OverlayPolicy>> {
-        self.base
-            .find_many(
-                doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
-            )
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_policies \
+             WHERE tenant_id = $1 AND deleted_at IS NULL \
+             ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_policy).collect()
     }
 
     pub async fn list_for_tenant(
@@ -71,72 +134,87 @@ impl OverlayPolicyDao {
         tenant_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<OverlayPolicy>> {
-        self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
-                params,
-            )
+        let per_page = params.clamped_per_page();
+        let total_i64: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM overlay_policies \
+             WHERE tenant_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(tenant_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let total = u64::try_from(total_i64).unwrap_or(0);
+
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_policies \
+             WHERE tenant_id = $1 AND deleted_at IS NULL \
+             ORDER BY created_at DESC \
+             LIMIT $2 OFFSET $3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(params.limit())
+            .bind(params.offset())
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        let items = rows
+            .iter()
+            .map(row_to_policy)
+            .collect::<DaoResult<Vec<_>>>()?;
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: params.page.max(1),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total, per_page),
+        })
     }
 
     /// The per-policy lookup the admin routes want: this id, this tenant, and
     /// LIVE. A deleted policy is `NotFound` here exactly as it is absent from
     /// [`Self::list_for_tenant`] and from the netmap compiler's
-    /// [`Self::list_active_for_tenant`] — the per-id view disagreeing with
-    /// both was #1829 (the #1821 hole, on this DAO): `GET …/overlay-acl/{id}`
-    /// served a deleted policy and `PUT` edited it (and re-fanned the tenant
-    /// for the edit). A deleted policy is never served, edited or compiled;
-    /// the evaluator additionally skips any row with `deleted_at` set or
-    /// `enabled: false` (`tunnel_core::policy`), as defence in depth.
-    ///
-    /// There is deliberately no un-suffixed `find_in_tenant` any more: a
-    /// caller chooses LIVE or [`Self::find_any_in_tenant`] by name.
-    ///
-    /// The predicate is `deleted_at: null` (null OR absent), the one both
-    /// listings on this collection use. ⚠️ The `$type: "null"` partial unique
-    /// indexes the overlay carries are on `overlay_nodes`, NOT on this
-    /// collection — `overlay_policies` declares no index set at all — and even
-    /// `OverlayNodeDao`'s own live lookups query with equality-null, keeping
-    /// `$type` an index-only spelling. Copying it into a query here would gain
-    /// nothing against a tombstone (one always carries a `DateTime`) and would
-    /// 404 a live policy whose field is absent, on every per-policy route.
+    /// [`Self::list_active_for_tenant`] (#1829).
     pub async fn find_live_in_tenant(
         &self,
         tenant_id: ObjectId,
         policy_id: ObjectId,
     ) -> DaoResult<OverlayPolicy> {
-        self.base
-            .find_live_by_id_in_tenant(tenant_id, policy_id)
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_policies \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL"
+        );
+        let row = sqlx::query(&sql)
+            .bind(policy_id)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_policy(&row)
     }
 
-    /// The per-policy lookup that also returns a TOMBSTONE. No caller today:
-    /// the only legitimate one is an audit or decision log (the relay-mint
-    /// and ACL decision rows) that names a removed policy by id and must
-    /// still be able to show what it said. Never for a GET of the policy
-    /// itself, never for a write, never to compile — those are
-    /// [`Self::find_live_in_tenant`] and [`Self::list_active_for_tenant`]. It
-    /// exists so that a future reader that genuinely needs the tombstone
-    /// chooses it BY NAME, with a reason at the call site, rather than
-    /// reaching through `base`.
+    /// The per-policy lookup that also returns a TOMBSTONE (for audit/decision
+    /// logs that reference a removed policy by id). Never for a GET of the
+    /// policy itself, never for a write, never to compile.
     pub async fn find_any_in_tenant(
         &self,
         tenant_id: ObjectId,
         policy_id: ObjectId,
     ) -> DaoResult<OverlayPolicy> {
-        self.base.find_by_id_in_tenant(tenant_id, policy_id).await
-    }
-
-    /// The filter every write below goes through: this row, in this tenant,
-    /// and LIVE (#1829). The routes look the policy up live first; this
-    /// closes the window between that read and the write, and holds for a
-    /// caller that never did the read. A tombstone matches nothing, so the
-    /// write reports `false` — in particular `enabled: true` can never be
-    /// written back onto a deleted policy — and the removal time it carries
-    /// stays as it was.
-    fn live_row(tenant_id: ObjectId, policy_id: ObjectId) -> bson::Document {
-        doc! { "_id": policy_id, "tenant_id": tenant_id, "deleted_at": null }
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_policies \
+             WHERE id = $1 AND tenant_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(policy_id)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_policy(&row)
     }
 
     // Same shape (and same allow) as `TunnelPolicyDao::update`: every field is
@@ -152,41 +230,58 @@ impl OverlayPolicyDao {
         via: Option<Vec<OverlayTarget>>,
         destinations: Option<Vec<OverlayRule>>,
     ) -> DaoResult<bool> {
-        let mut set = doc! { "updated_at": DateTime::now() };
-        if let Some(n) = name {
-            set.insert("name", n);
-        }
+        let mut patch = serde_json::Map::new();
         if let Some(e) = enabled {
-            set.insert("enabled", e);
+            patch.insert("enabled".into(), serde_json::Value::Bool(e));
         }
         if let Some(s) = sources {
-            set.insert("sources", bson::to_bson(&s).unwrap_or(bson::Bson::Null));
+            patch.insert("sources".into(), PgDaoHelpers::to_jsonb(&s)?);
         }
         if let Some(v) = via {
-            set.insert("via", bson::to_bson(&v).unwrap_or(bson::Bson::Null));
+            patch.insert("via".into(), PgDaoHelpers::to_jsonb(&v)?);
         }
         if let Some(d) = destinations {
-            set.insert(
-                "destinations",
-                bson::to_bson(&d).unwrap_or(bson::Bson::Null),
-            );
+            patch.insert("destinations".into(), PgDaoHelpers::to_jsonb(&d)?);
         }
-        self.base
-            .update_one(Self::live_row(tenant_id, policy_id), doc! { "$set": set })
-            .await
+        let patch_val = serde_json::Value::Object(patch);
+        let now = now_ms_truncated();
+
+        let res = sqlx::query(
+            "UPDATE overlay_policies \
+             SET name = COALESCE($3, name), \
+                 payload = payload || $4::jsonb, \
+                 updated_at = $5 \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(policy_id)
+        .bind(tenant_id)
+        .bind(name.as_deref())
+        .bind(patch_val)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(res.rows_affected() > 0)
     }
 
     /// Tombstone a LIVE row. `deleted_at` is the removal time and is written
     /// once: a repeat on a tombstone matches nothing and reports `false`, which
-    /// the route answers with 404 (#1829) — before this, a repeat `DELETE`
-    /// re-stamped the removal time, reported `deleted: true` and re-fanned
-    /// the whole tenant for a removal someone else did.
+    /// the route answers with 404 (#1829).
     pub async fn soft_delete(&self, tenant_id: ObjectId, policy_id: ObjectId) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                Self::live_row(tenant_id, policy_id),
-                doc! { "$set": { "deleted_at": DateTime::now() } },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE overlay_policies \
+             SET deleted_at = $3, updated_at = $3 \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(policy_id)
+        .bind(tenant_id)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(res.rows_affected() > 0)
     }
 }

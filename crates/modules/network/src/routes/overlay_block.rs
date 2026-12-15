@@ -26,8 +26,9 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
     NodeRef, OVERLAY_BLOCK_MAX_PREFIX, OVERLAY_BLOCK_MIN_PREFIX, OverlayNetwork, OverlayNode,
     cidr_max_host, overlay_host, overlay_ip,
@@ -539,6 +540,19 @@ pub async fn renumber(
     }
 
     // --- Apply -------------------------------------------------------------
+    // Validate the renumber plan against a preview CIDR of the requested
+    // `prefix` BEFORE quarantining the existing block or committing a
+    // replacement allocation (`P1-24`). If the requested prefix cannot hold
+    // all live nodes and service VIPs, reject cleanly with zero registry writes.
+    let preview_cidr = state
+        .overlay_networks
+        .blocks()
+        .preview_next_cidr(prefix)
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let _validated_plan =
+        plan_renumber(&plan_nodes, &network.cidr, &preview_cidr).map_err(ApiError::BadRequest)?;
+
     // Quarantine BEFORE allocating: the registry's partial-unique index
     // allows one assigned block per network, and a block that is retired but
     // whose replacement failed is harmless (its slots simply stay out of
@@ -565,11 +579,10 @@ pub async fn renumber(
     let plan =
         plan_renumber(&plan_nodes, &network.cidr, &block.cidr).map_err(ApiError::BadRequest)?;
 
-    // Node rows first, then the network. A crash between them leaves nodes on
-    // the new addresses with the network still describing the old range: the
-    // next join re-reads both and the operator can simply re-run the
-    // renumber, whereas the reverse order would hand a joiner an address
-    // inside a range whose live rows still sit outside it.
+    // Node and service address moves first, failing closed BEFORE flipping
+    // network metadata so a partial failure never commits `applied: true`
+    // with an inconsistent address registry (`P1-24`).
+    let mut move_failures: Vec<String> = Vec::new();
     for m in &plan.moves {
         let Ok(oid) = ObjectId::parse_str(&m.node_id) else {
             continue;
@@ -581,7 +594,7 @@ pub async fn renumber(
                 .await
             {
                 warn!(%tid, service = %m.node_id, %e, "renumber: service VIP write failed");
-                warnings.push(format!("{}: service VIP write failed ({e})", m.name));
+                move_failures.push(format!("{}: service VIP write failed ({e})", m.name));
             }
         } else if let Err(e) = state
             .overlay_nodes
@@ -589,14 +602,21 @@ pub async fn renumber(
             .await
         {
             warn!(%tid, node = %m.node_id, %e, "renumber: node address write failed");
-            warnings.push(format!("{}: address write failed ({e})", m.name));
+            move_failures.push(format!("{}: address write failed ({e})", m.name));
         }
+    }
+    if !move_failures.is_empty() {
+        return Err(ApiError::Internal(format!(
+            "overlay renumber aborted before committing network CIDR; {} move(s) failed: {}",
+            move_failures.len(),
+            move_failures.join("; ")
+        )));
     }
     state
         .overlay_networks
         .apply_renumber(network_id, &block.cidr, plan.next_host)
         .await?;
-    crate::overlay::invalidate_tenant_overlay_caches(tid);
+    crate::overlay::invalidate_tenant_overlay_caches(&state, tid);
     if !services.is_empty() {
         let _ = state.overlay_networks.bump_auth_revision(tid).await;
         crate::service_registry::broadcast_service_map_for_tenant(&state, tid).await;
@@ -693,44 +713,39 @@ async fn resolve_versions(
     }
     let mut out = Vec::new();
     if !agent_ids.is_empty()
-        && let Ok(rows) = state
-            .fleet
-            .agents
-            .base
-            .find_many(
-                doc! { "_id": { "$in": &agent_ids }, "tenant_id": tenant_id, "deleted_at": null },
-                None,
-            )
-            .await
+        && let Ok(rows) = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT name, agent_version, status \
+             FROM agents \
+             WHERE id = ANY($1::text[]) AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(&agent_ids)
+        .bind(tenant_id)
+        .fetch_all(state.core.db.pool())
+        .await
     {
-        out.extend(rows.into_iter().map(|a| DeviceVersion {
-            name: a.name,
+        out.extend(rows.into_iter().map(|(name, version, status)| DeviceVersion {
+            name,
             kind: "agent",
-            version: a.agent_version,
-            online: matches!(
-                a.status,
-                meshharbor_remote_control::models::AgentStatus::Online
-            ),
+            version,
+            online: status == "online",
         }));
     }
     if !client_ids.is_empty()
-        && let Ok(rows) = state
-            .tunnel_clients
-            .base
-            .find_many(
-                doc! { "_id": { "$in": &client_ids }, "tenant_id": tenant_id, "deleted_at": null },
-                None,
-            )
-            .await
+        && let Ok(rows) = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT name, client_version, status \
+             FROM tunnel_clients \
+             WHERE id = ANY($1::text[]) AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(&client_ids)
+        .bind(tenant_id)
+        .fetch_all(state.core.db.pool())
+        .await
     {
-        out.extend(rows.into_iter().map(|c| DeviceVersion {
-            name: c.name,
+        out.extend(rows.into_iter().map(|(name, version, status)| DeviceVersion {
+            name,
             kind: "tunnel_client",
-            version: c.client_version,
-            online: matches!(
-                c.status,
-                meshharbor_remote_control::models::AgentStatus::Online
-            ),
+            version,
+            online: status == "online",
         }));
     }
     out
@@ -995,7 +1010,7 @@ pub async fn reclaim(
     // occupancy question is too.
     let live_ips = state.overlay_nodes.all_live_overlay_ips().await?;
 
-    let now = bson::DateTime::now().timestamp_millis();
+    let now = now_ms_truncated().timestamp_millis();
     let mut reclaimed = Vec::new();
     let mut skipped = Vec::new();
 
@@ -1405,7 +1420,7 @@ pub async fn orphans(
         return Err(ApiError::NotFound("Not found".to_string()));
     }
 
-    let networks = state.overlay_networks.base.find_many(doc! {}, None).await?;
+    let networks = state.overlay_networks.list_all().await?;
     let scanned = networks.len() as u32;
     let mut orphans = Vec::new();
 
@@ -1413,7 +1428,7 @@ pub async fn orphans(
         let Some(network_id) = net.id else { continue };
         // The ONLY test for an orphan: does the tenant row exist? Archived
         // tenants have a row and are deliberately not orphans.
-        if state.tenants.base.find_by_id(net.tenant_id).await.is_ok() {
+        if state.tenants.find_by_id(net.tenant_id).await.is_ok() {
             continue;
         }
 
@@ -1424,13 +1439,12 @@ pub async fn orphans(
             .unwrap_or_default();
 
         let mut rows = Vec::new();
-        let mut newest: Option<bson::DateTime> = None;
+        let mut newest: Option<DateTime<Utc>> = None;
         for n in &nodes {
             let agent_version = match &n.node_ref {
                 NodeRef::Agent { agent_id } => state
                     .fleet
                     .agents
-                    .base
                     .find_by_id(*agent_id)
                     .await
                     .ok()
@@ -1475,7 +1489,7 @@ pub async fn orphans(
             cidr: net.cidr.clone(),
             network_id: network_id.to_hex(),
             nodes: rows,
-            last_node_write: newest.map(|d| d.try_to_rfc3339_string().unwrap_or_default()),
+            last_node_write: newest.map(|d| d.to_rfc3339_utc()),
             released,
         });
     }

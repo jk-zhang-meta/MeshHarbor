@@ -9,13 +9,13 @@
 //! Every message is a JSON object with a `t` discriminator. We use serde's
 //! `tag = "t"` adjacent encoding so the wire is small and stable.
 //!
-//! **ObjectId fields are serialised as raw hex strings, not bson-extended
-//! JSON (`{"$oid":"…"}`).** This matches the REST responses and is what
+//! **ObjectId fields are serialised as raw hex strings, not Extended JSON
+//! (`{"$oid":"…"}`).** This matches the REST responses and is what
 //! the browser / native agent clients actually produce. See
 //! [`serde_helpers`] for the pinning shims; a regression test in that
 //! module locks the format.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{AgentCaps, ConsentMode, DisplayInfo, EndReason, OsKind};
@@ -4975,7 +4975,7 @@ impl TryFrom<UncheckedRelayPathWire> for RelayPathWire {
 #[cfg(test)]
 mod relay_path_identity_tests {
     use super::RelayPathWire;
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use std::collections::{BTreeSet, HashSet};
 
     #[test]
@@ -5780,7 +5780,7 @@ pub struct NetmapPeer {
     /// this overlay peer to a daemon-originated tunnel flow (which is keyed by
     /// agent id, a DIFFERENT ObjectId namespace than `node_id` = overlay-node
     /// id) and surface `ConnectionType::Tunnel`. `option_oid_hex` keeps it a
-    /// bare-hex string on the wire (NOT bson `{"$oid":…}`), matching `node_id`.
+    /// bare-hex string on the wire (NOT Extended JSON `{"$oid":…}`), matching `node_id`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -9865,7 +9865,7 @@ mod tests {
         assert!(!s.contains("ingress_rules"));
         // Both node_id AND the populated agent_id are bare hex on the wire (no
         // $oid) — the latter locks the `option_oid_hex` serde (a bare
-        // `Option<ObjectId>` would leak bson `{"$oid":…}`, the B1 trap).
+        // `Option<ObjectId>` must never leak Extended JSON `{"$oid":…}`, the B1 trap).
         assert!(!s.contains("$oid"));
 
         // …and when rules ARE compiled they round-trip, including the

@@ -14,18 +14,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bson::{DateTime, doc, oid::ObjectId};
 use dashmap::DashMap;
-use futures::TryStreamExt as _;
 use meshharbor_config::GpuSettings;
 use meshharbor_core::notify::{NotifyParams, PushTo, notify_users};
+use meshharbor_db::Database;
 use meshharbor_db::models::notification::{NotificationSource, NotificationType};
+use meshharbor_id::{DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::gpu::{
     GpuAlertWire, GpuHostStatus, GpuInventory, GpuReport, GpuStateThresholds,
 };
-use meshharbor_remote_control::models::{AgentStatus, RpcCap};
+use meshharbor_remote_control::models::{Agent, AgentStatus, RpcCap};
 use meshharbor_remote_control::signaling::ServerMsg;
 use serde::{Deserialize, Serialize};
+use sqlx::{Row, postgres::PgRow};
 use tokio::sync::{Mutex, Notify};
 
 use crate::FleetState;
@@ -35,6 +36,17 @@ pub const MIN_LIVE_INTERVAL_MS: u32 = 500;
 pub const MAX_LIVE_INTERVAL_MS: u32 = 10_000;
 const STANDING_INTERVAL_MS: u32 = 30_000;
 const LIVE_LEASE_TTL_MS: u32 = 30_000;
+/// Maximum age before a snapshot is persisted to PostgreSQL even if metrics are steady.
+const SNAPSHOT_HEARTBEAT_PERSIST_SECS: u64 = 60;
+/// TTL for in-memory `(gpu_server, status)` agent metadata and alert rule caches.
+const GPU_META_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Cadence for bulk `UNNEST` flushing of dirty 1-minute `stats_gpu` buckets
+/// and dirty `gpu_snapshot` rows.
+const STATS_GPU_FLUSH_SECS: u64 = 15;
+/// Hard cap on unflushed `gpu_snapshot` rows retained in RAM during a DB outage.
+const MAX_PENDING_SNAPSHOTS: usize = 16_384;
+/// Maximum `gpu_snapshot` rows per single PostgreSQL `UNNEST` upsert statement.
+const SNAPSHOT_UNNEST_CHUNK_SIZE: usize = 250;
 
 /// Persisted latest telemetry snapshot per marked GPU server (`gpu_snapshot`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +169,19 @@ pub struct GpuManager {
     ws_subs: DashMap<String, ws::GpuWsSubscription>,
     history_credit_ms: DashMap<ObjectId, u32>,
     last_history_ms: DashMap<ObjectId, i64>,
+    /// Live in-memory latest snapshot per agent — serves UI reads with 0 DB hits.
+    live_snapshots: DashMap<ObjectId, GpuSnapshotDoc>,
+    /// Dirty `gpu_snapshot` rows coalesced per agent and flushed in bulk via
+    /// PostgreSQL `UNNEST` every 15 s (and on graceful shutdown).
+    pending_snapshots: DashMap<ObjectId, (Instant, GpuSnapshotDoc)>,
+    /// Last snapshot persisted/staged to PostgreSQL per agent (for dirty-delta + 60s heartbeat gating).
+    last_persisted: DashMap<ObjectId, (Instant, GpuReport)>,
+    /// In-memory 1-minute `stats_gpu` bucket accumulator flushed in bulk via `UNNEST`.
+    pub(crate) bucket_acc: history::GpuBucketAccumulator,
+    /// Cached `(gpu_server, status, ...)` agent rows (invalidated on write/toggle/disconnect).
+    agent_cache: DashMap<ObjectId, (Instant, Agent)>,
+    /// Cached per-(tenant, user) GPU alert rules (invalidated on `PUT alert-rules`).
+    alert_rules_cache: DashMap<(ObjectId, ObjectId), (Instant, alerts::GpuAlertRule)>,
     evaluator: Mutex<alerts::AlertEvaluator>,
     bots: bots::BotDispatcher,
     alert_seq: AtomicU64,
@@ -171,10 +196,201 @@ impl GpuManager {
             ws_subs: DashMap::new(),
             history_credit_ms: DashMap::new(),
             last_history_ms: DashMap::new(),
+            live_snapshots: DashMap::new(),
+            pending_snapshots: DashMap::new(),
+            last_persisted: DashMap::new(),
+            bucket_acc: history::GpuBucketAccumulator::default(),
+            agent_cache: DashMap::new(),
+            alert_rules_cache: DashMap::new(),
             evaluator: Mutex::new(alerts::AlertEvaluator::default()),
             bots: bots::BotDispatcher::default(),
             alert_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Evict cached agent metadata and live snapshot on disconnect, quarantine,
+    /// removal, or flag change so a former replica never serves obsolete GPU
+    /// state after failover.
+    pub fn invalidate_agent(&self, agent_id: ObjectId) {
+        self.agent_cache.remove(&agent_id);
+        self.last_persisted.remove(&agent_id);
+        self.live_snapshots.remove(&agent_id);
+    }
+
+    /// Evict cached alert rule on write.
+    pub fn invalidate_alert_rule(&self, tenant_id: ObjectId, user_id: ObjectId) {
+        self.alert_rules_cache.remove(&(tenant_id, user_id));
+    }
+
+    /// Flush all dirty `gpu_snapshot` rows staged in RAM via bulk PostgreSQL
+    /// `UNNEST` upserts guarded by monotonic `received_at`. Re-queues failed
+    /// chunks on transient DB errors without overwriting newer staged reports.
+    pub async fn flush_pending_snapshots(&self, state: &FleetState) -> usize {
+        if self.pending_snapshots.is_empty() {
+            return 0;
+        }
+        let Ok(_permit) = state
+            .core
+            .control_cache
+            .telemetry_write_sem
+            .acquire()
+            .await
+        else {
+            return 0;
+        };
+        let keys: Vec<ObjectId> = self.pending_snapshots.iter().map(|e| *e.key()).collect();
+        let mut drained: Vec<(ObjectId, Instant, GpuSnapshotDoc)> = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some((_, (inst, doc))) = self.pending_snapshots.remove(&k) {
+                drained.push((k, inst, doc));
+            }
+        }
+        if drained.is_empty() {
+            return 0;
+        }
+        let mut written = 0usize;
+        for chunk in drained.chunks(SNAPSHOT_UNNEST_CHUNK_SIZE) {
+            let mut ids = Vec::with_capacity(chunk.len());
+            let mut tenant_ids = Vec::with_capacity(chunk.len());
+            let mut received_ats = Vec::with_capacity(chunk.len());
+            let mut reports = Vec::with_capacity(chunk.len());
+            let mut valid_indices = Vec::with_capacity(chunk.len());
+            for (idx, (aid, _, doc)) in chunk.iter().enumerate() {
+                match serde_json::to_value(&doc.report) {
+                    Ok(report_json) => {
+                        ids.push(*aid);
+                        tenant_ids.push(doc.tenant_id);
+                        received_ats.push(doc.received_at);
+                        reports.push(report_json);
+                        valid_indices.push(idx);
+                    }
+                    Err(e) => {
+                        tracing::debug!(agent_id = %aid, %e, "gpu_snapshot serialize failed");
+                    }
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            if let Err(e) = sqlx::query(
+                "INSERT INTO gpu_snapshot (id, tenant_id, received_at, report, offline_alerted_at) \
+                 SELECT id, tenant_id, received_at, report, NULL \
+                 FROM UNNEST($1::text[], $2::text[], $3::timestamptz[], $4::jsonb[]) \
+                      AS t(id, tenant_id, received_at, report) \
+                 ON CONFLICT (id) DO UPDATE SET \
+                     tenant_id = EXCLUDED.tenant_id, \
+                     received_at = EXCLUDED.received_at, \
+                     report = EXCLUDED.report, \
+                     offline_alerted_at = NULL \
+                 WHERE EXCLUDED.received_at >= gpu_snapshot.received_at",
+            )
+            .bind(&ids)
+            .bind(&tenant_ids)
+            .bind(&received_ats)
+            .bind(&reports)
+            .execute(state.core.db.pool())
+            .await
+            {
+                tracing::debug!(count = ids.len(), %e, "gpu_snapshot batch UNNEST flush failed");
+                for idx in valid_indices {
+                    let (aid, inst, ref doc) = chunk[idx];
+                    if let Some(mut existing) = self.pending_snapshots.get_mut(&aid) {
+                        if doc.received_at > existing.1.received_at {
+                            *existing = (inst, doc.clone());
+                        }
+                    } else if self.pending_snapshots.len() < MAX_PENDING_SNAPSHOTS {
+                        self.pending_snapshots.insert(aid, (inst, doc.clone()));
+                    }
+                }
+            } else {
+                written += ids.len();
+            }
+        }
+        written
+    }
+
+    /// Flush all dirty 1-minute `stats_gpu` buckets in RAM to PostgreSQL.
+    /// Called periodically every 15 s and once on graceful module shutdown.
+    pub async fn flush_pending_buckets(&self, state: &FleetState) {
+        if let Err(e) = self
+            .bucket_acc
+            .flush(&state.core.db, &state.core.control_cache.telemetry_write_sem)
+            .await
+        {
+            tracing::debug!(%e, "gpu stats_gpu batch UNNEST flush failed");
+        }
+    }
+
+    /// Flush both dirty `gpu_snapshot` rows and dirty 1-minute `stats_gpu`
+    /// buckets cleanly. Called every 15 s and on graceful shutdown.
+    pub async fn flush_all_pending(&self, state: &FleetState) {
+        let _ = self.flush_pending_snapshots(state).await;
+        self.flush_pending_buckets(state).await;
+    }
+
+    /// Read latest snapshots for a fleet view: serves locally cached live snapshots
+    /// from RAM and batch-fetches only missing/remote/offline IDs from PostgreSQL.
+    pub async fn load_snapshots_for_fleet(
+        &self,
+        db: &Database,
+        agent_ids: &[ObjectId],
+    ) -> HashMap<ObjectId, GpuSnapshotDoc> {
+        let mut out = HashMap::with_capacity(agent_ids.len());
+        let mut missing = Vec::new();
+        for &aid in agent_ids {
+            if let Some(entry) = self.live_snapshots.get(&aid) {
+                out.insert(aid, entry.value().clone());
+            } else {
+                missing.push(aid);
+            }
+        }
+        if !missing.is_empty() {
+            let from_db = load_snapshots(db, &missing).await;
+            for (aid, snap) in from_db {
+                out.insert(aid, snap);
+            }
+        }
+        out
+    }
+
+    async fn load_rule_cached(
+        &self,
+        db: &Database,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> alerts::GpuAlertRule {
+        let key = (tenant_id, user_id);
+        if let Some(entry) = self.alert_rules_cache.get(&key)
+            && entry.value().0.elapsed() < GPU_META_CACHE_TTL
+        {
+            return entry.value().1.clone();
+        }
+        let rule = load_rule(db, tenant_id, user_id).await;
+        self.alert_rules_cache
+            .insert(key, (Instant::now(), rule.clone()));
+        rule
+    }
+
+    async fn load_live_gpu_agent_cached(
+        &self,
+        state: &FleetState,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> Option<Agent> {
+        if let Some(entry) = self.agent_cache.get(&agent_id)
+            && entry.value().0.elapsed() < GPU_META_CACHE_TTL
+            && entry.value().1.tenant_id == tenant_id
+        {
+            return Some(entry.value().1.clone());
+        }
+        let agent = state
+            .agents
+            .find_live_in_tenant(tenant_id, agent_id)
+            .await
+            .ok()?;
+        self.agent_cache
+            .insert(agent_id, (Instant::now(), agent.clone()));
+        Some(agent)
     }
 
     /// Resolve a viewer's effective live cadence in milliseconds (`0` when live
@@ -249,6 +465,7 @@ impl GpuManager {
         gpu_server: bool,
         supports_gpu: bool,
     ) {
+        self.agent_cache.remove(&agent_id);
         if !self.settings.enabled || !supports_gpu {
             return;
         }
@@ -298,6 +515,7 @@ impl GpuManager {
         gpu_server: bool,
         supports_gpu: bool,
     ) {
+        self.agent_cache.remove(&agent_id);
         if !self.settings.enabled {
             return;
         }
@@ -309,6 +527,9 @@ impl GpuManager {
             self.leases.remove(&agent_id);
             self.history_credit_ms.remove(&agent_id);
             self.last_history_ms.remove(&agent_id);
+            self.live_snapshots.remove(&agent_id);
+            self.pending_snapshots.remove(&agent_id);
+            self.last_persisted.remove(&agent_id);
             for mut sub in self.ws_subs.iter_mut() {
                 sub.visible_agents.remove(&agent_id);
             }
@@ -544,7 +765,7 @@ impl GpuManager {
         if !self.settings.enabled {
             return;
         }
-        let Ok(agent) = state.agents.base.find_by_id(agent_id).await else {
+        let Ok(agent) = state.agents.find_by_id(agent_id).await else {
             return;
         };
         if agent.deleted_at.is_some() || !agent.gpu_server {
@@ -573,17 +794,24 @@ impl GpuManager {
         }
         if let Err(e) = state.agents.set_gpu_inventory(agent_id, &inventory).await {
             tracing::debug!(%agent_id, %e, "gpu_inventory persist failed");
+        } else {
+            self.agent_cache.remove(&agent_id);
+            state
+                .core
+                .control_cache
+                .invalidate_agent_row(agent.tenant_id, agent_id);
         }
     }
 
     /// Handle an inbound `rc:agent.gpu_report`:
-    /// 0. Enforce live `agent.gpu_server == true` (pushes stop lease if unmarked
-    ///    on another replica so collection never continues after unmark)
+    /// 0. Enforce live `agent.gpu_server == true` via cached metadata (pushes
+    ///    stop lease if unmarked so collection never continues after unmark)
     /// 1. Sanitize device-supplied strings & UUIDs at ingest
-    /// 2. Stamp server receive time & upsert `gpu_snapshot`
-    /// 3. Wake `wait_ms` waiters
-    /// 4. Feed 1-min history bucket (`stats_gpu`)
-    /// 5. Evaluate owner-only alerts & deliver (in-app, companion `rc:gpu.alert`, bots)
+    /// 2. Stamp server receive time, update in-memory `live_snapshots`, and
+    ///    persist `gpu_snapshot` to PG ONLY when dirty or heartbeat >= 60 s
+    /// 3. Wake `wait_ms` waiters & push live WS updates
+    /// 4. Accumulate into RAM 1-min `stats_gpu` bucket (flushed every 15 s via UNNEST)
+    /// 5. Evaluate owner-only alerts using cached membership & alert rules
     pub async fn handle_report(
         &self,
         state: &FleetState,
@@ -594,7 +822,10 @@ impl GpuManager {
         if !self.settings.enabled {
             return;
         }
-        let Ok(agent) = state.agents.find_live_in_tenant(tenant_id, agent_id).await else {
+        let Some(agent) = self
+            .load_live_gpu_agent_cached(state, tenant_id, agent_id)
+            .await
+        else {
             self.on_gpu_server_toggled(&state.rc_hub, agent_id, false, true);
             return;
         };
@@ -603,7 +834,7 @@ impl GpuManager {
             return;
         }
         sanitize_report(&mut report);
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let now_ms = now.timestamp_millis();
         let now_s = now_ms / 1000;
         let snap = GpuSnapshotDoc {
@@ -613,15 +844,27 @@ impl GpuManager {
             report: report.clone(),
             offline_alerted_at: None,
         };
-        if let Err(e) = state
-            .core
-            .db
-            .collection::<GpuSnapshotDoc>(SNAPSHOT_COLLECTION)
-            .replace_one(doc! { "_id": agent_id }, &snap)
-            .upsert(true)
-            .await
-        {
-            tracing::debug!(%agent_id, %e, "gpu_snapshot upsert failed");
+        // Update live in-memory snapshot immediately so UI reads & WS pushes see zero lag.
+        self.live_snapshots.insert(agent_id, snap.clone());
+
+        let now_inst = Instant::now();
+        let should_persist = {
+            let prev = self.last_persisted.get(&agent_id);
+            snapshot_needs_persist(prev.as_deref(), &report, now_inst)
+        };
+        if should_persist {
+            if let Some(mut existing) = self.pending_snapshots.get_mut(&agent_id) {
+                if snap.received_at >= existing.1.received_at {
+                    *existing = (now_inst, snap.clone());
+                }
+                self.last_persisted
+                    .insert(agent_id, (now_inst, report.clone()));
+            } else if self.pending_snapshots.len() < MAX_PENDING_SNAPSHOTS {
+                self.pending_snapshots
+                    .insert(agent_id, (now_inst, snap.clone()));
+                self.last_persisted
+                    .insert(agent_id, (now_inst, report.clone()));
+            }
         }
 
         if let Some(n) = self.waiters.get(&agent_id) {
@@ -640,16 +883,14 @@ impl GpuManager {
         if !synthetic_fault {
             let step_secs = self.credit_history_secs(agent_id, report.interval_ms, now_ms);
             if step_secs > 0 {
-                history::record_report_to_1m_bucket_with_step(
-                    &state.core.db,
+                self.bucket_acc.record_report(
                     tenant_id,
                     agent_id,
                     &report,
                     now_s,
                     self.thresholds(),
                     step_secs,
-                )
-                .await;
+                );
             }
         }
 
@@ -762,15 +1003,13 @@ impl GpuManager {
     ) {
         let owner_id = agent.owner_user_id;
         // Owner-only invariant (D4): owner must STILL be a tenant member!
-        if !state
-            .tenants
-            .is_member(tenant_id, owner_id)
-            .await
-            .unwrap_or(false)
-        {
+        // Uses `core.control_cache.tenant_members` (0 uncached DB reads per GpuReport).
+        if !is_tenant_member_cached(state, tenant_id, owner_id).await {
             return;
         }
-        let rule = load_rule(&state.core.db, tenant_id, owner_id).await;
+        let rule = self
+            .load_rule_cached(&state.core.db, tenant_id, owner_id)
+            .await;
         let host_name = agent
             .display_name
             .as_deref()
@@ -809,20 +1048,20 @@ impl GpuManager {
 
         // Load owner's enabled bot channels once if bots are enabled.
         let channels: Vec<bots::GpuAlertChannel> = if self.settings.bots {
-            match state
-                .core
-                .db
-                .collection::<bots::GpuAlertChannel>(bots::COLLECTION)
-                .find(doc! {
-                    "tenant_id": tenant_id,
-                    "user_id": owner_id,
-                    "enabled": true,
-                })
+            let sql = format!(
+                "SELECT {} FROM gpu_alert_channels \
+                 WHERE tenant_id = $1 AND user_id = $2 AND enabled = TRUE",
+                bots::CHANNEL_SELECT_COLS
+            );
+            sqlx::query(&sql)
+                .bind(tenant_id)
+                .bind(owner_id)
+                .fetch_all(state.core.db.pool())
                 .await
-            {
-                Ok(cur) => cur.try_collect().await.unwrap_or_default(),
-                Err(_) => Vec::new(),
-            }
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| bots::channel_from_pg(r).ok())
+                .collect()
         } else {
             Vec::new()
         };
@@ -833,26 +1072,31 @@ impl GpuManager {
         // MUST be excluded (fail closed if the lookup fails).
         let owner_companion_agents: Vec<ObjectId> =
             match crate::device_invite::temporary_agent_ids_in_tenant(state, tenant_id).await {
-                Ok(temp_ids) => state
-                    .agents
-                    .base
-                    .find_many(
-                        doc! {
-                            "tenant_id": tenant_id,
-                            "owner_user_id": owner_id,
-                            "deleted_at": null,
-                            "ephemeral": { "$ne": true },
-                            "companion_version": { "$exists": true, "$ne": bson::Bson::Null },
-                        },
-                        None,
-                    )
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|a| a.capabilities.has_rpc(RpcCap::GpuAlerts))
-                    .filter_map(|a| a.id)
-                    .filter(|id| !temp_ids.contains(id) && state.rc_hub.is_agent_online(*id))
-                    .collect(),
+                Ok(temp_ids) => sqlx::query(
+                    "SELECT id, capabilities FROM agents \
+                     WHERE tenant_id = $1 \
+                       AND owner_user_id = $2 \
+                       AND deleted_at IS NULL \
+                       AND ephemeral = FALSE \
+                       AND companion_version IS NOT NULL",
+                )
+                .bind(tenant_id)
+                .bind(owner_id)
+                .fetch_all(state.core.db.pool())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|row| {
+                    let id: ObjectId = row.try_get("id").ok()?;
+                    let caps_val: serde_json::Value = row.try_get("capabilities").ok()?;
+                    let caps: meshharbor_remote_control::models::AgentCaps =
+                        serde_json::from_value(caps_val).ok()?;
+                    (caps.has_rpc(RpcCap::GpuAlerts)
+                        && !temp_ids.contains(&id)
+                        && state.rc_hub.is_agent_online(id))
+                    .then_some(id)
+                })
+                .collect(),
                 Err(_) => Vec::new(),
             };
 
@@ -948,14 +1192,32 @@ impl GpuManager {
             }
         });
 
+        // 15 s bulk `UNNEST` flusher for dirty `gpu_snapshot` rows and
+        // in-memory 1-minute `stats_gpu` buckets (eliminates per-report
+        // PostgreSQL write round-trips).
+        let st_flush = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(STATS_GPU_FLUSH_SECS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                st_flush.gpu.flush_all_pending(&st_flush).await;
+            }
+        });
+
         // Hourly/daily rollup task
         let db = state.core.db.clone();
+        let sem = state.core.control_cache.telemetry_write_sem.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(15 * 60));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
                 tick.tick().await;
+                let Ok(_permit) = sem.acquire().await else {
+                    break;
+                };
                 let now_s = chrono::Utc::now().timestamp();
                 let _ = history::rollup_buckets(
                     &db,
@@ -989,70 +1251,124 @@ impl GpuManager {
     }
 
     async fn sweep_offline_alerts(&self, state: &FleetState) {
-        let now_dt = DateTime::now();
+        let now_dt = now_ms_truncated();
         let now_s = now_dt.timestamp_millis() / 1000;
-        let cutoff = DateTime::from_millis(now_s.saturating_sub(300).saturating_mul(1000));
-        let Ok(agents) = state
-            .agents
-            .base
-            .find_many(doc! { "gpu_server": true, "deleted_at": null }, None)
-            .await
+        let cutoff = from_millis(now_s.saturating_sub(300).saturating_mul(1000));
+        // Uses partial index `idx_agents_gpu_server_live`.
+        let Ok(rows) = sqlx::query(
+            "SELECT id, tenant_id, owner_user_id, name, display_name, status, last_seen_at \
+             FROM agents \
+             WHERE gpu_server = TRUE AND deleted_at IS NULL",
+        )
+        .fetch_all(state.core.db.pool())
+        .await
         else {
             return;
         };
-        let active_ids: HashSet<ObjectId> = agents.iter().filter_map(|a| a.id).collect();
+        let mut candidates: Vec<(
+            ObjectId,
+            ObjectId,
+            ObjectId,
+            String,
+            Option<String>,
+            String,
+            DateTime,
+        )> = Vec::with_capacity(rows.len());
+        let mut active_ids = HashSet::with_capacity(rows.len());
+        for r in rows {
+            let Ok(id) = r.try_get::<ObjectId, _>("id") else {
+                continue;
+            };
+            let Ok(tenant_id) = r.try_get::<ObjectId, _>("tenant_id") else {
+                continue;
+            };
+            let Ok(owner_user_id) = r.try_get::<ObjectId, _>("owner_user_id") else {
+                continue;
+            };
+            let name: String = r.try_get("name").unwrap_or_default();
+            let display_name: Option<String> = r.try_get("display_name").ok().flatten();
+            let status: String = r.try_get("status").unwrap_or_default();
+            let Ok(last_seen_at) = r.try_get::<DateTime, _>("last_seen_at") else {
+                continue;
+            };
+            active_ids.insert(id);
+            candidates.push((
+                id,
+                tenant_id,
+                owner_user_id,
+                name,
+                display_name,
+                status,
+                last_seen_at,
+            ));
+        }
         {
             let mut eval = self.evaluator.lock().await;
             eval.prune_stale_hosts(&active_ids);
         }
-        let fresh = crate::agent::agent_presence_batch(state, &agents).await;
-        let snap_coll = state
-            .core
-            .db
-            .collection::<GpuSnapshotDoc>(SNAPSHOT_COLLECTION);
-        for a in agents {
-            let Some(aid) = a.id else { continue };
-            let redis_fresh = fresh.contains(&aid);
-            let (_, is_online) = crate::agent::derive_agent_presence(state, &a, redis_fresh);
+        // Check Redis presence in one MGET for non-local agents.
+        let mut redis_fresh: HashSet<ObjectId> = HashSet::new();
+        let remote_ids: Vec<ObjectId> = candidates
+            .iter()
+            .map(|c| c.0)
+            .filter(|id| !state.rc_hub.is_agent_online(*id))
+            .collect();
+        if !remote_ids.is_empty()
+            && let Some(redis) = &state.redis_pubsub
+        {
+            let hexes: Vec<String> = remote_ids.iter().map(|i| i.to_hex()).collect();
+            if let Ok(Ok(vals)) = tokio::time::timeout(
+                Duration::from_millis(200),
+                redis.agent_presence_get_many(&hexes),
+            )
+            .await
+            {
+                for (id, v) in remote_ids.iter().zip(vals) {
+                    if v.is_some() {
+                        redis_fresh.insert(*id);
+                    }
+                }
+            }
+        }
+
+        for (aid, tenant_id, owner_id, name, display_name, _status, _last_seen_at) in candidates {
+            let is_online = state.rc_hub.is_agent_online(aid) || redis_fresh.contains(&aid);
             if is_online {
                 continue;
             }
-            let owner_id = a.owner_user_id;
-            if !state
-                .tenants
-                .is_member(a.tenant_id, owner_id)
-                .await
-                .unwrap_or(false)
-            {
+            if !is_tenant_member_cached(state, tenant_id, owner_id).await {
                 continue;
             }
-            let rule = load_rule(&state.core.db, a.tenant_id, owner_id).await;
-            let host_name = a
-                .display_name
+            let rule = self
+                .load_rule_cached(&state.core.db, tenant_id, owner_id)
+                .await;
+            let host_name = display_name
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&a.name);
+                .unwrap_or(&name);
             let fired = {
                 let mut eval = self.evaluator.lock().await;
-                eval.evaluate_offline(a.tenant_id, aid, host_name, now_s, &self.settings, &rule)
+                eval.evaluate_offline(tenant_id, aid, host_name, now_s, &self.settings, &rule)
             };
             if let Some(alert) = fired {
                 // Atomically claim this offline transition across replicas on
                 // `gpu_snapshot` so at most one pod delivers the outage alert.
-                let claimed = snap_coll
-                    .find_one_and_update(
-                        doc! {
-                            "_id": aid,
-                            "offline_alerted_at": null,
-                            "received_at": { "$lte": cutoff },
-                        },
-                        doc! { "$set": { "offline_alerted_at": now_dt } },
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                if claimed.is_some() {
-                    self.deliver_alerts(state, a.tenant_id, aid, owner_id, &rule.lang, vec![alert])
+                let claimed = sqlx::query(
+                    "UPDATE gpu_snapshot \
+                     SET offline_alerted_at = $2 \
+                     WHERE id = $1 \
+                       AND offline_alerted_at IS NULL \
+                       AND received_at <= $3",
+                )
+                .bind(aid)
+                .bind(now_dt)
+                .bind(cutoff)
+                .execute(state.core.db.pool())
+                .await
+                .map(|r| r.rows_affected() == 1)
+                .unwrap_or(false);
+                if claimed {
+                    self.deliver_alerts(state, tenant_id, aid, owner_id, &rule.lang, vec![alert])
                         .await;
                 }
             }
@@ -1060,17 +1376,121 @@ impl GpuManager {
     }
 }
 
-pub async fn load_rule(
-    db: &mongodb::Database,
+/// Check tenant membership using `core.control_cache.tenant_members` (single-flight
+/// 60 s cache with immediate write-site invalidation; 0 uncached DB reads per GpuReport).
+pub(crate) async fn is_tenant_member_cached(
+    state: &FleetState,
     tenant_id: ObjectId,
     user_id: ObjectId,
-) -> alerts::GpuAlertRule {
-    db.collection::<alerts::GpuAlertRule>(alerts::RULES_COLLECTION)
-        .find_one(doc! { "tenant_id": tenant_id, "user_id": user_id })
+) -> bool {
+    state
+        .core
+        .control_cache
+        .tenant_members
+        .get_or_load(&(tenant_id, user_id), || async {
+            state.tenants.find_member(tenant_id, user_id).await
+        })
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| alerts::GpuAlertRule::default_for(tenant_id, user_id))
+        .is_some()
+}
+
+/// Decide whether a `GpuReport` should be persisted to PostgreSQL `gpu_snapshot`:
+/// true when first seen, heartbeat >= 60 s, or any card exceeds dirty delta thresholds
+/// (`|Δutil| >= 2%`, `|Δmem| >= 16 MiB`, `|Δtemp| >= 3°C`, `|Δpower| >= 5 W`,
+/// process list change, or fault/status change).
+pub(crate) fn snapshot_needs_persist(
+    prev: Option<&(Instant, GpuReport)>,
+    cur: &GpuReport,
+    now: Instant,
+) -> bool {
+    let Some((prev_at, prev_rep)) = prev else {
+        return true;
+    };
+    if now.saturating_duration_since(*prev_at) >= Duration::from_secs(SNAPSHOT_HEARTBEAT_PERSIST_SECS)
+    {
+        return true;
+    }
+    if prev_rep.status != cur.status || prev_rep.gpus.len() != cur.gpus.len() {
+        return true;
+    }
+    for (a, b) in prev_rep.gpus.iter().zip(cur.gpus.iter()) {
+        if a.uuid != b.uuid
+            || a.lost != b.lost
+            || a.ecc_uncorrected != b.ecc_uncorrected
+            || a.remapped_rows != b.remapped_rows
+            || a.xid_errors != b.xid_errors
+            || a.throttle != b.throttle
+            || a.vendor_health != b.vendor_health
+            || a.remap_pending != b.remap_pending
+            || a.remap_failure != b.remap_failure
+            || a.procs_state != b.procs_state
+            || a.procs != b.procs
+        {
+            return true;
+        }
+        match (a.util_pct, b.util_pct) {
+            (Some(x), Some(y)) if x.abs_diff(y) >= 2 => return true,
+            (Some(_), None) | (None, Some(_)) => return true,
+            _ => {}
+        }
+        match (a.mem_used_mb, b.mem_used_mb) {
+            (Some(x), Some(y)) if x.abs_diff(y) >= 16 => return true,
+            (Some(_), None) | (None, Some(_)) => return true,
+            _ => {}
+        }
+        match (a.temp_c, b.temp_c) {
+            (Some(x), Some(y)) if i32::from(x).abs_diff(i32::from(y)) >= 3 => return true,
+            (Some(_), None) | (None, Some(_)) => return true,
+            _ => {}
+        }
+        match (a.power_w, b.power_w) {
+            (Some(x), Some(y)) if x.abs_diff(y) >= 5 => return true,
+            (Some(_), None) | (None, Some(_)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn rule_from_pg(row: &PgRow) -> Result<alerts::GpuAlertRule, sqlx::Error> {
+    let free_gpus_min: Option<i16> = row.try_get("free_gpus_min")?;
+    let free_min_mem_gb: Option<i32> = row.try_get("free_min_mem_gb")?;
+    Ok(alerts::GpuAlertRule {
+        id: Some(row.try_get("id")?),
+        tenant_id: row.try_get("tenant_id")?,
+        user_id: row.try_get("user_id")?,
+        enabled: row.try_get("enabled")?,
+        free_gpus_min: free_gpus_min.and_then(|v| u16::try_from(v).ok()),
+        free_min_mem_gb: free_min_mem_gb.and_then(|v| u32::try_from(v).ok()),
+        held_idle_alert: row.try_get("held_idle_alert")?,
+        fault_alert: row.try_get("fault_alert")?,
+        machine_alert: row.try_get("machine_alert")?,
+        lang: row.try_get("lang")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+pub async fn load_rule(
+    db: &Database,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+) -> alerts::GpuAlertRule {
+    sqlx::query(
+        "SELECT id, tenant_id, user_id, enabled, free_gpus_min, free_min_mem_gb, \
+                held_idle_alert, fault_alert, machine_alert, lang, updated_at \
+         FROM gpu_alert_rules \
+         WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .fetch_optional(db.pool())
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| rule_from_pg(&r).ok())
+    .unwrap_or_else(|| alerts::GpuAlertRule::default_for(tenant_id, user_id))
 }
 
 /// Strip ASCII/Unicode control characters and cap length on device-reported strings.
@@ -1142,24 +1562,54 @@ fn sanitize_report(rep: &mut GpuReport) {
     }
 }
 
-/// Load latest `gpu_snapshot` documents for a batch of agent IDs.
+/// Load latest `gpu_snapshot` rows for a batch of agent IDs from PostgreSQL.
 pub async fn load_snapshots(
-    db: &mongodb::Database,
+    db: &Database,
     agent_ids: &[ObjectId],
 ) -> HashMap<ObjectId, GpuSnapshotDoc> {
     if agent_ids.is_empty() {
         return HashMap::new();
     }
-    let Ok(mut cur) = db
-        .collection::<GpuSnapshotDoc>(SNAPSHOT_COLLECTION)
-        .find(doc! { "_id": { "$in": agent_ids } })
-        .await
+    let Ok(rows) = sqlx::query(
+        "SELECT id, tenant_id, received_at, report, offline_alerted_at \
+         FROM gpu_snapshot \
+         WHERE id = ANY($1::text[])",
+    )
+    .bind(agent_ids)
+    .fetch_all(db.pool())
+    .await
     else {
         return HashMap::new();
     };
-    let mut map = HashMap::new();
-    while let Ok(Some(snap)) = cur.try_next().await {
-        map.insert(snap.agent_id, snap);
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Ok(agent_id) = row.try_get::<ObjectId, _>("id") else {
+            continue;
+        };
+        let Ok(tenant_id) = row.try_get::<ObjectId, _>("tenant_id") else {
+            continue;
+        };
+        let Ok(received_at) = row.try_get::<DateTime, _>("received_at") else {
+            continue;
+        };
+        let Ok(report_val) = row.try_get::<serde_json::Value, _>("report") else {
+            continue;
+        };
+        let Ok(report) = serde_json::from_value::<GpuReport>(report_val) else {
+            continue;
+        };
+        let offline_alerted_at: Option<DateTime> =
+            row.try_get("offline_alerted_at").ok().flatten();
+        map.insert(
+            agent_id,
+            GpuSnapshotDoc {
+                agent_id,
+                tenant_id,
+                received_at,
+                report,
+                offline_alerted_at,
+            },
+        );
     }
     map
 }
@@ -1243,5 +1693,31 @@ mod tests {
         // Standing 30 s step -> emits 30 secs.
         t += 30_000;
         assert_eq!(mgr.credit_history_secs(aid, 30_000, t), 30);
+    }
+
+    #[test]
+    fn p1_14_invalidate_agent_evicts_live_snapshot() {
+        let mgr = GpuManager::new(GpuSettings::default());
+        let aid = ObjectId::new();
+        let tid = ObjectId::new();
+        let report = GpuReport::default();
+        mgr.live_snapshots.insert(
+            aid,
+            GpuSnapshotDoc {
+                agent_id: aid,
+                tenant_id: tid,
+                received_at: now_ms_truncated(),
+                report: report.clone(),
+                offline_alerted_at: None,
+            },
+        );
+        mgr.last_persisted.insert(aid, (Instant::now(), report));
+        assert!(mgr.live_snapshots.contains_key(&aid));
+        mgr.invalidate_agent(aid);
+        assert!(
+            !mgr.live_snapshots.contains_key(&aid),
+            "invalidate_agent must evict live_snapshots so a former replica never serves obsolete GPU state"
+        );
+        assert!(!mgr.last_persisted.contains_key(&aid));
     }
 }

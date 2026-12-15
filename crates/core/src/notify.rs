@@ -8,8 +8,8 @@
 //! starts) and it is notifications infrastructure: the `notifications` DAO,
 //! the socket fan-out, push and email are all core's.
 
-use bson::oid::ObjectId;
 use meshharbor_db::models::{NotificationSource, NotificationType};
+use meshharbor_id::{DateTimeExt, ObjectId};
 
 use crate::{Core, ws};
 
@@ -73,7 +73,7 @@ async fn create_and_send_notification(
                     "body": notification.body,
                     "link": notification.link,
                     "notification_type": params.ws_type_label,
-                    "created_at": notification.created_at.try_to_rfc3339_string().unwrap_or_default(),
+                    "created_at": notification.created_at.to_rfc3339_utc(),
                 }
             });
             ws::dispatcher::send_to_user_with_redis(
@@ -148,7 +148,7 @@ fn spawn_mention_email(
             state.settings.oauth.base_url, tenant_id_str, room_id_str
         );
         tokio::spawn(async move {
-            if let Ok(user) = users.base.find_by_id(user_id).await
+            if let Ok(user) = users.find_by_id(user_id).await
                 && let Err(e) = email_svc
                     .send_mention_notification(
                         &user.email,

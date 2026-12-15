@@ -188,23 +188,34 @@ mod real {
     use super::*;
     use std::ffi::CString;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-    /// A process-wide hardware device: an `AVBufferRef` to the
-    /// `AVHWDeviceContext`. The candidate it was opened on is logged at open;
-    /// nothing reads it afterwards, so it is not kept.
+    /// A shared hardware device: an `AVBufferRef` to the `AVHWDeviceContext`.
+    /// Held via `Arc<Device>` by live [`Frames`] pools and weakly cached in
+    /// [`SlotState::Open`] so dropping the last active encoder frees the
+    /// underlying GPU device context and VRAM instead of pinning it forever.
     pub(crate) struct Device {
         buf: *mut ff::AVBufferRef,
     }
     // SAFETY: the device context is reference-counted and thread-safe to
     // share by FFmpeg's contract (every hwframes ctx takes its own ref); the
-    // pointer is never mutated after creation.
+    // pointer is never mutated after creation except in `Drop` when the last
+    // `Arc<Device>` is released.
     unsafe impl Send for Device {}
     unsafe impl Sync for Device {}
 
-    /// One candidate device of a kind: opened lazily, once, and kept for
-    /// the process (a device that failed to open stays failed — the
-    /// hardware does not change under a running daemon).
+    impl Drop for Device {
+        fn drop(&mut self) {
+            // SAFETY: `Device` owns one reference from `av_hwdevice_ctx_create`;
+            // `av_buffer_unref` decrements it and sets `self.buf` to null.
+            unsafe { ff::av_buffer_unref(&mut self.buf) };
+        }
+    }
+
+    /// One candidate device of a kind: opened lazily when a session needs it,
+    /// shared across concurrent encoders via `Weak<Device>`, and reopened
+    /// cleanly once all encoders drop and release VRAM. A device that failed
+    /// its initial open stays failed.
     struct Slot {
         cand: Option<String>,
         state: SlotState,
@@ -213,7 +224,7 @@ mod real {
     enum SlotState {
         Untried,
         Failed,
-        Open(Arc<Device>),
+        Open(Weak<Device>),
     }
 
     struct Kind {
@@ -275,7 +286,7 @@ mod real {
     /// own open.
     pub(crate) fn open_on_some_device<T>(
         kind: HwKind,
-        mut open: impl FnMut(&Device) -> Result<T>,
+        mut open: impl FnMut(Arc<Device>) -> Result<T>,
     ) -> Result<T> {
         let state = kind_state(kind);
         let n = state.slots.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -289,15 +300,49 @@ mod real {
             let (cand, dev) = {
                 let mut slots = state.slots.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = &mut slots[idx];
-                if let SlotState::Untried = slot.state {
-                    slot.state = match open_device(kind, slot.cand.as_deref()) {
+                match &slot.state {
+                    SlotState::Failed => continue,
+                    SlotState::Open(weak) => {
+                        if let Some(dev) = weak.upgrade() {
+                            (slot.cand.clone(), dev)
+                        } else {
+                            match open_device(kind, slot.cand.as_deref()) {
+                                Ok(buf) => {
+                                    tracing::debug!(
+                                        backend = kind.label(),
+                                        device = slot.cand.as_deref().unwrap_or("(default)"),
+                                        "hwframes: device reopened after idle release"
+                                    );
+                                    let dev = Arc::new(Device { buf });
+                                    slot.state = SlotState::Open(Arc::downgrade(&dev));
+                                    (slot.cand.clone(), dev)
+                                }
+                                Err(e) => {
+                                    tracing::info!(
+                                        backend = kind.label(),
+                                        device = slot.cand.as_deref().unwrap_or("(default)"),
+                                        %e,
+                                        "hwframes: device reopen failed"
+                                    );
+                                    // Previously opened once: leave Untried so a transient
+                                    // driver reset can recover on the next session.
+                                    slot.state = SlotState::Untried;
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    SlotState::Untried => match open_device(kind, slot.cand.as_deref()) {
                         Ok(buf) => {
                             tracing::info!(
                                 backend = kind.label(),
                                 device = slot.cand.as_deref().unwrap_or("(default)"),
                                 "hwframes: device opened"
                             );
-                            SlotState::Open(Arc::new(Device { buf }))
+                            let dev = Arc::new(Device { buf });
+                            slot.state = SlotState::Open(Arc::downgrade(&dev));
+                            (slot.cand.clone(), dev)
                         }
                         Err(e) => {
                             tracing::info!(
@@ -306,16 +351,13 @@ mod real {
                                 %e,
                                 "hwframes: device did not open"
                             );
-                            SlotState::Failed
+                            slot.state = SlotState::Failed;
+                            continue;
                         }
-                    };
-                }
-                match &slot.state {
-                    SlotState::Open(dev) => (slot.cand.clone(), Arc::clone(dev)),
-                    _ => continue,
+                    },
                 }
             };
-            match open(&dev) {
+            match open(dev) {
                 Ok(v) => {
                     if state.preferred.swap(idx, Ordering::Relaxed) != idx {
                         tracing::info!(
@@ -369,8 +411,12 @@ mod real {
     }
 
     /// One encoder's frame pool on a shared device.
+    ///
+    /// Field order is load-bearing: `Frames::drop` unrefs `buf` BEFORE `_device`
+    /// drops so the frames context releases ahead of the device context.
     pub(crate) struct Frames {
         buf: *mut ff::AVBufferRef,
+        _device: Arc<Device>,
     }
     // SAFETY: the frames context is reference-counted; the encoder that
     // owns this handle is the only user of the pool from the media thread.
@@ -378,7 +424,7 @@ mod real {
 
     impl Frames {
         pub(crate) fn new(
-            dev: &Device,
+            dev: Arc<Device>,
             kind: HwKind,
             sw_format: ff::AVPixelFormat,
             width: u32,
@@ -414,14 +460,19 @@ mod real {
                     ff_err(rc)
                 ));
             }
-            Ok(Self { buf })
+            Ok(Self { buf, _device: dev })
         }
 
         /// A NEW reference for an encoder's `hw_frames_ctx` (the codec
         /// context unrefs it when it is freed).
         pub(crate) fn new_ref(&self) -> *mut ff::AVBufferRef {
             // SAFETY: `self.buf` is live for as long as `self`.
-            unsafe { ff::av_buffer_ref(self.buf) }
+            let r = unsafe { ff::av_buffer_ref(self.buf) };
+            assert!(
+                !r.is_null(),
+                "av_buffer_ref(hw_frames_ctx) returned null (out of memory)"
+            );
+            r
         }
 
         /// Upload one software frame (NV12 / VUYX / yuv444p, pts + pict_type
@@ -516,12 +567,13 @@ pub(crate) use real::{Device, Frames, open_on_some_device};
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod stub {
     use super::*;
+    use std::sync::Arc;
 
     pub(crate) struct Device;
 
     pub(crate) fn open_on_some_device<T>(
         kind: HwKind,
-        _open: impl FnMut(&Device) -> Result<T>,
+        _open: impl FnMut(Arc<Device>) -> Result<T>,
     ) -> Result<T> {
         Err(anyhow!(
             "no {} device on this host (hardware frames are Linux/Windows-only)",
@@ -533,7 +585,7 @@ mod stub {
 
     impl Frames {
         pub(crate) fn new(
-            _dev: &Device,
+            _dev: Arc<Device>,
             _kind: HwKind,
             _sw: ff::AVPixelFormat,
             _w: u32,

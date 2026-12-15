@@ -21,7 +21,7 @@
 //! "N per minute", and a window keeps that exact meaning with no refill-rate
 //! translation for an operator to get wrong.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use std::time::{Duration, Instant};
 

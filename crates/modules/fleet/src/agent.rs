@@ -11,8 +11,8 @@ use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
 };
-use bson::{DateTime, oid::ObjectId};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{DateTimeExt, DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{AccessPolicy, AgentStatus, InstallInfo, OsKind};
 use meshharbor_services::dao::base::PaginationParams;
 use meshharbor_services::quota;
@@ -146,7 +146,7 @@ pub async fn issue_enrollment_token(
     // the token they asked for; the enroll's upsert fills the row in later.
     if let Err(e) = state
         .enroll_tokens
-        .record_issued(&jti, tid, auth.user_id, DateTime::now())
+        .record_issued(&jti, tid, auth.user_id, now_ms_truncated())
         .await
     {
         tracing::warn!(tenant = %tid, %jti, error = %e, "fr-102: could not record the issued enrollment token");
@@ -244,7 +244,6 @@ pub async fn enroll_agent(
     // refused enrollment does not also burn the token.
     if state
         .tenants
-        .base
         .find_by_id(tid)
         .await
         .map(|t| t.is_archived)
@@ -317,10 +316,23 @@ pub async fn enroll_agent(
         let temporary = crate::device_invite::grant_for_agent(&state, aid)
             .await?
             .is_some();
-        let linked = state.core.db.collection::<bson::Document>(crate::device_invite::COLLECTION).find_one(bson::doc! {
-            "hosts": { "$elemMatch": { "agent_id": aid, "tenant_id": tid } },
-            "$or": [{ "state": "enrolled", "access_until": { "$gt": DateTime::now() } }, { "revocation_pending": true }, { "activation_pending": true }]
-        }).await.map_err(|_| ApiError::ServiceUnavailable("Could not verify device proof links".into()))?.is_some();
+        let host_match = serde_json::json!([{
+            "agent_id": aid.to_hex(),
+            "tenant_id": tid.to_hex(),
+        }]);
+        let linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM device_invites \
+                 WHERE hosts @> $1::jsonb \
+                   AND ((state = 'enrolled' AND access_until > NOW()) \
+                        OR revocation_pending = TRUE \
+                        OR activation_pending = TRUE) \
+             )",
+        )
+        .bind(host_match)
+        .fetch_one(state.core.db.pool())
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable("Could not verify device proof links".into()))?;
         if temporary || linked {
             let proof = crate::auth_agent::authenticate(&state, &headers)
                 .await
@@ -338,18 +350,17 @@ pub async fn enroll_agent(
         }
     }
     if let Some(a) = &existing {
-        let raw = state
-            .core
-            .db
-            .collection::<bson::Document>("agents")
-            .find_one(bson::doc! { "_id": a.id })
-            .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable("Could not verify device owner profile".into())
-            })?;
-        if raw
-            .as_ref()
-            .and_then(|r| r.get_object_id("personal_access_owner_id").ok())
+        let personal_owner: Option<Option<ObjectId>> = sqlx::query_scalar(
+            "SELECT personal_access_owner_id FROM agents WHERE id = $1",
+        )
+        .bind(a.id)
+        .fetch_optional(state.core.db.pool())
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("Could not verify device owner profile".into())
+        })?;
+        if personal_owner
+            .flatten()
             .is_some_and(|owner| owner != admin_uid || a.owner_user_id != owner)
         {
             return Err(ApiError::Forbidden(
@@ -370,7 +381,7 @@ pub async fn enroll_agent(
         ));
     }
     if existing.is_none() {
-        let tenant = state.tenants.base.find_by_id(tid).await?;
+        let tenant = state.tenants.find_by_id(tid).await?;
         let used = state.agents.count_active_for_tenant(tid).await?;
         // FR-32: decision + record in `quota::check`. `MaxDevices` is an
         // established limit, so it refuses whatever the tenant's mode says.
@@ -441,6 +452,10 @@ pub async fn enroll_agent(
                             .to_string(),
                     ));
                 }
+                state
+                    .core
+                    .control_cache
+                    .invalidate_agent_row(tid, stale_id);
                 tracing::info!(
                     tenant = %tid,
                     agent = %stale_id,
@@ -467,6 +482,10 @@ pub async fn enroll_agent(
     let agent_id = agent
         .id
         .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+    state
+        .core
+        .control_cache
+        .invalidate_agent_row(tid, agent_id);
     if let Some(inv) = &invite {
         let bound = crate::device_invite::bind(&state, inv.id, agent_id).await;
         if !matches!(bound, Ok(true)) {
@@ -492,33 +511,44 @@ pub async fn enroll_agent(
         invite.as_ref().and_then(|i| i.features)
     };
     if is_new && selected.is_some() {
-        let mut set = bson::doc! {
-            "ssh_policy.mode": "on",
-            "exec_policy.mode": "on",
-            "ssh_policy.can_originate": personal_device,
-            "exec_policy.can_originate": personal_device,
-            "ssh_policy.consent_mode": "auto", "exec_policy.consent_mode": "auto",
-        };
+        let mut ssh_patch = serde_json::json!({
+            "mode": "on",
+            "can_originate": personal_device,
+            "consent_mode": "auto",
+        });
+        let mut exec_patch = serde_json::json!({
+            "mode": "on",
+            "can_originate": personal_device,
+            "consent_mode": "auto",
+        });
         if personal_device {
-            set.insert("personal_access_owner_id", admin_uid);
-            set.insert("ssh_policy.allowed_user_ids", vec![admin_uid]);
-            set.insert("exec_policy.allowed_user_ids", vec![admin_uid]);
-            set.insert("ssh_policy.account_mode", "daemon");
-            set.insert("exec_policy.run_as", "system");
+            let owner_arr = serde_json::json!([admin_uid.to_hex()]);
+            ssh_patch["allowed_user_ids"] = owner_arr.clone();
+            ssh_patch["account_mode"] = serde_json::json!("daemon");
+            exec_patch["allowed_user_ids"] = owner_arr;
+            exec_patch["run_as"] = serde_json::json!("system");
         }
-        let initialized = state
-            .core
-            .db
-            .collection::<bson::Document>("agents")
-            .update_one(
-                bson::doc! { "_id": agent_id, "owner_user_id": admin_uid },
-                bson::doc! { "$set": set },
-            )
-            .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable("Could not initialize device access profile".into())
-            })?;
-        if initialized.matched_count != 1 {
+        let personal_owner = personal_device.then_some(admin_uid);
+        let initialized = sqlx::query(
+            "UPDATE agents \
+             SET ssh_policy = ssh_policy || $3::jsonb, \
+                 exec_policy = exec_policy || $4::jsonb, \
+                 personal_access_owner_id = COALESCE($5, personal_access_owner_id), \
+                 updated_at = $6 \
+             WHERE id = $1 AND owner_user_id = $2",
+        )
+        .bind(agent_id)
+        .bind(admin_uid)
+        .bind(ssh_patch)
+        .bind(exec_patch)
+        .bind(personal_owner)
+        .bind(now_ms_truncated())
+        .execute(state.core.db.pool())
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("Could not initialize device access profile".into())
+        })?;
+        if initialized.rows_affected() != 1 {
             return Err(ApiError::Conflict(
                 "Device changed during profile initialization".into(),
             ));
@@ -527,19 +557,20 @@ pub async fn enroll_agent(
     if personal_device && !is_new {
         // A fresh browser approval binds existing own devices, but does not
         // undo an existing server or local service veto.
-        let bound_profile = state
-            .core
-            .db
-            .collection::<bson::Document>("agents")
-            .update_one(
-                bson::doc! { "_id": agent_id, "owner_user_id": admin_uid },
-                bson::doc! { "$set": { "personal_access_owner_id": admin_uid } },
-            )
-            .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable("Could not bind existing personal device".into())
-            })?;
-        if bound_profile.matched_count != 1 {
+        let bound_profile = sqlx::query(
+            "UPDATE agents \
+             SET personal_access_owner_id = $2, updated_at = $3 \
+             WHERE id = $1 AND owner_user_id = $2",
+        )
+        .bind(agent_id)
+        .bind(admin_uid)
+        .bind(now_ms_truncated())
+        .execute(state.core.db.pool())
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("Could not bind existing personal device".into())
+        })?;
+        if bound_profile.rows_affected() != 1 {
             return Err(ApiError::Conflict(
                 "Device changed during personal login".into(),
             ));
@@ -596,6 +627,7 @@ pub async fn enroll_agent(
     if let Err(e) = state.agents.record_enrollment(agent_id, &claims.jti).await {
         tracing::warn!(agent = %agent_id, error = %e, "enroll: could not record the enrolling token");
     }
+    crate::invalidate_agent_row_cluster(&state, tid, agent_id).await;
     // FR-102 P3 — the redemption, on the issuance row (an upsert from the
     // claims, so a token minted before the ledger existed is on record too).
     // Best-effort like the line above: the count must never refuse an enroll.
@@ -605,9 +637,9 @@ pub async fn enroll_agent(
             &claims.jti,
             tid,
             admin_uid,
-            DateTime::from_millis(claims.iat.saturating_mul(1000)),
+            from_millis(claims.iat.saturating_mul(1000)),
             agent_id,
-            DateTime::now(),
+            now_ms_truncated(),
         )
         .await
     {
@@ -657,7 +689,7 @@ async fn enroll_agent_ephemeral(
 ) -> Result<Json<EnrollResponse>, ApiError> {
     // Gate 1 — the class switch (FR-51 §4). Default off; off = every
     // outstanding key stops working, on its next use, burning nothing.
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     if !tenant.settings.ephemeral_keys_enabled {
         return Err(ApiError::Forbidden(
             "Ephemeral enrollment keys are disabled for this organization".to_string(),
@@ -714,7 +746,7 @@ async fn enroll_agent_ephemeral(
         .await
     {
         Ok(a) => a,
-        Err(meshharbor_services::dao::base::DaoError::DuplicateKey(_)) => {
+        Err(meshharbor_services::dao::base::DaoError::DuplicateKey { .. }) => {
             return Err(ApiError::Conflict(
                 "A device with this machine_id is already enrolled in this organization; \
                  an ephemeral enrollment never revives or replaces an existing device"
@@ -726,6 +758,10 @@ async fn enroll_agent_ephemeral(
     let agent_id = agent
         .id
         .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+    state
+        .core
+        .control_cache
+        .invalidate_agent_row(tid, agent_id);
 
     // FR-139 — reusable enrollment keys tagged with `gpu_server = true` mark
     // every ephemeral device they mint as a GPU server (fail closed on miss).
@@ -737,6 +773,7 @@ async fn enroll_agent_ephemeral(
             ));
         }
     }
+    crate::invalidate_agent_row_cluster(&state, tid, agent_id).await;
 
     // Control 4 — the per-use audit row: the record that outlives the device
     // row (which will hard-delete). Best-effort — the atomic claim above is
@@ -1240,7 +1277,7 @@ fn key_rotation_state_from_report(
             } else {
                 let age_secs = current
                     .map(|r| {
-                        (DateTime::now().timestamp_millis() - r.reported_at.timestamp_millis())
+                        (now_ms_truncated().timestamp_millis() - r.reported_at.timestamp_millis())
                             / 1000
                     })
                     .unwrap_or(0);
@@ -1682,6 +1719,7 @@ pub async fn update_agent(
         let owner_id = ObjectId::parse_str(&owner)
             .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))?;
         state.agents.update_owner(tid, aid, owner_id).await?;
+        state.core.control_cache.agent_admission.invalidate(&aid);
     }
     // Rename outcome for the response: was there a live overlay node, and
     // what label does it carry now? Additive next to `updated` — nothing
@@ -1694,6 +1732,9 @@ pub async fn update_agent(
         if !state.agents.rename(tid, aid, &name).await? {
             return Err(ApiError::Conflict("name revision exhausted".into()));
         }
+        // Invalidate the heartbeat name-reconciliation memo immediately so a
+        // dropped push still converges on the very next heartbeat (`P1-16`).
+        state.rc_hub.bump_name_sync_generation(aid);
         // Best-effort propagation onto the live overlay node — network's, so
         // through the core hooks (FR-69 D6): peers see the new MagicDNS label
         // immediately (delta re-fan); the device itself re-learns its
@@ -1729,6 +1770,7 @@ pub async fn update_agent(
         let normalized = normalize_routes(routes)?;
         state.agents.update_routes(tid, aid, &normalized).await?;
     }
+    crate::invalidate_agent_row_cluster(&state, tid, aid).await;
     // FR-90 P2c-4 — and where the org's sessions are copied is decided again,
     // through the core hooks (hive's). Stored first, decided after: a failure
     // is the caller's to see, and a retry decides again from what is stored.
@@ -2182,7 +2224,7 @@ pub fn derive_agent_presence(
         a.status,
         meshharbor_remote_control::models::AgentStatus::Online
     ) && {
-        let age_ms = bson::DateTime::now().timestamp_millis() - a.last_seen_at.timestamp_millis();
+        let age_ms = now_ms_truncated().timestamp_millis() - a.last_seen_at.timestamp_millis();
         age_ms < 90_000
     };
     let presence = if hub_online || redis_fresh {
@@ -2216,13 +2258,18 @@ async fn load_tenants_zones(
     if tids.is_empty() {
         return std::collections::HashMap::new();
     }
-    meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db)
-        .base
-        .find_many(bson::doc! { "tenant_id": { "$in": tids } }, None)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|n| (n.tenant_id, n.zones))
+    let rows: Vec<(ObjectId, serde_json::Value)> = sqlx::query_as(
+        "SELECT tenant_id, zones FROM overlay_networks WHERE tenant_id = ANY($1::text[])",
+    )
+    .bind(tids)
+    .fetch_all(state.core.db.pool())
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(tid, zones)| {
+            let parsed = serde_json::from_value(zones).unwrap_or_default();
+            (tid, parsed)
+        })
         .collect()
 }
 
@@ -2287,7 +2334,7 @@ fn to_agent_response(
         a.physical_public_ip.as_deref(),
         a.physical_seen_at.map(|dt| dt.timestamp_millis()),
         egress_ip,
-        bson::DateTime::now().timestamp_millis(),
+        now_ms_truncated().timestamp_millis(),
     );
     let country_code = geo.country_code.clone().or(effective_cc);
     let geo_level = geo.effective_geo_level(country_code.as_deref());
@@ -2361,8 +2408,7 @@ pub struct ExecAnchorView {
 }
 
 pub fn fmt_dt(dt: DateTime) -> String {
-    dt.try_to_rfc3339_string()
-        .unwrap_or_else(|_| dt.timestamp_millis().to_string())
+    dt.to_rfc3339_utc()
 }
 
 /// Validate + canonicalize the subnet-route CIDRs an admin assigns to an agent
@@ -2405,7 +2451,7 @@ fn normalize_routes(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
 #[cfg(test)]
 mod key_rotation_state_tests {
     use super::{KeyRotationState, key_rotation_view};
-    use bson::{DateTime, oid::ObjectId};
+    use meshharbor_id::{DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
     use meshharbor_remote_control::models::{
         AgentCaps, KeyRotationOutcome, KeyRotationReport, KeyRotationRequest, OverlayIdentity,
     };
@@ -2444,7 +2490,7 @@ mod key_rotation_state_tests {
             new_public_key: new.map(str::to_string),
             key_epoch: 1,
             detail: None,
-            reported_at: DateTime::now(),
+            reported_at: now_ms_truncated(),
         }
     }
     fn state(
@@ -2460,8 +2506,8 @@ mod key_rotation_state_tests {
     /// session, but it joined under a new key — that IS the rotation.
     #[test]
     fn a_verified_identity_change_is_rotated_with_no_report_at_all() {
-        let t0 = DateTime::from_millis(1_700_000_000_000);
-        let later = DateTime::from_millis(1_700_000_005_000);
+        let t0 = from_millis(1_700_000_000_000);
+        let later = from_millis(1_700_000_005_000);
         let id = ident("NEW==", 2, later);
         assert_eq!(
             state(req(Some("OLD=="), true, t0), None, Some(&id), &caps(true)),
@@ -2473,8 +2519,8 @@ mod key_rotation_state_tests {
     /// the join already proved.
     #[test]
     fn a_verified_identity_change_beats_a_refusal_report() {
-        let t0 = DateTime::from_millis(1_700_000_000_000);
-        let later = DateTime::from_millis(1_700_000_005_000);
+        let t0 = from_millis(1_700_000_000_000);
+        let later = from_millis(1_700_000_005_000);
         let id = ident("NEW==", 2, later);
         let refusal = report("r1", KeyRotationOutcome::RateLimited, None);
         assert_eq!(
@@ -2492,9 +2538,9 @@ mod key_rotation_state_tests {
     /// join that predates the order proves nothing.
     #[test]
     fn an_unchanged_or_stale_identity_falls_back_to_the_report() {
-        let t0 = DateTime::from_millis(1_700_000_000_000);
-        let later = DateTime::from_millis(1_700_000_005_000);
-        let earlier = DateTime::from_millis(1_699_999_000_000);
+        let t0 = from_millis(1_700_000_000_000);
+        let later = from_millis(1_700_000_005_000);
+        let earlier = from_millis(1_699_999_000_000);
         let same = ident("OLD==", 1, later);
         assert_eq!(
             state(req(Some("OLD=="), true, t0), None, Some(&same), &caps(true)),
@@ -2523,7 +2569,7 @@ mod key_rotation_state_tests {
 
     #[test]
     fn a_rotated_report_needs_the_join_to_count_as_done() {
-        let t0 = DateTime::from_millis(1_700_000_000_000);
+        let t0 = from_millis(1_700_000_000_000);
         let rep = report("r1", KeyRotationOutcome::Rotated, Some("NEW=="));
         let joined = ident("NEW==", 2, t0);
         assert_eq!(
@@ -2574,7 +2620,7 @@ mod remote_config_state_tests {
             live: vec![],
             needs_restart: needs_restart.iter().map(|s| s.to_string()).collect(),
             detail: None,
-            reported_at: bson::DateTime::now(),
+            reported_at: meshharbor_id::now_ms_truncated(),
         }
     }
     fn state(

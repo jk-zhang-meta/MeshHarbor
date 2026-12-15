@@ -22,7 +22,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use bson::oid::ObjectId;
+use meshharbor_id::{DateTimeExt, ObjectId};
 use meshharbor_remote_control::models::{AgentCrashPayload, AgentCrashRecord};
 use serde::Serialize;
 use serde_json::json;
@@ -120,7 +120,7 @@ pub struct AgentCrashView {
 impl From<AgentCrashRecord> for AgentCrashView {
     fn from(r: AgentCrashRecord) -> Self {
         let id = r.id.map(|o| o.to_hex()).unwrap_or_default();
-        let reported_at = r.reported_at.try_to_rfc3339_string().unwrap_or_default();
+        let reported_at = r.reported_at.to_rfc3339_utc();
         AgentCrashView {
             id,
             reported_at,

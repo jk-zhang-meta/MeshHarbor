@@ -32,17 +32,18 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{Bson, doc};
+use chrono::{DateTime, Utc};
+use sqlx::Row;
 use std::collections::HashMap;
 
 use super::stats::{
-    RangeQuery, agg, disabled_payload, floor_dt, parse_tid, range_spec, require_platform_admin,
+    RangeQuery, disabled_payload, floor_dt, parse_tid, range_spec, require_platform_admin,
     require_tenant_stats, tier_coll,
 };
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
-use bson::oid::ObjectId;
 use meshharbor_config::RelayCosts;
 use meshharbor_db::models::tenant::Plan;
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_services::relay_allowance;
 
 /// Meters this deployment actually collects. A meter absent from this list is
@@ -78,19 +79,12 @@ pub(crate) fn mrr_estimate_cents(plan: &Plan, seats: f64) -> f64 {
     f64::from(plan.price_monthly_cents()) * seats
 }
 
-fn f64_of(v: &serde_json::Value, k: &str) -> f64 {
-    v.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
-}
-
-fn str_of(v: &serde_json::Value, k: &str) -> String {
-    v.get(k)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
 /// Per-tenant (hex id) meter totals over a window.
 type UsagePerOrg = HashMap<String, HashMap<String, f64>>;
+
+fn stats_err(e: sqlx::Error) -> ApiError {
+    ApiError::Internal(format!("stats query failed: {e}"))
+}
 
 /// The ledger, summed per (tenant, meter) over `window` seconds: per org,
 /// and per meter across the fleet.
@@ -99,27 +93,26 @@ async fn usage_per_org(
     window: i64,
     tier: super::stats::Tier,
 ) -> Result<(UsagePerOrg, HashMap<String, f64>), ApiError> {
-    let usage = agg(
-        state,
-        &tier_coll("stats_usage", tier),
-        vec![
-            doc! { "$match": { "ts": { "$gte": floor_dt(window) } } },
-            doc! { "$group": {
-                "_id": { "t": "$tenant_id", "m": "$meter" },
-                "total": { "$sum": "$value" },
-            }},
-            doc! { "$set": { "tenant_id": { "$toString": "$_id.t" }, "meter": "$_id.m" } },
-            doc! { "$unset": "_id" },
-        ],
-    )
-    .await?;
+    let table = tier_coll("stats_usage", tier);
+    let sql = format!(
+        "SELECT tenant_id, meter, COALESCE(SUM(value), 0)::DOUBLE PRECISION AS total \
+         FROM {table} \
+         WHERE ts >= $1 \
+         GROUP BY tenant_id, meter"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(floor_dt(window))
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
     let mut per_org: UsagePerOrg = HashMap::new();
     let mut fleet: HashMap<String, f64> = HashMap::new();
-    for u in &usage {
-        let meter = str_of(u, "meter");
-        let total = f64_of(u, "total");
+    for row in rows {
+        let tenant_id: String = row.try_get("tenant_id").map_err(stats_err)?;
+        let meter: String = row.try_get("meter").map_err(stats_err)?;
+        let total: f64 = row.try_get("total").map_err(stats_err)?;
         *per_org
-            .entry(str_of(u, "tenant_id"))
+            .entry(tenant_id)
             .or_default()
             .entry(meter.clone())
             .or_insert(0.0) += total;
@@ -161,40 +154,41 @@ pub async fn admin_cost(
     // ── the ledger, summed per (tenant, meter) over the range ──────────────
     let (per_org, fleet) = usage_per_org(&state, window, tier).await?;
 
-    let tenants = agg(
-        &state,
-        "tenants",
-        vec![
-            doc! { "$match": { "deleted_at": Bson::Null } },
-            doc! { "$set": { "id": { "$toString": "$_id" } } },
-            doc! { "$project": {
-                "_id": 0, "id": 1, "name": 1, "slug": 1, "plan": 1,
-                "subscription_status": "$billing.status",
-            }},
-            doc! { "$limit": 500 },
-        ],
+    let tenant_rows = sqlx::query(
+        "SELECT id, name, slug, plan, billing->>'status' AS subscription_status \
+         FROM tenants \
+         WHERE deleted_at IS NULL \
+         LIMIT 500",
     )
-    .await?;
-    let members = agg(
-        &state,
-        "tenant_members",
-        vec![
-            doc! { "$group": { "_id": "$tenant_id", "seats": { "$sum": 1 } } },
-            doc! { "$set": { "tenant_id": { "$toString": "$_id" } } },
-            doc! { "$unset": "_id" },
-        ],
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+
+    let member_rows = sqlx::query(
+        "SELECT tenant_id, COUNT(*)::DOUBLE PRECISION AS seats \
+         FROM tenant_members \
+         GROUP BY tenant_id",
     )
-    .await?;
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
 
     // ── assemble per org ──────────────────────────────────────────────────
     let mut seats: HashMap<String, f64> = HashMap::new();
-    for m in &members {
-        seats.insert(str_of(m, "tenant_id"), f64_of(m, "seats"));
+    for m in member_rows {
+        let tid: String = m.try_get("tenant_id").map_err(stats_err)?;
+        let count: f64 = m.try_get("seats").map_err(stats_err)?;
+        seats.insert(tid, count);
     }
 
-    let mut orgs: Vec<serde_json::Value> = Vec::new();
-    for t in &tenants {
-        let id = str_of(t, "id");
+    let mut orgs: Vec<serde_json::Value> = Vec::with_capacity(tenant_rows.len());
+    for t in tenant_rows {
+        let id: String = t.try_get("id").map_err(stats_err)?;
+        let name: String = t.try_get("name").map_err(stats_err)?;
+        let slug: String = t.try_get("slug").map_err(stats_err)?;
+        let plan_str: String = t.try_get("plan").map_err(stats_err)?;
+        let subscription_status: Option<String> =
+            t.try_get("subscription_status").map_err(stats_err)?;
         let mine = per_org.get(&id);
         // An org with no ledger rows is included with explicit zeros: for a
         // MONITORED meter, zero is a measurement ("relayed nothing"), which is
@@ -208,7 +202,7 @@ pub async fn admin_cost(
             );
         }
         let plan: Plan =
-            serde_json::from_value(t.get("plan").cloned().unwrap_or(serde_json::Value::Null))
+            serde_json::from_value(serde_json::Value::String(plan_str.clone()))
                 .unwrap_or(Plan::Free);
         let seats_n = seats.get(&id).copied().unwrap_or(0.0);
         let mrr_cents = mrr_estimate_cents(&plan, seats_n);
@@ -218,11 +212,10 @@ pub async fn admin_cost(
         // travels in the payload so it can normalise.
         orgs.push(serde_json::json!({
             "tenant_id": id,
-            "name": t.get("name").cloned().unwrap_or(serde_json::Value::Null),
-            "slug": t.get("slug").cloned().unwrap_or(serde_json::Value::Null),
-            "plan": t.get("plan").cloned().unwrap_or(serde_json::Value::Null),
-            "subscription_status": t.get("subscription_status").cloned()
-                .unwrap_or(serde_json::Value::Null),
+            "name": name,
+            "slug": slug,
+            "plan": plan_str,
+            "subscription_status": subscription_status,
             "seats": seats_n,
             "mrr_cents": mrr_cents,
             "meters": meters,
@@ -249,32 +242,35 @@ pub async fn admin_cost(
     // could not go direct. Prod 2026-08-31 read 43.7%, with 3,800 of the
     // 3,917 relayed links on DERP. The UI therefore says "currently on a
     // relay" and points the reader at the trend, not the absolute.
-    let mix = agg(
-        &state,
-        "stats_machine",
-        vec![
-            doc! { "$match": { "ts": { "$gte": floor_dt(3_600) } } },
-            doc! { "$group": {
-                "_id": Bson::Null,
-                "direct": { "$sum": "$sys.transports.direct" },
-                "relay":  { "$sum": "$sys.transports.relay" },
-                "derp":   { "$sum": "$sys.transports.derp" },
-            }},
-            doc! { "$unset": "_id" },
-        ],
+    let mix_row = sqlx::query(
+        "SELECT \
+             COALESCE(SUM((sys->'transports'->>'direct')::DOUBLE PRECISION), 0.0) AS direct, \
+             COALESCE(SUM((sys->'transports'->>'relay')::DOUBLE PRECISION), 0.0) AS relay, \
+             COALESCE(SUM((sys->'transports'->>'derp')::DOUBLE PRECISION), 0.0) AS derp, \
+             COUNT(*)::BIGINT AS sample_rows \
+         FROM stats_machine \
+         WHERE ts >= $1",
     )
-    .await?;
-    let carrier_mix = mix.first().map(|m| {
-        let (d, r, p) = (f64_of(m, "direct"), f64_of(m, "relay"), f64_of(m, "derp"));
+    .bind(floor_dt(3_600))
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let sample_rows: i64 = mix_row.try_get("sample_rows").map_err(stats_err)?;
+    let carrier_mix = if sample_rows > 0 {
+        let d: f64 = mix_row.try_get("direct").map_err(stats_err)?;
+        let r: f64 = mix_row.try_get("relay").map_err(stats_err)?;
+        let p: f64 = mix_row.try_get("derp").map_err(stats_err)?;
         let denom = d + r + p;
-        serde_json::json!({
+        Some(serde_json::json!({
             "direct": d, "relay": r, "derp": p,
             // No reporters ⇒ `null`. A 0.0 here would read as a flawless mesh.
             "relayed_fraction": if denom > 0.0 { Some((r + p) / denom) } else { None },
             "basis": "connections",
             "window": "1h",
-        })
-    });
+        }))
+    } else {
+        None
+    };
 
     let fleet_meters: serde_json::Map<String, serde_json::Value> = MONITORED
         .iter()
@@ -359,20 +355,24 @@ pub async fn tenant_resources(
     }
     let (window, tier) = range_spec(q.range.as_deref())?;
 
-    let usage = agg(
-        &state,
-        &tier_coll("stats_usage", tier),
-        vec![
-            doc! { "$match": { "tenant_id": tid, "ts": { "$gte": floor_dt(window) } } },
-            doc! { "$group": { "_id": "$meter", "total": { "$sum": "$value" } } },
-            doc! { "$set": { "meter": "$_id" } },
-            doc! { "$unset": "_id" },
-        ],
-    )
-    .await?;
+    let usage_table = tier_coll("stats_usage", tier);
+    let usage_sql = format!(
+        "SELECT meter, COALESCE(SUM(value), 0)::DOUBLE PRECISION AS total \
+         FROM {usage_table} \
+         WHERE tenant_id = $1 AND ts >= $2 \
+         GROUP BY meter"
+    );
+    let usage_rows = sqlx::query(&usage_sql)
+        .bind(tid)
+        .bind(floor_dt(window))
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
     let mut totals: HashMap<String, f64> = HashMap::new();
-    for u in &usage {
-        totals.insert(str_of(u, "meter"), f64_of(u, "total"));
+    for u in usage_rows {
+        let meter: String = u.try_get("meter").map_err(stats_err)?;
+        let total: f64 = u.try_get("total").map_err(stats_err)?;
+        totals.insert(meter, total);
     }
     let meters: serde_json::Map<String, serde_json::Value> = MONITORED
         .iter()
@@ -394,60 +394,49 @@ pub async fn tenant_resources(
         )))
         .collect();
 
-    // Storage is a live sum of what the org is holding right now, not a
-    // rate over the range — so it is deliberately not range-scoped, and the
-    // payload names it `at` rather than folding it in with the meters.
-    let storage = agg(
-        &state,
-        "files",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "deleted_at": Bson::Null } },
-            doc! { "$group": {
-                "_id": Bson::Null,
-                "bytes": { "$sum": "$size" },
-                "files": { "$sum": 1 },
-            }},
-            doc! { "$unset": "_id" },
-        ],
-    )
-    .await?;
+    // Chat/files storage was retired in 0.5.0; report `null` honestly.
+    let storage: Option<serde_json::Value> = None;
 
     // This org's own carrier mix — the actionable half. Same caveats as the
     // platform view: CONNECTIONS not bytes (direct bytes are measured
     // nowhere), agent-reported, and `null` when nothing reported rather than
     // a 0 that would read as a perfect mesh.
-    let mix = agg(
-        &state,
-        "stats_machine",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "ts": { "$gte": floor_dt(3_600) } } },
-            doc! { "$group": {
-                "_id": Bson::Null,
-                "direct": { "$sum": "$sys.transports.direct" },
-                "relay":  { "$sum": "$sys.transports.relay" },
-                "derp":   { "$sum": "$sys.transports.derp" },
-            }},
-            doc! { "$unset": "_id" },
-        ],
+    let mix_row = sqlx::query(
+        "SELECT \
+             COALESCE(SUM((sys->'transports'->>'direct')::DOUBLE PRECISION), 0.0) AS direct, \
+             COALESCE(SUM((sys->'transports'->>'relay')::DOUBLE PRECISION), 0.0) AS relay, \
+             COALESCE(SUM((sys->'transports'->>'derp')::DOUBLE PRECISION), 0.0) AS derp, \
+             COUNT(*)::BIGINT AS sample_rows \
+         FROM stats_machine \
+         WHERE tenant_id = $1 AND ts >= $2",
     )
-    .await?;
-    let carrier_mix = mix.first().map(|m| {
-        let (d, r, p) = (f64_of(m, "direct"), f64_of(m, "relay"), f64_of(m, "derp"));
+    .bind(tid)
+    .bind(floor_dt(3_600))
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let sample_rows: i64 = mix_row.try_get("sample_rows").map_err(stats_err)?;
+    let carrier_mix = if sample_rows > 0 {
+        let d: f64 = mix_row.try_get("direct").map_err(stats_err)?;
+        let r: f64 = mix_row.try_get("relay").map_err(stats_err)?;
+        let p: f64 = mix_row.try_get("derp").map_err(stats_err)?;
         let denom = d + r + p;
-        serde_json::json!({
+        Some(serde_json::json!({
             "direct": d, "relay": r, "derp": p,
             "relayed_fraction": if denom > 0.0 { Some((r + p) / denom) } else { None },
             "basis": "connections",
             "window": "1h",
-        })
-    });
+        }))
+    } else {
+        None
+    };
 
     Ok(Json(serde_json::json!({
         "enabled": true,
         "range": q.range.unwrap_or_else(|| "24h".into()),
         "window_secs": window,
         "meters": meters,
-        "storage": storage.first().cloned(),
+        "storage": storage,
         "carrier_mix": carrier_mix,
         // FR-115 P4a — the relay allowance, the first quota this slot holds.
         // `null` where plans are not sold, so the UI renders the slot dark
@@ -467,9 +456,9 @@ async fn relay_quota(state: &Core, tid: ObjectId) -> serde_json::Value {
     if !state.plans_sold {
         return serde_json::Value::Null;
     }
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     let (tenant, used) = match (
-        state.tenants.base.find_by_id(tid).await,
+        state.tenants.find_by_id(tid).await,
         state.stats.relay_month_to_date(Some(tid), now).await,
     ) {
         (Ok(t), Ok(used)) => (t, used.get(&tid).copied().unwrap_or(0)),
@@ -482,7 +471,7 @@ async fn relay_quota(state: &Core, tid: ObjectId) -> serde_json::Value {
     let seats = tenant.billed_seats();
     let allowance = relay_allowance::allowance_bytes(&tenant.plan, seats);
     let over = relay_allowance::rate_for(&tenant.plan, seats, used, s).is_some();
-    let iso = |d: bson::DateTime| d.try_to_rfc3339_string().unwrap_or_default();
+    let iso = |d: DateTime<Utc>| d.to_rfc3339_utc();
     serde_json::json!({
         "relay": {
             "month_start": iso(relay_allowance::month_start(now)),

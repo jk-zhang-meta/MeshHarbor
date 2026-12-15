@@ -29,7 +29,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 
 /// The order the cascade runs in: session holders (`remote`) release first,
 /// then lease holders (`network`), then the record owner (`fleet`).

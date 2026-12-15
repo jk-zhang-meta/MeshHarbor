@@ -36,6 +36,32 @@ use meshharbor_remote_control::models::DisplayInfo;
 /// preamble. On Windows + DXGI the enumeration takes <5 ms; on X11
 /// slightly more but still sub-frame.
 pub fn enumerate() -> Vec<DisplayInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::virtual_desktop::armed() && !crate::virtual_desktop::active() {
+            let (w, h) = crate::virtual_desktop::configured_resolution();
+            return vec![virtual_primary(w, h)];
+        }
+        if crate::virtual_desktop::active() {
+            #[cfg(any(
+                feature = "scrap-capture",
+                feature = "enigo-input",
+                feature = "clipboard",
+                feature = "viewer-indicator-x11"
+            ))]
+            if let Some((conn, screen)) = crate::virtual_desktop::connect_x11() {
+                use x11rb::connection::Connection as _;
+                if let Some(root) = conn.setup().roots.get(screen) {
+                    return vec![virtual_primary(
+                        u32::from(root.width_in_pixels),
+                        u32::from(root.height_in_pixels),
+                    )];
+                }
+            }
+            let (w, h) = crate::virtual_desktop::configured_resolution();
+            return vec![virtual_primary(w, h)];
+        }
+    }
     #[cfg(feature = "scrap-capture")]
     {
         match scrap::Display::all() {
@@ -65,6 +91,21 @@ pub fn enumerate() -> Vec<DisplayInfo> {
         }
     }
     vec![stub_primary()]
+}
+
+/// Synthesized primary display for an armed/active Linux virtual desktop so
+/// `rc:agent.hello` reports accurate dimensions without touching a stopped X
+/// server or mutating daemon `DISPLAY` env.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn virtual_primary(width_px: u32, height_px: u32) -> DisplayInfo {
+    DisplayInfo {
+        index: 0,
+        name: "display-0".into(),
+        width_px,
+        height_px,
+        scale: 1.0,
+        primary: true,
+    }
 }
 
 /// Single 1920×1080 "primary" entry. Used on builds compiled without
@@ -115,5 +156,15 @@ mod tests {
         for (i, d) in list.iter().enumerate().skip(1) {
             assert!(!d.primary, "display {i} should not be primary");
         }
+    }
+
+    #[test]
+    fn virtual_primary_uses_configured_dimensions() {
+        let d = virtual_primary(2560, 1440);
+        assert_eq!(d.index, 0);
+        assert_eq!(d.name, "display-0");
+        assert_eq!(d.width_px, 2560);
+        assert_eq!(d.height_px, 1440);
+        assert!(d.primary);
     }
 }

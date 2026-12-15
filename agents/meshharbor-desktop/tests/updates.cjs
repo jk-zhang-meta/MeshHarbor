@@ -149,4 +149,30 @@ const done = zh.describeUpdate({
 assert.equal(done.tone, 'ok');
 assert.match(done.text, /0\.4\.217/);
 
+// P1-33: generation-style version display (7.0.0 -> v7, 7.1.0 -> v7.1, 7.1.2 -> v7.1.2)
+assert.equal(en.formatUpdateVersion('agent-v7.0.0'), 'v7');
+assert.equal(en.formatUpdateVersion('7.0.0'), 'v7');
+assert.equal(en.formatUpdateVersion('agent-v7.1.0'), 'v7.1');
+assert.equal(en.formatUpdateVersion('7.1.2'), 'v7.1.2');
+const genAvail = en.describeUpdate({
+  current: '7.0.0',
+  latest: 'agent-v8.0.0',
+  stage: 'available',
+  update_available: true,
+});
+assert.match(genAvail.text, /v7\s*→\s*v8\b/);
+assert.doesNotMatch(genAvail.text, /7\.0\.0|8\.0\.0/);
+assert.match(genAvail.bannerTitle, /\bv8\b/);
+assert.doesNotMatch(genAvail.bannerTitle, /8\.0\.0/);
+
+const genReadyZh = zh.describeUpdate({
+  current: '7.0.0',
+  latest: 'agent-v7.1.0',
+  stage: 'ready',
+  staged_ready: true,
+  update_available: true,
+});
+assert.match(genReadyZh.bannerTitle, /v7\.1\b/);
+assert.doesNotMatch(genReadyZh.bannerTitle, /7\.1\.0/);
+
 console.log('updates: ok');

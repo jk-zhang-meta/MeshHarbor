@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, doc, oid::ObjectId};
-use meshharbor_db::models::{BackgroundTask, TaskCategory, TaskStatus};
-use mongodb::Database;
 use std::sync::Arc;
+
+use meshharbor_db::{
+    Database,
+    models::{BackgroundTask, TaskCategory, TaskStatus},
+};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 
 use crate::dao::base::{DaoResult, PaginatedResult, PaginationParams};
 
@@ -32,8 +35,8 @@ impl TaskService {
         category: TaskCategory,
         params: serde_json::Value,
     ) -> DaoResult<BackgroundTask> {
-        let now = DateTime::now();
-        let expires_at = DateTime::from_millis(now.timestamp_millis() + 24 * 60 * 60 * 1000);
+        let now = now_ms_truncated();
+        let expires_at = from_millis(now.timestamp_millis() + 24 * 60 * 60 * 1000);
         let task = BackgroundTask {
             id: None,
             tenant_id,
@@ -68,14 +71,7 @@ impl TaskService {
         user_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<BackgroundTask>> {
-        self.store
-            .db_dao
-            .find_paginated(
-                doc! { "tenant_id": tenant_id, "user_id": user_id },
-                Some(doc! { "created_at": -1 }),
-                params,
-            )
-            .await
+        self.store.list_for_user(tenant_id, user_id, params).await
     }
 
     pub fn spawn_task<F>(&self, task_id: ObjectId, fut: F)

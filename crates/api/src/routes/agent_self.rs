@@ -33,6 +33,7 @@
 //! Read-only: `debug!` only, no audit rows.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::{
     Json,
@@ -41,6 +42,7 @@ use axum::{
 };
 use meshharbor_core::ApiError;
 use meshharbor_core::client_ip::{ConnectionOrigin, PeerAddr};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::agent::{AgentPresence, agent_presence_batch, derive_agent_presence};
 use meshharbor_remote_control::models::{
     DeviceZoneResolution, NodeRef, OverlayAclMode, OverlayNode, ProbeHysteresisDecision,
@@ -122,34 +124,29 @@ fn presence_str(p: AgentPresence) -> &'static str {
 #[cfg(feature = "network")]
 async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibility, ApiError> {
     use meshharbor_mod_network::overlay::{
-        NodeIdentity, current_node, reachability, shape_full_netmap,
+        NodeIdentity, current_node, find_overlay_network_cached, list_active_nodes_cached,
+        reachability, shape_full_netmap,
     };
 
     let Some(network) = state.modules.network.as_ref() else {
         return Ok(Visibility::self_only("unavailable", "unknown"));
     };
-    // ⚠️ `find_for_tenant`, never `get_or_create` (module docs).
-    let Some(net) = network
-        .overlay_networks
-        .find_for_tenant(agent.tenant_id)
-        .await?
-    else {
+    // ⚠️ `find_for_tenant`, never `get_or_create` (module docs). Routed
+    // through `core.control_cache.overlay_network` (0ms TTL in dev/test).
+    let Some(net) = find_overlay_network_cached(network, agent.tenant_id).await? else {
         // A tenant that has never joined the mesh has the posture the row
         // would be created with: the DAO's default, `off`.
         return Ok(Visibility::self_only("no_network", "off"));
     };
     let stored_mode = acl_mode_str(net.acl_mode);
-    let zones = net.zones;
+    let zones = net.zones.clone();
     let Some(network_id) = net.id else {
         return Ok(Visibility {
             zones,
             ..Visibility::self_only("no_network", stored_mode)
         });
     };
-    let all = network
-        .overlay_nodes
-        .list_active_in_network(agent.tenant_id, network_id)
-        .await?;
+    let all = list_active_nodes_cached(network, agent.tenant_id, network_id).await?;
     // The device's own LIVE node — a released (tombstoned) node is gone for
     // good; the device comes back with a fresh lease when it rejoins.
     let Some(self_node) = current_node(network, NodeIdentity::Agent(agent.agent_id)).await else {
@@ -179,7 +176,7 @@ async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibilit
     let reach = reachability(network, &all).await;
     let shaped = shape_full_netmap(network, &self_node, &all, &reach).await;
     // Only the id and the presence verdict leave the shaped peers.
-    let visible: HashMap<bson::oid::ObjectId, bool> = shaped
+    let visible: HashMap<ObjectId, bool> = shaped
         .peers
         .iter()
         .map(|p| (p.node_id, p.reachable))
@@ -235,10 +232,10 @@ async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibilit
 /// propagates any DB lookup error (`?`) so failures fail closed.
 async fn resolve_temporary_caller(
     fleet: &meshharbor_mod_fleet::FleetState,
-    tid: bson::oid::ObjectId,
-    agent_id: bson::oid::ObjectId,
+    tid: ObjectId,
+    agent_id: ObjectId,
     self_temporary: bool,
-) -> Result<(bool, HashSet<bson::oid::ObjectId>), ApiError> {
+) -> Result<(bool, HashSet<ObjectId>), ApiError> {
     let temporary_agents =
         meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(fleet, tid).await?;
     let temporary_caller = self_temporary
@@ -247,6 +244,33 @@ async fn resolve_temporary_caller(
             .await?
             .is_some();
     Ok((temporary_caller, temporary_agents))
+}
+
+/// Load all active (`deleted_at IS NULL`) agents for `tid` through the
+/// instance-owned, epoch-fenced `core.control_cache.tenant_active_agents`
+/// (30 s in production, 0 ms bypassed in dev/test).
+async fn list_active_agents_cached(
+    fleet: &meshharbor_mod_fleet::FleetState,
+    tid: ObjectId,
+) -> Result<Arc<Vec<meshharbor_remote_control::models::Agent>>, ApiError> {
+    if fleet.core.control_cache.tenant_active_agents.ttl().is_zero() {
+        return Ok(Arc::new(
+            fleet.agents.list_all_active_for_tenant(tid).await?,
+        ));
+    }
+    fleet
+        .core
+        .control_cache
+        .tenant_active_agents
+        .get_or_load(&tid, || async {
+            fleet
+                .agents
+                .list_all_active_for_tenant(tid)
+                .await
+                .map(Arc::new)
+        })
+        .await
+        .map_err(Into::into)
 }
 
 fn should_include_agent_row(
@@ -324,10 +348,19 @@ pub async fn devices(
             }
         }
     }
-    // One read of the tenant: its MagicDNS domain for the rows, and (FR-133)
-    // its name for a permanent device, which may say whose device it is when
-    // a person from another org signs in on it. Never for a temporary guest.
-    let tenant = state.tenants.base.find_by_id(tid).await.ok();
+    // One read of the tenant (routed through `core.control_cache.tenants`):
+    // its MagicDNS domain for the rows, and (FR-133) its name for a permanent
+    // device, which may say whose device it is when a person from another org
+    // signs in on it. Never for a temporary guest.
+    let tenant = state
+        .core
+        .control_cache
+        .tenants
+        .get_or_load(&tid, || async {
+            state.tenants.find_by_id(tid).await.map(std::sync::Arc::new)
+        })
+        .await
+        .ok();
     let org_name = tenant
         .as_ref()
         .filter(|_| !temporary_caller)
@@ -336,23 +369,23 @@ pub async fn devices(
     {
         None
     } else {
-        tenant.and_then(|t| t.settings.magic_dns_domain)
+        tenant.and_then(|t| t.settings.magic_dns_domain.clone())
     };
 
-    let agents = fleet.agents.list_all_active_for_tenant(tid).await?;
+    let agents = list_active_agents_cached(fleet, tid).await?;
     let fresh = agent_presence_batch(fleet, &agents).await;
     let mut invites = invite_windows(fleet, tid).await;
     let mut rows: Vec<DeviceRow> = Vec::with_capacity(agents.len());
-    for a in agents {
+    for a in agents.iter() {
         let aid = a.id;
         let is_temp_peer = aid.is_some_and(|id| temporary_agents.contains(&id));
         let redis_fresh = aid.map(|i| fresh.contains(&i)).unwrap_or(false);
-        let (presence, is_online) = derive_agent_presence(fleet, &a, redis_fresh);
+        let (presence, is_online) = derive_agent_presence(fleet, a, redis_fresh);
         let node = aid.and_then(|i| node_by_agent.get(&i).copied());
         let mut row = agent_row(
             fleet,
             &vis.zones,
-            a,
+            a.clone(),
             presence,
             is_online,
             node,
@@ -386,16 +419,39 @@ pub async fn devices(
             )
             && let Some(network) = state.modules.network.as_ref()
         {
-            for c in network
-                .tunnel_clients
-                .list_all_active_for_tenant(tid)
-                .await?
+            let tunnel_clients = if state
+                .core
+                .control_cache
+                .tenant_tunnel_clients
+                .ttl()
+                .is_zero()
             {
+                Arc::new(
+                    network
+                        .tunnel_clients
+                        .list_all_active_for_tenant(tid)
+                        .await?,
+                )
+            } else {
+                state
+                    .core
+                    .control_cache
+                    .tenant_tunnel_clients
+                    .get_or_load(&tid, || async {
+                        network
+                            .tunnel_clients
+                            .list_all_active_for_tenant(tid)
+                            .await
+                            .map(Arc::new)
+                    })
+                    .await?
+            };
+            for c in tunnel_clients.iter() {
                 let node = c.id.and_then(|i| node_by_client.get(&i).copied());
                 let row = client_row(
                     &state.core.geoip,
                     &vis.zones,
-                    c,
+                    c.clone(),
                     node,
                     dns_domain.as_deref(),
                 );
@@ -625,15 +681,22 @@ pub async fn egress_probe(
     .await;
     let observed_ip = origin.observed_public_ip();
 
-    let mut row = fleet.agents.find_live_in_tenant(tid, aid).await?;
+    // Reuse the verified live `Agent` row already resolved by `HostAuthAgent`
+    // (0 redundant `agents` SELECTs; updated rows invalidate `agent_by_id` /
+    // `tenant_active_agents` below).
+    let mut row = agent.agent.clone();
     let net_dao = meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db);
-    let zones = net_dao
-        .find_for_tenant(tid)
-        .await?
-        .map(|n| n.zones)
-        .unwrap_or_default();
+    let zones = if let Some(cached) = state.core.control_cache.overlay_network.get_cached(&tid) {
+        cached.zones.clone()
+    } else {
+        net_dao
+            .find_for_tenant(tid)
+            .await?
+            .map(|n| n.zones)
+            .unwrap_or_default()
+    };
 
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     let now_ms = now.timestamp_millis();
 
     let (before_res, before_source) =
@@ -687,6 +750,7 @@ pub async fn egress_probe(
                     .agents
                     .update_physical_egress(aid, &ip_str, now, probe_zone_id.as_deref())
                     .await?;
+                state.core.control_cache.invalidate_agent_row(tid, aid);
                 row.physical_public_ip = Some(ip_str);
                 row.physical_seen_at = Some(now);
                 if let Some(ref pz) = probe_zone_id {
@@ -708,6 +772,7 @@ pub async fn egress_probe(
 
     if before_zone_id != zone_id && !zones.is_empty() {
         let _ = net_dao.bump_zone_revision(tid).await;
+        state.core.control_cache.invalidate_tenant_overlay(tid, None);
         #[cfg(feature = "network")]
         if let Some(network) = state.modules.network.as_ref() {
             network.org_relay.bump_eligibility_generation();
@@ -809,7 +874,7 @@ async fn self_visible_gpu_agents(
         return Ok(Vec::new());
     }
 
-    let mut shaped_agent_ids: HashSet<bson::oid::ObjectId> = HashSet::new();
+    let mut shaped_agent_ids: HashSet<ObjectId> = HashSet::new();
     shaped_agent_ids.insert(agent.agent_id);
     for (n, _) in vis.nodes.iter().flatten() {
         if let NodeRef::Agent { agent_id } = n.node_ref {
@@ -817,20 +882,21 @@ async fn self_visible_gpu_agents(
         }
     }
 
-    let marked = fleet.agents.list_gpu_servers_in_tenant(tid).await?;
+    let active_agents = list_active_agents_cached(fleet, tid).await?;
     let mut out = Vec::new();
-    for a in marked {
+    for a in active_agents.iter().filter(|a| a.gpu_server) {
         let Some(aid) = a.id else { continue };
         let is_temp = temporary_agents.contains(&aid);
         let in_netmap = shaped_agent_ids.contains(&aid);
         if is_temp {
             if in_netmap {
-                out.push((a, "invited", false));
+                out.push((a.clone(), "invited", false));
             }
         } else {
-            out.push((a, "org", false));
+            out.push((a.clone(), "org", false));
         }
     }
+    out.sort_by(|(a, _, _), (b, _, _)| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -915,8 +981,7 @@ pub async fn gpu_users(
     let entries = self_visible_gpu_agents(&state, fleet, &agent).await?;
     let agents_only: Vec<meshharbor_remote_control::models::Agent> =
         entries.iter().map(|(a, _, _)| a.clone()).collect();
-    let mut visible_map: HashMap<bson::oid::ObjectId, (bson::oid::ObjectId, String)> =
-        HashMap::new();
+    let mut visible_map: HashMap<ObjectId, (ObjectId, String)> = HashMap::new();
     for (a, _, _) in &entries {
         if let Some(id) = a.id {
             visible_map.insert(
@@ -931,8 +996,11 @@ pub async fn gpu_users(
             );
         }
     }
-    let ids: Vec<bson::oid::ObjectId> = visible_map.keys().copied().collect();
-    let snaps = meshharbor_mod_fleet::gpu::load_snapshots(&fleet.core.db, &ids).await;
+    let ids: Vec<ObjectId> = visible_map.keys().copied().collect();
+    let snaps = fleet
+        .gpu
+        .load_snapshots_for_fleet(&fleet.core.db, &ids)
+        .await;
     let live_reports =
         meshharbor_mod_fleet::gpu::routes::filter_live_gpu_reports(fleet, &agents_only, snaps)
             .await;

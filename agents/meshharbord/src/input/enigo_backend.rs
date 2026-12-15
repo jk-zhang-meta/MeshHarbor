@@ -39,6 +39,24 @@ impl EnigoInjector {
         thread::Builder::new()
             .name("meshharbord-input".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(target) = crate::virtual_desktop::current_target() {
+                    let vd_input = match vd_x11::VdX11Input::connect(&target) {
+                        Ok(v) => {
+                            let _ = ready_tx.send(Ok(()));
+                            v
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(anyhow!("vd x11 input init: {e}")));
+                            return;
+                        }
+                    };
+                    run_worker(vd_input, rx);
+                    return;
+                } else if crate::virtual_desktop::armed() {
+                    let _ = ready_tx.send(Err(anyhow!("virtual desktop is currently stopped")));
+                    return;
+                }
                 let settings = enigo_settings();
                 let enigo = match Enigo::new(&settings) {
                     Ok(e) => {
@@ -83,7 +101,7 @@ impl EnigoInjector {
     }
 }
 
-fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<Job>) {
+fn run_worker<E: Mouse + Keyboard + WheelSink>(mut enigo: E, rx: std_mpsc::Receiver<Job>) {
     let mut wheel = WheelAccumulator::new();
     while let Ok(job) = rx.recv() {
         match job {
@@ -92,7 +110,480 @@ fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<Job>) {
                     tracing::debug!(%e, "input event dropped");
                 }
             }
-            Job::Px(job) => run_px_job(&mut enigo, job),
+            Job::Px(job) => run_px_job_on(&mut enigo, job),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod vd_x11 {
+    use std::collections::{HashMap, VecDeque};
+
+    use anyhow::{Result, anyhow};
+    use enigo::{
+        Axis, Button as EnigoButton, Coordinate, Direction, InputError, InputResult, Key, Keyboard,
+        Mouse,
+    };
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xinput::DeviceUse;
+    use x11rb::protocol::xproto::{
+        BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, KEY_PRESS_EVENT,
+        KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, Window,
+    };
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    use super::{WheelAccumulator, WheelMode, WheelSink};
+
+    /// Pure-Rust XTest input injector for the daemon's own Linux virtual
+    /// desktop. Connects explicitly via
+    /// [`crate::virtual_desktop::connect_x11_target`] (display + private
+    /// Xauthority cookie over Unix socket) without touching process-wide
+    /// `DISPLAY` or `XAUTHORITY` environment variables.
+    pub(super) struct VdX11Input {
+        conn: RustConnection,
+        root: Window,
+        fallback_dims: (i32, i32),
+        pointer_dev: u8,
+        keyboard_dev: u8,
+        min_keycode: u8,
+        max_keycode: u8,
+        keysyms_per_keycode: u8,
+        keysyms: Vec<u32>,
+        unused_keycodes: VecDeque<u8>,
+        extra_mapped: HashMap<u32, u8>,
+        held_keycodes: Vec<u8>,
+    }
+
+    impl VdX11Input {
+        pub(super) fn connect(target: &crate::virtual_desktop::VdTarget) -> Result<Self> {
+            let (conn, screen_idx) = crate::virtual_desktop::connect_x11_target(
+                &target.display,
+                target.xauthority.as_deref(),
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "connecting to virtual desktop X11 display {}",
+                    target.display
+                )
+            })?;
+            conn.xtest_get_version(2, 1)
+                .map_err(|e| anyhow!("xtest_get_version request: {e}"))?
+                .reply()
+                .map_err(|e| anyhow!("X server has no XTEST extension: {e}"))?;
+
+            let setup = conn.setup();
+            let screen = setup
+                .roots
+                .get(screen_idx)
+                .ok_or_else(|| anyhow!("virtual desktop X11 screen {screen_idx} missing"))?;
+            let root = screen.root;
+            let fallback_dims = (
+                i32::from(screen.width_in_pixels),
+                i32::from(screen.height_in_pixels),
+            );
+            let min_keycode = setup.min_keycode;
+            let max_keycode = setup.max_keycode;
+            let count = max_keycode.saturating_sub(min_keycode).saturating_add(1);
+            let mapping = conn
+                .get_keyboard_mapping(min_keycode, count)
+                .map_err(|e| anyhow!("get_keyboard_mapping request: {e}"))?
+                .reply()
+                .map_err(|e| anyhow!("get_keyboard_mapping reply: {e}"))?;
+
+            let keysyms_per_keycode = mapping.keysyms_per_keycode;
+            let keysyms = mapping.keysyms;
+            let mut unused_keycodes = VecDeque::new();
+            if keysyms_per_keycode > 0 {
+                for (syms, kc) in keysyms
+                    .chunks(usize::from(keysyms_per_keycode))
+                    .zip(min_keycode..=max_keycode)
+                {
+                    if kc != 8 && syms.iter().all(|&s| s == 0) {
+                        unused_keycodes.push_back(kc);
+                    }
+                }
+            }
+
+            let (pointer_dev, keyboard_dev) = resolve_xinput_devices(&conn);
+            Ok(Self {
+                conn,
+                root,
+                fallback_dims,
+                pointer_dev,
+                keyboard_dev,
+                min_keycode,
+                max_keycode,
+                keysyms_per_keycode,
+                keysyms,
+                unused_keycodes,
+                extra_mapped: HashMap::new(),
+                held_keycodes: Vec::new(),
+            })
+        }
+
+        fn lookup_base_keycode(&self, keysym: u32) -> Option<u8> {
+            let stride = usize::from(self.keysyms_per_keycode);
+            if stride == 0 {
+                return None;
+            }
+            for kc in self.min_keycode..=self.max_keycode {
+                let idx = usize::from(kc - self.min_keycode) * stride;
+                if self.keysyms.get(idx).copied() == Some(keysym) {
+                    return Some(kc);
+                }
+            }
+            None
+        }
+
+        fn bind_keycode(&self, keycode: u8, keysym: u32) -> InputResult<()> {
+            self.conn
+                .change_keyboard_mapping(1, keycode, 2, &[keysym, keysym])
+                .map_err(|_| InputError::Mapping(format!("0x{keysym:x}")))?;
+            self.conn
+                .sync()
+                .map_err(|_| InputError::Mapping(format!("0x{keysym:x}")))?;
+            Ok(())
+        }
+
+        fn resolve_keycode(&mut self, keysym: u32) -> InputResult<u8> {
+            if let Some(kc) = self.lookup_base_keycode(keysym) {
+                return Ok(kc);
+            }
+            if let Some(&kc) = self.extra_mapped.get(&keysym) {
+                return Ok(kc);
+            }
+            if self.unused_keycodes.is_empty() {
+                let evict: Vec<(u32, u8)> = self
+                    .extra_mapped
+                    .iter()
+                    .filter(|(_, kc)| !self.held_keycodes.contains(kc))
+                    .map(|(&sym, &kc)| (sym, kc))
+                    .collect();
+                for (sym, kc) in evict {
+                    let _ = self.bind_keycode(kc, 0);
+                    self.extra_mapped.remove(&sym);
+                    self.unused_keycodes.push_back(kc);
+                }
+            }
+            let kc = self
+                .unused_keycodes
+                .pop_front()
+                .ok_or(InputError::NoEmptyKeycodes)?;
+            self.bind_keycode(kc, keysym)?;
+            self.extra_mapped.insert(keysym, kc);
+            Ok(kc)
+        }
+    }
+
+    impl Drop for VdX11Input {
+        fn drop(&mut self) {
+            let held = std::mem::take(&mut self.held_keycodes);
+            for kc in held {
+                let _ = self.conn.xtest_fake_input(
+                    KEY_RELEASE_EVENT,
+                    kc,
+                    x11rb::CURRENT_TIME,
+                    self.root,
+                    0,
+                    0,
+                    self.keyboard_dev,
+                );
+            }
+            for &kc in self.extra_mapped.values() {
+                let _ = self.conn.change_keyboard_mapping(1, kc, 2, &[0, 0]);
+            }
+            let _ = self.conn.sync();
+        }
+    }
+
+    fn resolve_xinput_devices(conn: &RustConnection) -> (u8, u8) {
+        let Ok(cookie) = x11rb::protocol::xinput::list_input_devices(conn) else {
+            return (0, 0);
+        };
+        let Ok(reply) = cookie.reply() else {
+            return (0, 0);
+        };
+        let ptr = reply
+            .devices
+            .iter()
+            .find(|d| d.device_use == DeviceUse::IS_X_POINTER)
+            .map_or(0, |d| d.device_id);
+        let kbd = reply
+            .devices
+            .iter()
+            .find(|d| d.device_use == DeviceUse::IS_X_KEYBOARD)
+            .map_or(0, |d| d.device_id);
+        (ptr, kbd)
+    }
+
+    /// Standard X11 keysym for an [`enigo::Key`] value.
+    pub(super) fn key_to_keysym(key: Key) -> Option<u32> {
+        let sym = match key {
+            Key::Unicode(c) => match c {
+                '\x08' => 0xff08, // XK_BackSpace
+                '\t' => 0xff09,   // XK_Tab
+                '\n' => 0xff0d,   // XK_Return
+                '\r' => 0xff0d,   // XK_Return
+                '\x1b' => 0xff1b, // XK_Escape
+                c if (0x0020..=0x007e).contains(&(c as u32))
+                    || (0x00a0..=0x00ff).contains(&(c as u32)) =>
+                {
+                    c as u32
+                }
+                c if (c as u32) >= 0x0100 => 0x0100_0000 | (c as u32),
+                _ => return None,
+            },
+            Key::Add => 0xffab,
+            Key::Alt | Key::Option => 0xffe9,
+            Key::Backspace => 0xff08,
+            Key::CapsLock => 0xffe5,
+            Key::Control | Key::LControl => 0xffe3,
+            Key::RControl => 0xffe4,
+            Key::Decimal => 0xffae,
+            Key::Delete => 0xffff,
+            Key::Divide => 0xffaf,
+            Key::DownArrow => 0xff54,
+            Key::End => 0xff57,
+            Key::Escape => 0xff1b,
+            Key::F1 => 0xffbe,
+            Key::F2 => 0xffbf,
+            Key::F3 => 0xffc0,
+            Key::F4 => 0xffc1,
+            Key::F5 => 0xffc2,
+            Key::F6 => 0xffc3,
+            Key::F7 => 0xffc4,
+            Key::F8 => 0xffc5,
+            Key::F9 => 0xffc6,
+            Key::F10 => 0xffc7,
+            Key::F11 => 0xffc8,
+            Key::F12 => 0xffc9,
+            Key::Home => 0xff50,
+            Key::Insert => 0xff63,
+            Key::LeftArrow => 0xff51,
+            Key::Multiply => 0xffaa,
+            Key::Numlock => 0xff7f,
+            Key::Numpad0 => 0xffb0,
+            Key::Numpad1 => 0xffb1,
+            Key::Numpad2 => 0xffb2,
+            Key::Numpad3 => 0xffb3,
+            Key::Numpad4 => 0xffb4,
+            Key::Numpad5 => 0xffb5,
+            Key::Numpad6 => 0xffb6,
+            Key::Numpad7 => 0xffb7,
+            Key::Numpad8 => 0xffb8,
+            Key::Numpad9 => 0xffb9,
+            Key::PageDown => 0xff56,
+            Key::PageUp => 0xff55,
+            Key::Pause => 0xff13,
+            #[allow(deprecated)]
+            Key::Print | Key::PrintScr => 0xff61,
+            Key::Return => 0xff0d,
+            Key::RightArrow => 0xff53,
+            Key::ScrollLock => 0xff14,
+            Key::Shift | Key::LShift => 0xffe1,
+            Key::RShift => 0xffe2,
+            Key::Space => 0x0020,
+            Key::Subtract => 0xffad,
+            Key::Tab => 0xff09,
+            Key::UpArrow => 0xff52,
+            #[allow(deprecated)]
+            Key::Command | Key::Super | Key::Windows | Key::Meta => 0xffeb,
+            Key::Other(v) => v,
+            _ => return None,
+        };
+        Some(sym)
+    }
+
+    impl Mouse for VdX11Input {
+        fn button(&mut self, button: EnigoButton, direction: Direction) -> InputResult<()> {
+            let detail = match button {
+                EnigoButton::Left => 1,
+                EnigoButton::Middle => 2,
+                EnigoButton::Right => 3,
+                EnigoButton::ScrollUp => 4,
+                EnigoButton::ScrollDown => 5,
+                EnigoButton::ScrollLeft => 6,
+                EnigoButton::ScrollRight => 7,
+                EnigoButton::Back => 8,
+                EnigoButton::Forward => 9,
+            };
+            if direction == Direction::Press || direction == Direction::Click {
+                self.conn
+                    .xtest_fake_input(
+                        BUTTON_PRESS_EVENT,
+                        detail,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        self.pointer_dev,
+                    )
+                    .map_err(|_| InputError::Simulate("xtest button press failed"))?;
+            }
+            if direction == Direction::Release || direction == Direction::Click {
+                self.conn
+                    .xtest_fake_input(
+                        BUTTON_RELEASE_EVENT,
+                        detail,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        self.pointer_dev,
+                    )
+                    .map_err(|_| InputError::Simulate("xtest button release failed"))?;
+            }
+            self.conn
+                .sync()
+                .map_err(|_| InputError::Simulate("x11 sync failed after button"))?;
+            Ok(())
+        }
+
+        fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> InputResult<()> {
+            let detail = match coordinate {
+                Coordinate::Rel => 1,
+                Coordinate::Abs => 0,
+            };
+            let root_x: i16 = x
+                .try_into()
+                .map_err(|_| InputError::InvalidInput("x coordinate out of i16 range"))?;
+            let root_y: i16 = y
+                .try_into()
+                .map_err(|_| InputError::InvalidInput("y coordinate out of i16 range"))?;
+            self.conn
+                .xtest_fake_input(
+                    MOTION_NOTIFY_EVENT,
+                    detail,
+                    x11rb::CURRENT_TIME,
+                    x11rb::NONE,
+                    root_x,
+                    root_y,
+                    self.pointer_dev,
+                )
+                .map_err(|_| InputError::Simulate("xtest motion failed"))?;
+            self.conn
+                .sync()
+                .map_err(|_| InputError::Simulate("x11 sync failed after motion"))?;
+            Ok(())
+        }
+
+        fn scroll(&mut self, length: i32, axis: Axis) -> InputResult<()> {
+            let button = match (length.is_positive(), axis) {
+                (true, Axis::Vertical) => EnigoButton::ScrollDown,
+                (false, Axis::Vertical) => EnigoButton::ScrollUp,
+                (true, Axis::Horizontal) => EnigoButton::ScrollRight,
+                (false, Axis::Horizontal) => EnigoButton::ScrollLeft,
+            };
+            for _ in 0..length.abs() {
+                self.button(button, Direction::Click)?;
+            }
+            Ok(())
+        }
+
+        fn main_display(&self) -> InputResult<(i32, i32)> {
+            if let Ok(cookie) = self.conn.get_geometry(self.root)
+                && let Ok(geom) = cookie.reply()
+                && geom.width > 0
+                && geom.height > 0
+            {
+                return Ok((i32::from(geom.width), i32::from(geom.height)));
+            }
+            Ok(self.fallback_dims)
+        }
+
+        fn location(&self) -> InputResult<(i32, i32)> {
+            let reply = self
+                .conn
+                .query_pointer(self.root)
+                .map_err(|_| InputError::Simulate("query_pointer request failed"))?
+                .reply()
+                .map_err(|_| InputError::Simulate("query_pointer reply failed"))?;
+            Ok((i32::from(reply.root_x), i32::from(reply.root_y)))
+        }
+    }
+
+    impl Keyboard for VdX11Input {
+        fn fast_text(&mut self, _text: &str) -> InputResult<Option<()>> {
+            Ok(None)
+        }
+
+        fn key(&mut self, key: Key, direction: Direction) -> InputResult<()> {
+            let Some(sym) = key_to_keysym(key) else {
+                return Ok(());
+            };
+            let kc = self.resolve_keycode(sym)?;
+            self.raw(u16::from(kc), direction)
+        }
+
+        fn raw(&mut self, keycode: u16, direction: Direction) -> InputResult<()> {
+            let kc: u8 = keycode
+                .try_into()
+                .map_err(|_| InputError::InvalidInput("X11 keycode must fit in u8"))?;
+            if direction == Direction::Press || direction == Direction::Click {
+                self.conn
+                    .xtest_fake_input(
+                        KEY_PRESS_EVENT,
+                        kc,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        self.keyboard_dev,
+                    )
+                    .map_err(|_| InputError::Simulate("xtest key press failed"))?;
+            }
+            if direction == Direction::Release || direction == Direction::Click {
+                self.conn
+                    .xtest_fake_input(
+                        KEY_RELEASE_EVENT,
+                        kc,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        self.keyboard_dev,
+                    )
+                    .map_err(|_| InputError::Simulate("xtest key release failed"))?;
+            }
+            self.conn
+                .sync()
+                .map_err(|_| InputError::Simulate("x11 sync failed after key"))?;
+            match direction {
+                Direction::Press => {
+                    if !self.held_keycodes.contains(&kc) {
+                        self.held_keycodes.push(kc);
+                    }
+                }
+                Direction::Release => {
+                    self.held_keycodes.retain(|&k| k != kc);
+                }
+                Direction::Click => {}
+            }
+            Ok(())
+        }
+    }
+
+    impl WheelSink for VdX11Input {
+        fn inject_wheel(
+            &mut self,
+            acc: &mut WheelAccumulator,
+            dx: f32,
+            dy: f32,
+            mode: WheelMode,
+        ) -> Result<()> {
+            let (x_steps, y_steps) =
+                acc.accumulate_notches(dx, dy, mode, std::time::Instant::now());
+            if y_steps != 0 {
+                self.scroll(y_steps, Axis::Vertical)
+                    .map_err(|e| anyhow!("scroll y: {e}"))?;
+            }
+            if x_steps != 0 {
+                self.scroll(x_steps, Axis::Horizontal)
+                    .map_err(|e| anyhow!("scroll x: {e}"))?;
+            }
+            Ok(())
         }
     }
 }
@@ -913,7 +1404,12 @@ pub(super) enum Job {
 
 /// FR-92 — run one pixel-space job on the input thread. Shared with the
 /// SystemContext backend, which calls it after its desktop rebind.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) fn run_px_job(enigo: &mut Enigo, job: PxJob) {
+    run_px_job_on(enigo, job);
+}
+
+fn run_px_job_on<E: Mouse>(enigo: &mut E, job: PxJob) {
     match job {
         PxJob::Locate(reply) => {
             let _ = reply.try_send(locate_px(enigo));
@@ -931,7 +1427,7 @@ pub(super) fn run_px_job(enigo: &mut Enigo, job: PxJob) {
 /// per-monitor-v2 DPI aware (`dpi.rs`), so these are physical virtual-screen
 /// pixels, the same space [`move_px_now`] writes.
 #[cfg(target_os = "windows")]
-fn locate_px(_enigo: &mut Enigo) -> Result<(i32, i32)> {
+fn locate_px<E: Mouse>(_enigo: &mut E) -> Result<(i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut pt = POINT { x: 0, y: 0 };
@@ -950,7 +1446,7 @@ fn locate_px(_enigo: &mut Enigo) -> Result<(i32, i32)> {
 /// its `move_mouse(Abs)` writes (global display space on macOS, the root
 /// window on X11).
 #[cfg(not(target_os = "windows"))]
-fn locate_px(enigo: &mut Enigo) -> Result<(i32, i32)> {
+fn locate_px<E: Mouse>(enigo: &mut E) -> Result<(i32, i32)> {
     enigo.location().map_err(|e| anyhow!("enigo location: {e}"))
 }
 
@@ -959,7 +1455,7 @@ fn locate_px(enigo: &mut Enigo) -> Result<(i32, i32)> {
 /// normalised over the virtual screen — enigo 0.6.1's own absolute move has
 /// no `VIRTUALDESK` and reaches the primary display only.
 #[cfg(target_os = "windows")]
-fn move_px_now(_enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
+fn move_px_now<E: Mouse>(_enigo: &mut E, x: i32, y: i32) -> Result<()> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
@@ -1005,7 +1501,7 @@ fn move_px_now(_enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn move_px_now(enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
+fn move_px_now<E: Mouse>(enigo: &mut E, x: i32, y: i32) -> Result<()> {
     enigo
         .move_mouse(x, y, Coordinate::Abs)
         .map_err(|e| anyhow!("move_mouse: {e}"))
@@ -1512,5 +2008,33 @@ mod tests {
         let mut r = Recorder::default();
         dispatch(&mut r, InputMsg::MousePress { btn: Button::Right }).unwrap();
         assert_eq!(r.calls, ["button Right Press"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vd_x11_key_to_keysym_covers_all_hid_keys_and_unicode() {
+        assert_eq!(vd_x11::key_to_keysym(Key::Unicode('a')), Some(b'a' as u32));
+        assert_eq!(vd_x11::key_to_keysym(Key::Unicode('Z')), Some(b'Z' as u32));
+        assert_eq!(
+            vd_x11::key_to_keysym(Key::Unicode('中')),
+            Some(0x0100_0000 | ('中' as u32))
+        );
+        assert_eq!(vd_x11::key_to_keysym(Key::Return), Some(0xff0d));
+        assert_eq!(vd_x11::key_to_keysym(Key::Control), Some(0xffe3));
+        assert_eq!(vd_x11::key_to_keysym(Key::Meta), Some(0xffeb));
+        assert_eq!(vd_x11::key_to_keysym(Key::F12), Some(0xffc9));
+        // Every non-dropped HID usage must resolve to a valid keysym.
+        for code in (0x04..=0x31)
+            .chain(0x33..=0x52)
+            .chain(0x53..=0x65)
+            .chain(0xe0..=0xe7)
+        {
+            if let Some(key) = hid_to_key(code) {
+                assert!(
+                    vd_x11::key_to_keysym(key).is_some(),
+                    "HID 0x{code:02x} -> {key:?} has no X11 keysym mapping"
+                );
+            }
+        }
     }
 }

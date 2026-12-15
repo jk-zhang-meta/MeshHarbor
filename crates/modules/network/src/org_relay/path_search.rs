@@ -7,7 +7,7 @@
 //! backbone policy, and approved edges. Search alone grants no authority.
 
 use super::ProbeVerdict;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::peer_relay_limits::MAX_SESSIONS_PER_RELAY;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};

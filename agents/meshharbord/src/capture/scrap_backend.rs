@@ -46,6 +46,159 @@ const INIT_RETRY_BACKOFF: Duration = Duration::from_millis(120);
 type CaptureReply = Result<Option<Frame>>;
 type CaptureCmd = oneshot::Sender<CaptureReply>;
 
+enum WorkerCapturer {
+    Scrap(Capturer),
+    #[cfg(target_os = "linux")]
+    VdX11(vd_x11::VdX11Capturer),
+}
+
+#[cfg(target_os = "linux")]
+mod vd_x11 {
+    use anyhow::{Result, anyhow};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Window};
+    use x11rb::rust_connection::RustConnection;
+
+    /// Pure-Rust X11 capture for the daemon's own virtual desktop. Connects
+    /// explicitly via [`crate::virtual_desktop::connect_x11_target`] (display
+    /// + private Xauthority cookie over Unix socket) without reading or
+    /// mutating process-wide `DISPLAY` / `XAUTHORITY` environment variables.
+    pub(super) struct VdX11Capturer {
+        conn: RustConnection,
+        root: Window,
+        width: u32,
+        height: u32,
+    }
+
+    impl VdX11Capturer {
+        pub(super) fn open(target: &crate::virtual_desktop::VdTarget) -> Result<Self> {
+            let (conn, screen) = crate::virtual_desktop::connect_x11_target(
+                &target.display,
+                target.xauthority.as_deref(),
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "connecting to virtual desktop X11 display {}",
+                    target.display
+                )
+            })?;
+            let setup_screen = conn
+                .setup()
+                .roots
+                .get(screen)
+                .ok_or_else(|| anyhow!("virtual desktop X11 screen {screen} missing"))?;
+            let root = setup_screen.root;
+            let (width, height) = conn
+                .get_geometry(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|g| (u32::from(g.width), u32::from(g.height)))
+                .unwrap_or_else(|| {
+                    (
+                        u32::from(setup_screen.width_in_pixels),
+                        u32::from(setup_screen.height_in_pixels),
+                    )
+                });
+            if width == 0 || height == 0 {
+                return Err(anyhow!(
+                    "virtual desktop {} reported zero geometry",
+                    target.display
+                ));
+            }
+            Ok(Self {
+                conn,
+                root,
+                width,
+                height,
+            })
+        }
+
+        pub(super) fn width(&self) -> u32 {
+            self.width
+        }
+
+        pub(super) fn height(&self) -> u32 {
+            self.height
+        }
+
+        pub(super) fn grab_bgra(&mut self) -> Result<(Vec<u8>, u32)> {
+            let reply = self
+                .conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.root,
+                    0,
+                    0,
+                    self.width as u16,
+                    self.height as u16,
+                    !0u32,
+                )
+                .map_err(|e| anyhow!("x11 get_image request: {e}"))?
+                .reply()
+                .map_err(|e| anyhow!("x11 get_image reply: {e}"))?;
+            let expected = (self.width as usize)
+                .saturating_mul(self.height as usize)
+                .saturating_mul(4);
+            if reply.data.len() < expected {
+                return Err(anyhow!(
+                    "x11 get_image short buffer: got {} bytes, expected at least {}",
+                    reply.data.len(),
+                    expected
+                ));
+            }
+            let stride = ((reply.data.len() as u32) / self.height.max(1))
+                .max(self.width.saturating_mul(4));
+            Ok((reply.data, stride))
+        }
+    }
+}
+
+fn open_scrap_primary() -> Result<(WorkerCapturer, u32, u32, (i32, i32))> {
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        let display = match Display::primary() {
+            Ok(d) => d,
+            Err(e) => return Err(anyhow!("no primary display: {e}")),
+        };
+        // FR-85 P1d — read before the capturer consumes the
+        // display: where the pointer's screen coordinates land.
+        let origin = display_origin(&display);
+        match Capturer::new(display) {
+            // Dims come from the CAPTURER, never the Display.
+            //
+            // On macOS the stream is sized in PIXELS while
+            // `Display::width/height` report POINTS, so on a Retina
+            // panel they differ by 2x per axis. Reading them from the
+            // Display would describe every frame with half its true
+            // size — and describing a frame with the wrong height is
+            // precisely the mismatch that sheared macOS capture
+            // before (see `frame_stride`). Elsewhere (DXGI, X11) the
+            // capturer reports the display's own size, so this is a
+            // no-op there.
+            Ok(cap) => {
+                let w = cap.width() as u32;
+                let h = cap.height() as u32;
+                return Ok((WorkerCapturer::Scrap(cap), w, h, origin));
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < INIT_MAX_ATTEMPTS =>
+            {
+                tracing::warn!(
+                    attempt,
+                    max = INIT_MAX_ATTEMPTS,
+                    %e,
+                    "scrap::Capturer::new permission denied (input desktop mid-transition) — backing off + retrying"
+                );
+                thread::sleep(INIT_RETRY_BACKOFF);
+                continue;
+            }
+            Err(e) => return Err(anyhow!("creating scrap::Capturer: {e}")),
+        }
+    }
+}
+
 /// Packed `(width << 32) | height` for [`ScrapCapture::set_output_cap`].
 /// `0` means "no cap — deliver native".
 fn pack_dims(w: u32, h: u32) -> u64 {
@@ -142,49 +295,20 @@ impl ScrapCapture {
                 // waking it is what brought the picture back.
                 #[cfg(target_os = "macos")]
                 let mut woke_at = display_awake.was_asleep().then(Instant::now);
-                let mut attempt: u32 = 0;
-                let init_outcome = loop {
-                    attempt += 1;
-                    let display = match Display::primary() {
-                        Ok(d) => d,
-                        Err(e) => break Err(anyhow!("no primary display: {e}")),
-                    };
-                    // FR-85 P1d — read before the capturer consumes the
-                    // display: where the pointer's screen coordinates land.
-                    let origin = display_origin(&display);
-                    match Capturer::new(display) {
-                        // Dims come from the CAPTURER, never the Display.
-                        //
-                        // On macOS the stream is sized in PIXELS while
-                        // `Display::width/height` report POINTS, so on a Retina
-                        // panel they differ by 2x per axis. Reading them from the
-                        // Display would describe every frame with half its true
-                        // size — and describing a frame with the wrong height is
-                        // precisely the mismatch that sheared macOS capture
-                        // before (see `frame_stride`). Elsewhere (DXGI, X11) the
-                        // capturer reports the display's own size, so this is a
-                        // no-op there.
-                        Ok(cap) => {
-                            let w = cap.width() as u32;
-                            let h = cap.height() as u32;
-                            break Ok((cap, w, h, origin));
-                        }
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::PermissionDenied
-                                && attempt < INIT_MAX_ATTEMPTS =>
-                        {
-                            tracing::warn!(
-                                attempt,
-                                max = INIT_MAX_ATTEMPTS,
-                                %e,
-                                "scrap::Capturer::new permission denied (input desktop mid-transition) — backing off + retrying"
-                            );
-                            thread::sleep(INIT_RETRY_BACKOFF);
-                            continue;
-                        }
-                        Err(e) => break Err(anyhow!("creating scrap::Capturer: {e}")),
-                    }
+                #[cfg(target_os = "linux")]
+                let init_outcome = if let Some(target) = crate::virtual_desktop::current_target() {
+                    vd_x11::VdX11Capturer::open(&target).map(|vd_cap| {
+                        let w = vd_cap.width();
+                        let h = vd_cap.height();
+                        (WorkerCapturer::VdX11(vd_cap), w, h, (0, 0))
+                    })
+                } else if crate::virtual_desktop::armed() {
+                    Err(anyhow!("virtual desktop is currently stopped"))
+                } else {
+                    open_scrap_primary()
                 };
+                #[cfg(not(target_os = "linux"))]
+                let init_outcome = open_scrap_primary();
                 #[allow(unused_mut)]
                 let (mut cap, mut w, mut h, origin) = match init_outcome {
                     Ok(v) => {
@@ -247,11 +371,28 @@ impl ScrapCapture {
                             && reopen_tried.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
                         {
                             reopen_tried = Some(Instant::now());
-                            match Display::primary().and_then(Capturer::new) {
-                                Ok(c) => {
+                            let reopened: Result<(WorkerCapturer, u32, u32)> =
+                                if let Some(target) = crate::virtual_desktop::current_target() {
+                                    vd_x11::VdX11Capturer::open(&target).map(|c| {
+                                        let cw = c.width();
+                                        let ch = c.height();
+                                        (WorkerCapturer::VdX11(c), cw, ch)
+                                    })
+                                } else {
+                                    Display::primary()
+                                        .and_then(Capturer::new)
+                                        .map(|c| {
+                                            let cw = c.width() as u32;
+                                            let ch = c.height() as u32;
+                                            (WorkerCapturer::Scrap(c), cw, ch)
+                                        })
+                                        .map_err(|e| anyhow!("{e}"))
+                                };
+                            match reopened {
+                                Ok((c, cw, ch)) => {
                                     let (was_w, was_h) = (w, h);
-                                    w = c.width() as u32;
-                                    h = c.height() as u32;
+                                    w = cw;
+                                    h = ch;
                                     native_w = w;
                                     native_h = h;
                                     cap = c;
@@ -326,7 +467,7 @@ impl ScrapCapture {
                                         native_w = pw.max(1);
                                         native_h = ph.max(1);
                                     }
-                                    cap = c;
+                                    cap = WorkerCapturer::Scrap(c);
                                     applied = want;
                                     tracing::info!(
                                         width = w,
@@ -388,8 +529,25 @@ impl ScrapCapture {
                         }
                     }
                     #[allow(unused_mut)]
-                    let mut reply =
-                        capture_one_blocking(&mut cap, w, h, (native_w, native_h), start, downscale);
+                    let mut reply = match &mut cap {
+                        WorkerCapturer::Scrap(c) => capture_one_blocking(
+                            c,
+                            w,
+                            h,
+                            (native_w, native_h),
+                            start,
+                            downscale,
+                        ),
+                        #[cfg(target_os = "linux")]
+                        WorkerCapturer::VdX11(c) => capture_vd_x11(
+                            c,
+                            w,
+                            h,
+                            (native_w, native_h),
+                            start,
+                            downscale,
+                        ),
+                    };
                     #[cfg(target_os = "macos")]
                     if let (Some(since), Ok(Some(_))) = (woke_at, reply.as_ref()) {
                         tracing::info!(
@@ -506,6 +664,46 @@ fn native_source(native: (u32, u32), out: (u32, u32)) -> Option<(u32, u32)> {
 /// `cfg!(target_os = "macos")` at the one call site).
 fn gate_mark(asked_at: Instant, arrived_at: Instant, macos: bool) -> Instant {
     if macos { arrived_at } else { asked_at }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_vd_x11(
+    cap: &mut vd_x11::VdX11Capturer,
+    width: u32,
+    height: u32,
+    native: (u32, u32),
+    start: Instant,
+    downscale: DownscalePolicy,
+) -> CaptureReply {
+    let (raw, stride) = cap.grab_bgra()?;
+    let monotonic_us = start.elapsed().as_micros() as u64;
+    let pixel_count = u64::from(width) * u64::from(height);
+    let should_downscale = match downscale {
+        DownscalePolicy::Never => false,
+        DownscalePolicy::Always => width >= 2 && height >= 2,
+        DownscalePolicy::Auto => {
+            pixel_count >= DOWNSCALE_TRIGGER_PIXELS && width >= 2 && height >= 2
+        }
+    };
+    let (data, out_w, out_h, out_stride) = if should_downscale {
+        let (dst, dw, dh) = downscale_bgra_2x(&raw, width, height, stride);
+        (dst, dw, dh, dw * 4)
+    } else {
+        (raw, width, height, stride)
+    };
+    Ok(Some(Frame {
+        width: out_w,
+        height: out_h,
+        stride: out_stride,
+        pixel_format: PixelFormat::Bgra,
+        data,
+        monotonic_us,
+        monitor: 0,
+        damage: Damage::Unknown,
+        source: native_source(native, (out_w, out_h)),
+        move_rects: Vec::new(),
+        gpu_surface: None,
+    }))
 }
 
 fn capture_one_blocking(
@@ -661,6 +859,10 @@ impl ScreenCapture for ScrapCapture {
     }
 
     fn monitor_count(&self) -> u8 {
+        #[cfg(target_os = "linux")]
+        if crate::virtual_desktop::active() || crate::virtual_desktop::armed() {
+            return 1;
+        }
         Display::all()
             .map(|v| v.len().min(u8::MAX as usize) as u8)
             .unwrap_or(1)

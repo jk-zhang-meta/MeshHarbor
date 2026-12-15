@@ -285,7 +285,7 @@ mod parent {
         viewing_enabled, viewing_request,
     };
     use crate::indicator::{ConsentSender, PromptView};
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use std::collections::HashMap;
     use std::io::{BufRead, Write};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

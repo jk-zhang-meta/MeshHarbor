@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Short, monotonic, shared-session-only authority. The timer is independent of
 //! the signalling pump and belongs to the process which owns the actual peer.
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::{
     models::EndReason,
     signaling::{ClientMsg, ServerMsg, SharedSessionLease},

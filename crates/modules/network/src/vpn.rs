@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use dashmap::DashMap;
 use meshharbor_core::ApiError;
 use meshharbor_db::models::role::permissions;
@@ -770,7 +770,7 @@ pub async fn resolve_agent_client_region_code(
         agent,
         fallback_cc,
     );
-    let now_ms = bson::DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let fresh_phys_cc = physical_egress_is_fresh(
         agent.physical_seen_at.map(|dt| dt.timestamp_millis()),
         now_ms,
@@ -1422,7 +1422,6 @@ pub async fn resolve_member_vpn_admin(
         .await?;
     let tenant = state
         .tenants
-        .base
         .find_by_id(tenant_id)
         .await
         .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
@@ -1431,7 +1430,7 @@ pub async fn resolve_member_vpn_admin(
 }
 
 /// Look up `personal_access_owner_id` for an agent (preferring its live
-/// `OverlayNode`, falling back to the raw `agents` collection document).
+/// `OverlayNode`, falling back to the `agents` table).
 pub async fn lookup_agent_personal_owner(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1443,14 +1442,17 @@ pub async fn lookup_agent_personal_owner(
     {
         return n.personal_access_owner_id;
     }
-    state
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(doc! { "_id": agent_id, "tenant_id": tenant_id, "deleted_at": bson::Bson::Null })
-        .await
-        .ok()
-        .flatten()
-        .and_then(|d| d.get_object_id("personal_access_owner_id").ok())
+    sqlx::query_scalar::<_, Option<ObjectId>>(
+        "SELECT personal_access_owner_id FROM agents \
+         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(agent_id)
+    .bind(tenant_id)
+    .fetch_optional(state.core.db.pool())
+    .await
+    .ok()
+    .flatten()
+    .flatten()
 }
 
 /// Collect the set of temporary/invited agent IDs currently active in `tenant_id`.
@@ -1863,7 +1865,6 @@ async fn load_tenant_member_contexts(
 ) -> Result<Vec<TenantMemberVpnContext>, ApiError> {
     let tenant = state
         .tenants
-        .base
         .find_by_id(tenant_id)
         .await
         .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
@@ -2659,7 +2660,6 @@ pub async fn handle_usage_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::DateTime;
     use meshharbor_remote_control::models::{TemporaryMark, VpnNodeRole, VpnNodeSecretConfig};
 
     fn mk_vpn_node(
@@ -2670,7 +2670,7 @@ mod tests {
         region: Option<&str>,
         temporary: bool,
     ) -> OverlayNode {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         OverlayNode {
             supports_invite_deadlines: true,
             personal_access_owner_id: None,
@@ -2853,7 +2853,7 @@ mod tests {
             expires_at_ms: None,
             suspended: false,
             updated_by: owner,
-            updated_at: DateTime::now(),
+            updated_at: now_ms_truncated(),
         };
         let scoped_topo = build_topology_payload_pure(
             tid,
@@ -2944,7 +2944,7 @@ mod tests {
             expires_at_ms: None,
             suspended: false,
             updated_by: admin,
-            updated_at: DateTime::now(),
+            updated_at: now_ms_truncated(),
         };
 
         // Tenant policy pins BOTH hk_entry and cn_entry (ungranted!) on jp_exit,
@@ -2964,7 +2964,7 @@ mod tests {
                 fallback_to_auto: true,
                 revision: 2,
                 updated_by: admin,
-                updated_at: DateTime::now(),
+                updated_at: now_ms_truncated(),
             },
             VpnTransitPolicy {
                 id: Some(ObjectId::new()),
@@ -2979,7 +2979,7 @@ mod tests {
                 fallback_to_auto: true,
                 revision: 1,
                 updated_by: admin,
-                updated_at: DateTime::now(),
+                updated_at: now_ms_truncated(),
             },
             VpnTransitPolicy {
                 id: Some(ObjectId::new()),
@@ -2994,7 +2994,7 @@ mod tests {
                 fallback_to_auto: true,
                 revision: 1,
                 updated_by: admin,
-                updated_at: DateTime::now(),
+                updated_at: now_ms_truncated(),
             },
         ];
 
@@ -3062,7 +3062,7 @@ mod tests {
             expires_at_ms: None,
             suspended: false,
             updated_by: admin,
-            updated_at: DateTime::now(),
+            updated_at: now_ms_truncated(),
         };
         let topo_v1 = build_topology_payload_pure(
             tid,
@@ -3213,7 +3213,7 @@ mod tests {
             active_paths: vec![],
             live_caps: None,
             updated_by: owner,
-            updated_at: DateTime::now(),
+            updated_at: now_ms_truncated(),
         };
         assert!(should_reconcile_gateway_on_connect(&cfg, false));
         assert!(gateway_applied_rev_is_monotonic(2, 3));
@@ -3275,7 +3275,7 @@ mod tests {
             expires_at_ms: Some(mar_15_ms as i64 + 86_400_000),
             suspended: false,
             updated_by: admin_uid,
-            updated_at: DateTime::now(),
+            updated_at: now_ms_truncated(),
         };
 
         // 1. Before reset day (Mar 14): 600_000 remaining billed bytes -> 200_000 raw bytes on 3.0x IPLC node!
@@ -3434,7 +3434,7 @@ mod tests {
             expires_at_ms: None,
             suspended: false,
             updated_by: admin,
-            updated_at: DateTime::now(),
+            updated_at: now_ms_truncated(),
         };
 
         let topo = build_topology_payload_pure(
@@ -3758,7 +3758,7 @@ mod tests {
             ],
             fallback_to_auto: false,
             revision: 7,
-            updated_at: bson::DateTime::now(),
+            updated_at: now_ms_truncated(),
             updated_by: uid,
         };
 
@@ -3782,7 +3782,7 @@ mod tests {
             max_concurrent_flows: None,
             expires_at_ms: None,
             suspended: false,
-            updated_at: bson::DateTime::now(),
+            updated_at: now_ms_truncated(),
             updated_by: uid,
         };
 

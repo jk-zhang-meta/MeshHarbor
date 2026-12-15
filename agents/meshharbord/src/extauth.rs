@@ -14,7 +14,7 @@
 //! record, a build without the stack. Telling them apart would let whoever
 //! holds the connect code — which is dictated aloud — read the device's setup.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::ExtauthRefusal;
 use meshharbor_remote_control::permissions::Permissions;
 use meshharbor_remote_control::signaling::{ClientMsg, ExternalGrant};
@@ -929,7 +929,7 @@ mod imp {
         #[tokio::test]
         async fn the_outbound_choke_point_vouches_only_for_what_it_holds() {
             let (_dir, svc) = device(true, Some(&pw("right")));
-            let sid = bson::oid::ObjectId::parse_str(SESSION).unwrap();
+            let sid = meshharbor_id::ObjectId::parse_str(SESSION).unwrap();
             let mut ordinary = ClientMsg::SdpAnswer {
                 session_id: sid,
                 sdp: "v=0".into(),

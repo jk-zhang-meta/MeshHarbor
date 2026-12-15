@@ -53,7 +53,8 @@ pub enum MemoryProfile {
     /// Android VpnService.
     #[default]
     Android,
-    /// OpenWrt / embedded router (tight RAM & flash, 512 TCP / 256 UDP / 16 KiB bufs / 8192 Fake-IPs).
+    /// OpenWrt / embedded router (tight RAM, flash & FD budget: 256 TCP / 128 UDP per listener,
+    /// shared 320-flow cross-listener budget for 1024-FD headroom, 16 KiB bufs, 8192 Fake-IPs).
     Router,
     /// Desktop / server daemon (generous flow concurrency and buffers).
     Desktop,
@@ -64,7 +65,7 @@ impl MemoryProfile {
         match self {
             Self::IosExtension => 128,
             Self::Android => 512,
-            Self::Router => 512,
+            Self::Router => 256,
             Self::Desktop => 2048,
         }
     }
@@ -73,9 +74,41 @@ impl MemoryProfile {
         match self {
             Self::IosExtension => 64,
             Self::Android => 256,
-            Self::Router => 256,
+            Self::Router => 128,
             Self::Desktop => 1024,
         }
+    }
+
+    /// Process-wide shared proxy-flow admission cap for constrained routers so combined
+    /// MixedProxy + REDIRECT TCP + TPROXY UDP sockets (~2 FDs per flow) leave generous
+    /// headroom under a 1,024-FD ceiling for DNS, control-plane, and recovery scripts (P0-4).
+    pub fn shared_router_flow_limit(self) -> Option<usize> {
+        match self {
+            Self::Router => Some(Self::effective_router_flow_budget(320)),
+            _ => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn effective_router_flow_budget(default_cap: usize) -> usize {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };
+        if rc == 0 && rl.rlim_cur != libc::RLIM_INFINITY && rl.rlim_cur > 0 {
+            let soft = rl.rlim_cur as usize;
+            // Reserve 256 FDs (or 25% on tiny limits) for DNS, overlay, listeners, and recovery.
+            let reserve = (soft / 4).max(128).min(256);
+            let avail_for_flows = soft.saturating_sub(reserve) / 2;
+            return default_cap.min(avail_for_flows).max(32);
+        }
+        default_cap
+    }
+
+    #[cfg(not(unix))]
+    fn effective_router_flow_budget(default_cap: usize) -> usize {
+        default_cap
     }
 
     pub fn tcp_socket_buf_bytes(self) -> usize {
@@ -929,5 +962,329 @@ impl BufferPool {
 
     pub fn pooled_len(&self) -> usize {
         self.pool.lock().len()
+    }
+}
+
+// ─────────────────────── Lightweight Cancellation & Supervised UDP Flow Table ───────────────────────
+
+/// Zero-dependency cooperative cancellation token backed by `tokio::sync::watch`.
+#[derive(Clone)]
+pub(crate) struct CancelToken {
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl CancelToken {
+    pub(crate) fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self { tx }
+    }
+
+    pub(crate) fn cancel(&self) {
+        // Use `send_replace` rather than `send` so cancelling BEFORE a worker calls
+        // `cancelled()` (0 active receivers) still persists `true` unconditionally!
+        self.tx.send_replace(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                break;
+            }
+        }
+    }
+}
+
+/// Amortized bidirectional idle-timeout helper that pairs with a single stack-pinned
+/// `tokio::time::Sleep`, coalescing timer-wheel resets to `>= 1s` granularity (or
+/// `timeout / 4` for short test timeouts) so packet loops NEVER allocate a `Sleep` per packet.
+pub(crate) struct AmortizedIdleState {
+    timeout: Duration,
+    granularity: Duration,
+    last_active: std::time::Instant,
+    armed_deadline: std::time::Instant,
+}
+
+impl AmortizedIdleState {
+    pub(crate) fn new(timeout: Duration) -> (Self, tokio::time::Instant) {
+        let now = std::time::Instant::now();
+        let deadline = now + timeout;
+        let granularity = Duration::from_secs(1).min(timeout / 4);
+        (
+            Self {
+                timeout,
+                granularity,
+                last_active: now,
+                armed_deadline: deadline,
+            },
+            tokio::time::Instant::from_std(deadline),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn record_activity(&mut self, sleep: std::pin::Pin<&mut tokio::time::Sleep>) {
+        let now = std::time::Instant::now();
+        self.last_active = now;
+        let desired = now + self.timeout;
+        if desired.saturating_duration_since(self.armed_deadline) >= self.granularity {
+            sleep.reset(tokio::time::Instant::from_std(desired));
+            self.armed_deadline = desired;
+        }
+    }
+
+    /// Returns `true` when the flow has truly been idle for `timeout`; otherwise re-arms
+    /// `sleep` for the exact remaining tail and returns `false`.
+    #[inline]
+    pub(crate) fn check_expired(&mut self, sleep: std::pin::Pin<&mut tokio::time::Sleep>) -> bool {
+        let now = std::time::Instant::now();
+        let remaining = (self.last_active + self.timeout).saturating_duration_since(now);
+        if remaining.is_zero() {
+            return true;
+        }
+        let next_deadline = now + remaining;
+        sleep.reset(tokio::time::Instant::from_std(next_deadline));
+        self.armed_deadline = next_deadline;
+        false
+    }
+}
+
+pub(crate) struct SupervisedUdpEntry<Msg> {
+    pub(crate) generation: u64,
+    pub(crate) tx: tokio::sync::mpsc::Sender<Msg>,
+    pub(crate) cancel: CancelToken,
+}
+
+/// Drop guard held by a supervised UDP worker task. On any exit path (normal idle expiry,
+/// error, cancellation, or panic), returns `(key, generation, permit)` to the single-owner
+/// supervisor so the semaphore permit is released ONLY after generation-checked map cleanup.
+pub(crate) struct SupervisedUdpGuard<K: Eq + std::hash::Hash + Send + 'static> {
+    key: Option<K>,
+    generation: u64,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    done_tx: tokio::sync::mpsc::UnboundedSender<(K, u64, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+impl<K: Eq + std::hash::Hash + Send + 'static> Drop for SupervisedUdpGuard<K> {
+    fn drop(&mut self) {
+        if let (Some(key), Some(permit)) = (self.key.take(), self.permit.take()) {
+            let _ = self.done_tx.send((key, self.generation, permit));
+        }
+    }
+}
+
+/// Single-owner, generation-fenced, semaphore-bounded UDP flow supervisor table.
+///
+/// Invariants:
+/// - Acquires a flow permit BEFORE allocating/spawning any worker.
+/// - Every worker carries a `SupervisedUdpGuard` holding its `OwnedSemaphorePermit`;
+///   on exit it returns `(key, generation, permit)` over the completion channel.
+/// - Supervisor deletes `flows[key]` ONLY when `entry.generation == exited.generation`,
+///   preventing stale completions from deleting a replacement flow for the same key.
+/// - Because permits stay attached to in-flight completion messages until drained,
+///   both `flows.len()` and queued completion messages are strictly bounded by `flow_sem`.
+pub(crate) struct SupervisedUdpFlowTable<K: Eq + std::hash::Hash + Clone + Send + 'static, Msg> {
+    flows: std::collections::HashMap<K, SupervisedUdpEntry<Msg>>,
+    next_gen: u64,
+    flow_sem: Arc<tokio::sync::Semaphore>,
+    done_tx: tokio::sync::mpsc::UnboundedSender<(K, u64, tokio::sync::OwnedSemaphorePermit)>,
+    done_rx: tokio::sync::mpsc::UnboundedReceiver<(K, u64, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone + Send + 'static, Msg> SupervisedUdpFlowTable<K, Msg> {
+    pub(crate) fn new(flow_sem: Arc<tokio::sync::Semaphore>) -> Self {
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            flows: std::collections::HashMap::new(),
+            next_gen: 0,
+            flow_sem,
+            done_tx,
+            done_rx,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.flows.len()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+    }
+
+    pub(crate) fn drain_completed(&mut self) {
+        while let Ok((key, exited_gen, _permit)) = self.done_rx.try_recv() {
+            if self
+                .flows
+                .get(&key)
+                .is_some_and(|e| e.generation == exited_gen)
+            {
+                self.flows.remove(&key);
+            }
+            // `_permit` drops here, returning capacity to `flow_sem`.
+        }
+    }
+
+    /// Cancel-safe wait for at least one worker completion, then drain all queued completions.
+    pub(crate) async fn recv_completed(&mut self) {
+        if let Some((key, exited_gen, _permit)) = self.done_rx.recv().await {
+            if self
+                .flows
+                .get(&key)
+                .is_some_and(|e| e.generation == exited_gen)
+            {
+                self.flows.remove(&key);
+            }
+            self.drain_completed();
+        }
+    }
+
+    /// Look up a live flow sender for `key`. If an entry exists but its receiver is already
+    /// closed, removes and cancels it so the caller can spawn a replacement cleanly.
+    pub(crate) fn get_live(&mut self, key: &K) -> Option<&tokio::sync::mpsc::Sender<Msg>> {
+        self.drain_completed();
+        let live = self.flows.get(key).is_some_and(|e| !e.tx.is_closed());
+        if live {
+            self.flows.get(key).map(|e| &e.tx)
+        } else {
+            if let Some(dead) = self.flows.remove(key) {
+                dead.cancel.cancel();
+            }
+            None
+        }
+    }
+
+    /// Acquire a bounded flow permit BEFORE allocating channels or spawning a worker.
+    pub(crate) fn try_acquire_permit(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.drain_completed();
+        Arc::clone(&self.flow_sem).try_acquire_owned().ok()
+    }
+
+    /// Register a newly spawned flow with a strictly monotonic generation and return its
+    /// per-flow `CancelToken` + `SupervisedUdpGuard`.
+    pub(crate) fn register(
+        &mut self,
+        key: K,
+        tx: tokio::sync::mpsc::Sender<Msg>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> (u64, CancelToken, SupervisedUdpGuard<K>) {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let generation = self.next_gen;
+        let cancel = CancelToken::new();
+        if let Some(prev) = self.flows.insert(
+            key.clone(),
+            SupervisedUdpEntry {
+                generation,
+                tx,
+                cancel: cancel.clone(),
+            },
+        ) {
+            prev.cancel.cancel();
+        }
+        let guard = SupervisedUdpGuard {
+            key: Some(key),
+            generation,
+            permit: Some(permit),
+            done_tx: self.done_tx.clone(),
+        };
+        (generation, cancel, guard)
+    }
+
+    pub(crate) fn cancel_all(&mut self) {
+        for (_, entry) in self.flows.drain() {
+            entry.cancel.cancel();
+        }
+        self.drain_completed();
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone + Send + 'static, Msg> Drop
+    for SupervisedUdpFlowTable<K, Msg>
+{
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+#[cfg(test)]
+mod supervised_udp_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tproxy_udp_10k_tuples_bounded_and_generation_fenced_cleanup() {
+        let max_flows = 64usize;
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_flows));
+        let mut table: SupervisedUdpFlowTable<(u32, u16), Vec<u8>> =
+            SupervisedUdpFlowTable::new(Arc::clone(&sem));
+
+        // 1. Blast 10,000 distinct UDP 4-tuples with immediate worker exits:
+        //    table length MUST stay <= max_flows (zero OOM leak!) and drain back to 0!
+        let mut live_guards = Vec::new();
+        for i in 0u32..10_000 {
+            let key = (i, (i % 65535) as u16);
+            if let Some(permit) = table.try_acquire_permit() {
+                let (tx, _rx) = tokio::sync::mpsc::channel(4);
+                let (_gen, _cancel, guard) = table.register(key, tx, permit);
+                assert!(
+                    table.len() <= max_flows,
+                    "flow table exceeded cap: {} > {}",
+                    table.len(),
+                    max_flows
+                );
+                live_guards.push(guard);
+            }
+            // Periodically retire half of active flows to exercise churn across all 10k tuples.
+            if live_guards.len() >= max_flows {
+                live_guards.drain(..max_flows / 2);
+                table.drain_completed();
+                assert!(table.len() <= max_flows);
+            }
+        }
+        live_guards.clear();
+        table.drain_completed();
+        assert_eq!(table.len(), 0, "all 10k UDP flows must drain cleanly to 0");
+        assert_eq!(
+            sem.available_permits(),
+            max_flows,
+            "all semaphore permits must be returned after cleanup"
+        );
+
+        // 2. Generation race: gen=1 exits AFTER gen=2 replaces the exact same tuple.
+        //    Completing gen=1 MUST NOT delete gen=2!
+        let tuple = (0x0A00_0001u32, 5353u16);
+        let p1 = table.try_acquire_permit().unwrap();
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(4);
+        let (gen1, cancel1, guard1) = table.register(tuple, tx1, p1);
+
+        let p2 = table.try_acquire_permit().unwrap();
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+        let (gen2, cancel2, guard2) = table.register(tuple, tx2, p2);
+        assert!(gen2 > gen1);
+        assert!(cancel1.is_cancelled(), "superseded gen=1 must be cancelled");
+        assert!(!cancel2.is_cancelled(), "replacement gen=2 must stay alive");
+
+        // Drop stale gen=1 guard and drain completions -> gen=2 MUST survive!
+        drop(guard1);
+        table.drain_completed();
+        assert_eq!(table.len(), 1, "stale gen=1 exit must NOT remove gen=2");
+        let live_tx = table
+            .get_live(&tuple)
+            .expect("gen=2 flow must still be live");
+        live_tx.try_send(b"hello-gen2".to_vec()).unwrap();
+        assert_eq!(rx2.recv().await.unwrap(), b"hello-gen2");
+
+        // Now drop gen=2 guard -> table cleans up to 0 and all permits return!
+        drop(guard2);
+        table.drain_completed();
+        assert_eq!(table.len(), 0);
+        assert_eq!(sem.available_permits(), max_flows);
     }
 }

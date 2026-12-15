@@ -23,13 +23,16 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use meshharbor_db::models::{Tenant, User};
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
     Agent, AgentStatus, DeviceListFacets, FacetBucket, InviteWindow, NetworkZone, NodeRef, OsKind,
     OverlayNode, TunnelClient, VpnNodeRole,
 };
+use meshharbor_services::dao::base::{DaoError, map_pg_err};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 
@@ -392,11 +395,13 @@ pub async fn list_devices(
         Vec<OverlayNode>,
         HashMap<ObjectId, InviteWindow>,
     ) = if cross_tenant {
-        let active_tenants = state
-            .tenants
-            .base
-            .find_many(doc! { "deleted_at": null, "is_archived": { "$ne": true } }, None)
-            .await?;
+        let active_tenant_ids: Vec<ObjectId> = sqlx::query_scalar(
+            "SELECT id FROM tenants WHERE deleted_at IS NULL AND NOT is_archived",
+        )
+        .fetch_all(state.core.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let active_tenants = state.tenants.find_by_ids(&active_tenant_ids).await?;
         for t in active_tenants {
             if let Some(id) = t.id {
                 if let Some(domain) = t.settings.magic_dns_domain.clone() {
@@ -423,9 +428,11 @@ pub async fn list_devices(
             Vec::new()
         } else {
             meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db)
-                .base
-                .find_many(doc! { "tenant_id": { "$in": &active_tids } }, None)
+                .list_all()
                 .await?
+                .into_iter()
+                .filter(|n| tenants_by_id.contains_key(&n.tenant_id))
+                .collect()
         };
         let mut net_id_by_tenant: HashMap<ObjectId, ObjectId> = HashMap::new();
         for net in overlay_nets {
@@ -441,26 +448,25 @@ pub async fn list_devices(
                 let clients = if kind_filter.as_deref() == Some("agent") {
                     Vec::new()
                 } else {
-                    network
-                        .tunnel_clients
-                        .base
-                        .find_many(
-                            doc! { "tenant_id": { "$in": &active_tids }, "deleted_at": null },
-                            None,
-                        )
-                        .await?
+                    list_active_tunnel_clients_for_tenants(&state.core.db, &active_tids).await?
                 };
-                let nodes: Vec<OverlayNode> = network
+                let node_ids: Vec<ObjectId> = sqlx::query_scalar(
+                    "SELECT id FROM overlay_nodes \
+                     WHERE tenant_id = ANY($1) AND deleted_at IS NULL \
+                     ORDER BY created_at ASC",
+                )
+                .bind(&active_tids)
+                .fetch_all(state.core.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+                let mut nodes: Vec<OverlayNode> = network
                     .overlay_nodes
-                    .base
-                    .find_many(
-                        doc! { "tenant_id": { "$in": &active_tids }, "deleted_at": null },
-                        Some(doc! { "created_at": 1 }),
-                    )
+                    .find_by_ids(&node_ids)
                     .await?
                     .into_iter()
                     .filter(|n| net_id_by_tenant.get(&n.tenant_id) == Some(&n.network_id))
                     .collect();
+                nodes.sort_by_key(|n| n.created_at);
                 (clients, nodes)
             }
             _ => (Vec::new(), Vec::new()),
@@ -471,7 +477,7 @@ pub async fn list_devices(
         let invites = invite_windows_batch(fleet, &active_tids).await;
         (agents, clients, nodes, invites)
     } else {
-        if let Ok(tenant) = state.tenants.base.find_by_id(tid).await {
+        if let Ok(tenant) = state.tenants.find_by_id(tid).await {
             if let Some(domain) = tenant.settings.magic_dns_domain.clone() {
                 dns_domain_by_tenant.insert(tid, domain);
             }
@@ -550,7 +556,6 @@ pub async fn list_devices(
     } else {
         state
             .users
-            .base
             .find_by_ids(&owner_ids)
             .await
             .unwrap_or_default()
@@ -620,6 +625,59 @@ pub async fn list_devices(
         "owners": owners,
         "facets": facets,
     })))
+}
+
+#[cfg(feature = "network")]
+async fn list_active_tunnel_clients_for_tenants(
+    db: &meshharbor_db::Database,
+    tenant_ids: &[ObjectId],
+) -> Result<Vec<TunnelClient>, ApiError> {
+    if tenant_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, tenant_id, owner_user_id, name, display_name, tags, \
+                name_admin_set, machine_id, os, client_version, status, \
+                last_seen_at, created_at, updated_at, deleted_at, token_gen \
+         FROM tunnel_clients \
+         WHERE tenant_id = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(tenant_ids)
+    .fetch_all(db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let os_raw: String = row.try_get("os").map_err(map_pg_err)?;
+        let os: OsKind =
+            serde_json::from_value(serde_json::Value::String(os_raw)).map_err(DaoError::Json)?;
+        let status_raw: String = row.try_get("status").map_err(map_pg_err)?;
+        let status: AgentStatus = serde_json::from_value(serde_json::Value::String(status_raw))
+            .map_err(DaoError::Json)?;
+        let token_gen_i64: i64 = row.try_get("token_gen").map_err(map_pg_err)?;
+        out.push(TunnelClient {
+            id: Some(row.try_get("id").map_err(map_pg_err)?),
+            tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+            owner_user_id: row.try_get("owner_user_id").map_err(map_pg_err)?,
+            name: row.try_get("name").map_err(map_pg_err)?,
+            display_name: row.try_get("display_name").map_err(map_pg_err)?,
+            tags: row.try_get("tags").map_err(map_pg_err)?,
+            name_admin_set: row.try_get("name_admin_set").map_err(map_pg_err)?,
+            machine_id: row.try_get("machine_id").map_err(map_pg_err)?,
+            os,
+            client_version: row.try_get("client_version").map_err(map_pg_err)?,
+            status,
+            last_seen_at: row.try_get::<DateTime<Utc>, _>("last_seen_at").map_err(map_pg_err)?,
+            created_at: row.try_get::<DateTime<Utc>, _>("created_at").map_err(map_pg_err)?,
+            updated_at: row.try_get::<DateTime<Utc>, _>("updated_at").map_err(map_pg_err)?,
+            deleted_at: row
+                .try_get::<Option<DateTime<Utc>>, _>("deleted_at")
+                .map_err(map_pg_err)?,
+            token_gen: u32::try_from(token_gen_i64).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(out)
 }
 
 async fn invite_windows_batch(
@@ -1299,7 +1357,7 @@ pub(crate) fn agent_row(
         a.physical_public_ip.as_deref(),
         a.physical_seen_at.map(|dt| dt.timestamp_millis()),
         resolved_ip,
-        bson::DateTime::now().timestamp_millis(),
+        now_ms_truncated().timestamp_millis(),
     );
     let pinned_zone_id = a.pinned_zone_id.clone();
     let (zone_res, zone_source) = meshharbor_mod_fleet::socket::resolve_agent_zone_with_source(
@@ -1320,9 +1378,7 @@ pub(crate) fn agent_row(
         .and_then(|s| s.parse::<std::net::IpAddr>().ok())
         .and_then(meshharbor_core::user_analytics::canonical_public_ip)
         .map(|ip| ip.to_string());
-    let physical_seen_at = a
-        .physical_seen_at
-        .and_then(|dt| dt.try_to_rfc3339_string().ok());
+    let physical_seen_at = a.physical_seen_at.map(|dt| dt.to_rfc3339_utc());
     let default_route_vpn = a.capabilities.default_route_vpn;
     let vpn_role = vpn_role_str(node.map(|n| n.vpn_role));
     let is_relay = a.peer_relay_policy.serve;
@@ -1346,8 +1402,8 @@ pub(crate) fn agent_row(
         status: a.status,
         presence,
         is_online,
-        last_seen_at: a.last_seen_at.try_to_rfc3339_string().unwrap_or_default(),
-        created_at: a.created_at.try_to_rfc3339_string().unwrap_or_default(),
+        last_seen_at: a.last_seen_at.to_rfc3339_utc(),
+        created_at: a.created_at.to_rfc3339_utc(),
         overlay_ip,
         overlay_node_id,
         magic_dns_name,
@@ -1399,7 +1455,7 @@ pub(crate) fn client_row(
             zones,
             &meshharbor_remote_control::models::DeviceZoneInputs {
                 egress_country: loc.country_code.as_deref(),
-                now_ms: bson::DateTime::now().timestamp_millis(),
+                now_ms: now_ms_truncated().timestamp_millis(),
                 ..Default::default()
             },
         );
@@ -1434,8 +1490,8 @@ pub(crate) fn client_row(
             AgentPresence::Offline
         },
         is_online: online,
-        last_seen_at: c.last_seen_at.try_to_rfc3339_string().unwrap_or_default(),
-        created_at: c.created_at.try_to_rfc3339_string().unwrap_or_default(),
+        last_seen_at: c.last_seen_at.to_rfc3339_utc(),
+        created_at: c.created_at.to_rfc3339_utc(),
         overlay_ip,
         overlay_node_id,
         magic_dns_name,

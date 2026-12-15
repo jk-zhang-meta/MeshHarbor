@@ -55,6 +55,7 @@ pub mod capabilities;
 pub mod client_ip;
 pub mod cluster;
 pub mod composition;
+pub mod control_cache;
 pub mod cookies;
 pub mod error;
 pub mod extractors;
@@ -81,6 +82,7 @@ pub use agent_socket::{
     AgentSocketRegistry,
 };
 pub use capabilities::{Capabilities, TenantCtx};
+pub use control_cache::{ControlCache, RevocationEvent, SingleFlightCache};
 pub use error::ApiError;
 pub use hooks::{
     FleetLifecycle, HookRegistry, Hooks, ReleasedLease, RenamePropagation, TenantLifecycle,

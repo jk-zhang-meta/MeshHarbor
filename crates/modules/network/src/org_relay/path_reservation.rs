@@ -6,7 +6,7 @@
 //! for production admission until ordinary mints, trials and N-hop mints all
 //! use the same owner, and distributed ownership and relay expiry are resolved.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::peer_relay_limits as limits;
 use std::{
     collections::{HashMap, HashSet},

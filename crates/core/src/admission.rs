@@ -1,27 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Optional deployment-wide account admission. Tenant roles cannot approve users.
 use crate::{ApiError, Core};
-use bson::oid::ObjectId;
-use dashmap::DashMap;
+use chrono::Utc;
 use meshharbor_config::AccountApprovalSettings;
 use meshharbor_db::models::{AccountApprovalState, User};
+use meshharbor_id::ObjectId;
 use meshharbor_services::auth::Claims;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, OnceLock};
-use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone, Copy)]
-struct CachedUserAdmission {
-    state: AccountApprovalState,
-    deleted: bool,
-    revision: u32,
-}
-
-static USER_ADMISSION_HOT_CACHE: LazyLock<DashMap<ObjectId, (Instant, u64, CachedUserAdmission)>> =
-    LazyLock::new(DashMap::new);
-static USER_ADMISSION_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
-
-const MAX_USER_ADMISSION_CACHE_ENTRIES: usize = 4096;
+use meshharbor_services::dao::base::DaoError;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 fn hot_cache_ttl_from(environment: &str, override_ms: Option<u64>) -> Duration {
     let ms = override_ms.unwrap_or_else(|| {
@@ -91,43 +78,15 @@ pub fn watchdog_stagger(agent_id: ObjectId, interval: Duration) -> Duration {
 }
 
 /// Evict one user's cached admission facts after an account approval review
-/// (and advance the invalidation generation so an in-flight read started
-/// before the review cannot backfill stale facts).
-pub fn invalidate_user_admission(user_id: ObjectId) {
-    USER_ADMISSION_CACHE_GEN.fetch_add(1, Ordering::Release);
-    USER_ADMISSION_HOT_CACHE.remove(&user_id);
+/// (and advance the per-key invalidation epoch so an in-flight read started
+/// before the review cannot backfill or return stale facts).
+pub fn invalidate_user_admission(core: &Core, user_id: ObjectId) {
+    core.control_cache.invalidate_user(user_id);
 }
 
-fn lookup_user_admission_if_current(id: ObjectId, ttl: Duration) -> Option<CachedUserAdmission> {
-    if ttl.is_zero() {
-        return None;
-    }
-    let current_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
-    USER_ADMISSION_HOT_CACHE
-        .get(&id)
-        .filter(|e| e.value().0.elapsed() < ttl && e.value().1 == current_gen)
-        .map(|e| e.value().2)
-}
-
-fn store_user_admission_if_current(
-    id: ObjectId,
-    captured_gen: u64,
-    ttl: Duration,
-    entry: CachedUserAdmission,
-) -> bool {
-    if ttl.is_zero() || USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire) != captured_gen {
-        return false;
-    }
-    if USER_ADMISSION_HOT_CACHE.len() > MAX_USER_ADMISSION_CACHE_ENTRIES {
-        let current_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
-        USER_ADMISSION_HOT_CACHE.retain(|_, (at, g, _)| at.elapsed() < ttl && *g == current_gen);
-    }
-    USER_ADMISSION_HOT_CACHE.insert(id, (Instant::now(), captured_gen, entry));
-    if USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire) != captured_gen {
-        USER_ADMISSION_HOT_CACHE.remove(&id);
-        return false;
-    }
-    true
+/// Forwarder alias for explicit cache invalidation call sites.
+pub fn invalidate_user_admission_cache(core: &Core, user_id: ObjectId) {
+    core.control_cache.invalidate_user(user_id);
 }
 
 pub fn owner_id(policy: &AccountApprovalSettings) -> Result<Option<ObjectId>, ApiError> {
@@ -290,19 +249,19 @@ pub fn same_trusted_frontend_prefix(stored: &str, configured: &str) -> bool {
 pub async fn authorize_claims(core: &Core, claims: &Claims) -> Result<(), ApiError> {
     let id = ObjectId::parse_str(&claims.sub)
         .map_err(|_| ApiError::Unauthorized("Invalid user ID".into()))?;
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let user = match core.users.base.find_by_id(id).await {
-            Ok(u) => u,
-            Err(meshharbor_services::dao::base::DaoError::NotFound) => {
-                return Err(ApiError::Unauthorized("Account unavailable".into()));
-            }
-            Err(meshharbor_services::dao::base::DaoError::Mongo(_)) => {
-                return Err(ApiError::ServiceUnavailable("Account lookup failed".into()));
-            }
-            Err(other) => return Err(other.into()),
-        };
-        require_user(core, &user, Some(claims.approval_revision))?;
+    tokio::time::timeout(Duration::from_secs(3), async {
         if let Some(ref sid_raw) = claims.native_sid {
+            let user = match core.users.find_by_id(id).await {
+                Ok(u) => u,
+                Err(DaoError::NotFound) => {
+                    return Err(ApiError::Unauthorized("Account unavailable".into()));
+                }
+                Err(DaoError::Sqlx(_)) => {
+                    return Err(ApiError::ServiceUnavailable("Account lookup failed".into()));
+                }
+                Err(other) => return Err(other.into()),
+            };
+            require_user(core, &user, Some(claims.approval_revision))?;
             if !has_verified_account_email(&user) {
                 return Err(ApiError::Unauthorized(
                     "Verified account email required".into(),
@@ -315,13 +274,19 @@ pub async fn authorize_claims(core: &Core, claims: &Claims) -> Result<(), ApiErr
             };
             let sid = ObjectId::parse_str(sid_raw)
                 .map_err(|_| ApiError::Unauthorized("Invalid native session".into()))?;
-            let row = meshharbor_services::dao::native_session::find_session(&core.db, sid)
-                .await
-                .map_err(|_| ApiError::ServiceUnavailable("Session lookup failed".into()))?
+            let row = core
+                .control_cache
+                .native_session
+                .get_or_load(&sid, || async {
+                    meshharbor_services::dao::native_session::find_session(&core.db, sid)
+                        .await
+                        .map_err(|_| ApiError::ServiceUnavailable("Session lookup failed".into()))
+                })
+                .await?
                 .ok_or_else(|| ApiError::Unauthorized("Native session revoked".into()))?;
             if row.user_id != id
                 || row.revoked_at.is_some()
-                || row.expires_at <= bson::DateTime::now()
+                || row.expires_at <= Utc::now()
                 || row.security_revision != sec_rev
                 || row.approval_revision != user.account_approval.revision
                 || !same_trusted_frontend_prefix(
@@ -331,8 +296,33 @@ pub async fn authorize_claims(core: &Core, claims: &Claims) -> Result<(), ApiErr
             {
                 return Err(ApiError::Unauthorized("Native session revoked".into()));
             }
+            return Ok(());
         }
-        Ok(())
+
+        let facts = core
+            .control_cache
+            .user_admission
+            .get_or_load(&id, || async {
+                match core.users.find_admission_facts(id).await {
+                    Ok(facts) => Ok(facts),
+                    Err(DaoError::NotFound) => {
+                        Err(ApiError::Unauthorized("Account unavailable".into()))
+                    }
+                    Err(DaoError::Sqlx(_)) => {
+                        Err(ApiError::ServiceUnavailable("Account lookup failed".into()))
+                    }
+                    Err(other) => Err(other.into()),
+                }
+            })
+            .await?;
+        require_user_facts(
+            core,
+            facts.id,
+            facts.account_approval.state,
+            facts.deleted_at.is_some(),
+            facts.account_approval.revision,
+            Some(claims.approval_revision),
+        )
     })
     .await
     .map_err(|_| ApiError::ServiceUnavailable("Account lookup timed out".into()))?
@@ -340,8 +330,9 @@ pub async fn authorize_claims(core: &Core, claims: &Claims) -> Result<(), ApiErr
 
 /// Live account gate for delegated credentials. No tenant-wide assumption:
 /// devices are governed by their current owner, enrollment by its issuer.
-/// Always performs a fresh projected Mongo read (zero cache) so initial
-/// HTTP/WS upgrades remain strictly fail-closed with 0 ms staleness.
+/// Backed by the instance-owned, per-key epoch-fenced [`crate::ControlCache`],
+/// which discards and retries any in-flight read raced by an invalidation and
+/// never caches errors or `NotFound`.
 pub async fn authorize_user_id(
     core: &Core,
     id: ObjectId,
@@ -352,7 +343,9 @@ pub async fn authorize_user_id(
     }
     let facts = tokio::time::timeout(
         Duration::from_secs(3),
-        core.users.find_admission_facts(id),
+        core.control_cache
+            .user_admission
+            .get_or_load(&id, || async { core.users.find_admission_facts(id).await }),
     )
     .await
     .map_err(|_| ApiError::ServiceUnavailable("Account admission lookup timed out".into()))??;
@@ -368,45 +361,17 @@ pub async fn authorize_user_id(
 
 /// Periodic live-socket watchdog variant of [`authorize_user_id`].
 ///
-/// Shares a short-TTL (`3 s` in `production`, `0 ms` in tests/non-prod)
-/// projected cache across all sockets owned by the same user so a 25+ device
-/// fleet owned by one user collapses N identical `users` reads down to 1 every
-/// 3 s while preserving same-pod instant invalidation via
-/// [`invalidate_user_admission`] and <= 3 s cross-pod freshness. Never caches
-/// errors or `NotFound`.
+/// Shares the instance-owned, single-flight, epoch-fenced `user_admission`
+/// cache on [`Core::control_cache`] across all sockets owned by the same user,
+/// preserving immediate invalidation via [`invalidate_user_admission`] and
+/// preventing stale reads from being cached or returned when racing an
+/// invalidation. Never caches errors or `NotFound`.
 pub async fn authorize_user_id_watchdog(
     core: &Core,
     id: ObjectId,
     revision: Option<u32>,
 ) -> Result<(), ApiError> {
-    if !core.settings.auth.account_approval.enabled {
-        return Ok(());
-    }
-    let ttl = hot_cache_ttl(&core.settings.app.environment);
-    if let Some(hit) = lookup_user_admission_if_current(id, ttl) {
-        return require_user_facts(core, id, hit.state, hit.deleted, hit.revision, revision);
-    }
-    let captured_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
-    let facts = tokio::time::timeout(
-        Duration::from_secs(3),
-        core.users.find_admission_facts(id),
-    )
-    .await
-    .map_err(|_| ApiError::ServiceUnavailable("Account admission lookup timed out".into()))??;
-    let entry = CachedUserAdmission {
-        state: facts.account_approval.state,
-        deleted: facts.deleted_at.is_some(),
-        revision: facts.account_approval.revision,
-    };
-    store_user_admission_if_current(id, captured_gen, ttl, entry);
-    require_user_facts(
-        core,
-        facts.id,
-        entry.state,
-        entry.deleted,
-        entry.revision,
-        revision,
-    )
+    authorize_user_id(core, id, revision).await
 }
 
 /// Classify a periodic live-socket admission probe outcome.
@@ -597,36 +562,73 @@ mod tests {
         assert!(prod_stagger < Duration::from_secs(15));
     }
 
-    #[test]
-    fn invalidate_user_admission_removes_entry_and_blocks_stale_fill() {
+    #[tokio::test]
+    async fn control_cache_user_admission_invalidates_and_never_returns_stale_load() {
+        use crate::control_cache::ControlCache;
+        use meshharbor_db::models::AccountApproval;
+        use meshharbor_services::dao::user::UserAdmissionFacts;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(ControlCache::new());
         let id = ObjectId::new();
-        let captured_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
-        let entry = CachedUserAdmission {
-            state: AccountApprovalState::Approved,
-            deleted: false,
-            revision: 1,
-        };
-        assert!(store_user_admission_if_current(
-            id,
-            captured_gen,
-            Duration::from_secs(3),
-            entry,
-        ));
-        assert!(USER_ADMISSION_HOT_CACHE.contains_key(&id));
-        invalidate_user_admission(id);
-        assert!(!USER_ADMISSION_HOT_CACHE.contains_key(&id));
-        // A read that started before invalidation must NOT backfill stale facts.
-        assert!(!store_user_admission_if_current(
-            id,
-            captured_gen,
-            Duration::from_secs(3),
-            entry,
-        ));
-        assert!(!USER_ADMISSION_HOT_CACHE.contains_key(&id));
-        // Even if a racing fill inserts a stale generation between invalidation
-        // and its post-insert cleanup, readers MUST reject the stale generation.
-        USER_ADMISSION_HOT_CACHE.insert(id, (Instant::now(), captured_gen, entry));
-        assert!(lookup_user_admission_if_current(id, Duration::from_secs(3)).is_none());
-        USER_ADMISSION_HOT_CACHE.remove(&id);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c = Arc::clone(&cache);
+        let e = Arc::clone(&entered);
+        let r = Arc::clone(&release);
+        let n = Arc::clone(&calls);
+        let handle = tokio::spawn(async move {
+            c.user_admission
+                .get_or_load(&id, || {
+                    let e = Arc::clone(&e);
+                    let r = Arc::clone(&r);
+                    let attempt = n.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt == 0 {
+                            e.notify_one();
+                            r.notified().await;
+                            Ok::<_, ApiError>(UserAdmissionFacts {
+                                id,
+                                account_approval: AccountApproval {
+                                    state: AccountApprovalState::Approved,
+                                    reviewed_by: None,
+                                    reviewed_at: None,
+                                    revision: 1,
+                                },
+                                deleted_at: None,
+                            })
+                        } else {
+                            Ok::<_, ApiError>(UserAdmissionFacts {
+                                id,
+                                account_approval: AccountApproval {
+                                    state: AccountApprovalState::Suspended,
+                                    reviewed_by: None,
+                                    reviewed_at: None,
+                                    revision: 2,
+                                },
+                                deleted_at: None,
+                            })
+                        }
+                    }
+                })
+                .await
+        });
+
+        entered.notified().await;
+        cache.invalidate_user(id);
+        release.notify_one();
+
+        let facts = handle.await.unwrap().unwrap();
+        assert_eq!(facts.account_approval.state, AccountApprovalState::Suspended);
+        assert_eq!(facts.account_approval.revision, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cache.user_admission.get_cached(&id).unwrap().account_approval.state,
+            AccountApprovalState::Suspended
+        );
     }
 }

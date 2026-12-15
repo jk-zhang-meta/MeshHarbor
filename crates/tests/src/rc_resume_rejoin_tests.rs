@@ -24,8 +24,8 @@
 
 use std::time::{Duration, Instant};
 
-use bson::{DateTime, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::{ObjectId, from_millis};
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -281,7 +281,7 @@ async fn a_viewer_whose_socket_drops_rejoins_through_the_other_pod() {
     );
     let r = row(&app1, sid).await;
     assert!(
-        open(&r) && !r.contains_key("detached_at"),
+        open(&r) && r.detached_at.is_none(),
         "the row is untouched: {r}"
     );
 
@@ -430,7 +430,7 @@ async fn a_held_session_never_costs_its_own_viewer_the_slot() {
     let r = wait_row(&app, held, "the replaced session ends", ended).await;
     assert_eq!(end_reason(&r), Some("controller_hangup"), "{r}");
     assert!(
-        !r.contains_key("end_source"),
+        r.end_source.is_none(),
         "an end someone asked for: {r}"
     );
 
@@ -596,7 +596,7 @@ async fn a_controllers_end_during_the_gap_is_enforced_at_the_claim() {
     .await;
     assert_eq!(end_reason(&r), Some("controller_hangup"), "{r}");
     assert!(
-        !r.contains_key("end_source"),
+        r.end_source.is_none(),
         "an end someone asked for: {r}"
     );
 
@@ -640,7 +640,7 @@ async fn a_device_reported_end_after_its_hello_replaces_the_inferred_one() {
     let mut detached_at = Vec::new();
     for sid in [by_host, by_idle, by_admin] {
         let r = wait_row(&app1, sid, "the row records the detach", detached).await;
-        detached_at.push(*r.get_datetime("detached_at").unwrap());
+        detached_at.push(r.detached_at.unwrap());
     }
 
     // An admin ends the third during the gap, on pod 2.
@@ -673,14 +673,14 @@ async fn a_device_reported_end_after_its_hello_replaces_the_inferred_one() {
             ended(r) && end_reason(r) == Some(reason)
         })
         .await;
-        assert_eq!(r.get_str("phase"), Ok("closed"), "{r}");
+        assert_eq!(r.phase.as_str(), "closed", "{r}");
         assert!(
-            !r.contains_key("end_source"),
+            r.end_source.is_none(),
             "the device saw the end, so it is no longer inferred: {r}"
         );
         assert_eq!(
-            r.get_datetime("ended_at").unwrap(),
-            &at,
+            r.ended_at.unwrap(),
+            at,
             "dated by the row's own last clock, the detach: {r}"
         );
     }
@@ -764,20 +764,23 @@ async fn a_rejoin_the_gate_cannot_decide_is_told_to_ask_again() {
     );
 
     let mut ctl = controller(&app, &member).await;
-    let members = app.db.collection::<bson::Document>("tenant_members");
-    let filter = bson::doc! { "tenant_id": tenant_of(&seeded), "user_id": oid(&seeded.member.id) };
-    let kept = members
-        .find_one(filter.clone())
-        .await
-        .unwrap()
-        .expect("the member's row");
-    members
-        .update_one(
-            filter.clone(),
-            bson::doc! { "$set": { "role_ids": "unreadable" } },
-        )
-        .await
-        .unwrap();
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT role_ids FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant_of(&seeded))
+    .bind(oid(&seeded.member.id))
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE tenant_members SET role_ids = ARRAY['unreadable']::text[] \
+         WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant_of(&seeded))
+    .bind(oid(&seeded.member.id))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let mut told = Vec::new();
     for _ in 0..2 {
@@ -803,7 +806,13 @@ async fn a_rejoin_the_gate_cannot_decide_is_told_to_ask_again() {
         "the device is told nothing"
     );
 
-    members.replace_one(filter, kept).await.unwrap();
+    sqlx::query("UPDATE tenant_members SET role_ids = $1 WHERE tenant_id = $2 AND user_id = $3")
+        .bind(&kept)
+        .bind(tenant_of(&seeded))
+        .bind(oid(&seeded.member.id))
+        .execute(app.db.pool())
+        .await
+        .unwrap();
     rejoin(&mut ctl, sid).await;
     let answer = rejoin_answer(&mut ctl, sid, WITHIN)
         .await
@@ -863,7 +872,9 @@ async fn with_the_window_at_zero_the_viewers_side_is_as_today() {
             tenant_of(&seeded),
             oid(&seeded.admin.id),
             started,
-            bson::doc! { "stats_at": DateTime::from_millis(started + 600_000) },
+            |r| {
+                r.stats_at = Some(from_millis(started + 600_000));
+            },
         ),
     )
     .await;

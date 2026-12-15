@@ -2,19 +2,25 @@
 //! Additive sharing PDP. NEVER substitutes a share for org membership or relay eligibility.
 //! Callers retain device consent, service enablement, org kill switches and OS permissions.
 use crate::{ApiError, Core};
-use bson::{DateTime, doc, oid::ObjectId};
-use futures::TryStreamExt;
-use meshharbor_db::models::{
-    AccountApprovalState, DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions, User,
+use chrono::{DateTime, Utc};
+use meshharbor_db::{
+    models::{
+        AccountApprovalState, DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions, User,
+    },
+    sqlx::{self, Row, postgres::PgRow},
 };
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{Agent, AgentStatus, DeviceAccessFeatures};
-use meshharbor_services::dao::{agent::AgentDao, device_share::DeviceShareDao};
+use meshharbor_services::dao::{agent::AgentDao, base::PgDaoHelpers, device_share::DeviceShareDao};
 use serde::Deserialize;
 
 const DEVICE_INVITES_COLLECTION: &str = "device_invites";
 const STATE_ENROLLED: &str = "enrolled";
 const STATE_ENDED: &str = "ended";
 const HOST_FAMILY_BOUND: usize = 100;
+
+const INVITE_SLIM_COLS: &str = "tenant_id, inviter_user_id, allow_role_ids, features, \
+    revocation_pending, activation_pending, removal_pending, state, access_until, agent_id, hosts";
 
 #[derive(Debug, Clone, Deserialize)]
 struct InviteHostLink {
@@ -38,11 +44,33 @@ struct InviteRowSlim {
     #[serde(default)]
     removal_pending: bool,
     state: String,
-    access_until: DateTime,
+    access_until: DateTime<Utc>,
     #[serde(default)]
     agent_id: Option<ObjectId>,
     #[serde(default)]
     hosts: Vec<InviteHostLink>,
+}
+
+fn row_to_invite_slim(row: &PgRow, err_msg: &str) -> Result<InviteRowSlim, ApiError> {
+    let err = || ApiError::ServiceUnavailable(err_msg.into());
+    let features_val: Option<serde_json::Value> = row.try_get("features").map_err(|_| err())?;
+    let features: Option<DeviceAccessFeatures> =
+        PgDaoHelpers::from_opt_jsonb(features_val).map_err(|_| err())?;
+    let hosts_val: serde_json::Value = row.try_get("hosts").map_err(|_| err())?;
+    let hosts: Vec<InviteHostLink> = PgDaoHelpers::from_jsonb(hosts_val).map_err(|_| err())?;
+    Ok(InviteRowSlim {
+        tenant_id: row.try_get("tenant_id").map_err(|_| err())?,
+        inviter_user_id: row.try_get("inviter_user_id").map_err(|_| err())?,
+        allow_role_ids: row.try_get("allow_role_ids").map_err(|_| err())?,
+        features,
+        revocation_pending: row.try_get("revocation_pending").map_err(|_| err())?,
+        activation_pending: row.try_get("activation_pending").map_err(|_| err())?,
+        removal_pending: row.try_get("removal_pending").map_err(|_| err())?,
+        state: row.try_get("state").map_err(|_| err())?,
+        access_until: row.try_get("access_until").map_err(|_| err())?,
+        agent_id: row.try_get("agent_id").map_err(|_| err())?,
+        hosts,
+    })
 }
 
 /// Live invitation capability and expiry ceiling for an invited device shared by
@@ -50,24 +78,24 @@ struct InviteRowSlim {
 /// longer deadline from another invitation that does not grant that feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteShareCeiling {
-    pub access_until: DateTime,
+    pub access_until: DateTime<Utc>,
     pub features: DeviceAccessFeatures,
-    ssh_until: Option<DateTime>,
-    desktop_view_until: Option<DateTime>,
-    desktop_control_until: Option<DateTime>,
-    files_until: Option<DateTime>,
-    network_until: Option<DateTime>,
+    ssh_until: Option<DateTime<Utc>>,
+    desktop_view_until: Option<DateTime<Utc>>,
+    desktop_control_until: Option<DateTime<Utc>>,
+    files_until: Option<DateTime<Utc>>,
+    network_until: Option<DateTime<Utc>>,
 }
 
 impl InviteShareCeiling {
     pub fn from_operation_deadlines(
-        access_until: DateTime,
+        access_until: DateTime<Utc>,
         features: DeviceAccessFeatures,
-        ssh_until: Option<DateTime>,
-        desktop_view_until: Option<DateTime>,
-        desktop_control_until: Option<DateTime>,
-        files_until: Option<DateTime>,
-        network_until: Option<DateTime>,
+        ssh_until: Option<DateTime<Utc>>,
+        desktop_view_until: Option<DateTime<Utc>>,
+        desktop_control_until: Option<DateTime<Utc>>,
+        files_until: Option<DateTime<Utc>>,
+        network_until: Option<DateTime<Utc>>,
     ) -> Self {
         Self {
             access_until,
@@ -80,7 +108,7 @@ impl InviteShareCeiling {
         }
     }
 
-    pub fn deadline_for(&self, operation: DeviceShareOperation) -> Option<DateTime> {
+    pub fn deadline_for(&self, operation: DeviceShareOperation) -> Option<DateTime<Utc>> {
         match operation {
             DeviceShareOperation::Ssh => self.ssh_until,
             DeviceShareOperation::DesktopView => self.desktop_view_until,
@@ -94,7 +122,7 @@ impl InviteShareCeiling {
         }
     }
 
-    pub fn allows_operation(&self, operation: DeviceShareOperation, now: DateTime) -> bool {
+    pub fn allows_operation(&self, operation: DeviceShareOperation, now: DateTime<Utc>) -> bool {
         self.deadline_for(operation)
             .is_some_and(|until| until > now)
     }
@@ -102,8 +130,8 @@ impl InviteShareCeiling {
     /// Latest live deadline among the operations this grant actually carries
     /// that are also permitted by this invitation ceiling; `None` if no
     /// capability on the grant remains permitted.
-    pub fn deadline_for_grant(&self, grant: &DeviceShareGrant) -> Option<DateTime> {
-        let mut best: Option<DateTime> = None;
+    pub fn deadline_for_grant(&self, grant: &DeviceShareGrant) -> Option<DateTime<Utc>> {
+        let mut best: Option<DateTime<Utc>> = None;
         let mut consider = |op: DeviceShareOperation| {
             if let Some(until) = self.deadline_for(op) {
                 best = Some(match best {
@@ -141,9 +169,9 @@ impl InviteShareCeiling {
         &self,
         permissions: &DeviceSharePermissions,
         tcp_ports: &[u16],
-        expires_at: DateTime,
-    ) -> Result<DateTime, ApiError> {
-        let mut min_until: Option<DateTime> = None;
+        expires_at: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, ApiError> {
+        let mut min_until: Option<DateTime<Utc>> = None;
         let mut require = |op: DeviceShareOperation| -> Result<(), ApiError> {
             let Some(until) = self.deadline_for(op) else {
                 return Err(ApiError::Forbidden(
@@ -188,7 +216,7 @@ impl InviteShareCeiling {
     }
 }
 
-fn bump_deadline(slot: &mut Option<DateTime>, until: DateTime) {
+fn bump_deadline(slot: &mut Option<DateTime<Utc>>, until: DateTime<Utc>) {
     *slot = Some(match *slot {
         Some(cur) => cur.max(until),
         None => until,
@@ -199,7 +227,7 @@ fn compute_invite_ceiling(
     rows: &[InviteRowSlim],
     owner_user_id: ObjectId,
     owner_roles: &[ObjectId],
-    now: DateTime,
+    now: DateTime<Utc>,
 ) -> Result<Option<InviteShareCeiling>, ApiError> {
     if rows.is_empty() {
         return Ok(None);
@@ -239,12 +267,12 @@ fn compute_invite_ceiling(
         ));
     }
     let mut features = DeviceAccessFeatures::none();
-    let mut ssh_until: Option<DateTime> = None;
-    let mut desktop_view_until: Option<DateTime> = None;
-    let mut desktop_control_until: Option<DateTime> = None;
-    let mut files_until: Option<DateTime> = None;
-    let mut network_until: Option<DateTime> = None;
-    let mut shareable_max_until: Option<DateTime> = None;
+    let mut ssh_until: Option<DateTime<Utc>> = None;
+    let mut desktop_view_until: Option<DateTime<Utc>> = None;
+    let mut desktop_control_until: Option<DateTime<Utc>> = None;
+    let mut files_until: Option<DateTime<Utc>> = None;
+    let mut network_until: Option<DateTime<Utc>> = None;
+    let mut shareable_max_until: Option<DateTime<Utc>> = None;
     let mut any_max_until = authorizing[0].access_until;
 
     for r in authorizing {
@@ -297,32 +325,38 @@ async fn host_family_pending(
     agent_id: ObjectId,
     tenant_id: ObjectId,
 ) -> Result<bool, ApiError> {
-    let coll = core
-        .db
-        .collection::<InviteRowSlim>(DEVICE_INVITES_COLLECTION);
+    let err_msg = "Could not verify device invitation state";
+    let host_agent_probe = serde_json::json!([{ "agent_id": agent_id }]);
+    let sql = format!(
+        "SELECT {INVITE_SLIM_COLS} \
+         FROM {DEVICE_INVITES_COLLECTION} \
+         WHERE (agent_id, tenant_id) IN (SELECT * FROM unnest($1::text[], $2::text[])) \
+            OR EXISTS ( \
+                SELECT 1 \
+                FROM jsonb_array_elements(hosts) AS h \
+                JOIN unnest($1::text[], $2::text[]) AS p(aid, tid) \
+                  ON h->>'agent_id' = p.aid AND h->>'tenant_id' = p.tid \
+            ) \
+            OR hosts @> $3::jsonb \
+         ORDER BY id ASC \
+         LIMIT $4"
+    );
     let mut identities = vec![(agent_id, tenant_id)];
     loop {
-        let mut scopes = Vec::with_capacity(identities.len() * 2 + 1);
-        for (id, tid) in &identities {
-            scopes.push(doc! { "agent_id": *id, "tenant_id": *tid });
-            scopes.push(doc! {
-                "hosts": { "$elemMatch": { "agent_id": *id, "tenant_id": *tid } }
-            });
-        }
-        scopes.push(doc! { "hosts.agent_id": agent_id });
-        let rows: Vec<InviteRowSlim> = coll
-            .find(doc! { "$or": scopes })
-            .sort(doc! { "_id": 1 })
-            .limit((HOST_FAMILY_BOUND + 1) as i64)
+        let id_list: Vec<ObjectId> = identities.iter().map(|(id, _)| *id).collect();
+        let tid_list: Vec<ObjectId> = identities.iter().map(|(_, tid)| *tid).collect();
+        let raw_rows = sqlx::query(&sql)
+            .bind(&id_list)
+            .bind(&tid_list)
+            .bind(&host_agent_probe)
+            .bind((HOST_FAMILY_BOUND + 1) as i64)
+            .fetch_all(core.db.pool())
             .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable("Could not verify device invitation state".into())
-            })?
-            .try_collect()
-            .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable("Could not verify device invitation state".into())
-            })?;
+            .map_err(|_| ApiError::ServiceUnavailable(err_msg.into()))?;
+        let rows: Vec<InviteRowSlim> = raw_rows
+            .iter()
+            .map(|r| row_to_invite_slim(r, err_msg))
+            .collect::<Result<Vec<_>, _>>()?;
         if rows.len() > HOST_FAMILY_BOUND {
             return Err(ApiError::ServiceUnavailable(
                 "Host proof component exceeds verification bound".into(),
@@ -367,59 +401,66 @@ pub async fn invite_ceiling_for_owner(
     agent_id: ObjectId,
     tenant_id: ObjectId,
     owner_user_id: ObjectId,
-    now: DateTime,
+    now: DateTime<Utc>,
 ) -> Result<Option<InviteShareCeiling>, ApiError> {
     if host_family_pending(core, agent_id, tenant_id).await? {
         return Err(ApiError::Forbidden(
             "Device invitation is pending change or revocation".into(),
         ));
     }
-    let coll = core
-        .db
-        .collection::<InviteRowSlim>(DEVICE_INVITES_COLLECTION);
-    let rows: Vec<InviteRowSlim> = coll
-        .find(doc! {
-            "agent_id": agent_id,
-            "$or": [
-                { "state": { "$ne": STATE_ENDED } },
-                { "removal_pending": true },
-                { "revocation_pending": true },
-                { "activation_pending": true },
-            ],
-        })
-        .sort(doc! { "created_at": 1 })
-        .limit((HOST_FAMILY_BOUND + 1) as i64)
+    let err_msg = "Could not verify device invitation ceiling";
+    let sql = format!(
+        "SELECT {INVITE_SLIM_COLS} \
+         FROM {DEVICE_INVITES_COLLECTION} \
+         WHERE agent_id = $1 \
+           AND ( \
+               state <> $2 \
+               OR removal_pending = TRUE \
+               OR revocation_pending = TRUE \
+               OR activation_pending = TRUE \
+           ) \
+         ORDER BY created_at ASC \
+         LIMIT $3"
+    );
+    let raw_rows = sqlx::query(&sql)
+        .bind(agent_id)
+        .bind(STATE_ENDED)
+        .bind((HOST_FAMILY_BOUND + 1) as i64)
+        .fetch_all(core.db.pool())
         .await
-        .map_err(|_| {
-            ApiError::ServiceUnavailable("Could not verify device invitation ceiling".into())
-        })?
-        .try_collect()
-        .await
-        .map_err(|_| {
-            ApiError::ServiceUnavailable("Could not verify device invitation ceiling".into())
-        })?;
+        .map_err(|_| ApiError::ServiceUnavailable(err_msg.into()))?;
+    let rows: Vec<InviteRowSlim> = raw_rows
+        .iter()
+        .map(|r| row_to_invite_slim(r, err_msg))
+        .collect::<Result<Vec<_>, _>>()?;
     if rows.len() > HOST_FAMILY_BOUND {
         return Err(ApiError::ServiceUnavailable(
             "Device invitation set exceeds verification bound".into(),
         ));
     }
     if rows.is_empty() {
-        let raw = core
-            .db
-            .collection::<bson::Document>("agents")
-            .find_one(doc! { "_id": agent_id })
-            .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable("Could not verify device access profile".into())
-            })?;
-        if let Some(raw) = raw
-            && let Ok(personal_owner) = raw.get_object_id("personal_access_owner_id")
-        {
-            let agent_owner = raw.get_object_id("owner_user_id").ok();
-            if personal_owner != owner_user_id || agent_owner != Some(owner_user_id) {
-                return Err(ApiError::Forbidden(
-                    "Personal-access device may only be shared by its owner".into(),
-                ));
+        let raw = sqlx::query(
+            "SELECT personal_access_owner_id, owner_user_id FROM agents WHERE id = $1",
+        )
+        .bind(agent_id)
+        .fetch_optional(core.db.pool())
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("Could not verify device access profile".into())
+        })?;
+        if let Some(raw) = raw {
+            let personal_owner: Option<ObjectId> = raw
+                .try_get("personal_access_owner_id")
+                .map_err(|_| {
+                    ApiError::ServiceUnavailable("Could not verify device access profile".into())
+                })?;
+            if let Some(personal_owner) = personal_owner {
+                let agent_owner: Option<ObjectId> = raw.try_get("owner_user_id").ok();
+                if personal_owner != owner_user_id || agent_owner != Some(owner_user_id) {
+                    return Err(ApiError::Forbidden(
+                        "Personal-access device may only be shared by its owner".into(),
+                    ));
+                }
             }
         }
         return Ok(None);
@@ -479,10 +520,7 @@ pub async fn authorize_grant(
     operation: DeviceShareOperation,
 ) -> Result<SharedDeviceAccess, ApiError> {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let grant = DeviceShareDao::new(&core.db)
-            .base
-            .find_by_id(grant_id)
-            .await?;
+        let grant = DeviceShareDao::new(&core.db).find_by_id(grant_id).await?;
         if grant.recipient_user_id != recipient {
             // Match the missing-row DAO response without revealing grant existence.
             return Err(ApiError::NotFound("Resource not found".into()));
@@ -520,7 +558,7 @@ pub async fn authorize_metadata_view(
 pub struct SharedDeviceAccess {
     pub grant: DeviceShareGrant,
     pub agent: Agent,
-    pub effective_expires_at: DateTime,
+    pub effective_expires_at: DateTime<Utc>,
     pub invite_ceiling: Option<InviteShareCeiling>,
 }
 
@@ -531,7 +569,7 @@ impl SharedDeviceAccess {
     pub fn effective_expires_at_for_operations(
         &self,
         ops: impl IntoIterator<Item = DeviceShareOperation>,
-    ) -> Option<DateTime> {
+    ) -> Option<DateTime<Utc>> {
         let mut limit = self.effective_expires_at;
         if let Some(ceiling) = &self.invite_ceiling {
             for op in ops {
@@ -551,13 +589,13 @@ async fn authorize_inner(
     operation: Option<DeviceShareOperation>,
 ) -> Result<SharedDeviceAccess, ApiError> {
     require_enabled(core)?;
-    let user = core.users.base.find_by_id(recipient).await?;
+    let user = core.users.find_by_id(recipient).await?;
     require_recipient(&user)?;
-    let agent = AgentDao::new(&core.db).base.find_by_id(device).await?;
+    let agent = AgentDao::new(&core.db).find_by_id(device).await?;
     if agent.deleted_at.is_some() || agent.status == AgentStatus::Quarantined {
         return Err(ApiError::Forbidden("Shared device unavailable".into()));
     }
-    let tenant = core.tenants.base.find_by_id(agent.tenant_id).await?;
+    let tenant = core.tenants.find_by_id(agent.tenant_id).await?;
     // This native shared-SSH path has no MFA challenge/proof. Reject required
     // MFA rather than treating an ordinary access JWT as second-factor proof.
     // Reached by metadata, WS upgrade and live lease PDP, including legacy files.
@@ -582,12 +620,12 @@ async fn authorize_inner(
             "Device owner no longer belongs to its organization".into(),
         ));
     }
-    let owner = core.users.base.find_by_id(agent.owner_user_id).await?;
+    let owner = core.users.find_by_id(agent.owner_user_id).await?;
     crate::admission::require_user(core, &owner, None)?;
     if !owner.is_verified {
         return Err(ApiError::Forbidden("Device owner unavailable".into()));
     }
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     for grant in DeviceShareDao::new(&core.db)
         .active_for(recipient, device, now)
         .await?
@@ -638,6 +676,7 @@ async fn authorize_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meshharbor_id::from_millis;
 
     fn invite_row(
         tenant_id: ObjectId,
@@ -656,7 +695,7 @@ mod tests {
             activation_pending: false,
             removal_pending: false,
             state: STATE_ENROLLED.into(),
-            access_until: DateTime::from_millis(access_until_ms),
+            access_until: from_millis(access_until_ms),
             agent_id: Some(agent_id),
             hosts: Vec::new(),
         }
@@ -667,7 +706,7 @@ mod tests {
         let tenant = ObjectId::new();
         let agent = ObjectId::new();
         let owner = ObjectId::new();
-        let now = DateTime::from_millis(1_000_000);
+        let now = from_millis(1_000_000);
         let until_ms = 2_000_000;
         let row = invite_row(
             tenant,
@@ -688,7 +727,7 @@ mod tests {
         let ceiling = compute_invite_ceiling(&[row], owner, &[], now)
             .unwrap()
             .expect("invited device produces a ceiling");
-        assert_eq!(ceiling.access_until, DateTime::from_millis(until_ms));
+        assert_eq!(ceiling.access_until, from_millis(until_ms));
         assert!(ceiling.allows_operation(DeviceShareOperation::Ssh, now));
         assert!(ceiling.allows_operation(DeviceShareOperation::DesktopView, now));
         assert!(!ceiling.allows_operation(DeviceShareOperation::DesktopControl, now));
@@ -704,22 +743,22 @@ mod tests {
             ..Default::default()
         };
         let clamped = ceiling
-            .verify_and_clamp_share(&allowed, &[], DateTime::from_millis(until_ms + 999_999))
+            .verify_and_clamp_share(&allowed, &[], from_millis(until_ms + 999_999))
             .unwrap();
-        assert_eq!(clamped, DateTime::from_millis(until_ms));
+        assert_eq!(clamped, from_millis(until_ms));
 
         // Permanent share cleanly clamps to `invite.access_until`.
         let clamped_perm = ceiling
             .verify_and_clamp_share(
                 &allowed,
                 &[],
-                DateTime::from_millis(DeviceShareGrant::PERMANENT_EXPIRES_AT_MS),
+                from_millis(DeviceShareGrant::PERMANENT_EXPIRES_AT_MS),
             )
             .unwrap();
-        assert_eq!(clamped_perm, DateTime::from_millis(until_ms));
+        assert_eq!(clamped_perm, from_millis(until_ms));
 
         // Shorter requested expiry is preserved verbatim.
-        let shorter = DateTime::from_millis(until_ms - 500);
+        let shorter = from_millis(until_ms - 500);
         assert_eq!(
             ceiling
                 .verify_and_clamp_share(&allowed, &[], shorter)
@@ -771,7 +810,7 @@ mod tests {
         let owner = ObjectId::new();
         let role = ObjectId::new();
         let other_inviter = ObjectId::new();
-        let now = DateTime::from_millis(1_000_000);
+        let now = from_millis(1_000_000);
         let short_ms = 1_500_000;
         let long_ms = 5_000_000;
 
@@ -813,11 +852,11 @@ mod tests {
                 .unwrap();
         assert_eq!(
             ceiling.deadline_for(DeviceShareOperation::Ssh),
-            Some(DateTime::from_millis(short_ms))
+            Some(from_millis(short_ms))
         );
         assert_eq!(
             ceiling.deadline_for(DeviceShareOperation::DesktopView),
-            Some(DateTime::from_millis(long_ms))
+            Some(from_millis(long_ms))
         );
         assert_eq!(
             ceiling.deadline_for(DeviceShareOperation::DesktopControl),
@@ -832,9 +871,9 @@ mod tests {
         };
         assert_eq!(
             ceiling
-                .verify_and_clamp_share(&ssh_only, &[], DateTime::from_millis(long_ms))
+                .verify_and_clamp_share(&ssh_only, &[], from_millis(long_ms))
                 .unwrap(),
-            DateTime::from_millis(short_ms)
+            from_millis(short_ms)
         );
 
         // Sharing DesktopView alone can live until `long_ms`.
@@ -844,9 +883,9 @@ mod tests {
         };
         assert_eq!(
             ceiling
-                .verify_and_clamp_share(&view_only, &[], DateTime::from_millis(long_ms + 1))
+                .verify_and_clamp_share(&view_only, &[], from_millis(long_ms + 1))
                 .unwrap(),
-            DateTime::from_millis(long_ms)
+            from_millis(long_ms)
         );
 
         // Sharing both SSH and DesktopView clamps to the tighter deadline `short_ms`.
@@ -857,9 +896,9 @@ mod tests {
         };
         assert_eq!(
             ceiling
-                .verify_and_clamp_share(&both, &[], DateTime::from_millis(long_ms))
+                .verify_and_clamp_share(&both, &[], from_millis(long_ms))
                 .unwrap(),
-            DateTime::from_millis(short_ms)
+            from_millis(short_ms)
         );
     }
 
@@ -869,7 +908,7 @@ mod tests {
         let agent = ObjectId::new();
         let owner = ObjectId::new();
         let other = ObjectId::new();
-        let now = DateTime::from_millis(2_000_000);
+        let now = from_millis(2_000_000);
 
         // Empty slice = ordinary device (no ceiling).
         assert_eq!(compute_invite_ceiling(&[], owner, &[], now).unwrap(), None);
@@ -918,7 +957,7 @@ mod tests {
                         ..Default::default()
                     },
                     &[],
-                    DateTime::from_millis(2_500_000),
+                    from_millis(2_500_000),
                 )
                 .is_err()
         );
@@ -929,8 +968,8 @@ mod tests {
         let tenant = ObjectId::new();
         let agent = ObjectId::new();
         let owner = ObjectId::new();
-        let now = DateTime::from_millis(1_000_000);
-        let until = DateTime::from_millis(2_000_000);
+        let now = from_millis(1_000_000);
+        let until = from_millis(2_000_000);
         let row = invite_row(
             tenant,
             agent,

@@ -22,6 +22,7 @@ path = "src/lib.rs"
 [dependencies]
 meshharbor-config = { path = "../config" }
 meshharbor-db = { path = "../db" }
+meshharbor-id = { workspace = true, features = ["sqlx"] }
 # P1b — `Core` holds the auth service and the identity/tenancy DAOs, and the
 # relay-load poller writes `stats_relay` samples.
 meshharbor-services = { path = "../services" }
@@ -32,21 +33,21 @@ meshharbor-remote-control = { path = "../remote_control" }
 axum.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-bson.workspace = true
 bytes = "1"
+chrono.workspace = true
 dashmap.workspace = true
 futures.workspace = true
 # FR-102 P3c — `growth::InternalNetworks`, the operator's internal source
 # networks (the same crate `fleet` already validates subnets with).
 ipnet = "2"
 maxminddb.workspace = true
-mongodb.workspace = true
 # S3/MinIO file-storage backend (`storage.rs`), moved with `Core` in P1b.
 object_store = { version = "0.12", features = ["aws"] }
 redis.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -42,9 +42,11 @@ start_daemon() {
 		return 0
 	fi
 	# fw3 reload flushes PREROUTING jumps while meshharbord is already running:
-	# re-apply Smart VPN Mix chains idempotently instead of skipping.
+	# re-apply Smart VPN Mix chains idempotently (serialized by gateway-fw.lock).
 	if pidof meshharbord >/dev/null; then
-		[ -x "$RUN/gateway-reconcile.sh" ] && "$RUN/gateway-reconcile.sh"
+		if [ -x "$RUN/gateway-reconcile.sh" ]; then
+			"$RUN/gateway-reconcile.sh" || logger -t meshharbor 'gateway-reconcile.sh failed on firewall reload'
+		fi
 	else
 		/etc/init.d/meshharbord start
 	fi

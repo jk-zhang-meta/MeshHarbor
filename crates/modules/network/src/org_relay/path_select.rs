@@ -9,7 +9,7 @@ use super::{
     path_search::{self, OrientedSlaPath, SearchEdgeWithSla, SearchRelayWithSla, SlaSearchPath},
 };
 use crate::NetworkState;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::PeerRelayDenyReason as Deny;
 use std::time::Instant;
 
@@ -393,7 +393,7 @@ fn select_from_prepared_inner(
 mod checked_edge_tests {
     use super::*;
     use crate::org_relay::path_graph::{EdgeGraph, EligibleRelay, GraphEdge};
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
 
     #[test]
     fn malformed_edge_indexes_return_error_and_valid_edges_resolve() {
@@ -510,9 +510,9 @@ mod checked_edge_tests {
                 "overlay_ip": ip,
                 "wg_public_key": "k",
                 "status": "online",
-                "last_seen_at": bson::DateTime::now(),
-                "created_at": bson::DateTime::now(),
-                "updated_at": bson::DateTime::now(),
+                "last_seen_at": meshharbor_id::now_ms_truncated(),
+                "created_at": meshharbor_id::now_ms_truncated(),
+                "updated_at": meshharbor_id::now_ms_truncated(),
             }))
             .expect("valid OverlayNode");
             n.id = Some(node_id);
@@ -724,9 +724,9 @@ mod checked_edge_tests {
                 "overlay_ip": ip,
                 "wg_public_key": "k",
                 "status": "online",
-                "last_seen_at": bson::DateTime::now(),
-                "created_at": bson::DateTime::now(),
-                "updated_at": bson::DateTime::now(),
+                "last_seen_at": meshharbor_id::now_ms_truncated(),
+                "created_at": meshharbor_id::now_ms_truncated(),
+                "updated_at": meshharbor_id::now_ms_truncated(),
             }))
             .expect("valid OverlayNode");
             n.id = Some(node_id);

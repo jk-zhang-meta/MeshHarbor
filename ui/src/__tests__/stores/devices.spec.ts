@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useDeviceStore, type DeviceRow } from '@/stores/devices'
+import { useTenantStore } from '@/stores/tenant'
 
 vi.mock('@/api/client', () => ({
   api: {
@@ -182,5 +183,82 @@ describe('devices store', () => {
     expect(url).toContain('tag=prod%2Cgpu')
     expect(url).toContain('scope=tenant')
     expect(s.facets).toEqual(facets)
+  })
+
+  it('replaces complete snapshots cleanly so removed optional fields disappear while preserving newer name_sync (P1-30)', async () => {
+    const s = useDeviceStore()
+    const newerSync = { revision: '3', acked_revision: '3', event_seq: '9', state: 'synced' as const }
+    const olderSync = { revision: '2', acked_revision: null, event_seq: '7', state: 'pending' as const }
+    s.items = [
+      makeRow({
+        id: 'a1',
+        name: 'fresh-name',
+        name_sync: newerSync,
+        display_name: 'Old Label',
+        tags: ['prod'],
+        gpu_server: true,
+        vpn_role: 'exit',
+      }),
+    ]
+
+    mockApi.get.mockResolvedValueOnce(
+      envelope([
+        makeRow({
+          id: 'a1',
+          name: 'stale-name',
+          name_sync: olderSync,
+          // tags, display_name, gpu_server, vpn_role omitted by server
+        }),
+      ]),
+    )
+
+    const committed = await s.fetchDevices(TENANT)
+    expect(committed).toBe(true)
+    const row = s.items[0]!
+    expect(row.tags).toBeUndefined()
+    expect(row.display_name).toBeUndefined()
+    expect(row.gpu_server).toBeUndefined()
+    expect(row.vpn_role).toBeUndefined()
+    expect(row.name).toBe('fresh-name')
+    expect(row.name_sync).toEqual(newerSync)
+  })
+
+  it('bumps presenceDirtySeq on real presence changes and off-page agents but skips no-op patches (P1-23)', () => {
+    const s = useDeviceStore()
+    s.items = [makeRow({ id: 'a1', presence: 'online', is_online: true })]
+    expect(s.presenceDirtySeq).toBe(0)
+
+    // No-op transition on visible row does not bump.
+    s.applyPresence([{ agent_id: 'a1', presence: 'online' }])
+    expect(s.presenceDirtySeq).toBe(0)
+
+    // Real transition bumps.
+    s.applyPresence([{ agent_id: 'a1', presence: 'offline' }])
+    expect(s.presenceDirtySeq).toBe(1)
+
+    // Off-page agent transition also bumps so filtered grids & facets reconcile.
+    s.applyPresence([{ agent_id: 'offpage-1', presence: 'online' }])
+    expect(s.presenceDirtySeq).toBe(2)
+  })
+
+  it('ignores detached fetches for a non-current tenant without superseding active tenant fetch (P1-24)', async () => {
+    const tenantStore = useTenantStore()
+    tenantStore.current = { id: 'ten_b', name: 'B', slug: 'b' }
+    let resolveB!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(
+      new Promise((r) => {
+        resolveB = r
+      }),
+    )
+
+    const s = useDeviceStore()
+    const pB = s.fetchDevices('ten_b')
+    const detached = await s.fetchDevices('ten_a')
+    expect(detached).toBe(false)
+    expect(mockApi.get).toHaveBeenCalledTimes(1)
+
+    resolveB(envelope([makeRow({ id: 'b1', tenant_id: 'ten_b' })]))
+    expect(await pB).toBe(true)
+    expect(s.items.map((r) => r.id)).toEqual(['b1'])
   })
 })

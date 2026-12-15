@@ -11,6 +11,17 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Bounded pre-auth / initial handshake deadline across all ingress listeners.
+pub(crate) const INGRESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Global per-listener concurrency cap across accepted ingress connections.
+pub(crate) const INGRESS_MAX_CONCURRENT_CONNS: usize = 2048;
+/// Bounded UDP session cap for connectionless/multiplexed ingress UDP relays.
+pub(crate) const INGRESS_MAX_UDP_SESSIONS: usize = 1024;
+/// Bounded per-QUIC-connection Hysteria2 TCP streams & UDP sessions.
+pub(crate) const INGRESS_MAX_HY2_STREAMS_PER_CONN: usize = 512;
+pub(crate) const INGRESS_MAX_HY2_UDP_SESSIONS_PER_CONN: usize = 256;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -30,7 +41,9 @@ use crate::socket_protect::{
     unspecified_for,
 };
 use crate::topology::VpnCompiledTransitRoute;
-use crate::types::{OverlayTcpDialer, SharedSocketBinder, TargetAddr, is_mesh_overlay_ip};
+use crate::types::{
+    CancelToken, OverlayTcpDialer, SharedSocketBinder, TargetAddr, is_mesh_overlay_ip,
+};
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -768,25 +781,34 @@ pub async fn relay_tcp_with_quota<A, B>(
     }
 }
 
-/// Handle to a running ingress server with bound `local_addr` and clean shutdown.
+/// Handle to a running ingress server with bound `local_addr` and clean generation-scoped shutdown.
+///
+/// Signals the per-listener `CancelToken`, runs any protocol cleanup hook (e.g. QUIC `endpoint.close`),
+/// and stops/aborts all child connection tasks before completing replacement (P1-5).
 pub struct IngressServerHandle {
     local_addr: SocketAddr,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
+    cancel: CancelToken,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl IngressServerHandle {
-    pub fn new(
+    pub(crate) fn new(
         local_addr: SocketAddr,
         stop_flag: Arc<AtomicBool>,
         stop_notify: Arc<Notify>,
+        cancel: CancelToken,
+        on_stop: Option<Box<dyn FnOnce() + Send>>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
     ) -> Self {
         Self {
             local_addr,
             stop_flag,
             stop_notify,
+            cancel,
+            on_stop,
             tasks,
         }
     }
@@ -795,12 +817,37 @@ impl IngressServerHandle {
         self.local_addr
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
         self.stop_notify.notify_waiters();
-        for t in self.tasks {
+        if let Some(cb) = self.on_stop.take() {
+            cb();
+        }
+        for mut t in std::mem::take(&mut self.tasks) {
+            // Give accept loops a short grace window to exit on `cancel.cancelled()`,
+            // abort/join their owned `JoinSet` children cleanly, then force-abort if stuck.
+            if tokio::time::timeout(Duration::from_millis(300), &mut t)
+                .await
+                .is_err()
+            {
+                t.abort();
+                let _ = t.await;
+            }
+        }
+    }
+}
+
+impl Drop for IngressServerHandle {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+        self.stop_notify.notify_waiters();
+        if let Some(cb) = self.on_stop.take() {
+            cb();
+        }
+        for t in self.tasks.drain(..) {
             t.abort();
-            let _ = t.await;
         }
     }
 }

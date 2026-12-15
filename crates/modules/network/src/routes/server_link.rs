@@ -20,7 +20,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::models::ServerLink;
 use serde::{Deserialize, Serialize};
@@ -319,7 +319,7 @@ async fn apply(state: &NetworkState, tenant_id: ObjectId, agents: [ObjectId; 2])
 }
 
 async fn apply_once(state: &NetworkState, tenant_id: ObjectId, agents: [ObjectId; 2]) -> bool {
-    crate::overlay::invalidate_tenant_acl_cache(tenant_id);
+    crate::overlay::invalidate_tenant_acl_cache(state, tenant_id);
     state.org_relay.invalidate_mode(tenant_id);
     state.org_relay.invalidate_eligibility();
     let Ok(network) = state.overlay_networks.get_or_create(tenant_id).await else {

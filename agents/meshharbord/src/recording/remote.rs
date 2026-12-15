@@ -85,7 +85,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{RecordCap, RecordingActivityKind};
 use meshharbor_remote_control::signaling::ClientMsg;
 use serde::{Deserialize, Serialize};

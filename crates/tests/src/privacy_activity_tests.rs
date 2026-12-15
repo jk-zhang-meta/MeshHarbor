@@ -438,32 +438,29 @@ async fn one_millisecond_of_reports_lists_in_arrival_order() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("fr99p1dtie").await;
     let (a, _a_ws) = connect_agent(&app, &seeded, "mach-fr99-p1d-tie").await;
-    let tenant_id = bson::oid::ObjectId::parse_str(&seeded.tenant_id).unwrap();
-    let agent_id = bson::oid::ObjectId::parse_str(&a).unwrap();
-    let at = bson::DateTime::now();
+    let tenant_id = meshharbor_id::ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let agent_id = meshharbor_id::ObjectId::parse_str(&a).unwrap();
+    let at = meshharbor_id::now_ms_truncated();
+    let dao = meshharbor_services::dao::privacy_activity::PrivacyActivityDao::new(&app.db);
     // Ids made in order rise, as the hub's inserts' do.
-    let rows: Vec<PrivacyActivityEvent> = [
+    for kind in [
         PrivacyActivityKind::On,
         PrivacyActivityKind::Off,
         PrivacyActivityKind::Refused,
-    ]
-    .into_iter()
-    .map(|kind| PrivacyActivityEvent {
-        id: Some(bson::oid::ObjectId::new()),
-        tenant_id,
-        agent_id,
-        session_id: bson::oid::ObjectId::new(),
-        controller_user_id: bson::oid::ObjectId::new(),
-        kind,
-        reason: None,
-        at,
-    })
-    .collect();
-    app.db
-        .collection::<PrivacyActivityEvent>(PrivacyActivityEvent::COLLECTION)
-        .insert_many(rows)
+    ] {
+        dao.record(PrivacyActivityEvent {
+            id: Some(meshharbor_id::ObjectId::new()),
+            tenant_id,
+            agent_id,
+            session_id: meshharbor_id::ObjectId::new(),
+            controller_user_id: meshharbor_id::ObjectId::new(),
+            kind,
+            reason: None,
+            at,
+        })
         .await
         .unwrap();
+    }
 
     let body = settle(&app, &seeded, &a, 3).await;
     assert_eq!(

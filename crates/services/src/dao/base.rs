@@ -1,89 +1,158 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{Document, doc, oid::ObjectId};
-use mongodb::{Collection, Database};
-use serde::{Deserialize, Serialize};
+//! Shared PostgreSQL DAO error types, SQLSTATE mapping, pagination, and JSONB/ILIKE helpers.
+
+use meshharbor_db::{DbError, sqlx};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
-use tracing::debug;
 
 #[derive(Debug, Error)]
 pub enum DaoError {
-    #[error("MongoDB error: {0}")]
-    Mongo(#[from] mongodb::error::Error),
-    #[error("BSON serialization error: {0}")]
-    BsonSer(#[from] bson::ser::Error),
-    #[error("BSON deserialization error: {0}")]
-    BsonDe(#[from] bson::de::Error),
+    #[error("PostgreSQL error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Duplicate key (constraint={constraint:?}): {detail}")]
+    DuplicateKey {
+        constraint: Option<String>,
+        detail: String,
+    },
     #[error("Entity not found")]
     NotFound,
-    #[error("Duplicate key: {0}")]
-    DuplicateKey(String),
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+    #[error("Conflict: {0}")]
+    Conflict(String),
     #[error("Forbidden: {0}")]
     Forbidden(String),
     /// FR-82 — "not in this tenant", distinct from a permission refusal all
     /// the way to the wire (`ApiError::NotAMember` ⇒ `error: "not_a_member"`).
-    /// A variant rather than a magic string, because the client's behaviour
-    /// forks on it and a `Forbidden("Not a member of this room")` must not be
-    /// swept into the same branch by a substring match.
     #[error("Forbidden: Not a member")]
     NotAMember,
     #[error("Validation: {0}")]
     Validation(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<DbError> for DaoError {
+    fn from(err: DbError) -> Self {
+        match err {
+            DbError::Sqlx(e) => map_pg_err(e),
+            other => Self::Other(other.to_string()),
+        }
+    }
 }
 
 pub type DaoResult<T> = Result<T, DaoError>;
 
-/// Which index a `DuplicateKey` actually collided on.
-///
-/// MongoDB's E11000 text names it — `…collection: db.users index: email_1 dup
-/// key: {…}` — and [`BaseDao::insert_one`] preserves that message verbatim.
-/// The information is therefore always present; what goes wrong is callers
-/// discarding it and then *asserting* a cause.
-///
-/// That is not hypothetical. `find_or_create_by_oauth` retried five times on
-/// the assumption that every duplicate was a username clash, and reported
-/// "Failed to generate unique username after retries" for a collision that was
-/// really on `email` — which is why a genuine account-takeover defect read as
-/// fixture noise for two sessions (#613). **A retry loop must confirm it is
-/// retrying the thing it can actually change.**
-///
-/// Returns `None` when the message carries no index name (older servers and
-/// some mongos paths phrase it differently); callers must treat `None` as
-/// "unknown", never as "not this index".
-pub fn duplicate_key_index(message: &str) -> Option<&str> {
-    let rest = message.split_once(" index: ")?.1;
-    let name = match rest.split_once(" dup key") {
-        Some((name, _)) => name,
-        None => rest.split_whitespace().next()?,
+impl DaoError {
+    /// Whether this error is a PostgreSQL unique-constraint violation (`23505`).
+    pub fn is_duplicate_key(&self) -> bool {
+        matches!(self, Self::DuplicateKey { .. })
     }
-    .trim();
-    (!name.is_empty()).then_some(name)
+
+    /// Constraint or unique index name reported by PostgreSQL on `23505`.
+    pub fn duplicate_key_constraint(&self) -> Option<&str> {
+        match self {
+            Self::DuplicateKey { constraint, .. } => constraint.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Conservatively check whether a `DuplicateKey` collided on `constraint_or_field`.
+    ///
+    /// Matches either:
+    /// 1. Exact PostgreSQL constraint/index name (`constraint == Some(constraint_or_field)`), OR
+    /// 2. Exact column name in PostgreSQL's `Key (col1, col2)=(...) already exists.` detail.
+    ///
+    /// Conservative by construction (#613): returns `false` on non-duplicate errors,
+    /// unknown/unparseable details, or mere prefix matches (`"email"` never matches
+    /// `"email_verified"`), so retry loops never retry collisions they cannot resolve.
+    pub fn is_duplicate_key_on(&self, constraint_or_field: &str) -> bool {
+        let Self::DuplicateKey { constraint, detail } = self else {
+            return false;
+        };
+        if constraint_or_field.is_empty() {
+            return false;
+        }
+        if constraint.as_deref() == Some(constraint_or_field) {
+            return true;
+        }
+        duplicate_key_field_matches(detail, constraint_or_field)
+    }
 }
 
-/// Whether a `DuplicateKey` collided on `field`.
+/// Map a [`sqlx::Error`] into the canonical [`DaoError`] domain variant.
 ///
-/// Reads the **dup key document** (`dup key: { email: "…" }`), not the index
-/// name. The name is ambiguous: Mongo builds it by joining `<key>_<direction>`
-/// pairs with `_`, and our own field names contain underscores, so
-/// `tenant_id_1_machine_id_1` cannot be split back into fields without
-/// guessing — and `email_verified_1` would match a naive search for "email".
-/// The dup-key document names the fields outright.
-///
-/// Conservative by construction: an unparseable message returns `false`, so a
-/// caller asking "is this MY field?" never gets a false yes and never retries
-/// a collision it cannot resolve.
-pub fn duplicate_key_is_on(message: &str, field: &str) -> bool {
-    let Some(doc) = message
-        .split_once(" dup key: {")
-        .and_then(|(_, rest)| rest.split_once('}'))
-        .map(|(doc, _)| doc)
+/// - `RowNotFound` → [`DaoError::NotFound`]
+/// - SQLSTATE `23505` (`unique_violation`) → [`DaoError::DuplicateKey`] with exact
+///   PostgreSQL constraint name and `DETAIL` line (`Key (...)=(...) already exists.`).
+/// - SQLSTATE `23503` (`foreign_key_violation`) → [`DaoError::Conflict`]
+/// - SQLSTATE `23514` (`check_violation`) → [`DaoError::InvalidInput`]
+/// - Everything else → [`DaoError::Sqlx`]
+pub fn map_pg_err(err: sqlx::Error) -> DaoError {
+    match err {
+        sqlx::Error::RowNotFound => DaoError::NotFound,
+        sqlx::Error::Database(ref db_err) => {
+            let code = db_err.code();
+            let constraint = db_err.constraint().map(str::to_string);
+            let detail = db_err
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .and_then(|pg| pg.detail())
+                .map(str::to_string)
+                .unwrap_or_else(|| db_err.message().to_string());
+
+            match code.as_deref() {
+                Some("23505") => DaoError::DuplicateKey { constraint, detail },
+                Some("23503") => DaoError::Conflict(format!(
+                    "foreign key violation (constraint={constraint:?}): {detail}"
+                )),
+                Some("23514") => DaoError::InvalidInput(format!(
+                    "check constraint violation (constraint={constraint:?}): {detail}"
+                )),
+                _ => DaoError::Sqlx(err),
+            }
+        }
+        other => DaoError::Sqlx(other),
+    }
+}
+
+/// Whether `err` is a transient PostgreSQL transaction conflict that callers may
+/// safely retry from the start of the transaction:
+/// - `40001` (`serialization_failure`)
+/// - `40P01` (`deadlock_detected`)
+pub fn is_retryable_tx_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => matches!(
+            db_err.code().as_deref(),
+            Some("40001") | Some("40P01")
+        ),
+        _ => false,
+    }
+}
+
+/// Convenience wrapper over [`is_retryable_tx_error`] for [`DaoError`].
+pub fn is_retryable_dao_error(err: &DaoError) -> bool {
+    matches!(err, DaoError::Sqlx(e) if is_retryable_tx_error(e))
+}
+
+/// Parse PostgreSQL `DETAIL: Key (col1, col2)=(v1, v2) already exists.` and test
+/// exact membership of `field`.
+pub fn duplicate_key_field_matches(detail: &str, field: &str) -> bool {
+    if field.is_empty() {
+        return false;
+    }
+    let Some(cols_part) = detail
+        .split_once("Key (")
+        .and_then(|(_, rest)| rest.split_once(")="))
+        .map(|(cols, _)| cols)
     else {
         return false;
     };
-    doc.split(',').any(|pair| {
-        pair.split_once(':')
-            .is_some_and(|(key, _)| key.trim().trim_matches('"') == field)
-    })
+    cols_part
+        .split(',')
+        .any(|col| col.trim().trim_matches('"') == field)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,9 +187,27 @@ fn default_per_page() -> u64 {
 const MAX_PER_PAGE: u64 = 100;
 
 impl PaginationParams {
-    /// Clamp per_page to MAX_PER_PAGE to prevent abuse
+    /// Normalized 1-indexed page number (`>= 1`).
+    pub fn clamped_page(&self) -> u64 {
+        self.page.max(1)
+    }
+
+    /// Clamp `per_page` to [`MAX_PER_PAGE`] to prevent abuse.
     pub fn clamped_per_page(&self) -> u64 {
-        self.per_page.min(MAX_PER_PAGE)
+        self.per_page.clamp(1, MAX_PER_PAGE)
+    }
+
+    /// SQL `LIMIT` argument derived from [`Self::clamped_per_page`].
+    pub fn limit(&self) -> i64 {
+        self.clamped_per_page() as i64
+    }
+
+    /// SQL `OFFSET` argument (1-indexed page, saturating safely at `i64::MAX`
+    /// so PostgreSQL never receives a negative `OFFSET`).
+    pub fn offset(&self) -> i64 {
+        let page = self.clamped_page();
+        let raw = (page - 1).saturating_mul(self.clamped_per_page());
+        i64::try_from(raw).unwrap_or(i64::MAX)
     }
 }
 
@@ -133,269 +220,134 @@ pub struct PaginatedResult<T> {
     pub total_pages: u64,
 }
 
-pub struct BaseDao<T: Send + Sync> {
-    collection: Collection<T>,
-}
+/// Shared PostgreSQL DAO encoding, decoding, and pattern-escaping helpers.
+pub struct PgDaoHelpers;
 
-impl<T> BaseDao<T>
-where
-    T: Serialize + for<'de> Deserialize<'de> + Unpin + Send + Sync,
-{
-    pub fn new(db: &Database, collection_name: &str) -> Self {
-        Self {
-            collection: db.collection::<T>(collection_name),
-        }
+impl PgDaoHelpers {
+    /// Serialize a typed Rust value into a `serde_json::Value` suitable for a
+    /// PostgreSQL `JSONB` parameter (`sqlx::types::Json` or direct `serde_json::Value`).
+    pub fn to_jsonb<T: Serialize + ?Sized>(value: &T) -> DaoResult<serde_json::Value> {
+        Ok(serde_json::to_value(value)?)
     }
 
-    pub fn collection(&self) -> &Collection<T> {
-        &self.collection
-    }
-
-    pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<T> {
-        self.collection
-            .find_one(doc! { "_id": id })
-            .await?
-            .ok_or(DaoError::NotFound)
-    }
-
-    /// The row by id, in this tenant, **tombstone included**. For a collection
-    /// that soft-deletes (`deleted_at`) this is the ANY lookup: it answers for
-    /// a removed row exactly as for a live one, which is right for the readers
-    /// whose job is the tombstone (a revocation check that must say *why*, an
-    /// audit view of something since removed) and wrong for everything else —
-    /// a GET, a write, a session start want [`Self::find_live_by_id_in_tenant`].
-    /// Reaching for this one on a tombstoned collection is a decision; say why
-    /// at the call site.
-    pub async fn find_by_id_in_tenant(&self, tenant_id: ObjectId, id: ObjectId) -> DaoResult<T> {
-        self.collection
-            .find_one(doc! { "_id": id, "tenant_id": tenant_id })
-            .await?
-            .ok_or(DaoError::NotFound)
-    }
-
-    /// The row by id, in this tenant, and LIVE — `NotFound` for a tombstone,
-    /// the same answer a bogus or foreign id gets (#1821: the per-id view and
-    /// the listing disagreed, so a removed device was still readable and
-    /// writable by anyone holding its id).
-    ///
-    /// The predicate is `deleted_at: null`, which matches null OR absent: a
-    /// row that never carried the field was never tombstoned, and this is the
-    /// predicate every live-scoped listing in this crate already uses, so the
-    /// two views agree by construction. ⚠️ Not `{ "$type": "null" }` — that
-    /// spelling belongs to the PARTIAL UNIQUE INDEXES (`index_unique_partial`),
-    /// where a filter must name an explicit value; in a query it is strictly
-    /// narrower and the only rows it drops are LIVE ones whose field is
-    /// missing, i.e. it would 404 a live device on every per-device route. A
-    /// tombstone always carries a `DateTime`, so neither spelling can match one.
-    pub async fn find_live_by_id_in_tenant(
-        &self,
-        tenant_id: ObjectId,
-        id: ObjectId,
-    ) -> DaoResult<T> {
-        self.collection
-            .find_one(doc! { "_id": id, "tenant_id": tenant_id, "deleted_at": null })
-            .await?
-            .ok_or(DaoError::NotFound)
-    }
-
-    pub async fn find_one(&self, filter: Document) -> DaoResult<Option<T>> {
-        Ok(self.collection.find_one(filter).await?)
-    }
-
-    pub async fn find_by_ids(&self, ids: &[ObjectId]) -> DaoResult<Vec<T>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let filter = doc! { "_id": { "$in": ids } };
-        self.find_many(filter, None).await
-    }
-
-    pub async fn find_many(&self, filter: Document, sort: Option<Document>) -> DaoResult<Vec<T>> {
-        let mut cursor = if let Some(sort) = sort {
-            self.collection.find(filter).sort(sort).await?
+    /// Strip PostgreSQL-forbidden NUL (`\0`) codepoints from a string without
+    /// allocating when none are present.
+    pub fn strip_nul_str(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.contains('\0') {
+            std::borrow::Cow::Owned(s.replace('\0', ""))
         } else {
-            self.collection.find(filter).await?
-        };
-
-        let mut results = Vec::new();
-        use futures::TryStreamExt;
-        while let Some(doc) = cursor.try_next().await? {
-            results.push(doc);
+            std::borrow::Cow::Borrowed(s)
         }
-        Ok(results)
     }
 
-    pub async fn find_paginated(
-        &self,
-        filter: Document,
-        sort: Option<Document>,
-        params: &PaginationParams,
-    ) -> DaoResult<PaginatedResult<T>> {
-        let per_page = params.clamped_per_page();
-        let total = self.collection.count_documents(filter.clone()).await?;
-        let skip = (params.page - 1) * per_page;
-
-        let sort = sort.unwrap_or_else(|| doc! { "created_at": -1 });
-
-        let mut cursor = self
-            .collection
-            .find(filter)
-            .sort(sort)
-            .skip(skip)
-            .limit(per_page as i64)
-            .await?;
-
-        let mut items = Vec::new();
-        use futures::TryStreamExt;
-        while let Some(doc) = cursor.try_next().await? {
-            items.push(doc);
+    /// Recursively remove NUL (`\0`) characters from all string values and
+    /// object keys in `value` so PostgreSQL `JSONB` never rejects the payload
+    /// with SQLSTATE `22P05` (`unsupported Unicode escape sequence`).
+    pub fn strip_nul_in_json(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => {
+                if s.contains('\0') {
+                    s.retain(|c| c != '\0');
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    Self::strip_nul_in_json(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let has_nul_key = map.keys().any(|k| k.contains('\0'));
+                if has_nul_key {
+                    let old = std::mem::take(map);
+                    for (mut k, mut v) in old {
+                        if k.contains('\0') {
+                            k.retain(|c| c != '\0');
+                        }
+                        Self::strip_nul_in_json(&mut v);
+                        map.insert(k, v);
+                    }
+                } else {
+                    for v in map.values_mut() {
+                        Self::strip_nul_in_json(v);
+                    }
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => {}
         }
+    }
 
-        let total_pages = if per_page > 0 {
+    /// Serialize `value` into a `JSONB`-safe `serde_json::Value` with all
+    /// embedded `\0` bytes stripped from strings and object keys.
+    pub fn to_jsonb_sanitized<T: Serialize + ?Sized>(value: &T) -> DaoResult<serde_json::Value> {
+        let mut val = serde_json::to_value(value)?;
+        Self::strip_nul_in_json(&mut val);
+        Ok(val)
+    }
+
+    /// Deserialize a PostgreSQL `JSONB` `serde_json::Value` into a typed Rust struct.
+    pub fn from_jsonb<T: DeserializeOwned>(value: serde_json::Value) -> DaoResult<T> {
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Deserialize an optional PostgreSQL `JSONB` column into `Option<T>`.
+    pub fn from_opt_jsonb<T: DeserializeOwned>(
+        value: Option<serde_json::Value>,
+    ) -> DaoResult<Option<T>> {
+        match value {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => Ok(Some(serde_json::from_value(v)?)),
+        }
+    }
+
+    /// Escape user input for PostgreSQL `ILIKE $1 ESCAPE '\'`, neutralizing
+    /// `\`, `%`, and `_` so search patterns stay strictly literal.
+    pub fn escape_ilike(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for c in input.chars() {
+            match c {
+                '\\' | '%' | '_' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// Wrap escaped user input as `%<escaped>%` for `ILIKE $1 ESCAPE '\'`.
+    pub fn ilike_contains(input: &str) -> String {
+        format!("%{}%", Self::escape_ilike(input))
+    }
+
+    /// Compute total page count for pagination metadata.
+    pub fn total_pages(total: u64, per_page: u64) -> u64 {
+        if per_page > 0 {
             total.div_ceil(per_page)
         } else {
             0
-        };
-
-        Ok(PaginatedResult {
-            items,
-            total,
-            page: params.page,
-            per_page,
-            total_pages,
-        })
-    }
-
-    pub async fn text_search(
-        &self,
-        query: &str,
-        additional_filter: Document,
-        limit: i64,
-    ) -> DaoResult<Vec<T>> {
-        let mut filter = doc! { "$text": { "$search": query } };
-        for (k, v) in additional_filter.iter() {
-            filter.insert(k, v.clone());
         }
-
-        let mut cursor = self
-            .collection
-            .find(filter)
-            .sort(doc! { "score": { "$meta": "textScore" } })
-            .limit(limit)
-            .await?;
-
-        let mut results = Vec::new();
-        use futures::TryStreamExt;
-        while let Some(doc) = cursor.try_next().await? {
-            results.push(doc);
-        }
-        Ok(results)
-    }
-
-    pub async fn insert_one(&self, doc: &T) -> DaoResult<ObjectId> {
-        let result = self.collection.insert_one(doc).await.map_err(|e| {
-            if let mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
-                ref write_error,
-            )) = *e.kind
-                && write_error.code == 11000
-            {
-                return DaoError::DuplicateKey(write_error.message.clone());
-            }
-            DaoError::Mongo(e)
-        })?;
-
-        let id = result
-            .inserted_id
-            .as_object_id()
-            .expect("inserted_id should be ObjectId");
-        debug!(?id, "Inserted document");
-        Ok(id)
-    }
-
-    pub async fn update_one(&self, filter: Document, update: Document) -> DaoResult<bool> {
-        let update_with_timestamp = doc! {
-            "$set": {
-                "updated_at": bson::DateTime::now(),
-            },
-            "$setOnInsert": {},
-        };
-
-        // Merge update into the $set
-        let mut final_update = update;
-        if let Ok(set_doc) = final_update.get_document_mut("$set") {
-            set_doc.insert("updated_at", bson::DateTime::now());
-        } else {
-            let mut merged = update_with_timestamp;
-            for (key, value) in final_update.iter() {
-                if key == "$set" {
-                    if let Ok(existing_set) = merged.get_document_mut("$set")
-                        && let Some(new_set) = value.as_document()
-                    {
-                        for (k, v) in new_set.iter() {
-                            existing_set.insert(k, v.clone());
-                        }
-                    }
-                } else {
-                    merged.insert(key, value.clone());
-                }
-            }
-            final_update = merged;
-        }
-
-        let result = self.collection.update_one(filter, final_update).await?;
-        Ok(result.modified_count > 0)
-    }
-
-    pub async fn update_by_id(&self, id: ObjectId, update: Document) -> DaoResult<bool> {
-        self.update_one(doc! { "_id": id }, update).await
-    }
-
-    /// Bulk update; stamps `updated_at` like [`Self::update_one`].
-    /// Returns the modified-document count.
-    pub async fn update_many(&self, filter: Document, update: Document) -> DaoResult<u64> {
-        let mut final_update = update;
-        if let Ok(set_doc) = final_update.get_document_mut("$set") {
-            set_doc.insert("updated_at", bson::DateTime::now());
-        } else {
-            final_update.insert("$set", doc! { "updated_at": bson::DateTime::now() });
-        }
-        let result = self.collection.update_many(filter, final_update).await?;
-        Ok(result.modified_count)
-    }
-
-    pub async fn soft_delete(&self, id: ObjectId) -> DaoResult<bool> {
-        self.update_one(
-            doc! { "_id": id },
-            doc! { "$set": { "deleted_at": bson::DateTime::now() } },
-        )
-        .await
-    }
-
-    pub async fn soft_delete_in_tenant(
-        &self,
-        tenant_id: ObjectId,
-        id: ObjectId,
-    ) -> DaoResult<bool> {
-        self.update_one(
-            doc! { "_id": id, "tenant_id": tenant_id },
-            doc! { "$set": { "deleted_at": bson::DateTime::now() } },
-        )
-        .await
-    }
-
-    pub async fn hard_delete(&self, filter: Document) -> DaoResult<u64> {
-        let result = self.collection.delete_many(filter).await?;
-        Ok(result.deleted_count)
-    }
-
-    pub async fn count(&self, filter: Document) -> DaoResult<u64> {
-        Ok(self.collection.count_documents(filter).await?)
     }
 }
 
-/// Escape user input for a Mongo `$regex` filter — every PCRE metacharacter
-/// becomes literal. One shared implementation (lifted from `RoomDao::explore`)
-/// so search endpoints can't diverge on which characters they neutralize.
+/// Free-function alias for [`PgDaoHelpers::to_jsonb`].
+pub fn to_jsonb<T: Serialize>(value: &T) -> DaoResult<serde_json::Value> {
+    PgDaoHelpers::to_jsonb(value)
+}
+
+/// Free-function alias for [`PgDaoHelpers::from_jsonb`].
+pub fn from_jsonb<T: DeserializeOwned>(value: serde_json::Value) -> DaoResult<T> {
+    PgDaoHelpers::from_jsonb(value)
+}
+
+/// Free-function alias for [`PgDaoHelpers::escape_ilike`].
+pub fn escape_ilike(input: &str) -> String {
+    PgDaoHelpers::escape_ilike(input)
+}
+
+/// Escape regex metacharacters for callers constructing literal regexes.
 pub fn escape_regex(input: &str) -> String {
     input
         .chars()
@@ -410,67 +362,110 @@ pub fn escape_regex(input: &str) -> String {
 }
 
 #[cfg(test)]
-mod duplicate_key_tests {
+mod tests {
     use super::*;
 
-    /// The exact string MongoDB 7 produces for a single-field unique index.
-    const EMAIL: &str = "E11000 duplicate key error collection: meshharbor.users \
-index: email_1 dup key: { email: \"victim@corp.example\" }";
-    const USERNAME: &str = "E11000 duplicate key error collection: meshharbor.users \
-index: username_1 dup key: { username: \"victim_a1b2c3\" }";
-    const COMPOUND: &str = "E11000 duplicate key error collection: meshharbor.agents \
-index: tenant_id_1_machine_id_1 dup key: { tenant_id: ObjectId('68a1'), machine_id: \"m-1\" }";
-
     #[test]
-    fn names_the_index() {
-        assert_eq!(duplicate_key_index(EMAIL), Some("email_1"));
+    fn duplicate_key_matching_is_exact_and_conservative() {
+        let email_err = DaoError::DuplicateKey {
+            constraint: Some("uq_users_email_identity".into()),
+            detail: "Key (email_identity)=(victim@corp.example) already exists.".into(),
+        };
+        assert!(email_err.is_duplicate_key());
         assert_eq!(
-            duplicate_key_index(COMPOUND),
-            Some("tenant_id_1_machine_id_1")
+            email_err.duplicate_key_constraint(),
+            Some("uq_users_email_identity")
         );
-        assert_eq!(duplicate_key_index("something else entirely"), None);
-    }
-
-    /// The regression that matters: an EMAIL collision must not read as a
-    /// username one. This is the check the retry loop was missing.
-    #[test]
-    fn an_email_collision_is_not_a_username_collision() {
-        assert!(duplicate_key_is_on(EMAIL, "email"));
+        assert!(email_err.is_duplicate_key_on("uq_users_email_identity"));
+        assert!(email_err.is_duplicate_key_on("email_identity"));
         assert!(
-            !duplicate_key_is_on(EMAIL, "username"),
-            "retrying this would burn attempts and then blame the wrong field"
+            !email_err.is_duplicate_key_on("email"),
+            "prefix of column name must not falsely match"
         );
-        assert!(duplicate_key_is_on(USERNAME, "username"));
-        assert!(!duplicate_key_is_on(USERNAME, "email"));
+        assert!(!email_err.is_duplicate_key_on("username"));
+
+        let compound = DaoError::DuplicateKey {
+            constraint: Some("uq_agents_tenant_machine".into()),
+            detail: "Key (tenant_id, machine_id)=(t1, m1) already exists.".into(),
+        };
+        assert!(compound.is_duplicate_key_on("uq_agents_tenant_machine"));
+        assert!(compound.is_duplicate_key_on("tenant_id"));
+        assert!(compound.is_duplicate_key_on("machine_id"));
+        assert!(!compound.is_duplicate_key_on("machine"));
+
+        let unknown = DaoError::DuplicateKey {
+            constraint: None,
+            detail: "duplicate key violation".into(),
+        };
+        assert!(!unknown.is_duplicate_key_on("username"));
+        assert!(!unknown.is_duplicate_key_on(""));
+        assert!(!DaoError::NotFound.is_duplicate_key_on("username"));
     }
 
     #[test]
-    fn compound_indexes_name_every_field() {
-        assert!(duplicate_key_is_on(COMPOUND, "tenant_id"));
-        assert!(duplicate_key_is_on(COMPOUND, "machine_id"));
-        assert!(!duplicate_key_is_on(COMPOUND, "username"));
+    fn escape_ilike_neutralizes_wildcards_and_escape_char() {
+        assert_eq!(PgDaoHelpers::escape_ilike("plain"), "plain");
+        assert_eq!(PgDaoHelpers::escape_ilike("100%_a\\b"), r"100\%\_a\\b");
+        assert_eq!(PgDaoHelpers::ilike_contains("a_b"), r"%a\_b%");
     }
 
-    /// ⚠️ Reading the index NAME instead of the dup-key document would answer
-    /// yes here, because `email_verified_1` contains "email". Underscores are
-    /// legal in our field names, so the name cannot be split back into fields.
     #[test]
-    fn a_field_that_merely_prefixes_another_does_not_match() {
-        let msg = "E11000 duplicate key error collection: meshharbor.users \
-index: email_verified_1 dup key: { email_verified: true }";
-        assert!(duplicate_key_is_on(msg, "email_verified"));
-        assert!(!duplicate_key_is_on(msg, "email"));
+    fn pagination_clamps_limit_and_computes_offset() {
+        let p = PaginationParams {
+            page: 0,
+            per_page: 500,
+            before: None,
+        };
+        assert_eq!(p.clamped_page(), 1);
+        assert_eq!(p.clamped_per_page(), 100);
+        assert_eq!(p.limit(), 100);
+        assert_eq!(p.offset(), 0);
+
+        let p2 = PaginationParams {
+            page: 3,
+            per_page: 25,
+            before: None,
+        };
+        assert_eq!(p2.limit(), 25);
+        assert_eq!(p2.offset(), 50);
+        assert_eq!(PgDaoHelpers::total_pages(51, 25), 3);
+
+        // P2-18: extreme page numbers must saturate at i64::MAX, never wrap negative
+        let huge = PaginationParams {
+            page: u64::MAX,
+            per_page: 100,
+            before: None,
+        };
+        assert_eq!(huge.offset(), i64::MAX);
+
+        let boundary = PaginationParams {
+            page: (i64::MAX as u64) + 2,
+            per_page: 1,
+            before: None,
+        };
+        assert_eq!(boundary.offset(), i64::MAX);
     }
 
-    /// Unknown must never read as "not my field" — a caller that retries on
-    /// `false` would loop forever on an unparseable message, so `false` here
-    /// has to mean "don't retry", which is what the callers do.
     #[test]
-    fn an_unparseable_message_is_conservative() {
-        assert!(!duplicate_key_is_on(
-            "E11000 duplicate key error",
-            "username"
+    fn to_jsonb_sanitized_strips_embedded_nul_bytes() {
+        let mut v = serde_json::json!({
+            "stdout": "hello\0world\0",
+            "nested": ["a\0b", {"k\0ey": "v\0al"}],
+            "exit_code": 0
+        });
+        PgDaoHelpers::strip_nul_in_json(&mut v);
+        assert_eq!(v["stdout"], "helloworld");
+        assert_eq!(v["nested"][0], "ab");
+        assert_eq!(v["nested"][1]["key"], "val");
+        assert_eq!(v["exit_code"], 0);
+    }
+
+    #[test]
+    fn map_pg_err_maps_row_not_found() {
+        assert!(matches!(
+            map_pg_err(sqlx::Error::RowNotFound),
+            DaoError::NotFound
         ));
-        assert!(!duplicate_key_is_on("", "username"));
+        assert!(!is_retryable_tx_error(&sqlx::Error::RowNotFound));
     }
 }

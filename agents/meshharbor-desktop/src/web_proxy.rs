@@ -56,10 +56,11 @@ pub fn before_any_webview() {
 }
 
 /// Linux: the web context every window shares (Tauri keys it by data directory, and no window
-/// sets one) stops using the proxy. Called on the main window in `setup`, before any window
-/// loads the centre.
+/// sets one) stops using the proxy. Decoupled from eager `"main"` startup so the shared
+/// WebKitGTK context initializes cleanly on ANY first-created WebView (`"main"`, panels,
+/// account window) before external navigation.
 #[cfg(target_os = "linux")]
-pub fn on_main_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+pub fn apply_to_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     if meshharbor_node_core::http_client::use_system_proxy() {
         return;
     }

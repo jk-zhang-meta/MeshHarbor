@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use bson::oid::ObjectId;
 use bytes::Bytes;
+use meshharbor_id::ObjectId;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -6465,7 +6465,7 @@ impl WgDevice {
     /// reason the wire field is an `Option`.
     pub fn sync_peer_ingress(
         &mut self,
-        peers: &HashMap<bson::oid::ObjectId, meshharbor_remote_control::signaling::NetmapPeer>,
+        peers: &HashMap<meshharbor_id::ObjectId, meshharbor_remote_control::signaling::NetmapPeer>,
     ) {
         let mut table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
         let mut preview_table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
@@ -8441,7 +8441,7 @@ mod tests {
     ) -> meshharbor_remote_control::signaling::NetmapPeer {
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
         meshharbor_remote_control::signaling::NetmapPeer {
-            node_id: bson::oid::ObjectId::new(),
+            node_id: meshharbor_id::ObjectId::new(),
             overlay_ip: ip.to_string(),
             name: String::new(),
             wg_public_key: B64.encode(kp.public.to_bytes()),
@@ -8646,7 +8646,7 @@ mod tests {
         // 4. Tenant inbound WG ACL under `enforce` (`Some(vec![])`) STILL denies port 41642!
         let mut peers_map = HashMap::new();
         let np = meshharbor_remote_control::signaling::NetmapPeer {
-            node_id: bson::oid::ObjectId::new(),
+            node_id: meshharbor_id::ObjectId::new(),
             overlay_ip: IP_A.to_string(),
             name: "peer-a".into(),
             wg_public_key: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pk_a),
@@ -9457,7 +9457,7 @@ mod tests {
         assert!(wire_preview.contains("ingress_rules_preview"));
         #[derive(serde::Deserialize)]
         struct OldNetmapPeer {
-            node_id: bson::oid::ObjectId,
+            node_id: meshharbor_id::ObjectId,
             #[serde(default)]
             ingress_rules: Option<Vec<OverlayRule>>,
         }

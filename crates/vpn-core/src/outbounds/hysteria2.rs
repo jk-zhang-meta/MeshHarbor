@@ -1,13 +1,14 @@
 //! Real Hysteria2 outbound over `quinn` (`rustls-ring`) + shared QUIC/H3/Salamander primitives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -21,7 +22,7 @@ use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, 
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::outbounds::{
     Outbound, OutboundStream, OutboundUdpSocket, TargetAddr, TransportCaps,
@@ -593,20 +594,223 @@ pub fn decode_hy2_udp_datagram(raw: &[u8]) -> Result<Hy2UdpFrame> {
     })
 }
 
+const HY2_IDLE_RETIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
 type UdpDemuxMap = Arc<SyncMutex<HashMap<u32, mpsc::Sender<Hy2UdpFrame>>>>;
 
-struct Hy2Session {
+struct Hy2SessionState {
+    generation: u64,
     endpoint: Endpoint,
     conn: Connection,
     udp_enabled: bool,
     udp_demux: UdpDemuxMap,
     demux_task: tokio::task::JoinHandle<()>,
+    active_refs: AtomicUsize,
+    retired: AtomicBool,
+    idle_retire_task: SyncMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl Drop for Hy2Session {
-    fn drop(&mut self) {
+impl Hy2SessionState {
+    fn retire_now(&self, reason: &'static [u8]) {
+        self.retired.store(true, Ordering::Release);
+        if let Some(t) = self.idle_retire_task.lock().take() {
+            t.abort();
+        }
         self.demux_task.abort();
         self.udp_demux.lock().clear();
+        self.conn.close(0u32.into(), reason);
+        self.endpoint.close(0u32.into(), reason);
+    }
+}
+
+impl Drop for Hy2SessionState {
+    fn drop(&mut self) {
+        if let Some(t) = self.idle_retire_task.get_mut().take() {
+            t.abort();
+        }
+        self.demux_task.abort();
+        self.udp_demux.lock().clear();
+    }
+}
+
+struct Hy2SessionManager {
+    slot: SyncMutex<Option<Arc<Hy2SessionState>>>,
+    connect_lock: Mutex<()>,
+    next_generation: AtomicU64,
+    /// Monotonic rebind/shutdown epoch (P1-15). Incremented under `self.slot.lock()`
+    /// so an in-flight QUIC dial from an older network can NEVER install after `rebind()`.
+    rebind_epoch: AtomicU64,
+    rebind_epoch_tx: watch::Sender<u64>,
+    idle_retire_timeout: Duration,
+}
+
+impl Hy2SessionManager {
+    fn new(idle_retire_timeout: Duration) -> Arc<Self> {
+        let (rebind_epoch_tx, _rx) = watch::channel(0u64);
+        Arc::new(Self {
+            slot: SyncMutex::new(None),
+            connect_lock: Mutex::new(()),
+            next_generation: AtomicU64::new(0),
+            rebind_epoch: AtomicU64::new(0),
+            rebind_epoch_tx,
+            idle_retire_timeout,
+        })
+    }
+
+    fn current_rebind_epoch(&self) -> (u64, watch::Receiver<u64>) {
+        let rx = self.rebind_epoch_tx.subscribe();
+        let ep = self.rebind_epoch.load(Ordering::Acquire);
+        (ep, rx)
+    }
+
+    fn try_acquire_existing(self: &Arc<Self>) -> Option<(Arc<Hy2SessionState>, Hy2RefGuard)> {
+        let g = self.slot.lock();
+        let sess = g.as_ref()?;
+        if sess.retired.load(Ordering::Acquire) || sess.conn.close_reason().is_some() {
+            return None;
+        }
+        sess.active_refs.fetch_add(1, Ordering::AcqRel);
+        if let Some(t) = sess.idle_retire_task.lock().take() {
+            t.abort();
+        }
+        let cloned = Arc::clone(sess);
+        Some((
+            Arc::clone(&cloned),
+            Hy2RefGuard {
+                manager: Arc::clone(self),
+                session: cloned,
+            },
+        ))
+    }
+
+    fn install_new_for_epoch(
+        self: &Arc<Self>,
+        expected_rebind_epoch: u64,
+        endpoint: Endpoint,
+        conn: Connection,
+        udp_enabled: bool,
+        udp_demux: UdpDemuxMap,
+        demux_task: tokio::task::JoinHandle<()>,
+    ) -> Result<(Arc<Hy2SessionState>, Hy2RefGuard)> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let sess = Arc::new(Hy2SessionState {
+            generation,
+            endpoint,
+            conn,
+            udp_enabled,
+            udp_demux,
+            demux_task,
+            active_refs: AtomicUsize::new(1),
+            retired: AtomicBool::new(false),
+            idle_retire_task: SyncMutex::new(None),
+        });
+        let old = {
+            let mut g = self.slot.lock();
+            if self.rebind_epoch.load(Ordering::Acquire) != expected_rebind_epoch {
+                drop(g);
+                sess.retire_now(b"stale-rebind");
+                bail!("Hysteria2 session invalidated by concurrent network rebind or shutdown");
+            }
+            g.replace(Arc::clone(&sess))
+        };
+        if let Some(prev) = old {
+            prev.retire_now(b"replaced");
+        }
+        Ok((
+            Arc::clone(&sess),
+            Hy2RefGuard {
+                manager: Arc::clone(self),
+                session: sess,
+            },
+        ))
+    }
+
+    fn shutdown_all(&self) {
+        let old = {
+            let mut g = self.slot.lock();
+            let next = self.rebind_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            self.rebind_epoch_tx.send_replace(next);
+            g.take()
+        };
+        if let Some(s) = old {
+            s.retire_now(b"shutdown");
+        }
+    }
+}
+
+impl Drop for Hy2SessionManager {
+    fn drop(&mut self) {
+        // Immediately retire any remaining idle session when the outbound is replaced/dropped (P1-16).
+        if let Some(s) = self.slot.get_mut().take() {
+            s.retire_now(b"manager-drop");
+        }
+    }
+}
+
+/// RAII active-reference guard for a pooled Hysteria2 session (covers pending dials,
+/// live TCP streams, and live UDP sessions). Dropping the last guard arms a generation-fenced
+/// idle timer (`30s`) that explicitly closes the QUIC connection so idle wakeups drop to 0/day.
+struct Hy2RefGuard {
+    manager: Arc<Hy2SessionManager>,
+    session: Arc<Hy2SessionState>,
+}
+
+impl Drop for Hy2RefGuard {
+    fn drop(&mut self) {
+        let mut g = self.manager.slot.lock();
+        let prev = self.session.active_refs.fetch_sub(1, Ordering::AcqRel);
+        if prev != 1 {
+            return;
+        }
+        let matches_slot = g
+            .as_ref()
+            .is_some_and(|cur| cur.generation == self.session.generation);
+        if !matches_slot {
+            return;
+        }
+        // P1-16: If the session was already closed/retired by the peer before the last
+        // reference dropped, remove the dead slot immediately and retire outside the lock!
+        if self.session.retired.load(Ordering::Acquire) || self.session.conn.close_reason().is_some()
+        {
+            let dead = g.take();
+            drop(g);
+            if let Some(s) = dead {
+                s.retire_now(b"closed-cleanup");
+            }
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            // Hold a Weak manager reference in the idle timer (breaks Arc cycle so profile
+            // reloads drop & retire superseded outbounds immediately — P1-16!).
+            let mgr_weak = Arc::downgrade(&self.manager);
+            let target_gen = self.session.generation;
+            let timeout = self.manager.idle_retire_timeout;
+            let task = rt.spawn(async move {
+                tokio::time::sleep(timeout).await;
+                let Some(mgr) = mgr_weak.upgrade() else {
+                    return;
+                };
+                let retired_sess = {
+                    let mut guard = mgr.slot.lock();
+                    match guard.as_ref() {
+                        Some(cur)
+                            if cur.generation == target_gen
+                                && cur.active_refs.load(Ordering::Acquire) == 0 =>
+                        {
+                            cur.retired.store(true, Ordering::Release);
+                            guard.take()
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(s) = retired_sess {
+                    s.retire_now(b"idle-retire");
+                }
+            });
+            if let Some(old_timer) = self.session.idle_retire_task.lock().replace(task) {
+                old_timer.abort();
+            }
+        }
     }
 }
 
@@ -622,7 +826,8 @@ pub struct Hysteria2Outbound {
     alpn: Vec<Vec<u8>>,
     binder: SharedSocketBinder,
     domestic_dns: Vec<String>,
-    session: Mutex<Option<Hy2Session>>,
+    quic_tls_cfg: OnceLock<Arc<QuicClientConfig>>,
+    sessions: Arc<Hy2SessionManager>,
     next_udp_session: AtomicU32,
 }
 
@@ -677,19 +882,52 @@ impl Hysteria2Outbound {
             alpn: alpn_bytes,
             binder,
             domestic_dns,
-            session: Mutex::new(None),
+            quic_tls_cfg: OnceLock::new(),
+            sessions: Hy2SessionManager::new(HY2_IDLE_RETIRE_TIMEOUT),
             next_udp_session: AtomicU32::new(1),
         })
     }
 
-    async fn get_or_connect(&self) -> Result<(Connection, bool, UdpDemuxMap)> {
-        let mut guard = self.session.lock().await;
-        if let Some(ref s) = *guard {
-            if s.conn.close_reason().is_none() {
-                return Ok((s.conn.clone(), s.udp_enabled, Arc::clone(&s.udp_demux)));
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn with_idle_retire_timeout(mut self, timeout: Duration) -> Self {
+        self.sessions = Hy2SessionManager::new(timeout);
+        self
+    }
 
+    #[cfg(test)]
+    pub(crate) fn has_live_session(&self) -> bool {
+        let g = self.sessions.slot.lock();
+        g.as_ref().is_some_and(|s| {
+            !s.retired.load(Ordering::Acquire) && s.conn.close_reason().is_none()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_refs(&self) -> usize {
+        let g = self.sessions.slot.lock();
+        g.as_ref()
+            .map(|s| s.active_refs.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    fn quic_client_crypto(&self) -> Result<Arc<QuicClientConfig>> {
+        if let Some(existing) = self.quic_tls_cfg.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let tls_cfg = build_rustls_client_config(&self.alpn, self.skip_cert_verify, true)?;
+        let qcc = Arc::new(
+            QuicClientConfig::try_from(tls_cfg)
+                .context("build quinn QuicClientConfig for Hysteria2")?,
+        );
+        let _ = self.quic_tls_cfg.set(Arc::clone(&qcc));
+        Ok(qcc)
+    }
+
+    async fn connect_authenticated_quic(
+        &self,
+        keep_alive: Option<Duration>,
+        idle_timeout: Duration,
+    ) -> Result<(Endpoint, Connection, bool)> {
         let addrs = resolve_host_protected(
             &self.server,
             self.port,
@@ -710,16 +948,14 @@ impl Hysteria2Outbound {
             salamander: self.salamander.clone(),
         });
 
-        let tls_cfg = build_rustls_client_config(&self.alpn, self.skip_cert_verify, true)?;
-        let qcc = QuicClientConfig::try_from(tls_cfg)
-            .context("build quinn QuicClientConfig for Hysteria2")?;
+        let qcc = self.quic_client_crypto()?;
         let mut transport = TransportConfig::default();
-        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        transport.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+        transport.keep_alive_interval(keep_alive);
         transport.datagram_receive_buffer_size(Some(256 * 1024));
         transport.datagram_send_buffer_size(256 * 1024);
 
-        let mut client_cfg = ClientConfig::new(Arc::new(qcc));
+        let mut client_cfg = ClientConfig::new(qcc);
         client_cfg.transport_config(Arc::new(transport));
 
         let mut endpoint = Endpoint::new_with_abstract_socket(
@@ -751,10 +987,14 @@ impl Hysteria2Outbound {
 
         let frame_type = read_quic_varint(&mut recv).await?;
         if frame_type != 0x01 {
+            conn.close(0u32.into(), b"invalid-h3");
+            endpoint.close(0u32.into(), b"invalid-h3");
             bail!("Hysteria2 auth expected H3 HEADERS frame (0x01), got 0x{frame_type:x}");
         }
         let frame_len = read_quic_varint(&mut recv).await? as usize;
         if frame_len > 16384 {
+            conn.close(0u32.into(), b"h3-too-large");
+            endpoint.close(0u32.into(), b"h3-too-large");
             bail!("Hysteria2 auth response frame too large ({frame_len})");
         }
         let mut hblock = vec![0u8; frame_len];
@@ -762,12 +1002,40 @@ impl Hysteria2Outbound {
         let (status, headers) = decode_qpack_response_headers(&hblock)?;
         if status != HY2_AUTH_SUCCESS_STATUS {
             conn.close(0u32.into(), b"auth-failed");
+            endpoint.close(0u32.into(), b"auth-failed");
             bail!("Hysteria2 auth rejected (expected status 233, got '{status}')");
         }
         let udp_enabled = headers
             .get("hysteria-udp")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
+        Ok((endpoint, conn, udp_enabled))
+    }
+
+    async fn get_or_connect_with_ref(&self) -> Result<(Arc<Hy2SessionState>, Hy2RefGuard)> {
+        if let Some(acquired) = self.sessions.try_acquire_existing() {
+            return Ok(acquired);
+        }
+
+        let _connect_guard = self.sessions.connect_lock.lock().await;
+        if let Some(acquired) = self.sessions.try_acquire_existing() {
+            return Ok(acquired);
+        }
+
+        // P1-15: Capture rebind_epoch BEFORE dialing QUIC and race against network rebind/shutdown.
+        let (dial_epoch, mut epoch_rx) = self.sessions.current_rebind_epoch();
+
+        // Keepalive stays active while active_refs > 0 (quiet SSH/IM survives NAT).
+        // When active_refs drops to 0, Hy2RefGuard explicitly retires the QUIC connection after 30s.
+        let (endpoint, conn, udp_enabled) = tokio::select! {
+            biased;
+            _ = epoch_rx.wait_for(|&ep| ep != dial_epoch) => {
+                bail!("Hysteria2 connection establishment cancelled by network rebind/shutdown");
+            }
+            res = self.connect_authenticated_quic(Some(Duration::from_secs(10)), Duration::from_secs(30)) => {
+                res?
+            }
+        };
 
         // Single per-connection QUIC datagram demuxer (eliminates competing read_datagram()
         // calls across concurrent Hy2UdpSocket sessions — Codex P0-6).
@@ -786,14 +1054,120 @@ impl Hysteria2Outbound {
             demux_map_bg.lock().clear();
         });
 
-        *guard = Some(Hy2Session {
+        self.sessions.install_new_for_epoch(
+            dial_epoch,
             endpoint,
-            conn: conn.clone(),
+            conn,
             udp_enabled,
-            udp_demux: Arc::clone(&udp_demux),
+            udp_demux,
             demux_task,
-        });
-        Ok((conn, udp_enabled, udp_demux))
+        )
+    }
+
+    async fn open_hy2_tcp_stream(
+        conn: &Connection,
+        target: &TargetAddr,
+    ) -> Result<QuicBiStream> {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .context("open Hysteria2 TCP stream")?;
+        let req = encode_hy2_tcp_request(target)?;
+        send.write_all(&req).await?;
+
+        let mut status = [0u8; 1];
+        recv.read_exact(&mut status).await?;
+        let msg_len = read_quic_varint(&mut recv).await? as usize;
+        let mut msg_bytes = vec![0u8; msg_len.min(1024)];
+        if msg_len > 0 {
+            recv.read_exact(&mut msg_bytes).await?;
+        }
+        let pad_len = read_quic_varint(&mut recv).await? as usize;
+        if pad_len > 0 {
+            let mut pad = vec![0u8; pad_len.min(4096)];
+            recv.read_exact(&mut pad).await?;
+        }
+        if status[0] != 0x00 {
+            let msg = String::from_utf8_lossy(&msg_bytes);
+            bail!(
+                "Hysteria2 TCP dial rejected (status=0x{:02x}): {msg}",
+                status[0]
+            );
+        }
+
+        Ok(QuicBiStream { send, recv })
+    }
+}
+
+struct Hy2TcpStream {
+    inner: QuicBiStream,
+    _ref_guard: Hy2RefGuard,
+}
+
+impl AsyncRead for Hy2TcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Hy2TcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Isolated ephemeral Hysteria2 TCP stream for latency probes; closes its dedicated
+/// QUIC connection immediately on drop without ever touching the pooled session.
+struct EphemeralHy2Stream {
+    inner: QuicBiStream,
+    conn: Connection,
+    endpoint: Endpoint,
+}
+
+impl Drop for EphemeralHy2Stream {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"probe-done");
+        self.endpoint.close(0u32.into(), b"probe-done");
+    }
+}
+
+impl AsyncRead for EphemeralHy2Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for EphemeralHy2Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -862,69 +1236,214 @@ impl Outbound for Hysteria2Outbound {
     }
 
     async fn shutdown(&self) {
-        let mut g = self.session.lock().await;
-        if let Some(s) = g.take() {
-            s.conn.close(0u32.into(), b"shutdown");
-            s.endpoint.close(0u32.into(), b"shutdown");
-        }
+        self.sessions.shutdown_all();
     }
 
     async fn dial_tcp(&self, target: &TargetAddr) -> Result<OutboundStream> {
-        let (conn, _, _) = self.get_or_connect().await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .context("open Hysteria2 TCP stream")?;
-        let req = encode_hy2_tcp_request(target)?;
-        send.write_all(&req).await?;
+        let (sess, ref_guard) = self.get_or_connect_with_ref().await?;
+        let bi = Self::open_hy2_tcp_stream(&sess.conn, target).await?;
+        Ok(Box::new(Hy2TcpStream {
+            inner: bi,
+            _ref_guard: ref_guard,
+        }))
+    }
 
-        let mut status = [0u8; 1];
-        recv.read_exact(&mut status).await?;
-        let msg_len = read_quic_varint(&mut recv).await? as usize;
-        let mut msg_bytes = vec![0u8; msg_len.min(1024)];
-        if msg_len > 0 {
-            recv.read_exact(&mut msg_bytes).await?;
+    async fn dial_tcp_probe(&self, target: &TargetAddr) -> Result<OutboundStream> {
+        // Ephemeral isolated QUIC connection with keepalive disabled; closed on stream drop.
+        let (endpoint, conn, _) = self
+            .connect_authenticated_quic(None, Duration::from_secs(10))
+            .await?;
+        match Self::open_hy2_tcp_stream(&conn, target).await {
+            Ok(bi) => Ok(Box::new(EphemeralHy2Stream {
+                inner: bi,
+                conn,
+                endpoint,
+            })),
+            Err(err) => {
+                conn.close(0u32.into(), b"probe-failed");
+                endpoint.close(0u32.into(), b"probe-failed");
+                Err(err)
+            }
         }
-        let pad_len = read_quic_varint(&mut recv).await? as usize;
-        if pad_len > 0 {
-            let mut pad = vec![0u8; pad_len.min(4096)];
-            recv.read_exact(&mut pad).await?;
-        }
-        if status[0] != 0x00 {
-            let msg = String::from_utf8_lossy(&msg_bytes);
-            bail!(
-                "Hysteria2 TCP dial rejected (status=0x{:02x}): {msg}",
-                status[0]
-            );
-        }
-
-        Ok(Box::new(QuicBiStream { send, recv }))
     }
 
     async fn dial_udp(&self, _target: &TargetAddr) -> Result<Box<dyn OutboundUdpSocket>> {
-        let (conn, udp_enabled, udp_demux) = self.get_or_connect().await?;
-        if !udp_enabled {
+        let (sess, ref_guard) = self.get_or_connect_with_ref().await?;
+        if !sess.udp_enabled {
             bail!("Hysteria2 server reported UDP disabled");
         }
         let session_id = self.next_udp_session.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(64);
-        udp_demux.lock().insert(session_id, tx);
+        sess.udp_demux.lock().insert(session_id, tx);
         Ok(Box::new(Hy2UdpSocket {
-            conn,
+            conn: sess.conn.clone(),
             session_id,
             packet_id: AtomicU16::new(0),
             rx: Mutex::new(rx),
-            udp_demux,
-            reassembly: SyncMutex::new(HashMap::new()),
+            udp_demux: Arc::clone(&sess.udp_demux),
+            reassembly: SyncMutex::new(Hy2FragReassembler::new(
+                HY2_FRAG_MAX_ENTRIES,
+                HY2_FRAG_MAX_BYTES,
+                HY2_FRAG_TTL,
+            )),
+            _ref_guard: ref_guard,
         }))
     }
 }
 
+pub(crate) const HY2_FRAG_MAX_ENTRIES: usize = 64;
+pub(crate) const HY2_FRAG_MAX_BYTES: usize = 256 * 1024;
+pub(crate) const HY2_FRAG_TTL: Duration = Duration::from_secs(5);
+const HY2_FRAG_MAX_SINGLE_LEN: usize = 65536;
+
 struct FragBuffer {
     frag_count: u8,
     received: u8,
+    bytes: usize,
+    created_at: Instant,
     addr: TargetAddr,
     parts: Vec<Option<Vec<u8>>>,
+}
+
+/// Memory-bounded, TTL-expiring Hysteria2 UDP fragment reassembly table shared by both
+/// `Hysteria2Outbound` and `Hysteria2Server`.
+pub(crate) struct Hy2FragReassembler<K: Eq + Hash + Clone> {
+    entries: HashMap<K, FragBuffer>,
+    order: VecDeque<(K, Instant)>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_total_bytes: usize,
+    ttl: Duration,
+}
+
+impl<K: Eq + Hash + Clone> Hy2FragReassembler<K> {
+    pub(crate) fn new(max_entries: usize, max_total_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_total_bytes: max_total_bytes.max(1024),
+            ttl,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some((_, created_at)) = self.order.front() {
+            if now.saturating_duration_since(*created_at) < self.ttl {
+                break;
+            }
+            let (k, ts) = self.order.pop_front().unwrap();
+            let should_remove = self
+                .entries
+                .get(&k)
+                .is_some_and(|e| e.created_at == ts);
+            if should_remove {
+                if let Some(removed) = self.entries.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                }
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        while let Some((k, ts)) = self.order.pop_front() {
+            let matches = self.entries.get(&k).is_some_and(|e| e.created_at == ts);
+            if matches {
+                if let Some(removed) = self.entries.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: K,
+        frag_id: u8,
+        frag_count: u8,
+        addr: TargetAddr,
+        data: Vec<u8>,
+    ) -> Option<(Vec<u8>, TargetAddr)> {
+        if frag_count < 2
+            || (frag_id as usize) >= (frag_count as usize)
+            || data.len() > HY2_FRAG_MAX_SINGLE_LEN
+            || data.len() > self.max_total_bytes
+        {
+            return None;
+        }
+        let now = Instant::now();
+        self.prune_expired(now);
+
+        let is_new_key = !self.entries.contains_key(&key);
+        let add_len = data.len();
+
+        // Evict oldest incomplete fragment groups until within both entry and byte budgets.
+        while (is_new_key && self.entries.len() >= self.max_entries)
+            || self.total_bytes.saturating_add(add_len) > self.max_total_bytes
+        {
+            if !self.evict_oldest() {
+                // Only our own key (if existing) or nothing remains; drop if still over budget.
+                if self.total_bytes.saturating_add(add_len) > self.max_total_bytes {
+                    return None;
+                }
+                break;
+            }
+        }
+
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.frag_count != frag_count {
+                if let Some(old) = self.entries.remove(&key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                }
+            }
+        }
+
+        let created = !self.entries.contains_key(&key);
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| FragBuffer {
+            frag_count,
+            received: 0,
+            bytes: 0,
+            created_at: now,
+            addr,
+            parts: vec![None; frag_count as usize],
+        });
+        if created {
+            self.order.push_back((key.clone(), now));
+        }
+
+        let idx = frag_id as usize;
+        if idx < entry.parts.len() && entry.parts[idx].is_none() {
+            entry.bytes = entry.bytes.saturating_add(add_len);
+            self.total_bytes = self.total_bytes.saturating_add(add_len);
+            entry.parts[idx] = Some(data);
+            entry.received += 1;
+        }
+
+        if entry.received == entry.frag_count {
+            let done = self.entries.remove(&key)?;
+            self.total_bytes = self.total_bytes.saturating_sub(done.bytes);
+            let mut combined = Vec::with_capacity(done.bytes);
+            for part in done.parts.into_iter().flatten() {
+                combined.extend_from_slice(&part);
+            }
+            Some((combined, done.addr))
+        } else {
+            None
+        }
+    }
 }
 
 struct Hy2UdpSocket {
@@ -933,7 +1452,8 @@ struct Hy2UdpSocket {
     packet_id: AtomicU16,
     rx: Mutex<mpsc::Receiver<Hy2UdpFrame>>,
     udp_demux: UdpDemuxMap,
-    reassembly: SyncMutex<HashMap<u16, FragBuffer>>,
+    reassembly: SyncMutex<Hy2FragReassembler<u16>>,
+    _ref_guard: Hy2RefGuard,
 }
 
 impl Drop for Hy2UdpSocket {
@@ -969,33 +1489,13 @@ impl OutboundUdpSocket for Hy2UdpSocket {
                 return Ok((n, frame.addr));
             }
 
-            let assembled = {
-                let mut map = self.reassembly.lock();
-                if map.len() > 64 {
-                    map.clear();
-                }
-                let entry = map.entry(frame.packet_id).or_insert_with(|| FragBuffer {
-                    frag_count: frame.frag_count,
-                    received: 0,
-                    addr: frame.addr.clone(),
-                    parts: vec![None; frame.frag_count as usize],
-                });
-                let idx = frame.frag_id as usize;
-                if idx < entry.parts.len() && entry.parts[idx].is_none() {
-                    entry.parts[idx] = Some(frame.data);
-                    entry.received += 1;
-                }
-                if entry.received == entry.frag_count {
-                    let done = map.remove(&frame.packet_id).unwrap();
-                    let mut combined = Vec::new();
-                    for part in done.parts.into_iter().flatten() {
-                        combined.extend_from_slice(&part);
-                    }
-                    Some((combined, done.addr))
-                } else {
-                    None
-                }
-            };
+            let assembled = self.reassembly.lock().insert(
+                frame.packet_id,
+                frame.frag_id,
+                frame.frag_count,
+                frame.addr,
+                frame.data,
+            );
 
             if let Some((data, addr)) = assembled {
                 let n = data.len().min(buf.len());
@@ -1177,5 +1677,303 @@ mod tests {
         assert_eq!(src, TargetAddr::Socket("1.1.1.1:53".parse().unwrap()));
 
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hysteria2_refcount_zero_idle_retire_and_ephemeral_probe_isolation() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qsc = QuicServerConfig::try_from(srv_tls).unwrap();
+        let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qsc));
+
+        let srv_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_udp.local_addr().unwrap();
+        let srv_abstract = Arc::new(ProtectedHy2UdpSocket {
+            sock: srv_udp,
+            local_addr: srv_addr,
+            salamander: None,
+        });
+        let srv_ep = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(srv_cfg),
+            srv_abstract,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            // Serve 2 independent QUIC connections: #1 ephemeral probe, #2 pooled session.
+            for _ in 0..2 {
+                let Some(incoming) = srv_ep.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+                    let _ = read_quic_varint(&mut recv).await;
+                    let flen = read_quic_varint(&mut recv).await.unwrap_or(0) as usize;
+                    let mut hbuf = vec![0u8; flen];
+                    let _ = recv.read_exact(&mut hbuf).await;
+
+                    let mut qpack = vec![0x00, 0x00];
+                    qpack_encode_literal(":status", "233", &mut qpack);
+                    qpack_encode_literal("hysteria-udp", "true", &mut qpack);
+                    let mut resp = Vec::new();
+                    encode_quic_varint(0x01, &mut resp).unwrap();
+                    encode_quic_varint(qpack.len() as u64, &mut resp).unwrap();
+                    resp.extend_from_slice(&qpack);
+                    let _ = send.write_all(&resp).await;
+                    let _ = send.finish();
+
+                    while let Ok((mut tsend, mut trecv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let _ = read_quic_varint(&mut trecv).await;
+                            let alen = read_quic_varint(&mut trecv).await.unwrap_or(0) as usize;
+                            let mut abuf = vec![0u8; alen];
+                            let _ = trecv.read_exact(&mut abuf).await;
+                            let plen = read_quic_varint(&mut trecv).await.unwrap_or(0) as usize;
+                            let mut pbuf = vec![0u8; plen];
+                            let _ = trecv.read_exact(&mut pbuf).await;
+                            let _ = tsend.write_all(&[0x00, 0x00, 0x00]).await;
+                            let mut buf = [0u8; 64];
+                            while let Ok(Some(n)) = trecv.read(&mut buf).await {
+                                if tsend.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = tsend.finish();
+                        });
+                    }
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let ob = Hysteria2Outbound::new(
+            "hy2-retire".into(),
+            "127.0.0.1".into(),
+            srv_addr.port(),
+            "hy2-pass".into(),
+            Some("localhost".into()),
+            true,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            Arc::new(NoopSocketBinder),
+            vec![],
+        )
+        .unwrap()
+        .with_idle_retire_timeout(Duration::from_millis(120));
+
+        // 1. Ephemeral probe MUST NOT populate or keep alive the pooled session!
+        {
+            let mut probe = ob
+                .dial_tcp_probe(&TargetAddr::Domain("probe.test".into(), 80))
+                .await
+                .unwrap();
+            probe.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            probe.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            assert!(
+                !ob.has_live_session(),
+                "ephemeral probe must never pollute the pooled QUIC session"
+            );
+        }
+
+        // 2. Pooled TCP dial holds active_refs == 1 and stays alive past idle timeout while open.
+        let mut s1 = ob
+            .dial_tcp(&TargetAddr::Domain("ssh.test".into(), 22))
+            .await
+            .unwrap();
+        assert!(ob.has_live_session());
+        assert_eq!(ob.active_refs(), 1);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            ob.has_live_session(),
+            "pooled QUIC session must stay alive while active_refs > 0"
+        );
+        s1.write_all(b"ok").await.unwrap();
+        let mut ok_buf = [0u8; 2];
+        s1.read_exact(&mut ok_buf).await.unwrap();
+        assert_eq!(&ok_buf, b"ok");
+
+        // 3. Dropping the last active stream drops active_refs to 0 and retires QUIC after 120ms.
+        drop(s1);
+        assert_eq!(ob.active_refs(), 0);
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert!(
+            !ob.has_live_session(),
+            "pooled QUIC session must explicitly close once active_refs hits 0 and idle timeout elapses"
+        );
+
+        srv_task.abort();
+    }
+
+    #[test]
+    fn hysteria2_frag_reassembler_enforces_byte_budget_and_ttl() {
+        let mut reasm: Hy2FragReassembler<u16> =
+            Hy2FragReassembler::new(4, 2048, Duration::from_millis(50));
+        let dst = TargetAddr::Domain("udp.test".into(), 53);
+
+        // Insert incomplete fragments exceeding the 2048B budget -> oldest must be evicted!
+        for pid in 0u16..10 {
+            let res = reasm.insert(pid, 0, 2, dst.clone(), vec![0xAAu8; 600]);
+            assert!(res.is_none());
+            assert!(reasm.total_bytes() <= 2048);
+            assert!(reasm.len() <= 4);
+        }
+
+        // Wait past TTL -> stale incomplete fragments are pruned on next insert.
+        std::thread::sleep(Duration::from_millis(70));
+        let out = reasm.insert(99, 0, 2, dst.clone(), vec![1, 2, 3]);
+        assert!(out.is_none());
+        assert_eq!(reasm.len(), 1);
+        assert_eq!(reasm.total_bytes(), 3);
+
+        let done = reasm.insert(99, 1, 2, dst.clone(), vec![4, 5]);
+        assert_eq!(done, Some((vec![1, 2, 3, 4, 5], dst)));
+        assert_eq!(reasm.len(), 0);
+        assert_eq!(reasm.total_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn hysteria2_stale_rebind_epoch_rejected_and_closed_slot_cleaned_immediately() {
+        // P1-15 + P1-16 regression test:
+        // 1. A session established against an older `rebind_epoch` MUST be rejected under the
+        //    slot lock when `shutdown_all()` / `rebind()` bumped the epoch in the meantime!
+        // 2. When a peer closes the connection before the last `Hy2RefGuard` drops, dropping
+        //    the last guard MUST immediately clear the dead slot without waiting for idle timer!
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qsc = QuicServerConfig::try_from(srv_tls).unwrap();
+        let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qsc));
+
+        let srv_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_udp.local_addr().unwrap();
+        let srv_abstract = Arc::new(ProtectedHy2UdpSocket {
+            sock: srv_udp,
+            local_addr: srv_addr,
+            salamander: None,
+        });
+        let srv_ep = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(srv_cfg),
+            srv_abstract,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Some(incoming) = srv_ep.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+                    let _ = read_quic_varint(&mut recv).await;
+                    let flen = read_quic_varint(&mut recv).await.unwrap_or(0) as usize;
+                    let mut hbuf = vec![0u8; flen];
+                    let _ = recv.read_exact(&mut hbuf).await;
+                    let mut qpack = vec![0x00, 0x00];
+                    qpack_encode_literal(":status", "233", &mut qpack);
+                    qpack_encode_literal("hysteria-udp", "true", &mut qpack);
+                    let mut resp = Vec::new();
+                    encode_quic_varint(0x01, &mut resp).unwrap();
+                    encode_quic_varint(qpack.len() as u64, &mut resp).unwrap();
+                    resp.extend_from_slice(&qpack);
+                    let _ = send.write_all(&resp).await;
+                    let _ = send.finish();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                });
+            }
+        });
+
+        let ob = Hysteria2Outbound::new(
+            "hy2-rebind-test".into(),
+            "127.0.0.1".into(),
+            srv_addr.port(),
+            "hy2-pass".into(),
+            Some("localhost".into()),
+            true,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            Arc::new(NoopSocketBinder),
+            vec![],
+        )
+        .unwrap()
+        .with_idle_retire_timeout(Duration::from_secs(30));
+
+        // 1. Stale epoch installation rejected under slot lock (P1-15)
+        let (stale_epoch, _) = ob.sessions.current_rebind_epoch();
+        let (ep1, conn1, udp_ok1) = ob
+            .connect_authenticated_quic(None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        ob.rebind(false).await;
+        let demux1: UdpDemuxMap = Arc::new(SyncMutex::new(HashMap::new()));
+        let task1 = tokio::spawn(async {});
+        let res = ob
+            .sessions
+            .install_new_for_epoch(stale_epoch, ep1, conn1, udp_ok1, demux1, task1);
+        assert!(
+            res.is_err(),
+            "stale rebind_epoch installation MUST be rejected after rebind()"
+        );
+        assert!(
+            ob.sessions.slot.lock().is_none(),
+            "rejected stale session must leave slot empty"
+        );
+
+        // 2. Dead closed slot cleaned immediately on last-ref drop (P1-16)
+        let (cur_epoch, _) = ob.sessions.current_rebind_epoch();
+        let (ep2, conn2, udp_ok2) = ob
+            .connect_authenticated_quic(None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let demux2: UdpDemuxMap = Arc::new(SyncMutex::new(HashMap::new()));
+        let task2 = tokio::spawn(async {});
+        let (sess2, guard2) = ob
+            .sessions
+            .install_new_for_epoch(cur_epoch, ep2, conn2, udp_ok2, demux2, task2)
+            .unwrap();
+        // Simulate peer/transport close BEFORE the last ref guard drops:
+        sess2.conn.close(0u32.into(), b"peer-closed");
+        assert!(sess2.conn.close_reason().is_some());
+        drop(guard2);
+        assert!(
+            ob.sessions.slot.lock().is_none(),
+            "dead closed session slot MUST be cleared immediately when last ref drops"
+        );
+
+        srv_task.abort();
     }
 }

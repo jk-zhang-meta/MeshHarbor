@@ -48,8 +48,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
 use dashmap::DashMap;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::hub::OrgPolicy;
 use meshharbor_remote_control::connect_code;
 use meshharbor_remote_control::models::{
@@ -347,7 +347,7 @@ async fn gates(
     if agent.status == AgentStatus::Quarantined {
         return Err("the device is quarantined");
     }
-    let Ok(tenant) = state.fleet.tenants.base.find_by_id(agent.tenant_id).await else {
+    let Ok(tenant) = state.fleet.tenants.find_by_id(agent.tenant_id).await else {
         return Err("gate 1: the organization could not be read");
     };
     if tenant.is_archived {
@@ -357,7 +357,7 @@ async fn gates(
         return Err("gate 1: the organization has external access switched off");
     }
     let (gates, _) = agent.external_access_policy.clone().split();
-    if !gates.is_open_at(bson::DateTime::now()) {
+    if !gates.is_open_at(now_ms_truncated()) {
         return Err(
             "gate 2: the device is not approved for external access, or the approval expired",
         );
@@ -392,7 +392,6 @@ async fn resolve(state: &RemoteState, typed: &str) -> Option<Agent> {
         let _ = state
             .fleet
             .tenants
-            .base
             .find_by_id(ObjectId::from_bytes([0; 12]))
             .await;
     }
@@ -477,7 +476,7 @@ fn audit_row(
         approved: None,
         max_permissions: None,
         expires_at: None,
-        at: bson::DateTime::now(),
+        at: now_ms_truncated(),
         denied: None,
         attempt_id,
         login_refused: refused,
@@ -875,7 +874,6 @@ async fn session_limit_message(
         Ok(aid) => state
             .fleet
             .agents
-            .base
             .find_by_id(aid)
             .await
             .ok()

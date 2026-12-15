@@ -1495,9 +1495,30 @@ fn default_auth_rate_limit_burst() -> u32 {
 #[derive(Debug, Deserialize, Clone)]
 pub struct DatabaseSettings {
     pub url: String,
+    /// Logical database name — kept optional/defaulted for backward compatibility
+    /// with existing `config/local.toml` and `MESHHARBOR__DATABASE__NAME`.
+    #[serde(default = "default_database_name")]
     pub name: String,
+    /// Optional PostgreSQL schema (e.g. for per-test schema isolation).
+    /// When set, connections run `SET search_path TO "<schema>"` (excluding `public`).
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default = "default_database_max_pool_size")]
     pub max_pool_size: Option<u32>,
+    #[serde(default = "default_database_min_pool_size")]
     pub min_pool_size: Option<u32>,
+}
+
+fn default_database_name() -> String {
+    "meshharbor".to_string()
+}
+
+fn default_database_max_pool_size() -> Option<u32> {
+    Some(12)
+}
+
+fn default_database_min_pool_size() -> Option<u32> {
+    Some(2)
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1815,8 +1836,14 @@ impl Settings {
             .set_default("app.device_two_factor", true)?
             .set_default("app.auth_rate_limit_per_min", 10)?
             .set_default("app.auth_rate_limit_burst", 20)?
-            .set_default("database.url", "mongodb://localhost:27019")?
-            .set_default("database.name", "meshharbor")?
+            .set_default(
+                "database.url",
+                "postgres://meshharbor:meshharbor@127.0.0.1:5432/meshharbor",
+            )?
+            .set_default("database.name", default_database_name())?
+            .set_default("database.schema", None::<String>)?
+            .set_default("database.max_pool_size", 12u32)?
+            .set_default("database.min_pool_size", 2u32)?
             .set_default("jwt.secret", "change-me-in-production")?
             // Access token: 1 week (was 1 hour). The shorter TTL was
             // partnered with a much longer refresh, but operators
@@ -2291,5 +2318,34 @@ mod account_approval_tests {
         assert!(!settings.account_approval.enabled);
         assert!(settings.account_approval.owner_user_id.is_none());
         assert!(settings.reconcile_managed_roles);
+    }
+
+    #[test]
+    fn database_settings_defaults_target_postgres_17_and_keep_name_optional() {
+        if !std::env::vars().any(|(k, _)| k.starts_with("MESHHARBOR__DATABASE__")) {
+            let db = Settings::load().expect("load defaults").database;
+            assert_eq!(
+                db.url,
+                "postgres://meshharbor:meshharbor@127.0.0.1:5432/meshharbor"
+            );
+            assert_eq!(db.name, "meshharbor");
+            assert_eq!(db.schema, None);
+            assert_eq!(db.max_pool_size, Some(12));
+            assert_eq!(db.min_pool_size, Some(2));
+        }
+
+        let without_name: DatabaseSettings =
+            toml::from_str("url = \"postgres://u:p@127.0.0.1:5432/custom\"").unwrap();
+        assert_eq!(without_name.name, "meshharbor");
+        assert_eq!(without_name.schema, None);
+        assert_eq!(without_name.max_pool_size, Some(12));
+        assert_eq!(without_name.min_pool_size, Some(2));
+
+        let with_legacy_name: DatabaseSettings = toml::from_str(
+            "url = \"postgres://u:p@127.0.0.1:5432/custom\"\nname = \"legacy_db\"\nschema = \"test_s1\"",
+        )
+        .unwrap();
+        assert_eq!(with_legacy_name.name, "legacy_db");
+        assert_eq!(with_legacy_name.schema.as_deref(), Some("test_s1"));
     }
 }

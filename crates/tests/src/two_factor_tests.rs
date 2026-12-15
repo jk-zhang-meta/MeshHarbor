@@ -12,8 +12,8 @@
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 use crate::peer_relay_mint_tests::{Ws, recv_t};
-use bson::{Document, doc, oid::ObjectId};
 use futures::SinkExt;
+use meshharbor_id::ObjectId;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -86,17 +86,14 @@ async fn answer_once(ws: &mut Ws, reply: Value) -> Value {
 async fn wait_caps(app: &TestApp, aid: &str) {
     let oid = ObjectId::parse_str(aid).unwrap();
     for _ in 0..50 {
-        let row = app
-            .db
-            .collection::<Document>("agents")
-            .find_one(doc! {"_id": oid})
+        let caps: Value = sqlx::query_scalar("SELECT capabilities FROM agents WHERE id = $1")
+            .bind(oid)
+            .fetch_one(app.db.pool())
             .await
-            .unwrap()
             .unwrap();
-        if row
-            .get_document("capabilities")
-            .ok()
-            .and_then(|c| c.get_array("rpc").ok())
+        if caps
+            .get("rpc")
+            .and_then(|r| r.as_array())
             .is_some_and(|r| r.iter().any(|v| v.as_str() == Some("two-factor")))
         {
             return;
@@ -106,12 +103,11 @@ async fn wait_caps(app: &TestApp, aid: &str) {
     panic!("the hello's caps were never stored");
 }
 
-async fn agent_row(app: &TestApp, aid: &str) -> Document {
-    app.db
-        .collection::<Document>("agents")
-        .find_one(doc! {"_id": ObjectId::parse_str(aid).unwrap()})
+async fn agent_row(app: &TestApp, aid: &str) -> Value {
+    sqlx::query_scalar("SELECT to_jsonb(a) FROM agents a WHERE a.id = $1")
+        .bind(ObjectId::parse_str(aid).unwrap())
+        .fetch_one(app.db.pool())
         .await
-        .unwrap()
         .unwrap()
 }
 
@@ -181,10 +177,8 @@ async fn each_step_is_relayed_to_the_device_and_the_centre_keeps_no_secret() {
     );
     let row = agent_row(&app, &aid).await;
     assert_eq!(
-        row.get_document("capabilities")
-            .unwrap()
-            .get_bool("two_factor"),
-        Ok(true),
+        row["capabilities"]["two_factor"].as_bool(),
+        Some(true),
         "the admin page shows it on without waiting for a reconnect"
     );
     let stored = serde_json::to_string(&row).unwrap();
@@ -215,12 +209,8 @@ async fn each_step_is_relayed_to_the_device_and_the_centre_keeps_no_secret() {
     assert!(v["message"].as_str().unwrap().contains("wrong"), "{v}");
     let mut ws = device.await.unwrap();
     assert_eq!(
-        agent_row(&app, &aid)
-            .await
-            .get_document("capabilities")
-            .unwrap()
-            .get_bool("two_factor"),
-        Ok(true)
+        agent_row(&app, &aid).await["capabilities"]["two_factor"].as_bool(),
+        Some(true)
     );
 
     // disable with the device's yes: off again.
@@ -240,10 +230,7 @@ async fn each_step_is_relayed_to_the_device_and_the_centre_keeps_no_secret() {
     assert_eq!(v["enabled"], false);
     let _ws = device.await.unwrap();
     assert!(
-        agent_row(&app, &aid)
-            .await
-            .get_document("capabilities")
-            .unwrap()
+        agent_row(&app, &aid).await["capabilities"]
             .get("two_factor")
             .is_none()
     );

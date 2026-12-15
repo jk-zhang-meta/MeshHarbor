@@ -13,8 +13,8 @@
 //! real agent WS sessions to exercise a pure counter would test the harness
 //! rather than the allocator.
 
-use bson::{doc, oid::ObjectId};
 use meshharbor_db::indexes::apply_index_sets;
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{NodeRef, OverlayNetwork, OverlayNode};
 use meshharbor_services::dao::base::DaoError;
 use meshharbor_services::dao::overlay_network::OverlayNetworkDao;
@@ -28,6 +28,7 @@ use crate::fixtures::test_app::TestApp;
 // ────────────────────────────────────────────────────────────────────────────
 
 struct Ipam {
+    db: meshharbor_db::Database,
     networks: OverlayNetworkDao,
     nodes: OverlayNodeDao,
     tenant_id: ObjectId,
@@ -45,6 +46,7 @@ impl Ipam {
             .id
             .expect("network _id");
         Self {
+            db: app.db.clone(),
             networks,
             nodes,
             tenant_id,
@@ -53,21 +55,19 @@ impl Ipam {
     }
 
     async fn network(&self) -> OverlayNetwork {
-        self.networks
-            .base
-            .find_by_id(self.network_id)
-            .await
-            .unwrap()
+        self.networks.find_by_id(self.network_id).await.unwrap()
     }
 
     /// Live (non-tombstoned) nodes in this network.
     async fn nodes_alive(&self) -> u64 {
-        self.nodes
-            .base
-            .collection()
-            .count_documents(doc! { "network_id": self.network_id, "deleted_at": null })
-            .await
-            .unwrap()
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM overlay_nodes WHERE network_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(self.network_id)
+        .fetch_one(self.db.pool())
+        .await
+        .unwrap();
+        count as u64
     }
 
     /// Allocate a host bounded by the default `/10` ceiling — what
@@ -129,15 +129,14 @@ impl Ipam {
             .create_node(machine_id, name, overlay_ip)
             .await
             .unwrap();
-        self.nodes
-            .base
-            .update_one(
-                doc! { "_id": node.id.unwrap() },
-                doc! { "$set": { "advertised_routes": advertised.to_vec() } },
-            )
+        let advertised_vec: Vec<String> = advertised.iter().map(|s| s.to_string()).collect();
+        sqlx::query("UPDATE overlay_nodes SET advertised_routes = $1 WHERE id = $2")
+            .bind(&advertised_vec)
+            .bind(node.id.unwrap())
+            .execute(self.db.pool())
             .await
             .unwrap();
-        node.advertised_routes = advertised.iter().map(|s| s.to_string()).collect();
+        node.advertised_routes = advertised_vec;
         node
     }
 }
@@ -466,13 +465,13 @@ async fn two_live_nodes_still_cannot_share_an_ip_or_a_name() {
 
     let dup_ip = ipam.create_node("mach-B", "desktop", "100.64.0.7").await;
     assert!(
-        matches!(dup_ip, Err(DaoError::DuplicateKey(_))),
+        matches!(dup_ip, Err(DaoError::DuplicateKey { .. })),
         "two live nodes cannot share an address, got {dup_ip:?}"
     );
 
     let dup_name = ipam.create_node("mach-C", "laptop", "100.64.0.8").await;
     assert!(
-        matches!(dup_name, Err(DaoError::DuplicateKey(_))),
+        matches!(dup_name, Err(DaoError::DuplicateKey { .. })),
         "two live nodes cannot share a name, got {dup_name:?}"
     );
 }
@@ -657,12 +656,7 @@ async fn evict_is_cross_tenant_safe() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 404, "not 200 — and not evicted");
 
-    let still_there = ipam_b
-        .nodes
-        .base
-        .find_by_id(victim.id.unwrap())
-        .await
-        .unwrap();
+    let still_there = ipam_b.nodes.find_by_id(victim.id.unwrap()).await.unwrap();
     assert!(still_there.deleted_at.is_none());
 }
 
@@ -855,7 +849,7 @@ async fn agent_delete_releases_the_overlay_node() {
     assert_eq!(body["overlay_released"], true);
     assert_eq!(body["overlay_ip"], "100.64.0.1");
 
-    let after = ipam.nodes.base.find_by_id(node.id.unwrap()).await.unwrap();
+    let after = ipam.nodes.find_by_id(node.id.unwrap()).await.unwrap();
     assert!(after.deleted_at.is_some(), "the node is tombstoned");
     assert_eq!(ipam.network().await.free_hosts, vec![1]);
 }
@@ -966,18 +960,17 @@ async fn a_re_enrolled_removed_machine_gets_a_fresh_overlay_node() {
         .expect("a fresh node row for the re-enrolled machine");
     assert_ne!(second.id, first.id, "a NEW node id, not the revived one");
 
-    let rows = ipam
-        .nodes
-        .base
-        .find_many(
-            doc! { "tenant_id": ipam.tenant_id, "machine_id": "mach-rejoin" },
-            None,
-        )
-        .await
-        .unwrap();
+    let rows: Vec<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
+        "SELECT deleted_at FROM overlay_nodes WHERE tenant_id = $1 AND machine_id = $2",
+    )
+    .bind(ipam.tenant_id)
+    .bind("mach-rejoin")
+    .fetch_all(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 2, "one tombstone + one live row");
     assert_eq!(
-        rows.iter().filter(|r| r.deleted_at.is_none()).count(),
+        rows.iter().filter(|d| d.is_none()).count(),
         1,
         "exactly one live row"
     );
@@ -1072,7 +1065,7 @@ async fn tunnel_client_delete_releases_the_overlay_node() {
     assert_eq!(body["overlay_released"], true);
     assert_eq!(body["overlay_ip"], "100.64.0.1");
 
-    let after = ipam.nodes.base.find_by_id(node.id.unwrap()).await.unwrap();
+    let after = ipam.nodes.find_by_id(node.id.unwrap()).await.unwrap();
     assert!(after.deleted_at.is_some());
     assert_eq!(ipam.network().await.free_hosts, vec![1]);
 
@@ -1119,8 +1112,6 @@ fn acl_body(name: &str, enabled: bool) -> Value {
 /// tombstone".
 #[tokio::test]
 async fn a_removed_overlay_acl_policy_is_a_404_on_every_per_policy_route() {
-    use bson::Bson;
-
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("ovaclgone").await;
     let admin = seeded.admin.access_token.clone();
@@ -1138,7 +1129,6 @@ async fn a_removed_overlay_acl_policy_is_a_404_on_every_per_policy_route() {
     let one = format!("{list_url}/{policy_id}");
     let tenant_id = tid(&seeded.tenant_id);
     let pid = tid(&policy_id);
-    let policies = app.db.collection::<bson::Document>("overlay_policies");
 
     // The positive control: a LIVE policy resolves on both routes, and the
     // LAST write before the removal is what the tombstone must still say.
@@ -1162,15 +1152,14 @@ async fn a_removed_overlay_acl_policy_is_a_404_on_every_per_policy_route() {
     assert_eq!(body["deleted"], true);
 
     // The row is a TOMBSTONE, not gone — the case the bug lived in.
-    let row = policies
-        .find_one(doc! { "_id": pid })
-        .await
-        .unwrap()
-        .expect("a deleted policy tombstones in place");
-    let removed_at = match row.get("deleted_at") {
-        Some(Bson::DateTime(at)) => *at,
-        other => panic!("tombstone must carry a removal time, got {other:?}"),
-    };
+    let (_, _, deleted_at): (String, Value, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT name, payload, deleted_at FROM overlay_policies WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
+            .expect("a deleted policy tombstones in place");
+    let removed_at = deleted_at.expect("tombstone must carry a removal time");
 
     // GET: 404, exactly like a bogus id.
     let resp = app.auth_get(&one, &admin).send().await.unwrap();
@@ -1185,14 +1174,15 @@ async fn a_removed_overlay_acl_policy_is_a_404_on_every_per_policy_route() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 404, "PUT on a removed policy");
-    let row = policies
-        .find_one(doc! { "_id": pid })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.get_str("name").unwrap(), "before");
+    let (name, payload): (String, Value) =
+        sqlx::query_as("SELECT name, payload FROM overlay_policies WHERE id = $1")
+            .bind(pid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(name, "before");
     assert!(
-        !row.get_bool("enabled").unwrap(),
+        !payload["enabled"].as_bool().unwrap(),
         "the PUT must not re-enable the tombstone"
     );
 
@@ -1223,14 +1213,15 @@ async fn a_removed_overlay_acl_policy_is_a_404_on_every_per_policy_route() {
             .await
             .unwrap()
     );
-    let row = policies
-        .find_one(doc! { "_id": pid })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.get_datetime("deleted_at").unwrap(), &removed_at);
-    assert_eq!(row.get_str("name").unwrap(), "before");
-    assert!(!row.get_bool("enabled").unwrap());
+    let (name, payload, deleted_at): (String, Value, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT name, payload, deleted_at FROM overlay_policies WHERE id = $1")
+            .bind(pid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(deleted_at.unwrap(), removed_at);
+    assert_eq!(name, "before");
+    assert!(!payload["enabled"].as_bool().unwrap());
 
     // The two lookups differ by NAME: LIVE is NotFound, ANY still sees the
     // tombstone (the reader an audit log naming this policy would need).
@@ -1311,9 +1302,9 @@ async fn a_live_overlay_acl_policy_whose_deleted_at_field_is_absent_is_still_liv
     let one = format!("{list_url}/{policy_id}");
     let pid = tid(&policy_id);
 
-    app.db
-        .collection::<bson::Document>("overlay_policies")
-        .update_one(doc! { "_id": pid }, doc! { "$unset": { "deleted_at": "" } })
+    sqlx::query("UPDATE overlay_policies SET deleted_at = NULL WHERE id = $1")
+        .bind(pid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -1610,7 +1601,6 @@ async fn t9_1_one_way_overlay_acl_grant_keeps_both_netmaps_and_derp_bidirectiona
         .state
         .network()
         .overlay_nodes
-        .base
         .find_by_id(tid(&nid_b))
         .await
         .unwrap();
@@ -1784,7 +1774,7 @@ async fn agent_delete_does_not_release_a_tunnel_clients_node() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["overlay_released"], false, "the node was not ours");
 
-    let after = ipam.nodes.base.find_by_id(node.id.unwrap()).await.unwrap();
+    let after = ipam.nodes.find_by_id(node.id.unwrap()).await.unwrap();
     assert!(
         after.deleted_at.is_none(),
         "the tunnel client keeps its overlay node"
@@ -1859,15 +1849,11 @@ async fn renumber_dry_run_plans_without_writing() {
         .await
         .unwrap();
     assert!(nodes.iter().all(|n| n.overlay_ip.starts_with("100.64.0.")));
-    assert_eq!(
-        app.db
-            .collection::<bson::Document>("overlay_blocks")
-            .count_documents(doc! {})
-            .await
-            .unwrap(),
-        0,
-        "a dry run consumes no block"
-    );
+    let block_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM overlay_blocks")
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(block_count, 0, "a dry run consumes no block");
 }
 
 /// The apply: the tenant lands on its own block, every live node is re-based
@@ -2061,12 +2047,10 @@ async fn renumber_refuses_a_fleet_below_the_version_floor() {
     )
     .await;
     // Roll that agent back below the floor.
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": ObjectId::parse_str(&agent_id).unwrap() },
-            doc! { "$set": { "agent_version": "0.3.0-rc.299" } },
-        )
+    sqlx::query("UPDATE agents SET agent_version = $1 WHERE id = $2")
+        .bind("0.3.0-rc.299")
+        .bind(ObjectId::parse_str(&agent_id).unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     ipam.alloc().await.unwrap();
@@ -2402,14 +2386,13 @@ async fn a_full_network_grows_instead_of_refusing_and_moves_no_address() {
     let first_cidr = net.cidr.clone();
 
     // Fill the block right up to its ceiling by driving the cursor there.
-    dao.base
-        .update_one(
-            doc! { "_id": network_id },
-            doc! { "$set": { "next_host": 1023_i64 } },
-        )
+    sqlx::query("UPDATE overlay_networks SET next_host = $1 WHERE id = $2")
+        .bind(1023_i64)
+        .bind(network_id)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    let net = dao.base.find_by_id(network_id).await.unwrap();
+    let net = dao.find_by_id(network_id).await.unwrap();
 
     // Before: one block, and ordinal 1 resolves inside it.
     let before = dao.block_list(&net).await;
@@ -2426,7 +2409,7 @@ async fn a_full_network_grows_instead_of_refusing_and_moves_no_address() {
         "the next ordinal continues past the first block"
     );
 
-    let net = dao.base.find_by_id(network_id).await.unwrap();
+    let net = dao.find_by_id(network_id).await.unwrap();
     let after = dao.block_list(&net).await;
     assert_eq!(after.cidrs().len(), 2, "a second block was appended");
     assert_eq!(after.cidrs()[0], first_cidr, "the FIRST block did not move");
@@ -2476,11 +2459,10 @@ async fn with_multi_block_off_a_full_network_still_refuses() {
     let dao = OverlayNetworkDao::new(&app.db).with_block_prefix(Some(22));
     let net = dao.get_or_create(tid(&seeded.tenant_id)).await.unwrap();
     let network_id = net.id.unwrap();
-    dao.base
-        .update_one(
-            doc! { "_id": network_id },
-            doc! { "$set": { "next_host": 1023_i64 } },
-        )
+    sqlx::query("UPDATE overlay_networks SET next_host = $1 WHERE id = $2")
+        .bind(1023_i64)
+        .bind(network_id)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -2489,7 +2471,7 @@ async fn with_multi_block_off_a_full_network_still_refuses() {
         .await
         .expect_err("a full block must refuse when growth is off");
     assert!(matches!(&err, DaoError::Validation(m) if m.contains("exhausted")));
-    let net = dao.base.find_by_id(network_id).await.unwrap();
+    let net = dao.find_by_id(network_id).await.unwrap();
     assert_eq!(
         dao.block_list(&net).await.cidrs().len(),
         1,
@@ -2542,9 +2524,9 @@ async fn the_orphan_detector_finds_a_vanished_tenant_and_spares_an_archived_one(
         .unwrap();
 
     // Vanish A's tenant row — the manual surgery this route exists to detect.
-    app.db
-        .collection::<bson::Document>("tenants")
-        .delete_one(doc! { "_id": tid(&a.tenant_id) })
+    sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tid(&a.tenant_id))
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -2654,14 +2636,13 @@ async fn turning_multi_block_off_after_a_grow_fails_the_boot_loudly() {
     let network_id = net.id.unwrap();
 
     // Drive the cursor to the ceiling so the next allocation must grow.
-    dao.base
-        .update_one(
-            doc! { "_id": network_id },
-            doc! { "$set": { "next_host": 1023_i64 } },
-        )
+    sqlx::query("UPDATE overlay_networks SET next_host = $1 WHERE id = $2")
+        .bind(1023_i64)
+        .bind(network_id)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    let net = dao.base.find_by_id(network_id).await.unwrap();
+    let net = dao.find_by_id(network_id).await.unwrap();
     dao.allocate_host_or_grow(&net, 22)
         .await
         .expect("a full network grows");
@@ -2669,7 +2650,7 @@ async fn turning_multi_block_off_after_a_grow_fails_the_boot_loudly() {
     // ⚠️ Load-bearing precondition. Without it a database that never grew would
     // satisfy the post-condition and this test would pass proving nothing —
     // the same trap the `harness` test exists to close.
-    let grown = dao.base.find_by_id(network_id).await.unwrap();
+    let grown = dao.find_by_id(network_id).await.unwrap();
     assert_eq!(
         dao.block_list(&grown).await.cidrs().len(),
         2,
@@ -2691,7 +2672,7 @@ async fn turning_multi_block_off_after_a_grow_fails_the_boot_loudly() {
     assert!(
         msg.to_lowercase().contains("duplicate")
             || msg.to_lowercase().contains("index")
-            || msg.to_lowercase().contains("e11000"),
+            || msg.to_lowercase().contains("unique"),
         "the refusal must name the index conflict so an operator can act on it, got: {msg}"
     );
 
@@ -2700,6 +2681,21 @@ async fn turning_multi_block_off_after_a_grow_fails_the_boot_loudly() {
     apply_index_sets(&app.db, &app.state.modules.index_sets_for(true))
         .await
         .expect("multi-block schema still applies to a grown network");
+    let single_idx_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM pg_indexes \
+            WHERE schemaname = current_schema() \
+              AND tablename = 'overlay_blocks' \
+              AND indexname = 'uq_overlay_blocks_single_assigned' \
+         )",
+    )
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert!(
+        !single_idx_exists,
+        "uq_overlay_blocks_single_assigned must not exist under multi-block schema"
+    );
 }
 
 /// B5 — Subnet-Router HA: approving the exact same canonical CIDR on a second
@@ -3009,24 +3005,22 @@ async fn b4_offline_evicted_node_with_expired_ttl_receives_key_rotate_and_rejoin
         .unwrap();
     assert_eq!(evict_resp.status().as_u16(), 200);
 
-    let tombstone = nodes_dao.base.find_by_id(node_oid).await.unwrap();
+    let tombstone = nodes_dao.find_by_id(node_oid).await.unwrap();
     assert!(
         tombstone.deleted_at.is_some(),
         "evicted node row must be tombstoned"
     );
     assert!(
-        !tombstone.is_key_expired_at(bson::DateTime::now()),
+        !tombstone.is_key_expired_at(now_ms_truncated()),
         "precondition: key has not yet expired at the moment of eviction"
     );
 
     // 5. Time passes while the machine remains offline: the tombstone's key_expires_at expires.
-    let expired_at = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 10_000);
-    nodes_dao
-        .base
-        .update_one(
-            doc! { "_id": node_oid },
-            doc! { "$set": { "key_expires_at": expired_at } },
-        )
+    let expired_at = from_millis(now_ms_truncated().timestamp_millis() - 10_000);
+    sqlx::query("UPDATE overlay_nodes SET key_expires_at = $1 WHERE id = $2")
+        .bind(expired_at)
+        .bind(node_oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -3065,15 +3059,19 @@ async fn b4_offline_evicted_node_with_expired_ttl_receives_key_rotate_and_rejoin
         .to_string();
 
     // Verify the audit log recorded `reason: "auto_rejoin"` and `dispatch: "pushed"`.
-    let audit_doc = app
-        .db
-        .collection::<bson::Document>("key_rotation_audit")
-        .find_one(doc! { "tenant_id": tenant_id, "agent_id": agent_oid, "request_id": &req_id })
-        .await
-        .unwrap()
-        .expect("audit row for auto_rejoin rotation");
-    assert_eq!(audit_doc.get_str("dispatch").ok(), Some("pushed"));
-    assert_eq!(audit_doc.get_str("reason").ok(), Some("auto_rejoin"));
+    let audit_payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM key_rotation_audit \
+         WHERE tenant_id = $1 AND agent_id = $2 AND payload->>'request_id' = $3 LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(agent_oid)
+    .bind(&req_id)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .expect("audit row for auto_rejoin rotation");
+    assert_eq!(audit_payload["dispatch"].as_str(), Some("pushed"));
+    assert_eq!(audit_payload["reason"].as_str(), Some("auto_rejoin"));
 
     // 7. Agent rotates to a fresh key_1 (epoch 1) and rejoins the mesh.
     let key_1 = BASE64.encode([0x42u8; 32]);
@@ -3112,7 +3110,7 @@ async fn b4_offline_evicted_node_with_expired_ttl_receives_key_rotate_and_rejoin
         Some(60),
         "new node row preserves the machine's configured key_ttl_secs"
     );
-    assert!(new_node.is_key_authorized_at(bson::DateTime::now()));
+    assert!(new_node.is_key_authorized_at(now_ms_truncated()));
 }
 
 /// B3 R4 — `apply_policy_sync_ctrl` and `apply_removes_ctrl` must ignore

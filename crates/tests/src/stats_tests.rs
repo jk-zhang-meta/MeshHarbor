@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! Stats PR-1 — collector + rollup integration tests (real MongoDB).
+//! Stats PR-1 — collector + rollup integration tests (real PostgreSQL).
 //!
 //! Locks the three storage invariants the multi-pod design leans on:
-//! deterministic-`_id` upserts are idempotent, the relay healthy-vote is
+//! deterministic-`id` upserts are idempotent, the relay healthy-vote is
 //! monotonic (a failure can never clobber a success in the same bucket),
 //! and the rollup compactor is re-runnable without drift.
 
-use bson::{Document, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
+use serde_json::{Value, json};
+use sqlx::Row;
 
 use crate::fixtures::test_app::TestApp;
 use meshharbor_api::stats_rollup::{pass_count, run_stats_rollup_once};
@@ -20,33 +23,40 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-/// Aggregation `$sum` outputs are Int32 for small values but may widen to
-/// Int64 — assert on the numeric value, not the BSON width.
-fn int(doc: &Document, key: &str) -> i64 {
-    match doc.get(key) {
-        Some(bson::Bson::Int32(v)) => i64::from(*v),
-        Some(bson::Bson::Int64(v)) => *v,
-        Some(bson::Bson::Double(v)) => *v as i64,
-        other => panic!("field {key} not numeric: {other:?}"),
-    }
-}
-
-async fn count(app: &TestApp, coll: &str, filter: Document) -> u64 {
-    app.state
-        .db
-        .collection::<Document>(coll)
-        .count_documents(filter)
-        .await
-        .expect("count")
-}
-
-async fn find_one(app: &TestApp, coll: &str, filter: Document) -> Option<Document> {
-    app.state
-        .db
-        .collection::<Document>(coll)
-        .find_one(filter)
-        .await
-        .expect("find_one")
+async fn insert_synthetic_agent(
+    app: &TestApp,
+    id: ObjectId,
+    tenant_id: ObjectId,
+    name: &str,
+    display_name: Option<&str>,
+    last_presence: Option<&str>,
+    capabilities: Value,
+    deleted_at: Option<DateTime<Utc>>,
+) {
+    let now = now_ms_truncated();
+    let status = last_presence.unwrap_or("offline");
+    sqlx::query(
+        "INSERT INTO agents (
+             id, tenant_id, owner_user_id, machine_id, name, display_name,
+             os, agent_version, agent_token_hash, status, last_seen_at,
+             last_presence, capabilities, created_at, updated_at, deleted_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'linux', '0.0.0-test', 'test-hash', $7, $8, $9, $10, $8, $8, $11)",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .bind(ObjectId::new())
+    .bind(format!("machine-{name}"))
+    .bind(name)
+    .bind(display_name)
+    .bind(status)
+    .bind(now)
+    .bind(last_presence)
+    .bind(capabilities)
+    .bind(deleted_at)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -57,7 +67,7 @@ async fn machine_sample_upserts_are_idempotent() {
     let unix = unix_now();
 
     // Two heartbeats inside the same minute bucket (30 s cadence) → ONE
-    // document, last write's gauge wins.
+    // row, last write's gauge wins.
     app.state
         .stats
         .upsert_machine_sample(tenant, agent, unix, 1, None)
@@ -71,12 +81,19 @@ async fn machine_sample_upserts_are_idempotent() {
 
     let bucket = bucket_start(unix, 60);
     let id = format!("{}:{}", agent.to_hex(), bucket);
-    assert_eq!(count(&app, "stats_machine", doc! {}).await, 1);
-    let doc = find_one(&app, "stats_machine", doc! { "_id": &id })
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_machine")
+        .fetch_one(app.db.pool())
         .await
-        .expect("bucket doc");
-    assert_eq!(doc.get_i32("active_sessions").unwrap(), 2);
-    assert!(doc.get_bool("online").unwrap());
+        .expect("count");
+    assert_eq!(total, 1);
+    let (active_sessions, online): (i32, bool) =
+        sqlx::query_as("SELECT active_sessions, online FROM stats_machine WHERE id = $1")
+            .bind(&id)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("bucket row");
+    assert_eq!(active_sessions, 2);
+    assert!(online);
 }
 
 #[tokio::test]
@@ -102,7 +119,7 @@ async fn relay_healthy_vote_failure_never_clobbers_success() {
     let id = format!("us-east:{}", bucket_start(unix, 30));
 
     // Pod A succeeds, pod B fails the SAME bucket → healthy must stay true
-    // ($setOnInsert-only failure path).
+    // (ON CONFLICT DO NOTHING failure path).
     app.state
         .stats
         .upsert_relay_sample(&sample)
@@ -113,11 +130,14 @@ async fn relay_healthy_vote_failure_never_clobbers_success() {
         .upsert_relay_unreachable("us-east", unix)
         .await
         .expect("failure upsert");
-    let doc = find_one(&app, "stats_relay", doc! { "_id": &id })
-        .await
-        .expect("bucket");
-    assert!(doc.get_bool("healthy").unwrap());
-    assert_eq!(doc.get_i64("poll_rtt_ms").unwrap(), 42);
+    let (healthy, poll_rtt_ms): (bool, Option<i64>) =
+        sqlx::query_as("SELECT healthy, poll_rtt_ms FROM stats_relay WHERE id = $1")
+            .bind(&id)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("bucket");
+    assert!(healthy);
+    assert_eq!(poll_rtt_ms, Some(42));
 
     // Reverse order in a DIFFERENT bucket: failure first inserts
     // healthy:false, the late success overwrites it.
@@ -128,10 +148,12 @@ async fn relay_healthy_vote_failure_never_clobbers_success() {
         .upsert_relay_unreachable("us-east", unix2)
         .await
         .expect("failure first");
-    let doc2 = find_one(&app, "stats_relay", doc! { "_id": &id2 })
+    let healthy2: bool = sqlx::query_scalar("SELECT healthy FROM stats_relay WHERE id = $1")
+        .bind(&id2)
+        .fetch_one(app.db.pool())
         .await
         .expect("failure bucket");
-    assert!(!doc2.get_bool("healthy").unwrap());
+    assert!(!healthy2);
     let late = RelaySample {
         unix: unix2,
         ..sample.clone()
@@ -141,10 +163,12 @@ async fn relay_healthy_vote_failure_never_clobbers_success() {
         .upsert_relay_sample(&late)
         .await
         .expect("late success");
-    let doc2 = find_one(&app, "stats_relay", doc! { "_id": &id2 })
+    let healed: bool = sqlx::query_scalar("SELECT healthy FROM stats_relay WHERE id = $1")
+        .bind(&id2)
+        .fetch_one(app.db.pool())
         .await
         .expect("healed bucket");
-    assert!(doc2.get_bool("healthy").unwrap());
+    assert!(healed);
 }
 
 #[tokio::test]
@@ -197,24 +221,26 @@ async fn rollup_builds_hourly_and_daily_buckets_idempotently() {
     // 2 call buckets (shape written by the PR-2 sampler): 3 then 5
     // participants, 1 relayed each.
     for (i, participants) in [(0i64, 3i32), (1, 5)] {
-        app.state
-            .db
-            .collection::<Document>("stats_call")
-            .insert_one(doc! {
-                "_id": format!("{}:{}", room.to_hex(), hour + i * 30),
-                "tenant_id": tenant,
-                "room_id": room,
-                "call_id": call,
-                "ts": bson::DateTime::from_millis((hour + i * 30) * 1000),
-                "participants": participants,
-                "relayed": 1i32,
-                "direct": participants - 1,
-                "send_bps": 500_000.0,
-                "recv_bps": 400_000.0,
-                "loss_pct": 0.5,
-            })
-            .await
-            .expect("call seed");
+        sqlx::query(
+            "INSERT INTO stats_call (id, tenant_id, room_id, ts, payload)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(format!("{}:{}", room.to_hex(), hour + i * 30))
+        .bind(tenant)
+        .bind(room)
+        .bind(from_millis((hour + i * 30) * 1000))
+        .bind(json!({
+            "call_id": call.to_hex(),
+            "participants": participants,
+            "relayed": 1,
+            "direct": participants - 1,
+            "send_bps": 500_000.0,
+            "recv_bps": 400_000.0,
+            "loss_pct": 0.5,
+        }))
+        .execute(app.db.pool())
+        .await
+        .expect("call seed");
     }
 
     let first = run_stats_rollup_once(&app.state).await;
@@ -231,52 +257,64 @@ async fn rollup_builds_hourly_and_daily_buckets_idempotently() {
     );
 
     let mid = format!("{}:{}", agent.to_hex(), hour);
-    let m1h = find_one(&app, "stats_machine_1h", doc! { "_id": &mid })
-        .await
-        .expect("machine 1h bucket");
-    assert_eq!(int(&m1h, "online_minutes"), 3);
-    assert_eq!(int(&m1h, "sample_count"), 3);
+    let (m1h_online, m1h_samples): (i64, i64) =
+        sqlx::query_as("SELECT online_minutes, sample_count FROM stats_machine_1h WHERE id = $1")
+            .bind(&mid)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("machine 1h bucket");
+    assert_eq!(m1h_online, 3);
+    assert_eq!(m1h_samples, 3);
 
     let rid = format!("eu-north:{hour}");
-    let r1h = find_one(&app, "stats_relay_1h", doc! { "_id": &rid })
-        .await
-        .expect("relay 1h bucket");
-    assert_eq!(int(&r1h, "sample_count"), 2);
-    assert_eq!(int(&r1h, "healthy_count"), 1);
+    let (r1h_samples, r1h_healthy): (i64, i64) =
+        sqlx::query_as("SELECT sample_count, healthy_count FROM stats_relay_1h WHERE id = $1")
+            .bind(&rid)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("relay 1h bucket");
+    assert_eq!(r1h_samples, 2);
+    assert_eq!(r1h_healthy, 1);
 
     let cid = format!("{}:{}", tenant.to_hex(), hour);
-    let c1h = find_one(&app, "stats_call_1h", doc! { "_id": &cid })
+    let c1h: Value = sqlx::query_scalar("SELECT payload FROM stats_call_1h WHERE id = $1")
+        .bind(&cid)
+        .fetch_one(app.db.pool())
         .await
         .expect("call 1h bucket");
     // (3 + 5) participants × 30 s buckets.
-    assert_eq!(int(&c1h, "participant_seconds"), 240);
-    assert_eq!(int(&c1h, "relayed_seconds"), 60);
-    assert_eq!(int(&c1h, "call_seconds"), 60);
-    assert_eq!(int(&c1h, "distinct_rooms"), 1);
+    assert_eq!(c1h["participant_seconds"].as_i64().unwrap(), 240);
+    assert_eq!(c1h["relayed_seconds"].as_i64().unwrap(), 60);
+    assert_eq!(c1h["call_seconds"].as_i64().unwrap(), 60);
+    assert_eq!(c1h["distinct_rooms"].as_i64().unwrap(), 1);
 
     // Daily buckets exist and carry the sums.
     let day = hour - hour.rem_euclid(86_400);
-    let m1d = find_one(
-        &app,
-        "stats_machine_1d",
-        doc! { "_id": format!("{}:{}", agent.to_hex(), day) },
-    )
-    .await
-    .expect("machine 1d bucket");
-    assert_eq!(int(&m1d, "online_minutes"), 3);
+    let m1d_online: i64 =
+        sqlx::query_scalar("SELECT online_minutes FROM stats_machine_1d WHERE id = $1")
+            .bind(format!("{}:{}", agent.to_hex(), day))
+            .fetch_one(app.db.pool())
+            .await
+            .expect("machine 1d bucket");
+    assert_eq!(m1d_online, 3);
 
     // Re-running must not drift any counter (whole-bucket replace).
     let second = run_stats_rollup_once(&app.state).await;
     assert_eq!(second, pass_count());
-    let m1h_again = find_one(&app, "stats_machine_1h", doc! { "_id": &mid })
-        .await
-        .expect("machine 1h after rerun");
-    assert_eq!(int(&m1h_again, "online_minutes"), 3);
-    assert_eq!(int(&m1h_again, "sample_count"), 3);
-    let c1h_again = find_one(&app, "stats_call_1h", doc! { "_id": &cid })
+    let (m1h_online_again, m1h_samples_again): (i64, i64) =
+        sqlx::query_as("SELECT online_minutes, sample_count FROM stats_machine_1h WHERE id = $1")
+            .bind(&mid)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("machine 1h after rerun");
+    assert_eq!(m1h_online_again, 3);
+    assert_eq!(m1h_samples_again, 3);
+    let c1h_again: Value = sqlx::query_scalar("SELECT payload FROM stats_call_1h WHERE id = $1")
+        .bind(&cid)
+        .fetch_one(app.db.pool())
         .await
         .expect("call 1h after rerun");
-    assert_eq!(int(&c1h_again, "participant_seconds"), 240);
+    assert_eq!(c1h_again["participant_seconds"].as_i64().unwrap(), 240);
 }
 
 #[tokio::test]
@@ -294,10 +332,12 @@ async fn presence_events_ledger_appends() {
         .append_presence_event(tenant, agent, "offline")
         .await
         .expect("append offline");
-    assert_eq!(
-        count(&app, "stats_events", doc! { "agent_id": agent }).await,
-        2
-    );
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_events WHERE agent_id = $1")
+        .bind(agent)
+        .fetch_one(app.db.pool())
+        .await
+        .expect("count");
+    assert_eq!(total, 2);
 }
 
 // ── Stats PR-2 — call lifecycle + orphan sweep ──────────────────────────
@@ -320,31 +360,39 @@ async fn call_lifecycle_books_call_session_and_fills_dead_fields() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    let call1 = find_one(&app, "call_sessions", doc! { "room_id": rid })
-        .await
-        .expect("call doc created");
-    let started_first = *call1.get_datetime("started_at").unwrap();
+    let started_first: DateTime<Utc> =
+        sqlx::query_scalar("SELECT started_at FROM call_sessions WHERE room_id = $1 LIMIT 1")
+            .bind(rid)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("call row created");
     let r = app
         .auth_post(&format!("{base}/call/start"), token)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(
-        count(&app, "call_sessions", doc! { "room_id": rid }).await,
-        1
-    );
-    let room = find_one(&app, "rooms", doc! { "_id": rid }).await.unwrap();
-    let call_id = room
-        .get_object_id("current_call_id")
-        .expect("current_call_id set");
-    let call_again = find_one(&app, "call_sessions", doc! { "_id": call_id })
-        .await
-        .unwrap();
-    assert_eq!(
-        *call_again.get_datetime("started_at").unwrap(),
-        started_first
-    );
+    let call_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM call_sessions WHERE room_id = $1")
+            .bind(rid)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("count");
+    assert_eq!(call_count, 1);
+    let call_id: ObjectId =
+        sqlx::query_scalar::<_, Option<ObjectId>>("SELECT current_call_id FROM rooms WHERE id = $1")
+            .bind(rid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap()
+            .expect("current_call_id set");
+    let started_again: DateTime<Utc> =
+        sqlx::query_scalar("SELECT started_at FROM call_sessions WHERE id = $1")
+            .bind(call_id)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(started_again, started_first);
 
     // join → previously-dead rooms.peak_participant_count fills.
     let r = app
@@ -354,8 +402,13 @@ async fn call_lifecycle_books_call_session_and_fills_dead_fields() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    let room = find_one(&app, "rooms", doc! { "_id": rid }).await.unwrap();
-    assert!(int(&room, "peak_participant_count") >= 1);
+    let peak: i64 =
+        sqlx::query_scalar("SELECT peak_participant_count::bigint FROM rooms WHERE id = $1")
+            .bind(rid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert!(peak >= 1);
 
     // Hold the session >1 s so the booked seconds are non-zero.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -370,30 +423,48 @@ async fn call_lifecycle_books_call_session_and_fills_dead_fields() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
 
-    let member = find_one(
-        &app,
-        "room_members",
-        doc! { "room_id": rid, "sessions.duration": { "$gte": 1 } },
+    let total_duration: Option<i64> = sqlx::query_scalar(
+        "SELECT total_duration::bigint FROM room_members
+         WHERE room_id = $1
+           AND EXISTS (
+               SELECT 1 FROM jsonb_array_elements(sessions) s
+               WHERE (s->>'duration')::bigint >= 1
+           )
+         LIMIT 1",
     )
-    .await;
-    assert!(member.is_some(), "closed session should carry a duration");
-    let member = member.unwrap();
-    assert!(int(&member, "total_duration") >= 1);
-
-    let call = find_one(&app, "call_sessions", doc! { "_id": call_id })
-        .await
-        .unwrap();
-    assert!(int(&call, "participant_seconds") >= 1);
+    .bind(rid)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap();
     assert!(
-        call.get_datetime("ended_at").is_ok(),
+        total_duration.is_some(),
+        "closed session should carry a duration"
+    );
+    assert!(total_duration.unwrap() >= 1);
+
+    let call = sqlx::query(
+        "SELECT participant_seconds, ended_at, end_reason FROM call_sessions WHERE id = $1",
+    )
+    .bind(call_id)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    let participant_seconds: i64 = call.get("participant_seconds");
+    let ended_at: Option<DateTime<Utc>> = call.get("ended_at");
+    let end_reason: Option<String> = call.get("end_reason");
+    assert!(participant_seconds >= 1);
+    assert!(
+        ended_at.is_some(),
         "last leaver must auto-end the call instance"
     );
-    assert_eq!(call.get_str("end_reason").unwrap(), "last_left");
-    let room = find_one(&app, "rooms", doc! { "_id": rid }).await.unwrap();
-    assert!(
-        room.get_object_id("current_call_id").is_err(),
-        "current_call_id cleared on end"
-    );
+    assert_eq!(end_reason.as_deref(), Some("last_left"));
+    let cleared_call_id: Option<ObjectId> =
+        sqlx::query_scalar("SELECT current_call_id FROM rooms WHERE id = $1")
+            .bind(rid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert!(cleared_call_id.is_none(), "current_call_id cleared on end");
 }
 
 // ── Stats PR-3 — platform admin + query APIs ────────────────────────────
@@ -547,26 +618,28 @@ async fn tenant_calls_series_reads_rollups() {
     let seeded = app.seed_tenant("statsq").await;
     let tid_oid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
     let hour = bucket_start(unix_now(), 3600) - 3600;
-    app.state
-        .db
-        .collection::<Document>("stats_call_1h")
-        .insert_one(doc! {
-            "_id": format!("{}:{}", tid_oid.to_hex(), hour),
-            "tenant_id": tid_oid,
-            "ts": bson::DateTime::from_millis(hour * 1000),
-            "sample_count": 10,
-            "participant_seconds": 600_i64,
-            "relayed_seconds": 60_i64,
-            "direct_seconds": 540_i64,
-            "call_seconds": 300_i64,
-            "peak_participants": 4,
-            "send_bps": 1_000_000.0,
-            "recv_bps": 800_000.0,
-            "loss_pct": 0.2,
-            "distinct_rooms": 1,
-        })
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO stats_call_1h (id, tenant_id, ts, payload)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(format!("{}:{}", tid_oid.to_hex(), hour))
+    .bind(tid_oid)
+    .bind(from_millis(hour * 1000))
+    .bind(json!({
+        "sample_count": 10,
+        "participant_seconds": 600,
+        "relayed_seconds": 60,
+        "direct_seconds": 540,
+        "call_seconds": 300,
+        "peak_participants": 4,
+        "send_bps": 1_000_000.0,
+        "recv_bps": 800_000.0,
+        "loss_pct": 0.2,
+        "distinct_rooms": 1,
+    }))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let r = app
         .auth_get(
             &format!("/api/tenant/{}/stats/calls?range=7d", seeded.tenant_id),
@@ -598,11 +671,10 @@ async fn desktops_are_counted_by_type_and_arm_per_org_and_fleet_wide() {
     let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
     let other_tid = ObjectId::parse_str(&other.tenant_id).unwrap();
     let brief = |kind: &str, arm: &str| {
-        doc! {
+        json!({
             "session": "user", "type": kind, "capture_arm": arm, "input_reach": "none",
-        }
+        })
     };
-    let agents = app.state.db.collection::<Document>("agents");
     let rows = [
         // (tenant, name, presence, desktop brief, deleted)
         (
@@ -640,27 +712,22 @@ async fn desktops_are_counted_by_type_and_arm_per_org_and_fleet_wide() {
         ),
     ];
     for (tenant, name, presence, desktop, deleted) in rows {
-        let mut caps = doc! { "codecs": ["h264"] };
+        let mut caps = json!({ "codecs": ["h264"] });
         if let Some(d) = desktop {
-            caps.insert("desktop", d);
+            caps["desktop"] = d;
         }
-        let deleted_at = if deleted {
-            bson::Bson::DateTime(bson::DateTime::now())
-        } else {
-            bson::Bson::Null
-        };
-        agents
-            .insert_one(doc! {
-                "_id": ObjectId::new(), "tenant_id": tenant, "name": name,
-                // The plain unique {tenant_id, machine_id} index (see the
-                // uptime test below): every row needs its own.
-                "machine_id": format!("machine-{name}"),
-                "last_presence": presence,
-                "capabilities": caps,
-                "deleted_at": deleted_at,
-            })
-            .await
-            .unwrap();
+        let deleted_at = deleted.then(now_ms_truncated);
+        insert_synthetic_agent(
+            &app,
+            ObjectId::new(),
+            tenant,
+            name,
+            None,
+            Some(presence),
+            caps,
+            deleted_at,
+        )
+        .await;
     }
 
     let r = app
@@ -724,41 +791,35 @@ async fn uptime_intervals_reconstruct_presence_and_admit_ignorance() {
         (flappy, "flappy", Some("Flappy build box"), "offline"),
         (quiet, "quiet", None, "online"),
     ] {
-        app.state
-            .db
-            .collection::<Document>("agents")
-            .insert_one(doc! {
-                "_id": id, "tenant_id": tid, "name": name, "display_name": display,
-                // `machine_id` is REQUIRED here even though nothing in this
-                // test reads it: `agents` carries a plain (non-partial) unique
-                // index on {tenant_id, machine_id}, so two rows omitting the
-                // field both index as null and the second insert 11000s.
-                // Enrollment always sets one, so a row without it is not a
-                // shape the product ever produces.
-                "machine_id": format!("machine-{name}"),
-                "last_presence": presence, "deleted_at": bson::Bson::Null,
-            })
-            .await
-            .unwrap();
+        insert_synthetic_agent(
+            &app,
+            id,
+            tid,
+            name,
+            display,
+            Some(presence),
+            json!({}),
+            None,
+        )
+        .await;
     }
     // Ledger begins 6 h ago (the feature's own start), flappy goes
     // offline 2 h ago. `quiet` never appears in the ledger.
-    let ev = |agent: ObjectId, secs_ago: i64, presence: &str| {
-        doc! {
-            "tenant_id": tid, "agent_id": agent,
-            "ts": bson::DateTime::from_millis((now - secs_ago) * 1000),
-            "presence": presence,
-        }
-    };
-    app.state
-        .db
-        .collection::<Document>("stats_events")
-        .insert_many(vec![
-            ev(flappy, 6 * 3600, "online"),
-            ev(flappy, 2 * 3600, "offline"),
-        ])
+    for (agent, secs_ago, presence) in [(flappy, 6 * 3600, "online"), (flappy, 2 * 3600, "offline")]
+    {
+        sqlx::query(
+            "INSERT INTO stats_events (id, tenant_id, agent_id, ts, presence)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(ObjectId::new())
+        .bind(tid)
+        .bind(agent)
+        .bind(from_millis((now - secs_ago) * 1000))
+        .bind(presence)
+        .execute(app.db.pool())
         .await
         .unwrap();
+    }
 
     let r = app
         .auth_get(
@@ -833,35 +894,30 @@ async fn usage_detail_names_each_device_by_its_display_name() {
         (named, "build-01", Some("Build server")),
         (unnamed, "kiosk-03", None),
     ] {
-        app.state
-            .db
-            .collection::<Document>("agents")
-            .insert_one(doc! {
-                "_id": id, "tenant_id": tid, "name": name, "display_name": display,
-                // The {tenant_id, machine_id} unique index — see the uptime test.
-                "machine_id": format!("machine-{name}"),
-                "deleted_at": bson::Bson::Null,
-            })
-            .await
-            .unwrap();
+        insert_synthetic_agent(&app, id, tid, name, display, None, json!({}), None).await;
     }
     // One finished remote session against each device, both inside the window.
-    let at = |secs_ago: i64| bson::DateTime::from_millis((now - secs_ago) * 1000);
-    let session = |agent: ObjectId, from: i64, to: i64| {
-        doc! {
-            "_id": ObjectId::new(), "tenant_id": tid, "agent_id": agent,
-            "controller_user_id": uid, "started_at": at(from), "ended_at": at(to),
-        }
-    };
-    app.state
-        .db
-        .collection::<Document>("remote_sessions")
-        .insert_many(vec![
-            session(named, 3 * 3600, 2 * 3600),
-            session(unnamed, 3600, 1800),
-        ])
+    let at = |secs_ago: i64| from_millis((now - secs_ago) * 1000);
+    for (agent, from, to) in [(named, 3 * 3600, 2 * 3600), (unnamed, 3600, 1800)] {
+        let started = at(from);
+        sqlx::query(
+            "INSERT INTO remote_sessions (
+                 id, tenant_id, agent_id, controller_user_id, permissions, phase,
+                 created_at, started_at, ended_at
+             )
+             VALUES ($1, $2, $3, $4, $5, 'ended', $6, $6, $7)",
+        )
+        .bind(ObjectId::new())
+        .bind(tid)
+        .bind(agent)
+        .bind(uid)
+        .bind(json!("VIEW"))
+        .bind(started)
+        .bind(at(to))
+        .execute(app.db.pool())
         .await
         .unwrap();
+    }
 
     let r = app
         .auth_get(
@@ -932,21 +988,11 @@ async fn page_view_beacon_normalizes_paths_and_admin_reads_them_back() {
     assert_eq!(r.status().as_u16(), 200);
 
     // Stored paths must carry NO identifiers.
-    let stored: Vec<String> = {
-        let mut out = Vec::new();
-        let mut cur = app
-            .state
-            .db
-            .collection::<Document>("page_views")
-            .find(doc! {})
-            .await
-            .unwrap();
-        while let Ok(Some(d)) = futures::TryStreamExt::try_next(&mut cur).await {
-            out.push(d.get_str("path").unwrap_or_default().to_string());
-        }
-        out.sort();
-        out
-    };
+    let mut stored: Vec<String> = sqlx::query_scalar("SELECT path FROM page_views")
+        .fetch_all(app.db.pool())
+        .await
+        .unwrap();
+    stored.sort();
     assert_eq!(
         stored,
         vec![

@@ -1384,6 +1384,8 @@ import {
   BACKBONE_LINKS_SOURCE_ID,
   BACKBONE_MGMT_PATHS_SOURCE_ID,
   buildGlobeStyle,
+  HOVER_BADGES_SOURCE_ID,
+  HOVER_LINKS_SOURCE_ID,
   LINK_BADGES_SOURCE_ID,
   LINKS_SOURCE_ID,
   MARKER_LABEL_LAYER_IDS,
@@ -1612,8 +1614,10 @@ const maxZoomSpanHint = computed(() =>
 )
 const selectedNode = ref<GlobeNode | null>(null)
 const selectedCluster = ref<DisplayCluster | null>(null)
-const selectedLink = ref<AggregatedLink | null>(null)
-const selectedBackboneArc = ref<GlobeArc | null>(null)
+// P1-32: Store stable link keys instead of captured snapshots so the detail
+// panel stays live across data updates and auto-closes if the link disappears.
+const selectedLinkKey = ref<string | null>(null)
+const selectedBackboneArcKey = ref<string | null>(null)
 const showingUnknownList = ref(false)
 const showingAllDevicesList = ref(false)
 const hoveredDisplayId = ref<string | null>(null)
@@ -1667,6 +1671,29 @@ let hoverCloseTimer: ReturnType<typeof setTimeout> | null = null
 let flowInterval: ReturnType<typeof setInterval> | null = null
 let flowStopTimer: ReturnType<typeof setTimeout> | null = null
 let flowStep = 0
+let flowDeadlineAt = 0
+let flowPausedRemainingMs = 0
+
+// Visibility, stage-geometry cache, rAF Fresnel scheduler & 250ms fixed-window data coalescer
+let cachedStageW = 0
+let cachedStageH = 0
+let fresnelRafId: number | null = null
+let lastFresnelOpacity = ''
+let lastFresnelCx = ''
+let lastFresnelCy = ''
+let lastFresnelR = ''
+const SYNC_COALESCE_WINDOW_MS = 250
+let syncCoalesceTimer: ReturnType<typeof setTimeout> | null = null
+let lastDataSyncAt = -Infinity
+let sourcesDirty = false
+
+// P2-8: Monotonic clock for interval/deadline arithmetic so wall-clock / NTP
+// rollbacks can never stretch a 250ms coalesce window into hours.
+function monotonicNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()
+}
 
 interface ActiveSpiderfy {
   cluster: DisplayCluster
@@ -1696,6 +1723,7 @@ const fullPage = useFullPage({
     void nextTick(() => {
       const map = mapRef.value
       if (!map) return
+      measureStageSize()
       map.resize()
       // Fix #1: Re-fit globe cleanly to 85–90% diameter on entering/exiting full-page!
       userManuallyZoomed = false
@@ -1846,6 +1874,22 @@ const egoLinks = computed<AggregatedLink[]>(() => {
       minRttMs: effectiveMinRttMs.value,
     },
   )
+})
+
+const selectedLink = computed<AggregatedLink | null>(() => {
+  const key = selectedLinkKey.value
+  if (!key || isBackboneView.value) return null
+  return (
+    egoLinks.value.find((l) => l.key === key) ??
+    linkAgg.value.allAggregated.find((l) => l.key === key) ??
+    null
+  )
+})
+
+const selectedBackboneArc = computed<GlobeArc | null>(() => {
+  const key = selectedBackboneArcKey.value
+  if (!key || !isBackboneView.value) return null
+  return activeBackboneArcs.value.find((a) => a.key === key) ?? null
 })
 
 const selectedNodeDisplayId = computed(() =>
@@ -2197,7 +2241,8 @@ function toggleAllDevicesList(): void {
   } else {
     collapseSpiderfy()
     selectedNode.value = null
-    selectedLink.value = null
+    selectedLinkKey.value = null
+    selectedBackboneArcKey.value = null
     selectedCluster.value = null
     showingUnknownList.value = false
     showingAllDevicesList.value = true
@@ -2219,10 +2264,29 @@ function openMobileSheetTab(tab: 'details' | 'filters' | 'list'): void {
 
 // ── Fit Globe (Fix #1) & 360° Fresnel Rim Sync (Fix #5) ───────────────────────
 
-function getStageDimensions(): { width: number; height: number } {
+function measureStageSize(): { width: number; height: number } {
   const rect = mapHostEl.value?.getBoundingClientRect()
-  if (rect && rect.width > 40 && rect.height > 40) {
-    return { width: rect.width, height: rect.height }
+  // Ignore hidden 0x0 measurements so cached geometry survives tab hide / collapsed layout.
+  if (rect && rect.width >= 10 && rect.height >= 10) {
+    cachedStageW = rect.width
+    cachedStageH = rect.height
+    if (rect.width > 40) stageWidthPx.value = rect.width
+    return { width: cachedStageW, height: cachedStageH }
+  }
+  return { width: cachedStageW, height: cachedStageH }
+}
+
+function getCachedStageSize(): { width: number; height: number } {
+  if (cachedStageW >= 10 && cachedStageH >= 10) {
+    return { width: cachedStageW, height: cachedStageH }
+  }
+  return measureStageSize()
+}
+
+function getStageDimensions(forceMeasure = false): { width: number; height: number } {
+  const { width, height } = forceMeasure ? measureStageSize() : getCachedStageSize()
+  if (width > 40 && height > 40) {
+    return { width, height }
   }
   const fallbackW = isMobile.value ? Math.max(300, viewportWidth.value - 24) : 1080
   const fallbackH = isFullLayout.value
@@ -2305,8 +2369,8 @@ function switchViewMode(nextMode: 'devices' | 'backbone'): void {
   collapseSpiderfy()
   selectedNode.value = null
   selectedCluster.value = null
-  selectedLink.value = null
-  selectedBackboneArc.value = null
+  selectedLinkKey.value = null
+  selectedBackboneArcKey.value = null
   showingUnknownList.value = false
   showingAllDevicesList.value = false
   hoverCard.value = null
@@ -2381,6 +2445,26 @@ function applyCameraPadding(animate = true): void {
   syncFresnelRim()
 }
 
+function scheduleFresnelRimSync(): void {
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (fresnelRafId !== null) return
+  if (typeof requestAnimationFrame === 'undefined') {
+    syncFresnelRim()
+    return
+  }
+  fresnelRafId = requestAnimationFrame(() => {
+    fresnelRafId = null
+    syncFresnelRim()
+  })
+}
+
+function cancelFresnelRimSync(): void {
+  if (fresnelRafId !== null) {
+    cancelAnimationFrame(fresnelRafId)
+    fresnelRafId = null
+  }
+}
+
 function syncFresnelRim(): void {
   const map = mapRef.value
   const svg = fresnelSvgEl.value
@@ -2389,36 +2473,47 @@ function syncFresnelRim(): void {
   const stroke = fresnelStrokeEl.value
   if (!map || !svg || !outer || !inner || !stroke) return
 
-  const rect = mapHostEl.value?.getBoundingClientRect()
-  if (!rect || rect.width < 10 || rect.height < 10) return
+  const { width, height } = getCachedStageSize()
+  if (width < 10 || height < 10) return
 
   const pad = map.getPadding()
   const circle = computeGlobeScreenCircle(
-    rect.width,
-    rect.height,
+    width,
+    height,
     map.getZoom(),
     map.getCenter().lat,
     pad,
   )
   lastGlobeRadiusPx = circle.radius
 
-  svg.style.opacity = String(circle.rimOpacity)
+  const opacityStr = circle.rimOpacity <= 0.001 ? '0' : String(circle.rimOpacity)
+  if (opacityStr !== lastFresnelOpacity) {
+    svg.style.opacity = opacityStr
+    lastFresnelOpacity = opacityStr
+  }
   if (circle.rimOpacity <= 0.001) return
 
   const cx = circle.cx.toFixed(1)
   const cy = circle.cy.toFixed(1)
-  const r = circle.radius
+  const rStr = circle.radius.toFixed(1)
+  if (cx === lastFresnelCx && cy === lastFresnelCy && rStr === lastFresnelR) {
+    return
+  }
+  lastFresnelCx = cx
+  lastFresnelCy = cy
+  lastFresnelR = rStr
+
   outer.setAttribute('cx', cx)
   outer.setAttribute('cy', cy)
-  outer.setAttribute('r', (r * 1.15).toFixed(1))
+  outer.setAttribute('r', (circle.radius * 1.15).toFixed(1))
 
   inner.setAttribute('cx', cx)
   inner.setAttribute('cy', cy)
-  inner.setAttribute('r', r.toFixed(1))
+  inner.setAttribute('r', rStr)
 
   stroke.setAttribute('cx', cx)
   stroke.setAttribute('cy', cy)
-  stroke.setAttribute('r', r.toFixed(1))
+  stroke.setAttribute('r', rStr)
 }
 
 // ── Mobile 3-Snap Sheet Pointer Drag (S10) ────────────────────────────────────
@@ -2569,6 +2664,8 @@ function triggerSelectionPulse(lonLat: readonly [number, number] | null): void {
 }
 
 function stopFlowingDash(): void {
+  flowDeadlineAt = 0
+  flowPausedRemainingMs = 0
   if (flowInterval) {
     clearInterval(flowInterval)
     flowInterval = null
@@ -2588,11 +2685,34 @@ function stopFlowingDash(): void {
   }
 }
 
-function startFlowingDashOnSelection(): void {
+function pauseFlowingDashForVisibility(): void {
+  if (flowInterval === null) return
+  const remaining = Math.max(0, flowDeadlineAt - monotonicNow())
+  clearInterval(flowInterval)
+  flowInterval = null
+  if (flowStopTimer) {
+    clearTimeout(flowStopTimer)
+    flowStopTimer = null
+  }
+  flowPausedRemainingMs = remaining
+}
+
+function resumeFlowingDashAfterVisibility(): void {
+  if (flowPausedRemainingMs <= 0) return
+  const remaining = flowPausedRemainingMs
+  flowPausedRemainingMs = 0
+  startFlowingDashOnSelection(remaining)
+}
+
+function startFlowingDashOnSelection(durationMs = 10_000): void {
   stopFlowingDash()
   if (prefersReducedMotion.value || !styleReady.value || !mapRef.value) return
   const hasPinnedSelection = Boolean(selectedLink.value || selectedNode.value || selectedCluster.value)
-  if (!hasPinnedSelection) return
+  if (!hasPinnedSelection || durationMs <= 0) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    flowPausedRemainingMs = durationMs
+    return
+  }
 
   const relayFrames: number[][] = [
     [4, 3],
@@ -2608,7 +2728,12 @@ function startFlowingDashOnSelection(): void {
     [1.5, 2, 0.5, 0],
   ]
   flowStep = 0
+  flowDeadlineAt = monotonicNow() + durationMs
   flowInterval = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      pauseFlowingDashForVisibility()
+      return
+    }
     const map = mapRef.value
     if (!map || !styleReady.value) {
       stopFlowingDash()
@@ -2634,7 +2759,7 @@ function startFlowingDashOnSelection(): void {
   // S5 R10: stop automatically after <= 10 seconds -> 0 idle WebGL frames thereafter
   flowStopTimer = setTimeout(() => {
     stopFlowingDash()
-  }, 10_000)
+  }, durationMs)
 }
 
 // ── Map Data Synchronization (Markers, Edge Placement, Accuracy Circles, Links) ─
@@ -2674,9 +2799,9 @@ function buildBackboneMarkerFeatures(map: MapLibreMap): {
 
   const z = map.getZoom()
   const center = map.getCenter()
-  const rect = mapHostEl.value?.getBoundingClientRect()
-  const stageW = rect?.width || 800
-  const stageH = rect?.height || (props.height > 0 ? props.height : 640)
+  const { width: cachedW, height: cachedH } = getCachedStageSize()
+  const stageW = cachedW || 800
+  const stageH = cachedH || (props.height > 0 ? props.height : 640)
 
   const selNodeId = selectedNode.value?.id ?? null
   const selArc = selectedBackboneArc.value
@@ -2744,9 +2869,9 @@ function buildMarkerFeatures(map: MapLibreMap): {
   const selClusterId = selectedCluster.value?.id ?? selectedNodeDisplayId.value ?? null
   const z = map.getZoom()
   const center = map.getCenter()
-  const rect = mapHostEl.value?.getBoundingClientRect()
-  const stageW = rect?.width || 800
-  const stageH = rect?.height || (props.height > 0 ? props.height : 640)
+  const { width: cachedW, height: cachedH } = getCachedStageSize()
+  const stageW = cachedW || 800
+  const stageH = cachedH || (props.height > 0 ? props.height : 640)
 
   // Pre-project visible clusters so we can suppress duplicate co-located place labels
   // (e.g., control-centre country point overlapping a same-city Singapore cluster — Fix #2).
@@ -2842,12 +2967,37 @@ function refreshMarkerEdgePlacements(): void {
   markerSrc?.setData({ type: 'FeatureCollection', features })
 }
 
-function syncAccuracyCircles(map: MapLibreMap): void {
-  const src = map.getSource(ACCURACY_CIRCLES_SOURCE_ID) as GeoJSONSource | undefined
+const EMPTY_GEOJSON: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] }
+
+const sourceHasData: Record<string, boolean> = {
+  [ACCURACY_CIRCLES_SOURCE_ID]: false,
+  [LINKS_SOURCE_ID]: false,
+  [LINK_BADGES_SOURCE_ID]: false,
+  [BACKBONE_MGMT_PATHS_SOURCE_ID]: false,
+  [BACKBONE_LINKS_SOURCE_ID]: false,
+  [BACKBONE_ARROWS_SOURCE_ID]: false,
+  [BACKBONE_DEVICES_SOURCE_ID]: false,
+  [HOVER_LINKS_SOURCE_ID]: false,
+  [HOVER_BADGES_SOURCE_ID]: false,
+}
+
+function setGeoJsonSourceData(
+  map: MapLibreMap,
+  sourceId: string,
+  data: GeoJSON.FeatureCollection,
+): void {
+  const isEmpty = data.features.length === 0
+  if (isEmpty && !sourceHasData[sourceId]) return
+  const src = map.getSource(sourceId) as GeoJSONSource | undefined
   if (!src) return
+  src.setData(isEmpty ? EMPTY_GEOJSON : data)
+  sourceHasData[sourceId] = !isEmpty
+}
+
+function syncAccuracyCircles(map: MapLibreMap): void {
   const z = map.getZoom()
   if (isBackboneView.value || z < 3) {
-    src.setData({ type: 'FeatureCollection', features: [] })
+    setGeoJsonSourceData(map, ACCURACY_CIRCLES_SOURCE_ID, EMPTY_GEOJSON)
     return
   }
   const features: Array<GeoJSON.Feature<GeoJSON.LineString>> = []
@@ -2863,10 +3013,8 @@ function syncAccuracyCircles(map: MapLibreMap): void {
       properties: { key: g.key, radiusKm: g.accuracyRadiusKm },
     })
   }
-  src.setData({ type: 'FeatureCollection', features })
+  setGeoJsonSourceData(map, ACCURACY_CIRCLES_SOURCE_ID, { type: 'FeatureCollection', features })
 }
-
-const EMPTY_GEOJSON: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] }
 
 let lastBackboneStats = {
   mgmtPaths: 0,
@@ -2875,9 +3023,186 @@ let lastBackboneStats = {
   overlayDevices: 0,
 }
 
+function syncHoverLinkOverlay(mapArg?: MapLibreMap | null): void {
+  const map = mapArg ?? mapRef.value
+  if (!map || !styleReady.value) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    sourcesDirty = true
+    return
+  }
+  const key = hoveredLinkKey.value
+  if (!key) {
+    setGeoJsonSourceData(map, HOVER_LINKS_SOURCE_ID, EMPTY_GEOJSON)
+    setGeoJsonSourceData(map, HOVER_BADGES_SOURCE_ID, EMPTY_GEOJSON)
+    return
+  }
+
+  if (isBackboneView.value) {
+    const arc = activeBackboneArcs.value.find((a) => a.key === key)
+    if (!arc) {
+      setGeoJsonSourceData(map, HOVER_LINKS_SOURCE_ID, EMPTY_GEOJSON)
+      setGeoJsonSourceData(map, HOVER_BADGES_SOURCE_ID, EMPTY_GEOJSON)
+      return
+    }
+    const { lines, badges } = buildBackboneLinksGeoJson(
+      [arc],
+      backboneResolved.value.placedById,
+      props.themeMode,
+      { hoveredLinkKey: key, selectedLinkKey: selectedBackboneArc.value?.key ?? null },
+    )
+    const overlayLines: GeoJSON.FeatureCollection = {
+      type: 'FeatureCollection',
+      features: lines.features.map((f) => {
+        const st = f.properties.state
+        const hoverPattern = st === 'stalled' ? 'dotted' : st === 'disabled' ? 'derp' : 'solid'
+        return {
+          ...f,
+          properties: {
+            ...f.properties,
+            hoverKind: 'backbone',
+            hoverPattern,
+            stalled: st === 'stalled',
+          },
+        }
+      }),
+    }
+    setGeoJsonSourceData(map, HOVER_LINKS_SOURCE_ID, overlayLines)
+    setGeoJsonSourceData(map, HOVER_BADGES_SOURCE_ID, badges)
+    return
+  }
+
+  const egoLink = egoLinks.value.find((l) => l.key === key)
+  const targetLink = egoLink ?? linkAgg.value.displayed.find((l) => l.key === key)
+  if (!targetLink) {
+    setGeoJsonSourceData(map, HOVER_LINKS_SOURCE_ID, EMPTY_GEOJSON)
+    setGeoJsonSourceData(map, HOVER_BADGES_SOURCE_ID, EMPTY_GEOJSON)
+    return
+  }
+  const { lines, badges } = buildLinkGeoJson(
+    egoLink ? [] : [targetLink],
+    egoLink ? [targetLink] : [],
+    {
+      hoveredLinkKey: key,
+      selectedLinkKey: selectedLink.value?.key ?? null,
+      hasEgoFocus: Boolean(egoLink),
+    },
+  )
+  const overlayLines: GeoJSON.FeatureCollection = {
+    type: 'FeatureCollection',
+    features: lines.features.map((f) => {
+      const p = f.properties
+      const hoverPattern =
+        p.stalled || p.carrier === 'blocked'
+          ? 'dotted'
+          : p.carrier === 'tunnel'
+            ? 'tunnel'
+            : p.carrier === 'relay'
+              ? 'relay'
+              : p.carrier === 'derp'
+                ? 'derp'
+                : 'solid'
+      return {
+        ...f,
+        properties: {
+          ...p,
+          hoverKind: 'device',
+          hoverPattern,
+        },
+      }
+    }),
+  }
+  setGeoJsonSourceData(map, HOVER_LINKS_SOURCE_ID, overlayLines)
+  setGeoJsonSourceData(map, HOVER_BADGES_SOURCE_ID, badges)
+}
+
+/** Targeted hover-focus refresh: updates ONLY active-mode link sources without
+ *  rebuilding markers, accuracy circles, backbone device dots, or inactive sources. */
+function syncHoverFocusLinks(): void {
+  const map = mapRef.value
+  if (!map || !styleReady.value) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    sourcesDirty = true
+    return
+  }
+
+  if (isBackboneView.value) {
+    const focusedNodeId = hoveredBackboneNodeId.value ?? selectedNode.value?.id ?? null
+    const hasSelection = Boolean(selectedNode.value || selectedBackboneArc.value)
+
+    const mgmtPaths = buildBackboneMgmtPathsGeoJson(
+      backboneResolved.value.placed,
+      activeBackboneArcs.value,
+      { focusedNodeId, hasSelection },
+    )
+    setGeoJsonSourceData(map, BACKBONE_MGMT_PATHS_SOURCE_ID, mgmtPaths)
+
+    const { lines, arrows, badges } = buildBackboneLinksGeoJson(
+      activeBackboneArcs.value,
+      backboneResolved.value.placedById,
+      props.themeMode,
+      {
+        hoveredLinkKey: null,
+        selectedLinkKey: selectedBackboneArc.value?.key ?? null,
+        focusedNodeId,
+      },
+    )
+    setGeoJsonSourceData(map, BACKBONE_LINKS_SOURCE_ID, lines)
+    setGeoJsonSourceData(map, BACKBONE_ARROWS_SOURCE_ID, arrows)
+    setGeoJsonSourceData(map, LINK_BADGES_SOURCE_ID, badges)
+  } else {
+    const hasSpiderfy = Boolean(activeSpiderfy.value)
+    const hasEgo = Boolean(activeFocus.value && egoLinks.value.length > 0)
+    const { lines, badges } = buildLinkGeoJson(linkAgg.value.displayed, egoLinks.value, {
+      hoveredLinkKey: null,
+      selectedLinkKey: selectedLink.value?.key ?? null,
+      hasEgoFocus: hasEgo,
+      dimAll: hasSpiderfy && !hasEgo,
+    })
+    setGeoJsonSourceData(map, LINKS_SOURCE_ID, lines)
+    setGeoJsonSourceData(map, LINK_BADGES_SOURCE_ID, badges)
+  }
+
+  syncHoverLinkOverlay(map)
+}
+
+function scheduleCoalescedSyncMapSources(): void {
+  if (typeof document !== 'undefined' && document.hidden) {
+    sourcesDirty = true
+    return
+  }
+  const now = monotonicNow()
+  const elapsed = now - lastDataSyncAt
+  if ((elapsed < 0 || elapsed >= SYNC_COALESCE_WINDOW_MS) && syncCoalesceTimer === null) {
+    lastDataSyncAt = now
+    syncMapSources()
+    return
+  }
+  if (syncCoalesceTimer !== null) return
+  const waitMs = Math.max(0, SYNC_COALESCE_WINDOW_MS - elapsed)
+  syncCoalesceTimer = setTimeout(() => {
+    syncCoalesceTimer = null
+    if (typeof document !== 'undefined' && document.hidden) {
+      sourcesDirty = true
+      return
+    }
+    lastDataSyncAt = monotonicNow()
+    syncMapSources()
+  }, waitMs)
+}
+
 function syncMapSources(): void {
   const map = mapRef.value
   if (!map || !styleReady.value) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    sourcesDirty = true
+    return
+  }
+  if (syncCoalesceTimer !== null) {
+    clearTimeout(syncCoalesceTimer)
+    syncCoalesceTimer = null
+  }
+  sourcesDirty = false
+  lastDataSyncAt = monotonicNow()
 
   applyViewModeLayerVisibility(map, activeViewMode.value, showDevices.value)
 
@@ -2888,15 +3213,8 @@ function syncMapSources(): void {
 
   syncAccuracyCircles(map)
 
-  const linksSrc = map.getSource(LINKS_SOURCE_ID) as GeoJSONSource | undefined
-  const badgesSrc = map.getSource(LINK_BADGES_SOURCE_ID) as GeoJSONSource | undefined
-  const bbMgmtSrc = map.getSource(BACKBONE_MGMT_PATHS_SOURCE_ID) as GeoJSONSource | undefined
-  const bbLinksSrc = map.getSource(BACKBONE_LINKS_SOURCE_ID) as GeoJSONSource | undefined
-  const bbArrowsSrc = map.getSource(BACKBONE_ARROWS_SOURCE_ID) as GeoJSONSource | undefined
-  const bbDevicesSrc = map.getSource(BACKBONE_DEVICES_SOURCE_ID) as GeoJSONSource | undefined
-
   if (isBackboneView.value) {
-    linksSrc?.setData(EMPTY_GEOJSON)
+    setGeoJsonSourceData(map, LINKS_SOURCE_ID, EMPTY_GEOJSON)
 
     const focusedNodeId = hoveredBackboneNodeId.value ?? selectedNode.value?.id ?? null
     const hasSelection = Boolean(selectedNode.value || selectedBackboneArc.value)
@@ -2906,26 +3224,26 @@ function syncMapSources(): void {
       activeBackboneArcs.value,
       { focusedNodeId, hasSelection },
     )
-    bbMgmtSrc?.setData(mgmtPaths)
+    setGeoJsonSourceData(map, BACKBONE_MGMT_PATHS_SOURCE_ID, mgmtPaths)
 
     const { lines, arrows, badges } = buildBackboneLinksGeoJson(
       activeBackboneArcs.value,
       backboneResolved.value.placedById,
       props.themeMode,
       {
-        hoveredLinkKey: hoveredLinkKey.value,
+        hoveredLinkKey: null,
         selectedLinkKey: selectedBackboneArc.value?.key ?? null,
         focusedNodeId,
       },
     )
-    bbLinksSrc?.setData(lines)
-    bbArrowsSrc?.setData(arrows)
-    badgesSrc?.setData(badges)
+    setGeoJsonSourceData(map, BACKBONE_LINKS_SOURCE_ID, lines)
+    setGeoJsonSourceData(map, BACKBONE_ARROWS_SOURCE_ID, arrows)
+    setGeoJsonSourceData(map, LINK_BADGES_SOURCE_ID, badges)
 
     const devOverlay = showDevices.value
       ? buildBackboneDevicesOverlayGeoJson(deviceDatasetNodes.value, loadedGazetteer.value)
       : EMPTY_GEOJSON
-    bbDevicesSrc?.setData(devOverlay)
+    setGeoJsonSourceData(map, BACKBONE_DEVICES_SOURCE_ID, devOverlay)
 
     lastBackboneStats = {
       mgmtPaths: mgmtPaths.features.length,
@@ -2934,25 +3252,26 @@ function syncMapSources(): void {
       overlayDevices: devOverlay.features.length,
     }
   } else {
-    bbMgmtSrc?.setData(EMPTY_GEOJSON)
-    bbLinksSrc?.setData(EMPTY_GEOJSON)
-    bbArrowsSrc?.setData(EMPTY_GEOJSON)
-    bbDevicesSrc?.setData(EMPTY_GEOJSON)
+    setGeoJsonSourceData(map, BACKBONE_MGMT_PATHS_SOURCE_ID, EMPTY_GEOJSON)
+    setGeoJsonSourceData(map, BACKBONE_LINKS_SOURCE_ID, EMPTY_GEOJSON)
+    setGeoJsonSourceData(map, BACKBONE_ARROWS_SOURCE_ID, EMPTY_GEOJSON)
+    setGeoJsonSourceData(map, BACKBONE_DEVICES_SOURCE_ID, EMPTY_GEOJSON)
     lastBackboneStats = { mgmtPaths: 0, links: 0, arrows: 0, overlayDevices: 0 }
 
     const hasSpiderfy = Boolean(activeSpiderfy.value)
     const hasEgo = Boolean(activeFocus.value && egoLinks.value.length > 0)
     const { lines, badges } = buildLinkGeoJson(linkAgg.value.displayed, egoLinks.value, {
-      hoveredLinkKey: hoveredLinkKey.value,
+      hoveredLinkKey: null,
       selectedLinkKey: selectedLink.value?.key ?? null,
       hasEgoFocus: hasEgo,
       dimAll: hasSpiderfy && !hasEgo,
     })
 
-    linksSrc?.setData(lines)
-    badgesSrc?.setData(badges)
+    setGeoJsonSourceData(map, LINKS_SOURCE_ID, lines)
+    setGeoJsonSourceData(map, LINK_BADGES_SOURCE_ID, badges)
   }
 
+  syncHoverLinkOverlay(map)
   emitMetrics()
 }
 
@@ -2980,7 +3299,8 @@ async function openSpiderfyForCluster(cluster: DisplayCluster): Promise<void> {
   if (mode === 'list') {
     collapseSpiderfy()
     selectedNode.value = null
-    selectedLink.value = null
+    selectedLinkKey.value = null
+    selectedBackboneArcKey.value = null
     showingUnknownList.value = false
     showingAllDevicesList.value = false
     selectedCluster.value = cluster
@@ -3043,7 +3363,8 @@ async function openSpiderfyForCluster(cluster: DisplayCluster): Promise<void> {
 
 function onSelectSpiderfyNode(node: GlobeNode): void {
   selectedNode.value = node
-  selectedLink.value = null
+  selectedLinkKey.value = null
+  selectedBackboneArcKey.value = null
   showingUnknownList.value = false
   showingAllDevicesList.value = false
   selectedCluster.value = null
@@ -3064,12 +3385,12 @@ function onSelectSpiderfyNode(node: GlobeNode): void {
 
 function onHoverSpiderfyNode(node: GlobeNode | null): void {
   hoveredNode.value = node
-  syncMapSources()
+  syncHoverFocusLinks()
 }
 
 function selectAggregatedLink(link: AggregatedLink): void {
-  selectedLink.value = link
-  selectedBackboneArc.value = null
+  selectedLinkKey.value = link.key
+  selectedBackboneArcKey.value = null
   selectedNode.value = null
   selectedCluster.value = null
   showingUnknownList.value = false
@@ -3088,8 +3409,8 @@ function selectAggregatedLink(link: AggregatedLink): void {
 }
 
 function selectBackboneLink(arc: GlobeArc): void {
-  selectedBackboneArc.value = arc
-  selectedLink.value = null
+  selectedBackboneArcKey.value = arc.key
+  selectedLinkKey.value = null
   selectedNode.value = null
   selectedCluster.value = null
   showingUnknownList.value = false
@@ -3110,8 +3431,8 @@ function openUnlocatedCentre(node: GlobeNode): void {
   collapseSpiderfy()
   if (isMobile.value) legendCollapsed.value = true
   selectedNode.value = node
-  selectedBackboneArc.value = null
-  selectedLink.value = null
+  selectedBackboneArcKey.value = null
+  selectedLinkKey.value = null
   selectedCluster.value = null
   showingUnknownList.value = false
   showingAllDevicesList.value = false
@@ -3129,8 +3450,8 @@ function openUnlocatedCentre(node: GlobeNode): void {
 
 function selectNodeFromList(node: GlobeNode): void {
   selectedNode.value = node
-  selectedLink.value = null
-  selectedBackboneArc.value = null
+  selectedLinkKey.value = null
+  selectedBackboneArcKey.value = null
   showingUnknownList.value = false
   showingAllDevicesList.value = false
   selectedCluster.value = null
@@ -3169,8 +3490,8 @@ function focusClusterById(displayId: string): void {
     selectNodeFromList(c.nodes[0])
   } else {
     selectedNode.value = null
-    selectedLink.value = null
-    selectedBackboneArc.value = null
+    selectedLinkKey.value = null
+    selectedBackboneArcKey.value = null
     showingUnknownList.value = false
     showingAllDevicesList.value = false
     selectedCluster.value = c
@@ -3187,8 +3508,8 @@ function openUnknownList(): void {
   collapseSpiderfy()
   if (isMobile.value) legendCollapsed.value = true
   selectedNode.value = null
-  selectedLink.value = null
-  selectedBackboneArc.value = null
+  selectedLinkKey.value = null
+  selectedBackboneArcKey.value = null
   selectedCluster.value = null
   showingAllDevicesList.value = false
   showingUnknownList.value = true
@@ -3205,8 +3526,8 @@ function openUnknownList(): void {
 function closePanel(): void {
   selectedNode.value = null
   selectedCluster.value = null
-  selectedLink.value = null
-  selectedBackboneArc.value = null
+  selectedLinkKey.value = null
+  selectedBackboneArcKey.value = null
   showingUnknownList.value = false
   showingAllDevicesList.value = false
   mobileSheetOpen.value = false
@@ -3227,11 +3548,16 @@ function cancelHoverClose(): void {
 function scheduleHoverClose(): void {
   cancelHoverClose()
   hoverCloseTimer = setTimeout(() => {
+    const hadFocusHover = Boolean(
+      hoveredDisplayId.value || hoveredNode.value || hoveredBackboneNodeId.value,
+    )
+    const hadLinkHover = Boolean(hoveredLinkKey.value)
     hoverCard.value = null
     hoveredDisplayId.value = null
     hoveredBackboneNodeId.value = null
     hoveredLinkKey.value = null
-    syncMapSources()
+    if (hadFocusHover) syncHoverFocusLinks()
+    else if (hadLinkHover) syncHoverLinkOverlay()
   }, 150)
 }
 
@@ -3346,9 +3672,9 @@ function handleMapClick(e: maplibregl.MapMouseEvent): void {
     const hitBbNode = pickNearestBackboneNodeAt(map, x, y)
     if (hitBbNode) {
       selectedNode.value = hitBbNode.node
-      selectedBackboneArc.value = null
+      selectedBackboneArcKey.value = null
       selectedCluster.value = null
-      selectedLink.value = null
+      selectedLinkKey.value = null
       showingUnknownList.value = false
       showingAllDevicesList.value = false
       if (isMobile.value && fullPage.isFull.value) {
@@ -3389,8 +3715,8 @@ function handleMapClick(e: maplibregl.MapMouseEvent): void {
         })
       } else {
         selectedNode.value = null
-        selectedLink.value = null
-        selectedBackboneArc.value = null
+        selectedLinkKey.value = null
+        selectedBackboneArcKey.value = null
         showingUnknownList.value = false
         showingAllDevicesList.value = false
         selectedCluster.value = hitCluster
@@ -3415,8 +3741,8 @@ function handleMapClick(e: maplibregl.MapMouseEvent): void {
       const targetNode = hitCluster.nodes[0] ?? null
       selectedNode.value = targetNode
       selectedCluster.value = null
-      selectedLink.value = null
-      selectedBackboneArc.value = null
+      selectedLinkKey.value = null
+      selectedBackboneArcKey.value = null
       showingUnknownList.value = false
       showingAllDevicesList.value = false
       sameCityPage.value = 1
@@ -3436,8 +3762,8 @@ function handleMapClick(e: maplibregl.MapMouseEvent): void {
     } else {
       collapseSpiderfy()
       selectedNode.value = null
-      selectedLink.value = null
-      selectedBackboneArc.value = null
+      selectedLinkKey.value = null
+      selectedBackboneArcKey.value = null
       showingUnknownList.value = false
       showingAllDevicesList.value = false
       selectedCluster.value = hitCluster
@@ -3485,7 +3811,7 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
       if (hitBb) {
         cancelHoverClose()
         map.getCanvas().style.cursor = 'pointer'
-        const rect = map.getContainer().getBoundingClientRect()
+        const stage = getCachedStageSize()
         const roles: string[] = []
         if (hitBb.node.isCentre) roles.push(t('mh.mesh.role.centre'))
         if (hitBb.node.isGateway) roles.push(t('mh.mesh.role.gateway'))
@@ -3504,8 +3830,8 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
             : t('mh.mesh.panel.entryTipOff')
           : ''
         hoverCard.value = {
-          x: Math.min(x + 8, Math.max(8, rect.width - 268)),
-          y: Math.min(y + 8, Math.max(8, rect.height - 116)),
+          x: Math.min(x + 8, Math.max(8, stage.width - 268)),
+          y: Math.min(y + 8, Math.max(8, stage.height - 116)),
           title: hitBb.node.name,
           badge: roles.join(' · ') || undefined,
           subtitle: zoneBits.join(' · ') || presenceLabel(hitBb.node),
@@ -3513,9 +3839,11 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
           extra: precisionText(hitBb.precision, hitBb.accuracyRadiusKm),
         }
         if (hoveredBackboneNodeId.value !== hitBb.id || hoveredLinkKey.value !== null) {
+          const focusChanged = hoveredBackboneNodeId.value !== hitBb.id
           hoveredBackboneNodeId.value = hitBb.id
           hoveredLinkKey.value = null
-          syncMapSources()
+          if (focusChanged) syncHoverFocusLinks()
+          else syncHoverLinkOverlay()
         }
         return
       }
@@ -3524,7 +3852,7 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
       if (hitBbLink) {
         cancelHoverClose()
         map.getCanvas().style.cursor = 'pointer'
-        const rect = map.getContainer().getBoundingClientRect()
+        const stage = getCachedStageSize()
         const uni = isUnidirectionalBackboneArc(hitBbLink)
         const arrow = uni ? '→' : '↔'
         const subBits = [carrierLabel(hitBbLink.carrier)]
@@ -3532,17 +3860,19 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
         if (hitBbLink.enabled === false) subBits.push(t('mh.backbone.disabled'))
         else if (hitBbLink.stalled) subBits.push(t('mh.mesh.stalled'))
         hoverCard.value = {
-          x: Math.min(x + 8, Math.max(8, rect.width - 268)),
-          y: Math.min(y + 8, Math.max(8, rect.height - 116)),
+          x: Math.min(x + 8, Math.max(8, stage.width - 268)),
+          y: Math.min(y + 8, Math.max(8, stage.height - 116)),
           title: `${backboneNodeName(hitBbLink.from)} ${arrow} ${backboneNodeName(hitBbLink.to)}`,
           badge: hitBbLink.crossZone ? t('mh.backbone.crossZone') : undefined,
           subtitle: subBits.join(' · '),
           extra: uni ? t('mh.backbone.unidirectional') : t('mh.backbone.bidirectional'),
         }
         if (hoveredLinkKey.value !== hitBbLink.key || hoveredBackboneNodeId.value !== null) {
+          const focusChanged = hoveredBackboneNodeId.value !== null
           hoveredLinkKey.value = hitBbLink.key
           hoveredBackboneNodeId.value = null
-          syncMapSources()
+          if (focusChanged) syncHoverFocusLinks()
+          else syncHoverLinkOverlay()
         }
         return
       }
@@ -3558,10 +3888,10 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
     if (hitCluster) {
       cancelHoverClose()
       map.getCanvas().style.cursor = 'pointer'
-      const rect = map.getContainer().getBoundingClientRect()
+      const stage = getCachedStageSize()
       hoverCard.value = {
-        x: Math.min(x + 8, Math.max(8, rect.width - 268)),
-        y: Math.min(y + 8, Math.max(8, rect.height - 104)),
+        x: Math.min(x + 8, Math.max(8, stage.width - 268)),
+        y: Math.min(y + 8, Math.max(8, stage.height - 104)),
         title: formatClusterLabel(hitCluster, props.lang),
         subtitle: t('mh.globeV2.clusterStatusCounts', {
           online: hitCluster.onlineCount,
@@ -3571,9 +3901,11 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
         extra: precisionText(hitCluster.precision, hitCluster.accuracyRadiusKm),
       }
       if (hoveredDisplayId.value !== hitCluster.id || hoveredLinkKey.value !== null) {
+        const focusChanged = hoveredDisplayId.value !== hitCluster.id
         hoveredDisplayId.value = hitCluster.id
         hoveredLinkKey.value = null
-        syncMapSources()
+        if (focusChanged) syncHoverFocusLinks()
+        else syncHoverLinkOverlay()
       }
       return
     }
@@ -3582,19 +3914,21 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
     if (hitLink) {
       cancelHoverClose()
       map.getCanvas().style.cursor = 'pointer'
-      const rect = map.getContainer().getBoundingClientRect()
+      const stage = getCachedStageSize()
       hoverCard.value = {
-        x: Math.min(x + 8, Math.max(8, rect.width - 268)),
-        y: Math.min(y + 8, Math.max(8, rect.height - 116)),
+        x: Math.min(x + 8, Math.max(8, stage.width - 268)),
+        y: Math.min(y + 8, Math.max(8, stage.height - 116)),
         title: `${clusterLabelById(hitLink.fromDisplayId)} ↔ ${clusterLabelById(hitLink.toDisplayId)}`,
         subtitle: `×${hitLink.count} · ${carrierLabel(hitLink.majorityClass)}${hitLink.medianRtt != null ? ` · ${hitLink.medianRtt} ms` : ''}`,
         breakdown: formatBreakdownText(hitLink),
         mixed: hitLink.isMixed,
       }
       if (hoveredLinkKey.value !== hitLink.key || hoveredDisplayId.value !== null) {
+        const focusChanged = hoveredDisplayId.value !== null
         hoveredLinkKey.value = hitLink.key
         hoveredDisplayId.value = null
-        syncMapSources()
+        if (focusChanged) syncHoverFocusLinks()
+        else syncHoverLinkOverlay()
       }
       return
     }
@@ -3618,11 +3952,16 @@ function handleKeyDown(e: KeyboardEvent): void {
       return
     }
     if (hoverCard.value) {
+      const hadFocusHover = Boolean(
+        hoveredDisplayId.value || hoveredNode.value || hoveredBackboneNodeId.value,
+      )
+      const hadLinkHover = Boolean(hoveredLinkKey.value)
       hoverCard.value = null
       hoveredDisplayId.value = null
       hoveredBackboneNodeId.value = null
       hoveredLinkKey.value = null
-      syncMapSources()
+      if (hadFocusHover) syncHoverFocusLinks()
+      else if (hadLinkHover) syncHoverLinkOverlay()
       return
     }
     if (activeSpiderfy.value) {
@@ -3659,14 +3998,14 @@ function onFocusListNode(node: GlobeNode): void {
   if (isBackboneView.value) {
     if (hoveredBackboneNodeId.value !== node.id) {
       hoveredBackboneNodeId.value = node.id
-      syncMapSources()
+      syncHoverFocusLinks()
     }
     return
   }
   const displayId = merged.value.displayIdByNodeId.get(node.id) ?? null
   if (displayId && hoveredDisplayId.value !== displayId) {
     hoveredDisplayId.value = displayId
-    syncMapSources()
+    syncHoverFocusLinks()
   }
 }
 
@@ -3674,7 +4013,7 @@ function onBlurListNode(): void {
   if (hoveredBackboneNodeId.value != null || hoveredDisplayId.value != null) {
     hoveredBackboneNodeId.value = null
     hoveredDisplayId.value = null
-    syncMapSources()
+    syncHoverFocusLinks()
   }
 }
 
@@ -3727,8 +4066,40 @@ let initialBackboneFitted = false
 
 function handleResize(): void {
   viewportWidth.value = typeof window !== 'undefined' ? window.innerWidth : 1280
+  measureStageSize()
   mapRef.value?.resize()
-  syncFresnelRim()
+  scheduleFresnelRimSync()
+}
+
+function handleVisibilityChange(): void {
+  if (typeof document === 'undefined') return
+  if (document.hidden) {
+    cancelFresnelRimSync()
+    if (syncCoalesceTimer !== null) {
+      clearTimeout(syncCoalesceTimer)
+      syncCoalesceTimer = null
+      sourcesDirty = true
+    }
+    pauseFlowingDashForVisibility()
+    return
+  }
+  const prevW = cachedStageW
+  const prevH = cachedStageH
+  const { width, height } = measureStageSize()
+  const map = mapRef.value
+  if (map && width >= 10 && height >= 10 && (width !== prevW || height !== prevH)) {
+    map.resize()
+    if (styleReady.value && !userManuallyZoomed && !activeSpiderfy.value) {
+      fitCameraToActiveNodes(false)
+    }
+  }
+  if (sourcesDirty) {
+    sourcesDirty = false
+    lastDataSyncAt = monotonicNow()
+    syncMapSources()
+  }
+  scheduleFresnelRimSync()
+  resumeFlowingDashAfterVisibility()
 }
 
 function onContextLost(ev: Event): void {
@@ -3756,7 +4127,7 @@ onMounted(() => {
     }
   })
 
-  const { width: initW, height: initH } = getStageDimensions()
+  const { width: initW, height: initH } = getStageDimensions(true)
   stageWidthPx.value = initW
   const initCenter = isBackboneView.value
     ? computeBackboneCenter()
@@ -3831,7 +4202,7 @@ onMounted(() => {
       map.setPixelRatio(degraded)
       syncMapSources()
     }
-    syncFresnelRim()
+    scheduleFresnelRimSync()
   })
 
   map.on('zoomstart', (ev) => {
@@ -3886,16 +4257,23 @@ onMounted(() => {
 
   if (typeof ResizeObserver !== 'undefined' && shellEl.value) {
     ro = new ResizeObserver(() => {
-      map.resize()
       const rect = mapHostEl.value?.getBoundingClientRect()
-      if (rect && rect.width > 40) stageWidthPx.value = rect.width
+      // Ignore hidden 0x0 resize ticks so cached dimensions & camera survive display:none.
+      if (!rect || rect.width < 10 || rect.height < 10) return
+      cachedStageW = rect.width
+      cachedStageH = rect.height
+      if (rect.width > 40) stageWidthPx.value = rect.width
+      map.resize()
       if (styleReady.value && !userManuallyZoomed && !activeSpiderfy.value) {
         fitCameraToActiveNodes(false)
       }
-      syncFresnelRim()
+      scheduleFresnelRimSync()
       refreshMarkerEdgePlacements()
     })
     ro.observe(shellEl.value)
+    if (mapHostEl.value && mapHostEl.value !== shellEl.value) {
+      ro.observe(mapHostEl.value)
+    }
   }
 
   // Expose read-only debug accessor directly on the shell DOM element for Playwright checks
@@ -3906,14 +4284,21 @@ onMounted(() => {
 
   window.addEventListener('resize', handleResize)
   window.addEventListener('keydown', handleKeyDown)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
 onBeforeUnmount(() => {
   stopFlowingDash()
+  cancelFresnelRimSync()
+  if (syncCoalesceTimer !== null) {
+    clearTimeout(syncCoalesceTimer)
+    syncCoalesceTimer = null
+  }
   if (hoverShowTimer) clearTimeout(hoverShowTimer)
   if (hoverCloseTimer) clearTimeout(hoverCloseTimer)
   window.removeEventListener('resize', handleResize)
   window.removeEventListener('keydown', handleKeyDown)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   ro?.disconnect()
   detachSpiderfyMarker()
   detachPulseMarker()
@@ -4031,6 +4416,32 @@ watch(
       initialBackboneFitted = true
       fitCameraToActiveNodes(false)
     }
+    scheduleCoalescedSyncMapSources()
+  },
+)
+
+// P1-32: Auto-close the detail panel & clear selection state when a selected
+// link or backbone arc is removed or filtered out of the normalized dataset.
+watch(
+  [selectedLinkKey, selectedLink, selectedBackboneArcKey, selectedBackboneArc],
+  ([linkKey, link, bbKey, bbArc]) => {
+    let cleared = false
+    if (linkKey !== null && !link) {
+      selectedLinkKey.value = null
+      cleared = true
+    }
+    if (bbKey !== null && !bbArc) {
+      selectedBackboneArcKey.value = null
+      cleared = true
+    }
+    if (!cleared) return
+    if (!panelOpen.value) {
+      mobileSheetOpen.value = false
+      stopFlowingDash()
+      detachPulseMarker()
+      applyCameraPadding(true)
+    }
+    syncSelectionUrl()
     syncMapSources()
   },
 )

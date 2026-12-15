@@ -41,7 +41,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use tunnel_core::transport::relay::{self, RelayConn};

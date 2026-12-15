@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Role {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub name: String,
@@ -23,8 +24,8 @@ pub struct Role {
     pub is_mentionable: bool,
     #[serde(default)]
     pub is_hoisted: bool,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Permission bits (u64 bitfield)
@@ -373,9 +374,9 @@ impl ManagedRole {
 /// and re-create the exact gap this type exists to close, just more slowly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoleReconcileEvent {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
-    pub at: DateTime,
+    pub at: DateTime<Utc>,
     /// The build that ran it, so a row explains itself without a join against
     /// a deployment history nobody kept.
     pub version: String,

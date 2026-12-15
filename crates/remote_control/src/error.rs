@@ -59,15 +59,12 @@ pub enum Error {
     #[error("no result from device {0} within the deadline")]
     ExecTimeout(String),
 
-    // Server-only (P3e Phase 3): the driver error can only arise from the
-    // `server`-gated audit/hub paths, and carrying the variant unconditionally
-    // is what dragged mongodb into every agent-side binary.
+    // Server-only (P3e Phase 3): the database driver error can only arise from
+    // the `server`-gated audit paths, and carrying the variant unconditionally
+    // would drag sqlx into every agent-side binary.
     #[cfg(feature = "server")]
     #[error(transparent)]
-    Mongo(#[from] mongodb::error::Error),
-
-    #[error(transparent)]
-    Bson(#[from] bson::ser::Error),
+    Sqlx(#[from] sqlx::Error),
 
     #[error(transparent)]
     Json(#[from] serde_json::Error),

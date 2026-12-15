@@ -21,8 +21,8 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::oid::ObjectId;
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{DateTimeExt, ObjectId};
 use meshharbor_remote_control::models::{
     OverlayAclMode, OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget,
 };
@@ -57,8 +57,8 @@ impl From<OverlayPolicy> for OverlayPolicyResponse {
             sources: p.sources,
             via: p.via,
             destinations: p.destinations,
-            created_at: p.created_at.try_to_rfc3339_string().unwrap_or_default(),
-            updated_at: p.updated_at.try_to_rfc3339_string().unwrap_or_default(),
+            created_at: p.created_at.to_rfc3339_utc(),
+            updated_at: p.updated_at.to_rfc3339_utc(),
         }
     }
 }

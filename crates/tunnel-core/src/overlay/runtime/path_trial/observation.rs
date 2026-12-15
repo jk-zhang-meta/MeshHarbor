@@ -260,8 +260,51 @@ pub(crate) fn clear_view(
         });
     }
 }
+/// Semantic equality for [`PathTrialStatus`] snapshots ignoring monotonic wall
+/// clocks and rolling `age_ms` counters so unchanged 5 s ticks do not emit
+/// spurious `OverlayView` watch notifications.
+fn status_semantically_eq(a: &Option<PathTrialStatus>, b: &Option<PathTrialStatus>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.runtime_id == y.runtime_id
+                && x.epoch == y.epoch
+                && x.reset_diagnostics == y.reset_diagnostics
+                && x.history_ttl_ms == y.history_ttl_ms
+                && x.active.len() == y.active.len()
+                && x.active.iter().zip(&y.active).all(|(xa, ya)| {
+                    xa.trial_id == ya.trial_id
+                        && xa.peer_node_id == ya.peer_node_id
+                        && xa.phase == ya.phase
+                        && xa.return_id == ya.return_id
+                        && xa.windows == ya.windows
+                        && xa.direct_success == ya.direct_success
+                        && xa.candidate_success == ya.candidate_success
+                        && xa.direct_median_ms == ya.direct_median_ms
+                        && xa.candidate_median_ms == ya.candidate_median_ms
+                        && xa.samples.len() == ya.samples.len()
+                        && xa.samples.iter().zip(&ya.samples).all(|(xs, ys)| {
+                            xs.direct_rtt_ns == ys.direct_rtt_ns
+                                && xs.candidate_rtt_ns == ys.candidate_rtt_ns
+                        })
+                })
+                && x.transitions.len() == y.transitions.len()
+                && x.transitions.iter().zip(&y.transitions).all(|(xt, yt)| {
+                    xt.sequence == yt.sequence
+                        && xt.trial_id == yt.trial_id
+                        && xt.peer_node_id == yt.peer_node_id
+                        && xt.from == yt.from
+                        && xt.to == yt.to
+                        && xt.event == yt.event
+                        && xt.return_id == yt.return_id
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Update only this bounded field on the existing watch; no whole-peer rebuild
-/// or additional wakeups in the default-off/foreign-runtime case.
+/// or additional wakeups in the default-off/foreign-runtime or unchanged case.
 pub(in crate::overlay::runtime) fn publish_view(
     tx: &Option<watch::Sender<crate::localapi::OverlayView>>,
     engine: &Engine,
@@ -280,6 +323,9 @@ pub(in crate::overlay::runtime) fn publish_view(
                 .as_ref()
                 .is_some_and(|s| s.runtime_id != engine.observation_runtime_id())
             {
+                return false;
+            }
+            if status_semantically_eq(&v.path_trials, &snapshot) {
                 return false;
             }
             v.path_trials = snapshot;
@@ -386,6 +432,10 @@ mod tests {
             rx.borrow().path_trials.as_ref().unwrap().runtime_id,
             engine.observation_runtime_id()
         );
+        // Second identical publish must not mark the watch as changed.
+        rx.borrow_and_update();
+        publish_view(&Some(tx.clone()), &engine, &peers, &installed, true);
+        assert!(!rx.has_changed().unwrap());
         tx.send_modify(|v| {
             v.self_ip = Some("unrelated-view-field".into());
             v.path_trials.as_mut().unwrap().runtime_id =

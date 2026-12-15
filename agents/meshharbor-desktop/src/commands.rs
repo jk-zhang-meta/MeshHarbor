@@ -1186,6 +1186,7 @@ fn bump_auth_epoch() -> u64 {
     invalidate_service_probe_cache();
     invalidate_consent_snapshot_cache();
     CONSENT_WATCH_WAKE.notify_one();
+    crate::tray::wake_on_auth_epoch_bump();
     next
 }
 
@@ -2338,6 +2339,8 @@ pub(crate) async fn profile_switch_impl<R: tauri::Runtime>(
     }
 
     let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+    let _transition_lease =
+        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::AccountTransition);
     if expected_epoch.is_some_and(|exp| exp != current_auth_epoch()) {
         return Err(gui_err(
             crate::error_map::CODE_PROFILE_STALE,
@@ -2565,22 +2568,15 @@ pub(crate) fn switch_profile_from_tray<R: tauri::Runtime>(
 ) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        use tauri::{Emitter, Manager};
         match profile_switch_impl(&app_handle, profile_id, None).await {
             Ok(resp) if resp.requires_browser_login => {
-                let _ = app_handle.emit(
-                    "meshharbor:profile-requires-signin",
-                    serde_json::json!({
-                        "profile_id": resp.active_profile_id,
-                        "server_url": resp.server_url,
-                    }),
+                crate::window_mgr::request_show(
+                    &app_handle,
+                    crate::window_mgr::OpenIntent::profile_requires_signin(
+                        resp.active_profile_id,
+                        resp.server_url,
+                    ),
                 );
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    crate::show_webview_window(&window);
-                    let _ = window.eval("window.location.hash = '#/overview'");
-                    let _ = window.set_focus();
-                }
             }
             Ok(_) => {}
             Err(err) => {
@@ -4166,6 +4162,8 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
     expected_generation: Option<String>,
 ) -> Result<SignOutOutcome, String> {
     let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+    let _transition_lease =
+        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::AccountTransition);
 
     // Stale-confirmation guard: refuse to sign out a newer account if the dialog
     // was opened for a previous epoch, device_id, server_url, or generation.
@@ -5372,6 +5370,8 @@ pub(crate) async fn login_start_impl<R: tauri::Runtime>(
     server: String,
     device_name: String,
 ) -> Result<LoginStarted, String> {
+    let _transition_lease =
+        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::AccountTransition);
     start_browser_auth_impl(app, server, device_name, false).await
 }
 
@@ -5380,6 +5380,8 @@ pub(crate) async fn login_wait_impl<R: tauri::Runtime>(
     device_name: String,
     op_id: Option<u64>,
 ) -> Result<StatusReport, String> {
+    let _transition_lease =
+        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::AccountTransition);
     wait_browser_auth_impl(app, device_name, op_id)
         .await
         .map(|snap| snap.status)
@@ -5460,6 +5462,8 @@ pub(crate) async fn switch_account_start_impl<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     device_name: String,
 ) -> Result<LoginStarted, String> {
+    let _transition_lease =
+        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::AccountTransition);
     start_browser_auth_impl(app, String::new(), device_name, true).await
 }
 
@@ -5468,6 +5472,8 @@ pub(crate) async fn switch_account_wait_impl<R: tauri::Runtime>(
     device_name: String,
     op_id: Option<u64>,
 ) -> Result<AccountStateSnapshot, String> {
+    let _transition_lease =
+        crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::AccountTransition);
     wait_browser_auth_impl(app, device_name, op_id).await
 }
 
@@ -7119,8 +7125,9 @@ pub async fn cmd_pick_files_dir(app: tauri::AppHandle) -> Result<FilesDirChange,
         Err(_) => None,
     };
     let picked = tauri::async_runtime::spawn_blocking(move || {
-        use tauri::Manager;
         use tauri_plugin_dialog::DialogExt;
+        let dialog_lease =
+            crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::NativeDialog);
         let mut dialog = app
             .dialog()
             .file()
@@ -7129,7 +7136,7 @@ pub async fn cmd_pick_files_dir(app: tauri::AppHandle) -> Result<FilesDirChange,
         if let Some(dir) = start.filter(|d| Path::new(d).is_dir()) {
             dialog = dialog.set_directory(dir);
         }
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = crate::window_mgr::live_main_window_for_dialog(&app, &dialog_lease) {
             dialog = dialog.set_parent(&window);
         }
         dialog.blocking_pick_folder()
@@ -9639,9 +9646,10 @@ pub async fn cmd_pick_record_dir(
     app: tauri::AppHandle,
     current: Option<String>,
 ) -> Result<Option<String>, String> {
-    use tauri::Manager as _;
     use tauri_plugin_dialog::DialogExt as _;
     tokio::task::spawn_blocking(move || {
+        let dialog_lease =
+            crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::NativeDialog);
         let mut dialog = app
             .dialog()
             .file()
@@ -9649,7 +9657,7 @@ pub async fn cmd_pick_record_dir(
         if let Some(dir) = current.as_deref().filter(|d| Path::new(d).is_dir()) {
             dialog = dialog.set_directory(dir);
         }
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = crate::window_mgr::live_main_window_for_dialog(&app, &dialog_lease) {
             dialog = dialog.set_parent(&window);
         }
         Ok(dialog

@@ -4,23 +4,32 @@
 //! audit trail (`enrollment_key_uses`).
 //!
 //! The load-bearing method is [`EnrollmentKeyDao::claim_use`]: ONE atomic
-//! `find_one_and_update` that checks all three liveness conditions (not
+//! `UPDATE ... RETURNING` that checks all three liveness conditions (not
 //! revoked, not expired, ceiling not reached) and increments `uses` in the
-//! same operation — so N racing enrollments can never mint more than
+//! same statement — so N racing enrollments can never mint more than
 //! `max_uses` devices between them, and a revocation takes effect on the very
 //! next use. This is the same arbitrate-with-the-database shape as the
 //! overlay block allocator and the `used_tokens` single-use claim.
 
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{EnrollmentKey, EnrollmentKeyUse};
-use mongodb::Database;
-use mongodb::options::ReturnDocument;
+use sqlx::{Row, postgres::PgRow};
 
-use super::base::{BaseDao, DaoResult};
+use super::base::{DaoResult, map_pg_err};
+
+const KEY_COLS: &str = "\
+    id, tenant_id, jti, label, created_by, max_uses, uses, \
+    expires_at, revoked_at, ephemeral_ttl_secs, gpu_server, \
+    last_used_at, created_at, updated_at";
+
+const USE_COLS: &str = "\
+    id, tenant_id, key_id, agent_id, machine_id, machine_name, \
+    created_at, removed_at, removal";
 
 pub struct EnrollmentKeyDao {
-    pub base: BaseDao<EnrollmentKey>,
-    uses: BaseDao<EnrollmentKeyUse>,
+    db: Database,
 }
 
 /// Why [`EnrollmentKeyDao::claim_use`] refused — resolved AFTER the atomic
@@ -50,10 +59,7 @@ impl KeyRefusal {
 
 impl EnrollmentKeyDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, EnrollmentKey::COLLECTION),
-            uses: BaseDao::new(db, EnrollmentKeyUse::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -64,7 +70,7 @@ impl EnrollmentKeyDao {
         label: String,
         created_by: ObjectId,
         max_uses: i64,
-        expires_at: DateTime,
+        expires_at: DateTime<Utc>,
         ephemeral_ttl_secs: Option<u64>,
     ) -> DaoResult<EnrollmentKey> {
         self.create_with_gpu(
@@ -88,13 +94,38 @@ impl EnrollmentKeyDao {
         label: String,
         created_by: ObjectId,
         max_uses: i64,
-        expires_at: DateTime,
+        expires_at: DateTime<Utc>,
         ephemeral_ttl_secs: Option<u64>,
         gpu_server: bool,
     ) -> DaoResult<EnrollmentKey> {
-        let now = DateTime::now();
-        let key = EnrollmentKey {
-            id: None,
+        let id = ObjectId::new();
+        let now = meshharbor_id::now_ms_truncated();
+        let ttl_i64 = ephemeral_ttl_secs.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+
+        sqlx::query(
+            "INSERT INTO enrollment_keys \
+             (id, tenant_id, jti, label, created_by, max_uses, uses, \
+              expires_at, revoked_at, ephemeral_ttl_secs, gpu_server, \
+              last_used_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, 0, $7, NULL, $8, $9, NULL, $10, $11)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(&jti)
+        .bind(&label)
+        .bind(created_by)
+        .bind(max_uses)
+        .bind(expires_at)
+        .bind(ttl_i64)
+        .bind(gpu_server)
+        .bind(now)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(EnrollmentKey {
+            id: Some(id),
             tenant_id,
             jti,
             label,
@@ -108,71 +139,85 @@ impl EnrollmentKeyDao {
             last_used_at: None,
             created_at: now,
             updated_at: now,
-        };
-        let id = self.base.insert_one(&key).await?;
-        self.base.find_by_id(id).await
+        })
     }
 
     /// Newest first — the operator's list view. Includes revoked and expired
     /// keys on purpose: a dead key is a record, not clutter, until it ages
-    /// out of relevance (pruning is a P4 concern, decided explicitly then).
+    /// out of relevance.
     pub async fn list_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<Vec<EnrollmentKey>> {
-        self.base
-            .find_many(
-                doc! { "tenant_id": tenant_id },
-                Some(doc! { "created_at": -1 }),
-            )
+        let sql = format!(
+            "SELECT {KEY_COLS} \
+             FROM enrollment_keys \
+             WHERE tenant_id = $1 \
+             ORDER BY created_at DESC, id DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_key).collect()
     }
 
     /// Atomically consume one use. `Ok(Some(key))` = the enrollment may
     /// proceed, and the returned row carries the TTL to stamp on the device.
     /// `Ok(None)` = refused — resolve why with [`Self::refusal_reason`].
     ///
-    /// All three liveness conditions live INSIDE the filter, so there is no
-    /// read-then-write window: a concurrent revoke, the expiry instant, or a
-    /// racing final use each simply make the filter miss.
+    /// All three liveness conditions live INSIDE the SQL `WHERE` predicate, so
+    /// there is no read-then-write window: a concurrent revoke, the expiry
+    /// instant, or a racing final use each simply make the update match 0 rows.
     pub async fn claim_use(
         &self,
         tenant_id: ObjectId,
         jti: &str,
     ) -> DaoResult<Option<EnrollmentKey>> {
-        let now = DateTime::now();
-        let updated = self
-            .base
-            .collection()
-            .find_one_and_update(
-                doc! {
-                    "tenant_id": tenant_id,
-                    "jti": jti,
-                    "revoked_at": null,
-                    "expires_at": { "$gt": now },
-                    // Field-vs-field comparison needs $expr; the ceiling is
-                    // checked and the counter bumped in ONE operation.
-                    "$expr": { "$lt": ["$uses", "$max_uses"] },
-                },
-                doc! {
-                    "$inc": { "uses": 1 },
-                    "$set": { "last_used_at": now, "updated_at": now },
-                },
-            )
-            .return_document(ReturnDocument::After)
-            .await?;
-        Ok(updated)
+        let now = meshharbor_id::now_ms_truncated();
+        let sql = format!(
+            "UPDATE enrollment_keys \
+             SET uses = uses + 1, \
+                 last_used_at = $3, \
+                 updated_at = $3 \
+             WHERE tenant_id = $1 \
+               AND jti = $2 \
+               AND revoked_at IS NULL \
+               AND expires_at > $3 \
+               AND (max_uses IS NULL OR uses < max_uses) \
+             RETURNING {KEY_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(jti)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        row.as_ref().map(row_to_key).transpose()
     }
 
     /// Why a [`Self::claim_use`] miss missed — for the audit line and the
     /// caller's response. Read-after-miss is fine here: this only ever
     /// EXPLAINS a refusal that already happened, it grants nothing.
     pub async fn refusal_reason(&self, tenant_id: ObjectId, jti: &str) -> DaoResult<KeyRefusal> {
-        let key = self
-            .base
-            .find_one(doc! { "tenant_id": tenant_id, "jti": jti })
-            .await?;
+        let sql = format!(
+            "SELECT {KEY_COLS} \
+             FROM enrollment_keys \
+             WHERE tenant_id = $1 AND jti = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(jti)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        let key = row.as_ref().map(row_to_key).transpose()?;
+
+        let now = meshharbor_id::now_ms_truncated();
         Ok(match key {
             None => KeyRefusal::Unknown,
             Some(k) if k.revoked_at.is_some() => KeyRefusal::Revoked,
-            Some(k) if k.expires_at <= DateTime::now() => KeyRefusal::Expired,
+            Some(k) if k.expires_at <= now => KeyRefusal::Expired,
             Some(k) if k.uses >= k.max_uses => KeyRefusal::Exhausted,
             // The claim missed but every condition now reads live — a race
             // resolved between the two reads. The caller retries or reports
@@ -185,12 +230,20 @@ impl EnrollmentKeyDao {
     /// Scoped to the tenant like every other admin write. Idempotent: `false`
     /// = no live key matched (already revoked, or never existed here).
     pub async fn revoke(&self, tenant_id: ObjectId, key_id: ObjectId) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                doc! { "_id": key_id, "tenant_id": tenant_id, "revoked_at": null },
-                doc! { "$set": { "revoked_at": DateTime::now(), "updated_at": DateTime::now() } },
-            )
-            .await
+        let now = meshharbor_id::now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE enrollment_keys \
+             SET revoked_at = $3, updated_at = $3 \
+             WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(key_id)
+        .bind(tenant_id)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(res.rows_affected() > 0)
     }
 
     /// P4 — stamp the device's use-row with its removal, closing the
@@ -205,12 +258,21 @@ impl EnrollmentKeyDao {
         agent_id: ObjectId,
         reason: &str,
     ) -> DaoResult<bool> {
-        self.uses
-            .update_one(
-                doc! { "tenant_id": tenant_id, "agent_id": agent_id, "removed_at": null },
-                doc! { "$set": { "removed_at": DateTime::now(), "removal": reason } },
-            )
-            .await
+        let now = meshharbor_id::now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE enrollment_key_uses \
+             SET removed_at = $4, removal = $3 \
+             WHERE tenant_id = $1 AND agent_id = $2 AND removed_at IS NULL",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(reason)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(res.rows_affected() > 0)
     }
 
     /// Control 4 — one audit row per successful use. Best-effort in the
@@ -224,34 +286,84 @@ impl EnrollmentKeyDao {
         machine_id: &str,
         machine_name: &str,
     ) -> DaoResult<ObjectId> {
-        self.uses
-            .insert_one(&EnrollmentKeyUse {
-                id: None,
-                tenant_id,
-                key_id,
-                agent_id,
-                machine_id: machine_id.to_string(),
-                machine_name: machine_name.to_string(),
-                created_at: DateTime::now(),
-                // Born now; `record_removal` closes the lifecycle later.
-                removed_at: None,
-                removal: None,
-            })
-            .await
+        let id = ObjectId::new();
+        let now = meshharbor_id::now_ms_truncated();
+
+        sqlx::query(
+            "INSERT INTO enrollment_key_uses \
+             (id, tenant_id, key_id, agent_id, machine_id, machine_name, \
+              created_at, removed_at, removal) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(key_id)
+        .bind(agent_id)
+        .bind(machine_id)
+        .bind(machine_name)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(id)
     }
 
     /// The use trail for one key, newest first (the P4 detail view; public
-    /// now so tests can assert control 4 without raw collection reads).
+    /// now so tests can assert control 4 without raw table reads).
     pub async fn list_uses(
         &self,
         tenant_id: ObjectId,
         key_id: ObjectId,
     ) -> DaoResult<Vec<EnrollmentKeyUse>> {
-        self.uses
-            .find_many(
-                doc! { "tenant_id": tenant_id, "key_id": key_id },
-                Some(doc! { "created_at": -1 }),
-            )
+        let sql = format!(
+            "SELECT {USE_COLS} \
+             FROM enrollment_key_uses \
+             WHERE tenant_id = $1 AND key_id = $2 \
+             ORDER BY created_at DESC, id DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(key_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_use).collect()
     }
+}
+
+fn row_to_key(row: &PgRow) -> DaoResult<EnrollmentKey> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let ttl_i64: Option<i64> = row.try_get("ephemeral_ttl_secs").map_err(map_pg_err)?;
+    Ok(EnrollmentKey {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        jti: row.try_get("jti").map_err(map_pg_err)?,
+        label: row.try_get("label").map_err(map_pg_err)?,
+        created_by: row.try_get("created_by").map_err(map_pg_err)?,
+        max_uses: row.try_get("max_uses").map_err(map_pg_err)?,
+        uses: row.try_get("uses").map_err(map_pg_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_pg_err)?,
+        revoked_at: row.try_get("revoked_at").map_err(map_pg_err)?,
+        ephemeral_ttl_secs: ttl_i64.and_then(|v| u64::try_from(v).ok()),
+        gpu_server: row.try_get("gpu_server").map_err(map_pg_err)?,
+        last_used_at: row.try_get("last_used_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_use(row: &PgRow) -> DaoResult<EnrollmentKeyUse> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    Ok(EnrollmentKeyUse {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        key_id: row.try_get("key_id").map_err(map_pg_err)?,
+        agent_id: row.try_get("agent_id").map_err(map_pg_err)?,
+        machine_id: row.try_get("machine_id").map_err(map_pg_err)?,
+        machine_name: row.try_get("machine_name").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        removed_at: row.try_get("removed_at").map_err(map_pg_err)?,
+        removal: row.try_get("removal").map_err(map_pg_err)?,
+    })
 }

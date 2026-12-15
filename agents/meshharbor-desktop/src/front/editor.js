@@ -252,12 +252,24 @@
 
   /* ── state ──────────────────────────────────────────────────────── */
 
-  let cur = null; // { name, durationMs, hasAudio, segs, sound, selected }
+  let cur = null; // { name, gen, durationMs, hasAudio, segs, sound, selected }
+  let openGen = 0; // strictly monotonic per editor open (P1-6)
   let saveTimer = null;
-  let saving = null; // the save in flight, so an export waits for it
+  let activeSavePromise = null; // single serialized save runner (P0-2)
+  let pendingSaveSnapshot = null; // at most 1 coalesced latest snapshot (P0-2)
+  let editRevision = 0;
+  let savedRevision = 0;
+  let savingInFlight = false;
   let pollTimer = null;
   let exporting = false;
   let available = null; // the engine: a promise of a boolean, asked once
+
+  function syncEditorLeases() {
+    const setLease = window.MeshHarbor && window.MeshHarbor.setLifecycleLease;
+    if (typeof setLease !== 'function') return;
+    setLease('editor_dirty', cur !== null && editRevision !== savedRevision);
+    setLease('editor_saving', savingInFlight);
+  }
 
   function engineAvailable() {
     if (!available) {
@@ -378,35 +390,99 @@
     renderSummary();
   }
 
-  /* ── the edit list: every change saved ──────────────────────────── */
+  /* ── the edit list: serialized per recording, 1 in-flight + 1 coalesced ── */
 
   function changed() {
+    if (!cur) return;
+    editRevision += 1;
+    syncEditorLeases();
     render();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => void save(), 400);
   }
 
+  async function runSaveQueue() {
+    savingInFlight = true;
+    syncEditorLeases();
+    try {
+      while (pendingSaveSnapshot) {
+        const snap = pendingSaveSnapshot;
+        pendingSaveSnapshot = null;
+        try {
+          await invoke('cmd_edit_save', { name: snap.name, list: snap.list });
+          // P1-6: require BOTH recording identity AND editor open generation to match!
+          if (cur && cur.name === snap.name && cur.gen === snap.gen) {
+            if (snap.revision > savedRevision) {
+              savedRevision = snap.revision;
+            }
+            setText('ed-saved', t('ed.saved', null, 'Your edits are saved beside the recording.'));
+            show($('ed-saved'));
+            hide($('ed-save-error'));
+          }
+        } catch (e) {
+          if (cur && cur.name === snap.name && cur.gen === snap.gen) {
+            const el = $('ed-save-error');
+            el.textContent = t('ed.saveFailed', { err: errorText(e) }, 'The edits could not be saved: ' + errorText(e));
+            show(el);
+            hide($('ed-saved'));
+          }
+        } finally {
+          syncEditorLeases();
+        }
+      }
+    } finally {
+      activeSavePromise = null;
+      savingInFlight = false;
+      syncEditorLeases();
+    }
+  }
+
+  // P0-2 + P0-3: serialize saves per recording (1 active + 1 coalesced latest
+  // snapshot) and return a definitive `boolean` indicating whether `cur`'s edits
+  // were durably saved to disk.
   async function save() {
     clearTimeout(saveTimer);
     saveTimer = null;
-    if (!cur) return;
-    const name = cur.name;
-    const list = toEditList(name, cur.segs, cur.sound);
-    const run = (async () => {
-      try {
-        await invoke('cmd_edit_save', { name, list });
-        setText('ed-saved', t('ed.saved', null, 'Your edits are saved beside the recording.'));
-        show($('ed-saved'));
-        hide($('ed-save-error'));
-      } catch (e) {
-        const el = $('ed-save-error');
-        el.textContent = t('ed.saveFailed', { err: errorText(e) }, 'The edits could not be saved: ' + errorText(e));
-        show(el);
+    if (!cur) {
+      if (activeSavePromise) await activeSavePromise;
+      return true;
+    }
+    const targetName = cur.name;
+    const targetGen = cur.gen;
+    const targetRevision = editRevision;
+    const needsWrite = targetRevision !== savedRevision;
+    if (needsWrite) {
+      pendingSaveSnapshot = {
+        name: targetName,
+        gen: targetGen,
+        revision: targetRevision,
+        list: toEditList(targetName, cur.segs, cur.sound),
+      };
+      if (!activeSavePromise) {
+        activeSavePromise = runSaveQueue();
       }
-    })();
-    saving = run;
-    await run;
-    if (saving === run) saving = null;
+    }
+    while (activeSavePromise) {
+      await activeSavePromise;
+      if (pendingSaveSnapshot && !activeSavePromise) {
+        activeSavePromise = runSaveQueue();
+      }
+    }
+    if (!cur || cur.name !== targetName || cur.gen !== targetGen) {
+      return false;
+    }
+    return savedRevision >= targetRevision && savedRevision === editRevision;
+  }
+
+  async function flushBeforeLeave() {
+    if (!cur) {
+      if (activeSavePromise) await activeSavePromise;
+      return true;
+    }
+    if (saveTimer || editRevision !== savedRevision || activeSavePromise) {
+      return await save();
+    }
+    return true;
   }
 
   /* ── editing ────────────────────────────────────────────────────── */
@@ -552,7 +628,7 @@
     }
   }
 
-  async function loadPreview(name) {
+  async function loadPreview(name, gen) {
     const v = $('ed-video');
     const note = $('ed-preview-note');
     hide(note);
@@ -563,9 +639,10 @@
     }
     try {
       const path = await invoke('cmd_preview_src', { name });
-      if (!cur || cur.name !== name) return;
+      if (!cur || cur.name !== name || cur.gen !== gen) return;
       v.src = core.convertFileSrc(path);
     } catch (e) {
+      if (!cur || cur.name !== name || cur.gen !== gen) return;
       note.textContent = t(
         'ed.noPreview',
         { err: errorText(e) },
@@ -632,8 +709,8 @@
     hide($('ed-export-error'));
     hide($('ed-result'));
     // The engine reads the list from disk: the last change must be on it.
-    if (saveTimer) await save();
-    if (saving) await saving;
+    const flushed = await flushBeforeLeave();
+    if (!flushed || !cur) return;
     exporting = true;
     render();
     try {
@@ -673,9 +750,23 @@
 
   /* ── open / close ───────────────────────────────────────────────── */
 
-  async function open(name) {
-    if (saveTimer) await save();
+  async function open(name, opts) {
+    // P0-3: block switching away from a recording whose final save fails
+    // unless the caller explicitly forces discard.
+    if (cur && !(opts && opts.force)) {
+      const flushed = await flushBeforeLeave();
+      if (!flushed) return false;
+    } else if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    openGen += 1;
+    const myGen = openGen;
     cur = null;
+    pendingSaveSnapshot = null;
+    editRevision = 0;
+    savedRevision = 0;
+    syncEditorLeases();
     clearTimeout(pollTimer);
     hide($('rec-main'));
     show($('rec-editor'));
@@ -689,18 +780,20 @@
     try {
       probe = await invoke('cmd_media_probe', { name });
     } catch (e) {
+      if (openGen !== myGen) return false;
       banner.textContent = t(
         'ed.openFailed',
         { err: errorText(e) },
         'This recording cannot be opened for editing: ' + errorText(e) + '.',
       );
       show(banner);
-      return;
+      return false;
     }
+    if (openGen !== myGen) return false;
     if (!probe || probe.ev === 'refused') {
       banner.textContent = describeRefusal(probe || { code: 'source_unreadable' });
       show(banner);
-      return;
+      return false;
     }
     if (!probe.editable) {
       const noReason = t('rec.noReasonGiven', null, 'no reason given');
@@ -710,7 +803,7 @@
         'This recording cannot be edited here: ' + (probe.reason || 'no reason given') + '.',
       );
       show(banner);
-      return;
+      return false;
     }
     let saved = null;
     let loadError = null;
@@ -719,16 +812,21 @@
     } catch (e) {
       loadError = errorText(e);
     }
+    if (openGen !== myGen) return false;
     const durationMs = Number(probe.duration_ms) || 0;
     const fitted = fromEditList(saved, durationMs);
     cur = {
       name,
+      gen: myGen,
       durationMs,
       hasAudio: !!probe.audio,
       segs: fitted.segs,
       sound: fitted.sound,
       selected: 0,
     };
+    editRevision = 0;
+    savedRevision = 0;
+    syncEditorLeases();
     if (loadError || (saved && !fitted.fitted)) {
       banner.textContent = t(
         'ed.editsNotFit',
@@ -744,22 +842,37 @@
     show($('ed-export-card'));
     drawPlayhead(0);
     render();
-    void loadPreview(name);
+    void loadPreview(name, myGen);
     // An export already running (this recording's, or another's) is shown.
     void poll();
+    return true;
   }
 
-  async function close() {
-    if (saveTimer) await save();
+  async function close(opts) {
+    // P0-3: block Back when final save fails, keeping edits and showing the error
+    // instead of silently discarding work!
+    if (cur && !(opts && opts.force)) {
+      const flushed = await flushBeforeLeave();
+      if (!flushed) return false;
+    } else if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    openGen += 1;
+    pendingSaveSnapshot = null;
     const v = $('ed-video');
     if (v) {
       v.pause && v.pause();
       v.removeAttribute('src');
     }
     cur = null;
+    editRevision = 0;
+    savedRevision = 0;
+    syncEditorLeases();
     hide($('rec-editor'));
     show($('rec-main'));
     document.dispatchEvent(new CustomEvent('meshharbor:editor-closed'));
+    return true;
   }
 
   /* ── boot ───────────────────────────────────────────────────────── */
@@ -845,8 +958,11 @@
     engineAvailable,
     open,
     close,
+    save,
     select,
     seek,
     state: () => cur,
+    isDirty: () => cur !== null && editRevision !== savedRevision,
+    revisions: () => ({ editRevision, savedRevision, savingInFlight, openGen }),
   };
 })();

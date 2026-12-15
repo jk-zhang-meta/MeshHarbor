@@ -10,7 +10,7 @@
 //! every unit test and fails here.
 
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_db::models::role::permissions::{ADMINISTRATOR, DEFAULT_ADMIN, EXEC_DEVICE};
 use meshharbor_mod_network::overlay::{PolicyLoad, load_acl, try_load_acl};
 use meshharbor_remote_control::models::OverlayAclMode;
@@ -319,21 +319,25 @@ async fn try_load_acl_errors_where_load_acl_keeps_the_last_good_acl() {
 
     // ...then make them unreadable: a document that matches the live filter
     // but cannot deserialise into an `OverlayPolicy`.
-    app.db
-        .collection::<bson::Document>("overlay_policies")
-        .insert_one(doc! {
-            "tenant_id": tid,
-            "name": "broken",
-            "enabled": true,
-            "sources": "not-an-array",
-            "via": [],
-            "destinations": [],
-            "created_at": bson::DateTime::now(),
-            "updated_at": bson::DateTime::now(),
-            "deleted_at": null,
-        })
-        .await
-        .unwrap();
+    let now = now_ms_truncated();
+    sqlx::query(
+        "INSERT INTO overlay_policies (id, tenant_id, name, payload, created_at, updated_at, deleted_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NULL)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind("broken")
+    .bind(json!({
+        "enabled": true,
+        "sources": "not-an-array",
+        "via": [],
+        "destinations": [],
+    }))
+    .bind(now)
+    .bind(now)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     // The strict loader refuses to answer.
     assert!(
@@ -421,7 +425,7 @@ async fn relay_enrollment_requires_both_permissions_and_preserves_plain_policy()
     assert!(enrolled["agent_token"].is_string());
     let aid = ObjectId::parse_str(enrolled["agent_id"].as_str().unwrap()).unwrap();
     let dao = &app.state.fleet().agents;
-    let row = dao.base.find_by_id(aid).await.unwrap();
+    let row = dao.find_by_id(aid).await.unwrap();
     assert!(
         row.peer_relay_policy.serve,
         "no subsequent admin approval PUT needed"
@@ -443,7 +447,7 @@ async fn relay_enrollment_requires_both_permissions_and_preserves_plain_policy()
     )
     .await;
     assert_eq!(status, 200);
-    let row = dao.base.find_by_id(aid).await.unwrap();
+    let row = dao.find_by_id(aid).await.unwrap();
     assert!(
         row.peer_relay_policy.serve,
         "plain token must not revoke existing approval"
@@ -458,7 +462,6 @@ async fn relay_enrollment_requires_both_permissions_and_preserves_plain_policy()
     .await;
     assert_eq!(status, 200);
     let row = dao
-        .base
         .find_by_id(ObjectId::parse_str(ordinary["agent_id"].as_str().unwrap()).unwrap())
         .await
         .unwrap();
@@ -477,7 +480,7 @@ async fn relay_enrollment_grant_matches_live_generation_and_preserves_endpoints(
     let aid = ObjectId::parse_str(&cfg.agent_id).unwrap();
     let dao = &app.state.fleet().agents;
     let endpoints = vec!["8.8.8.8:3478".to_string()];
-    let mut policy = dao.base.find_by_id(aid).await.unwrap().peer_relay_policy;
+    let mut policy = dao.find_by_id(aid).await.unwrap().peer_relay_policy;
     policy.static_endpoints = endpoints.clone();
     dao.update_peer_relay_policy(tid, aid, &policy)
         .await
@@ -498,8 +501,7 @@ async fn relay_enrollment_grant_matches_live_generation_and_preserves_endpoints(
         "already approved matching row is successful"
     );
     assert_eq!(
-        dao.base
-            .find_by_id(aid)
+        dao.find_by_id(aid)
             .await
             .unwrap()
             .peer_relay_policy
@@ -507,24 +509,36 @@ async fn relay_enrollment_grant_matches_live_generation_and_preserves_endpoints(
         endpoints
     );
     // The enrollment read generation zero; a removal/revival advanced it.
-    dao.base
-        .update_by_id(
-            aid,
-            doc! { "$set": { "token_gen": 1, "peer_relay_policy.serve": false } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET token_gen = 1, \
+             peer_relay_policy = jsonb_set(peer_relay_policy, '{serve}', 'false'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(aid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert!(!dao.grant_relay_server(tid, aid, 0).await.unwrap());
     assert!(
-        !dao.base
-            .find_by_id(aid)
+        !dao.find_by_id(aid)
             .await
             .unwrap()
             .peer_relay_policy
             .serve
     );
     assert!(dao.grant_relay_server(tid, aid, 1).await.unwrap());
-    dao.base.update_by_id(aid, doc! { "$set": { "deleted_at": bson::DateTime::now(), "peer_relay_policy.serve": false } }).await.unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET deleted_at = $1, \
+             peer_relay_policy = jsonb_set(peer_relay_policy, '{serve}', 'false'::jsonb, true) \
+         WHERE id = $2",
+    )
+    .bind(now_ms_truncated())
+    .bind(aid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert!(
         !dao.grant_relay_server(tid, aid, 1).await.unwrap(),
         "tombstone cannot grant"
@@ -539,16 +553,15 @@ async fn relay_enrollment_write_failure_returns_no_credentials_and_consumes_toke
     let (status, token) =
         relay_enrollment_token(&app, &seeded, &seeded.admin.access_token, true).await;
     assert_eq!(status, 200);
-    // Isolated fixture database only: allow creating the ordinary row but
-    // reject the subsequent true grant. No global mongod failpoint or race.
-    app.db
-        .run_command(doc! {
-            "collMod": "agents",
-            "validator": { "peer_relay_policy.serve": { "$ne": true } },
-            "validationLevel": "strict", "validationAction": "error",
-        })
-        .await
-        .unwrap();
+    // Isolated fixture schema only: allow creating the ordinary row but
+    // reject the subsequent true grant.
+    sqlx::query(
+        "ALTER TABLE agents ADD CONSTRAINT test_deny_relay_serve \
+         CHECK (COALESCE((peer_relay_policy->>'serve')::boolean, FALSE) IS DISTINCT FROM TRUE)",
+    )
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let token = token["enrollment_token"].as_str().unwrap();
     let (status, body) = redeem_relay_enrollment(&app, token, "failed-relay-grant").await;
     assert!(
@@ -607,8 +620,7 @@ async fn backbone_policy_is_same_tenant_approved_exact_and_preserved_by_plain_en
     let aid = ObjectId::parse_str(&source.agent_id).unwrap();
     let dao = &app.state.network().fleet.agents;
     assert_eq!(
-        dao.base
-            .find_by_id(aid)
+        dao.find_by_id(aid)
             .await
             .unwrap()
             .peer_relay_policy
@@ -623,8 +635,7 @@ async fn backbone_policy_is_same_tenant_approved_exact_and_preserved_by_plain_en
     self_edge["approved_backbone_edges"][0]["relay_agent_id"] = json!(source.agent_id);
     assert_eq!(put(&app, &source_url, owner, self_edge).await.0, 400);
     assert_eq!(
-        dao.base
-            .find_by_id(aid)
+        dao.find_by_id(aid)
             .await
             .unwrap()
             .peer_relay_policy

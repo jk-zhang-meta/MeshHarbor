@@ -34,7 +34,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{DateTime, doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -130,7 +130,6 @@ pub async fn anchor(
 
     if state
         .tenants
-        .base
         .find_by_id(tid)
         .await
         .map(|t| t.is_archived)
@@ -201,7 +200,7 @@ pub async fn anchor(
         .auth
         .issue_agent_service_token(agent_id, tid, &anchor_id)?;
     let anchor = ExecAnchor {
-        anchored_at: DateTime::now(),
+        anchored_at: now_ms_truncated(),
         anchored_by: admin_uid,
         anchor_id,
     };
@@ -210,6 +209,7 @@ pub async fn anchor(
         .set_exec_anchor(agent_id, &anchor)
         .await
         .map_err(|e| ApiError::Internal(format!("anchor record: {e}")))?;
+    crate::invalidate_agent_row_cluster(&state, tid, agent_id).await;
     info!(
         agent = %agent_id, tenant = %tid, admin = %admin_uid,
         with_enrolling_token = second_use,
@@ -281,6 +281,7 @@ pub async fn unanchor(
         .clear_exec_anchor(aid)
         .await
         .map_err(|e| ApiError::Internal(format!("anchor record: {e}")))?;
+    crate::invalidate_agent_row_cluster(&state, tid, aid).await;
     warn!(
         agent = %aid, tenant = %tid, admin = %auth.user_id, was_anchored,
         "fleet-rpc: device un-anchored; its SYSTEM service credential is revoked"
@@ -384,7 +385,7 @@ pub async fn claim(
                 source: "service-claim".to_string(),
                 shell: String::new(),
                 command: String::new(),
-                at: DateTime::now(),
+                at: now_ms_truncated(),
                 exit_code: None,
                 duration_ms: None,
                 denied: Some(ExecDenyReason::ClaimRefused),

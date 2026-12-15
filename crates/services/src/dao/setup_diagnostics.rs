@@ -14,18 +14,19 @@
 //! wizard mints per launch, which joins the rows of one run to each other
 //! and, through `agents.install.run`, to the device that run enrolled.
 //!
-//! Kept 90 days by the TTL on `ts` (spec §3p); the daily counts the host
-//! freezes into `growth_daily` outlive the rows. A run can write at most
-//! [`MAX_ROWS_PER_RUN`] rows, so a wizard stuck in a retry loop — or anyone
-//! replaying a captured body — cannot grow the collection without bound.
+//! Kept 90 days by `crates/db/src/retention.rs` on `ts` (spec §3p); the daily
+//! counts the host freezes into `growth_daily` outlive the rows. A run can
+//! write at most [`MAX_ROWS_PER_RUN`] rows, so a wizard stuck in a retry loop
+//! — or anyone replaying a captured body — cannot grow the table without bound.
 
-use bson::{DateTime, Document, doc, oid::ObjectId};
-use futures::TryStreamExt;
+use chrono::{DateTime, Utc};
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::setup_diagnostics::SetupDiagnostic;
-use mongodb::{Collection, Database};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
-use super::base::DaoResult;
+use super::base::{DaoResult, map_pg_err};
 
 pub const SETUP_DIAGNOSTICS: &str = "setup_diagnostics";
 
@@ -45,18 +46,18 @@ pub const MAX_READ_ROWS: i64 = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SetupDiagnosticRow {
-    #[serde(rename = "_id")]
+    #[serde(rename = "_id", alias = "id")]
     pub id: ObjectId,
     pub run: String,
     pub step: String,
     pub outcome: String,
     pub elapsed_ms: i64,
-    /// `null` on a step that did not fail — present, so the shape is one.
+    /// `None` on a step that did not fail — present as `null`, so the shape is one.
     pub error_code: Option<String>,
     pub os: String,
     pub wizard_version: String,
     /// The server's clock at the write, never the wizard's.
-    pub ts: DateTime,
+    pub ts: DateTime<Utc>,
 }
 
 /// What [`SetupDiagnosticsDao::record`] did.
@@ -68,69 +69,102 @@ pub enum Recorded {
 }
 
 pub struct SetupDiagnosticsDao {
-    collection: Collection<SetupDiagnosticRow>,
-    raw: Collection<Document>,
+    db: Database,
 }
 
 impl SetupDiagnosticsDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            collection: db.collection(SETUP_DIAGNOSTICS),
-            raw: db.collection(SETUP_DIAGNOSTICS),
-        }
+        Self { db: db.clone() }
     }
 
     /// Store one validated record under the server's clock, unless its run
     /// is already at the cap. The caller has run
     /// [`SetupDiagnostic::validate`]; this writes exactly the record's
     /// fields plus `ts`, nothing derived from the request.
-    pub async fn record(&self, d: &SetupDiagnostic, ts: DateTime) -> DaoResult<Recorded> {
+    pub async fn record(&self, d: &SetupDiagnostic, ts: DateTime<Utc>) -> DaoResult<Recorded> {
         if self.count_for_run(&d.run).await? >= MAX_ROWS_PER_RUN {
             return Ok(Recorded::RunCapped);
         }
-        let row = SetupDiagnosticRow {
-            id: ObjectId::new(),
-            run: d.run.clone(),
-            step: d.step.clone(),
-            outcome: d.outcome.clone(),
-            elapsed_ms: i64::try_from(d.elapsed_ms).unwrap_or(i64::MAX),
-            error_code: d.error_code.clone(),
-            os: d.os.clone(),
-            wizard_version: d.wizard_version.clone(),
-            ts,
-        };
-        self.collection.insert_one(&row).await?;
+        let id = ObjectId::new();
+        let elapsed_ms = i64::try_from(d.elapsed_ms).unwrap_or(i64::MAX);
+
+        sqlx::query(
+            "INSERT INTO setup_diagnostics \
+             (id, run, step, outcome, elapsed_ms, error_code, os, wizard_version, ts) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(id)
+        .bind(&d.run)
+        .bind(&d.step)
+        .bind(&d.outcome)
+        .bind(elapsed_ms)
+        .bind(d.error_code.as_deref())
+        .bind(&d.os)
+        .bind(&d.wizard_version)
+        .bind(ts)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
         Ok(Recorded::Stored)
     }
 
-    /// Rows one run has written so far (the `run` index).
+    /// Rows one run has written so far (bounded at `MAX_ROWS_PER_RUN + 1` via `idx_setup_diagnostics_run`).
     pub async fn count_for_run(&self, run: &str) -> DaoResult<u64> {
-        Ok(self
-            .raw
-            .count_documents(doc! { "run": run })
-            .limit(MAX_ROWS_PER_RUN + 1)
-            .await?)
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ( \
+                 SELECT 1 FROM setup_diagnostics WHERE run = $1 LIMIT $2 \
+             ) AS capped",
+        )
+        .bind(run)
+        .bind((MAX_ROWS_PER_RUN + 1) as i64)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     /// Every row with `from <= ts < to`, oldest first, at most
-    /// [`MAX_READ_ROWS`]. Lenient per row: one that does not have this shape
-    /// is skipped with a warning and costs its own count, never the digest.
+    /// [`MAX_READ_ROWS`]. Lenient per row: an unreadable row is skipped with a
+    /// warning and costs its own count, never the digest.
     pub async fn rows_between(
         &self,
-        from: DateTime,
-        to: DateTime,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
     ) -> DaoResult<Vec<SetupDiagnosticRow>> {
-        let docs: Vec<Document> = self
-            .raw
-            .find(doc! { "ts": { "$gte": from, "$lt": to } })
-            .sort(doc! { "ts": 1 })
-            .limit(MAX_READ_ROWS)
-            .await?
-            .try_collect()
-            .await?;
-        let mut rows = Vec::with_capacity(docs.len());
-        for d in docs {
-            match bson::from_document::<SetupDiagnosticRow>(d) {
+        let raw_rows = sqlx::query(
+            "SELECT id, run, step, outcome, elapsed_ms, error_code, os, wizard_version, ts \
+             FROM setup_diagnostics \
+             WHERE ts >= $1 AND ts < $2 \
+             ORDER BY ts ASC, id ASC \
+             LIMIT $3",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(MAX_READ_ROWS)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for r in raw_rows {
+            let parsed = (|| -> Result<SetupDiagnosticRow, String> {
+                let id_str: String = r.try_get("id").map_err(|e| e.to_string())?;
+                let id = ObjectId::parse_str(&id_str).map_err(|e| e.to_string())?;
+                Ok(SetupDiagnosticRow {
+                    id,
+                    run: r.try_get("run").map_err(|e| e.to_string())?,
+                    step: r.try_get("step").map_err(|e| e.to_string())?,
+                    outcome: r.try_get("outcome").map_err(|e| e.to_string())?,
+                    elapsed_ms: r.try_get("elapsed_ms").map_err(|e| e.to_string())?,
+                    error_code: r.try_get("error_code").map_err(|e| e.to_string())?,
+                    os: r.try_get("os").map_err(|e| e.to_string())?,
+                    wizard_version: r.try_get("wizard_version").map_err(|e| e.to_string())?,
+                    ts: r.try_get("ts").map_err(|e| e.to_string())?,
+                })
+            })();
+            match parsed {
                 Ok(row) => rows.push(row),
                 Err(e) => tracing::warn!(
                     error = %e,
@@ -159,10 +193,11 @@ mod tests {
             error_code: None,
             os: "linux".into(),
             wizard_version: "0.4.138".into(),
-            ts: DateTime::now(),
+            ts: meshharbor_id::now_ms_truncated(),
         };
-        let doc = bson::to_document(&row).unwrap();
-        let mut keys: Vec<&str> = doc.keys().map(String::as_str).collect();
+        let val = serde_json::to_value(&row).unwrap();
+        let obj = val.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
@@ -178,8 +213,8 @@ mod tests {
                 "wizard_version"
             ]
         );
-        assert_eq!(doc.get("error_code"), Some(&bson::Bson::Null));
-        let back: SetupDiagnosticRow = bson::from_document(doc).unwrap();
+        assert_eq!(obj.get("error_code"), Some(&serde_json::Value::Null));
+        let back: SetupDiagnosticRow = serde_json::from_value(val).unwrap();
         assert_eq!(back, row);
     }
 }

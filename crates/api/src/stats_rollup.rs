@@ -7,12 +7,11 @@
 //!
 //! - **Cluster-singleton per cycle** via the same DB-name-scoped Redis NX
 //!   claim the presence sweeper uses — prod pods share a DB (one roller),
-//!   each test's UUID database claims independently. No Redis ⇒ single
+//!   each test's schema/database claims independently. No Redis ⇒ single
 //!   pod ⇒ run locally.
 //! - **Per-family watermark** in `stats_meta`, advanced only AFTER that
-//!   family's `$merge` succeeded — a death mid-run simply re-merges, and
-//!   `$merge (whenMatched: replace)` with whole-bucket recomputation is
-//!   idempotent.
+//!   family's PostgreSQL `INSERT ... SELECT ... ON CONFLICT (id) DO UPDATE`
+//!   succeeded — a death mid-run simply re-merges idempotently.
 //! - **The open bucket is recomputed every run**: the watermark is set to
 //!   the START of the current hour/day, never past it, so a partially
 //!   elapsed bucket keeps refreshing until it closes instead of freezing
@@ -25,14 +24,13 @@
 //! `healthy_count`, `online_minutes`, `*_seconds`) are sums all the way
 //! down and stay exact.
 
-use bson::{Bson, DateTime, Document, doc};
-use tracing::{debug, info};
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use tracing::{debug, info, warn};
 
 use crate::state::AppState;
-use meshharbor_services::dao::stats::{
-    CALL_BUCKET_SECS, STATS_CALL, STATS_CALL_USER, STATS_MACHINE, STATS_RELAY, STATS_USAGE,
-    STATS_USAGE_1D, STATS_USAGE_1H,
-};
+use meshharbor_services::dao::stats::CALL_BUCKET_SECS;
 
 const ROLLUP_INTERVAL_SECS: u64 = 900; // 15 min
 const MINUTE: i64 = 60;
@@ -43,6 +41,61 @@ const DAY: i64 = 86_400;
 const MAX_LOOKBACK_SECS: i64 = 6 * DAY;
 /// First-ever run backfills this much.
 const DEFAULT_LOOKBACK_SECS: i64 = 48 * HOUR;
+/// Lookback overlap protecting against late-arriving 15 s buffered raw samples
+/// observed just before a bucket boundary (`:59:59` flushed at `:00:08`, `P1-18`).
+const LATE_SAMPLE_OVERLAP_SECS: i64 = 120;
+
+fn floor_to_bucket(ts_secs: i64, bucket_secs: i64) -> i64 {
+    ts_secs - ts_secs.rem_euclid(bucket_secs)
+}
+
+fn ceil_to_bucket(ts_secs: i64, bucket_secs: i64) -> i64 {
+    let rem = ts_secs.rem_euclid(bucket_secs);
+    if rem == 0 {
+        ts_secs
+    } else {
+        ts_secs + (bucket_secs - rem)
+    }
+}
+
+/// Pure floor computation for one rollup pass (`P1-17`, `P1-18`):
+/// - First-run (`wm_secs == None`) and 6-day clamp ALWAYS ceiling-align to a
+///   full bucket boundary so a partial window never overwrites a complete
+///   historical aggregate.
+/// - Existing watermarks align down to a full bucket boundary and pull back
+///   across the 2-minute late-sample overlap (still aligned to a full bucket
+///   boundary!) so buffered 15 s samples near `:59:59` are always folded in.
+/// - If an upstream pass (`1h`) recomputed an earlier bucket, `upstream_floor`
+///   reopens the corresponding downstream (`1d`) bucket automatically.
+fn compute_aligned_floor_secs(
+    wm_secs: Option<i64>,
+    now: i64,
+    bucket_secs: i64,
+    upstream_floor: Option<i64>,
+) -> i64 {
+    let min_complete_floor = ceil_to_bucket(now - MAX_LOOKBACK_SECS, bucket_secs);
+    let safe_boundary = floor_to_bucket(now.saturating_sub(LATE_SAMPLE_OVERLAP_SECS), bucket_secs);
+    let base = match wm_secs {
+        Some(wm) => {
+            let aligned_wm = floor_to_bucket(wm, bucket_secs);
+            aligned_wm.min(safe_boundary)
+        }
+        None => ceil_to_bucket(now - DEFAULT_LOOKBACK_SECS, bucket_secs),
+    };
+    let with_upstream = match upstream_floor {
+        Some(up) => base.min(floor_to_bucket(up, bucket_secs)),
+        None => base,
+    };
+    with_upstream.max(min_complete_floor)
+}
+
+/// Safe watermark boundary persisted after a successful pass: holds back by
+/// [`LATE_SAMPLE_OVERLAP_SECS`] before flooring to `bucket_secs`, so a rollup
+/// running at `13:00:02` leaves the watermark at `12:00:00` until `13:02:00`,
+/// ensuring late-flushing `12:59:59` samples are recomputed cleanly on the next run.
+fn compute_next_watermark_secs(now: i64, bucket_secs: i64) -> i64 {
+    floor_to_bucket(now.saturating_sub(LATE_SAMPLE_OVERLAP_SECS), bucket_secs)
+}
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -51,468 +104,513 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-/// `"$_id.b"` (a bucket-start date) → the unix-seconds string used in the
-/// deterministic rollup `_id`.
-fn bucket_secs_str() -> Document {
-    doc! { "$toString": { "$toLong": { "$divide": [ { "$toLong": "$_id.b" }, 1000 ] } } }
+fn sfu_seconds_sql() -> String {
+    format!(
+        "INSERT INTO stats_usage (id, tenant_id, meter, ts, value, bucket_count) \
+         SELECT \
+             tenant_id || ':sfu_participant_seconds:' || EXTRACT(EPOCH FROM b)::bigint::text, \
+             tenant_id, \
+             'sfu_participant_seconds', \
+             b, \
+             (COUNT(*) * {CALL_BUCKET_SECS})::bigint, \
+             COUNT(*)::bigint \
+         FROM ( \
+             SELECT tenant_id, \
+                    date_trunc('minute', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+             FROM stats_call_user \
+             WHERE ts >= $1 \
+         ) s \
+         GROUP BY tenant_id, b \
+         ON CONFLICT (id) DO UPDATE SET \
+             tenant_id = EXCLUDED.tenant_id, \
+             meter = EXCLUDED.meter, \
+             ts = EXCLUDED.ts, \
+             value = EXCLUDED.value, \
+             bucket_count = EXCLUDED.bucket_count"
+    )
 }
 
-/// `$merge` terminal stage — whole-bucket replace keyed on `_id`.
-fn merge_into(coll: &str) -> Document {
-    doc! { "$merge": {
-        "into": coll,
-        "on": "_id",
-        "whenMatched": "replace",
-        "whenNotMatched": "insert",
-    }}
-}
-
-fn relay_pipeline(floor: DateTime, unit: &str, src_is_rollup: bool, into: &str) -> Vec<Document> {
-    // Raw samples carry healthy/load/… directly; the 1h→1d pass re-sums
-    // the counts and averages the averages.
-    let group = if !src_is_rollup {
-        doc! {
-            "_id": { "k": "$region", "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-            "sample_count": { "$sum": 1 },
-            "healthy_count": { "$sum": { "$cond": [ "$healthy", 1, 0 ] } },
-            "poll_rtt_ms": { "$avg": "$poll_rtt_ms" },
-            "load1": { "$avg": "$load1" },
-            "load5_max": { "$max": "$load5" },
-            "cpus": { "$max": "$cpus" },
-            "mem_available_pct": { "$avg": { "$cond": [
-                { "$gt": [ "$mem_total_kb", 0 ] },
-                { "$divide": [ "$mem_available_kb", "$mem_total_kb" ] },
-                Bson::Null,
-            ] } },
-            "rx_mbps": { "$avg": "$rx_mbps" },
-            "rx_mbps_max": { "$max": "$rx_mbps" },
-            "tx_mbps": { "$avg": "$tx_mbps" },
-            "tx_mbps_max": { "$max": "$tx_mbps" },
-            "allocations": { "$avg": "$allocations" },
-            "allocations_max": { "$max": "$allocations" },
-            "coturn_sessions": { "$avg": "$coturn_sessions" },
-            "derp_registrations": { "$avg": "$derp_registrations" },
-        }
+fn usage_sql(src: &str, into: &str, unit: &str, src_is_rollup: bool) -> String {
+    let bucket_count_expr = if src_is_rollup {
+        "COALESCE(SUM(bucket_count), 0)::bigint"
     } else {
-        doc! {
-            "_id": { "k": "$region", "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-            "sample_count": { "$sum": "$sample_count" },
-            "healthy_count": { "$sum": "$healthy_count" },
-            "poll_rtt_ms": { "$avg": "$poll_rtt_ms" },
-            "load1": { "$avg": "$load1" },
-            "load5_max": { "$max": "$load5_max" },
-            "cpus": { "$max": "$cpus" },
-            "mem_available_pct": { "$avg": "$mem_available_pct" },
-            "rx_mbps": { "$avg": "$rx_mbps" },
-            "rx_mbps_max": { "$max": "$rx_mbps_max" },
-            "tx_mbps": { "$avg": "$tx_mbps" },
-            "tx_mbps_max": { "$max": "$tx_mbps_max" },
-            "allocations": { "$avg": "$allocations" },
-            "allocations_max": { "$max": "$allocations_max" },
-            "coturn_sessions": { "$avg": "$coturn_sessions" },
-            "derp_registrations": { "$avg": "$derp_registrations" },
-        }
+        "COUNT(*)::bigint"
     };
-    vec![
-        doc! { "$match": { "ts": { "$gte": floor } } },
-        doc! { "$group": group },
-        doc! { "$set": {
-            "region": "$_id.k",
-            "ts": "$_id.b",
-            "_id": { "$concat": [ "$_id.k", ":", bucket_secs_str() ] },
-        }},
-        merge_into(into),
-    ]
+    format!(
+        "INSERT INTO {into} (id, tenant_id, meter, ts, value, bucket_count) \
+         SELECT \
+             tenant_id || ':' || meter || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+             tenant_id, \
+             meter, \
+             b, \
+             COALESCE(SUM(value), 0)::bigint, \
+             {bucket_count_expr} \
+         FROM ( \
+             SELECT tenant_id, meter, value, bucket_count, \
+                    date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+             FROM {src} \
+             WHERE ts >= $1 \
+         ) s \
+         GROUP BY tenant_id, meter, b \
+         ON CONFLICT (id) DO UPDATE SET \
+             tenant_id = EXCLUDED.tenant_id, \
+             meter = EXCLUDED.meter, \
+             ts = EXCLUDED.ts, \
+             value = EXCLUDED.value, \
+             bucket_count = EXCLUDED.bucket_count"
+    )
 }
 
-/// FR-20 — compact the cost ledger. Raw minute buckets → `_1h` → `_1d`.
-///
-/// ⚠ Every measure here is a `$sum`, never an `$avg`. These are **cost
-/// drivers**: bytes relayed in an hour is the sum of the bytes relayed in its
-/// minutes. Averaging one — the way the relay/machine pipelines legitimately
-/// average a *gauge* like load or RTT — would silently divide the bill by the
-/// bucket count, and it would look entirely plausible sitting next to them.
-fn usage_pipeline(floor: DateTime, unit: &str, src_is_rollup: bool, into: &str) -> Vec<Document> {
-    // The grouping key is (tenant, meter), so a tenant's meters stay separate
-    // all the way down and a rollup row is still attributable.
-    let group = if !src_is_rollup {
-        doc! {
-            "_id": {
-                "k": { "$concat": [ { "$toString": "$tenant_id" }, ":", "$meter" ] },
-                "b": { "$dateTrunc": { "date": "$ts", "unit": unit } },
-            },
-            "tenant_id": { "$first": "$tenant_id" },
-            "meter": { "$first": "$meter" },
-            "bucket_count": { "$sum": 1 },
-            "value": { "$sum": "$value" },
-        }
-    } else {
-        doc! {
-            "_id": {
-                "k": { "$concat": [ { "$toString": "$tenant_id" }, ":", "$meter" ] },
-                "b": { "$dateTrunc": { "date": "$ts", "unit": unit } },
-            },
-            "tenant_id": { "$first": "$tenant_id" },
-            "meter": { "$first": "$meter" },
-            "bucket_count": { "$sum": "$bucket_count" },
-            "value": { "$sum": "$value" },
-        }
-    };
-    vec![
-        doc! { "$match": { "ts": { "$gte": floor } } },
-        doc! { "$group": group },
-        doc! { "$set": {
-            "ts": "$_id.b",
-            "_id": { "$concat": [ "$_id.k", ":", bucket_secs_str() ] },
-        }},
-        merge_into(into),
-    ]
-}
-
-/// FR-20 P4 — derive `sfu_participant_seconds` into the cost ledger from the
-/// per-participant call samples that already exist.
-///
-/// One `stats_call_user` document IS one participant present for one
-/// [`CALL_BUCKET_SECS`] window, so participant-seconds is simply the bucket
-/// count times that width. No new collection point: the SFU's marginal cost was
-/// already being measured, it just was not being attributed as *cost*.
-///
-/// ⚠ **This meter is `$merge`d, not `$inc`ed — and that difference is the whole
-/// correctness argument.** The DERP meters are *observed deltas*: each flush
-/// reports bytes seen since the last one, so re-running a flush double-bills and
-/// a failed one is dropped. This meter is a pure *derivation* of rows that are
-/// already durable, so recomputing it is idempotent and re-running it is safe —
-/// which is exactly why the open bucket may be recomputed every cycle.
-///
-/// ⚠ It cannot clobber the `$inc`-accumulated meters: `_id` embeds the meter
-/// name, so `…:sfu_participant_seconds:…` and `…:derp_bytes:…` are different
-/// documents by construction.
-///
-/// ⚠ A missed sample under-reports rather than over-reports, consistent with
-/// every other meter here.
-fn sfu_seconds_pipeline(
-    floor: DateTime,
-    unit: &str,
-    _src_is_rollup: bool,
-    into: &str,
-) -> Vec<Document> {
-    vec![
-        doc! { "$match": { "ts": { "$gte": floor } } },
-        doc! { "$group": {
-            "_id": {
-                "k": { "$concat": [
-                    { "$toString": "$tenant_id" }, ":sfu_participant_seconds",
-                ] },
-                "b": { "$dateTrunc": { "date": "$ts", "unit": unit } },
-            },
-            "tenant_id": { "$first": "$tenant_id" },
-            // Each sampled bucket is one participant present for its width.
-            "value": { "$sum": CALL_BUCKET_SECS },
-            "bucket_count": { "$sum": 1 },
-        }},
-        doc! { "$set": {
-            "meter": "sfu_participant_seconds",
-            "ts": "$_id.b",
-            "_id": { "$concat": [ "$_id.k", ":", bucket_secs_str() ] },
-        }},
-        merge_into(into),
-    ]
-}
-
-fn machine_pipeline(floor: DateTime, unit: &str, src_is_rollup: bool, into: &str) -> Vec<Document> {
-    let group = if !src_is_rollup {
-        doc! {
-            "_id": { "k": "$agent_id", "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-            "tenant_id": { "$first": "$tenant_id" },
-            "sample_count": { "$sum": 1 },
-            "online_minutes": { "$sum": { "$cond": [ "$online", 1, 0 ] } },
-            "active_sessions_max": { "$max": "$active_sessions" },
-            "cpu_pct": { "$avg": "$sys.cpu_pct" },
-            "rss_mb": { "$avg": "$sys.rss_mb" },
-            "net_rx_bytes_max": { "$max": "$sys.net_rx_bytes" },
-            "net_rx_bytes_min": { "$min": "$sys.net_rx_bytes" },
-            "net_tx_bytes_max": { "$max": "$sys.net_tx_bytes" },
-            "net_tx_bytes_min": { "$min": "$sys.net_tx_bytes" },
-            // Wave 3 — the overlay's own share of that traffic, same
-            // cumulative-counter treatment (read side differences max-min).
-            "overlay_rx_bytes_max": { "$max": "$sys.overlay_rx_bytes" },
-            "overlay_rx_bytes_min": { "$min": "$sys.overlay_rx_bytes" },
-            "overlay_tx_bytes_max": { "$max": "$sys.overlay_tx_bytes" },
-            "overlay_tx_bytes_min": { "$min": "$sys.overlay_tx_bytes" },
-            "tunnel_rx_bytes_max": { "$max": "$sys.tunnel_rx_bytes" },
-            "tunnel_rx_bytes_min": { "$min": "$sys.tunnel_rx_bytes" },
-            "tunnel_tx_bytes_max": { "$max": "$sys.tunnel_tx_bytes" },
-            "tunnel_tx_bytes_min": { "$min": "$sys.tunnel_tx_bytes" },
-            "direct": { "$avg": "$sys.transports.direct" },
-            "relay": { "$avg": "$sys.transports.relay" },
-            "derp": { "$avg": "$sys.transports.derp" },
-            "tunnel_flows": { "$avg": "$sys.tunnel_flows" },
-            "rc_sessions": { "$avg": "$sys.rc_sessions" },
-            "peer_rtt_ms": { "$avg": "$sys.peer_rtt_ms" },
-        }
-    } else {
-        doc! {
-            "_id": { "k": "$agent_id", "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-            "tenant_id": { "$first": "$tenant_id" },
-            "sample_count": { "$sum": "$sample_count" },
-            "online_minutes": { "$sum": "$online_minutes" },
-            "active_sessions_max": { "$max": "$active_sessions_max" },
-            "cpu_pct": { "$avg": "$cpu_pct" },
-            "rss_mb": { "$avg": "$rss_mb" },
-            "net_rx_bytes_max": { "$max": "$net_rx_bytes_max" },
-            "net_rx_bytes_min": { "$min": "$net_rx_bytes_min" },
-            "net_tx_bytes_max": { "$max": "$net_tx_bytes_max" },
-            "net_tx_bytes_min": { "$min": "$net_tx_bytes_min" },
-            "overlay_rx_bytes_max": { "$max": "$overlay_rx_bytes_max" },
-            "overlay_rx_bytes_min": { "$min": "$overlay_rx_bytes_min" },
-            "overlay_tx_bytes_max": { "$max": "$overlay_tx_bytes_max" },
-            "overlay_tx_bytes_min": { "$min": "$overlay_tx_bytes_min" },
-            "tunnel_rx_bytes_max": { "$max": "$tunnel_rx_bytes_max" },
-            "tunnel_rx_bytes_min": { "$min": "$tunnel_rx_bytes_min" },
-            "tunnel_tx_bytes_max": { "$max": "$tunnel_tx_bytes_max" },
-            "tunnel_tx_bytes_min": { "$min": "$tunnel_tx_bytes_min" },
-            "direct": { "$avg": "$direct" },
-            "relay": { "$avg": "$relay" },
-            "derp": { "$avg": "$derp" },
-            "tunnel_flows": { "$avg": "$tunnel_flows" },
-            "rc_sessions": { "$avg": "$rc_sessions" },
-            "peer_rtt_ms": { "$avg": "$peer_rtt_ms" },
-        }
-    };
-    vec![
-        doc! { "$match": { "ts": { "$gte": floor } } },
-        doc! { "$group": group },
-        doc! { "$set": {
-            "agent_id": "$_id.k",
-            "ts": "$_id.b",
-            "_id": { "$concat": [ { "$toString": "$_id.k" }, ":", bucket_secs_str() ] },
-        }},
-        merge_into(into),
-    ]
-}
-
-fn call_pipeline(floor: DateTime, unit: &str, src_is_rollup: bool, into: &str) -> Vec<Document> {
-    // Raw buckets are per-room 30 s gauges; the rollup is per-TENANT (the
-    // org graphs' shape). Seconds counters weight each room-bucket by its
-    // 30 s width, so concurrent rooms sum correctly.
+fn relay_sql(src: &str, into: &str, unit: &str, src_is_rollup: bool) -> String {
     if !src_is_rollup {
-        vec![
-            doc! { "$match": { "ts": { "$gte": floor } } },
-            doc! { "$group": {
-                "_id": { "k": "$tenant_id", "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-                "sample_count": { "$sum": 1 },
-                "participant_seconds": { "$sum": { "$multiply": [ "$participants", 30 ] } },
-                "relayed_seconds": { "$sum": { "$multiply": [ "$relayed", 30 ] } },
-                "direct_seconds": { "$sum": { "$multiply": [ "$direct", 30 ] } },
-                "call_seconds": { "$sum": 30 },
-                "peak_participants": { "$max": "$participants" },
-                "send_bps": { "$avg": "$send_bps" },
-                "recv_bps": { "$avg": "$recv_bps" },
-                "loss_pct": { "$avg": "$loss_pct" },
-                "rooms": { "$addToSet": "$room_id" },
-            }},
-            doc! { "$set": {
-                "tenant_id": "$_id.k",
-                "ts": "$_id.b",
-                "distinct_rooms": { "$size": "$rooms" },
-                "_id": { "$concat": [ { "$toString": "$_id.k" }, ":", bucket_secs_str() ] },
-            }},
-            doc! { "$unset": "rooms" },
-            merge_into(into),
-        ]
+        format!(
+            "INSERT INTO {into} ( \
+                 id, region, ts, sample_count, healthy_count, poll_rtt_ms, \
+                 load1, load5_max, cpus, mem_available_pct, \
+                 rx_mbps, rx_mbps_max, tx_mbps, tx_mbps_max, \
+                 allocations, allocations_max, coturn_sessions, derp_registrations \
+             ) \
+             SELECT \
+                 region || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 region, \
+                 b, \
+                 COUNT(*)::bigint, \
+                 COUNT(*) FILTER (WHERE healthy)::bigint, \
+                 AVG(poll_rtt_ms)::double precision, \
+                 AVG(load1)::double precision, \
+                 MAX(load5)::double precision, \
+                 MAX(cpus)::double precision, \
+                 AVG(CASE WHEN mem_total_kb > 0 THEN mem_available_kb / mem_total_kb ELSE NULL END)::double precision, \
+                 AVG(rx_mbps)::double precision, \
+                 MAX(rx_mbps)::double precision, \
+                 AVG(tx_mbps)::double precision, \
+                 MAX(tx_mbps)::double precision, \
+                 AVG(allocations)::double precision, \
+                 MAX(allocations)::double precision, \
+                 AVG(coturn_sessions)::double precision, \
+                 AVG(derp_registrations)::double precision \
+             FROM ( \
+                 SELECT *, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY region, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 region = EXCLUDED.region, \
+                 ts = EXCLUDED.ts, \
+                 sample_count = EXCLUDED.sample_count, \
+                 healthy_count = EXCLUDED.healthy_count, \
+                 poll_rtt_ms = EXCLUDED.poll_rtt_ms, \
+                 load1 = EXCLUDED.load1, \
+                 load5_max = EXCLUDED.load5_max, \
+                 cpus = EXCLUDED.cpus, \
+                 mem_available_pct = EXCLUDED.mem_available_pct, \
+                 rx_mbps = EXCLUDED.rx_mbps, \
+                 rx_mbps_max = EXCLUDED.rx_mbps_max, \
+                 tx_mbps = EXCLUDED.tx_mbps, \
+                 tx_mbps_max = EXCLUDED.tx_mbps_max, \
+                 allocations = EXCLUDED.allocations, \
+                 allocations_max = EXCLUDED.allocations_max, \
+                 coturn_sessions = EXCLUDED.coturn_sessions, \
+                 derp_registrations = EXCLUDED.derp_registrations"
+        )
     } else {
-        vec![
-            doc! { "$match": { "ts": { "$gte": floor } } },
-            doc! { "$group": {
-                "_id": { "k": "$tenant_id", "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-                "sample_count": { "$sum": "$sample_count" },
-                "participant_seconds": { "$sum": "$participant_seconds" },
-                "relayed_seconds": { "$sum": "$relayed_seconds" },
-                "direct_seconds": { "$sum": "$direct_seconds" },
-                "call_seconds": { "$sum": "$call_seconds" },
-                "peak_participants": { "$max": "$peak_participants" },
-                "send_bps": { "$avg": "$send_bps" },
-                "recv_bps": { "$avg": "$recv_bps" },
-                "loss_pct": { "$avg": "$loss_pct" },
-            }},
-            doc! { "$set": {
-                "tenant_id": "$_id.k",
-                "ts": "$_id.b",
-                "_id": { "$concat": [ { "$toString": "$_id.k" }, ":", bucket_secs_str() ] },
-            }},
-            merge_into(into),
-        ]
+        format!(
+            "INSERT INTO {into} ( \
+                 id, region, ts, sample_count, healthy_count, poll_rtt_ms, \
+                 load1, load5_max, cpus, mem_available_pct, \
+                 rx_mbps, rx_mbps_max, tx_mbps, tx_mbps_max, \
+                 allocations, allocations_max, coturn_sessions, derp_registrations \
+             ) \
+             SELECT \
+                 region || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 region, \
+                 b, \
+                 COALESCE(SUM(sample_count), 0)::bigint, \
+                 COALESCE(SUM(healthy_count), 0)::bigint, \
+                 AVG(poll_rtt_ms)::double precision, \
+                 AVG(load1)::double precision, \
+                 MAX(load5_max)::double precision, \
+                 MAX(cpus)::double precision, \
+                 AVG(mem_available_pct)::double precision, \
+                 AVG(rx_mbps)::double precision, \
+                 MAX(rx_mbps_max)::double precision, \
+                 AVG(tx_mbps)::double precision, \
+                 MAX(tx_mbps_max)::double precision, \
+                 AVG(allocations)::double precision, \
+                 MAX(allocations_max)::double precision, \
+                 AVG(coturn_sessions)::double precision, \
+                 AVG(derp_registrations)::double precision \
+             FROM ( \
+                 SELECT *, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY region, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 region = EXCLUDED.region, \
+                 ts = EXCLUDED.ts, \
+                 sample_count = EXCLUDED.sample_count, \
+                 healthy_count = EXCLUDED.healthy_count, \
+                 poll_rtt_ms = EXCLUDED.poll_rtt_ms, \
+                 load1 = EXCLUDED.load1, \
+                 load5_max = EXCLUDED.load5_max, \
+                 cpus = EXCLUDED.cpus, \
+                 mem_available_pct = EXCLUDED.mem_available_pct, \
+                 rx_mbps = EXCLUDED.rx_mbps, \
+                 rx_mbps_max = EXCLUDED.rx_mbps_max, \
+                 tx_mbps = EXCLUDED.tx_mbps, \
+                 tx_mbps_max = EXCLUDED.tx_mbps_max, \
+                 allocations = EXCLUDED.allocations, \
+                 allocations_max = EXCLUDED.allocations_max, \
+                 coturn_sessions = EXCLUDED.coturn_sessions, \
+                 derp_registrations = EXCLUDED.derp_registrations"
+        )
     }
 }
 
-/// Wave 3 — per-(tenant, user) call usage.
-///
-/// Rates in, **bytes out**: a 30 s gauge multiplied by its own bucket width
-/// is an exact byte count, and unlike the averaged gauges elsewhere in this
-/// file both columns are pure sums, so they stay exact through raw → 1h → 1d.
-/// That matters here in a way it doesn't for a dashboard line: these numbers
-/// are the usage ledger, and an average-of-averages would quietly misreport
-/// a user who was only in a call for part of the bucket.
-fn call_user_pipeline(
-    floor: DateTime,
-    unit: &str,
-    src_is_rollup: bool,
-    into: &str,
-) -> Vec<Document> {
-    let key = doc! { "$concat": [
-        { "$toString": "$tenant_id" }, ":", { "$toString": "$user_id" },
-    ]};
-    let group = if !src_is_rollup {
-        doc! {
-            "_id": { "k": key.clone(), "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-            "tenant_id": { "$first": "$tenant_id" },
-            "user_id": { "$first": "$user_id" },
-            "seconds": { "$sum": 30 },
-            "up_bytes": { "$sum": { "$divide": [ { "$multiply": [ "$up_bps", 30 ] }, 8 ] } },
-            "down_bytes": { "$sum": { "$divide": [ { "$multiply": [ "$down_bps", 30 ] }, 8 ] } },
-        }
+fn machine_sql(src: &str, into: &str, unit: &str, src_is_rollup: bool) -> String {
+    if !src_is_rollup {
+        format!(
+            "INSERT INTO {into} ( \
+                 id, tenant_id, agent_id, ts, sample_count, online_minutes, \
+                 active_sessions_max, metrics \
+             ) \
+             SELECT \
+                 agent_id || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 MIN(tenant_id), \
+                 agent_id, \
+                 b, \
+                 COUNT(*)::bigint, \
+                 COUNT(*) FILTER (WHERE online)::bigint, \
+                 COALESCE(MAX(active_sessions), 0)::integer, \
+                 jsonb_strip_nulls(jsonb_build_object( \
+                     'cpu_pct', AVG((sys->>'cpu_pct')::double precision), \
+                     'rss_mb', AVG((sys->>'rss_mb')::double precision), \
+                     'net_rx_bytes_max', MAX((sys->>'net_rx_bytes')::double precision), \
+                     'net_rx_bytes_min', MIN((sys->>'net_rx_bytes')::double precision), \
+                     'net_tx_bytes_max', MAX((sys->>'net_tx_bytes')::double precision), \
+                     'net_tx_bytes_min', MIN((sys->>'net_tx_bytes')::double precision), \
+                     'overlay_rx_bytes_max', MAX((sys->>'overlay_rx_bytes')::double precision), \
+                     'overlay_rx_bytes_min', MIN((sys->>'overlay_rx_bytes')::double precision), \
+                     'overlay_tx_bytes_max', MAX((sys->>'overlay_tx_bytes')::double precision), \
+                     'overlay_tx_bytes_min', MIN((sys->>'overlay_tx_bytes')::double precision), \
+                     'tunnel_rx_bytes_max', MAX((sys->>'tunnel_rx_bytes')::double precision), \
+                     'tunnel_rx_bytes_min', MIN((sys->>'tunnel_rx_bytes')::double precision), \
+                     'tunnel_tx_bytes_max', MAX((sys->>'tunnel_tx_bytes')::double precision), \
+                     'tunnel_tx_bytes_min', MIN((sys->>'tunnel_tx_bytes')::double precision), \
+                     'direct', AVG((sys->'transports'->>'direct')::double precision), \
+                     'relay', AVG((sys->'transports'->>'relay')::double precision), \
+                     'derp', AVG((sys->'transports'->>'derp')::double precision), \
+                     'tunnel_flows', AVG((sys->>'tunnel_flows')::double precision), \
+                     'rc_sessions', AVG((sys->>'rc_sessions')::double precision), \
+                     'peer_rtt_ms', AVG((sys->>'peer_rtt_ms')::double precision) \
+                 )) \
+             FROM ( \
+                 SELECT tenant_id, agent_id, online, active_sessions, sys, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY agent_id, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 tenant_id = EXCLUDED.tenant_id, \
+                 agent_id = EXCLUDED.agent_id, \
+                 ts = EXCLUDED.ts, \
+                 sample_count = EXCLUDED.sample_count, \
+                 online_minutes = EXCLUDED.online_minutes, \
+                 active_sessions_max = EXCLUDED.active_sessions_max, \
+                 metrics = EXCLUDED.metrics"
+        )
     } else {
-        doc! {
-            "_id": { "k": key.clone(), "b": { "$dateTrunc": { "date": "$ts", "unit": unit } } },
-            "tenant_id": { "$first": "$tenant_id" },
-            "user_id": { "$first": "$user_id" },
-            "seconds": { "$sum": "$seconds" },
-            "up_bytes": { "$sum": "$up_bytes" },
-            "down_bytes": { "$sum": "$down_bytes" },
-        }
-    };
-    vec![
-        doc! { "$match": { "ts": { "$gte": floor } } },
-        doc! { "$group": group },
-        doc! { "$set": {
-            "ts": "$_id.b",
-            "_id": { "$concat": [ "$_id.k", ":", bucket_secs_str() ] },
-        }},
-        merge_into(into),
-    ]
+        format!(
+            "INSERT INTO {into} ( \
+                 id, tenant_id, agent_id, ts, sample_count, online_minutes, \
+                 active_sessions_max, metrics \
+             ) \
+             SELECT \
+                 agent_id || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 MIN(tenant_id), \
+                 agent_id, \
+                 b, \
+                 COALESCE(SUM(sample_count), 0)::bigint, \
+                 COALESCE(SUM(online_minutes), 0)::bigint, \
+                 COALESCE(MAX(active_sessions_max), 0)::integer, \
+                 jsonb_strip_nulls(jsonb_build_object( \
+                     'cpu_pct', AVG((metrics->>'cpu_pct')::double precision), \
+                     'rss_mb', AVG((metrics->>'rss_mb')::double precision), \
+                     'net_rx_bytes_max', MAX((metrics->>'net_rx_bytes_max')::double precision), \
+                     'net_rx_bytes_min', MIN((metrics->>'net_rx_bytes_min')::double precision), \
+                     'net_tx_bytes_max', MAX((metrics->>'net_tx_bytes_max')::double precision), \
+                     'net_tx_bytes_min', MIN((metrics->>'net_tx_bytes_min')::double precision), \
+                     'overlay_rx_bytes_max', MAX((metrics->>'overlay_rx_bytes_max')::double precision), \
+                     'overlay_rx_bytes_min', MIN((metrics->>'overlay_rx_bytes_min')::double precision), \
+                     'overlay_tx_bytes_max', MAX((metrics->>'overlay_tx_bytes_max')::double precision), \
+                     'overlay_tx_bytes_min', MIN((metrics->>'overlay_tx_bytes_min')::double precision), \
+                     'tunnel_rx_bytes_max', MAX((metrics->>'tunnel_rx_bytes_max')::double precision), \
+                     'tunnel_rx_bytes_min', MIN((metrics->>'tunnel_rx_bytes_min')::double precision), \
+                     'tunnel_tx_bytes_max', MAX((metrics->>'tunnel_tx_bytes_max')::double precision), \
+                     'tunnel_tx_bytes_min', MIN((metrics->>'tunnel_tx_bytes_min')::double precision), \
+                     'direct', AVG((metrics->>'direct')::double precision), \
+                     'relay', AVG((metrics->>'relay')::double precision), \
+                     'derp', AVG((metrics->>'derp')::double precision), \
+                     'tunnel_flows', AVG((metrics->>'tunnel_flows')::double precision), \
+                     'rc_sessions', AVG((metrics->>'rc_sessions')::double precision), \
+                     'peer_rtt_ms', AVG((metrics->>'peer_rtt_ms')::double precision) \
+                 )) \
+             FROM ( \
+                 SELECT tenant_id, agent_id, sample_count, online_minutes, active_sessions_max, metrics, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY agent_id, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 tenant_id = EXCLUDED.tenant_id, \
+                 agent_id = EXCLUDED.agent_id, \
+                 ts = EXCLUDED.ts, \
+                 sample_count = EXCLUDED.sample_count, \
+                 online_minutes = EXCLUDED.online_minutes, \
+                 active_sessions_max = EXCLUDED.active_sessions_max, \
+                 metrics = EXCLUDED.metrics"
+        )
+    }
 }
 
-/// One (src → dst) compaction pass with its watermark dance. Returns true
-/// when the `$merge` ran (and the watermark advanced).
-async fn roll_family(
+fn call_sql(src: &str, into: &str, unit: &str, src_is_rollup: bool) -> String {
+    if !src_is_rollup {
+        format!(
+            "INSERT INTO {into} (id, tenant_id, ts, payload) \
+             SELECT \
+                 tenant_id || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 tenant_id, \
+                 b, \
+                 jsonb_strip_nulls(jsonb_build_object( \
+                     'sample_count', COUNT(*)::bigint, \
+                     'participant_seconds', COALESCE(SUM(COALESCE((payload->>'participants')::bigint, 0) * 30), 0)::bigint, \
+                     'relayed_seconds', COALESCE(SUM(COALESCE((payload->>'relayed')::bigint, 0) * 30), 0)::bigint, \
+                     'direct_seconds', COALESCE(SUM(COALESCE((payload->>'direct')::bigint, 0) * 30), 0)::bigint, \
+                     'call_seconds', (COUNT(*) * 30)::bigint, \
+                     'peak_participants', MAX((payload->>'participants')::bigint), \
+                     'send_bps', AVG((payload->>'send_bps')::double precision), \
+                     'recv_bps', AVG((payload->>'recv_bps')::double precision), \
+                     'loss_pct', AVG((payload->>'loss_pct')::double precision), \
+                     'distinct_rooms', COUNT(DISTINCT room_id)::bigint \
+                 )) \
+             FROM ( \
+                 SELECT tenant_id, room_id, payload, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY tenant_id, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 tenant_id = EXCLUDED.tenant_id, \
+                 ts = EXCLUDED.ts, \
+                 payload = EXCLUDED.payload"
+        )
+    } else {
+        format!(
+            "INSERT INTO {into} (id, tenant_id, ts, payload) \
+             SELECT \
+                 tenant_id || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 tenant_id, \
+                 b, \
+                 jsonb_strip_nulls(jsonb_build_object( \
+                     'sample_count', COALESCE(SUM((payload->>'sample_count')::bigint), 0)::bigint, \
+                     'participant_seconds', COALESCE(SUM((payload->>'participant_seconds')::bigint), 0)::bigint, \
+                     'relayed_seconds', COALESCE(SUM((payload->>'relayed_seconds')::bigint), 0)::bigint, \
+                     'direct_seconds', COALESCE(SUM((payload->>'direct_seconds')::bigint), 0)::bigint, \
+                     'call_seconds', COALESCE(SUM((payload->>'call_seconds')::bigint), 0)::bigint, \
+                     'peak_participants', MAX((payload->>'peak_participants')::bigint), \
+                     'send_bps', AVG((payload->>'send_bps')::double precision), \
+                     'recv_bps', AVG((payload->>'recv_bps')::double precision), \
+                     'loss_pct', AVG((payload->>'loss_pct')::double precision) \
+                 )) \
+             FROM ( \
+                 SELECT tenant_id, payload, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY tenant_id, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 tenant_id = EXCLUDED.tenant_id, \
+                 ts = EXCLUDED.ts, \
+                 payload = EXCLUDED.payload"
+        )
+    }
+}
+
+fn call_user_sql(src: &str, into: &str, unit: &str, src_is_rollup: bool) -> String {
+    if !src_is_rollup {
+        format!(
+            "INSERT INTO {into} (id, tenant_id, user_id, ts, payload) \
+             SELECT \
+                 tenant_id || ':' || user_id || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 tenant_id, \
+                 user_id, \
+                 b, \
+                 jsonb_build_object( \
+                     'seconds', (COUNT(*) * 30)::bigint, \
+                     'up_bytes', COALESCE(SUM((up_bps * 30.0) / 8.0), 0.0)::double precision, \
+                     'down_bytes', COALESCE(SUM((down_bps * 30.0) / 8.0), 0.0)::double precision \
+                 ) \
+             FROM ( \
+                 SELECT tenant_id, user_id, up_bps, down_bps, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY tenant_id, user_id, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 tenant_id = EXCLUDED.tenant_id, \
+                 user_id = EXCLUDED.user_id, \
+                 ts = EXCLUDED.ts, \
+                 payload = EXCLUDED.payload"
+        )
+    } else {
+        format!(
+            "INSERT INTO {into} (id, tenant_id, user_id, ts, payload) \
+             SELECT \
+                 tenant_id || ':' || user_id || ':' || EXTRACT(EPOCH FROM b)::bigint::text, \
+                 tenant_id, \
+                 user_id, \
+                 b, \
+                 jsonb_build_object( \
+                     'seconds', COALESCE(SUM((payload->>'seconds')::bigint), 0)::bigint, \
+                     'up_bytes', COALESCE(SUM((payload->>'up_bytes')::double precision), 0.0)::double precision, \
+                     'down_bytes', COALESCE(SUM((payload->>'down_bytes')::double precision), 0.0)::double precision \
+                 ) \
+             FROM ( \
+                 SELECT tenant_id, user_id, payload, \
+                        date_trunc('{unit}', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS b \
+                 FROM {src} \
+                 WHERE ts >= $1 \
+             ) s \
+             GROUP BY tenant_id, user_id, b \
+             ON CONFLICT (id) DO UPDATE SET \
+                 tenant_id = EXCLUDED.tenant_id, \
+                 user_id = EXCLUDED.user_id, \
+                 ts = EXCLUDED.ts, \
+                 payload = EXCLUDED.payload"
+        )
+    }
+}
+
+/// Compute this run's boundary-aligned floor for a family from its persisted
+/// watermark. Distinguishes DB read errors (`Err`) from a genuinely missing
+/// watermark (`Ok(None)`) so transient DB errors never trigger an unaligned
+/// 48 h recovery overwrite (`P1-17`).
+async fn family_floor(
     state: &AppState,
     key: &str,
-    src: &str,
-    pipeline: Vec<Document>,
     bucket_secs: i64,
-) -> bool {
-    let now = unix_now();
-    match state
-        .db
-        .collection::<Document>(src)
-        .aggregate(pipeline)
-        .await
-    {
-        Ok(mut cursor) => {
-            // $merge emits no documents; drain to surface any late error.
-            loop {
-                match cursor.advance().await {
-                    Ok(true) => continue,
-                    Ok(false) => break,
-                    Err(e) => {
-                        debug!(%key, %e, "stats rollup cursor error");
-                        return false;
-                    }
-                }
-            }
-            // Watermark = start of the CURRENT open bucket, so the next
-            // run recomputes it until it closes.
-            let open_bucket_ms = (now - now.rem_euclid(bucket_secs)) * 1000;
-            if let Err(e) = state.stats.set_rollup_watermark(key, open_bucket_ms).await {
-                debug!(%key, %e, "stats rollup watermark write failed");
-            }
-            true
-        }
-        Err(e) => {
-            debug!(%key, %e, "stats rollup aggregate failed");
-            false
-        }
-    }
-}
-
-/// Compute this run's floor for a family from its persisted watermark.
-async fn family_floor(state: &AppState, key: &str) -> DateTime {
-    let now = unix_now();
-    let default_floor = now - DEFAULT_LOOKBACK_SECS;
+    now: i64,
+    upstream_floor: Option<i64>,
+) -> Result<(i64, DateTime<Utc>), String> {
     let wm_secs = match state.stats.rollup_watermark(key).await {
-        Ok(Some(ms)) => ms / 1000,
-        _ => default_floor,
+        Ok(Some(ms)) => Some(ms / 1000),
+        Ok(None) => None,
+        Err(e) => return Err(e.to_string()),
     };
-    DateTime::from_millis(wm_secs.max(now - MAX_LOOKBACK_SECS) * 1000)
+    let floor_secs = compute_aligned_floor_secs(wm_secs, now, bucket_secs, upstream_floor);
+    Ok((floor_secs, meshharbor_id::from_millis(floor_secs * 1000)))
 }
 
-/// One compaction pass: a source collection aggregated into a rollup
-/// collection at one grain. Two rows per family (raw→1h, 1h→1d).
+#[derive(Clone, Copy)]
+enum PassKind {
+    SfuSeconds,
+    Usage,
+    Relay,
+    Machine,
+    Call,
+    CallUser,
+}
+
+/// One compaction pass: a source table aggregated into a rollup table at one
+/// grain. Two rows per family (raw→1h, 1h→1d).
 struct Pass {
     /// Watermark key, also the log label.
     key: &'static str,
     src: &'static str,
     into: &'static str,
-    /// `$dateTrunc` unit for the bucket.
+    /// `date_trunc` unit for the bucket.
     unit: &'static str,
     /// Whether `src` is itself a rollup (changes how counts are summed).
     src_is_rollup: bool,
     /// Bucket width, used to hold the watermark back off the open bucket.
     bucket_secs: i64,
-    pipeline: fn(DateTime, &str, bool, &str) -> Vec<Document>,
+    /// Upstream pass key that MUST succeed before this pass runs (`P1-18`).
+    depends_on: Option<&'static str>,
+    kind: PassKind,
+}
+
+impl Pass {
+    fn build_sql(&self) -> String {
+        match self.kind {
+            PassKind::SfuSeconds => sfu_seconds_sql(),
+            PassKind::Usage => usage_sql(self.src, self.into, self.unit, self.src_is_rollup),
+            PassKind::Relay => relay_sql(self.src, self.into, self.unit, self.src_is_rollup),
+            PassKind::Machine => machine_sql(self.src, self.into, self.unit, self.src_is_rollup),
+            PassKind::Call => call_sql(self.src, self.into, self.unit, self.src_is_rollup),
+            PassKind::CallUser => call_user_sql(self.src, self.into, self.unit, self.src_is_rollup),
+        }
+    }
 }
 
 /// Every pass this rollup performs, in run order.
 ///
-/// A table rather than eight hand-written blocks because the count is an
-/// ASSERTED value: `run_stats_rollup_once` returns how many passes completed
-/// and the integration test compares it against `PASSES.len()`. That keeps the
-/// check meaningful (a pass that silently fails still trips it) without it
-/// going stale the moment a family lands — which is exactly what happened when
-/// `call_user` took the real count to 8 while the test still demanded 6, and
-/// nothing noticed because `crates/tests` had stopped compiling entirely.
+/// A table rather than hand-written blocks because the count is an ASSERTED
+/// value: `run_stats_rollup_once` returns how many passes completed and the
+/// integration test compares it against `PASSES.len()`.
 static PASSES: &[Pass] = &[
     // FR-20 P4 — derive SFU participant-seconds into the ledger FIRST, so the
     // usage rollups below compact the same cycle's rows rather than lagging one
     // behind. Minute buckets, matching `USAGE_BUCKET_SECS`.
     Pass {
         key: "usage:sfu",
-        src: STATS_CALL_USER,
-        into: STATS_USAGE,
+        src: "stats_call_user",
+        into: "stats_usage",
         unit: "minute",
         src_is_rollup: false,
         bucket_secs: MINUTE,
-        pipeline: sfu_seconds_pipeline,
+        depends_on: None,
+        kind: PassKind::SfuSeconds,
     },
-    // FR-20 usage ledger: raw → 1h → 1d. These are the rows billing reads;
-    // the raw minute buckets are 7-day scratch.
+    // FR-20 usage ledger: raw → 1h → 1d.
     Pass {
         key: "usage:1h",
-        src: STATS_USAGE,
-        into: STATS_USAGE_1H,
+        src: "stats_usage",
+        into: "stats_usage_1h",
         unit: "hour",
         src_is_rollup: false,
         bucket_secs: HOUR,
-        pipeline: usage_pipeline,
+        depends_on: Some("usage:sfu"),
+        kind: PassKind::Usage,
     },
     Pass {
         key: "usage:1d",
-        src: STATS_USAGE_1H,
-        into: STATS_USAGE_1D,
+        src: "stats_usage_1h",
+        into: "stats_usage_1d",
         unit: "day",
         src_is_rollup: true,
         bucket_secs: DAY,
-        pipeline: usage_pipeline,
+        depends_on: Some("usage:1h"),
+        kind: PassKind::Usage,
     },
     // relay: raw → 1h → 1d
     Pass {
         key: "relay:1h",
-        src: STATS_RELAY,
+        src: "stats_relay",
         into: "stats_relay_1h",
         unit: "hour",
         src_is_rollup: false,
         bucket_secs: HOUR,
-        pipeline: relay_pipeline,
+        depends_on: None,
+        kind: PassKind::Relay,
     },
     Pass {
         key: "relay:1d",
@@ -521,17 +619,19 @@ static PASSES: &[Pass] = &[
         unit: "day",
         src_is_rollup: true,
         bucket_secs: DAY,
-        pipeline: relay_pipeline,
+        depends_on: Some("relay:1h"),
+        kind: PassKind::Relay,
     },
     // machine: raw → 1h → 1d
     Pass {
         key: "machine:1h",
-        src: STATS_MACHINE,
+        src: "stats_machine",
         into: "stats_machine_1h",
         unit: "hour",
         src_is_rollup: false,
         bucket_secs: HOUR,
-        pipeline: machine_pipeline,
+        depends_on: None,
+        kind: PassKind::Machine,
     },
     Pass {
         key: "machine:1d",
@@ -540,17 +640,19 @@ static PASSES: &[Pass] = &[
         unit: "day",
         src_is_rollup: true,
         bucket_secs: DAY,
-        pipeline: machine_pipeline,
+        depends_on: Some("machine:1h"),
+        kind: PassKind::Machine,
     },
-    // call: raw → 1h → 1d
+    // call: raw → 1h → 1d (safe no-op when empty)
     Pass {
         key: "call:1h",
-        src: STATS_CALL,
+        src: "stats_call",
         into: "stats_call_1h",
         unit: "hour",
         src_is_rollup: false,
         bucket_secs: HOUR,
-        pipeline: call_pipeline,
+        depends_on: None,
+        kind: PassKind::Call,
     },
     Pass {
         key: "call:1d",
@@ -559,17 +661,19 @@ static PASSES: &[Pass] = &[
         unit: "day",
         src_is_rollup: true,
         bucket_secs: DAY,
-        pipeline: call_pipeline,
+        depends_on: Some("call:1h"),
+        kind: PassKind::Call,
     },
-    // call-user (usage ledger): raw → 1h → 1d
+    // call-user (usage ledger): raw → 1h → 1d (safe no-op when empty)
     Pass {
         key: "call_user:1h",
-        src: STATS_CALL_USER,
+        src: "stats_call_user",
         into: "stats_call_user_1h",
         unit: "hour",
         src_is_rollup: false,
         bucket_secs: HOUR,
-        pipeline: call_user_pipeline,
+        depends_on: None,
+        kind: PassKind::CallUser,
     },
     Pass {
         key: "call_user:1d",
@@ -578,28 +682,84 @@ static PASSES: &[Pass] = &[
         unit: "day",
         src_is_rollup: true,
         bucket_secs: DAY,
-        pipeline: call_user_pipeline,
+        depends_on: Some("call_user:1h"),
+        kind: PassKind::CallUser,
     },
 ];
 
-/// How many `$merge` passes a complete run performs. Tests assert against
-/// this rather than a literal.
+/// How many rollup passes a complete run performs. Tests assert against this
+/// rather than a literal.
 pub fn pass_count() -> usize {
     PASSES.len()
 }
 
+/// One (src → dst) compaction pass with its watermark dance. Returns true
+/// when the SQL upsert succeeded (and the watermark advanced).
+async fn roll_pass(state: &AppState, pass: &Pass, floor: DateTime<Utc>, now: i64) -> bool {
+    let sql = pass.build_sql();
+    match sqlx::query(&sql).bind(floor).execute(state.db.pool()).await {
+        Ok(_) => {
+            // Watermark holds back `LATE_SAMPLE_OVERLAP_SECS` (2 min) before
+            // flooring to the bucket boundary so both the open bucket and any
+            // just-closed bucket with late 15 s buffered samples are refreshed
+            // cleanly on the next cycle (`P1-18`).
+            let next_wm_ms = compute_next_watermark_secs(now, pass.bucket_secs) * 1000;
+            if let Err(e) = state
+                .stats
+                .set_rollup_watermark(pass.key, next_wm_ms)
+                .await
+            {
+                debug!(key = pass.key, %e, "stats rollup watermark write failed");
+            }
+            true
+        }
+        Err(e) => {
+            warn!(key = pass.key, %e, "stats rollup SQL failed");
+            false
+        }
+    }
+}
+
 /// Run every family's 1h + 1d compaction once. Public so integration tests
 /// drive it directly (the spawned loop's first tick is a full interval
-/// out). Returns the number of `$merge` passes that completed.
+/// out). Returns the number of rollup passes that completed.
 pub async fn run_stats_rollup_once(state: &AppState) -> usize {
     if !state.settings.stats.enabled {
         return 0;
     }
     let mut done = 0usize;
+    let mut completed: HashSet<&'static str> = HashSet::with_capacity(PASSES.len());
+    let mut pass_floors: HashMap<&'static str, i64> = HashMap::with_capacity(PASSES.len());
     for p in PASSES {
-        let floor = family_floor(state, p.key).await;
-        let pipeline = (p.pipeline)(floor, p.unit, p.src_is_rollup, p.into);
-        done += roll_family(state, p.key, p.src, pipeline, p.bucket_secs).await as usize;
+        if let Some(dep) = p.depends_on
+            && !completed.contains(dep)
+        {
+            warn!(
+                key = p.key,
+                depends_on = dep,
+                "stats rollup skipping dependent pass because upstream pass did not complete"
+            );
+            continue;
+        }
+        let now = unix_now();
+        let upstream_floor = p.depends_on.and_then(|dep| pass_floors.get(dep).copied());
+        let (floor_secs, floor) =
+            match family_floor(state, p.key, p.bucket_secs, now, upstream_floor).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        key = p.key,
+                        %e,
+                        "stats rollup watermark read failed; skipping pass instead of falling back"
+                    );
+                    continue;
+                }
+            };
+        if roll_pass(state, p, floor, now).await {
+            done += 1;
+            completed.insert(p.key);
+            pass_floors.insert(p.key, floor_secs);
+        }
     }
     done
 }
@@ -648,9 +808,8 @@ mod fr20_p4_tests {
         assert_eq!(2 * CALL_BUCKET_SECS, MINUTE);
     }
 
-    /// The ledger `_id` embeds the meter, which is what lets a `$merge`d
-    /// derived meter share a collection with `$inc`-accumulated observed ones
-    /// without ever clobbering them.
+    /// The ledger `id` embeds the meter, which is what lets a derived meter
+    /// share a table with additive observed ones without ever clobbering them.
     #[test]
     fn derived_and_observed_meters_cannot_collide() {
         let tenant = "69a1dbbad2000f26adc875ce";
@@ -659,8 +818,8 @@ mod fr20_p4_tests {
         let derp = format!("{tenant}:derp_bytes:{bucket}");
         assert_ne!(
             sfu, derp,
-            "a $merge on the derived meter must not be able to replace an \
-             $inc-accumulated bytes bucket for the same tenant and minute"
+            "the derived meter must not be able to replace an additive bytes \
+             bucket for the same tenant and minute"
         );
     }
 
@@ -674,5 +833,48 @@ mod fr20_p4_tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(before, keys.len(), "duplicate rollup watermark key");
+    }
+
+    #[test]
+    fn rollup_recovery_aligns_to_full_buckets_and_applies_late_sample_overlap() {
+        // Exact UTC midnight (`day0 % DAY == 0`) plus 12:37:00.
+        let day0 = 20_692 * DAY;
+        let now = day0 + 12 * HOUR + 37 * MINUTE;
+        // First-run recovery (missing watermark) must ceil to a full hour/day
+        // boundary so a partial leading bucket can never overwrite history (P1-17).
+        let h_floor = compute_aligned_floor_secs(None, now, HOUR, None);
+        assert_eq!(h_floor % HOUR, 0);
+        assert!(h_floor >= now - DEFAULT_LOOKBACK_SECS);
+        assert_eq!(h_floor, now - DEFAULT_LOOKBACK_SECS + 23 * MINUTE);
+
+        let d_floor = compute_aligned_floor_secs(None, now, DAY, None);
+        assert_eq!(d_floor % DAY, 0);
+        assert!(d_floor >= now - DEFAULT_LOOKBACK_SECS);
+
+        // 6-day clamp must also ceiling-align to a full bucket boundary.
+        let stale_wm = now - 20 * DAY;
+        let clamped_h = compute_aligned_floor_secs(Some(stale_wm), now, HOUR, None);
+        assert_eq!(clamped_h % HOUR, 0);
+        assert!(clamped_h >= now - MAX_LOOKBACK_SECS);
+
+        // Late-sample overlap (P1-18): at 13:00:02 (2 s past boundary), next
+        // watermark stays at 12:00:00 so a sample observed at 12:59:59 and
+        // flushed at 13:00:08 is still included in the next full-hour recompute.
+        let at_13_00_02 = day0 + 13 * HOUR + 2;
+        let wm_at_13_00_02 = compute_next_watermark_secs(at_13_00_02, HOUR);
+        assert_eq!(wm_at_13_00_02, day0 + 12 * HOUR);
+
+        // Even if an existing watermark already sat at 13:00:00, a run at
+        // 13:01:00 pulls back to the full 12:00:00 boundary (not 12:59:00!).
+        let at_13_01_00 = day0 + 13 * HOUR + 60;
+        let pulled = compute_aligned_floor_secs(Some(day0 + 13 * HOUR), at_13_01_00, HOUR, None);
+        assert_eq!(pulled, day0 + 12 * HOUR);
+
+        // Downstream daily pass reopens yesterday when hourly pass recovers it.
+        let at_00_15 = day0 + DAY + 15 * MINUTE;
+        let yesterday_23 = day0 + 23 * HOUR;
+        let daily_floor =
+            compute_aligned_floor_secs(Some(day0 + DAY), at_00_15, DAY, Some(yesterday_23));
+        assert_eq!(daily_floor, day0);
     }
 }

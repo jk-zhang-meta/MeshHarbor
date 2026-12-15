@@ -34,7 +34,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 
 use crate::FleetState;
@@ -298,7 +298,7 @@ pub fn note_agent_offline_evidence(
     // (>10/s in the 2026-08-02 incident); one Redis GET per 5 s is
     // plenty for an existence instrument.
     static LAST_PROBE_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    let now_ms = bson::DateTime::now().timestamp_millis();
+    let now_ms = meshharbor_id::now_ms_truncated().timestamp_millis();
     let last = LAST_PROBE_MS.load(std::sync::atomic::Ordering::Relaxed);
     if now_ms - last < 5_000
         || LAST_PROBE_MS

@@ -77,7 +77,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 
 use super::lifecycle::{DeathReason, DirectTier};
 

@@ -70,7 +70,7 @@ hex = { workspace = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # ObjectId for session keys (mirrors the shared protocol)
-bson = { workspace = true }
+meshharbor-id = { workspace = true }
 
 # CIDR parsing + longest-prefix match for the mesh subnet-router route table.
 ipnet = "2"

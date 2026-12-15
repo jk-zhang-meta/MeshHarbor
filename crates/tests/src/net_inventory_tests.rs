@@ -223,15 +223,14 @@ async fn freshness_is_the_servers_and_a_heartbeat_does_not_extend_it() {
     assert_eq!(routes_total(&app, tid, tok, &a, Some(1)).await, Some(1));
 
     // Age the row past the window, then heartbeat.
-    let aid = bson::oid::ObjectId::parse_str(&a).unwrap();
-    let old =
-        bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 16 * 60 * 1000);
-    app.db
-        .collection::<bson::Document>("node_net_inventory")
-        .update_one(
-            bson::doc! { "_id": aid },
-            bson::doc! { "$set": { "received_at": old } },
-        )
+    let aid = meshharbor_id::ObjectId::parse_str(&a).unwrap();
+    let old = meshharbor_id::from_millis(
+        meshharbor_id::now_ms_truncated().timestamp_millis() - 16 * 60 * 1000,
+    );
+    sqlx::query("UPDATE node_net_inventory SET received_at = $1 WHERE id = $2")
+        .bind(old)
+        .bind(aid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let hb =

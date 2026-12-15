@@ -7,11 +7,13 @@ edition.workspace = true
 
 [dependencies]
 meshharbor-config = { path = "../config" }
-mongodb.workspace = true
-bson.workspace = true
+meshharbor-id = { workspace = true, features = ["sqlx"] }
+sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+anyhow.workspace = true
+tokio.workspace = true

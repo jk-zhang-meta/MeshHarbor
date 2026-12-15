@@ -7,11 +7,10 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use bson::{Document, doc, oid::ObjectId};
-use futures::TryStreamExt;
 use meshharbor_config::AuthSettings;
-use meshharbor_db::models::{AccountApprovalState, User};
-use meshharbor_remote_control::models::{Agent, OsKind};
+use meshharbor_db::models::AccountApprovalState;
+use meshharbor_id::ObjectId;
+use meshharbor_remote_control::models::OsKind;
 use meshharbor_services::dao::agent::AgentDao;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -58,13 +57,16 @@ async fn actor(app: &TestApp, name: &str, fixed: Option<ObjectId>) -> Actor {
     user.id = Some(id);
     user.is_verified = true;
     user.account_approval.state = AccountApprovalState::Approved;
-    let users = app.db.collection::<User>("users");
-    if id != original {
-        users.delete_one(doc! {"_id": original}).await.unwrap();
-        users.insert_one(&user).await.unwrap();
-    } else {
-        users.replace_one(doc! {"_id": id}, &user).await.unwrap();
-    }
+    let approval_json = serde_json::to_value(&user.account_approval).unwrap();
+    sqlx::query(
+        "UPDATE users SET id = $1, is_verified = TRUE, account_approval = $2 WHERE id = $3",
+    )
+    .bind(id)
+    .bind(&approval_json)
+    .bind(original)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let token = app
         .state
         .auth
@@ -110,16 +112,13 @@ async fn preview(app: &TestApp, token: &str, started: &Value) -> Value {
     .await
 }
 
-async fn snapshot(app: &TestApp) -> Vec<Document> {
-    app.db
-        .collection::<Document>("native_ssh_authorizations")
-        .find(doc! {})
-        .sort(doc! {"_id": 1})
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap()
+async fn snapshot(app: &TestApp) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT row_to_json(a) FROM native_ssh_authorizations a ORDER BY a.id ASC",
+    )
+    .fetch_all(app.db.pool())
+    .await
+    .unwrap()
 }
 
 /// Valid credentials, origin and stored requests distinguish the disabled
@@ -190,10 +189,24 @@ async fn gate_scenario() {
         .unwrap()
         .id
         .unwrap();
-    app.db.collection::<Agent>("agents").update_one(doc! {"_id": device}, doc! {"$set": {
-        "ssh_host_pubkey": public_key(), "ssh_policy.mode": "on", "ssh_policy.consent_mode": "auto",
-        "capabilities.rpc": ["ssh", "ssh-consent", "shared-session-lease-v1", "shared-ssh-stream-v1"],
-    }}).await.unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET ssh_host_pubkey = $1, \
+             ssh_policy = ssh_policy || '{\"mode\":\"on\",\"consent_mode\":\"auto\"}'::jsonb, \
+             capabilities = jsonb_set(capabilities, '{rpc}', $2::jsonb, true) \
+         WHERE id = $3",
+    )
+    .bind(public_key())
+    .bind(json!([
+        "ssh",
+        "ssh-consent",
+        "shared-session-lease-v1",
+        "shared-ssh-stream-v1"
+    ]))
+    .bind(device)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let share = json_response(app.auth_post("/api/device-shares", &owner.token)
         .json(&json!({"device_id":device.to_hex(), "recipient_user_id":recipient.id.to_hex(),
             "permissions":{"ssh":true}, "tcp_ports":[22], "expires_in_secs":300, "ssh_account":"alice"}))

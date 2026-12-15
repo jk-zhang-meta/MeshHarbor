@@ -20,7 +20,8 @@
 
 use std::net::IpAddr;
 
-use bson::{DateTime, doc, oid::ObjectId};
+use meshharbor_db::sqlx;
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated, try_from_millis};
 
 /// Browser family + OS platform, the only two things we take from a
 /// User-Agent. Hand-rolled: pulling a UA-parsing crate (and its
@@ -486,7 +487,8 @@ fn built_on(epoch: u64) -> String {
     let date = i64::try_from(epoch)
         .ok()
         .and_then(|s| s.checked_mul(1000))
-        .and_then(|ms| DateTime::from_millis(ms).try_to_rfc3339_string().ok());
+        .and_then(try_from_millis)
+        .map(|dt| dt.to_rfc3339_utc());
     match date {
         Some(d) => d.get(..10).unwrap_or(&d).to_string(),
         None => format!("epoch {epoch}"),
@@ -539,21 +541,22 @@ pub async fn open_session(
         .and_then(|ip| state.geoip.country(ip))
         .unwrap_or_else(|| "unknown".to_string());
     let id = ObjectId::new();
-    let doc = doc! {
-        "_id": id,
-        "user_id": user_id,
-        "tenant_id": tenant_id,
-        "started_at": DateTime::now(),
-        "ended_at": bson::Bson::Null,
-        "browser": info.browser,
-        "platform": info.platform,
-        "country": country,
-        "pod": state.pod.pod_id.clone(),
-    };
-    match state
-        .db
-        .collection::<bson::Document>(WS_SESSIONS)
-        .insert_one(doc)
+    let now = now_ms_truncated();
+    let sql = format!(
+        "INSERT INTO {WS_SESSIONS} \
+         (id, user_id, tenant_id, started_at, ended_at, browser, platform, country, pod) \
+         VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8)"
+    );
+    match sqlx::query(&sql)
+        .bind(id)
+        .bind(user_id)
+        .bind(tenant_id)
+        .bind(now)
+        .bind(info.browser)
+        .bind(info.platform)
+        .bind(&country)
+        .bind(&state.pod.pod_id)
+        .execute(state.db.pool())
         .await
     {
         Ok(_) => Some(id),
@@ -566,18 +569,17 @@ pub async fn open_session(
 
 /// Close a WS session row, stamping its duration.
 pub async fn close_session(state: &crate::Core, id: ObjectId) {
-    let now = DateTime::now();
-    let update = vec![doc! { "$set": {
-        "ended_at": bson::Bson::DateTime(now),
-        "duration_s": { "$divide": [
-            { "$subtract": [ bson::Bson::DateTime(now), "$started_at" ] },
-            1000,
-        ]},
-    }}];
-    if let Err(e) = state
-        .db
-        .collection::<bson::Document>(WS_SESSIONS)
-        .update_one(doc! { "_id": id, "ended_at": bson::Bson::Null }, update)
+    let now = now_ms_truncated();
+    let sql = format!(
+        "UPDATE {WS_SESSIONS} \
+         SET ended_at = $2, \
+             duration_s = EXTRACT(EPOCH FROM ($2 - started_at))::double precision \
+         WHERE id = $1 AND ended_at IS NULL"
+    );
+    if let Err(e) = sqlx::query(&sql)
+        .bind(id)
+        .bind(now)
+        .execute(state.db.pool())
         .await
     {
         tracing::debug!(%e, "ws session close persist failed");

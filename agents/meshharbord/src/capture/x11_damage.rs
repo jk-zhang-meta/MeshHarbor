@@ -107,9 +107,18 @@ impl DamageTracker {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_MAX_SKIP);
 
-        let (conn, screen_num) = x11rb::connect(display)
-            .map_err(|e| tracing::info!(%e, "capture: no X11 connection for damage tracking"))
-            .ok()?;
+        let (conn, screen_num) = match display {
+            Some(d) => x11rb::connect(Some(d))
+                .map_err(|e| tracing::info!(%e, "capture: no X11 connection for damage tracking"))
+                .ok()?,
+            None => match crate::virtual_desktop::connect_x11() {
+                Some(pair) => pair,
+                None => {
+                    tracing::info!("capture: no X11 connection for damage tracking");
+                    return None;
+                }
+            },
+        };
         let root = conn.setup().roots.get(screen_num)?.root;
 
         // The extension must be present AND negotiated before any damage

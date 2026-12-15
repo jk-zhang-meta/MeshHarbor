@@ -20,8 +20,8 @@
 
       <!-- Control plane: coordination only — keys, ACLs, presence. -->
       <g class="layer" :class="layerCls('control')">
-        <circle class="ripple" cx="277" cy="63" r="52" fill="none" stroke="rgba(0, 150, 136, 0.35)" />
-        <circle class="ripple" cx="277" cy="63" r="52" fill="none" stroke="rgba(0, 150, 136, 0.35)" style="animation-delay: 1.8s" />
+        <circle class="ripple mh-ambient-animation" cx="277" cy="63" r="52" fill="none" stroke="rgba(0, 150, 136, 0.35)" />
+        <circle class="ripple mh-ambient-animation" cx="277" cy="63" r="52" fill="none" stroke="rgba(0, 150, 136, 0.35)" style="animation-delay: 1.8s" />
         <path
           d="M240 92 h84 a20 20 0 0 0 7 -39 a30 30 0 0 0 -53 -18 a26 26 0 0 0 -45 18 a20 20 0 0 0 7 39 z"
           fill="#ffffff"
@@ -30,10 +30,10 @@
         />
         <text x="277" y="60" text-anchor="middle" font-size="12" font-weight="700" fill="#00796B">meshharbor.itachi.fans</text>
         <text x="277" y="75" text-anchor="middle" font-size="9" fill="rgba(26, 26, 46, 0.55)">{{ t('landing.arch.controlPlane') }}</text>
-        <path class="ctrl-line" d="M234 84 Q130 130 100 198" />
-        <path class="ctrl-line" d="M324 84 Q430 128 458 192" />
-        <path class="ctrl-line" d="M250 92 Q175 255 150 388" />
-        <path class="ctrl-line" d="M310 92 Q385 255 414 391" />
+        <path class="ctrl-line mh-ambient-animation" d="M234 84 Q130 130 100 198" />
+        <path class="ctrl-line mh-ambient-animation" d="M324 84 Q430 128 458 192" />
+        <path class="ctrl-line mh-ambient-animation" d="M250 92 Q175 255 150 388" />
+        <path class="ctrl-line mh-ambient-animation" d="M310 92 Q385 255 414 391" />
       </g>
 
       <!-- WireGuard-style overlay: a direct, end-to-end encrypted mesh
@@ -49,16 +49,16 @@
           fill="none"
         />
         <text x="360" y="242" text-anchor="middle" font-size="8.5" fill="rgba(26, 26, 46, 0.55)">{{ t('landing.arch.throughNat') }}</text>
-        <line class="mesh-line" x1="136" y1="222" x2="418" y2="216" />
-        <line class="mesh-line" x1="100" y1="250" x2="143" y2="388" style="animation-delay: -0.3s" />
-        <line class="mesh-line" x1="128" y1="248" x2="392" y2="405" style="animation-delay: -0.6s" />
-        <line class="mesh-line" x1="428" y1="242" x2="176" y2="404" style="animation-delay: -0.9s" />
-        <line class="mesh-line" x1="455" y1="250" x2="420" y2="390" style="animation-delay: -1.2s" />
-        <line class="mesh-line" x1="196" y1="428" x2="388" y2="428" style="animation-delay: -1.5s" />
-        <circle class="pkt" cx="100" cy="250" r="3" style="--dx: 43px; --dy: 138px; animation-duration: 2.4s" />
-        <circle class="pkt" cx="428" cy="242" r="3" style="--dx: -252px; --dy: 162px; animation-duration: 3s; animation-delay: 0.8s" />
-        <circle class="pkt" cx="196" cy="428" r="3" style="--dx: 192px; --dy: 0px; animation-duration: 2.6s; animation-delay: 1.4s" />
-        <circle class="pkt" cx="128" cy="248" r="3" style="--dx: 264px; --dy: 157px; animation-duration: 3.2s; animation-delay: 2s" />
+        <line class="mesh-line mh-ambient-animation" x1="136" y1="222" x2="418" y2="216" />
+        <line class="mesh-line mh-ambient-animation" x1="100" y1="250" x2="143" y2="388" style="animation-delay: -0.3s" />
+        <line class="mesh-line mh-ambient-animation" x1="128" y1="248" x2="392" y2="405" style="animation-delay: -0.6s" />
+        <line class="mesh-line mh-ambient-animation" x1="428" y1="242" x2="176" y2="404" style="animation-delay: -0.9s" />
+        <line class="mesh-line mh-ambient-animation" x1="455" y1="250" x2="420" y2="390" style="animation-delay: -1.2s" />
+        <line class="mesh-line mh-ambient-animation" x1="196" y1="428" x2="388" y2="428" style="animation-delay: -1.5s" />
+        <circle class="pkt mh-ambient-animation" cx="100" cy="250" r="3" style="--dx: 43px; --dy: 138px; animation-duration: 2.4s" />
+        <circle class="pkt mh-ambient-animation" cx="428" cy="242" r="3" style="--dx: -252px; --dy: 162px; animation-duration: 3s; animation-delay: 0.8s" />
+        <circle class="pkt mh-ambient-animation" cx="196" cy="428" r="3" style="--dx: 192px; --dy: 0px; animation-duration: 2.6s; animation-delay: 1.4s" />
+        <circle class="pkt mh-ambient-animation" cx="128" cy="248" r="3" style="--dx: 264px; --dy: 157px; animation-duration: 3.2s; animation-delay: 2s" />
         <rect x="245" y="308" width="110" height="20" rx="10" fill="#ffffff" stroke="rgba(0, 150, 136, 0.35)" />
         <path d="M253 317 v-2 a3 3 0 0 1 6 0 v2" fill="none" stroke="#00796B" stroke-width="1.3" />
         <rect x="252" y="317" width="8" height="6" rx="1" fill="#00796B" />
@@ -77,7 +77,7 @@
         <rect x="68" y="200" width="64" height="42" rx="3" fill="#1a1a2e" stroke="rgba(0, 150, 136, 0.5)" />
         <path d="M60 242 h80 l7 9 h-94 z" fill="#cfd8dc" />
         <circle cx="135" cy="197" r="3.5" fill="#4caf50" />
-        <circle class="ring" cx="135" cy="197" r="3.5" fill="none" stroke="rgba(76, 175, 80, 0.5)" />
+        <circle class="ring mh-ambient-animation" cx="135" cy="197" r="3.5" fill="none" stroke="rgba(76, 175, 80, 0.5)" />
         <text x="100" y="272" text-anchor="middle" font-size="11" font-weight="600" fill="#1a1a2e">{{ t('landing.arch.laptop') }}</text>
         <text class="ip" x="100" y="286" text-anchor="middle" font-size="10" fill="#00796B">100.64.0.12</text>
 
@@ -91,7 +91,7 @@
         <rect x="438" y="245" width="28" height="3.5" rx="1.75" fill="#cfd8dc" />
         <rect x="488" y="196" width="28" height="46" rx="3" fill="#1a1a2e" stroke="rgba(0, 150, 136, 0.5)" />
         <circle cx="502" cy="216" r="8" fill="none" stroke="#009688" stroke-width="1.2" />
-        <g class="fan" stroke="#4DB6AC" stroke-width="1.4">
+        <g class="fan mh-ambient-animation" stroke="#4DB6AC" stroke-width="1.4">
           <line x1="502" y1="210.5" x2="502" y2="221.5" />
           <line x1="497.2" y1="213.2" x2="506.8" y2="218.8" />
           <line x1="506.8" y1="213.2" x2="497.2" y2="218.8" />
@@ -100,7 +100,7 @@
         <rect x="495" y="230" width="14" height="2" rx="1" fill="rgba(0, 150, 136, 0.5)" />
         <rect x="495" y="235" width="14" height="2" rx="1" fill="rgba(0, 150, 136, 0.3)" />
         <circle cx="510" cy="193" r="3.5" fill="#4caf50" />
-        <circle class="ring" cx="510" cy="193" r="3.5" fill="none" stroke="rgba(76, 175, 80, 0.5)" style="animation-delay: 0.5s" />
+        <circle class="ring mh-ambient-animation" cx="510" cy="193" r="3.5" fill="none" stroke="rgba(76, 175, 80, 0.5)" style="animation-delay: 0.5s" />
         <text x="466" y="268" text-anchor="middle" font-size="11" font-weight="600" fill="#1a1a2e">{{ t('landing.arch.gpu') }}</text>
         <text class="ip" x="466" y="282" text-anchor="middle" font-size="10" fill="#00796B">100.64.0.23</text>
 
@@ -109,7 +109,7 @@
         <rect x="136" y="400" width="28" height="3" rx="1.5" fill="rgba(26, 26, 46, 0.25)" />
         <rect x="136" y="407" width="28" height="3" rx="1.5" fill="rgba(26, 26, 46, 0.25)" />
         <circle cx="138" cy="432" r="2" fill="#4caf50" />
-        <circle class="ring" cx="138" cy="432" r="2" fill="none" stroke="rgba(76, 175, 80, 0.5)" style="animation-delay: 1s" />
+        <circle class="ring mh-ambient-animation" cx="138" cy="432" r="2" fill="none" stroke="rgba(76, 175, 80, 0.5)" style="animation-delay: 1s" />
         <circle cx="145" cy="432" r="2" fill="#009688" />
         <text x="150" y="461" text-anchor="middle" font-size="11" font-weight="600" fill="#1a1a2e">{{ t('landing.arch.homeServer') }}</text>
         <text class="ip" x="150" y="475" text-anchor="middle" font-size="10" fill="#00796B">100.64.0.31</text>
@@ -124,7 +124,7 @@
         <circle cx="408.5" cy="420" r="1.4" fill="#4caf50" />
         <circle cx="408.5" cy="430.5" r="1.4" fill="#009688" />
         <circle cx="440" cy="398" r="3.5" fill="#4caf50" />
-        <circle class="ring" cx="440" cy="398" r="3.5" fill="none" stroke="rgba(76, 175, 80, 0.5)" style="animation-delay: 1.5s" />
+        <circle class="ring mh-ambient-animation" cx="440" cy="398" r="3.5" fill="none" stroke="rgba(76, 175, 80, 0.5)" style="animation-delay: 1.5s" />
         <text x="415" y="466" text-anchor="middle" font-size="11" font-weight="600" fill="#1a1a2e">{{ t('landing.arch.cluster') }}</text>
         <text class="ip" x="415" y="480" text-anchor="middle" font-size="10" fill="#00796B">100.64.0.44</text>
       </g>
@@ -133,7 +133,7 @@
            laptop's browser (crossing the firewall like the mesh does). -->
       <g class="layer" :class="layerCls('remote')">
         <path d="M136 214 Q283 156 418 204" fill="none" stroke="rgba(239, 83, 80, 0.18)" stroke-width="7" />
-        <path class="rd-line" d="M136 214 Q283 156 418 204" fill="none" />
+        <path class="rd-line mh-ambient-animation" d="M136 214 Q283 156 418 204" fill="none" />
         <rect x="217" y="163" width="132" height="20" rx="10" fill="#ffffff" stroke="rgba(239, 83, 80, 0.4)" />
         <text x="283" y="176.5" text-anchor="middle" font-size="9.5" fill="#ef5350">{{ t('landing.arch.remoteStream') }}</text>
         <!-- Browser on the laptop showing the workstation's desktop. -->
@@ -144,8 +144,8 @@
         <rect x="70" y="211" width="60" height="29" fill="url(#agDesk)" />
         <rect x="74" y="215" width="24" height="14" rx="1.5" fill="rgba(224, 242, 241, 0.9)" />
         <rect x="102" y="219" width="20" height="16" rx="1.5" fill="rgba(224, 242, 241, 0.75)" />
-        <rect class="shimmer" x="64" y="195" width="14" height="60" fill="rgba(255, 255, 255, 0.14)" clip-path="url(#agScreen)" />
-        <rect class="rd-live" x="69" y="201" width="62" height="40" rx="3" fill="none" stroke="#ef5350" stroke-width="1.5" />
+        <rect class="shimmer mh-ambient-animation" x="64" y="195" width="14" height="60" fill="rgba(255, 255, 255, 0.14)" clip-path="url(#agScreen)" />
+        <rect class="rd-live mh-ambient-animation" x="69" y="201" width="62" height="40" rx="3" fill="none" stroke="#ef5350" stroke-width="1.5" />
       </g>
     </svg>
 
@@ -176,8 +176,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useVisibleClock } from '@/composables/useVisibleClock'
 
 type LayerId = 'machines' | 'mesh' | 'remote' | 'control'
 
@@ -204,20 +205,22 @@ function layerCls(id: LayerId) {
 }
 
 // Auto-cycle the spotlight through the story (with a rest frame showing
-// the whole scene), pausing while the visitor hovers or pins a chip.
-// Never started under prefers-reduced-motion.
+// the whole scene), pausing while the visitor hovers or pins a chip or the tab
+// is hidden. Never started under prefers-reduced-motion.
 const CYCLE: (LayerId | null)[] = ['machines', 'mesh', 'remote', 'control', null]
-let cycleTimer: number | undefined
-onMounted(() => {
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  cycleTimer = window.setInterval(() => {
-    if (hovered.value || pinned.value) return
-    const i = CYCLE.indexOf(cycled.value)
-    cycled.value = CYCLE[(i + 1) % CYCLE.length] ?? null
-  }, 4000)
-})
-onUnmounted(() => {
-  if (cycleTimer) window.clearInterval(cycleTimer)
+const reducedMotion =
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches
+const cycleEnabled = computed(() => !reducedMotion && !hovered.value && !pinned.value)
+const cycleTick = useVisibleClock(4000, cycleEnabled)
+let lastCycleTick = cycleTick.value
+watch(cycleTick, (next) => {
+  if (next - lastCycleTick < 3500) return
+  lastCycleTick = next
+  if (hovered.value || pinned.value) return
+  const i = CYCLE.indexOf(cycled.value)
+  cycled.value = CYCLE[(i + 1) % CYCLE.length] ?? null
 })
 </script>
 

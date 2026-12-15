@@ -8,7 +8,6 @@
 //! - Routes TCP & UDP to Exit egress or Entry -> Exit `MHVF1`, immediately cancelling
 //!   active flows on user/exit revocation!
 
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -22,18 +21,23 @@ use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
-use crate::flow_proto::{AuthenticatedUser, FlowRevokeWatch, NodeAuthTable};
-use crate::ingress::{IngressRouter, IngressServerHandle, relay_tcp_with_quota};
+use crate::flow_proto::NodeAuthTable;
+use crate::ingress::{
+    INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, INGRESS_MAX_UDP_SESSIONS,
+    IngressRouter, IngressServerHandle, relay_tcp_with_quota,
+};
 use crate::outbounds::copy_vecdeque_to_readbuf;
 use crate::outbounds::shadowsocks::{
-    AEAD_TAG_LEN, SIP022_HEADER_TYPE_CLIENT, SIP022_HEADER_TYPE_SERVER, SIP022_MAX_PAYLOAD,
-    SIP022_MAX_TIME_SKEW_SECS, SsCipherKind, aead_decrypt, aead_encrypt, aes_ecb_decrypt_block,
-    aes_ecb_encrypt_block, decode_sip022_eih, derive_subkey, increment_nonce_le,
-    unix_timestamp_secs,
+    AEAD_TAG_LEN, ExpandedSsAead, SIP022_HEADER_TYPE_CLIENT, SIP022_HEADER_TYPE_SERVER,
+    SIP022_MAX_PAYLOAD, SIP022_MAX_TIME_SKEW_SECS, SsCipherKind, aead_decrypt, aead_encrypt,
+    aes_ecb_decrypt_block, aes_ecb_encrypt_block, decode_sip022_eih, derive_subkey,
+    increment_nonce_le, unix_timestamp_secs,
 };
-use crate::types::TargetAddr;
+use crate::types::{AmortizedIdleState, CancelToken, SupervisedUdpFlowTable, TargetAddr};
+
+const SS2022_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct Shadowsocks2022ServerConfig {
@@ -114,6 +118,7 @@ impl Shadowsocks2022Server {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
+        let cancel = CancelToken::new();
         let cfg = Arc::new(cfg);
 
         let mut tasks = Vec::new();
@@ -121,12 +126,28 @@ impl Shadowsocks2022Server {
         // TCP accept loop
         let sf = Arc::clone(&stop_flag);
         let sn = Arc::clone(&stop_notify);
+        let cancel_tcp = cancel.clone();
         let c_tcp = Arc::clone(&cfg);
         let a_tcp = Arc::clone(&auth_table);
         let r_tcp = Arc::clone(&router);
+        let conn_sem = Arc::new(Semaphore::new(INGRESS_MAX_CONCURRENT_CONNS));
         tasks.push(tokio::spawn(async move {
+            let mut children = tokio::task::JoinSet::new();
             while !sf.load(Ordering::Relaxed) {
+                while children.try_join_next().is_some() {}
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_tcp.cancelled() => break,
+                    _ = sn.notified() => break,
+                    _ = children.join_next(), if !children.is_empty() => continue,
+                    res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
+                    biased;
+                    _ = cancel_tcp.cancelled() => break,
                     _ = sn.notified() => break,
                     res = listener.accept() => {
                         if let Ok((stream, peer)) = res {
@@ -134,29 +155,38 @@ impl Shadowsocks2022Server {
                             let c = Arc::clone(&c_tcp);
                             let a = Arc::clone(&a_tcp);
                             let r = Arc::clone(&r_tcp);
-                            tokio::spawn(async move {
-                                if let Err(e) =
-                                    handle_ss2022_tcp(stream, peer.ip(), c, a, r).await
-                                {
-                                    tracing::debug!(
-                                        peer = %peer,
-                                        error = %e,
-                                        "Shadowsocks2022Server TCP connection ended with error"
-                                    );
+                            let cancel_conn = cancel_tcp.clone();
+                            children.spawn(async move {
+                                let _permit = permit;
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel_conn.cancelled() => {}
+                                    res = handle_ss2022_tcp(stream, peer.ip(), c, a, r) => {
+                                        if let Err(e) = res {
+                                            tracing::debug!(
+                                                peer = %peer,
+                                                error = %e,
+                                                "Shadowsocks2022Server TCP connection ended with error"
+                                            );
+                                        }
+                                    }
                                 }
                             });
                         }
                     }
                 }
             }
+            children.abort_all();
+            while children.join_next().await.is_some() {}
         }));
 
         // UDP receive loop (optional)
         if let Some(udp) = udp_sock {
             let sf = Arc::clone(&stop_flag);
             let sn = Arc::clone(&stop_notify);
+            let cancel_udp = cancel.clone();
             tasks.push(tokio::spawn(async move {
-                run_ss2022_udp(udp, cfg, auth_table, router, sf, sn).await;
+                run_ss2022_udp(udp, cfg, auth_table, router, sf, sn, cancel_udp).await;
             }));
         }
 
@@ -164,6 +194,8 @@ impl Shadowsocks2022Server {
             local_addr,
             stop_flag,
             stop_notify,
+            cancel,
+            None,
             tasks,
         ))
     }
@@ -176,13 +208,17 @@ async fn handle_ss2022_tcp(
     auth_table: Arc<NodeAuthTable>,
     router: Arc<IngressRouter>,
 ) -> Result<()> {
+    let handshake_deadline = tokio::time::Instant::now() + INGRESS_HANDSHAKE_TIMEOUT;
     let salt_len = cfg.cipher.salt_len();
     let mut req_salt = vec![0u8; salt_len];
-    stream.read_exact(&mut req_salt).await?;
-
-    // Read 16-byte SIP022 EIH and map to NodeAuthTable user!
     let mut eih = [0u8; 16];
-    stream.read_exact(&mut eih).await?;
+    tokio::time::timeout_at(handshake_deadline, async {
+        stream.read_exact(&mut req_salt).await?;
+        stream.read_exact(&mut eih).await?;
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("SS2022 pre-auth salt/EIH handshake timeout"))??;
     let salt16: [u8; 16] = req_salt[..16].try_into().unwrap();
     let user_hash = decode_sip022_eih(&cfg.server_ipsk, &eih, &salt16)?;
 
@@ -205,7 +241,9 @@ async fn handle_ss2022_tcp(
 
     // Decrypt fixed client header: [type=0(1B) | ts(8B BE) | var_len(2B BE)]
     let mut enc_fixed = [0u8; 11 + AEAD_TAG_LEN];
-    stream.read_exact(&mut enc_fixed).await?;
+    tokio::time::timeout_at(handshake_deadline, stream.read_exact(&mut enc_fixed))
+        .await
+        .map_err(|_| anyhow!("SS2022 fixed header handshake timeout"))??;
     let fixed = aead_decrypt(cfg.cipher, &rx_subkey, &rx_nonce, &enc_fixed)?;
     increment_nonce_le(&mut rx_nonce);
     if fixed.len() != 11 || fixed[0] != SIP022_HEADER_TYPE_CLIENT {
@@ -223,7 +261,9 @@ async fn handle_ss2022_tcp(
 
     // Decrypt variable header: [SOCKS5 target | pad_len(2B BE) | padding | optional initial payload]
     let mut enc_var = vec![0u8; var_len + AEAD_TAG_LEN];
-    stream.read_exact(&mut enc_var).await?;
+    tokio::time::timeout_at(handshake_deadline, stream.read_exact(&mut enc_var))
+        .await
+        .map_err(|_| anyhow!("SS2022 variable header handshake timeout"))??;
     let var = aead_decrypt(cfg.cipher, &rx_subkey, &rx_nonce, &enc_var)?;
     increment_nonce_le(&mut rx_nonce);
     let (target, consumed) = TargetAddr::decode_socks5(&var)?;
@@ -288,15 +328,12 @@ async fn handle_ss2022_tcp(
 
     let mut ss_stream = Ss2022ServerTcpStream {
         inner: stream,
-        cipher: cfg.cipher,
-        rx_subkey,
+        rx_aead: ExpandedSsAead::new(cfg.cipher, &rx_subkey)?,
         rx_nonce,
-        tx_subkey,
+        tx_aead: ExpandedSsAead::new(cfg.cipher, &tx_subkey)?,
         tx_nonce,
-        rx_state: SrvRxState::ReadLen {
-            buf: [0u8; 2 + AEAD_TAG_LEN],
-            pos: 0,
-        },
+        rx_buf: vec![0u8; 2 + AEAD_TAG_LEN],
+        rx_state: SrvRxState::ReadLen { pos: 0 },
         rx_plain: VecDeque::new(),
         tx_pending: Vec::new(),
         tx_pending_pos: 0,
@@ -307,17 +344,17 @@ async fn handle_ss2022_tcp(
 }
 
 enum SrvRxState {
-    ReadLen { buf: [u8; 2 + AEAD_TAG_LEN], pos: usize },
-    ReadBody { buf: Vec<u8>, pos: usize },
+    ReadLen { pos: usize },
+    ReadBody { target_len: usize, pos: usize },
 }
 
 struct Ss2022ServerTcpStream {
     inner: TcpStream,
-    cipher: SsCipherKind,
-    rx_subkey: Vec<u8>,
+    rx_aead: ExpandedSsAead,
     rx_nonce: [u8; 12],
-    tx_subkey: Vec<u8>,
+    tx_aead: ExpandedSsAead,
     tx_nonce: [u8; 12],
+    rx_buf: Vec<u8>,
     rx_state: SrvRxState,
     rx_plain: VecDeque<u8>,
     tx_pending: Vec<u8>,
@@ -339,9 +376,10 @@ impl AsyncRead for Ss2022ServerTcpStream {
                 }
             }
             match &mut this.rx_state {
-                SrvRxState::ReadLen { buf, pos } => {
-                    while *pos < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                SrvRxState::ReadLen { pos } => {
+                    let target = 2 + AEAD_TAG_LEN;
+                    while *pos < target {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[*pos..target]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -361,22 +399,26 @@ impl AsyncRead for Ss2022ServerTcpStream {
                             }
                         }
                     }
-                    let plen = aead_decrypt(this.cipher, &this.rx_subkey, &this.rx_nonce, buf)
+                    this.rx_aead
+                        .decrypt_in_place(&this.rx_nonce, &mut this.rx_buf[..target])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     increment_nonce_le(&mut this.rx_nonce);
-                    let dlen = u16::from_be_bytes([plen[0], plen[1]]) as usize;
+                    let dlen = u16::from_be_bytes([this.rx_buf[0], this.rx_buf[1]]) as usize;
                     if dlen == 0 {
                         *pos = 0;
                         continue;
                     }
+                    let next_len = dlen + AEAD_TAG_LEN;
+                    this.rx_buf.resize(next_len, 0);
                     this.rx_state = SrvRxState::ReadBody {
-                        buf: vec![0u8; dlen + AEAD_TAG_LEN],
+                        target_len: next_len,
                         pos: 0,
                     };
                 }
-                SrvRxState::ReadBody { buf, pos } => {
-                    while *pos < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                SrvRxState::ReadBody { target_len, pos } => {
+                    let target = *target_len;
+                    while *pos < target {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[*pos..target]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -392,14 +434,14 @@ impl AsyncRead for Ss2022ServerTcpStream {
                             }
                         }
                     }
-                    let plain = aead_decrypt(this.cipher, &this.rx_subkey, &this.rx_nonce, buf)
+                    let plain_len = this
+                        .rx_aead
+                        .decrypt_in_place(&this.rx_nonce, &mut this.rx_buf[..target])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     increment_nonce_le(&mut this.rx_nonce);
-                    this.rx_plain.extend(plain);
-                    this.rx_state = SrvRxState::ReadLen {
-                        buf: [0u8; 2 + AEAD_TAG_LEN],
-                        pos: 0,
-                    };
+                    this.rx_plain.extend(&this.rx_buf[..plain_len]);
+                    this.rx_buf.resize(2 + AEAD_TAG_LEN, 0);
+                    this.rx_state = SrvRxState::ReadLen { pos: 0 };
                 }
             }
         }
@@ -435,21 +477,20 @@ impl AsyncWrite for Ss2022ServerTcpStream {
             return Poll::Ready(Ok(0));
         }
         let chunk = &buf[..buf.len().min(SIP022_MAX_PAYLOAD)];
-        let enc_len = aead_encrypt(
-            this.cipher,
-            &this.tx_subkey,
-            &this.tx_nonce,
-            &(chunk.len() as u16).to_be_bytes(),
-        )
-        .map_err(io::Error::other)?;
-        increment_nonce_le(&mut this.tx_nonce);
-        let enc_body = aead_encrypt(this.cipher, &this.tx_subkey, &this.tx_nonce, chunk)
+        this.tx_pending
+            .reserve(2 + AEAD_TAG_LEN + chunk.len() + AEAD_TAG_LEN);
+        this.tx_aead
+            .encrypt_append(
+                &this.tx_nonce,
+                &(chunk.len() as u16).to_be_bytes(),
+                &mut this.tx_pending,
+            )
             .map_err(io::Error::other)?;
         increment_nonce_le(&mut this.tx_nonce);
-
-        this.tx_pending.reserve(enc_len.len() + enc_body.len());
-        this.tx_pending.extend_from_slice(&enc_len);
-        this.tx_pending.extend_from_slice(&enc_body);
+        this.tx_aead
+            .encrypt_append(&this.tx_nonce, chunk, &mut this.tx_pending)
+            .map_err(io::Error::other)?;
+        increment_nonce_le(&mut this.tx_nonce);
 
         while this.tx_pending_pos < this.tx_pending.len() {
             match Pin::new(&mut this.inner)
@@ -507,14 +548,22 @@ async fn run_ss2022_udp(
     router: Arc<IngressRouter>,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
+    listener_cancel: CancelToken,
 ) {
-    let sessions: Arc<Mutex<HashMap<(SocketAddr, [u8; 8]), mpsc::Sender<(Vec<u8>, TargetAddr)>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let udp_sem = Arc::new(Semaphore::new(INGRESS_MAX_UDP_SESSIONS));
+    let mut sessions: SupervisedUdpFlowTable<(SocketAddr, [u8; 8]), (Vec<u8>, TargetAddr)> =
+        SupervisedUdpFlowTable::new(udp_sem);
+    let mut children = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; 4096];
 
     while !stop_flag.load(Ordering::Relaxed) {
+        while children.try_join_next().is_some() {}
         let (n, peer) = tokio::select! {
+            biased;
+            _ = listener_cancel.cancelled() => break,
             _ = stop_notify.notified() => break,
+            _ = sessions.recv_completed() => continue,
+            _ = children.join_next(), if !children.is_empty() => continue,
             res = udp.recv_from(&mut buf) => match res {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -539,7 +588,7 @@ async fn run_ss2022_udp(
             cfg.default_exit_id.as_deref()
         };
         let initial_require_direct = router.is_exit_only();
-        let (user, user_psk, revoke) = match auth_table.authenticate_ss2022_eih_checked(
+        let (user, user_psk, mut revoke) = match auth_table.authenticate_ss2022_eih_checked(
             &user_hash,
             initial_exit,
             initial_require_direct,
@@ -590,181 +639,184 @@ async fn run_ss2022_udp(
         let payload = plain[addr_off + consumed..].to_vec();
 
         let key = (peer, client_sid);
-        let tx = {
-            let mut map = sessions.lock().await;
-            if let Some(existing) = map.get(&key) {
-                if !existing.is_closed() {
-                    Some(existing.clone())
-                } else {
-                    map.remove(&key);
-                    spawn_ss2022_udp_session(
-                        peer,
-                        client_sid,
-                        cfg.cipher,
-                        upsk,
-                        &target,
-                        &udp,
-                        user,
-                        &auth_table,
-                        &router,
-                        cfg.default_exit_id.clone(),
-                        revoke,
-                        &mut map,
-                    )
-                }
-            } else {
-                spawn_ss2022_udp_session(
-                    peer,
-                    client_sid,
-                    cfg.cipher,
-                    upsk,
-                    &target,
-                    &udp,
-                    user,
-                    &auth_table,
-                    &router,
-                    cfg.default_exit_id.clone(),
-                    revoke,
-                    &mut map,
-                )
-            }
-        };
-        if let Some(tx) = tx {
+        if let Some(tx) = sessions.get_live(&key) {
             let _ = tx.try_send((payload, target));
+            continue;
         }
-    }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_ss2022_udp_session(
-    peer: SocketAddr,
-    client_sid: [u8; 8],
-    cipher: SsCipherKind,
-    upsk: Vec<u8>,
-    init_target: &TargetAddr,
-    udp_srv: &Arc<UdpSocket>,
-    user: AuthenticatedUser,
-    auth_table: &Arc<NodeAuthTable>,
-    router: &Arc<IngressRouter>,
-    default_exit_id: Option<String>,
-    mut revoke: FlowRevokeWatch,
-    map: &mut HashMap<(SocketAddr, [u8; 8]), mpsc::Sender<(Vec<u8>, TargetAddr)>>,
-) -> Option<mpsc::Sender<(Vec<u8>, TargetAddr)>> {
-    let permit = auth_table
-        .check_and_acquire_flow(&user.user_id, Some(peer.ip()))
-        .ok()?;
-    let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(32);
-    map.insert((peer, client_sid), tx.clone());
-    let udp_srv = Arc::clone(udp_srv);
-    let router = Arc::clone(router);
-    let target0 = init_target.clone();
-
-    tokio::spawn(async move {
-        let (effective_exit, require_direct) = match router.resolve_public_flow_policy(
-            &user,
-            default_exit_id.as_deref(),
-            &target0,
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::debug!(
-                    peer = %peer,
-                    user_id = %user.user_id,
-                    target = %target0.host_port_string(),
-                    error = %e,
-                    "Shadowsocks2022Server UDP session denied by policy"
-                );
-                return;
-            }
+        let Some(sem_permit) = sessions.try_acquire_permit() else {
+            tracing::debug!(%peer, "Shadowsocks2022Server UDP session dropped: session cap reached");
+            continue;
         };
-        revoke.narrow_scope(effective_exit, require_direct);
-        if !revoke.is_valid() {
-            return;
-        }
-        let egress = match router
-            .dispatch_udp_checked(
+        let Ok(permit) = auth_table.check_and_acquire_flow(&user.user_id, Some(peer.ip())) else {
+            drop(sem_permit);
+            continue;
+        };
+
+        let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(32);
+        let _ = tx.try_send((payload, target.clone()));
+        let (_gen, flow_cancel, flow_guard) = sessions.register(key, tx, sem_permit);
+
+        let udp_srv = Arc::clone(&udp);
+        let router_c = Arc::clone(&router);
+        let cipher = cfg.cipher;
+        let default_exit_id = cfg.default_exit_id.clone();
+        let target0 = target;
+
+        let cancel_worker = listener_cancel.clone();
+        children.spawn(async move {
+            let _guard = flow_guard;
+            let (effective_exit, require_direct) = match router_c.resolve_public_flow_policy(
                 &user,
                 default_exit_id.as_deref(),
                 &target0,
-                require_direct,
-            )
-            .await
-        {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::debug!(
-                    peer = %peer,
-                    user_id = %user.user_id,
-                    target = %target0.host_port_string(),
-                    error = %e,
-                    "Shadowsocks2022Server UDP dispatch failed"
-                );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %peer,
+                        user_id = %user.user_id,
+                        target = %target0.host_port_string(),
+                        error = %e,
+                        "Shadowsocks2022Server UDP session denied by policy"
+                    );
+                    return;
+                }
+            };
+            revoke.narrow_scope(effective_exit, require_direct);
+            if !revoke.is_valid() {
                 return;
             }
-        };
-        let mut server_sid = [0u8; 8];
-        rand::rng().fill_bytes(&mut server_sid);
-        let pid_counter = AtomicU64::new(0);
-        let Ok(tx_subkey) = derive_subkey(cipher, &upsk, &server_sid) else {
-            return;
-        };
-        let mut rbuf = vec![0u8; 4096];
-
-        loop {
+            // P1-5 + P1-6 + P1-7: Race listener cancel, flow cancel, and revocation against
+            // the ENTIRE dial + relay lifecycle and bound dial/send timeouts!
             tokio::select! {
-                _ = revoke.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(60)) => break,
-                msg = rx.recv() => {
-                    let Some((data, dst)) = msg else { break };
-                    if !permit.consume_tx(data.len()).await {
-                        break;
-                    }
-                    if egress.send_to(&data, &dst).await.is_err() {
-                        break;
-                    }
-                }
-                res = egress.recv_from(&mut rbuf) => {
-                    match res {
-                        Ok((n, src)) => {
-                            if !permit.consume_rx(n).await {
-                                break;
-                            }
-                            let pid = pid_counter.fetch_add(1, Ordering::Relaxed);
-                            let mut sep = [0u8; 16];
-                            sep[..8].copy_from_slice(&server_sid);
-                            sep[8..16].copy_from_slice(&pid.to_be_bytes());
-                            let mut nonce = [0u8; 12];
-                            nonce[..4].copy_from_slice(&server_sid[4..8]);
-                            nonce[4..12].copy_from_slice(&pid.to_be_bytes());
-                            if aes_ecb_encrypt_block(&upsk, &mut sep).is_err() {
-                                break;
-                            }
-                            let mut body = Vec::with_capacity(48 + n);
-                            body.push(SIP022_HEADER_TYPE_SERVER);
-                            body.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
-                            body.extend_from_slice(&client_sid);
-                            body.extend_from_slice(&0u16.to_be_bytes());
-                            if src.encode_socks5(&mut body).is_err() {
-                                continue;
-                            }
-                            body.extend_from_slice(&rbuf[..n]);
-                            if let Ok(ct) = aead_encrypt(cipher, &tx_subkey, &nonce, &body) {
-                                let mut pkt = Vec::with_capacity(16 + ct.len());
-                                pkt.extend_from_slice(&sep);
-                                pkt.extend_from_slice(&ct);
-                                if udp_srv.send_to(&pkt, peer).await.is_err() {
+                biased;
+                _ = cancel_worker.cancelled() => {}
+                _ = flow_cancel.cancelled() => {}
+                _ = revoke.cancelled() => {}
+                _ = async {
+                    let egress = match tokio::time::timeout(
+                        INGRESS_HANDSHAKE_TIMEOUT,
+                        router_c.dispatch_udp_checked(
+                            &user,
+                            default_exit_id.as_deref(),
+                            &target0,
+                            require_direct,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(u)) => u,
+                        Ok(Err(e)) => {
+                            tracing::debug!(
+                                peer = %peer,
+                                user_id = %user.user_id,
+                                target = %target0.host_port_string(),
+                                error = %e,
+                                "Shadowsocks2022Server UDP dispatch failed"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                peer = %peer,
+                                user_id = %user.user_id,
+                                target = %target0.host_port_string(),
+                                "Shadowsocks2022Server UDP dispatch timed out"
+                            );
+                            return;
+                        }
+                    };
+                    let mut server_sid = [0u8; 8];
+                    rand::rng().fill_bytes(&mut server_sid);
+                    let pid_counter = AtomicU64::new(0);
+                    let Ok(tx_subkey) = derive_subkey(cipher, &upsk, &server_sid) else {
+                        return;
+                    };
+                    let mut rbuf = vec![0u8; 4096];
+                    let (mut idle_state, deadline) =
+                        AmortizedIdleState::new(SS2022_UDP_IDLE_TIMEOUT);
+                    let idle_sleep = tokio::time::sleep_until(deadline);
+                    tokio::pin!(idle_sleep);
+
+                    loop {
+                        tokio::select! {
+                            _ = &mut idle_sleep => {
+                                if idle_state.check_expired(idle_sleep.as_mut()) {
                                     break;
                                 }
                             }
+                            msg = rx.recv() => {
+                                let Some((data, dst)) = msg else { break };
+                                idle_state.record_activity(idle_sleep.as_mut());
+                                if !permit.consume_tx(data.len()).await {
+                                    break;
+                                }
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        INGRESS_HANDSHAKE_TIMEOUT,
+                                        egress.send_to(&data, &dst),
+                                    )
+                                    .await,
+                                    Ok(Ok(_))
+                                ) {
+                                    break;
+                                }
+                            }
+                            res = egress.recv_from(&mut rbuf) => {
+                                match res {
+                                    Ok((n, src)) => {
+                                        idle_state.record_activity(idle_sleep.as_mut());
+                                        if !permit.consume_rx(n).await {
+                                            break;
+                                        }
+                                        let pid = pid_counter.fetch_add(1, Ordering::Relaxed);
+                                        let mut sep = [0u8; 16];
+                                        sep[..8].copy_from_slice(&server_sid);
+                                        sep[8..16].copy_from_slice(&pid.to_be_bytes());
+                                        let mut nonce = [0u8; 12];
+                                        nonce[..4].copy_from_slice(&server_sid[4..8]);
+                                        nonce[4..12].copy_from_slice(&pid.to_be_bytes());
+                                        if aes_ecb_encrypt_block(&upsk, &mut sep).is_err() {
+                                            break;
+                                        }
+                                        let mut body = Vec::with_capacity(48 + n);
+                                        body.push(SIP022_HEADER_TYPE_SERVER);
+                                        body.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
+                                        body.extend_from_slice(&client_sid);
+                                        body.extend_from_slice(&0u16.to_be_bytes());
+                                        if src.encode_socks5(&mut body).is_err() {
+                                            continue;
+                                        }
+                                        body.extend_from_slice(&rbuf[..n]);
+                                        if let Ok(ct) = aead_encrypt(cipher, &tx_subkey, &nonce, &body) {
+                                            let mut pkt = Vec::with_capacity(16 + ct.len());
+                                            pkt.extend_from_slice(&sep);
+                                            pkt.extend_from_slice(&ct);
+                                            if !matches!(
+                                                tokio::time::timeout(
+                                                    INGRESS_HANDSHAKE_TIMEOUT,
+                                                    udp_srv.send_to(&pkt, peer),
+                                                )
+                                                .await,
+                                                Ok(Ok(_))
+                                            ) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                         }
-                        Err(_) => break,
                     }
-                }
+                } => {}
             }
-        }
-    });
-
-    Some(tx)
+        });
+    }
+    sessions.cancel_all();
+    children.abort_all();
+    while children.join_next().await.is_some() {}
 }
 
 #[cfg(test)]

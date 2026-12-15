@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{
+    DbDateTime as DateTime, ObjectId, serde_lenient_datetime,
+};
+#[cfg(test)]
+use meshharbor_id::{from_millis, now_ms_truncated};
 use serde::{Deserialize, Serialize};
 
 pub use crate::device_access::{DeviceAccessFeature, DeviceAccessFeatures, DeviceFeatureGrant};
@@ -205,6 +209,7 @@ pub struct DisplayInfo {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct AgentCaps {
     pub hw_encoders: Vec<String>,
     pub codecs: Vec<String>,
@@ -2085,15 +2090,11 @@ pub struct Agent {
     /// self-controls (no external allowlist needed). Set to `enrolled_by` at
     /// enrollment; reassignable by a `MANAGE_AGENTS` admin.
     pub owner_user_id: ObjectId,
-    /// X14 child authority uses only `access_policy_revision()`. Preserve raw
-    /// BSON so legacy/corrupt counters cannot acquire authority by coercion or
-    /// block an administrative restriction. This is not a parent-session grant.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_access_policy_rev",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub access_policy_rev: Option<bson::Bson>,
+    /// X14 child authority uses only `access_policy_revision()`. Nullable
+    /// BIGINT revision (`None` on legacy rows; NO default `1`). This is not a
+    /// parent-session grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_policy_rev: Option<i64>,
     /// The user whose enrollment token created this agent (audit; the initial
     /// `owner_user_id`). `#[serde(default)]` → older rows deserialize to `None`.
     #[serde(default)]
@@ -2218,9 +2219,14 @@ pub struct Agent {
     /// stamped at each socket connect. What the device list shows as "the
     /// credential expires", so a device nearing its anniversary can be found
     /// before it drops. `None` on rows that have not connected since FR-103.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub token_exp: Option<DateTime>,
     pub status: AgentStatus,
+    #[serde(with = "serde_lenient_datetime")]
     pub last_seen_at: DateTime,
     /// P4 — the presence value (`online`/`stale`/`offline`) most recently
     /// BROADCAST as a `device:presence` event. A cluster-wide transition
@@ -2302,7 +2308,11 @@ pub struct Agent {
     pub physical_public_ip: Option<String>,
     /// FR-138 — when [`Self::physical_public_ip`] was last confirmed by the server.
     /// Fresh within [`PHYSICAL_EGRESS_TTL_SECS`] (24 h).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub physical_seen_at: Option<DateTime>,
     /// FR-138 — last logical zone slug resolved cleanly without a VPN (from a fresh
     /// physical probe or a non-VPN control-WS IP). Held when `default_route_vpn` is
@@ -2310,7 +2320,11 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_clean_zone_id: Option<String>,
     /// FR-138 — when [`Self::last_clean_zone_id`] was last updated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub last_clean_zone_at: Option<DateTime>,
     /// Optional admin-pinned logical [`NetworkZone`] slug (`None` = Auto,
     /// `Some(id)` = Pinned; single assignment representation).
@@ -2347,7 +2361,11 @@ pub struct Agent {
     /// When [`Self::connect_code`] was last minted or rotated. Rotation is the
     /// revocation story for a leaked code, so "since when has this code been
     /// the valid one?" has to be answerable from the row as well as the audit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub connect_code_rotated_at: Option<DateTime>,
     /// Device config an operator has ASKED for, reconciled by the agent when
     /// it next connects (`docs/remote-config.md` step 2).
@@ -2430,30 +2448,22 @@ pub struct Agent {
     /// Devices UI can suggest "4x A100 detected — mark as GPU server".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_inventory: Option<crate::gpu::GpuInventory>,
+    #[serde(with = "serde_lenient_datetime")]
     pub created_at: DateTime,
+    #[serde(with = "serde_lenient_datetime")]
     pub updated_at: DateTime,
+    #[serde(default, with = "serde_lenient_datetime::option")]
     pub deleted_at: Option<DateTime>,
 }
 
 impl Agent {
     pub const COLLECTION: &'static str = "agents";
 
-    /// Missing, corrupt, and exhausted counters refuse child authority.
+    /// Missing, non-positive, and exhausted counters refuse child authority.
     pub fn access_policy_revision(&self) -> Option<i64> {
-        match self.access_policy_rev.as_ref() {
-            Some(bson::Bson::Int64(revision)) if *revision > 0 && *revision < i64::MAX => {
-                Some(*revision)
-            }
-            _ => None,
-        }
+        self.access_policy_rev
+            .filter(|&rev| rev > 0 && rev < i64::MAX)
     }
-}
-
-fn deserialize_access_policy_rev<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<bson::Bson>, D::Error> {
-    // Explicit null is present and invalid; only a missing field is legacy.
-    bson::Bson::deserialize(deserializer).map(Some)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2707,6 +2717,7 @@ pub struct SshServiceEndpoint {
     /// un-anchor makes this record stale without anyone deleting it: routing
     /// requires it to name the device's CURRENT anchor.
     pub anchor_id: String,
+    #[serde(with = "serde_lenient_datetime")]
     pub published_at: DateTime,
     /// FR-90 P3-8-2a — the service said it holds an agent session's grant to
     /// one command. Only then is such a grant routed to it: the worker's
@@ -2815,7 +2826,11 @@ pub struct DesiredConfig {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<ObjectId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub updated_at: Option<DateTime>,
 }
 
@@ -2962,6 +2977,7 @@ pub struct ConfigReport {
     pub detail: Option<String>,
     /// When the server received it. Server-stamped, never taken off the wire:
     /// a device's clock is not a fact the control plane should inherit.
+    #[serde(with = "serde_lenient_datetime")]
     pub reported_at: DateTime,
 }
 
@@ -2987,10 +3003,15 @@ pub struct KeyRotationRequest {
     /// this one — compare ids, never outcomes alone.
     pub request_id: String,
     pub requested_by: ObjectId,
+    #[serde(with = "serde_lenient_datetime")]
     pub requested_at: DateTime,
     /// When the order was actually pushed to a live socket. Absent = queued
     /// for the device's next connect.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub delivered_at: Option<DateTime>,
     /// P1c — the overlay PUBLIC key the device held when the order was placed
     /// (its [`OverlayIdentity`] at that moment; absent if it had never
@@ -3052,6 +3073,7 @@ pub struct KeyRotationReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Server-stamped, never taken off the wire.
+    #[serde(with = "serde_lenient_datetime")]
     pub reported_at: DateTime,
 }
 
@@ -3068,6 +3090,7 @@ pub struct OverlayIdentity {
     pub public_key: String,
     #[serde(default)]
     pub key_epoch: u32,
+    #[serde(with = "serde_lenient_datetime")]
     pub joined_at: DateTime,
 }
 
@@ -4282,16 +4305,17 @@ mod peer_relay_audit_tests {
             serve: Some(true),
             vni: None,
             warn_only: false,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             denied: Some(PeerRelayDenyReason::CannotGrantRelay),
             reason: None,
         };
-        let doc = bson::to_document(&row).unwrap();
-        assert!(doc.contains_key("serve"));
-        assert!(!doc.contains_key("vni"));
-        assert!(!doc.contains_key("requester_node_id"));
-        assert_eq!(doc.get_str("denied").unwrap(), "cannot_grant_relay");
-        let back: PeerRelayAuditEvent = bson::from_document(doc).unwrap();
+        let doc = serde_json::to_value(&row).unwrap();
+        let obj = doc.as_object().unwrap();
+        assert!(obj.contains_key("serve"));
+        assert!(!obj.contains_key("vni"));
+        assert!(!obj.contains_key("requester_node_id"));
+        assert_eq!(obj.get("denied").and_then(|v| v.as_str()), Some("cannot_grant_relay"));
+        let back: PeerRelayAuditEvent = serde_json::from_value(doc).unwrap();
         assert_eq!(back.action, PeerRelayAuditAction::Approve);
         assert_eq!(back.denied, Some(PeerRelayDenyReason::CannotGrantRelay));
     }
@@ -4360,7 +4384,11 @@ pub struct ExternalAccessPolicy {
     /// contractor, a support engagement, a vendor with a two-week window. An
     /// approval that can only be revoked by remembering to revoke it is one
     /// that outlives its reason.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub expires_at: Option<DateTime>,
 }
 
@@ -4648,7 +4676,7 @@ mod external_access_tests {
         let p = ExternalAccessPolicy::default();
         assert!(!p.approved);
         let (gates, _) = p.split();
-        assert!(!gates.is_open_at(DateTime::now()));
+        assert!(!gates.is_open_at(now_ms_truncated()));
     }
 
     /// A pre-FR-52 agent document has no `external_access_policy` key at all.
@@ -4690,48 +4718,44 @@ mod external_access_tests {
         assert_eq!(spec.clamp(Permissions::VIEW), Permissions::VIEW);
     }
 
-    /// ⚠️ This policy is a **storage** shape and must never be an HTTP one.
-    ///
-    /// `bson::DateTime` speaks extended JSON in both directions: it REFUSES the
-    /// plain `"2026-09-05T10:00:00Z"` that `Date.toISOString()` produces (so a
-    /// body carrying what the dialog's picker yields fails to deserialize —
-    /// a 4xx on an optional field, with nothing on screen to explain it), and it
-    /// EMITS `{"$date":{"$numberLong":…}}` (a TRUTHY object, so a client
-    /// presence check passes and the value renders as `[object Object]`).
-    ///
-    /// Both halves were found by test before shipping. `routes::external_access`
-    /// therefore owns an `ExternalAccessPolicyBody` whose `expires_at` is an
-    /// RFC3339 `String`, converted at the edge. This test pins the reason that
-    /// indirection exists, so nobody deletes it as ceremony.
+    /// `ExternalAccessPolicy.expires_at` serialises as an RFC3339 string (never
+    /// Extended JSON `{"$date": ...}`) and accepts RFC3339 strings, epoch
+    /// millis, and legacy Extended JSON leniently on read.
     #[test]
-    fn the_stored_policy_speaks_extended_json_which_is_why_the_api_has_its_own_shape() {
-        // Inbound: the browser's form is REFUSED here.
-        let iso: Result<ExternalAccessPolicy, _> =
-            serde_json::from_str(r#"{"approved":true,"expires_at":"2026-09-05T10:00:00Z"}"#);
-        assert!(
-            iso.is_err(),
-            "if this ever starts parsing, the API's String hop can be revisited"
+    fn stored_policy_speaks_rfc3339_and_accepts_legacy_dates() {
+        let parsed: ExternalAccessPolicy =
+            serde_json::from_str(r#"{"approved":true,"expires_at":"2026-09-05T10:00:00Z"}"#)
+                .expect("RFC3339 timestamp must parse");
+        assert!(parsed.approved);
+        assert_eq!(
+            parsed.expires_at,
+            Some(from_millis(1_788_602_400_000))
         );
 
-        // Outbound: an object, not a string. The trap is that it is truthy.
+        let legacy: ExternalAccessPolicy = serde_json::from_str(
+            r#"{"approved":true,"expires_at":{"$date":{"$numberLong":"1788602400000"}}}"#,
+        )
+        .expect("legacy $date timestamp must still parse leniently");
+        assert_eq!(legacy.expires_at, parsed.expires_at);
+
         let p = ExternalAccessPolicy {
             approved: true,
             max_permissions: None,
-            expires_at: Some(DateTime::from_millis(1_788_602_400_000)),
+            expires_at: Some(from_millis(1_788_602_400_000)),
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(
-            v["expires_at"].is_object(),
-            "a bson::DateTime serialises as an object; returning this struct \
-             from a handler is what produces [object Object] on screen"
+            v["expires_at"].is_string(),
+            "expires_at must serialise as an RFC3339 string, not an object: {v}"
         );
+        assert!(!v.to_string().contains("$date"));
     }
 
     #[test]
     fn expiry_closes_the_gate_with_no_grace() {
-        let now = DateTime::from_millis(1_000_000);
-        let past = DateTime::from_millis(999_999);
-        let future = DateTime::from_millis(1_000_001);
+        let now = from_millis(1_000_000);
+        let past = from_millis(999_999);
+        let future = from_millis(1_000_001);
 
         let open = ExternalAccessGates {
             approved: true,
@@ -4766,9 +4790,9 @@ mod external_access_tests {
     fn expiry_never_opens_an_unapproved_device() {
         let g = ExternalAccessGates {
             approved: false,
-            expires_at: Some(DateTime::from_millis(i64::MAX)),
+            expires_at: Some(from_millis(253_402_300_799_000)),
         };
-        assert!(!g.is_open_at(DateTime::from_millis(0)));
+        assert!(!g.is_open_at(from_millis(0)));
     }
 
     /// Wire spellings are what the audit view filters on; a rename here
@@ -4840,7 +4864,7 @@ mod external_access_tests {
             approved: None,
             max_permissions: None,
             expires_at: None,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             denied: Some(ExternalRcDenyReason::NotDeviceAdmin),
             attempt_id: None,
             login_refused: None,
@@ -5343,6 +5367,7 @@ impl ExecAuditEvent {
 /// device's exec identity. Re-anchoring overwrites it.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ExecAnchor {
+    #[serde(with = "serde_lenient_datetime")]
     pub anchored_at: DateTime,
     /// The administrator who issued the enrollment token used to anchor.
     pub anchored_by: ObjectId,
@@ -5890,6 +5915,18 @@ pub enum SessionPhase {
     Closed,
 }
 
+impl SessionPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::AwaitingConsent => "awaiting_consent",
+            Self::Negotiating => "negotiating",
+            Self::Active => "active",
+            Self::Closed => "closed",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -5923,6 +5960,26 @@ pub enum EndReason {
     /// FR-129 — too many wrong codes (or the device cannot read its two-factor state): typing
     /// another now will not help.
     TwoFactorLocked,
+}
+
+impl EndReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ControllerHangup => "controller_hangup",
+            Self::AgentHangup => "agent_hangup",
+            Self::UserDenied => "user_denied",
+            Self::ConsentTimeout => "consent_timeout",
+            Self::NoPromptSurface => "no_prompt_surface",
+            Self::AgentDisconnect => "agent_disconnect",
+            Self::AdminTerminated => "admin_terminated",
+            Self::IdleTimeout => "idle_timeout",
+            Self::Error => "error",
+            Self::HostDisconnect => "host_disconnect",
+            Self::TwoFactorRequired => "two_factor_required",
+            Self::TwoFactorInvalid => "two_factor_invalid",
+            Self::TwoFactorLocked => "two_factor_locked",
+        }
+    }
 }
 
 /// FR-129 — a two-factor code, secret or recovery code on the wire: serialised as the plain
@@ -5975,8 +6032,11 @@ pub struct RemoteSession {
     #[serde(deserialize_with = "crate::permissions::deserialize_stored")]
     pub permissions: Permissions,
     pub phase: SessionPhase,
+    #[serde(with = "serde_lenient_datetime")]
     pub created_at: DateTime,
+    #[serde(default, with = "serde_lenient_datetime::option")]
     pub started_at: Option<DateTime>,
+    #[serde(default, with = "serde_lenient_datetime::option")]
     pub ended_at: Option<DateTime>,
     pub end_reason: Option<EndReason>,
     pub recording_url: Option<String>,
@@ -6006,17 +6066,29 @@ pub struct RemoteSession {
     /// FR-130 — when the device's control socket dropped and this session was
     /// kept: set by the detach, cleared by the claim that resumes it. Absent
     /// on a session that was never detached.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub detached_at: Option<DateTime>,
     /// FR-130 — the detach plus the window: a detached session nobody claimed
     /// by then is ended. Set and cleared with `detached_at`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub resume_by: Option<DateTime>,
     /// FR-130 — when the live stats merge last wrote this row: about every
     /// 15 s while the session lives. The clock an end nobody saw is dated by
     /// when the row has no `detached_at` (spec §4.4). Absent on a row the
     /// merge never reached.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub stats_at: Option<DateTime>,
     /// FR-130 — who ended a session whose end nobody saw: the read at the
     /// device's registration, the sweep, or a redial that named it in
@@ -6061,6 +6133,18 @@ pub enum EndSource {
     /// A source a newer server wrote: the row still reads.
     #[serde(other)]
     Unknown,
+}
+
+impl EndSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Registration => "registration",
+            Self::Sweep => "sweep",
+            Self::Backfill => "backfill",
+            Self::Redial => "redial",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 impl RemoteSession {
@@ -6662,7 +6746,11 @@ pub enum AuditKind {
         /// FR-130 — an end nobody saw, dated by the row's own last clock
         /// (`detached_at`, else `stats_at`, else `started_at`), never by the
         /// reader's. Absent: the session ended when this event was recorded.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "serde_lenient_datetime::option"
+        )]
         ended_at: Option<DateTime>,
         /// FR-130 — who inferred that end (the read at the device's
         /// registration, the sweep, or a redial's `replaces` of a detached
@@ -6721,6 +6809,7 @@ pub enum AuditKind {
         #[serde(default)]
         attach_seq: u32,
         /// When the session ends unless a claim resumes it first.
+        #[serde(with = "serde_lenient_datetime")]
         resume_by: DateTime,
     },
     /// FR-130 — a claim resumed the session on the pod that took it.
@@ -6743,6 +6832,7 @@ pub struct RemoteAuditEvent {
     pub session_id: ObjectId,
     pub agent_id: ObjectId,
     pub tenant_id: ObjectId,
+    #[serde(with = "serde_lenient_datetime")]
     pub at: DateTime,
     pub event: AuditKind,
 }
@@ -6894,6 +6984,7 @@ pub struct RetiredWgKey {
     pub public_key: String,
     #[serde(default)]
     pub key_epoch: u32,
+    #[serde(with = "serde_lenient_datetime")]
     pub retired_at: DateTime,
     #[serde(default)]
     pub reason: String,
@@ -6982,16 +7073,28 @@ pub struct OverlayNode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_wg_keys: Vec<RetiredWgKey>,
     /// B4 — timestamp when the current `wg_public_key` was minted/admitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub key_issued_at: Option<DateTime>,
     /// B4 — configurable per-node key authorization TTL in seconds (`None` = no automatic expiry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_ttl_secs: Option<u64>,
     /// B4 — timestamp when the current `wg_public_key` expires (`None` = does not expire).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub key_expires_at: Option<DateTime>,
     /// B4 — timestamp when the current `wg_public_key` was explicitly revoked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub key_revoked_at: Option<DateTime>,
     /// B4 — whether the node's current key has been revoked or expired and requires rotation (`key_epoch + 1` with a fresh key) before admission.
     #[serde(default)]
@@ -7039,8 +7142,12 @@ pub struct OverlayNode {
     /// Receipt stamp for [`Self::caps`] — the freshness gate's input
     /// (vectors older than 3× the measurement cadence are surfaced as
     /// absent).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caps_measured_at: Option<bson::DateTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
+    pub caps_measured_at: Option<DateTime>,
     /// Dialer honesty (2026-08-16) — whether this node can raw-UDP-dial
     /// arbitrary relay-band ports (the single-relay DIALER's job), trickled
     /// with `rc:overlay.srflx` and surfaced as `NetmapPeer.udp_dialer_ok`.
@@ -7163,7 +7270,11 @@ pub struct OverlayNode {
     pub applied_netmap_epoch: u64,
     /// B3 — server timestamp when `applied_auth_revision` / `applied_netmap_epoch`
     /// was last advanced by a monotonic ack.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
     pub applied_auth_at: Option<DateTime>,
     /// Unified Smart Mesh VPN role (`none` | `exit` | `entry` | `both`).
     #[serde(default)]
@@ -7191,13 +7302,17 @@ pub struct OverlayNode {
     #[serde(default = "default_vpn_traffic_multiplier")]
     pub vpn_traffic_multiplier: f64,
     pub status: AgentStatus,
+    #[serde(with = "serde_lenient_datetime")]
     pub last_seen_at: DateTime,
+    #[serde(with = "serde_lenient_datetime")]
     pub created_at: DateTime,
+    #[serde(with = "serde_lenient_datetime")]
     pub updated_at: DateTime,
     /// Temporary devices — `Some` for an invitation's device. Absent on
     /// every ordinary node (`#[serde(default)]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary: Option<TemporaryMark>,
+    #[serde(default, with = "serde_lenient_datetime::option")]
     pub deleted_at: Option<DateTime>,
 }
 
@@ -8863,12 +8978,12 @@ mod tests {
     /// already in Mongo, not just for `AccessPolicy::default()`.
     #[test]
     fn rc_overlay_is_off_unless_a_row_says_on() {
-        let old: AccessPolicy = bson::from_document(bson::doc! {
+        let old: AccessPolicy = serde_json::from_value(serde_json::json!({
             "consent_mode": "auto",
             "allowed_role_ids": [],
             "allowed_user_ids": [],
             "auto_terminate_idle_minutes": null,
-        })
+        }))
         .expect("a pre-#1882 row deserialises");
         assert_eq!(old.rc_overlay, None);
         assert!(!old.rc_overlay_allowed());
@@ -8879,7 +8994,8 @@ mod tests {
             ..Default::default()
         };
         let back: AccessPolicy =
-            bson::from_document(bson::to_document(&on).expect("serialises")).expect("round-trips");
+            serde_json::from_value(serde_json::to_value(&on).expect("serialises"))
+                .expect("round-trips");
         assert!(back.rc_overlay_allowed());
 
         let off = AccessPolicy {
@@ -8895,21 +9011,21 @@ mod tests {
     /// survives the round trip.
     #[test]
     fn a_device_policy_asks_a_lock_only_when_it_says_so() {
-        let old: AccessPolicy = bson::from_document(bson::doc! {
+        let old: AccessPolicy = serde_json::from_value(serde_json::json!({
             "consent_mode": "auto",
             "allowed_role_ids": [],
             "allowed_user_ids": [],
             "auto_terminate_idle_minutes": null,
-        })
+        }))
         .expect("a pre-P3b row deserialises");
         assert_eq!(old.lock_on_end, None);
         assert_eq!(old.lock_on_end_ask(), None);
-        let null: AccessPolicy = bson::from_document(bson::doc! {
+        let null: AccessPolicy = serde_json::from_value(serde_json::json!({
             "allowed_role_ids": [],
             "allowed_user_ids": [],
             "auto_terminate_idle_minutes": null,
             "lock_on_end": null,
-        })
+        }))
         .expect("a stored null deserialises");
         assert_eq!(null.lock_on_end, None);
 
@@ -8924,7 +9040,7 @@ mod tests {
                 ..Default::default()
             };
             let back: AccessPolicy =
-                bson::from_document(bson::to_document(&p).expect("serialises"))
+                serde_json::from_value(serde_json::to_value(&p).expect("serialises"))
                     .expect("round-trips");
             assert_eq!(back.lock_on_end_ask(), Some(ask));
         }
@@ -8936,11 +9052,11 @@ mod tests {
     /// `ephemeral: false`, so the reaper's predicate can never match it.
     #[test]
     fn pre_fr51_agent_row_deserialises_permanent() {
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         // The minimal shape of a fielded row: none of the serde-defaulted
         // fields present, and in particular neither `ephemeral` nor
         // `ephemeral_ttl_secs`.
-        let doc = bson::doc! {
+        let doc = serde_json::json!({
             "tenant_id": ObjectId::new(),
             "owner_user_id": ObjectId::new(),
             "name": "old-host",
@@ -8952,9 +9068,9 @@ mod tests {
             "last_seen_at": now,
             "created_at": now,
             "updated_at": now,
-            "deleted_at": bson::Bson::Null,
-        };
-        let a: Agent = bson::from_document(doc).expect("pre-FR-51 row must deserialise");
+            "deleted_at": null,
+        });
+        let a: Agent = serde_json::from_value(doc).expect("pre-FR-51 row must deserialise");
         assert!(!a.ephemeral, "an old row must never read as ephemeral");
         assert_eq!(a.ephemeral_ttl_secs, None);
         // FR-102 P3 — and a row from before the install trace reads as
@@ -9329,8 +9445,8 @@ mod tests {
         );
         let back: AgentCaps = serde_json::from_value(v).unwrap();
         assert_eq!(back.unavailable["audio"].code, "no-backend");
-        // The server stores caps on the agent row as BSON.
-        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        // The server stores caps on the agent row as JSONB.
+        let stored: AgentCaps = serde_json::from_str(&serde_json::to_string(&caps).unwrap()).unwrap();
         assert_eq!(stored.unavailable["audio"].reason, "no sound here");
         // Empty stays off the wire, and an older agent's caps (no key) read
         // as nothing withheld.
@@ -9368,10 +9484,11 @@ mod tests {
             assert_eq!(json["update_mode"], word);
             let back: AgentCaps = serde_json::from_value(json).unwrap();
             assert_eq!(back.update_refusal(), want, "{word}");
-            // The server stores caps on the agent row as BSON, and the
+            // The server stores caps on the agent row as JSONB, and the
             // update routes read them back from there.
-            let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
-            assert_eq!(stored.update_refusal(), want, "{word} via BSON");
+            let stored: AgentCaps =
+                serde_json::from_str(&serde_json::to_string(&caps).unwrap()).unwrap();
+            assert_eq!(stored.update_refusal(), want, "{word} via JSONB");
         }
 
         // An older agent's hello, without the field.
@@ -10695,7 +10812,7 @@ mod tests {
             gpu_backends_deny: Some("none".into()),
             revision: 1,
             updated_by: Some(ObjectId::new()),
-            updated_at: Some(DateTime::now()),
+            updated_at: Some(now_ms_truncated()),
         };
         let json = serde_json::to_value(&full).expect("serialises");
         let keys: Vec<&str> = json
@@ -10844,7 +10961,7 @@ mod tests {
             session_id: ObjectId::new(),
             agent_id: ObjectId::new(),
             tenant_id: ObjectId::new(),
-            at: bson::DateTime::now(),
+            at: now_ms_truncated(),
             event,
         }
     }
@@ -10859,8 +10976,7 @@ mod tests {
 
     /// FR-100 P1c — `SessionStarted` became a struct variant with one optional
     /// field, and a rollout runs old and new pods side by side over the same
-    /// rows. Both directions, through the driver's own pair
-    /// (`to_raw_document_buf` / `from_slice`):
+    /// rows. Both directions through JSONB:
     /// - a row written before the field reads as `SessionStarted { peer_auth:
     ///   None }`, and a new row with no verdict is byte-identical to it;
     /// - an OLDER pod, whose `SessionStarted` is still a unit variant, reads a
@@ -10878,14 +10994,14 @@ mod tests {
             event: OlderKind,
         }
 
-        let old_shape = bson::doc! { "kind": "session_started" };
-        let read: AuditKind = bson::from_document(old_shape.clone()).unwrap();
+        let old_shape = serde_json::json!({ "kind": "session_started" });
+        let read: AuditKind = serde_json::from_value(old_shape.clone()).unwrap();
         assert!(
             matches!(read, AuditKind::SessionStarted { peer_auth: None }),
             "{read:?}"
         );
         assert_eq!(
-            bson::to_document(&AuditKind::SessionStarted { peer_auth: None }).unwrap(),
+            serde_json::to_value(&AuditKind::SessionStarted { peer_auth: None }).unwrap(),
             old_shape,
             "no verdict writes exactly the row an older pod wrote"
         );
@@ -10893,18 +11009,13 @@ mod tests {
         let new_row = audit_row(AuditKind::SessionStarted {
             peer_auth: Some("verified".into()),
         });
-        let raw = bson::to_raw_document_buf(&new_row).unwrap();
-        assert_eq!(
-            raw.get_document("event")
-                .unwrap()
-                .get_str("peer_auth")
-                .unwrap(),
-            "verified"
-        );
+        let raw = serde_json::to_vec(&new_row).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(val["event"]["peer_auth"], "verified");
         let older: OlderRow =
-            bson::from_slice(raw.as_bytes()).expect("an older pod reads a new row");
+            serde_json::from_slice(&raw).expect("an older pod reads a new row");
         assert_eq!(older.event, OlderKind::SessionStarted);
-        let back: RemoteAuditEvent = bson::from_slice(raw.as_bytes()).unwrap();
+        let back: RemoteAuditEvent = serde_json::from_slice(&raw).unwrap();
         assert!(
             matches!(&back.event, AuditKind::SessionStarted { peer_auth: Some(v) } if v == "verified"),
             "{:?}",
@@ -10912,14 +11023,10 @@ mod tests {
         );
     }
 
-    /// `AuditSink::flush` → `insert_many` → `bson::to_raw_document_buf`; the
-    /// audit route → typed cursor → `bson::from_slice`. Byte-for-byte the
-    /// production pair, with no database. RED before the `deserialize_stored`
-    /// opt-ins: the raw serializer stores `Int32` bits, and serde's
-    /// tagged-enum buffering made the read look human-readable, so the wire
-    /// rule refused them (#1630).
+    /// `AuditSink::flush` serializes `AuditKind` to JSONB; readers read back
+    /// both name-shaped JSONB rows AND legacy integer-bitmask rows (#1630).
     #[test]
-    fn audit_rows_the_driver_writes_read_back_through_the_driver_path() {
+    fn audit_rows_read_back_in_both_name_and_legacy_bitmask_shapes() {
         for event in [
             AuditKind::SessionRequested {
                 controller_user_id: ObjectId::new(),
@@ -10934,7 +11041,7 @@ mod tests {
                 lock_enforced: None,
                 external: false,
             },
-            // FR-99 — the new bit takes the same raw path.
+            // FR-99 — the new bit takes the same path.
             AuditKind::SessionRequested {
                 controller_user_id: ObjectId::new(),
                 controller_name: "op".into(),
@@ -10958,38 +11065,35 @@ mod tests {
             },
         ] {
             let want = event_permissions(&event);
-            let raw = bson::to_raw_document_buf(&audit_row(event)).unwrap();
-            // Pin the on-disk shape: the driver's raw serializer stores bits,
-            // which is what every remote_audit row in prod holds.
-            let stored = raw
-                .get_document("event")
-                .unwrap()
-                .get("permissions")
-                .unwrap()
-                .expect("permissions present");
+            let mut val = serde_json::to_value(audit_row(event)).unwrap();
             assert_eq!(
-                stored.element_type(),
-                bson::spec::ElementType::Int32,
-                "{stored:?}"
+                val["event"]["permissions"],
+                serde_json::Value::String(want.wire_names()),
+                "JSONB audit writes must use human-readable permission names"
             );
-            let back: RemoteAuditEvent = bson::from_slice(raw.as_bytes())
-                .expect("the cursor must read what insert_many wrote");
+            let back: RemoteAuditEvent = serde_json::from_value(val.clone())
+                .expect("JSONB audit row must read back");
             assert_eq!(event_permissions(&back.event), want);
+
+            // Legacy migrated rows carrying integer bitmasks must also read back.
+            val["event"]["permissions"] = serde_json::json!(want.bits() as i32);
+            let from_bits: RemoteAuditEvent = serde_json::from_value(val)
+                .expect("legacy bitmask audit row must read back");
+            assert_eq!(event_permissions(&from_bits.event), want);
         }
     }
 
-    /// The other shape keeps reading — a row a `to_document` writer produced,
-    /// or one an operator repaired by hand.
+    /// Name-shaped audit rows read back cleanly.
     #[test]
     fn name_shaped_audit_rows_read_back_too() {
-        let doc = bson::doc! {
+        let doc = serde_json::json!({
             "session_id": ObjectId::new(),
             "agent_id": ObjectId::new(),
             "tenant_id": ObjectId::new(),
-            "at": bson::DateTime::now(),
+            "at": now_ms_truncated(),
             "event": { "kind": "permissions_changed", "permissions": "VIEW | FILES" },
-        };
-        let back: RemoteAuditEvent = bson::from_slice(&bson::to_vec(&doc).unwrap()).unwrap();
+        });
+        let back: RemoteAuditEvent = serde_json::from_value(doc).unwrap();
         assert_eq!(
             event_permissions(&back.event),
             Permissions::VIEW | Permissions::FILES
@@ -10999,20 +11103,19 @@ mod tests {
     /// A pre-P3 audit row has no `permissions` at all and still defaults.
     #[test]
     fn pre_p3_session_requested_rows_still_default() {
-        let doc = bson::doc! {
+        let doc = serde_json::json!({
             "session_id": ObjectId::new(),
             "agent_id": ObjectId::new(),
             "tenant_id": ObjectId::new(),
-            "at": bson::DateTime::now(),
+            "at": now_ms_truncated(),
             "event": { "kind": "session_requested" },
-        };
-        let back: RemoteAuditEvent = bson::from_slice(&bson::to_vec(&doc).unwrap()).unwrap();
+        });
+        let back: RemoteAuditEvent = serde_json::from_value(doc).unwrap();
         assert_eq!(event_permissions(&back.event), Permissions::default());
     }
 
-    /// `remote_sessions`: names from the `to_document` projection in
-    /// `audit.rs` (every row in prod) and bits from a typed `insert_one`, both
-    /// through the cursor's `from_slice`.
+    /// `remote_sessions`: names (JSONB) and legacy integer bitmasks both read
+    /// back into `RemoteSession`.
     #[test]
     fn remote_session_rows_read_back_in_both_shapes() {
         let row = RemoteSession {
@@ -11023,7 +11126,7 @@ mod tests {
             watchers: Vec::new(),
             permissions: Permissions::VIEW | Permissions::INPUT | Permissions::CLIPBOARD,
             phase: SessionPhase::AwaitingConsent,
-            created_at: bson::DateTime::now(),
+            created_at: now_ms_truncated(),
             started_at: None,
             ended_at: None,
             end_reason: None,
@@ -11037,20 +11140,13 @@ mod tests {
             end_source: None,
             external: false,
         };
-        let names = bson::to_document(&row).unwrap();
-        assert_eq!(
-            names.get_str("permissions").unwrap(),
-            "VIEW | INPUT | CLIPBOARD"
-        );
-        let back: RemoteSession = bson::from_slice(&bson::to_vec(&names).unwrap()).unwrap();
+        let mut names = serde_json::to_value(&row).unwrap();
+        assert_eq!(names["permissions"], "VIEW | INPUT | CLIPBOARD");
+        let back: RemoteSession = serde_json::from_value(names.clone()).unwrap();
         assert_eq!(back.permissions, row.permissions);
 
-        let bits = bson::to_raw_document_buf(&row).unwrap();
-        assert_eq!(
-            bits.get("permissions").unwrap().unwrap().element_type(),
-            bson::spec::ElementType::Int32
-        );
-        let back: RemoteSession = bson::from_slice(bits.as_bytes()).unwrap();
+        names["permissions"] = serde_json::json!(row.permissions.bits() as i32);
+        let back: RemoteSession = serde_json::from_value(names).unwrap();
         assert_eq!(back.permissions, row.permissions);
     }
 
@@ -11110,7 +11206,7 @@ mod tests {
                 .get("btn")
                 .is_none()
         );
-        // And through BSON, as Mongo stores them.
+        // And through JSONB, as PostgreSQL stores them.
         let row = TouchPreset {
             id: None,
             tenant_id: ObjectId::new(),
@@ -11118,10 +11214,10 @@ mod tests {
             controls: r.controls.clone(),
             created_by: ObjectId::new(),
             updated_by: ObjectId::new(),
-            created_at: DateTime::now(),
-            updated_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            updated_at: now_ms_truncated(),
         };
-        let stored: TouchPreset = bson::from_document(bson::to_document(&row).unwrap()).unwrap();
+        let stored: TouchPreset = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
         assert_eq!(stored.controls, r.controls);
     }
 
@@ -11403,9 +11499,7 @@ pub struct SshPolicyBody {
 }
 
 impl From<SshPolicy> for SshPolicyBody {
-    /// The stored policy as the dashboard reads it back — hex ids, because
-    /// bson's `ObjectId` serialises to `{"$oid": …}` and no client here parses
-    /// that.
+    /// The stored policy as the dashboard reads it back — hex ids.
     ///
     /// Destructured EXHAUSTIVELY for the same reason [`SshPolicy::split`] is:
     /// this is the shape a dialog re-saves, so a field added to [`SshPolicy`]
@@ -11507,8 +11601,8 @@ mod backbone_policy_tests {
                 cross_border: false,
             }],
         };
-        let encoded = bson::to_bson(&policy).unwrap();
-        assert_eq!(bson::from_bson::<PeerRelayPolicy>(encoded).unwrap(), policy);
+        let encoded = serde_json::to_value(&policy).unwrap();
+        assert_eq!(serde_json::from_value::<PeerRelayPolicy>(encoded).unwrap(), policy);
     }
 
     #[test]
@@ -11520,7 +11614,7 @@ mod backbone_policy_tests {
         for key in ["rdp_available", "rdp_port", "rdp_cert_sha256", "rdp_mesh_reachable"] {
             assert!(reserialized.get(key).is_none(), "{key} must not be emitted");
         }
-        let encoded_bson = bson::doc! {
+        let encoded_stored = serde_json::json!({
             "hw_encoders": [],
             "codecs": ["h264"],
             "has_input_permission": true,
@@ -11531,9 +11625,9 @@ mod backbone_policy_tests {
             "rdp_port": 3389_i32,
             "rdp_cert_sha256": "00:11",
             "rdp_mesh_reachable": true,
-        };
-        let from_bson: AgentCaps = bson::from_document(encoded_bson).unwrap();
-        assert_eq!(from_bson.codecs, vec!["h264".to_string()]);
+        });
+        let from_stored: AgentCaps = serde_json::from_value(encoded_stored).unwrap();
+        assert_eq!(from_stored.codecs, vec!["h264".to_string()]);
 
         let legacy_row = r#"{"kind":"agent","id":"1","name":"n","os":"windows","rdp_available":true,"rdp_port":3389,"rdp_mesh_reachable":true}"#;
         let parsed_row: VisibleDeviceRow = serde_json::from_str(legacy_row).unwrap();
@@ -12013,8 +12107,8 @@ mod fr130_resume_tests {
             watchers: Vec::new(),
             permissions: Permissions::VIEW,
             phase: SessionPhase::Active,
-            created_at: bson::DateTime::now(),
-            started_at: Some(bson::DateTime::now()),
+            created_at: now_ms_truncated(),
+            started_at: Some(now_ms_truncated()),
             ended_at: None,
             end_reason: None,
             recording_url: None,
@@ -12043,69 +12137,70 @@ mod fr130_resume_tests {
     /// wrote before.
     #[test]
     fn a_row_from_before_reads_and_an_unset_row_writes_none_of_the_fields() {
-        let doc = bson::to_document(&row()).unwrap();
+        let doc = serde_json::to_value(&row()).unwrap();
+        let obj = doc.as_object().unwrap();
         for key in FR130_KEYS {
-            assert!(!doc.contains_key(key), "{key} written unset: {doc}");
+            assert!(!obj.contains_key(key), "{key} written unset: {doc}");
         }
-        let back: RemoteSession = bson::from_document(doc).unwrap();
+        let back: RemoteSession = serde_json::from_value(doc).unwrap();
         assert_eq!(back.attach_seq, 0);
         assert!(back.detached_at.is_none() && back.resume_by.is_none());
         assert!(back.stats_at.is_none() && back.end_source.is_none());
     }
 
     /// The fields as a later phase writes them read back, the fencing number
-    /// whichever integer type `$inc` left it in, and an `end_source` this
-    /// build does not know reads as `Unknown` instead of failing the row.
+    /// whichever integer width stored it, and an `end_source` this build does
+    /// not know reads as `Unknown` instead of failing the row.
     #[test]
     fn a_row_with_the_fields_reads_and_an_unknown_end_source_does_not_fail_it() {
-        let at = bson::DateTime::from_millis(1_762_700_000_000);
-        let by = bson::DateTime::from_millis(1_762_700_060_000);
+        let at = from_millis(1_762_700_000_000);
+        let by = from_millis(1_762_700_060_000);
         let mut set = row();
         set.attach_seq = 3;
         set.detached_at = Some(at);
         set.resume_by = Some(by);
         set.stats_at = Some(at);
         set.end_source = Some(EndSource::Sweep);
-        let doc = bson::to_document(&set).unwrap();
-        assert_eq!(doc.get_str("end_source").unwrap(), "sweep");
-        let back: RemoteSession = bson::from_document(doc.clone()).unwrap();
+        let doc = serde_json::to_value(&set).unwrap();
+        assert_eq!(doc["end_source"], "sweep");
+        let back: RemoteSession = serde_json::from_value(doc.clone()).unwrap();
         assert_eq!(back.attach_seq, 3);
         assert_eq!(back.detached_at, Some(at));
         assert_eq!(back.resume_by, Some(by));
         assert_eq!(back.stats_at, Some(at));
         assert_eq!(back.end_source, Some(EndSource::Sweep));
 
-        for seq in [bson::Bson::Int32(7), bson::Bson::Int64(7)] {
+        for seq in [serde_json::json!(7_i32), serde_json::json!(7_i64)] {
             let mut d = doc.clone();
-            d.insert("attach_seq", seq);
-            let back: RemoteSession = bson::from_document(d).unwrap();
+            d["attach_seq"] = seq;
+            let back: RemoteSession = serde_json::from_value(d).unwrap();
             assert_eq!(back.attach_seq, 7);
         }
         let mut d = doc.clone();
-        d.insert("end_source", "registration");
-        let back: RemoteSession = bson::from_document(d).unwrap();
+        d["end_source"] = serde_json::json!("registration");
+        let back: RemoteSession = serde_json::from_value(d).unwrap();
         assert_eq!(back.end_source, Some(EndSource::Registration));
         // P1b-2 — the one-time close of the rows a dead pod left open.
         let mut d = doc.clone();
-        d.insert("end_source", "backfill");
-        let back: RemoteSession = bson::from_document(d).unwrap();
+        d["end_source"] = serde_json::json!("backfill");
+        let back: RemoteSession = serde_json::from_value(d).unwrap();
         assert_eq!(back.end_source, Some(EndSource::Backfill));
         assert_eq!(
-            bson::to_bson(&EndSource::Backfill).unwrap(),
-            bson::Bson::String("backfill".into())
+            serde_json::to_value(EndSource::Backfill).unwrap(),
+            serde_json::json!("backfill")
         );
         // D5 = A — a redial's `replaces` of a detached session.
         let mut d = doc.clone();
-        d.insert("end_source", "redial");
-        let back: RemoteSession = bson::from_document(d).unwrap();
+        d["end_source"] = serde_json::json!("redial");
+        let back: RemoteSession = serde_json::from_value(d).unwrap();
         assert_eq!(back.end_source, Some(EndSource::Redial));
         assert_eq!(
-            bson::to_bson(&EndSource::Redial).unwrap(),
-            bson::Bson::String("redial".into())
+            serde_json::to_value(EndSource::Redial).unwrap(),
+            serde_json::json!("redial")
         );
         let mut d = doc;
-        d.insert("end_source", "a_later_source");
-        let back: RemoteSession = bson::from_document(d).unwrap();
+        d["end_source"] = serde_json::json!("a_later_source");
+        let back: RemoteSession = serde_json::from_value(d).unwrap();
         assert_eq!(back.end_source, Some(EndSource::Unknown));
         assert_eq!(
             serde_json::from_str::<EndSource>(r#""a_later_source""#).unwrap(),
@@ -12113,22 +12208,22 @@ mod fr130_resume_tests {
         );
     }
 
-    fn event(kind: bson::Document) -> bson::Document {
-        bson::doc! {
+    fn event(kind: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
             "_id": ObjectId::new(),
             "session_id": ObjectId::new(),
             "agent_id": ObjectId::new(),
             "tenant_id": ObjectId::new(),
-            "at": bson::DateTime::now(),
+            "at": now_ms_truncated(),
             "event": kind,
-        }
+        })
     }
 
-    /// The two new kinds round-trip through BSON, as the sink writes them and
+    /// The two new kinds round-trip through JSONB, as the sink writes them and
     /// the listing reads them, and through JSON, as the listing answers.
     #[test]
     fn the_detach_and_resume_kinds_round_trip() {
-        let by = bson::DateTime::from_millis(1_762_700_060_000);
+        let by = from_millis(1_762_700_060_000);
         let kinds = [
             AuditKind::SessionDetached {
                 attach_seq: 2,
@@ -12142,11 +12237,11 @@ mod fr130_resume_tests {
                 session_id: ObjectId::new(),
                 agent_id: ObjectId::new(),
                 tenant_id: ObjectId::new(),
-                at: bson::DateTime::now(),
+                at: now_ms_truncated(),
                 event: kind,
             };
-            let doc = bson::to_document(&ev).unwrap();
-            let back: RemoteAuditEvent = bson::from_document(doc.clone()).unwrap();
+            let doc = serde_json::to_value(&ev).unwrap();
+            let back: RemoteAuditEvent = serde_json::from_value(doc.clone()).unwrap();
             match (&ev.event, &back.event) {
                 (
                     AuditKind::SessionDetached {
@@ -12164,8 +12259,8 @@ mod fr130_resume_tests {
                 ) => assert_eq!(a, b),
                 other => panic!("round trip changed the kind: {other:?}"),
             }
-            let raw = bson::to_raw_document_buf(&ev).unwrap();
-            let _: RemoteAuditEvent = bson::from_slice(raw.as_bytes()).unwrap();
+            let raw = serde_json::to_vec(&ev).unwrap();
+            let _: RemoteAuditEvent = serde_json::from_slice(&raw).unwrap();
             let json = serde_json::to_value(&ev.event).unwrap();
             assert!(
                 json["kind"] == "session_detached" || json["kind"] == "session_resumed",
@@ -12180,15 +12275,15 @@ mod fr130_resume_tests {
     #[test]
     fn an_audit_page_holding_an_unknown_kind_still_reads() {
         let page = vec![
-            event(bson::doc! { "kind": "consent_prompted" }),
-            event(bson::doc! { "kind": "session_paused_in_a_later_build", "why": "x", "n": 3 }),
-            event(bson::doc! { "kind": "a_later_unit_kind" }),
-            event(bson::doc! { "kind": "session_resumed", "attach_seq": 1 }),
-            event(bson::doc! { "kind": "session_ended", "reason": "agent_disconnect" }),
+            event(serde_json::json!({ "kind": "consent_prompted" })),
+            event(serde_json::json!({ "kind": "session_paused_in_a_later_build", "why": "x", "n": 3 })),
+            event(serde_json::json!({ "kind": "a_later_unit_kind" })),
+            event(serde_json::json!({ "kind": "session_resumed", "attach_seq": 1 })),
+            event(serde_json::json!({ "kind": "session_ended", "reason": "agent_disconnect" })),
         ];
         let read: Vec<RemoteAuditEvent> = page
             .into_iter()
-            .map(|d| bson::from_document(d).expect("every row of the page reads"))
+            .map(|d| serde_json::from_value(d).expect("every row of the page reads"))
             .collect();
         assert!(matches!(read[0].event, AuditKind::ConsentPrompted));
         assert!(matches!(read[1].event, AuditKind::Unknown));
@@ -12235,14 +12330,14 @@ mod fr130_session_ended_tests {
             ended_at: None,
             end_source: None,
         };
-        let doc = bson::to_document(&today).unwrap();
+        let doc = serde_json::to_value(&today).unwrap();
         assert_eq!(
             doc,
-            bson::doc! { "kind": "session_ended", "reason": "admin_terminated" }
+            serde_json::json!({ "kind": "session_ended", "reason": "admin_terminated" })
         );
-        let older: AuditKind = bson::from_document(bson::doc! {
+        let older: AuditKind = serde_json::from_value(serde_json::json!({
             "kind": "session_ended", "reason": "idle_timeout", "limit": "max_duration",
-        })
+        }))
         .unwrap();
         match older {
             AuditKind::SessionEnded {
@@ -12257,11 +12352,12 @@ mod fr130_session_ended_tests {
     }
 
     /// A fenced, inferred end carries its number, its date and its source
-    /// through BSON (the sink and the listing) and JSON (the listing's
-    /// answer); an older build's reader skips the three fields.
+    /// through JSONB (the sink and the listing) and JSON (the listing's
+    /// answer); an older build's reader skips the three fields, and legacy
+    /// Extended JSON `$date` rows still deserialize leniently.
     #[test]
     fn a_fenced_inferred_end_round_trips_and_an_older_reader_skips_it() {
-        let at = bson::DateTime::from_millis(1_762_700_000_000);
+        let at = from_millis(1_762_700_000_000);
         let ev = AuditKind::SessionEnded {
             reason: EndReason::AgentDisconnect,
             limit: None,
@@ -12269,14 +12365,32 @@ mod fr130_session_ended_tests {
             ended_at: Some(at),
             end_source: Some(EndSource::Registration),
         };
-        let doc = bson::to_document(&ev).unwrap();
-        assert_eq!(doc.get_str("end_source").unwrap(), "registration");
-        assert_eq!(doc.get_datetime("ended_at").unwrap(), &at);
-        match bson::from_document::<AuditKind>(doc.clone()).unwrap() {
+        let doc = serde_json::to_value(&ev).unwrap();
+        assert_eq!(doc["end_source"], "registration");
+        assert_eq!(
+            meshharbor_id::parse_rfc3339_str(doc["ended_at"].as_str().unwrap()).unwrap(),
+            at
+        );
+        match serde_json::from_value::<AuditKind>(doc.clone()).unwrap() {
             AuditKind::SessionEnded {
                 attach_seq: Some(2),
                 ended_at: Some(back),
                 end_source: Some(EndSource::Registration),
+                ..
+            } => assert_eq!(back, at),
+            other => panic!("{other:?}"),
+        }
+        // Legacy migrated `$date` payload also reads cleanly under tagged AuditKind.
+        let legacy = serde_json::json!({
+            "kind": "session_ended",
+            "reason": "agent_disconnect",
+            "attach_seq": 2,
+            "ended_at": { "$date": { "$numberLong": "1762700000000" } },
+            "end_source": "registration",
+        });
+        match serde_json::from_value::<AuditKind>(legacy).unwrap() {
+            AuditKind::SessionEnded {
+                ended_at: Some(back),
                 ..
             } => assert_eq!(back, at),
             other => panic!("{other:?}"),
@@ -12297,11 +12411,50 @@ mod fr130_session_ended_tests {
                 limit: Option<String>,
             },
         }
-        match bson::from_document::<Older>(doc).unwrap() {
+        match serde_json::from_value::<Older>(doc).unwrap() {
             Older::SessionEnded { reason, limit } => {
                 assert_eq!(reason, EndReason::AgentDisconnect);
                 assert_eq!(limit, None);
             }
+        }
+    }
+
+    #[test]
+    fn sql_enum_as_str_matches_serde_snake_case() {
+        for phase in [
+            SessionPhase::Pending,
+            SessionPhase::AwaitingConsent,
+            SessionPhase::Negotiating,
+            SessionPhase::Active,
+            SessionPhase::Closed,
+        ] {
+            assert_eq!(serde_json::to_value(phase).unwrap(), phase.as_str());
+        }
+        for reason in [
+            EndReason::ControllerHangup,
+            EndReason::AgentHangup,
+            EndReason::UserDenied,
+            EndReason::ConsentTimeout,
+            EndReason::NoPromptSurface,
+            EndReason::AgentDisconnect,
+            EndReason::AdminTerminated,
+            EndReason::IdleTimeout,
+            EndReason::Error,
+            EndReason::HostDisconnect,
+            EndReason::TwoFactorRequired,
+            EndReason::TwoFactorInvalid,
+            EndReason::TwoFactorLocked,
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
+        }
+        for source in [
+            EndSource::Registration,
+            EndSource::Sweep,
+            EndSource::Backfill,
+            EndSource::Redial,
+            EndSource::Unknown,
+        ] {
+            assert_eq!(serde_json::to_value(source).unwrap(), source.as_str());
         }
     }
 

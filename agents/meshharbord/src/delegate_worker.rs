@@ -89,10 +89,33 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-/// FR-43 P3 — how often the worker compares its live sessions with what it
-/// last told the daemon. The registry has no change signal; a lock and a short
-/// list once a second is nothing, and a banner a second late is still right.
+/// Active-only fallback cadence while at least one delegated session is live,
+/// so mid-session metadata transitions (`recording`, `asking`) still propagate
+/// even when triggered outside `signaling.rs`. When idle (zero live sessions),
+/// the worker relies solely on [`notify_sessions_changed`] (zero wakeups).
 const SESSIONS_POLL: Duration = Duration::from_secs(1);
+
+fn sessions_rev_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::watch::channel(0u64).0)
+}
+
+/// Notify any attached delegation worker that the live RC session list may have
+/// changed so it pushes a `WorkerSessions` frame immediately without idle polling.
+pub fn notify_sessions_changed() {
+    sessions_rev_tx().send_modify(|rev| *rev = rev.wrapping_add(1));
+}
+
+fn subscribe_sessions_rev() -> tokio::sync::watch::Receiver<u64> {
+    sessions_rev_tx().subscribe()
+}
+
+async fn sessions_rev_changed(rx: &mut tokio::sync::watch::Receiver<u64>) {
+    if rx.changed().await.is_ok() {
+        return;
+    }
+    std::future::pending::<()>().await
+}
 
 /// What this worker tells the daemon it can do: the capture grants it holds
 /// (FR-43 P2c) and, FR-85 P1e-mac, its `record` caps — the DEVICE's row
@@ -194,6 +217,9 @@ pub async fn run(
     let mut last_error: Option<String> = None;
     let mut consecutive_refusals: u32 = 0;
     loop {
+        if *shutdown.borrow() {
+            return;
+        }
         let mut lane = OrdersLane::new(&orders_tx);
         let attach = attach_once(
             &secret,
@@ -209,6 +235,12 @@ pub async fn run(
             Ok(()) => "closed".to_string(),
             Err(e) => e.to_string(),
         });
+        // `attach_once` may have consumed the `shutdown` watch notification
+        // before returning; check the current value here so we never log a
+        // spurious disconnect or enter a reconnect sleep after shutdown.
+        if *shutdown.borrow() {
+            return;
+        }
         match attach {
             Ok(()) => {
                 tracing::info!("delegation: channel closed by the daemon");
@@ -308,6 +340,9 @@ async fn attach_once(
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     sessions: &crate::rc_sessions::RcSessionRegistry,
 ) -> std::io::Result<()> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     // Dial the daemon's DEDICATED delegation socket, not the LocalAPI control
     // socket. The control socket is `0600 root` in a `0700 root` directory —
     // an unprivileged worker cannot open it, and it should not be able to: it
@@ -402,16 +437,34 @@ async fn attach_once(
         .await?;
     }
 
-    // FR-43 P3 — what the daemon last heard about our sessions. `None` on a
-    // fresh attach, so the first tick tells a (possibly restarted) daemon the
-    // current list, empty or not.
+    // FR-43 P3 — what the daemon last heard about our sessions. Subscribed
+    // BEFORE the initial snapshot so changes during attach are never lost,
+    // and pushed immediately so a restarted daemon sees the current list
+    // without an idle 1 s polling loop.
+    let mut sessions_rev = subscribe_sessions_rev();
     let mut sessions_told: Option<Vec<tunnel_core::localapi::RcSessionInfo>> = None;
-    let mut sessions_tick = tokio::time::interval(SESSIONS_POLL);
-    sessions_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    if let Some(frame) = sessions_update(sessions.list(), &mut sessions_told) {
+        write_frame(&mut wr, &frame).await?;
+    }
 
     loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let has_active_sessions = sessions_told.as_ref().is_some_and(|s| !s.is_empty());
         tokio::select! {
-            _ = sessions_tick.tick() => {
+            () = sessions_rev_changed(&mut sessions_rev) => {
+                if let Some(frame) = sessions_update(sessions.list(), &mut sessions_told) {
+                    write_frame(&mut wr, &frame).await?;
+                }
+            }
+            () = async {
+                if has_active_sessions {
+                    tokio::time::sleep(SESSIONS_POLL).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 if let Some(frame) = sessions_update(sessions.list(), &mut sessions_told) {
                     write_frame(&mut wr, &frame).await?;
                 }
@@ -511,13 +564,14 @@ async fn attach_once(
                         // app that reached the daemon. Our registry ends it the
                         // way our own banner would; the next list drops it.
                         Ok(WorkerLane::Here(DelegateFrame::Disconnect { session_id })) => {
-                            let ended = bson::oid::ObjectId::parse_str(&session_id)
+                            let ended = meshharbor_id::ObjectId::parse_str(&session_id)
                                 .is_ok_and(|oid| sessions.disconnect(&oid));
                             tracing::info!(
                                 %session_id,
                                 ended,
                                 "delegation: the daemon relayed the person's Disconnect"
                             );
+                            notify_sessions_changed();
                         }
                         Ok(WorkerLane::Here(
                             DelegateFrame::FromWorker { .. }

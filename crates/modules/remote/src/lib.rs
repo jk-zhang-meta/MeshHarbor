@@ -34,10 +34,11 @@ use meshharbor_config::Settings;
 use meshharbor_core::{
     AgentSocketHooks, Capabilities, Core, Module, TenantCtx, rate_limit::RateLimiter,
 };
-use meshharbor_db::indexes::{IndexSet, index, index_ttl, index_unique};
+use meshharbor_db::indexes::{IndexSet, RetentionRule, btree_index, unique_index};
+use meshharbor_id::ObjectId;
 use meshharbor_mod_fleet::FleetState;
 use meshharbor_remote_control::models::{
-    SessionFeedback, SessionFeedbackRequest, TouchPreset, TouchPresetRequest,
+    RemoteSession, SessionFeedback, SessionFeedbackRequest, TouchPreset, TouchPresetRequest,
 };
 use meshharbor_services::dao::{
     privacy_activity::PrivacyActivityDao, recording_activity::RecordingActivityDao,
@@ -100,7 +101,7 @@ pub struct RemoteState {
     /// FR-101 P4a — the per-(caller, device) ceiling on session requests,
     /// checked after the authz gate (`controller::SESSION_REQUESTS_PER_MINUTE`).
     pub session_request_limiter: Arc<RateLimiter>,
-    pub(crate) shared_scopes: Arc<dashmap::DashMap<bson::oid::ObjectId, device_share::ShareScope>>,
+    pub(crate) shared_scopes: Arc<dashmap::DashMap<ObjectId, device_share::ShareScope>>,
     pub(crate) shared_lease_limiter: Arc<RateLimiter>,
     /// PR-2 relay — owner-side proxy controllers for cross-pod rc sessions,
     /// keyed by the ORIGIN connection id. See [`relay`].
@@ -284,59 +285,64 @@ impl Module for RemoteState {
             .with_state(self.clone())
     }
 
-    /// The collections this module owns. The first two are the specs the db
-    /// crate's plan held before P6, unchanged — `remote_sessions` has two
-    /// sets there (the session indexes, then the Wave-3 per-tenant usage
-    /// read), in that order. `recording_activity` is FR-85 P3's,
-    /// `transfer_activity` FR-101 P3's, `privacy_activity` FR-99 P1d's,
-    /// `session_feedback` FR-102 P9b's, `touch_presets` FR-111 P4a's.
+    /// The tables this module owns, matching `crates/db/migrations/0001_initial.sql`
+    /// and `crates/db/src/retention.rs`: `remote_sessions`, `remote_audit`,
+    /// `recording_activity` (FR-85 P3), `session_feedback` (FR-102 P9b),
+    /// `transfer_activity` (FR-101 P3), `privacy_activity` (FR-99 P1d), and
+    /// `touch_presets` (FR-111 P4a).
     fn indexes(&self) -> Vec<IndexSet> {
         vec![
             IndexSet {
                 collection: "remote_sessions",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "agent_id": 1, "created_at": -1 }),
-                    index(bson::doc! { "controller_user_id": 1, "created_at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "phase": 1 }),
-                    // 25-month retention from `created_at` — the privacy
-                    // policy's §7 (see `RemoteSession::TTL_SECONDS`).
-                    index_ttl(
-                        bson::doc! { "created_at": 1 },
-                        meshharbor_remote_control::models::RemoteSession::TTL_SECONDS,
+                    btree_index(
+                        "idx_remote_sessions_agent_created",
+                        &["agent_id", "created_at DESC"],
                     ),
+                    btree_index(
+                        "idx_remote_sessions_controller_created",
+                        &["controller_user_id", "created_at DESC"],
+                    ),
+                    btree_index("idx_remote_sessions_tenant_phase", &["tenant_id", "phase"]),
+                    // Wave 3 — per-user usage reads scan sessions by (tenant, time).
+                    btree_index(
+                        "idx_remote_sessions_tenant_created",
+                        &["tenant_id", "created_at DESC"],
+                    ),
+                    // FR-130 P1b-2 — the registration read (a device's live rows, oldest first)
+                    // and the sweep / dead-row close (every live row by age).
+                    btree_index(
+                        "idx_remote_sessions_agent_phase_created",
+                        &["agent_id", "phase", "created_at ASC"],
+                    ),
+                    btree_index(
+                        "idx_remote_sessions_phase_created",
+                        &["phase", "created_at ASC"],
+                    ),
+                    btree_index("idx_remote_sessions_created_at", &["created_at"]),
                 ],
+                // 25-month retention from `created_at` — privacy policy §7.
+                retention: Some(RetentionRule {
+                    table: "remote_sessions",
+                    timestamp_column: "created_at",
+                    ttl_secs: RemoteSession::TTL_SECONDS,
+                }),
             },
             // Remote-control audit log — 90-day retention.
             IndexSet {
                 collection: "remote_audit",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "session_id": 1, "at": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index("idx_remote_audit_session_at", &["session_id", "at ASC"]),
+                    btree_index("idx_remote_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_remote_audit_at", &["at"]),
                 ],
-            },
-            // Wave 3 — per-user usage reads scan sessions by (tenant, time).
-            IndexSet {
-                collection: "remote_sessions",
-                pre_ops: Vec::new(),
-                indexes: vec![index(bson::doc! { "tenant_id": 1, "created_at": -1 })],
-            },
-            // FR-130 P1b-2 (P1b-1's review, L3) — the registration read: a
-            // device's live rows, oldest first, at each registration of a device
-            // announced a window. Without it the read walked the device's whole
-            // history, for every device of a roll. Part two — every live row
-            // by age, for the sweep and the dead-row close: only live sessions
-            // and the rows a dead pod left are Active, so the phase bounds the
-            // read.
-            IndexSet {
-                collection: "remote_sessions",
-                pre_ops: Vec::new(),
-                indexes: vec![
-                    index(bson::doc! { "agent_id": 1, "phase": 1, "created_at": 1 }),
-                    index(bson::doc! { "phase": 1, "created_at": 1 }),
-                ],
+                retention: Some(RetentionRule {
+                    table: "remote_audit",
+                    timestamp_column: "at",
+                    ttl_secs: 90 * 24 * 60 * 60,
+                }),
             },
             // FR-85 P3 — remote-recording activity the devices report (a
             // claim, beside `remote_audit`'s decision) — 90-day retention,
@@ -345,10 +351,21 @@ impl Module for RemoteState {
                 collection: "recording_activity",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "session_id": 1, "at": 1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index(
+                        "idx_recording_activity_tenant_agent_at",
+                        &["tenant_id", "agent_id", "at DESC"],
+                    ),
+                    btree_index(
+                        "idx_recording_activity_session_at",
+                        &["session_id", "at ASC"],
+                    ),
+                    btree_index("idx_recording_activity_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "recording_activity",
+                    timestamp_column: "at",
+                    ttl_secs: 90 * 24 * 60 * 60,
+                }),
             },
             // FR-102 P9b — one rating per session PER PERSON: a rating is one
             // person's experience (the controller and a watcher of the same
@@ -360,11 +377,19 @@ impl Module for RemoteState {
                 collection: "session_feedback",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "session_id": 1, "user_id": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "ts": -1 }),
-                    index(bson::doc! { "user_id": 1 }),
-                    index_ttl(bson::doc! { "ts": 1 }, SessionFeedback::TTL_SECONDS),
+                    unique_index(
+                        "uq_session_feedback_session_user",
+                        &["session_id", "user_id"],
+                    ),
+                    btree_index("idx_session_feedback_tenant_ts", &["tenant_id", "ts DESC"]),
+                    btree_index("idx_session_feedback_user_id", &["user_id"]),
+                    btree_index("idx_session_feedback_ts", &["ts"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "session_feedback",
+                    timestamp_column: "ts",
+                    ttl_secs: SessionFeedback::TTL_SECONDS,
+                }),
             },
             // FR-101 P3 — clipboard and file traffic the devices report (a
             // claim, like `recording_activity`) — 90-day retention, like the
@@ -373,10 +398,21 @@ impl Module for RemoteState {
                 collection: "transfer_activity",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "session_id": 1, "at": 1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index(
+                        "idx_transfer_activity_tenant_agent_at",
+                        &["tenant_id", "agent_id", "at DESC"],
+                    ),
+                    btree_index(
+                        "idx_transfer_activity_session_at",
+                        &["session_id", "at ASC"],
+                    ),
+                    btree_index("idx_transfer_activity_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "transfer_activity",
+                    timestamp_column: "at",
+                    ttl_secs: 90 * 24 * 60 * 60,
+                }),
             },
             // FR-99 P1d — privacy mode as the devices report it (a claim, like
             // `recording_activity`) — 90-day retention, like the audit it is
@@ -385,10 +421,18 @@ impl Module for RemoteState {
                 collection: "privacy_activity",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "session_id": 1, "at": 1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index(
+                        "idx_privacy_activity_tenant_agent_at",
+                        &["tenant_id", "agent_id", "at DESC"],
+                    ),
+                    btree_index("idx_privacy_activity_session_at", &["session_id", "at ASC"]),
+                    btree_index("idx_privacy_activity_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "privacy_activity",
+                    timestamp_column: "at",
+                    ttl_secs: 90 * 24 * 60 * 60,
+                }),
             },
             // FR-111 P4a — the org's on-screen control presets: a name is
             // unique per org (the index arbitrates two admins saving one name
@@ -397,7 +441,11 @@ impl Module for RemoteState {
             IndexSet {
                 collection: TouchPreset::COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index_unique(bson::doc! { "tenant_id": 1, "name": 1 })],
+                indexes: vec![unique_index(
+                    "uq_touch_presets_tenant_name",
+                    &["tenant_id", "name"],
+                )],
+                retention: None,
             },
         ]
     }

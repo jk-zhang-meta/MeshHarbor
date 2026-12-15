@@ -1,21 +1,100 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, Document, doc, oid::ObjectId};
-use meshharbor_db::models::{
-    Plan, RcFeaturePolicy, Role, Tenant, TenantMember, TenantSettings, role,
+use meshharbor_db::{
+    Database,
+    models::{
+        BillingInfo, IntegrationSettings, NotificationLevel, Plan, RcFeaturePolicy, Role, Tenant,
+        TenantMember, TenantSettings, role,
+    },
+    sqlx::{self, Row, postgres::PgRow},
 };
-use mongodb::{Database, options::ReturnDocument};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 
-use super::base::{BaseDao, DaoError, DaoResult};
+use super::base::{DaoError, DaoResult, PgDaoHelpers, map_pg_err};
+use super::role::{ROLE_COLUMNS, row_to_role};
 
+const TENANT_COLUMNS: &str = "id, name, slug, description, icon, owner_id, security_rev, plan, \
+    features, settings, billing, integrations, is_archived, created_at, updated_at, deleted_at";
+
+const TENANT_COLUMNS_QUALIFIED: &str = "t.id, t.name, t.slug, t.description, t.icon, t.owner_id, \
+    t.security_rev, t.plan, t.features, t.settings, t.billing, t.integrations, t.is_archived, \
+    t.created_at, t.updated_at, t.deleted_at";
+
+const MEMBER_COLUMNS: &str = "id, tenant_id, user_id, security_rev, nickname, role_ids, \
+    joined_at, is_pending, is_muted, notification_override, invited_by, last_seen_at, \
+    created_at, updated_at";
+
+const SECURITY_REV_BUMP_EXPR: &str = "CASE \
+    WHEN security_rev IS NULL THEN 1 \
+    WHEN security_rev <= 0 OR security_rev >= 9223372036854775807 THEN security_rev \
+    ELSE security_rev + 1 \
+END";
+
+fn row_to_tenant(row: &PgRow) -> DaoResult<Tenant> {
+    let raw_plan: String = row.try_get("plan").map_err(map_pg_err)?;
+    let plan: Plan = serde_json::from_value(serde_json::Value::String(raw_plan))?;
+    let features_val: serde_json::Value = row.try_get("features").map_err(map_pg_err)?;
+    let settings_val: serde_json::Value = row.try_get("settings").map_err(map_pg_err)?;
+    let billing_val: serde_json::Value = row.try_get("billing").map_err(map_pg_err)?;
+    let billing: Option<BillingInfo> = match billing_val {
+        serde_json::Value::Null => None,
+        serde_json::Value::Object(ref map) if map.is_empty() => None,
+        other => Some(PgDaoHelpers::from_jsonb(other)?),
+    };
+    let integrations_val: Option<serde_json::Value> =
+        row.try_get("integrations").map_err(map_pg_err)?;
+    let integrations: Option<IntegrationSettings> =
+        PgDaoHelpers::from_opt_jsonb(integrations_val)?;
+
+    Ok(Tenant {
+        id: Some(row.try_get("id").map_err(map_pg_err)?),
+        name: row.try_get("name").map_err(map_pg_err)?,
+        slug: row.try_get("slug").map_err(map_pg_err)?,
+        description: row.try_get("description").map_err(map_pg_err)?,
+        icon: row.try_get("icon").map_err(map_pg_err)?,
+        owner_id: row.try_get("owner_id").map_err(map_pg_err)?,
+        security_rev: row.try_get("security_rev").map_err(map_pg_err)?,
+        plan,
+        features: PgDaoHelpers::from_jsonb(features_val)?,
+        settings: PgDaoHelpers::from_jsonb(settings_val)?,
+        billing,
+        integrations,
+        is_archived: row.try_get("is_archived").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+        deleted_at: row.try_get("deleted_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_member(row: &PgRow) -> DaoResult<TenantMember> {
+    let raw_override: Option<String> = row.try_get("notification_override").map_err(map_pg_err)?;
+    let notification_override: Option<NotificationLevel> = raw_override
+        .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+        .transpose()?;
+
+    Ok(TenantMember {
+        id: Some(row.try_get("id").map_err(map_pg_err)?),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        security_rev: row.try_get("security_rev").map_err(map_pg_err)?,
+        nickname: row.try_get("nickname").map_err(map_pg_err)?,
+        role_ids: row.try_get("role_ids").map_err(map_pg_err)?,
+        joined_at: row.try_get("joined_at").map_err(map_pg_err)?,
+        is_pending: row.try_get("is_pending").map_err(map_pg_err)?,
+        is_muted: row.try_get("is_muted").map_err(map_pg_err)?,
+        notification_override,
+        invited_by: row.try_get("invited_by").map_err(map_pg_err)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+/// Exclusive writer boundary for the `tenants` table (preserving `tenant_writer_boundary`
+/// discipline), plus tenant membership, managed-role seeding, and startup role reconciliation.
+#[derive(Clone)]
 pub struct TenantDao {
-    pub base: BaseDao<Tenant>,
-    pub members: BaseDao<TenantMember>,
-    pub roles: BaseDao<Role>,
-    /// The durable record of what [`TenantDao::reconcile_managed_roles`]
-    /// granted. Held here rather than reached for through a `Database` handle
-    /// because `BaseDao` deliberately owns only its collection.
-    pub reconcile_audit: BaseDao<role::RoleReconcileEvent>,
+    db: Database,
 }
 
 /// One `(role name, stored mask)` group [`TenantDao::reconcile_managed_roles`]
@@ -45,212 +124,258 @@ impl RoleReconcileGroup {
 
 impl TenantDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, Tenant::COLLECTION),
-            members: BaseDao::new(db, TenantMember::COLLECTION),
-            roles: BaseDao::new(db, Role::COLLECTION),
-            reconcile_audit: BaseDao::new(db, role::RoleReconcileEvent::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
-    fn valid_security_revision_expr() -> Document {
-        doc! {"$and": [
-            {"$eq": [{"$type": "$security_rev"}, "long"]},
-            {"$gt": ["$security_rev", 0_i64]},
-            {"$lt": ["$security_rev", i64::MAX]},
-        ]}
-    }
-
-    /// Normal/missing revisions increment with the policy write. Invalid
-    /// revisions stay untouched and deny native authority, but must not stop
-    /// the existing administrative setters. Both paths predicate on CURRENT
-    /// stored state; a concurrent repair must retry the incrementing path.
-    async fn update_security(&self, tenant_id: ObjectId, set: Document) -> DaoResult<Tenant> {
-        self.update_security_with_unset(tenant_id, set, Document::new())
+    pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<Tenant> {
+        let sql = format!("SELECT {TENANT_COLUMNS} FROM tenants WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
-    async fn update_security_with_unset(
+    pub async fn find_by_ids(&self, ids: &[ObjectId]) -> DaoResult<Vec<Tenant>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!("SELECT {TENANT_COLUMNS} FROM tenants WHERE id = ANY($1)");
+        let rows = sqlx::query(&sql)
+            .bind(ids)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_tenant).collect()
+    }
+
+    /// Atomically patch a single boolean key inside `tenants.settings` JSONB and
+    /// bump `security_rev` (initializing NULL -> 1, leaving invalid/exhausted
+    /// sentinels untouched so management remains operational while native
+    /// authority stays denied).
+    async fn update_security_setting_bool(
         &self,
         tenant_id: ObjectId,
-        mut set: Document,
-        unset: Document,
+        key: &'static str,
+        value: bool,
     ) -> DaoResult<Tenant> {
-        set.insert("updated_at", DateTime::now());
-        let collection = self.base.collection();
-        let valid = Self::valid_security_revision_expr();
-        let mut incrementing = doc! {"$set": set.clone(), "$inc": {"security_rev": 1_i64}};
-        let mut invalid = doc! {"$set": set};
-        if !unset.is_empty() {
-            incrementing.insert("$unset", unset.clone());
-            invalid.insert("$unset", unset);
-        }
-        for _ in 0..3 {
-            if let Some(tenant) = collection
-                .find_one_and_update(
-                    doc! {"_id": tenant_id, "$or": [
-                        {"security_rev": {"$exists": false}},
-                        {"$expr": valid.clone()},
-                    ]},
-                    incrementing.clone(),
-                )
-                .return_document(ReturnDocument::After)
-                .await?
-            {
-                return Ok(tenant);
-            }
-            if let Some(tenant) = collection
-                .find_one_and_update(
-                    doc! {"_id": tenant_id, "security_rev": {"$exists": true},
-                    "$expr": {"$not": [valid.clone()]}},
-                    invalid.clone(),
-                )
-                .return_document(ReturnDocument::After)
-                .await?
-            {
-                return Ok(tenant);
-            }
-            // Distinguish deletion from a value changing between the two CASes.
-            if collection
-                .find_one(doc! {"_id": tenant_id})
-                .await?
-                .is_none()
-            {
-                return Err(DaoError::NotFound);
-            }
-        }
-        Err(DaoError::Validation(
-            "Tenant security revision changed; retry".into(),
-        ))
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE tenants \
+             SET settings = jsonb_set(\
+                     COALESCE(settings, '{{}}'::jsonb), \
+                     ARRAY[$1::text], \
+                     to_jsonb($2::boolean), \
+                     true\
+                 ), \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $3 \
+             WHERE id = $4 \
+             RETURNING {TENANT_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(key)
+            .bind(value)
+            .bind(now)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
     /// Phase 2 MagicDNS — set the tenant's overlay DNS domain + upstream
-    /// nameservers (`None` domain disables MagicDNS). Returns the updated tenant.
+    /// nameservers (`None` domain disables MagicDNS). Patches only those two
+    /// keys in `settings` JSONB and intentionally does not bump `security_rev`.
     pub async fn set_magic_dns(
         &self,
         tenant_id: ObjectId,
         domain: Option<String>,
         nameservers: Vec<String>,
     ) -> DaoResult<Tenant> {
-        self.base
-            .update_by_id(
-                tenant_id,
-                doc! { "$set": {
-                    "settings.magic_dns_domain": domain,
-                    "settings.magic_dns_nameservers": nameservers,
-                    "updated_at": DateTime::now(),
-                } },
-            )
-            .await?;
-        self.base.find_by_id(tenant_id).await
+        let now = now_ms_truncated();
+        let patch = serde_json::json!({
+            "magic_dns_domain": domain,
+            "magic_dns_nameservers": nameservers,
+        });
+        let sql = format!(
+            "UPDATE tenants \
+             SET settings = COALESCE(settings, '{{}}'::jsonb) || $1::jsonb, \
+                 updated_at = $2 \
+             WHERE id = $3 \
+             RETURNING {TENANT_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(patch)
+            .bind(now)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
     /// Archive (or restore) an organization.
-    ///
-    /// `is_archived` has existed on the model since the beginning and was
-    /// never read by anything, so "retire an organization" had no meaning
-    /// and a throwaway org was permanent (docs/multi-org.md §12). It means
-    /// this now: **an archived org stops acting and keeps everything it
-    /// knows.** No enrollment, no new remote-control session, no devices in
-    /// its mesh, hidden from the switcher — and every room, message, file,
-    /// member and audit row still there, so restoring it is one call.
-    ///
-    /// Deliberately NOT a delete. An org's data is entangled with people who
-    /// belong to other orgs, and there is no undo for erasure; if true
-    /// erasure is ever needed it belongs in a separate, explicitly
-    /// destructive job layered on top of this.
     pub async fn set_archived(&self, tenant_id: ObjectId, archived: bool) -> DaoResult<Tenant> {
-        self.update_security(tenant_id, doc! {"is_archived": archived})
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE tenants \
+             SET is_archived = $1, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $2 \
+             WHERE id = $3 \
+             RETURNING {TENANT_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(archived)
+            .bind(now)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
-    /// Fleet RPC gate 1 — the org-wide kill-switch. Off by default on every
-    /// row; turning it on still leaves each device closed until its own
-    /// `ExecPolicy` is enabled.
+    /// Fleet RPC gate 1 — the org-wide kill-switch.
     pub async fn set_remote_exec_enabled(
         &self,
         tenant_id: ObjectId,
         enabled: bool,
     ) -> DaoResult<Tenant> {
-        self.update_security(tenant_id, doc! {"settings.remote_exec_enabled": enabled})
+        self.update_security_setting_bool(tenant_id, "remote_exec_enabled", enabled)
             .await
     }
 
-    /// FR-94 — refuse Windows commands that could not run as SYSTEM, rather
-    /// than run them as the signed-in user. A separate field written only
-    /// when the caller says something about it (see the route), so a body
-    /// that names only the kill-switch leaves this alone.
+    /// FR-94 — refuse Windows commands that could not run as SYSTEM.
     pub async fn set_exec_require_system(
         &self,
         tenant_id: ObjectId,
         required: bool,
     ) -> DaoResult<Tenant> {
-        self.update_security(tenant_id, doc! {"settings.exec_require_system": required})
+        self.update_security_setting_bool(tenant_id, "exec_require_system", required)
             .await
     }
 
-    /// FR-92 — the org's keep-busy settings: the DENY (`false` = allowed, the
-    /// default) and, since P8, the default pattern. Each field is written only when
-    /// the caller SAID something about it: `None` leaves the stored value
-    /// alone, so the pre-P8 body `{keep_busy_denied}` still changes nothing
-    /// else. For the default pattern, `Some(None)` clears it back to the
-    /// product default. The pattern is validated by the route, not here.
+    /// FR-92 — the org's keep-busy settings: the DENY (`false` = allowed) and
+    /// default pattern. Each field is written only when `Some(...)`: `None`
+    /// leaves the stored value alone; `Some(None)` writes explicit JSON `null`
+    /// to clear back to the product default. Intentionally does NOT bump
+    /// `security_rev`.
     pub async fn set_keep_busy_settings(
         &self,
         tenant_id: ObjectId,
         denied: Option<bool>,
         default_pattern: Option<Option<String>>,
     ) -> DaoResult<Tenant> {
-        let mut set = doc! { "updated_at": DateTime::now() };
-        if let Some(denied) = denied {
-            set.insert("settings.keep_busy_denied", denied);
+        let now = now_ms_truncated();
+        let mut patch = serde_json::Map::new();
+        if let Some(d) = denied {
+            patch.insert("keep_busy_denied".to_string(), serde_json::Value::Bool(d));
         }
         if let Some(pattern) = default_pattern {
-            // A stored `null` deserialises to `None` like an absent field,
-            // so clearing writes null rather than needing a second operator.
-            set.insert("settings.keep_busy_default_pattern", pattern);
+            patch.insert(
+                "keep_busy_default_pattern".to_string(),
+                match pattern {
+                    Some(p) => serde_json::Value::String(p),
+                    None => serde_json::Value::Null,
+                },
+            );
         }
-        self.base
-            .update_by_id(tenant_id, doc! { "$set": set })
-            .await?;
-        self.base.find_by_id(tenant_id).await
+        let sql = format!(
+            "UPDATE tenants \
+             SET settings = COALESCE(settings, '{{}}'::jsonb) || $1::jsonb, \
+                 updated_at = $2 \
+             WHERE id = $3 \
+             RETURNING {TENANT_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(serde_json::Value::Object(patch))
+            .bind(now)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
-    /// FR-101 P4b — set or clear the org's session limits: the maximum length
-    /// and (P4b-2) the idle limit. For each, the outer `None` leaves it as it
-    /// is, `Some(None)` removes the field (no limit) rather than storing a
-    /// `null` an older build would also have to read, and `Some(Some(secs))`
-    /// sets it. Each is its own dotted path, so two admins changing different
-    /// limits cannot lose each other's change. The route validates the range.
+    /// FR-101 P4b — set or clear the org's remote-desktop session limits with
+    /// strict 3-state partial JSONB semantics:
+    /// - `None`: keep existing key untouched
+    /// - `Some(None)`: remove key via `#-` (never writing `null`)
+    /// - `Some(Some(secs))`: set key via nested `jsonb_set(COALESCE(settings->'rc_limits', '{}'::jsonb), ...)`
+    /// Bumps `security_rev` atomically in the same `UPDATE`.
     pub async fn set_rc_session_limits(
         &self,
         tenant_id: ObjectId,
         max_secs: Option<Option<u32>>,
         idle_secs: Option<Option<u32>>,
     ) -> DaoResult<Tenant> {
-        let mut set = doc! { "updated_at": DateTime::now() };
-        let mut unset = Document::new();
-        for (path, value) in [
-            ("settings.rc_limits.max_secs", max_secs),
-            ("settings.rc_limits.idle_secs", idle_secs),
-        ] {
-            match value {
-                Some(Some(secs)) => {
-                    set.insert(path, i64::from(secs));
-                }
-                Some(None) => {
-                    unset.insert(path, "");
-                }
-                None => {}
+        let now = now_ms_truncated();
+        let mut bound_secs: Vec<i64> = Vec::new();
+        let has_set = matches!(max_secs, Some(Some(_))) || matches!(idle_secs, Some(Some(_)));
+
+        let settings_expr = if !has_set {
+            let mut expr = "COALESCE(settings, '{}'::jsonb)".to_string();
+            if matches!(max_secs, Some(None)) {
+                expr.push_str(" #- '{rc_limits,max_secs}'");
             }
+            if matches!(idle_secs, Some(None)) {
+                expr.push_str(" #- '{rc_limits,idle_secs}'");
+            }
+            expr
+        } else {
+            let mut rc_expr = "COALESCE(\
+                CASE WHEN jsonb_typeof(settings->'rc_limits') = 'object' \
+                     THEN settings->'rc_limits' END, \
+                '{}'::jsonb\
+            )"
+            .to_string();
+            for (key, value) in [("max_secs", max_secs), ("idle_secs", idle_secs)] {
+                match value {
+                    Some(Some(secs)) => {
+                        bound_secs.push(i64::from(secs));
+                        let param_idx = 2 + bound_secs.len();
+                        rc_expr = format!(
+                            "jsonb_set({rc_expr}, '{{{key}}}', to_jsonb(${param_idx}::bigint), true)"
+                        );
+                    }
+                    Some(None) => {
+                        rc_expr = format!("({rc_expr}) #- '{{{key}}}'");
+                    }
+                    None => {}
+                }
+            }
+            format!("jsonb_set(COALESCE(settings, '{{}}'::jsonb), '{{rc_limits}}', {rc_expr}, true)")
+        };
+
+        let sql = format!(
+            "UPDATE tenants \
+             SET settings = {settings_expr}, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $1 \
+             WHERE id = $2 \
+             RETURNING {TENANT_COLUMNS}"
+        );
+        let mut q = sqlx::query(&sql).bind(now).bind(tenant_id);
+        for secs in bound_secs {
+            q = q.bind(secs);
         }
-        self.update_security_with_unset(tenant_id, set, unset).await
+        let row = q
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
-    /// FR-101 P2 — set features of the org's remote-desktop session policy.
-    /// Only the `Some` ones are written, each as its own dotted `$set`, so two
-    /// admins changing different features cannot lose each other's change,
-    /// and a feature nobody named keeps its value. The route validates.
+    /// FR-101 P2 — patch individual `settings.rc_session` feature keys inside
+    /// SQL without clobbering concurrent fields, bumping `security_rev`.
     pub async fn set_rc_session_policy(
         &self,
         tenant_id: ObjectId,
@@ -258,35 +383,58 @@ impl TenantDao {
         files: Option<RcFeaturePolicy>,
         audio: Option<RcFeaturePolicy>,
     ) -> DaoResult<Tenant> {
-        let mut set = doc! { "updated_at": DateTime::now() };
+        let now = now_ms_truncated();
+        let mut patch = serde_json::Map::new();
         for (field, value) in [("clipboard", clipboard), ("files", files), ("audio", audio)] {
             if let Some(v) = value {
-                set.insert(format!("settings.rc_session.{field}"), bson::to_bson(&v)?);
+                patch.insert(field.to_string(), serde_json::to_value(v)?);
             }
         }
-        self.update_security(tenant_id, set).await
+        let sql = format!(
+            "UPDATE tenants \
+             SET settings = jsonb_set(\
+                     COALESCE(settings, '{{}}'::jsonb), \
+                     '{{rc_session}}', \
+                     COALESCE(\
+                         CASE WHEN jsonb_typeof(settings->'rc_session') = 'object' \
+                              THEN settings->'rc_session' END, \
+                         '{{}}'::jsonb\
+                     ) || $1::jsonb, \
+                     true\
+                 ), \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $2 \
+             WHERE id = $3 \
+             RETURNING {TENANT_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(serde_json::Value::Object(patch))
+            .bind(now)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
-    /// MeshHarbor SSH's org kill-switch (gate 1). A separate switch from
-    /// [`Self::set_remote_exec_enabled`] because they are separate grants.
+    /// MeshHarbor SSH's org kill-switch (gate 1).
     pub async fn set_remote_ssh_enabled(
         &self,
         tenant_id: ObjectId,
         enabled: bool,
     ) -> DaoResult<Tenant> {
-        self.update_security(tenant_id, doc! {"settings.remote_ssh_enabled": enabled})
+        self.update_security_setting_bool(tenant_id, "remote_ssh_enabled", enabled)
             .await
     }
 
-    /// FR-51 — the ephemeral-key org switch (gate 1 of the key path). Checked
-    /// on every key USE as well as at mint, so flipping it off is an org-wide
-    /// revocation of all outstanding keys, immediately, burning nothing.
+    /// FR-51 — the ephemeral-key org switch (gate 1 of the key path).
     pub async fn set_ephemeral_keys_enabled(
         &self,
         tenant_id: ObjectId,
         enabled: bool,
     ) -> DaoResult<Tenant> {
-        self.update_security(tenant_id, doc! {"settings.ephemeral_keys_enabled": enabled})
+        self.update_security_setting_bool(tenant_id, "ephemeral_keys_enabled", enabled)
             .await
     }
 
@@ -296,7 +444,7 @@ impl TenantDao {
         tenant_id: ObjectId,
         enabled: bool,
     ) -> DaoResult<Tenant> {
-        self.update_security(tenant_id, doc! {"settings.external_rc_enabled": enabled})
+        self.update_security_setting_bool(tenant_id, "external_rc_enabled", enabled)
             .await
     }
 
@@ -306,146 +454,118 @@ impl TenantDao {
         slug: String,
         owner_id: ObjectId,
     ) -> DaoResult<Tenant> {
-        let now = DateTime::now();
-        let tenant = Tenant {
-            id: None,
-            name,
-            slug,
-            description: None,
-            icon: None,
-            owner_id,
-            security_rev: Some(1_i64.into()),
-            plan: Plan::Free,
-            features: Vec::new(),
-            settings: TenantSettings::default(),
-            billing: None,
-            integrations: None,
-            is_archived: false,
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-        };
+        let tenant_id = ObjectId::new();
+        let now = now_ms_truncated();
+        let settings_json = PgDaoHelpers::to_jsonb(&TenantSettings::default())?;
 
-        let tenant_id = self.base.insert_one(&tenant).await?;
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
 
-        // Create default roles
-        self.create_default_roles(tenant_id).await?;
+        let insert_tenant_sql = format!(
+            "INSERT INTO tenants ({TENANT_COLUMNS}) \
+             VALUES (\
+                 $1, $2, $3, NULL, NULL, $4, 1, 'free', '[]'::jsonb, $5, \
+                 '{{}}'::jsonb, NULL, FALSE, $6, $6, NULL\
+             ) RETURNING {TENANT_COLUMNS}"
+        );
+        let tenant_row = sqlx::query(&insert_tenant_sql)
+            .bind(tenant_id)
+            .bind(&name)
+            .bind(&slug)
+            .bind(owner_id)
+            .bind(settings_json)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
 
-        // Add owner as first member
-        let owner_role = self.get_role_by_name(tenant_id, "owner").await?;
-        self.add_member(tenant_id, owner_id, vec![owner_role.id.unwrap()], None)
-            .await?;
-
-        self.base.find_by_id(tenant_id).await
-    }
-
-    /// Seed the system-managed roles for a brand-new tenant.
-    ///
-    /// FR-82 — built from `MANAGED_ROLES`, which is now the only place these
-    /// masks are written down. The five `Role` literals that used to live
-    /// here were one of two divergent copies, and neither of them was ever
-    /// re-applied to a tenant that already existed.
-    async fn create_default_roles(&self, tenant_id: ObjectId) -> DaoResult<()> {
-        let now = DateTime::now();
+        // Seed system-managed roles from MANAGED_ROLES (FR-82 single source of truth).
+        let mut owner_role_id: Option<ObjectId> = None;
+        let insert_role_sql = format!(
+            "INSERT INTO roles ({ROLE_COLUMNS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10, $11, $11)"
+        );
         for def in role::MANAGED_ROLES {
-            self.roles
-                .insert_one(&Role {
-                    id: None,
-                    tenant_id,
-                    name: def.name.to_string(),
-                    description: Some(def.description.to_string()),
-                    color: def.color,
-                    position: def.position,
-                    permissions: def.permissions,
-                    is_default: def.is_default,
-                    is_managed: true,
-                    is_mentionable: def.is_mentionable,
-                    is_hoisted: def.is_hoisted,
-                    created_at: now,
-                    updated_at: now,
-                })
-                .await?;
+            let role_id = ObjectId::new();
+            if def.name == "owner" {
+                owner_role_id = Some(role_id);
+            }
+            sqlx::query(&insert_role_sql)
+                .bind(role_id)
+                .bind(tenant_id)
+                .bind(def.name)
+                .bind(def.description)
+                .bind(def.color.map(|c| c as i32))
+                .bind(def.position as i32)
+                .bind(def.permissions as i64)
+                .bind(def.is_default)
+                .bind(def.is_mentionable)
+                .bind(def.is_hoisted)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
         }
-        Ok(())
+
+        let owner_role_id = owner_role_id.ok_or(DaoError::NotFound)?;
+        let owner_role_ids = vec![owner_role_id];
+        let member_id = ObjectId::new();
+        let insert_member_sql = format!(
+            "INSERT INTO tenant_members ({MEMBER_COLUMNS}) \
+             VALUES ($1, $2, $3, 1, NULL, $4, $5, FALSE, FALSE, NULL, NULL, NULL, $5, $5)"
+        );
+        sqlx::query(&insert_member_sql)
+            .bind(member_id)
+            .bind(tenant_id)
+            .bind(owner_id)
+            .bind(&owner_role_ids)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+        tx.commit().await.map_err(map_pg_err)?;
+        row_to_tenant(&tenant_row)
     }
 
     pub async fn get_role_by_name(&self, tenant_id: ObjectId, name: &str) -> DaoResult<Role> {
-        self.roles
-            .find_one(doc! { "tenant_id": tenant_id, "name": name })
-            .await?
-            .ok_or(DaoError::NotFound)
+        let sql = format!("SELECT {ROLE_COLUMNS} FROM roles WHERE tenant_id = $1 AND name = $2");
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(name)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_role(&row)
     }
 
     /// Bring every system-managed role in EVERY tenant up to its definition
     /// in `MANAGED_ROLES` (FR-82).
     ///
-    /// ⚠️ **Additive: `new = stored | definition`, never a replace.** A
-    /// managed role's mask is editable through `PUT …/role/{id}` (only
-    /// *deletion* is refused), so an org may legitimately have added a bit to
-    /// one. Overwriting would silently revoke that; OR-ing cannot. The cost
-    /// of the choice, stated so nobody has to rediscover it: a bit REMOVED
-    /// from a definition — a tightening — does not propagate, and needs its
-    /// own migration that says out loud whose permissions it is taking away.
-    ///
-    /// ⚠️ Groups by `(name, permissions)` and issues one `update_many` per
-    /// group, so the whole deployment costs as many writes as it has distinct
-    /// drift strata (measured: 12 across 72 orgs / 360 managed roles), not
-    /// one per role. Matching on the exact stored value also makes it a
-    /// no-op on a second run and safe against a concurrent editor: a role
-    /// changed underneath us simply falls out of its group's filter.
-    ///
-    /// A managed row whose name is not in the table is left alone and
-    /// reported — drift that is visible beats drift that is corrected by
-    /// guesswork.
+    /// Additive (`permissions = permissions | definition`), grouped by
+    /// `(name, permissions)`, and idempotent on subsequent runs. Records each
+    /// changed stratum in `role_reconcile_audit` (best-effort).
     pub async fn reconcile_managed_roles(&self) -> DaoResult<Vec<RoleReconcileGroup>> {
-        use futures::TryStreamExt;
+        let rows = sqlx::query(
+            "SELECT name, permissions, COUNT(*)::BIGINT AS rows \
+             FROM roles \
+             WHERE is_managed = TRUE \
+             GROUP BY name, permissions",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
 
-        let mut cursor = self
-            .roles
-            .collection()
-            .aggregate(vec![
-                doc! { "$match": { "is_managed": true } },
-                doc! { "$group": {
-                    "_id": { "name": "$name", "permissions": "$permissions" },
-                    "rows": { "$sum": 1 },
-                } },
-            ])
-            .await?;
-
-        // Drain the cursor BEFORE writing anything: the updates below target
-        // the collection this aggregation reads, and "iterate and mutate the
-        // same collection" is a shape worth not having, whatever the server
-        // happens to guarantee about a `$group` cursor's batches.
-        let mut strata: Vec<(String, u64, u64)> = Vec::new();
-        while let Some(doc) = cursor.try_next().await? {
-            let Ok(id) = doc.get_document("_id") else {
-                continue;
-            };
-            let Ok(name) = id.get_str("name") else {
-                continue;
-            };
-            // `permissions` is written as i64 (see `RoleDao::update`), but a
-            // row seeded before that cast could be an i32 — read both rather
-            // than skipping a whole stratum on a type mismatch.
-            let stored = id
-                .get_i64("permissions")
-                .ok()
-                .or_else(|| id.get_i32("permissions").ok().map(i64::from))
-                .unwrap_or(0)
-                .max(0) as u64;
-            // `$sum: 1` is an Int32 today; read Int64 too rather than
-            // reporting `rows = 0` for a real group if that ever changes.
-            let rows = doc
-                .get_i32("rows")
-                .map(i64::from)
-                .or_else(|_| doc.get_i64("rows"))
-                .unwrap_or(0)
-                .max(0) as u64;
-            strata.push((name.to_string(), stored, rows));
+        let mut strata: Vec<(String, u64, u64)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row.try_get("name").map_err(map_pg_err)?;
+            let stored: i64 = row.try_get("permissions").map_err(map_pg_err)?;
+            let count: i64 = row.try_get("rows").map_err(map_pg_err)?;
+            strata.push((name, stored.max(0) as u64, count.max(0) as u64));
         }
 
         let mut groups = Vec::with_capacity(strata.len());
-        for (name, stored, rows) in strata {
+        for (name, stored, row_count) in strata {
             let Some(def) = role::ManagedRole::by_name(&name) else {
                 // Not ours to define. Report it; do not touch it.
                 groups.push(RoleReconcileGroup {
@@ -453,48 +573,51 @@ impl TenantDao {
                     stored,
                     target: stored,
                     reconciled: stored,
-                    rows,
+                    rows: row_count,
                 });
                 continue;
             };
 
             let reconciled = stored | def.permissions;
             if reconciled != stored {
-                self.roles
-                    .collection()
-                    .update_many(
-                        doc! { "is_managed": true, "name": &name, "permissions": stored as i64 },
-                        doc! { "$set": {
-                            "permissions": reconciled as i64,
-                            "updated_at": DateTime::now(),
-                        } },
-                    )
-                    .await?;
-                // The durable record, written HERE rather than at the call
-                // site so it cannot drift from the write it describes: the
-                // two are one statement apart and share `stored`/`reconciled`
-                // directly. FR-82 shipped with only an INFO line, and the
-                // measurement afterwards was that it survived ~10 minutes —
-                // `kubectl logs` serves the current container, the pod rolled,
-                // and a one-way grant across 63 orgs had no record left.
-                //
-                // ⚠️ Best-effort, exactly like `config_audit`: a failed insert
-                // is logged and the reconcile continues. The roles are already
-                // correct at this point, and refusing to finish the migration
-                // because its receipt could not be filed would trade a real
-                // outage for a bookkeeping one.
-                let event = role::RoleReconcileEvent {
-                    id: None,
-                    at: DateTime::now(),
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                    role: name.clone(),
-                    rows: rows as i64,
-                    stored: stored as i64,
-                    granted: reconciled as i64,
-                    gained: (reconciled & !stored) as i64,
-                    gained_names: role::permissions::names(reconciled & !stored),
-                };
-                if let Err(e) = self.reconcile_audit.insert_one(&event).await {
+                let now = now_ms_truncated();
+                sqlx::query(
+                    "UPDATE roles \
+                     SET permissions = permissions | $1, \
+                         updated_at = $2 \
+                     WHERE is_managed = TRUE \
+                       AND name = $3 \
+                       AND permissions = $4",
+                )
+                .bind(def.permissions as i64)
+                .bind(now)
+                .bind(&name)
+                .bind(stored as i64)
+                .execute(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+
+                let gained = reconciled & !stored;
+                let gained_names = role::permissions::names(gained);
+                let audit_id = ObjectId::new();
+                if let Err(e) = sqlx::query(
+                    "INSERT INTO role_reconcile_audit \
+                         (id, at, version, role, rows, stored, granted, gained, gained_names) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                )
+                .bind(audit_id)
+                .bind(now)
+                .bind(env!("CARGO_PKG_VERSION"))
+                .bind(&name)
+                .bind(row_count as i64)
+                .bind(stored as i64)
+                .bind(reconciled as i64)
+                .bind(gained as i64)
+                .bind(&gained_names)
+                .execute(self.db.pool())
+                .await
+                .map_err(map_pg_err)
+                {
                     tracing::warn!(
                         role = %name,
                         error = %e,
@@ -508,7 +631,7 @@ impl TenantDao {
                 stored,
                 target: def.permissions,
                 reconciled,
-                rows,
+                rows: row_count,
             });
         }
 
@@ -523,84 +646,124 @@ impl TenantDao {
         role_ids: Vec<ObjectId>,
         invited_by: Option<ObjectId>,
     ) -> DaoResult<TenantMember> {
-        let now = DateTime::now();
-        let member = TenantMember {
-            id: None,
-            tenant_id,
-            user_id,
-            security_rev: Some(1_i64.into()),
-            nickname: None,
-            role_ids,
-            joined_at: now,
-            is_pending: false,
-            is_muted: false,
-            notification_override: None,
-            invited_by,
-            last_seen_at: None,
-            created_at: now,
-            updated_at: now,
-        };
+        let id = ObjectId::new();
+        let now = now_ms_truncated();
+        let sql = format!(
+            "INSERT INTO tenant_members ({MEMBER_COLUMNS}) \
+             VALUES ($1, $2, $3, 1, NULL, $4, $5, FALSE, FALSE, NULL, $6, NULL, $5, $5) \
+             RETURNING {MEMBER_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(&role_ids)
+            .bind(now)
+            .bind(invited_by)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_member(&row)
+    }
 
-        let id = self.members.insert_one(&member).await?;
-        self.members.find_by_id(id).await
+    pub async fn find_member(
+        &self,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<Option<TenantMember>> {
+        let sql = format!(
+            "SELECT {MEMBER_COLUMNS} FROM tenant_members WHERE tenant_id = $1 AND user_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(user_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_member).transpose()
+    }
+
+    pub async fn list_members(&self, tenant_id: ObjectId) -> DaoResult<Vec<TenantMember>> {
+        let sql = format!(
+            "SELECT {MEMBER_COLUMNS} FROM tenant_members \
+             WHERE tenant_id = $1 ORDER BY joined_at ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_member).collect()
     }
 
     pub async fn find_by_slug(&self, slug: &str) -> DaoResult<Tenant> {
-        self.base
-            .find_one(doc! { "slug": slug, "deleted_at": null })
-            .await?
-            .ok_or(DaoError::NotFound)
+        let sql = format!(
+            "SELECT {TENANT_COLUMNS} FROM tenants WHERE slug = $1 AND deleted_at IS NULL"
+        );
+        let row = sqlx::query(&sql)
+            .bind(slug)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_tenant(&row)
     }
 
     pub async fn find_user_tenants(&self, user_id: ObjectId) -> DaoResult<Vec<Tenant>> {
-        let memberships = self
-            .members
-            .find_many(doc! { "user_id": user_id }, None)
-            .await?;
-
-        let tenant_ids: Vec<ObjectId> = memberships.iter().map(|m| m.tenant_id).collect();
-
-        if tenant_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        self.base
-            .find_many(
-                doc! { "_id": { "$in": tenant_ids }, "deleted_at": null },
-                Some(doc! { "name": 1 }),
-            )
+        let sql = format!(
+            "SELECT {TENANT_COLUMNS_QUALIFIED} \
+             FROM tenants t \
+             INNER JOIN tenant_members m ON m.tenant_id = t.id \
+             WHERE m.user_id = $1 AND t.deleted_at IS NULL \
+             ORDER BY t.name ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_tenant).collect()
     }
 
     /// FR-32 — members in the tenant, for the plan `max_members` gate.
-    ///
-    /// `tenant_members` rows are hard-deleted by [`Self::remove_member`], so
-    /// unlike the agent and tunnel-client counts there is no tombstone to
-    /// exclude. Pending members ARE counted: an unaccepted invite already holds
-    /// the seat, and not counting them would let a tenant sit permanently over
-    /// its cap by never having invitees accept.
     pub async fn count_members(&self, tenant_id: ObjectId) -> DaoResult<u64> {
-        self.members.count(doc! { "tenant_id": tenant_id }).await
+        let row = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS total FROM tenant_members WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(row
+            .try_get::<i64, _>("total")
+            .map_err(map_pg_err)?
+            .max(0) as u64)
     }
 
     pub async fn is_member(&self, tenant_id: ObjectId, user_id: ObjectId) -> DaoResult<bool> {
-        let count = self
-            .members
-            .count(doc! { "tenant_id": tenant_id, "user_id": user_id })
-            .await?;
-        Ok(count > 0)
+        let row = sqlx::query(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2\
+             ) AS present",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        row.try_get("present").map_err(map_pg_err)
     }
 
-    /// FR-11: drop a user's membership row. Hard delete — `TenantMember` has
-    /// no `deleted_at`, and a removed member re-added later is a NEW
-    /// membership (fresh joined_at/roles), not a revival. Returns whether a
-    /// row was actually removed. Owner/permission policy lives in the route.
+    /// FR-11: drop a user's membership row (hard delete).
     pub async fn remove_member(&self, tenant_id: ObjectId, user_id: ObjectId) -> DaoResult<bool> {
-        let n = self
-            .members
-            .hard_delete(doc! { "tenant_id": tenant_id, "user_id": user_id })
-            .await?;
-        Ok(n > 0)
+        let res =
+            sqlx::query("DELETE FROM tenant_members WHERE tenant_id = $1 AND user_id = $2")
+                .bind(tenant_id)
+                .bind(user_id)
+                .execute(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn assign_role(
@@ -609,12 +772,26 @@ impl TenantDao {
         user_id: ObjectId,
         role_id: ObjectId,
     ) -> DaoResult<bool> {
-        self.update_member_security(
-            tenant_id,
-            user_id,
-            doc! { "$addToSet": { "role_ids": role_id } },
-        )
-        .await
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE tenant_members \
+             SET role_ids = CASE \
+                     WHEN $1 = ANY(role_ids) THEN role_ids \
+                     ELSE array_append(role_ids, $1) \
+                 END, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $2 \
+             WHERE tenant_id = $3 AND user_id = $4"
+        );
+        let res = sqlx::query(&sql)
+            .bind(role_id)
+            .bind(now)
+            .bind(tenant_id)
+            .bind(user_id)
+            .execute(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn remove_role(
@@ -623,68 +800,23 @@ impl TenantDao {
         user_id: ObjectId,
         role_id: ObjectId,
     ) -> DaoResult<bool> {
-        self.update_member_security(
-            tenant_id,
-            user_id,
-            doc! { "$pull": { "role_ids": role_id } },
-        )
-        .await
-    }
-
-    /// Role mutations and the member's monotonic security counter share one
-    /// Mongo update. Invalid/exhausted counters remain invalid and refuse
-    /// native shared-SSH authority, without blocking role administration.
-    async fn update_member_security(
-        &self,
-        tenant_id: ObjectId,
-        user_id: ObjectId,
-        mut update: Document,
-    ) -> DaoResult<bool> {
-        update.insert("$set", doc! { "updated_at": DateTime::now() });
-        let valid = doc! { "$and": [
-            { "$eq": [{ "$type": "$security_rev" }, "long"] },
-            { "$gt": ["$security_rev", 0_i64] },
-            { "$lt": ["$security_rev", i64::MAX] },
-        ] };
-        let collection = self.members.collection();
-        let base_filter = doc! { "tenant_id": tenant_id, "user_id": user_id };
-        for _ in 0..3 {
-            let mut incrementing = base_filter.clone();
-            incrementing.insert(
-                "$or",
-                bson::bson!([
-                    { "security_rev": { "$exists": false } },
-                    { "$expr": valid.clone() },
-                ]),
-            );
-            let mut incrementing_update = update.clone();
-            incrementing_update.insert("$inc", doc! { "security_rev": 1_i64 });
-            if collection
-                .update_one(incrementing, incrementing_update)
-                .await?
-                .matched_count
-                > 0
-            {
-                return Ok(true);
-            }
-            let mut invalid = base_filter.clone();
-            invalid.insert("security_rev", doc! { "$exists": true });
-            invalid.insert("$expr", doc! { "$not": [valid.clone()] });
-            if collection
-                .update_one(invalid, update.clone())
-                .await?
-                .matched_count
-                > 0
-            {
-                return Ok(true);
-            }
-            if collection.find_one(base_filter.clone()).await?.is_none() {
-                return Ok(false);
-            }
-        }
-        Err(DaoError::Validation(
-            "Tenant member security revision changed; retry".into(),
-        ))
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE tenant_members \
+             SET role_ids = array_remove(role_ids, $1), \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $2 \
+             WHERE tenant_id = $3 AND user_id = $4"
+        );
+        let res = sqlx::query(&sql)
+            .bind(role_id)
+            .bind(now)
+            .bind(tenant_id)
+            .bind(user_id)
+            .execute(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn get_member_permissions(
@@ -692,56 +824,73 @@ impl TenantDao {
         tenant_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<u64> {
-        let member = self
-            .members
-            .find_one(doc! { "tenant_id": tenant_id, "user_id": user_id })
-            .await?
-            .ok_or(DaoError::NotAMember)?;
+        let member_row = sqlx::query(
+            "SELECT role_ids FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(DaoError::NotAMember)?;
 
-        let roles = self
-            .roles
-            .find_many(doc! { "_id": { "$in": &member.role_ids } }, None)
-            .await?;
+        let role_ids: Vec<ObjectId> = member_row.try_get("role_ids").map_err(map_pg_err)?;
+        if role_ids.is_empty() {
+            return Ok(0);
+        }
 
-        let combined = roles.iter().fold(0u64, |acc, r| acc | r.permissions);
-        Ok(combined)
+        let perms_row = sqlx::query(
+            "SELECT COALESCE(bit_or(permissions), 0)::BIGINT AS combined \
+             FROM roles \
+             WHERE id = ANY($1)",
+        )
+        .bind(&role_ids)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let combined: i64 = perms_row.try_get("combined").map_err(map_pg_err)?;
+        Ok(combined as u64)
     }
 
-    /// The role ids a member holds in a tenant (empty if not a member). Used by
-    /// the remote-control session gate to test `access_policy.allowed_role_ids`
-    /// overlap without re-deriving the combined permission bitfield.
+    /// The role ids a member holds in a tenant (empty if not a member).
     pub async fn member_role_ids(
         &self,
         tenant_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<Vec<ObjectId>> {
-        Ok(self
-            .members
-            .find_one(doc! { "tenant_id": tenant_id, "user_id": user_id })
-            .await?
-            .map(|m| m.role_ids)
-            .unwrap_or_default())
+        let row = sqlx::query(
+            "SELECT role_ids FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        match row {
+            Some(r) => r.try_get("role_ids").map_err(map_pg_err),
+            None => Ok(Vec::new()),
+        }
     }
 
-    /// P4 — every member's user id for one tenant, in one query. The
-    /// `device:presence` fan-out recipient set (device listing visibility is
-    /// member-gated, so presence events follow the same audience). Callers
-    /// cache this briefly — a fleet reconnect storm must not turn into a
-    /// per-event membership scan.
+    /// P4 — every member's user id for one tenant, in one query.
     pub async fn member_user_ids(&self, tenant_id: ObjectId) -> DaoResult<Vec<ObjectId>> {
-        Ok(self
-            .members
-            .find_many(doc! { "tenant_id": tenant_id }, None)
-            .await?
-            .into_iter()
-            .map(|m| m.user_id)
-            .collect())
+        let rows = sqlx::query("SELECT user_id FROM tenant_members WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(row.try_get("user_id").map_err(map_pg_err)?);
+        }
+        Ok(out)
     }
 
     /// FR-88 P1a — `(user_id, tenant_id)` for every membership any of
-    /// `user_ids` holds, in one query. The activation view's join: a sign-up
-    /// is "activated" through any org the person belongs to (the one their
-    /// registration created, or one they were invited into).
+    /// `user_ids` holds, in one query.
     pub async fn memberships_for_users(
         &self,
         user_ids: &[ObjectId],
@@ -749,12 +898,20 @@ impl TenantDao {
         if user_ids.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
-            .members
-            .find_many(doc! { "user_id": { "$in": user_ids } }, None)
-            .await?
-            .into_iter()
-            .map(|m| (m.user_id, m.tenant_id))
-            .collect())
+        let rows =
+            sqlx::query("SELECT user_id, tenant_id FROM tenant_members WHERE user_id = ANY($1)")
+                .bind(user_ids)
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                row.try_get("user_id").map_err(map_pg_err)?,
+                row.try_get("tenant_id").map_err(map_pg_err)?,
+            ));
+        }
+        Ok(out)
     }
 }

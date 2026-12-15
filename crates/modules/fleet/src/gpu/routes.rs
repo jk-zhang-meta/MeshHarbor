@@ -8,10 +8,9 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{DateTime, doc, oid::ObjectId};
-use futures::TryStreamExt as _;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::gpu::{
     GpuFaultReason, GpuFreshness, GpuHostStatus, GpuInventory, GpuProc, GpuSample, GpuState,
     HostLoad, ProcsState, card_fault_reasons, classify_gpu_state, compute_freshness,
@@ -20,12 +19,12 @@ use meshharbor_remote_control::gpu::{
 use meshharbor_remote_control::models::{Agent, RpcCap};
 use serde::{Deserialize, Serialize};
 
-use super::alerts::{GpuAlertRule, RULES_COLLECTION};
+use super::alerts::GpuAlertRule;
 use super::bots::{
-    BotAlertItem, BotKind, ChannelView, GpuAlertChannel, resolve_and_validate_public, send_once,
-    validate_channel_url,
+    BotAlertItem, BotKind, CHANNEL_SELECT_COLS, ChannelView, GpuAlertChannel, channel_from_pg,
+    encode_bot_kind, resolve_and_validate_public, send_once, validate_channel_url,
 };
-use super::{GpuSnapshotDoc, history, load_rule, load_snapshots};
+use super::{GpuSnapshotDoc, history, is_tenant_member_cached, load_rule};
 use crate::FleetState;
 
 fn ensure_enabled(state: &FleetState) -> Result<(), ApiError> {
@@ -78,6 +77,7 @@ pub async fn set_gpu_server(
         .agents
         .set_gpu_server(tid, aid, body.gpu_server)
         .await?;
+    crate::invalidate_agent_row_cluster(&state, tid, aid).await;
     state.gpu.on_gpu_server_toggled(
         &state.rc_hub,
         aid,
@@ -321,7 +321,10 @@ pub async fn build_fleet_response(
     }
 
     let ids: Vec<ObjectId> = entries.iter().filter_map(|(a, _, _)| a.id).collect();
-    let snapshots = load_snapshots(&state.core.db, &ids).await;
+    let snapshots = state
+        .gpu
+        .load_snapshots_for_fleet(&state.core.db, &ids)
+        .await;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let now_s = now_ms / 1000;
@@ -689,9 +692,14 @@ pub(super) async fn visible_tenant_and_shared_gpu_agents(
     let perms = state.tenants.get_member_permissions(tid, user_id).await?;
     let is_admin = permissions::has(perms, permissions::MANAGE_AGENTS);
     let member_roles: Vec<ObjectId> = state
-        .tenants
-        .member_role_ids(tid, user_id)
+        .core
+        .control_cache
+        .tenant_members
+        .get_or_load(&(tid, user_id), || state.tenants.find_member(tid, user_id))
         .await
+        .ok()
+        .flatten()
+        .map(|m| m.role_ids)
         .unwrap_or_default();
 
     let org_gpu_agents = state.agents.list_gpu_servers_in_tenant(tid).await?;
@@ -723,22 +731,12 @@ pub(super) async fn visible_tenant_and_shared_gpu_agents(
     // (approved/verified recipient, non-quarantined device, active unarchived
     // org, admitted verified owner still a member, live matching grant).
     if meshharbor_core::device_share::require_enabled(&state.core).is_ok() {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let share_dao = meshharbor_services::dao::device_share::DeviceShareDao::new(&state.core.db);
-        if let Ok(mut cur) = share_dao
-            .base
-            .collection()
-            .find(doc! {
-                "recipient_user_id": user_id,
-                "revoked_at": null,
-                "created_at": { "$lte": now },
-                "expires_at": { "$gt": now },
-            })
-            .await
-        {
+        if let Ok(grants) = share_dao.list_active_for_recipient(user_id, now).await {
             let mut candidate_grants: Vec<(ObjectId, Option<ObjectId>)> = Vec::new();
             let mut queued_devices: HashSet<ObjectId> = HashSet::new();
-            while let Ok(Some(grant)) = cur.try_next().await {
+            for grant in grants {
                 if !seen.contains(&grant.device_id) && queued_devices.insert(grant.device_id) {
                     candidate_grants.push((grant.device_id, grant.id));
                 }
@@ -764,9 +762,10 @@ pub(super) async fn visible_tenant_and_shared_gpu_agents(
 }
 
 /// Live authorization check before pushing a `gpu:update` WebSocket frame to a
-/// subscriber. Ensures revoked shares, kicked members, unassigned roles, ended
-/// device invites, or quarantined/unmarked devices stop receiving telemetry
-/// immediately (zero 30-45 s stale-cache leak window).
+/// subscriber. Uses `core.control_cache.tenant_members` (invalidated immediately
+/// on member removal/role updates) so revoked shares, kicked members, unassigned
+/// roles, ended device invites, or quarantined/unmarked devices stop receiving
+/// telemetry without per-report `tenant_members` DB queries.
 pub(super) async fn is_agent_visible_to_subscriber(
     state: &FleetState,
     tid: ObjectId,
@@ -792,29 +791,34 @@ pub(super) async fn is_agent_visible_to_subscriber(
                 .await
                 .is_ok_and(|access| access.agent.gpu_server)
         }
-        "org" => {
-            agent.tenant_id == tid && state.tenants.is_member(tid, user_id).await.unwrap_or(false)
-        }
+        "org" => agent.tenant_id == tid && is_tenant_member_cached(state, tid, user_id).await,
         "invited" => {
             if agent.tenant_id != tid {
                 return false;
             }
-            let Ok(perms) = state.tenants.get_member_permissions(tid, user_id).await else {
+            let Ok(Some(member)) = state
+                .core
+                .control_cache
+                .tenant_members
+                .get_or_load(&(tid, user_id), || async {
+                    state.tenants.find_member(tid, user_id).await
+                })
+                .await
+            else {
                 return false;
             };
-            if permissions::has(perms, permissions::MANAGE_AGENTS) {
-                return true;
-            }
-            let member_roles = state
-                .tenants
-                .member_role_ids(tid, user_id)
-                .await
-                .unwrap_or_default();
-            crate::device_invite::grant_for_agent(state, aid)
+            if crate::device_invite::grant_for_agent(state, aid)
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|g| g.allows(Some(user_id), &member_roles))
+                .is_some_and(|g| g.allows(Some(user_id), &member.role_ids))
+            {
+                return true;
+            }
+            let Ok(perms) = state.tenants.get_member_permissions(tid, user_id).await else {
+                return false;
+            };
+            permissions::has(perms, permissions::MANAGE_AGENTS)
         }
         _ => false,
     }
@@ -899,12 +903,23 @@ pub async fn get_history(
         .find(|(a, _, _)| a.id == Some(aid))
         .ok_or_else(|| ApiError::NotFound("GPU server not found".to_string()))?;
 
-    let points = history::query_history(
+    let since_ms = match range {
+        "1h" => (chrono::Utc::now().timestamp() - 3600) * 1000,
+        _ => (chrono::Utc::now().timestamp() - 24 * 3600) * 1000,
+    };
+    let pending = state.gpu.bucket_acc.pending_for_agent(
+        target_agent.tenant_id,
+        aid,
+        query.uuid.as_deref(),
+        since_ms,
+    );
+    let points = history::query_history_with_pending(
         &state.core.db,
         target_agent.tenant_id,
         aid,
         query.uuid.as_deref(),
         range,
+        &pending,
     )
     .await
     .map_err(|e| ApiError::Internal(format!("GPU history query failed: {e}")))?;
@@ -978,12 +993,26 @@ pub async fn get_users(
         }
     }
     let ids: Vec<ObjectId> = visible_map.keys().copied().collect();
-    let snaps = load_snapshots(&state.core.db, &ids).await;
+    let snaps = state
+        .gpu
+        .load_snapshots_for_fleet(&state.core.db, &ids)
+        .await;
     let live_reports = filter_live_gpu_reports(&state, &agents_only, snaps).await;
+    let since_ms = (chrono::Utc::now().timestamp() - 24 * 3600) * 1000;
+    let pending = state
+        .gpu
+        .bucket_acc
+        .pending_for_visible(&visible_map, since_ms);
 
-    let users = history::query_users(&state.core.db, &visible_map, range, &live_reports)
-        .await
-        .map_err(|e| ApiError::Internal(format!("GPU users query failed: {e}")))?;
+    let users = history::query_users_with_pending(
+        &state.core.db,
+        &visible_map,
+        range,
+        &live_reports,
+        &pending,
+    )
+    .await
+    .map_err(|e| ApiError::Internal(format!("GPU users query failed: {e}")))?;
 
     Ok(Json(serde_json::json!({
         "range": range,
@@ -1044,8 +1073,10 @@ pub async fn put_alert_rules(
         Some("zh") => "zh".to_string(),
         _ => "en".to_string(),
     };
+    let now = now_ms_truncated();
+    let rule_id = ObjectId::new();
     let rule = GpuAlertRule {
-        id: None,
+        id: Some(rule_id),
         tenant_id: tid,
         user_id: auth.user_id,
         enabled: body.enabled,
@@ -1055,16 +1086,38 @@ pub async fn put_alert_rules(
         fault_alert: body.fault_alert,
         machine_alert: body.machine_alert,
         lang,
-        updated_at: DateTime::now(),
+        updated_at: now,
     };
-    state
-        .core
-        .db
-        .collection::<GpuAlertRule>(RULES_COLLECTION)
-        .replace_one(doc! { "tenant_id": tid, "user_id": auth.user_id }, &rule)
-        .upsert(true)
-        .await
-        .map_err(|e| ApiError::Internal(format!("saving GPU alert rules failed: {e}")))?;
+    sqlx::query(
+        "INSERT INTO gpu_alert_rules \
+         (id, tenant_id, user_id, enabled, free_gpus_min, free_min_mem_gb, \
+          held_idle_alert, fault_alert, machine_alert, lang, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         ON CONFLICT (tenant_id, user_id) DO UPDATE SET \
+             enabled = EXCLUDED.enabled, \
+             free_gpus_min = EXCLUDED.free_gpus_min, \
+             free_min_mem_gb = EXCLUDED.free_min_mem_gb, \
+             held_idle_alert = EXCLUDED.held_idle_alert, \
+             fault_alert = EXCLUDED.fault_alert, \
+             machine_alert = EXCLUDED.machine_alert, \
+             lang = EXCLUDED.lang, \
+             updated_at = EXCLUDED.updated_at",
+    )
+    .bind(rule_id)
+    .bind(rule.tenant_id)
+    .bind(rule.user_id)
+    .bind(rule.enabled)
+    .bind(rule.free_gpus_min.map(|v| i16::try_from(v).unwrap_or(i16::MAX)))
+    .bind(rule.free_min_mem_gb.map(|v| i32::try_from(v).unwrap_or(i32::MAX)))
+    .bind(rule.held_idle_alert)
+    .bind(rule.fault_alert)
+    .bind(rule.machine_alert)
+    .bind(&rule.lang)
+    .bind(rule.updated_at)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(|e| ApiError::Internal(format!("saving GPU alert rules failed: {e}")))?;
+    state.gpu.invalidate_alert_rule(tid, auth.user_id);
     Ok(Json(rule))
 }
 
@@ -1112,16 +1165,21 @@ pub async fn list_channels(
     if !state.tenants.is_member(tid, auth.user_id).await? {
         return Err(ApiError::NotAMember);
     }
-    let rows: Vec<GpuAlertChannel> = state
-        .core
-        .db
-        .collection::<GpuAlertChannel>(super::bots::COLLECTION)
-        .find(doc! { "tenant_id": tid, "user_id": auth.user_id })
-        .sort(doc! { "created_at": -1 })
+    let sql = format!(
+        "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
+         WHERE tenant_id = $1 AND user_id = $2 \
+         ORDER BY created_at DESC"
+    );
+    let pg_rows = sqlx::query(&sql)
+        .bind(tid)
+        .bind(auth.user_id)
+        .fetch_all(state.core.db.pool())
         .await
-        .map_err(|e| ApiError::Internal(format!("listing GPU channels failed: {e}")))?
-        .try_collect()
-        .await
+        .map_err(|e| ApiError::Internal(format!("listing GPU channels failed: {e}")))?;
+    let rows: Vec<GpuAlertChannel> = pg_rows
+        .iter()
+        .map(channel_from_pg)
+        .collect::<Result<_, _>>()
         .map_err(|e| ApiError::Internal(format!("reading GPU channels failed: {e}")))?;
 
     let items: Vec<ChannelView> = rows.into_iter().map(ChannelView::from).collect();
@@ -1156,9 +1214,10 @@ pub async fn create_channel(
         Some("zh") => "zh".to_string(),
         _ => "en".to_string(),
     };
-    let now = DateTime::now();
+    let now = now_ms_truncated();
+    let ch_id = ObjectId::new();
     let ch = GpuAlertChannel {
-        id: Some(ObjectId::new()),
+        id: Some(ch_id),
         tenant_id: tid,
         user_id: auth.user_id,
         kind: body.kind,
@@ -1176,13 +1235,29 @@ pub async fn create_channel(
         created_at: now,
         updated_at: now,
     };
-    state
-        .core
-        .db
-        .collection::<GpuAlertChannel>(super::bots::COLLECTION)
-        .insert_one(&ch)
-        .await
-        .map_err(|e| ApiError::Internal(format!("creating GPU channel failed: {e}")))?;
+    sqlx::query(
+        "INSERT INTO gpu_alert_channels \
+         (id, tenant_id, user_id, kind, label, webhook_url, secret, include_users, \
+          lang, enabled, last_error, last_sent_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    )
+    .bind(ch_id)
+    .bind(ch.tenant_id)
+    .bind(ch.user_id)
+    .bind(encode_bot_kind(ch.kind))
+    .bind(&ch.label)
+    .bind(&ch.webhook_url)
+    .bind(&ch.secret)
+    .bind(ch.include_users)
+    .bind(&ch.lang)
+    .bind(ch.enabled)
+    .bind(&ch.last_error)
+    .bind(ch.last_sent_at)
+    .bind(ch.created_at)
+    .bind(ch.updated_at)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(|e| ApiError::Internal(format!("creating GPU channel failed: {e}")))?;
 
     Ok(Json(ChannelView::from(ch)))
 }
@@ -1200,15 +1275,20 @@ pub async fn patch_channel(
     if !state.tenants.is_member(tid, auth.user_id).await? {
         return Err(ApiError::NotAMember);
     }
-    let coll = state
-        .core
-        .db
-        .collection::<GpuAlertChannel>(super::bots::COLLECTION);
-    let mut existing = coll
-        .find_one(doc! { "_id": cid, "tenant_id": tid, "user_id": auth.user_id })
+    let select_sql = format!(
+        "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
+         WHERE id = $1 AND tenant_id = $2 AND user_id = $3"
+    );
+    let pg_row = sqlx::query(&select_sql)
+        .bind(cid)
+        .bind(tid)
+        .bind(auth.user_id)
+        .fetch_optional(state.core.db.pool())
         .await
         .map_err(|e| ApiError::Internal(format!("loading GPU channel failed: {e}")))?
         .ok_or_else(|| ApiError::NotFound("Alert channel not found".to_string()))?;
+    let mut existing = channel_from_pg(&pg_row)
+        .map_err(|e| ApiError::Internal(format!("decoding GPU channel failed: {e}")))?;
 
     if let Some(lbl) = body.label {
         let lbl = lbl.trim().to_string();
@@ -1243,12 +1323,25 @@ pub async fn patch_channel(
     if let Some(en) = body.enabled {
         existing.enabled = en;
     }
-    existing.updated_at = DateTime::now();
+    existing.updated_at = now_ms_truncated();
 
-    coll.replace_one(
-        doc! { "_id": cid, "tenant_id": tid, "user_id": auth.user_id },
-        &existing,
+    sqlx::query(
+        "UPDATE gpu_alert_channels \
+         SET label = $4, webhook_url = $5, secret = $6, include_users = $7, \
+             lang = $8, enabled = $9, updated_at = $10 \
+         WHERE id = $1 AND tenant_id = $2 AND user_id = $3",
     )
+    .bind(cid)
+    .bind(tid)
+    .bind(auth.user_id)
+    .bind(&existing.label)
+    .bind(&existing.webhook_url)
+    .bind(&existing.secret)
+    .bind(existing.include_users)
+    .bind(&existing.lang)
+    .bind(existing.enabled)
+    .bind(existing.updated_at)
+    .execute(state.core.db.pool())
     .await
     .map_err(|e| ApiError::Internal(format!("updating GPU channel failed: {e}")))?;
 
@@ -1267,14 +1360,17 @@ pub async fn delete_channel(
     if !state.tenants.is_member(tid, auth.user_id).await? {
         return Err(ApiError::NotAMember);
     }
-    let res = state
-        .core
-        .db
-        .collection::<GpuAlertChannel>(super::bots::COLLECTION)
-        .delete_one(doc! { "_id": cid, "tenant_id": tid, "user_id": auth.user_id })
-        .await
-        .map_err(|e| ApiError::Internal(format!("deleting GPU channel failed: {e}")))?;
-    if res.deleted_count == 0 {
+    let res = sqlx::query(
+        "DELETE FROM gpu_alert_channels \
+         WHERE id = $1 AND tenant_id = $2 AND user_id = $3",
+    )
+    .bind(cid)
+    .bind(tid)
+    .bind(auth.user_id)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(|e| ApiError::Internal(format!("deleting GPU channel failed: {e}")))?;
+    if res.rows_affected() == 0 {
         return Err(ApiError::NotFound("Alert channel not found".to_string()));
     }
     Ok(Json(serde_json::json!({ "deleted": true })))
@@ -1297,14 +1393,20 @@ pub async fn test_channel(
     if !state.tenants.is_member(tid, auth.user_id).await? {
         return Err(ApiError::NotAMember);
     }
-    let ch = state
-        .core
-        .db
-        .collection::<GpuAlertChannel>(super::bots::COLLECTION)
-        .find_one(doc! { "_id": cid, "tenant_id": tid, "user_id": auth.user_id })
+    let select_sql = format!(
+        "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
+         WHERE id = $1 AND tenant_id = $2 AND user_id = $3"
+    );
+    let pg_row = sqlx::query(&select_sql)
+        .bind(cid)
+        .bind(tid)
+        .bind(auth.user_id)
+        .fetch_optional(state.core.db.pool())
         .await
         .map_err(|e| ApiError::Internal(format!("loading GPU channel failed: {e}")))?
         .ok_or_else(|| ApiError::NotFound("Alert channel not found".to_string()))?;
+    let ch = channel_from_pg(&pg_row)
+        .map_err(|e| ApiError::Internal(format!("decoding GPU channel failed: {e}")))?;
 
     let item = BotAlertItem {
         severity: "info".into(),
@@ -1349,7 +1451,7 @@ mod tests {
         GpuSnapshotDoc {
             tenant_id: ObjectId::new(),
             agent_id: ObjectId::new(),
-            received_at: DateTime::from_millis(received_at_ms),
+            received_at: meshharbor_id::from_millis(received_at_ms),
             report,
             offline_alerted_at: None,
         }

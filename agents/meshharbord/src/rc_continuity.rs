@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use base64::Engine as _;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_node_core::pty_resume::now_unix_ms;
 use meshharbor_node_core::pty_resume::proof::{
     MasterKey, seal_rc_continuity, verify_rc_continuity,

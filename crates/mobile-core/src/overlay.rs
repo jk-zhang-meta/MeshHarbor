@@ -27,7 +27,7 @@ use url::Url;
 use crate::config::{decode_wg_key, derive_wg_public_key, ensure_crypto_provider, http_to_ws_base};
 use crate::error::{MobileError, Result};
 use crate::overlay_netstack::{OverlayNetstack, OverlayTcpStream};
-use crate::types::{ExitNodeCandidate, OverlayBridge, SharedSocketProtector};
+use crate::types::{ExitNodeCandidate, MemoryProfile, OverlayBridge, SharedSocketProtector};
 
 /// MeshHarbor derived IPv6 ULA prefix: `fd72:6f6f:6d6c::/96` (`fd` + ASCII `"rooml"`).
 const OVERLAY_ULA_HEXTETS: [u16; 6] = [0xfd72, 0x6f6f, 0x6d6c, 0, 0, 0];
@@ -490,6 +490,7 @@ pub struct OverlayEngine {
     last_error: RwLock<Option<String>>,
     rebind_notify: Arc<Notify>,
     netmap_notify: Arc<Notify>,
+    netmap_updated_cb: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     netstack: OnceLock<Arc<OverlayNetstack>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -498,6 +499,15 @@ impl OverlayEngine {
     /// Construct a new overlay engine with an initial ephemeral WG keypair (replaced via
     /// `set_identity` once an account profile is active).
     pub fn new(protector: SharedSocketProtector) -> Arc<Self> {
+        Self::new_with_profile(protector, MemoryProfile::Android)
+    }
+
+    /// Construct a new overlay engine sized for `memory_profile` (enforcing iOS Jetsam
+    /// ceilings on the in-process `smoltcp` netstack).
+    pub fn new_with_profile(
+        protector: SharedSocketProtector,
+        memory_profile: MemoryProfile,
+    ) -> Arc<Self> {
         let priv_bytes: [u8; 32] = rand::random();
         let pub_bytes = derive_wg_public_key(&priv_bytes);
         let (udp_tx, udp_rx) = mpsc::channel(UDP_OUTBOUND_CAP);
@@ -528,6 +538,7 @@ impl OverlayEngine {
             last_error: RwLock::new(None),
             rebind_notify: Arc::new(Notify::new()),
             netmap_notify: Arc::new(Notify::new()),
+            netmap_updated_cb: RwLock::new(None),
             netstack: OnceLock::new(),
             tasks: Mutex::new(Vec::new()),
         });
@@ -535,13 +546,29 @@ impl OverlayEngine {
         // Wire in-process userspace TCP stack (`smoltcp`) using a `Weak` reference so
         // there is zero reference cycle and 0-Hz idle cost until SSH/SFTP dials a peer.
         let weak_engine = Arc::downgrade(&engine);
-        let netstack = OverlayNetstack::new(Arc::new(move |ip_pkt: &[u8]| {
-            weak_engine
-                .upgrade()
-                .is_some_and(|eng| eng.send_overlay_packet(ip_pkt, None))
-        }));
+        let netstack = OverlayNetstack::new_with_profile(
+            Arc::new(move |ip_pkt: &[u8]| {
+                weak_engine
+                    .upgrade()
+                    .is_some_and(|eng| eng.send_overlay_packet(ip_pkt, None))
+            }),
+            memory_profile,
+        );
         let _ = engine.netstack.set(netstack);
         engine
+    }
+
+    /// Register a callback invoked whenever the overlay netmap/exit-node list changes
+    /// (keeps `PolicyGroupManager` synchronized without side effects on status polls).
+    pub fn set_netmap_updated_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.netmap_updated_cb.write() = cb;
+    }
+
+    fn notify_netmap_updated(&self) {
+        let cb = self.netmap_updated_cb.read().clone();
+        if let Some(f) = cb {
+            f();
+        }
     }
 
     pub(crate) fn netstack(&self) -> &Arc<OverlayNetstack> {
@@ -802,7 +829,9 @@ impl OverlayEngine {
         routing.rebuild_indices();
         self.active_peer_pks.lock().clear();
         self.derp_connected.store(false, Ordering::Relaxed);
+        drop(routing);
         self.netstack().reset();
+        self.notify_netmap_updated();
     }
 
     /// Clear DERP credentials and disconnect active DERP loop (e.g. sign-out).
@@ -900,6 +929,7 @@ impl OverlayEngine {
         drop(routing);
         self.netstack().set_self_ip(Some(parsed_self));
         self.netmap_notify.notify_waiters();
+        self.notify_netmap_updated();
         *self.last_error.write() = None;
         Ok(())
     }
@@ -955,6 +985,7 @@ impl OverlayEngine {
             .retain(|pk| routing.peers_by_pk.contains_key(pk));
         drop(routing);
         self.netmap_notify.notify_waiters();
+        self.notify_netmap_updated();
     }
 
     fn build_or_update_peer(
@@ -1131,6 +1162,7 @@ impl OverlayEngine {
         }
         drop(routing);
         self.netmap_notify.notify_waiters();
+        self.notify_netmap_updated();
     }
 
     /// Cache a regional DERP admission ticket (`rc:relay.derp_ticket`).
@@ -1840,13 +1872,17 @@ impl OverlayEngine {
                     break;
                 }
                 _ = keepalive.tick() => {
-                    if last_rx.elapsed() > DERP_RX_DEADLINE {
-                        warn!(label, silent_s = last_rx.elapsed().as_secs(), "overlay derp: RX deadline exceeded (80s); reconnecting");
+                    let silent = last_rx.elapsed();
+                    if silent > DERP_RX_DEADLINE {
+                        warn!(label, silent_s = silent.as_secs(), "overlay derp: RX deadline exceeded (80s); reconnecting");
                         break;
                     }
-                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        warn!(label, "overlay derp: keepalive ping failed; reconnecting");
-                        break;
+                    // Suppress redundant WS ping when recent inbound traffic already proved liveness.
+                    if silent >= Duration::from_secs(15) {
+                        if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            warn!(label, "overlay derp: keepalive ping failed; reconnecting");
+                            break;
+                        }
                     }
                 }
                 out = outbound_rx.recv() => {
@@ -2329,7 +2365,7 @@ mod tests {
     use crate::types::{NoopProtector, SocketProtector};
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use meshharbor_remote_control::models::PortRange;
     use meshharbor_remote_control::signaling::{NetmapServiceEndpoint, ServiceProto};
 

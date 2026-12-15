@@ -39,6 +39,26 @@ export function mergeNameSync<T extends { name: string; name_sync?: NameSync }>(
   return merged
 }
 
+/**
+ * Replace a cached record with a complete server snapshot while preserving ONLY
+ * explicitly versioned local name-sync state (`name` + `name_sync`) when the
+ * local revision/acknowledgement is newer than the incoming snapshot.
+ *
+ * Unlike `mergeNameSync` (which spreads `{ ...current, ...incoming }` for
+ * partial patches), optional fields omitted by the server (e.g. removed tags,
+ * cleared GPU info, cleared display_name) disappear immediately.
+ */
+export function replaceNameSyncSnapshot<T extends { name: string; name_sync?: NameSync }>(current: T, incoming: T): T {
+  if (current.name_sync && (!incoming.name_sync || !shouldAcceptNameSync(current.name_sync, incoming.name_sync))) {
+    return {
+      ...incoming,
+      name: current.name,
+      name_sync: current.name_sync,
+    }
+  }
+  return incoming
+}
+
 /** Only clear evidence captured before this save, never a newer live ACK. */
 export function sameNameSyncSnapshot(current?: NameSync, before?: NameSync): boolean {
   return current === before || !!(current && before && current.event_seq !== undefined &&

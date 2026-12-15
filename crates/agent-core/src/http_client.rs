@@ -56,12 +56,36 @@ pub fn builder_with(system_proxy: bool) -> reqwest::ClientBuilder {
     }
 }
 
-/// `reqwest::Client::new()`, through [`builder`]. Panics where `Client::new` does: when the TLS
-/// backend cannot be initialised.
+/// Fallible variant of [`client`]: builds a policy-aware `reqwest::Client`
+/// through [`builder`] without panicking on TLS backend errors.
+pub fn try_client() -> Result<reqwest::Client, reqwest::Error> {
+    builder().build()
+}
+
+/// Build a policy-aware `reqwest::Client` through [`builder`] without
+/// panicking if OS certificate / proxy setup fails on a misconfigured host.
 pub fn client() -> reqwest::Client {
-    builder()
-        .build()
-        .expect("building the HTTP client (TLS backend)")
+    match try_client() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "http_client: policy-aware client build failed; falling back to no-proxy client"
+            );
+            // fr-135: allowed — panic-free fallback inside http_client::client().
+            match reqwest::Client::builder().no_proxy().build() {
+                Ok(c) => c,
+                Err(fallback_err) => {
+                    tracing::error!(
+                        error = %fallback_err,
+                        "http_client: no-proxy fallback build failed; using default reqwest client"
+                    );
+                    // fr-135: allowed — last-resort panic-free fallback inside http_client::client().
+                    reqwest::Client::new()
+                }
+            }
+        }
+    }
 }
 
 /// Whether proxies are honoured: the environment opt-in or the device config's.

@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use dashmap::DashMap;
 use meshharbor_remote_control::{
     models::{
@@ -137,13 +137,11 @@ pub mod candidate_test_support {
             .map_err(|_| PeerRelayDenyReason::RequesterUnsupported)?;
         let a = state
             .overlay_nodes
-            .base
             .find_by_id(requester)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
         let b = state
             .overlay_nodes
-            .base
             .find_by_id(peer)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
@@ -160,13 +158,11 @@ pub mod candidate_test_support {
     ) -> Result<TrialPathSnapshot, PeerRelayDenyReason> {
         let a = state
             .overlay_nodes
-            .base
             .find_by_id(requester)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
         let b = state
             .overlay_nodes
-            .base
             .find_by_id(peer)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
@@ -854,10 +850,10 @@ pub mod candidate_test_support {
         peer: ObjectId,
         session: &OrgRelaySession,
     ) -> bool {
-        let Ok(a) = state.overlay_nodes.base.find_by_id(requester).await else {
+        let Ok(a) = state.overlay_nodes.find_by_id(requester).await else {
             return false;
         };
-        let Ok(b) = state.overlay_nodes.base.find_by_id(peer).await else {
+        let Ok(b) = state.overlay_nodes.find_by_id(peer).await else {
             return false;
         };
         path_mint::reauthorize(state, &a, &b, session).await.is_ok()
@@ -885,7 +881,6 @@ pub mod candidate_test_support {
     ) -> Result<serde_json::Value, String> {
         let node = state
             .overlay_nodes
-            .base
             .find_by_id(id)
             .await
             .map_err(|e| e.to_string())?;
@@ -921,13 +916,11 @@ pub mod candidate_test_support {
     ) -> Result<Option<(Vec<ObjectId>, bool)>, PeerRelayDenyReason> {
         let a = state
             .overlay_nodes
-            .base
             .find_by_id(requester)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
         let b = state
             .overlay_nodes
-            .base
             .find_by_id(peer)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
@@ -953,13 +946,11 @@ pub mod candidate_test_support {
     ) -> Result<Vec<(ObjectId, ObjectId, String, bool)>, PeerRelayDenyReason> {
         let a = state
             .overlay_nodes
-            .base
             .find_by_id(requester)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
         let b = state
             .overlay_nodes
-            .base
             .find_by_id(peer)
             .await
             .map_err(|_| PeerRelayDenyReason::PolicyUnreadable)?;
@@ -1398,6 +1389,11 @@ pub struct OrgRelayState {
     node_buckets: DashMap<ObjectId, ingress_quality::ClientNetworkBucket>,
     /// Maps relay `agent_id` -> overlay `node_id` for O(1) quality lookups.
     relay_agent_nodes: DashMap<ObjectId, ObjectId>,
+    /// Bounded 15 s batch buffer for best-effort `peer_relay_audit` denial rows
+    /// (e.g. `ZoneDenied` / `NoRelay` / `RateLimited`), flushed via
+    /// `PeerRelayAuditDao::insert_batch` every 15 s, on audit read, and on
+    /// graceful shutdown. Synchronous/fail-closed mint audits bypass this buffer.
+    denial_audit_buffer: std::sync::Mutex<Vec<PeerRelayAuditEvent>>,
 }
 
 /// Outcome of an ORG-relay mint attempt from [`maybe_mint`].
@@ -1432,6 +1428,10 @@ struct MintAuditReservation {
 }
 
 const LAST_MINT_AUDIT_MAX: usize = 4096;
+/// Hard cap on buffered best-effort `peer_relay_audit` denial rows.
+const MAX_DENIAL_AUDIT_BUFFER: usize = 2048;
+/// Cadence for bulk `UNNEST` flushing of buffered denial audit rows.
+const DENIAL_AUDIT_FLUSH_SECS: u64 = 15;
 /// A node whose control connection closed: what it held, and which process
 /// it was, so a rejoin of the same process keeps them ([`node_rejoined`]).
 struct PendingLeave {
@@ -2516,7 +2516,7 @@ pub async fn peer_relay_mode(state: &NetworkState, tenant_id: ObjectId) -> PeerR
     {
         return e.0;
     }
-    let mode = match state.overlay_networks.get_or_create(tenant_id).await {
+    let mode = match crate::overlay::overlay_network_cached(state, tenant_id).await {
         Ok(n) => n.peer_relay_mode,
         Err(e) => {
             warn!(%tenant_id, %e, "org-relay: network read failed; treating peer_relay_mode as off");
@@ -2825,6 +2825,21 @@ async fn observed_zone(
 ) -> Option<(BusinessZone, String)> {
     match node_ref {
         NodeRef::Agent { agent_id } => {
+            // Fast path: when ControlCache holds both the agent's admission facts
+            // and its tenant zone projection, derive the zone in 0 DB roundtrips.
+            if let Some(Some(adm)) = state.core.control_cache.agent_admission.get_cached(agent_id)
+                && adm.tenant_id == tenant_id
+                && adm.deleted_at.is_none()
+                && let Some(projs) = state
+                    .core
+                    .control_cache
+                    .tenant_zone_agents
+                    .get_cached(&tenant_id)
+                && let Some(proj) = projs.iter().find(|p| p.id == *agent_id)
+            {
+                let zone = agent_zone_from_projection(state, tenant_id, proj, adm.token_gen)?;
+                return Some((zone, proj.machine_id.clone()));
+            }
             let agent = state
                 .fleet
                 .agents
@@ -2846,6 +2861,48 @@ async fn observed_zone(
             Some((zone, client.machine_id))
         }
     }
+}
+
+fn agent_zone_from_projection(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    proj: &meshharbor_services::dao::agent::AgentZoneProjection,
+    token_gen: u32,
+) -> Option<BusinessZone> {
+    if let Some(conn) = state.org_relay.live_conn(proj.id)
+        && let Ok(device) = AuthenticatedDevice::from_live_parts(
+            meshharbor_core::business_authority::DeviceKind::Agent,
+            tenant_id,
+            proj.id,
+            &proj.machine_id,
+            token_gen,
+        )
+        && let Some(zone) =
+            meshharbor_core::business_authority::connection_zone(&state.core, &device, &conn)
+    {
+        return Some(zone);
+    }
+    if crate::business_isolation::mode(state) != crate::business_isolation::Mode::Off {
+        return None;
+    }
+    if let Some(pinned) = meshharbor_core::business_authority::zone_pin(
+        &state.core.settings.app.business_zone_pins,
+        &proj.id.to_hex(),
+    ) {
+        return Some(pinned);
+    }
+    if let Some(ip) = proj
+        .public_ip
+        .as_deref()
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        && let Some(zone) = state.core.geoip.zone_of_ip(ip)
+    {
+        return Some(zone);
+    }
+    proj.peer_relay_static_endpoints
+        .iter()
+        .filter_map(|e| e.parse::<SocketAddr>().ok())
+        .find_map(|sa| state.core.geoip.zone_of_ip(sa.ip()))
 }
 
 /// How often one node's conflicting addresses are logged.
@@ -3039,7 +3096,7 @@ async fn probe_targets_inner(
         let Some(node) = relay_nodes_by_machine.get(&agent.machine_id) else {
             continue;
         };
-        if !node.is_key_authorized_at(bson::DateTime::now()) {
+        if !node.is_key_authorized_at(now_ms_truncated()) {
             continue;
         }
         let Some(relay_id) = node.id else { continue };
@@ -3164,7 +3221,7 @@ async fn try_backbone_probe_targets_inner(
     let Some(own) = relays.iter().find(|a| a.machine_id == relay.machine_id) else {
         return Ok(Vec::new());
     };
-    let Ok(network) = state.overlay_networks.get_or_create(relay.tenant_id).await else {
+    let Ok(network) = crate::overlay::overlay_network_cached(state, relay.tenant_id).await else {
         return Err(());
     };
     let relay_machine_ids: Vec<String> = relays.iter().map(|a| a.machine_id.clone()).collect();
@@ -3202,7 +3259,7 @@ async fn try_backbone_probe_targets_inner(
         let Some(exit_node) = relay_nodes_by_machine.get(&exit.machine_id) else {
             continue;
         };
-        if !exit_node.is_key_authorized_at(bson::DateTime::now()) {
+        if !exit_node.is_key_authorized_at(now_ms_truncated()) {
             continue;
         }
         let Some(exit_id) = exit_node.id else {
@@ -3296,7 +3353,7 @@ async fn try_backbone_probe_targets_inner(
             let Some(exit_node) = relay_nodes_by_machine.get(&exit.machine_id) else {
                 continue;
             };
-            if !exit_node.is_key_authorized_at(bson::DateTime::now()) {
+            if !exit_node.is_key_authorized_at(now_ms_truncated()) {
                 continue;
             }
             let Some(exit_id) = exit_node.id else {
@@ -3490,7 +3547,7 @@ async fn plan_mint_candidates_with_trial_diagnostics(
     if peer.tenant_id != tenant_id {
         return Err(D::CrossTenant);
     }
-    let now_dt = bson::DateTime::now();
+    let now_dt = now_ms_truncated();
     if !requester.is_key_authorized_at(now_dt) {
         return Err(D::RequesterUnsupported);
     }
@@ -3707,7 +3764,7 @@ async fn plan_mint_candidates_with_trial_diagnostics(
         let Some(node) = relay_nodes_by_machine.remove(&agent.machine_id) else {
             continue;
         };
-        if !node.is_key_authorized_at(bson::DateTime::now()) {
+        if !node.is_key_authorized_at(now_ms_truncated()) {
             continue;
         }
         let Some(relay_id) = node.id else { continue };
@@ -4005,7 +4062,6 @@ async fn rerank_young(state: &NetworkState, reporter: &OverlayNode) {
         .collect();
     let peers_by_id: std::collections::HashMap<ObjectId, OverlayNode> = state
         .overlay_nodes
-        .base
         .find_by_ids(&peer_ids)
         .await
         .unwrap_or_default()
@@ -4024,7 +4080,7 @@ async fn rerank_young(state: &NetworkState, reporter: &OverlayNode) {
         let Some(peer) = peers_by_id.get(&peer_id).filter(|p| {
             p.tenant_id == reporter.tenant_id
                 && p.deleted_at.is_none()
-                && p.is_key_authorized_at(bson::DateTime::now())
+                && p.is_key_authorized_at(now_ms_truncated())
         }) else {
             continue;
         };
@@ -4175,7 +4231,7 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
-    let Ok(member_rows) = state.overlay_nodes.base.find_by_ids(&member_ids).await else {
+    let Ok(member_rows) = state.overlay_nodes.find_by_ids(&member_ids).await else {
         return;
     };
     let members_by_id: std::collections::HashMap<ObjectId, OverlayNode> = member_rows
@@ -4188,7 +4244,7 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
         let (Some(m0), Some(m1)) = (members_by_id.get(&m0_id), members_by_id.get(&m1_id)) else {
             continue;
         };
-        let now_dt = bson::DateTime::now();
+        let now_dt = now_ms_truncated();
         if m0.tenant_id != reporter.tenant_id
             || m1.tenant_id != reporter.tenant_id
             || m0.deleted_at.is_some()
@@ -4438,9 +4494,7 @@ async fn cross_border_zones(
 }
 
 async fn tenant_has_network_zones(state: &NetworkState, tenant_id: ObjectId) -> Result<bool, ()> {
-    state
-        .overlay_networks
-        .find_for_tenant(tenant_id)
+    crate::overlay::find_overlay_network_cached(state, tenant_id)
         .await
         .map(|n| n.is_some_and(|net| !net.zones.is_empty()))
         .map_err(|_| ())
@@ -4648,14 +4702,14 @@ async fn maybe_mint_line(
     }
     let mut charged_relay = None;
     match path_mint::mint(state, requester, peer, warn_only, false, &mut charged_relay).await {
-        Ok(true) => {
+        Ok(path_mint::MintAttempt::Minted) => {
             return if warn_only {
                 MintOutcome::Unavailable
             } else {
                 MintOutcome::Handled
             };
         }
-        Ok(false) => {}
+        Ok(path_mint::MintAttempt::Fallback(_)) => {}
         Err(reason) => {
             // A failed long path is not evidence that a freshly authorized
             // established two-relay line is unusable.
@@ -4930,7 +4984,7 @@ async fn audit_line(state: &NetworkState, s: &OrgRelaySession, warn_only: bool) 
             serve: None,
             vni: Some(vni),
             warn_only,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             denied: None,
             reason: Some(CROSS_BORDER_REASON.into()),
         };
@@ -5723,24 +5777,38 @@ pub async fn maybe_mint(
     }
 
     let mut charged_relay = None;
-    match path_mint::mint(state, requester, peer, warn_only, true, &mut charged_relay).await {
-        Ok(true) => {
+    let cached_pair = match path_mint::mint(
+        state,
+        requester,
+        peer,
+        warn_only,
+        true,
+        &mut charged_relay,
+    )
+    .await
+    {
+        Ok(path_mint::MintAttempt::Minted) => {
             return if warn_only {
                 MintOutcome::Unavailable
             } else {
                 MintOutcome::Handled
             };
         }
-        Ok(false) => {}
+        Ok(path_mint::MintAttempt::Fallback(cached)) => cached,
         Err(reason) => {
-            debug!(%tenant_id, %pk, ?reason, "org-relay: multi-hop attempt failed; replan")
+            debug!(%tenant_id, %pk, ?reason, "org-relay: multi-hop attempt failed; replan");
+            None
         }
-    }
+    };
 
     // An implicit plan rests on live connections, so it mints under the
     // eligibility fence, whose claim also spends its rate budget (once).
     let epoch = state.org_relay.eligibility_generation();
-    let verdict = plan_mint(state, requester, peer).await.and_then(|plan| {
+    let planned = match cached_pair {
+        Some((cached_epoch, verdict)) if cached_epoch == epoch => verdict,
+        _ => plan_mint(state, requester, peer).await,
+    };
+    let verdict = planned.and_then(|plan| {
         let relay_id = plan.relay.id.unwrap_or_default();
         // Gate 5 belongs to minting, not metadata discovery. Preserve its
         // existing requester->relay ceiling and audited refusal behavior.
@@ -5758,7 +5826,7 @@ pub async fn maybe_mint(
     let plan = match verdict {
         Ok(plan) => plan,
         Err(reason) => {
-            info!(%tenant_id, requester = %req_id, peer = %peer_id, ?reason, warn_only, "org-relay: mint refused");
+            debug!(%tenant_id, requester = %req_id, peer = %peer_id, ?reason, warn_only, "org-relay: mint refused");
             audit_mint(
                 state,
                 tenant_id,
@@ -5971,7 +6039,7 @@ pub async fn maybe_mint_fallback(
         return;
     }
     let mut charged_relay = None;
-    match path_mint::mint(
+    let cached_pair = match path_mint::mint(
         state,
         requester,
         peer,
@@ -5981,22 +6049,33 @@ pub async fn maybe_mint_fallback(
     )
     .await
     {
-        Ok(true) => return,
-        Ok(false) => {}
+        Ok(path_mint::MintAttempt::Minted) => return,
+        Ok(path_mint::MintAttempt::Fallback(cached)) => cached,
         Err(reason) => {
-            debug!(%tenant_id, %pk, ?reason, "org-relay: fallback multi-hop attempt failed; replan")
+            debug!(%tenant_id, %pk, ?reason, "org-relay: fallback multi-hop attempt failed; replan");
+            None
         }
-    }
+    };
     // Multi-hop selection awaits fresh reads and may observe policy changes.
     let epoch = state.org_relay.eligibility_generation();
-    let verdict = plan_mint_candidates(state, requester, peer).await;
+    let verdict = match cached_pair {
+        Some((cached_epoch, verdict)) if cached_epoch == epoch => verdict,
+        _ => {
+            let candidates = plan_mint_candidates(state, requester, peer).await;
+            if epoch != state.org_relay.eligibility_generation()
+                || crate::overlay::org_fallback_forced_derp(state, &pk)
+            {
+                return;
+            }
+            candidates
+                .and_then(|plans| plans.into_iter().next().ok_or(PeerRelayDenyReason::NoRelay))
+        }
+    };
     if epoch != state.org_relay.eligibility_generation()
         || crate::overlay::org_fallback_forced_derp(state, &pk)
     {
         return;
     }
-    let verdict =
-        verdict.and_then(|plans| plans.into_iter().next().ok_or(PeerRelayDenyReason::NoRelay));
     match verdict {
         Ok(plan) => {
             let _ = mint_plan(
@@ -6380,16 +6459,109 @@ async fn audit_mint(
         serve: None,
         vni,
         warn_only,
-        at: DateTime::now(),
+        at: now_ms_truncated(),
         denied,
         reason: None,
     };
+    // Best-effort denial rows (`denied.is_some()`) are buffered in RAM and
+    // flushed in bulk every 15 s (plus on audit read and shutdown) via
+    // `PeerRelayAuditDao::insert_batch`. Granted mint rows (`denied.is_none()`)
+    // remain strictly synchronous so security fencing is untouched.
+    if denied.is_some() {
+        let mut buf = state
+            .org_relay
+            .denial_audit_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if buf.len() < MAX_DENIAL_AUDIT_BUFFER {
+            buf.push(event);
+        } else {
+            drop(buf);
+            warn!(
+                cap = MAX_DENIAL_AUDIT_BUFFER,
+                "org-relay: denial audit batch buffer full; dropping event"
+            );
+            state
+                .org_relay
+                .release_mint_audit_reservation(requester, peer, seq);
+        }
+        return;
+    }
     if let Err(e) = state.peer_relay_audit.record(event).await {
         warn!(%e, "org-relay: audit write failed");
         state
             .org_relay
             .release_mint_audit_reservation(requester, peer, seq);
     }
+}
+
+/// Flush all buffered best-effort `peer_relay_audit` denial rows in one
+/// PostgreSQL `UNNEST` batch under `telemetry_write_sem`. Re-queues up to
+/// [`MAX_DENIAL_AUDIT_BUFFER`] on transient DB failure.
+pub async fn flush_pending_denial_audits(state: &NetworkState) -> usize {
+    let has_rows = !state
+        .org_relay
+        .denial_audit_buffer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    if !has_rows {
+        return 0;
+    }
+    let Ok(_permit) = state
+        .core
+        .control_cache
+        .telemetry_write_sem
+        .acquire()
+        .await
+    else {
+        return 0;
+    };
+    let batch = {
+        let mut buf = state
+            .org_relay
+            .denial_audit_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *buf)
+    };
+    if batch.is_empty() {
+        return 0;
+    }
+    match state.peer_relay_audit.insert_batch(&batch).await {
+        Ok(n) => n as usize,
+        Err(e) => {
+            warn!(count = batch.len(), %e, "org-relay: batched denial audit insert failed; re-queuing");
+            let mut buf = state
+                .org_relay
+                .denial_audit_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let room = MAX_DENIAL_AUDIT_BUFFER.saturating_sub(buf.len());
+            if room > 0 {
+                let skip = batch.len().saturating_sub(room);
+                let mut restored = Vec::with_capacity((batch.len() - skip) + buf.len());
+                restored.extend(batch.into_iter().skip(skip));
+                restored.append(&mut *buf);
+                *buf = restored;
+            }
+            0
+        }
+    }
+}
+
+/// Spawn the single 15 s background flusher for buffered `peer_relay_audit`
+/// denial rows.
+pub fn spawn_denial_audit_flusher(state: NetworkState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(DENIAL_AUDIT_FLUSH_SECS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let _ = flush_pending_denial_audits(&state).await;
+        }
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -6503,7 +6675,7 @@ fn revoke_matching_sync(
             serve: None,
             vni: Some(session.vni),
             warn_only: false,
-            at: DateTime::now(),
+            at: now_ms_truncated(),
             denied: None,
             reason: Some(reason.to_string()),
         });
@@ -7067,7 +7239,7 @@ pub async fn reconcile_acl(state: &NetworkState, tenant_id: ObjectId) -> bool {
     invalidate_relay_approved_cache(tenant_id);
     let mut ok = true;
     let mut zones_configured = false;
-    match state.overlay_networks.find_for_tenant(tenant_id).await {
+    match crate::overlay::find_overlay_network_cached(state, tenant_id).await {
         Ok(Some(net)) => {
             zones_configured = !net.zones.is_empty();
             if net.peer_relay_mode == PeerRelayMode::Off {
@@ -7169,7 +7341,7 @@ pub async fn reconcile_acl(state: &NetworkState, tenant_id: ObjectId) -> bool {
         let mut granted = true;
         let mut policy_revoked = false;
         'relays: for relay_id in s.relay_nodes() {
-            let relay = match state.overlay_nodes.base.find_by_id(relay_id).await {
+            let relay = match state.overlay_nodes.find_by_id(relay_id).await {
                 Ok(r) => r,
                 Err(meshharbor_services::dao::base::DaoError::NotFound) => {
                     granted = false;
@@ -7198,7 +7370,7 @@ pub async fn reconcile_acl(state: &NetworkState, tenant_id: ObjectId) -> bool {
                 if m.party.node_id == relay_id {
                     continue;
                 }
-                let node = match state.overlay_nodes.base.find_by_id(m.party.node_id).await {
+                let node = match state.overlay_nodes.find_by_id(m.party.node_id).await {
                     Ok(n) => n,
                     Err(meshharbor_services::dao::base::DaoError::NotFound) => {
                         granted = false;
@@ -7527,9 +7699,9 @@ mod tests {
             "overlay_ip": "100.64.0.9",
             "wg_public_key": "k",
             "status": "online",
-            "last_seen_at": DateTime::now(),
-            "created_at": DateTime::now(),
-            "updated_at": DateTime::now(),
+            "last_seen_at": now_ms_truncated(),
+            "created_at": now_ms_truncated(),
+            "updated_at": now_ms_truncated(),
         }))
         .expect("a minimal node row deserialises");
         n.srflx_endpoints = srflx.iter().map(|s| s.to_string()).collect();

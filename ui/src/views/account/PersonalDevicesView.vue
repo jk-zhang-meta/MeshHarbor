@@ -180,6 +180,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
+import { usePolling } from '@/composables/usePolling'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import {
@@ -373,17 +374,11 @@ watch(
 watch(page, () => {
   void load()
 })
-function visibleRefresh() {
-  if (document.visibilityState === 'visible') void load()
-}
-const refresh = setInterval(visibleRefresh, 30_000)
-document.addEventListener('visibilitychange', visibleRefresh)
+usePolling(() => load(), 30_000, { immediate: false })
 onBeforeUnmount(() => {
   alive = false
   ++generation
-  clearInterval(refresh)
   if (copiedTimer !== null) clearTimeout(copiedTimer)
-  document.removeEventListener('visibilitychange', visibleRefresh)
 })
 </script>
 <style scoped>

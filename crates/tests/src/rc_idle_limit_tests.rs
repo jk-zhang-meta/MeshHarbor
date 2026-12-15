@@ -203,16 +203,42 @@ async fn go_live(
 /// Write the org's idle limit straight into its row (`None` removes it): the
 /// route accepts a minute at the least, and a test should not wait one.
 async fn store_idle_secs(app: &TestApp, seeded: &SeededTenant, secs: Option<i64>) {
-    let tid = bson::oid::ObjectId::parse_str(&seeded.tenant_id).unwrap();
-    let update = match secs {
-        Some(s) => bson::doc! { "$set": { "settings.rc_limits.idle_secs": s } },
-        None => bson::doc! { "$unset": { "settings.rc_limits.idle_secs": "" } },
-    };
-    app.db
-        .collection::<bson::Document>("tenants")
-        .update_one(bson::doc! { "_id": tid }, update)
-        .await
-        .unwrap();
+    let tid = meshharbor_id::ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    match secs {
+        Some(s) => {
+            sqlx::query(
+                "UPDATE tenants \
+                 SET settings = jsonb_set(\
+                     COALESCE(settings, '{}'::jsonb), \
+                     '{rc_limits}', \
+                     jsonb_set(\
+                         COALESCE(CASE WHEN jsonb_typeof(settings->'rc_limits') = 'object' THEN settings->'rc_limits' END, '{}'::jsonb), \
+                         '{idle_secs}', \
+                         to_jsonb($1::bigint), \
+                         true\
+                     ), \
+                     true\
+                 ) \
+                 WHERE id = $2",
+            )
+            .bind(s)
+            .bind(tid)
+            .execute(app.db.pool())
+            .await
+            .unwrap();
+        }
+        None => {
+            sqlx::query(
+                "UPDATE tenants \
+                 SET settings = COALESCE(settings, '{}'::jsonb) #- '{rc_limits,idle_secs}' \
+                 WHERE id = $1",
+            )
+            .bind(tid)
+            .execute(app.db.pool())
+            .await
+            .unwrap();
+        }
+    }
 }
 
 /// The `session_ended` audit row of a session, once it lands.

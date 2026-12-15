@@ -116,7 +116,7 @@ pub enum DetachReason {
 /// The per-session handles a follower contributes to the shared pipeline —
 /// clones of exactly the Arcs its own pump would have consumed.
 pub struct FollowerSink {
-    pub session_id: bson::oid::ObjectId,
+    pub session_id: meshharbor_id::ObjectId,
     pub video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     pub control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     pub keyframe_requested: Arc<AtomicBool>,
@@ -235,14 +235,14 @@ pub struct Pipeline {
     /// False when another pump already owned the key (duplicate profile
     /// race) — this pipeline then runs standalone and never gets followers.
     registered: bool,
-    owner_session: bson::oid::ObjectId,
+    owner_session: meshharbor_id::ObjectId,
 }
 
 impl Pipeline {
     /// Register the calling pump as the owner for `key`. If the key is
     /// already owned (two same-profile pumps raced), the returned pipeline
     /// is standalone — valid, merge helpers are no-ops, no followers.
-    pub fn register(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
+    pub fn register(key: PipelineKey, owner_session: meshharbor_id::ObjectId) -> Self {
         let inner = Arc::new(Mutex::new(PipelineInner::default()));
         inner.lock().unwrap().last_beat_ms.store(now_ms(), Relaxed);
         let mut reg = registry().lock().unwrap();
@@ -308,7 +308,7 @@ impl Pipeline {
     /// capture was stopped at the screen ends them before itself: had it gone
     /// first, they would detach, re-dispatch, and open the capture the person
     /// had just stopped.
-    pub fn follower_sessions(&self) -> Vec<bson::oid::ObjectId> {
+    pub fn follower_sessions(&self) -> Vec<meshharbor_id::ObjectId> {
         self.inner
             .lock()
             .unwrap()
@@ -658,7 +658,7 @@ impl Drop for Pipeline {
 /// teardown aborts the media task) removes the follower from the pipeline.
 pub struct FollowerGuard {
     inner: Arc<Mutex<PipelineInner>>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     detach: Arc<DetachState>,
 }
 
@@ -778,7 +778,7 @@ pub fn try_join(
 /// follower's badge fell back to the selection-derived label and never
 /// showed `shared ×N`. Re-send it now that the DC is live. No-op when the
 /// session isn't a follower or the owner hasn't published yet.
-pub fn replay_video_info(session: bson::oid::ObjectId) {
+pub fn replay_video_info(session: meshharbor_id::ObjectId) {
     let pipelines: Vec<Arc<Mutex<PipelineInner>>> =
         registry().lock().unwrap().values().cloned().collect();
     for inner in pipelines {
@@ -817,7 +817,7 @@ pub fn replay_video_info(session: bson::oid::ObjectId) {
 /// re-syncs onto a keyframe the chunker will actually deliver. No-op when the
 /// session is a leader (not in any pipeline's follower list) — mirrors
 /// [`replay_video_info`], which handles the same race for the control DC.
-pub fn resync_follower(session: bson::oid::ObjectId) {
+pub fn resync_follower(session: meshharbor_id::ObjectId) {
     let pipelines: Vec<Arc<Mutex<PipelineInner>>> =
         registry().lock().unwrap().values().cloned().collect();
     for inner in pipelines {
@@ -845,7 +845,7 @@ pub fn resync_follower(session: bson::oid::ObjectId) {
 /// owner pumps' send tasks (single consumer per DC keeps chunk order for
 /// the browser reassembler).
 fn spawn_follower_chunker(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     chunk_framing: bool,
@@ -943,7 +943,7 @@ pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
 
     use super::test_serial as serial;
 

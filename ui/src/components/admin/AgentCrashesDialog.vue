@@ -90,7 +90,7 @@
                   <div class="text-caption mb-2">{{ fmtAbsolute(c.crashedAtUnix) }}</div>
                   <div class="text-caption text-medium-emphasis mb-2">
                     <strong>{{ t('mh.crash.host') }}</strong> {{ c.hostname }} ·
-                    <strong>{{ t('mh.crash.agent') }}</strong> v{{ c.agentVersion }} ·
+                    <strong>{{ t('mh.crash.agent') }}</strong> v{{ formatDisplayVersion(c.agentVersion) || c.agentVersion }} ·
                     <strong>{{ t('mh.crash.os') }}</strong> {{ c.os }} ·
                     <strong>{{ t('mh.crash.pid') }}</strong> {{ c.pid }} ·
                     <strong>{{ t('mh.crash.reported') }}</strong> {{ fmtRelative(reportedAtUnix(c)) }}
@@ -118,6 +118,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { useAgentStore, type AgentCrash } from '@/stores/agents'
+import { formatDisplayVersion } from '@/utils/format'
 
 const props = defineProps<{
   modelValue: boolean

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notification {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub user_id: ObjectId,
@@ -16,8 +17,8 @@ pub struct Notification {
     pub source: NotificationSource,
     #[serde(default)]
     pub is_read: bool,
-    pub read_at: Option<DateTime>,
-    pub created_at: DateTime,
+    pub read_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,11 +51,28 @@ pub enum NotificationType {
     Other,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn zero_object_id() -> ObjectId {
+    ObjectId::from_bytes([0u8; 12])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NotificationSource {
+    #[serde(default)]
     pub entity_type: String,
+    #[serde(default = "zero_object_id")]
     pub entity_id: ObjectId,
+    #[serde(default)]
     pub actor_id: Option<ObjectId>,
+}
+
+impl Default for NotificationSource {
+    fn default() -> Self {
+        Self {
+            entity_type: String::new(),
+            entity_id: zero_object_id(),
+            actor_id: None,
+        }
+    }
 }
 
 impl Notification {
@@ -70,23 +88,40 @@ mod tests {
     #[test]
     fn a_notification_kind_this_build_does_not_know_is_read_not_refused() {
         assert_eq!(
-            bson::to_bson(&NotificationType::ApprovalRequest).unwrap(),
-            bson::Bson::String("approval_request".into())
+            serde_json::to_value(&NotificationType::ApprovalRequest).unwrap(),
+            serde_json::json!("approval_request")
         );
         assert_eq!(
-            bson::to_bson(&NotificationType::DeviceMoved).unwrap(),
-            bson::Bson::String("device_moved".into())
+            serde_json::to_value(&NotificationType::DeviceMoved).unwrap(),
+            serde_json::json!("device_moved")
         );
         assert_eq!(
-            bson::to_bson(&NotificationType::GpuAlert).unwrap(),
-            bson::Bson::String("gpu_alert".into())
+            serde_json::to_value(&NotificationType::GpuAlert).unwrap(),
+            serde_json::json!("gpu_alert")
         );
-        let doc = bson::doc! { "t": "quorum_reached" };
+        let doc = serde_json::json!({ "t": "quorum_reached" });
         #[derive(Deserialize)]
         struct T {
             t: NotificationType,
         }
-        let t: T = bson::from_document(doc).unwrap();
+        let t: T = serde_json::from_value(doc).unwrap();
         assert!(matches!(t.t, NotificationType::Other));
+    }
+
+    #[test]
+    fn notification_source_deserializes_from_empty_and_ddl_default_json() {
+        let from_empty: NotificationSource =
+            serde_json::from_value(serde_json::json!({})).expect("empty object");
+        assert_eq!(from_empty.entity_type, "");
+        assert_eq!(from_empty.entity_id, ObjectId::from_bytes([0u8; 12]));
+        assert_eq!(from_empty.actor_id, None);
+
+        let from_ddl_default: NotificationSource = serde_json::from_value(serde_json::json!({
+            "entity_type": "",
+            "entity_id": "000000000000000000000000",
+            "actor_id": null
+        }))
+        .expect("ddl default");
+        assert_eq!(from_ddl_default, from_empty);
     }
 }

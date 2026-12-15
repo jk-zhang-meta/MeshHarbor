@@ -25,8 +25,9 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use bson::oid::ObjectId;
 use meshharbor_config::Settings;
+use meshharbor_db::Database;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::turn_creds::{RelayLoadMap, TurnMap};
 use meshharbor_services::{
     AuthService, EmailService, OAuthService, PushService, TaskService,
@@ -36,10 +37,10 @@ use meshharbor_services::{
         used_token::UsedTokenDao, user::UserDao,
     },
 };
-use mongodb::Database;
 
 use crate::{
     cluster::{bus::PodBus, directory::OwnershipDirectory, identity::PodIdentity},
+    control_cache::ControlCache,
     storage::FileStorage,
     user_analytics::GeoIp,
     ws::{redis_pubsub::RedisPubSub, storage::WsStorage},
@@ -135,4 +136,7 @@ pub struct Core {
     /// FR-139 — stateless EdDSA signer + active public verification keys for
     /// offline capabilities (`aud = "mh-offline"`).
     pub offline_cap: Arc<meshharbor_remote_control::offline_cap::OfflineCapSigner>,
+    /// Instance-owned, per-key epoch-fenced control-plane cache and revocation
+    /// broadcast channel shared across core and all pillar modules.
+    pub control_cache: Arc<ControlCache>,
 }

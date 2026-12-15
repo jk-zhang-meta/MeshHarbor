@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_db::models::tenant::{Plan, TenantSettings};
 use serde::{Deserialize, Serialize};
 

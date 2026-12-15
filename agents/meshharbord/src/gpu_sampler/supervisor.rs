@@ -419,7 +419,6 @@ impl GpuSupervisor {
                         }
                     }
                     _ = self.notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
                 continue;
             }

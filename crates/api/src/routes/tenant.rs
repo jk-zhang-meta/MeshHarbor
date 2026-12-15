@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 use axum::{Json, extract::State};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, extractors::auth::AuthUser, state::AppState};
@@ -88,7 +88,7 @@ pub async fn get(
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
 
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
 
     Ok(Json(TenantResponse {
         id: tenant.id.unwrap().to_hex(),
@@ -146,7 +146,7 @@ pub async fn archive(
 ) -> Result<Json<ArchiveResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     if tenant.owner_id != auth.user_id {
         return Err(ApiError::Forbidden(
             "Only the organization's owner can archive it".to_string(),
@@ -180,6 +180,12 @@ pub async fn archive(
     let devices_revoked = archived.devices_revoked;
     let nodes_released = archived.nodes_released;
     let block_quarantined = archived.block_quarantined;
+    state.control_cache.invalidate_tenant_security(tid);
+    crate::state::publish_cache_invalidation(
+        &state.core,
+        serde_json::json!({ "kind": "tenant_security", "tenant_id": tid.to_hex() }),
+    )
+    .await;
 
     tracing::info!(
         owner = %auth.user_id, tenant = %tid, name = %tenant.name,
@@ -207,13 +213,19 @@ pub async fn unarchive(
 ) -> Result<Json<ArchiveResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     if tenant.owner_id != auth.user_id {
         return Err(ApiError::Forbidden(
             "Only the organization's owner can restore it".to_string(),
         ));
     }
     let tenant = state.tenants.set_archived(tid, false).await?;
+    state.control_cache.invalidate_tenant_security(tid);
+    crate::state::publish_cache_invalidation(
+        &state.core,
+        serde_json::json!({ "kind": "tenant_security", "tenant_id": tid.to_hex() }),
+    )
+    .await;
     tracing::info!(owner = %auth.user_id, tenant = %tid, "organization restored");
     Ok(Json(ArchiveResponse {
         id: tid.to_hex(),

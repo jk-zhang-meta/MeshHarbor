@@ -6,7 +6,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::guards::require_permission;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::role::permissions;
@@ -57,7 +57,6 @@ pub async fn make_temporary(
     let agent = state
         .fleet
         .agents
-        .base
         .find_by_id(aid)
         .await
         .map_err(|_| ApiError::NotFound("No such device".into()))?;
@@ -334,7 +333,6 @@ pub async fn make_permanent(
     let agent = state
         .fleet
         .agents
-        .base
         .find_by_id(aid)
         .await
         .map_err(|_| ApiError::NotFound("No such device".into()))?;

@@ -25,12 +25,14 @@ vi.mock('@/api/client', () => {
   }
 })
 
+const mockFetchAgents = vi.fn().mockResolvedValue(undefined)
+
 vi.mock('@/stores/agents', () => ({
   useAgentStore: () => ({
     agents: [
       { id: 'ag-perm-1', name: 'build-box', display_name: 'Build Box' },
     ],
-    fetchAgents: vi.fn().mockResolvedValue(undefined),
+    fetchAgents: mockFetchAgents,
   }),
 }))
 
@@ -291,5 +293,42 @@ describe('TemporaryDevicesSection', () => {
     await flushPromises()
 
     expect(api.delete).toHaveBeenCalledWith('/tenant/t-1/device-invite/inv-del')
+  })
+
+  it('drops detached revoke continuation after unmount so old tenant never calls fetchAgents (P1-24)', async () => {
+    let resolveDelete!: (v: unknown) => void
+    vi.mocked(api.get).mockResolvedValueOnce({ items: [baseRow({ id: 'inv-del' })], active_count: 1 })
+    vi.mocked(api.delete).mockReturnValueOnce(
+      new Promise((r) => {
+        resolveDelete = r
+      }),
+    )
+
+    wrapper = mount(TemporaryDevicesSection, {
+      props: { tenantId: 'ten-a' },
+      global: { plugins: [vuetify] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    mockFetchAgents.mockClear()
+
+    await wrapper.get('[data-testid="temp-revoke-inv-del"]').trigger('click')
+    await flushPromises()
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Confirm',
+    )
+    confirmBtn!.click()
+    await flushPromises()
+
+    // Unmount (as happens when switching orgs) while DELETE is still in flight.
+    wrapper.unmount()
+    wrapper = undefined
+
+    resolveDelete({})
+    await flushPromises()
+
+    // Detached continuation must NOT call fetchAgents('ten-a') or refresh().
+    expect(mockFetchAgents).not.toHaveBeenCalled()
+    expect(api.get).toHaveBeenCalledTimes(1)
   })
 })

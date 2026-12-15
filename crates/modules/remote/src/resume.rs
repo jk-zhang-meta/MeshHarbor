@@ -48,11 +48,11 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use bson::DateTime;
-use bson::oid::ObjectId;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use meshharbor_core::AgentCtx;
 use meshharbor_core::cluster::session_slots::{Lease, SlotScope};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_mod_fleet::hub::{Resumed, ResumedSession, RowEnd};
 use meshharbor_remote_control::models::{EndReason, EndSource, RemoteSession, SessionPhase};
 use meshharbor_remote_control::signaling::Role;
@@ -69,7 +69,7 @@ use crate::slots::SlotDecision;
 /// dated by, and the hub's in-memory reap (`None`). The device's own end of
 /// one, reported after its hello, replaces the reason ([`device_end`]).
 /// Filled only under a window; released when the connection closes.
-pub type RegistrationEnds = DashMap<String, HashMap<ObjectId, Option<DateTime>>>;
+pub type RegistrationEnds = DashMap<String, HashMap<ObjectId, Option<DateTime<Utc>>>>;
 
 /// Remember that this connection's registration ended `session_id` without
 /// seeing its end.
@@ -77,7 +77,7 @@ fn note_registration_end(
     state: &RemoteState,
     ctx: &AgentCtx,
     session_id: ObjectId,
-    inferred_at: Option<DateTime>,
+    inferred_at: Option<DateTime<Utc>>,
 ) {
     state
         .registration_ends
@@ -112,7 +112,7 @@ pub async fn on_hello(state: &RemoteState, ctx: &AgentCtx) {
 /// when it was detached, else its last stats merge, else when it went live
 /// (else when it was asked for). Never the reader's clock, so a row left
 /// open for weeks adds no hours.
-pub fn inferred_end(row: &RemoteSession) -> DateTime {
+pub fn inferred_end(row: &RemoteSession) -> DateTime<Utc> {
     row.detached_at
         .or(row.stats_at)
         .or(row.started_at)
@@ -221,7 +221,7 @@ pub async fn claim_as_read(
         );
     }
     let seq = row.attach_seq;
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     if row.resume_by.is_some_and(|by| by <= now) {
         let at = inferred_end(&row);
         note_registration_end(state, ctx, session_id, Some(at));
@@ -441,8 +441,8 @@ pub async fn claim_as_read(
 /// claims it next resumes it at that number, and the sweep ends it if none
 /// does. A write a newer claim's commit overtook lands nowhere.
 async fn write_back(state: &RemoteState, ctx: &AgentCtx, session_id: ObjectId, attach_seq: u32) {
-    let resume_by = DateTime::from_millis(
-        DateTime::now()
+    let resume_by = from_millis(
+        now_ms_truncated()
             .timestamp_millis()
             .saturating_add(i64::from(ctx.resume.window_secs).saturating_mul(1000)),
     );
@@ -494,7 +494,7 @@ async fn commit(
     ctx: &AgentCtx,
     session_id: ObjectId,
     mut seq: u32,
-    mut now: DateTime,
+    mut now: DateTime<Utc>,
 ) -> Option<u32> {
     let agent = ctx.agent_id;
     let mut retried = false;
@@ -548,7 +548,7 @@ async fn commit(
             );
             return None;
         }
-        now = DateTime::now();
+        now = now_ms_truncated();
         let claimable = row.phase == SessionPhase::Active
             && row.agent_id == agent
             && row.resume_by.is_none_or(|by| by > now);
@@ -737,7 +737,7 @@ pub async fn device_end(
             session_id,
             reason,
             inferred_at,
-            DateTime::now(),
+            now_ms_truncated(),
         )
         .await
     {
@@ -828,7 +828,7 @@ mod tests {
         stats: Option<i64>,
         detached: Option<i64>,
     ) -> RemoteSession {
-        let at = DateTime::from_millis;
+        let at = from_millis;
         RemoteSession {
             id: Some(ObjectId::new()),
             agent_id: ObjectId::new(),
@@ -858,7 +858,7 @@ mod tests {
     /// row's own last clock.
     #[test]
     fn an_inferred_end_is_the_rows_own_last_clock() {
-        let at = DateTime::from_millis;
+        let at = from_millis;
         assert_eq!(inferred_end(&row(1, Some(2), Some(3), Some(4))), at(4));
         assert_eq!(inferred_end(&row(1, Some(2), Some(3), None)), at(3));
         assert_eq!(inferred_end(&row(1, Some(2), None, None)), at(2));

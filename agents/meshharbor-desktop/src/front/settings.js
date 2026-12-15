@@ -15,6 +15,30 @@
   let lastStatus = null;
   let lastEntries = null;
   let cfgSeq = 0;
+  let cfgDirty = false;
+  let renameBaseline = '';
+  let serverBaseline = '';
+  const dirtyCfgDrafts = new Map();
+  const dirtyBasicDrafts = new Set();
+
+  function hasDirtySettingsDrafts() {
+    return dirtyCfgDrafts.size > 0 || dirtyBasicDrafts.size > 0;
+  }
+
+  // P0-1: independently owned dirty-form eviction lease for Settings drafts.
+  function syncSettingsDraftLease() {
+    if (window.MeshHarbor && typeof window.MeshHarbor.setLifecycleLease === 'function') {
+      window.MeshHarbor.setLifecycleLease('settings_draft_dirty', hasDirtySettingsDrafts());
+    }
+  }
+
+  function isOnSettingsView() {
+    return (
+      !window.MeshHarbor ||
+      typeof window.MeshHarbor.currentView !== 'function' ||
+      window.MeshHarbor.currentView() === 'settings'
+    );
+  }
 
   function epochNow() {
     return typeof get === 'function' ? get('authEpoch') : 0;
@@ -87,7 +111,12 @@
   function resetSettingsForIdentityChange() {
     cfgSeq += 1;
     cfgLoaded = false;
+    cfgDirty = false;
     lastEntries = null;
+    renameBaseline = '';
+    dirtyCfgDrafts.clear();
+    dirtyBasicDrafts.delete('device_name');
+    syncSettingsDraftLease();
     const container = $('cfg-rows');
     if (container) container.replaceChildren();
     hide($('cfg-search-wrap'));
@@ -140,8 +169,16 @@
       typeof isPersonalSignedIn !== 'function' &&
       typeof s.personal_enrolled !== 'boolean' &&
       typeof s.enrolled !== 'boolean';
-    if (rename && !rename.matches(':focus') && s.device_name && (signedIn || allowMinimalTestFill)) {
-      rename.value = s.name_sync?.proposed_name || s.device_name;
+    if (
+      rename &&
+      (!rename.matches || !rename.matches(':focus')) &&
+      !dirtyBasicDrafts.has('device_name') &&
+      s.device_name &&
+      (signedIn || allowMinimalTestFill)
+    ) {
+      const nextRename = s.name_sync?.proposed_name || s.device_name;
+      rename.value = nextRename;
+      renameBaseline = nextRename;
     }
     const ns = s.name_sync;
     const syncFailed = t('st.rename.syncFailed', null, 'synchronization failed');
@@ -531,19 +568,46 @@
       ta.spellcheck = false;
       ta.className = 'mono small';
       ta.style.width = '100%';
+      let baseline = '';
       try {
-        ta.value = val ? JSON.stringify(JSON.parse(val), null, 2) : '';
+        baseline = val ? JSON.stringify(JSON.parse(val), null, 2) : '';
       } catch {
-        ta.value = val;
+        baseline = val;
       }
+      if (dirtyCfgDrafts.has(entry.key)) {
+        const draftVal = dirtyCfgDrafts.get(entry.key);
+        if (draftVal === baseline) {
+          dirtyCfgDrafts.delete(entry.key);
+        } else {
+          ta.value = draftVal;
+        }
+      }
+      if (!dirtyCfgDrafts.has(entry.key)) {
+        ta.value = baseline;
+      }
+      ta.addEventListener('input', () => {
+        if (ta.value !== baseline) {
+          dirtyCfgDrafts.set(entry.key, ta.value);
+        } else {
+          dirtyCfgDrafts.delete(entry.key);
+        }
+        syncSettingsDraftLease();
+      });
       const save = document.createElement('button');
       save.type = 'button';
       save.textContent = t('common.save', null, 'Save');
       save.addEventListener('click', async () => {
         save.disabled = true;
         const entryBack = await applyCfg(entry.key, ta.value.trim(), row);
-        if (entryBack && entryBack.value) {
-          try { ta.value = JSON.stringify(JSON.parse(entryBack.value), null, 2); } catch {}
+        if (entryBack) {
+          let nextBase = '';
+          if (entryBack.value) {
+            try { nextBase = JSON.stringify(JSON.parse(entryBack.value), null, 2); } catch { nextBase = entryBack.value; }
+          }
+          baseline = nextBase;
+          ta.value = nextBase;
+          dirtyCfgDrafts.delete(entry.key);
+          syncSettingsDraftLease();
         }
         save.disabled = false;
       });
@@ -558,18 +622,42 @@
       input.type = 'text';
       input.spellcheck = false;
       input.className = 'mono small';
-      input.value = val;
+      let baseline = val;
+      if (dirtyCfgDrafts.has(entry.key)) {
+        const draftVal = dirtyCfgDrafts.get(entry.key);
+        if (draftVal === baseline) {
+          dirtyCfgDrafts.delete(entry.key);
+        } else {
+          input.value = draftVal;
+        }
+      }
+      if (!dirtyCfgDrafts.has(entry.key)) {
+        input.value = baseline;
+      }
       input.style.flex = '1';
       if (entry.kind === 'list') {
         input.placeholder = t('st.cfg.listPlaceholder', null, 'e.g. 192.168.1.0/24, 10.0.0.0/8');
       }
+      input.addEventListener('input', () => {
+        if (input.value !== baseline) {
+          dirtyCfgDrafts.set(entry.key, input.value);
+        } else {
+          dirtyCfgDrafts.delete(entry.key);
+        }
+        syncSettingsDraftLease();
+      });
       const save = document.createElement('button');
       save.type = 'button';
       save.textContent = t('common.save', null, 'Save');
       const submit = async () => {
         save.disabled = true;
         const entryBack = await applyCfg(entry.key, input.value.trim(), row);
-        if (entryBack) input.value = entryBack.value == null ? '' : entryBack.value;
+        if (entryBack) {
+          baseline = entryBack.value == null ? '' : entryBack.value;
+          input.value = baseline;
+          dirtyCfgDrafts.delete(entry.key);
+          syncSettingsDraftLease();
+        }
         save.disabled = false;
       };
       save.addEventListener('click', submit);
@@ -736,6 +824,8 @@
       if (mine !== cfgSeq || !isSignedInForSettings() || (get && get('authEpoch') !== epoch)) return;
       renderCfg(entries);
       cfgLoaded = true;
+      cfgDirty = false;
+      syncSettingsDraftLease();
     } catch (e) {
       if (mine !== cfgSeq || !isSignedInForSettings() || (get && get('authEpoch') !== epoch)) return;
       container.replaceChildren();
@@ -753,6 +843,38 @@
 
   /* ── S2: log viewer — bounded TailLog polls, client-side filter ──── */
   let logTimer = null;
+  let logFollowWanted = false;
+
+  function isDocHidden() {
+    return (
+      typeof document !== 'undefined' &&
+      (document.hidden === true || document.visibilityState === 'hidden')
+    );
+  }
+
+  function stopLogTimer() {
+    if (logTimer) {
+      clearInterval(logTimer);
+      logTimer = null;
+    }
+  }
+
+  function syncLogTimer() {
+    stopLogTimer();
+    const onSettings =
+      !window.MeshHarbor ||
+      typeof window.MeshHarbor.currentView !== 'function' ||
+      window.MeshHarbor.currentView() === 'settings';
+    if (logFollowWanted && isSignedInForSettings() && onSettings && !isDocHidden()) {
+      logTimer = setInterval(() => {
+        if (isDocHidden()) {
+          stopLogTimer();
+          return;
+        }
+        void refreshLog();
+      }, 3000);
+    }
+  }
 
   async function refreshLog() {
     if (!isSignedInForSettings()) {
@@ -785,13 +907,8 @@
   }
 
   function setLogFollow(onOff) {
-    if (logTimer) { clearInterval(logTimer); logTimer = null; }
-    if (onOff && isSignedInForSettings()) {
-      logTimer = setInterval(() => {
-        if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return;
-        void refreshLog();
-      }, 3000);
-    }
+    logFollowWanted = Boolean(onOff);
+    syncLogTimer();
   }
 
   function paintAppearanceButtons(activeTheme) {
@@ -914,7 +1031,15 @@
         serverCard.appendChild(statusEl);
       }
       if (input && window.MeshHarbor && typeof window.MeshHarbor.getDefaultServerUrl === 'function') {
-        input.value = window.MeshHarbor.getDefaultServerUrl();
+        serverBaseline = window.MeshHarbor.getDefaultServerUrl();
+        input.value = serverBaseline;
+      }
+      if (input && typeof input.addEventListener === 'function') {
+        input.addEventListener('input', () => {
+          if (input.value !== serverBaseline) dirtyBasicDrafts.add('default_server');
+          else dirtyBasicDrafts.delete('default_server');
+          syncSettingsDraftLease();
+        });
       }
       let savingServer = false;
       const saveServer = async () => {
@@ -942,7 +1067,10 @@
             const res = await invoke('cmd_default_server_set', { url: checked.value || null });
             persisted = typeof res === 'string' ? res.trim() : '';
           }
-          input.value = persisted || '';
+          serverBaseline = persisted || '';
+          input.value = serverBaseline;
+          dirtyBasicDrafts.delete('default_server');
+          syncSettingsDraftLease();
           if (statusEl) {
             statusEl.textContent = t('st.server.saved', null, 'Saved');
             statusEl.className = 'muted small';
@@ -968,8 +1096,9 @@
         saveBtn.addEventListener('click', () => void saveServer());
       }
       document.addEventListener('meshharbor:default-server', (ev) => {
-        if (!input || (typeof input.matches === 'function' && input.matches(':focus'))) return;
         const nextVal = ev && typeof ev.detail === 'string' ? ev.detail : '';
+        serverBaseline = nextVal;
+        if (!input || dirtyBasicDrafts.has('default_server') || (typeof input.matches === 'function' && input.matches(':focus'))) return;
         if (input.value !== nextVal) input.value = nextVal;
       });
     }
@@ -997,13 +1126,15 @@
       const srvInput = $('st-default-server-input') || $('st-server-input');
       if (
         srvInput &&
+        !dirtyBasicDrafts.has('default_server') &&
         (!srvInput.matches || !srvInput.matches(':focus')) &&
         window.MeshHarbor &&
         typeof window.MeshHarbor.getDefaultServerUrl === 'function'
       ) {
-        srvInput.value = window.MeshHarbor.getDefaultServerUrl();
+        serverBaseline = window.MeshHarbor.getDefaultServerUrl();
+        srvInput.value = serverBaseline;
       }
-      if (isSignedInForSettings()) void loadCfg(false);
+      if (isSignedInForSettings()) void loadCfg(cfgDirty);
     } else {
       // Leaving Settings pauses a running follow (checkbox state stays).
       setLogFollow(false);
@@ -1039,6 +1170,14 @@
       }
     });
 
+    const renameInputEl = $('rename-input');
+    if (renameInputEl && typeof renameInputEl.addEventListener === 'function') {
+      renameInputEl.addEventListener('input', () => {
+        if (renameInputEl.value !== renameBaseline) dirtyBasicDrafts.add('device_name');
+        else dirtyBasicDrafts.delete('device_name');
+        syncSettingsDraftLease();
+      });
+    }
     const renameForm = $('rename-form');
     if (renameForm) renameForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -1050,6 +1189,9 @@
       try {
         const report = await invoke('cmd_set_device_name', { name });
         if (!isSignedInForSettings() || epoch !== epochNow()) return;
+        renameBaseline = name;
+        dirtyBasicDrafts.delete('device_name');
+        syncSettingsDraftLease();
         paintStatus(report);
         showResult(
           t('st.rename.queued', null, 'Name proposal queued; the canonical name changes after server acceptance.'),
@@ -1165,6 +1307,40 @@
     if (logFollow) logFollow.addEventListener('change', (ev) => {
       setLogFollow(ev.target.checked);
       if (ev.target.checked) void refreshLog();
+    });
+
+    // P1-12: invalidate cached Settings entries when daemon config changes
+    // (reconnect, push event, or another view such as Recordings updating `record_dir`)
+    // and reconcile immediately if visible while preserving unsaved drafts.
+    function markConfigStale() {
+      cfgDirty = true;
+      if (!isDocHidden() && isSignedInForSettings() && isOnSettingsView()) {
+        void loadCfg(true);
+      }
+    }
+    document.addEventListener('meshharbor:daemon-events', (ev) => {
+      const detail = ev && ev.detail;
+      if (detail && (detail.config || detail.reconnected)) {
+        markConfigStale();
+      }
+    });
+    document.addEventListener('meshharbor:config-changed', () => {
+      markConfigStale();
+    });
+
+    // Suspend logTimer on hide WITHOUT clearing the user's log-follow preference;
+    // resume automatically when the window becomes visible again, and reconcile
+    // stale Settings config on warm-restore while preserving unsaved drafts.
+    document.addEventListener('visibilitychange', () => {
+      if (isDocHidden()) {
+        stopLogTimer();
+      } else if (isSignedInForSettings() && isOnSettingsView()) {
+        if (cfgDirty) void loadCfg(true);
+        if (logFollowWanted) {
+          syncLogTimer();
+          void refreshLog();
+        }
+      }
     });
 
     document.addEventListener('meshharbor:lang', () => {

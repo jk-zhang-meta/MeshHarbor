@@ -303,7 +303,7 @@
                 :icon="step.state === 'done' ? 'mdi-check-circle' : step.state === 'active' ? 'mdi-loading' : 'mdi-circle-outline'"
                 :color="step.state === 'done' ? 'success' : step.state === 'active' ? 'primary' : 'grey'"
                 size="16"
-                :class="{ 'spin-icon': step.state === 'active' }"
+                :class="{ 'spin-icon mh-ambient-animation': step.state === 'active' }"
               />
               <span :class="step.state === 'pending' ? 'text-medium-emphasis' : ''">{{ step.label }}</span>
             </div>
@@ -439,6 +439,7 @@ import { useAgentStore } from '@/stores/agents'
 import { useRoleStore } from '@/stores/role'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { useVisibleClock } from '@/composables/useVisibleClock'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DeviceFeatureSummary from './DeviceFeatureSummary.vue'
 import type { DeviceAccessFeatures } from '@/utils/deviceFeatures'
@@ -552,7 +553,7 @@ const loadingList = ref(false)
 const rows = ref<InviteRow[]>([])
 const error = ref<string | null>(null)
 const filter = ref<'active' | 'all'>('active')
-const nowMs = ref(Date.now())
+const nowMs = useVisibleClock(30_000)
 const rowBusyId = ref<string | null>(null)
 const copiedKey = ref('')
 const copyError = ref<string | null>(null)
@@ -691,16 +692,19 @@ async function copyText(text: string, key: string): Promise<boolean> {
   }
 }
 
+let disposed = false
+let tenantGen = 0
 let listSeq = 0
 async function refresh() {
   const seq = ++listSeq
+  const gen = tenantGen
   const tid = props.tenantId
   error.value = null
-  if (!tid) return
+  if (!tid || disposed) return
   loadingList.value = true
   try {
     const r = await api.get<ListResponse>(`/tenant/${tid}/device-invite`)
-    if (seq !== listSeq) return
+    if (disposed || seq !== listSeq || gen !== tenantGen || props.tenantId !== tid) return
     rows.value = r.items
     available.value = true
     const count = typeof r.active_count === 'number'
@@ -708,7 +712,7 @@ async function refresh() {
       : r.items.filter((x) => x.state !== 'ended').length
     emit('updated', count)
   } catch (e) {
-    if (seq !== listSeq) return
+    if (disposed || seq !== listSeq || gen !== tenantGen || props.tenantId !== tid) return
     const status = e instanceof ApiError ? e.status : 0
     if (status === 403 || status === 404 || isFeatureDisabled503(e)) {
       available.value = false
@@ -718,7 +722,7 @@ async function refresh() {
       error.value = message(e)
     }
   } finally {
-    if (seq === listSeq) loadingList.value = false
+    if (!disposed && seq === listSeq && gen === tenantGen) loadingList.value = false
   }
 }
 
@@ -796,11 +800,12 @@ function stopLivePoll() {
 function startLivePoll(inviteId: string, tid: string) {
   stopLivePoll()
   const token = pollToken
+  const gen = tenantGen
   const tick = async () => {
-    if (token !== pollToken || !createOpen.value || !created.value) return
+    if (disposed || token !== pollToken || gen !== tenantGen || props.tenantId !== tid || !createOpen.value || !created.value) return
     try {
       const r = await api.get<ListResponse>(`/tenant/${tid}/device-invite?id=${encodeURIComponent(inviteId)}`)
-      if (token !== pollToken) return
+      if (disposed || token !== pollToken || gen !== tenantGen || props.tenantId !== tid) return
       const match = r.items.find((x) => x.id === inviteId)
       if (match) {
         liveRow.value = match
@@ -813,7 +818,7 @@ function startLivePoll(inviteId: string, tid: string) {
     } catch {
       // Transient poll failure; keep retrying while dialog is open.
     }
-    if (token === pollToken && createOpen.value && created.value) {
+    if (!disposed && token === pollToken && gen === tenantGen && props.tenantId === tid && createOpen.value && created.value) {
       pollTimer = setTimeout(() => void tick(), 3000)
     }
   }
@@ -930,19 +935,24 @@ function openRenew(r: InviteRow) {
 
 async function renew() {
   if (!renewing.value) return
+  const tid = props.tenantId
+  const gen = tenantGen
+  const target = renewing.value
   busy.value = true
   formError.value = null
   try {
-    const res = await api.post<InviteRow>(`/tenant/${props.tenantId}/device-invite/${renewing.value.id}/renew`, {
+    const res = await api.post<InviteRow>(`/tenant/${tid}/device-invite/${target.id}/renew`, {
       duration_secs: secs(renewForm.amount, renewForm.unit),
     })
+    showSuccess(t('tempDevices.renewedToast', { until: fmt(res?.access_until_ms || target.access_until_ms) }))
+    if (disposed || gen !== tenantGen || props.tenantId !== tid) return
     renewOpen.value = false
-    showSuccess(t('tempDevices.renewedToast', { until: fmt(res?.access_until_ms || renewing.value.access_until_ms) }))
     void refresh()
   } catch (e) {
+    if (disposed || gen !== tenantGen || props.tenantId !== tid) return
     formError.value = message(e)
   } finally {
-    busy.value = false
+    if (!disposed && gen === tenantGen) busy.value = false
   }
 }
 
@@ -979,18 +989,24 @@ function askRevoke(r: InviteRow) {
 }
 
 async function doRevoke(r: InviteRow) {
+  const tid = props.tenantId
+  const gen = tenantGen
   rowBusyId.value = r.id
   try {
-    await api.delete(`/tenant/${props.tenantId}/device-invite/${r.id}`)
+    await api.delete(`/tenant/${tid}/device-invite/${r.id}`)
     showSuccess(t('tempDevices.revokedToast'))
+    // P1-24: Drop detached continuations after unmount or tenant switch so a
+    // late Tenant A revoke never refreshes Tenant A into Tenant B's agent store.
+    if (disposed || gen !== tenantGen || props.tenantId !== tid) return
     void refresh()
-    void agentStore.fetchAgents(props.tenantId)
+    void agentStore.fetchAgents(tid)
   } catch (e) {
+    if (disposed || gen !== tenantGen || props.tenantId !== tid) return
     const msg = message(e)
     error.value = msg
     showError(msg)
   } finally {
-    if (rowBusyId.value === r.id) rowBusyId.value = null
+    if (!disposed && gen === tenantGen && rowBusyId.value === r.id) rowBusyId.value = null
   }
 }
 
@@ -1006,18 +1022,22 @@ function askMakePermanent(r: InviteRow) {
 }
 
 async function doMakePermanent(r: InviteRow) {
+  const tid = props.tenantId
+  const gen = tenantGen
   rowBusyId.value = r.id
   try {
-    await api.delete(`/tenant/${props.tenantId}/agent/${r.agent_id}/temporary`)
+    await api.delete(`/tenant/${tid}/agent/${r.agent_id}/temporary`)
     showSuccess(t('tempDevices.madePermanentToast', { name: r.device_name || r.id }))
+    if (disposed || gen !== tenantGen || props.tenantId !== tid) return
     void refresh()
-    void agentStore.fetchAgents(props.tenantId)
+    void agentStore.fetchAgents(tid)
   } catch (e) {
+    if (disposed || gen !== tenantGen || props.tenantId !== tid) return
     const msg = message(e)
     error.value = msg
     showError(msg)
   } finally {
-    if (rowBusyId.value === r.id) rowBusyId.value = null
+    if (!disposed && gen === tenantGen && rowBusyId.value === r.id) rowBusyId.value = null
   }
 }
 
@@ -1034,14 +1054,17 @@ function openConvert() {
   void roleStore.fetchRoles(props.tenantId)
 }
 async function convert() {
+  const tid = props.tenantId
+  const gen = tenantGen
   busy.value = true
   formError.value = null
   convertDone.value = null
   let ok = 0
   const failed: string[] = []
   for (const id of convertForm.agents) {
+    if (disposed || gen !== tenantGen || props.tenantId !== tid) break
     try {
-      await api.post(`/tenant/${props.tenantId}/agent/${id}/temporary`, {
+      await api.post(`/tenant/${tid}/agent/${id}/temporary`, {
         duration_secs: secs(convertForm.amount, convertForm.unit),
         allow_role_ids: convertForm.roles,
       })
@@ -1051,6 +1074,7 @@ async function convert() {
       failed.push(`${name}: ${message(e)}`)
     }
   }
+  if (disposed || gen !== tenantGen || props.tenantId !== tid) return
   busy.value = false
   convertForm.agents = []
   if (ok) {
@@ -1061,22 +1085,23 @@ async function convert() {
   void refresh()
 }
 
-let clockTimer: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
   void refresh()
-  clockTimer = setInterval(() => {
-    nowMs.value = Date.now()
-  }, 30_000)
 })
 onBeforeUnmount(() => {
+  disposed = true
+  tenantGen++
+  listSeq++
   createSeq++
   stopLivePoll()
-  if (clockTimer !== null) clearInterval(clockTimer)
   if (copiedTimer !== null) clearTimeout(copiedTimer)
 })
 watch(
   () => props.tenantId,
   () => {
+    tenantGen++
+    listSeq++
+    rowBusyId.value = null
     stopLivePoll()
     closeCreate()
     void refresh()

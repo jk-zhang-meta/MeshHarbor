@@ -24,7 +24,9 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{
+    DateTimeExt, DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated, parse_rfc3339_str,
+};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 use meshharbor_db::models::{TenantSettings, role::permissions};
 use meshharbor_remote_control::models::{
@@ -110,7 +112,7 @@ pub async fn get_org_settings(
     let tid = tenant_of(&tenant_id)?;
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(OrgKeepBusySettings::of(&tenant.settings)))
 }
 
@@ -146,7 +148,7 @@ pub async fn set_org_settings(
         validate_pattern(pattern)?;
     }
 
-    let before = state.tenants.base.find_by_id(tid).await?.settings;
+    let before = state.tenants.find_by_id(tid).await?.settings;
     let after = state
         .tenants
         .set_keep_busy_settings(
@@ -156,6 +158,7 @@ pub async fn set_org_settings(
         )
         .await?
         .settings;
+    state.core.control_cache.invalidate_tenant(tid);
 
     // The history: only what changed, and who changed it.
     let mut changed = Vec::new();
@@ -183,7 +186,7 @@ pub async fn set_org_settings(
                 tenant_id: tid,
                 agent_id: None,
                 agent_name: None,
-                at: DateTime::now(),
+                at: now_ms_truncated(),
                 kind,
                 source: KeepBusyEventSource::Server,
                 actor_user_id: Some(auth.user_id),
@@ -228,7 +231,7 @@ pub async fn set_org_settings(
 /// username the token carries — a row must name SOMEONE even when the user
 /// read fails.
 async fn actor_name(state: &FleetState, auth: &AuthUser) -> String {
-    match state.users.base.find_by_id(auth.user_id).await {
+    match state.users.find_by_id(auth.user_id).await {
         Ok(u) if !u.display_name.trim().is_empty() => u.display_name,
         _ => auth.username.clone(),
     }
@@ -261,9 +264,9 @@ pub const DEFAULT_LIMIT: i64 = 50;
 pub fn parse_before(s: &str) -> Result<DateTime, ApiError> {
     let s = s.trim();
     if let Ok(ms) = s.parse::<i64>() {
-        return Ok(DateTime::from_millis(ms));
+        return Ok(from_millis(ms));
     }
-    DateTime::parse_rfc3339_str(s)
+    parse_rfc3339_str(s)
         .map_err(|_| ApiError::BadRequest("Invalid before: RFC 3339 or unix milliseconds".into()))
 }
 
@@ -296,7 +299,7 @@ impl From<KeepBusyEvent> for KeepBusyEventRow {
             tenant_id: e.tenant_id.to_hex(),
             agent_id: e.agent_id.map(|i| i.to_hex()),
             agent_name: e.agent_name,
-            at: e.at.try_to_rfc3339_string().unwrap_or_default(),
+            at: e.at.to_rfc3339_utc(),
             kind: e.kind,
             source: e.source,
             actor_user_id: e.actor_user_id.map(|i| i.to_hex()),
@@ -477,7 +480,7 @@ pub async fn record_device_edge(
         tenant_id,
         agent_id: Some(agent_id),
         agent_name: (!label.is_empty()).then(|| label.to_string()),
-        at: DateTime::now(),
+        at: now_ms_truncated(),
         kind,
         source: KeepBusyEventSource::Device,
         actor_user_id: None,
@@ -627,7 +630,7 @@ mod tests {
         assert_eq!(iso.timestamp_millis() % 1000, 250, "the fraction survives");
         assert_eq!(
             iso,
-            DateTime::from_millis(parse_before("1791720000250").unwrap().timestamp_millis()),
+            from_millis(parse_before("1791720000250").unwrap().timestamp_millis()),
             "one instant, both spellings"
         );
         assert!(parse_before("yesterday").is_err());

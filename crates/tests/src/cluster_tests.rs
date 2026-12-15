@@ -194,7 +194,7 @@ async fn cross_pod_session_relays_without_nudge() {
         crate::agent_presence_tests::enroll(&app1, &seeded, "mach-rcrelay-a").await;
     let mut agent_ws = crate::agent_presence_tests::connect_agent(&app1, &agent_token).await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = meshharbor_id::ObjectId::parse_str(&agent_id).unwrap();
 
     // KEY-LESS controller on the OTHER pod.
     let (mut ctrl_ws, _) = connect_async(&format!(
@@ -348,13 +348,13 @@ async fn nudge_verb_reasons_cooldown_and_idle_cycle() {
         crate::agent_presence_tests::enroll(&app1, &seeded, "mach-nudgev-a").await;
     let mut agent_ws = crate::agent_presence_tests::connect_agent(&app1, &agent_token).await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = meshharbor_id::ObjectId::parse_str(&agent_id).unwrap();
     let b2 = app2.state.cluster_bus.clone().unwrap();
     let pod1 = app1.state.pod.pod_id.clone();
     let body = serde_json::json!({ "agent_id": agent_id });
 
     // (a) tunnel session TARGETING the agent: refused, truthfully.
-    let fake_session = bson::oid::ObjectId::new();
+    let fake_session = meshharbor_id::ObjectId::new();
     app1.state
         .network()
         .tunnel_sessions_by_target_agent
@@ -439,7 +439,7 @@ async fn kick_ctrl_event_applies_cross_pod() {
         crate::agent_presence_tests::enroll(&app1, &seeded, "mach-kickx-a").await;
     let _agent_ws = crate::agent_presence_tests::connect_agent(&app1, &agent_token).await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = meshharbor_id::ObjectId::parse_str(&agent_id).unwrap();
     assert!(app1.state.fleet().rc_hub.is_agent_online(aid));
 
     // DELETE via pod2's HTTP API — its local hub has no entry; the ctrl
@@ -604,7 +604,7 @@ async fn derp_split_rehomes_toward_newest_registration() {
         return;
     };
     let tenant = app1.seed_tenant("derpc5").await;
-    let tid = bson::oid::ObjectId::parse_str(&tenant.tenant_id).unwrap();
+    let tid = meshharbor_id::ObjectId::parse_str(&tenant.tenant_id).unwrap();
 
     let (aid_a, tok_a) = crate::agent_presence_tests::enroll(&app1, &tenant, "derp-mach-a").await;
     let (aid_b, tok_b) = crate::agent_presence_tests::enroll(&app1, &tenant, "derp-mach-b").await;
@@ -636,7 +636,7 @@ async fn derp_split_rehomes_toward_newest_registration() {
                 temporary: None,
                 tenant_id: tid,
                 node_ref: NodeRef::Agent {
-                    agent_id: bson::oid::ObjectId::parse_str(aid).unwrap(),
+                    agent_id: meshharbor_id::ObjectId::parse_str(aid).unwrap(),
                 },
                 network_id,
                 machine_id: machine.to_string(),
@@ -829,7 +829,7 @@ async fn shutdown_releases_tunnel_and_derp_records() {
         return;
     };
     let tenant = app.seed_tenant("clshut").await;
-    let tid = bson::oid::ObjectId::parse_str(&tenant.tenant_id).unwrap();
+    let tid = meshharbor_id::ObjectId::parse_str(&tenant.tenant_id).unwrap();
 
     // A live derp registration (real socket over a seeded overlay node).
     let (aid, tok) = crate::agent_presence_tests::enroll(&app, &tenant, "shut-mach").await;
@@ -844,7 +844,7 @@ async fn shutdown_releases_tunnel_and_derp_records() {
             temporary: None,
             tenant_id: tid,
             node_ref: NodeRef::Agent {
-                agent_id: bson::oid::ObjectId::parse_str(&aid).unwrap(),
+                agent_id: meshharbor_id::ObjectId::parse_str(&aid).unwrap(),
             },
             network_id,
             // Must match the enrolled machine id — see the field doc on
@@ -881,7 +881,7 @@ async fn shutdown_releases_tunnel_and_derp_records() {
 
     // A tunnel session record (write path locked by the C-3 tests —
     // here we only need a held token for the sweep to release).
-    let sid = bson::oid::ObjectId::new();
+    let sid = meshharbor_id::ObjectId::new();
     let ttoken = dir.owner_token("conn-x");
     dir.claim_lww(&tunnel_key(&sid.to_hex()), &ttoken)
         .await
@@ -921,7 +921,7 @@ async fn shutdown_releases_tunnel_and_derp_records() {
 #[tokio::test]
 async fn overlay_removes_reach_peers_homed_on_another_pod() {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use futures::{SinkExt, StreamExt};
     use serde_json::Value;
     use tokio_tungstenite::tungstenite::Message;

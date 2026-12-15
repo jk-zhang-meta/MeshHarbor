@@ -18,6 +18,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let protoIPv6 = NSNumber(value: AF_INET6)
     private static let maxOutboundBatchPackets = 64
     private static let maxOutboundQueuePackets = 256
+    private static let maxOutboundQueueBytes = 512 * 1024
 
     private let logger = Logger(subsystem: AppGroupConstants.tunnelBundleID, category: "Tunnel")
     private let logDateFormatter = ISO8601DateFormatter()
@@ -32,6 +33,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let egressLock = NSLock()
     private var egressPackets: [Data] = []
     private var egressProtocols: [NSNumber] = []
+    private var egressQueuedBytes: Int = 0
     private var egressDrainScheduled = false
 
     private let logLock = NSLock()
@@ -50,6 +52,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastSelectionSeqBySession: [String: UInt64] = [:]
     private var lastSelectionProfileRev: UInt64 = 0
     private var lastSelectionAccountID: String?
+    /// Monotonic network-settings generation owned by `stateQueue` so a late failure from an
+    /// earlier `setTunnelNetworkSettings` call can NEVER roll back a newer route-mode switch (P1-19).
+    private var currentSettingsGen: UInt64 = 0
 
     private struct SelectGroupMemberParams: Encodable {
         let group: String
@@ -185,6 +190,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         mtu: AppGroupConstants.defaultMTU,
                         config: snapshot.vpnConfig
                     )
+                    // Rust has compiled and loaded the profile; drop redundant JSON from Swift RAM
+                    // immediately to stay well beneath the iOS NEPacketTunnelProvider Jetsam cap!
+                    self.activeSnapshot.vpnConfig.compiledProfileJSON = nil
                     self.appendLog("VPN engine started (mode=\(snapshot.vpnConfig.routeMode.rawValue), rev=\(snapshot.revision))")
                     self.beginReadPacketsLoop()
                     completionHandler(nil)
@@ -203,7 +211,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         appendLog("stopTunnel reason=\(reason.rawValue)")
-        isStopping = true
+        stateQueue.sync {
+            isStopping = true
+            currentSettingsGen &+= 1
+        }
         stopPathMonitoring()
         teardownCore()
         completionHandler()
@@ -315,18 +326,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
            let cfgData = try? JSONEncoder().encode(latest.vpnConfig),
            let cfgJSON = String(data: cfgData, encoding: .utf8) {
             _ = try? bridge.invokeSync(method: "vpn.update_config", paramsJSON: cfgJSON)
+            activeSnapshot.vpnConfig.compiledProfileJSON = nil
             appendLog("Reloaded compiled VPN snapshot rev=\(latest.revision)")
         }
 
         if routingChanged {
+            currentSettingsGen &+= 1
+            let gen = currentSettingsGen
             let newSettings = buildNetworkSettings(overlayIP: currentOverlayIP, snapshot: latest)
             setTunnelNetworkSettings(newSettings) { [weak self] err in
                 guard let self else { return }
-                if let err {
-                    self.appendLog("Failed to update network settings: \(err.localizedDescription)")
-                    reply(TunnelIPCResponse(ok: false, error: err.localizedDescription))
-                } else {
-                    reply(TunnelIPCResponse(ok: true, status: self.fetchLiveStatus()))
+                self.stateQueue.async { [weak self] in
+                    guard let self else { return }
+                    if let err {
+                        if gen == self.currentSettingsGen {
+                            self.appendLog("Failed to update network settings: \(err.localizedDescription)")
+                        } else {
+                            self.appendLog("Stale reloadSnapshot settings error ignored (gen=\(gen), current=\(self.currentSettingsGen)): \(err.localizedDescription)")
+                        }
+                        reply(TunnelIPCResponse(ok: false, error: err.localizedDescription, status: self.fetchLiveStatus()))
+                    } else {
+                        reply(TunnelIPCResponse(ok: true, status: self.fetchLiveStatus()))
+                    }
                 }
             }
         } else {
@@ -334,22 +355,85 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func handleSetRouteMode(_ mode: RouteMode, reply: @escaping (TunnelIPCResponse) -> Void) {
-        activeSnapshot.vpnConfig.routeMode = mode
-        if let bridge = coreBridge,
-           let cfgData = try? JSONEncoder().encode(activeSnapshot.vpnConfig),
-           let cfgJSON = String(data: cfgData, encoding: .utf8) {
-            _ = try? bridge.invokeSync(method: "vpn.update_config", paramsJSON: cfgJSON)
+    private struct SetRouteModeParams: Encodable {
+        let routeMode: String
+
+        enum CodingKeys: String, CodingKey {
+            case routeMode = "route_mode"
         }
+    }
+
+    private struct SetRouteModeResult: Decodable {
+        let ok: Bool?
+        let routeMode: String?
+        let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case routeMode = "route_mode"
+            case error
+        }
+    }
+
+    private func handleSetRouteMode(_ mode: RouteMode, reply: @escaping (TunnelIPCResponse) -> Void) {
+        guard let bridge = coreBridge else {
+            reply(TunnelIPCResponse(ok: false, error: "Engine not running"))
+            return
+        }
+        // Use narrow `vpn.set_route_mode` RPC so switching route mode NEVER wipes external
+        // subscriptions (even after `compiledProfileJSON` is dropped from Swift RAM) or Fake-IP!
+        do {
+            let paramsData = try JSONEncoder().encode(SetRouteModeParams(routeMode: mode.rawValue))
+            let paramsJSON = String(data: paramsData, encoding: .utf8) ?? "{}"
+            let raw = try bridge.invokeSync(method: "vpn.set_route_mode", paramsJSON: paramsJSON)
+            let decoded = try MobileCoreBridge.decodeEnvelopeOrDirect(
+                raw,
+                method: "vpn.set_route_mode",
+                as: SetRouteModeResult.self
+            )
+            if decoded.ok == false {
+                let msg = decoded.error ?? "Engine rejected route mode \(mode.rawValue)"
+                appendLog("setRouteMode(\(mode.rawValue)) rejected: \(msg)")
+                reply(TunnelIPCResponse(ok: false, error: msg, status: fetchLiveStatus()))
+                return
+            }
+        } catch {
+            appendLog("setRouteMode(\(mode.rawValue)) RPC failed: \(error.localizedDescription)")
+            reply(TunnelIPCResponse(ok: false, error: error.localizedDescription, status: fetchLiveStatus()))
+            return
+        }
+
+        currentSettingsGen &+= 1
+        let gen = currentSettingsGen
+        let prevMode = activeSnapshot.vpnConfig.routeMode
+        activeSnapshot.vpnConfig.routeMode = mode
         let settings = buildNetworkSettings(overlayIP: currentOverlayIP, snapshot: activeSnapshot)
         setTunnelNetworkSettings(settings) { [weak self] err in
             guard let self else { return }
-            if let err {
-                self.appendLog("setRouteMode(\(mode.rawValue)) settings error: \(err.localizedDescription)")
-                reply(TunnelIPCResponse(ok: false, error: err.localizedDescription))
-            } else {
-                self.appendLog("Switched route mode to \(mode.rawValue)")
-                reply(TunnelIPCResponse(ok: true, status: self.fetchLiveStatus()))
+            // P1-19: Dispatch completion back to `stateQueue` and ONLY roll back Swift/Rust
+            // route mode if `gen == currentSettingsGen` so a late error from an earlier switch
+            // can NEVER undo a newer successful route-mode change!
+            self.stateQueue.async { [weak self] in
+                guard let self else { return }
+                let isCurrent = !self.isStopping && gen == self.currentSettingsGen
+                if let err {
+                    if isCurrent {
+                        self.activeSnapshot.vpnConfig.routeMode = prevMode
+                        if let revertData = try? JSONEncoder().encode(SetRouteModeParams(routeMode: prevMode.rawValue)),
+                           let revertJSON = String(data: revertData, encoding: .utf8) {
+                            _ = try? self.coreBridge?.invokeSync(method: "vpn.set_route_mode", paramsJSON: revertJSON)
+                        }
+                        self.appendLog("setRouteMode(\(mode.rawValue)) settings error: \(err.localizedDescription)")
+                    } else {
+                        self.appendLog("setRouteMode(\(mode.rawValue)) stale settings error ignored (gen=\(gen), current=\(self.currentSettingsGen)): \(err.localizedDescription)")
+                    }
+                    reply(TunnelIPCResponse(ok: false, error: err.localizedDescription, status: self.fetchLiveStatus()))
+                } else {
+                    if isCurrent {
+                        self.appendLog("Switched route mode to \(mode.rawValue)")
+                    }
+                    reply(TunnelIPCResponse(ok: true, status: self.fetchLiveStatus()))
+                }
             }
         }
     }
@@ -573,18 +657,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Coalesces back-to-back egress packets into bounded `writePackets` batches without adding
     /// artificial timer latency on interactive single-packet flows.
     private func enqueueOutboundPacket(_ packetData: Data, ipVersion: UInt8) {
+        let pktLen = packetData.count
+        guard pktLen > 0, pktLen <= Self.maxOutboundQueueBytes else { return }
         let proto = (ipVersion == 6) ? Self.protoIPv6 : Self.protoIPv4
         var shouldSchedule = false
 
         egressLock.lock()
         if !isStopping {
-            if egressPackets.count >= Self.maxOutboundQueuePackets {
-                // Shed oldest packet under sustained backpressure to protect <20 MiB Jetsam budget.
-                egressPackets.removeFirst()
+            while !egressPackets.isEmpty
+                && (egressPackets.count >= Self.maxOutboundQueuePackets
+                    || (egressQueuedBytes + pktLen) > Self.maxOutboundQueueBytes) {
+                // Shed oldest packets under sustained backpressure to enforce both packet AND
+                // hard 512 KiB byte cap (CodexDesign-4 P0.3, protecting iOS Jetsam budget).
+                let dropped = egressPackets.removeFirst()
                 egressProtocols.removeFirst()
+                egressQueuedBytes = max(0, egressQueuedBytes - dropped.count)
             }
             egressPackets.append(packetData)
             egressProtocols.append(proto)
+            egressQueuedBytes += pktLen
             if !egressDrainScheduled {
                 egressDrainScheduled = true
                 shouldSchedule = true
@@ -610,6 +701,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if isStopping || egressPackets.isEmpty {
                 egressPackets.removeAll(keepingCapacity: false)
                 egressProtocols.removeAll(keepingCapacity: false)
+                egressQueuedBytes = 0
                 egressDrainScheduled = false
                 egressLock.unlock()
                 return
@@ -618,11 +710,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if egressPackets.count <= Self.maxOutboundBatchPackets {
                 swap(&batchPackets, &egressPackets)
                 swap(&batchProtocols, &egressProtocols)
+                egressQueuedBytes = 0
             } else {
-                batchPackets.append(contentsOf: egressPackets.prefix(Self.maxOutboundBatchPackets))
+                let prefixPackets = egressPackets.prefix(Self.maxOutboundBatchPackets)
+                var drainedBytes = 0
+                for p in prefixPackets {
+                    drainedBytes += p.count
+                }
+                batchPackets.append(contentsOf: prefixPackets)
                 batchProtocols.append(contentsOf: egressProtocols.prefix(Self.maxOutboundBatchPackets))
                 egressPackets.removeFirst(Self.maxOutboundBatchPackets)
                 egressProtocols.removeFirst(Self.maxOutboundBatchPackets)
+                egressQueuedBytes = max(0, egressQueuedBytes - drainedBytes)
             }
             egressLock.unlock()
 
@@ -638,6 +737,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         egressLock.lock()
         egressPackets.removeAll(keepingCapacity: false)
         egressProtocols.removeAll(keepingCapacity: false)
+        egressQueuedBytes = 0
         egressDrainScheduled = false
         egressLock.unlock()
     }
@@ -895,16 +995,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let newOverlayIP = (obj["self_overlay_ip"] as? String)
             ?? (obj["overlay_ip"] as? String)
             ?? (obj["self_ip"] as? String),
-           !newOverlayIP.isEmpty,
-           newOverlayIP != currentOverlayIP {
+           !newOverlayIP.isEmpty {
             stateQueue.async { [weak self] in
-                guard let self, !self.isStopping else { return }
+                guard let self, !self.isStopping, newOverlayIP != self.currentOverlayIP else { return }
                 self.currentOverlayIP = newOverlayIP
+                self.currentSettingsGen &+= 1
+                let gen = self.currentSettingsGen
                 self.appendLog("Overlay IP assigned: \(newOverlayIP) — updating tunnel settings")
                 let settings = self.buildNetworkSettings(overlayIP: newOverlayIP, snapshot: self.activeSnapshot)
-                self.setTunnelNetworkSettings(settings) { err in
-                    if let err {
-                        self.appendLog("Overlay IP re-apply failed: \(err.localizedDescription)")
+                self.setTunnelNetworkSettings(settings) { [weak self] err in
+                    guard let self else { return }
+                    self.stateQueue.async { [weak self] in
+                        guard let self else { return }
+                        if let err {
+                            if gen == self.currentSettingsGen {
+                                self.appendLog("Overlay IP re-apply failed: \(err.localizedDescription)")
+                            } else {
+                                self.appendLog("Stale overlay IP settings error ignored (gen=\(gen), current=\(self.currentSettingsGen)): \(err.localizedDescription)")
+                            }
+                        }
                     }
                 }
             }

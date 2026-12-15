@@ -7,8 +7,7 @@
 //! what it is throttled by can never disagree. The month-to-date sum both
 //! read is [`crate::dao::stats::StatsDao::relay_month_to_date`].
 
-use bson::DateTime;
-use chrono::{Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use meshharbor_config::RelayAllowanceSettings;
 use meshharbor_db::models::Plan;
 
@@ -47,33 +46,23 @@ pub fn rate_for(plan: &Plan, seats: u32, used: u64, s: &RelayAllowanceSettings) 
 }
 
 /// The first instant of `now`'s month, UTC: the allowance resets there.
-pub fn month_start(now: DateTime) -> DateTime {
-    let at = utc(now);
-    first_of(at.year(), at.month())
+pub fn month_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    first_of(now.year(), now.month())
 }
 
 /// The first instant of the month after `now`'s, UTC: when the allowance
 /// resets and a throttle lifts.
-pub fn next_month_start(now: DateTime) -> DateTime {
-    let at = utc(now);
-    match at.month() {
-        12 => first_of(at.year() + 1, 1),
-        m => first_of(at.year(), m + 1),
+pub fn next_month_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    match now.month() {
+        12 => first_of(now.year() + 1, 1),
+        m => first_of(now.year(), m + 1),
     }
 }
 
-fn utc(now: DateTime) -> chrono::DateTime<Utc> {
-    Utc.timestamp_millis_opt(now.timestamp_millis())
+fn first_of(year: i32, month: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0)
         .single()
-        .expect("a BSON date is in range")
-}
-
-fn first_of(year: i32, month: u32) -> DateTime {
-    let first = Utc
-        .with_ymd_and_hms(year, month, 1, 0, 0, 0)
-        .single()
-        .expect("the first of a month exists");
-    DateTime::from_millis(first.timestamp_millis())
+        .expect("the first of a month exists")
 }
 
 #[cfg(test)]
@@ -82,13 +71,8 @@ mod tests {
 
     const GB: u64 = 1_000_000_000;
 
-    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime {
-        DateTime::from_millis(
-            Utc.with_ymd_and_hms(y, mo, d, h, mi, 0)
-                .single()
-                .unwrap()
-                .timestamp_millis(),
-        )
+    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).single().unwrap()
     }
 
     /// Free's allowance is flat; a per-seat plan's grows with its seats; a

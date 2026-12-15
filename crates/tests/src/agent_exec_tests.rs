@@ -257,9 +257,8 @@ async fn exec_runs_a_command_and_audits_it() {
     assert_eq!(rows[0]["command"], json!(echo_hello()));
     assert_eq!(rows[0]["source"], json!("ui"));
 
-    // Ids and timestamps must be plain strings, not bson extended JSON.
-    // Serialising `ExecAuditEvent` straight to the client yields
-    // `{"$oid": …}` / `{"$date": …}`, which no client here parses — the audit
+    // Ids and timestamps must be plain strings, not extended JSON objects
+    // (`{"$oid": …}` / `{"$date": …}`), which no client here parses — the audit
     // table would render `[object Object]` for every id.
     assert!(
         rows[0]["agent_id"].is_string(),
@@ -768,12 +767,12 @@ async fn invitation_consent_default_runs_exec_without_an_approval() {
     set_org_exec(&app, &seeded, true).await;
     set_device_policy(&app, &seeded, &cfg.agent_id, json!({"mode":"on"})).await;
     let fleet = app.state.fleet();
-    let aid = bson::oid::ObjectId::parse_str(&cfg.agent_id).unwrap();
-    let agent = fleet.agents.base.find_by_id(aid).await.unwrap();
+    let aid = meshharbor_id::ObjectId::parse_str(&cfg.agent_id).unwrap();
+    let agent = fleet.agents.find_by_id(aid).await.unwrap();
     meshharbor_mod_fleet::device_invite::create_bound(
         fleet,
         agent.tenant_id,
-        bson::oid::ObjectId::parse_str(&seeded.admin.id).unwrap(),
+        meshharbor_id::ObjectId::parse_str(&seeded.admin.id).unwrap(),
         &agent,
         3600,
         vec![],

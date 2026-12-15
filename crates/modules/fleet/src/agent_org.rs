@@ -29,7 +29,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::signaling::ServerMsg;
 use meshharbor_services::quota;
@@ -181,7 +181,6 @@ pub async fn join_org(
     // click's answer — and no token gets minted for a join that cannot work.
     if state
         .tenants
-        .base
         .find_by_id(target)
         .await
         .map(|t| t.is_archived)
@@ -208,7 +207,7 @@ pub async fn join_org(
     // nobody is watching; here it becomes the click's answer. (Field
     // 2026-08-05: a Free-plan cap silently stopped a join.)
     if !already {
-        let tenant = state.tenants.base.find_by_id(target).await?;
+        let tenant = state.tenants.find_by_id(target).await?;
         let used = state.agents.count_active_for_tenant(target).await?;
         // FR-32: the decision and its record live in `quota::check`; the
         // wording stays here because it is contextual ("in the target
@@ -230,7 +229,6 @@ pub async fn join_org(
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
         _ => state
             .tenants
-            .base
             .find_by_id(target)
             .await
             .map(|t| t.slug)

@@ -12,11 +12,12 @@ use axum::{
     http::{HeaderMap, header::AUTHORIZATION},
     response::Response,
 };
-use bson::oid::ObjectId;
 use meshharbor_core::{
-    AgentCtx, ApiError, device_share::authorize_grant, extractors::auth::AuthUser,
+    AgentCtx, ApiError, control_cache::RevocationEvent, device_share::authorize_grant,
+    extractors::auth::AuthUser,
 };
 use meshharbor_db::models::DeviceShareOperation;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::{
     models::{ConsentMode, OsKind, RpcCap, SshAccountMode, SshMode, SshPolicy, ssh_limits},
     signaling::{ClientMsg, CloseReason, ServerMsg, SharedSessionLease, SharedSshSetup},
@@ -147,7 +148,7 @@ pub(crate) async fn authorization_policy(
             return Err(deny("Device holder did not allow SSH for this recipient"));
         }
 
-        let tenant=state.tenants.base.find_by_id(a.tenant_id).await?;
+        let tenant=state.tenants.find_by_id(a.tenant_id).await?;
         if !tenant.settings.remote_ssh_enabled {return Err(deny("The organization has disabled embedded SSH"));}
         // The share's own account, never the device policy's (often the daemon's root). A row
         // without one predates the choice and is refused rather than silently inheriting root.
@@ -305,7 +306,7 @@ pub async fn connect(
                     stage: "dispatch".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_share_grant_id".into()),
-                    at: bson::DateTime::now(),
+                    at: now_ms_truncated(),
                 },
             )
             .await;
@@ -347,7 +348,7 @@ pub async fn connect(
                     stage: "dispatch".into(),
                     outcome: "refused".into(),
                     reason: Some("invalid_public_key".into()),
-                    at: bson::DateTime::now(),
+                    at: now_ms_truncated(),
                 }
             };
             crate::native_ssh_authorization::record_audit(&state, event).await;
@@ -509,7 +510,7 @@ async fn audit_live_revocation_once(
     }
 }
 async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
-    let now_ms = bson::DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     if now_ms >= s.session_end_ms {
         if let SessionAuthority::NativeGrant { row, expires_at_ms } = &s.authority {
             audit_live_revocation_once(state, s, row, *expires_at_ms).await;
@@ -657,7 +658,7 @@ async fn run(
             ssh_limits::clamp_session_secs(requested).min(row.session_secs)
         }
     };
-    let start_now_ms = bson::DateTime::now().timestamp_millis();
+    let start_now_ms = now_ms_truncated().timestamp_millis();
     let Some((session_end_ms, session_secs)) =
         compute_anchored_session_end(start_now_ms, effective_expires_at_ms, max_session_secs)
     else {
@@ -763,7 +764,7 @@ async fn run(
         caller: setup.caller.clone(),
         account_mode: Some(setup.account_mode.wire().into()),
         session_secs: Some(session_secs),
-        at: bson::DateTime::now(),
+        at: now_ms_truncated(),
         denied: None,
         ran_as: Some("embedded_shared_stream".into()),
     };
@@ -810,7 +811,7 @@ async fn run(
         return;
     }
     let _ = state.ssh_audit.record(audit.clone()).await;
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     let Some(remaining_secs) = remaining_secs_until(session_end_ms, now.timestamp_millis()) else {
         return;
     };
@@ -843,8 +844,23 @@ async fn run(
     let mut offered = false;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut revocations = state.core.control_cache.revocation_tx.subscribe();
     loop {
         tokio::select! {
+            rev = revocations.recv() => {
+                let relevant = match rev {
+                    Ok(RevocationEvent::UserRevoked { user_id }) => user_id == s.recipient,
+                    Ok(RevocationEvent::NativeSessionRevoked { user_id, .. }) => user_id == s.recipient,
+                    Ok(RevocationEvent::AgentRevoked { agent_id, .. }) => agent_id == s.device,
+                    Ok(RevocationEvent::TenantSecurityBumped { tenant_id }) => tenant_id == s.tenant_id,
+                    Ok(RevocationEvent::OverlayKeyRevoked { .. }) => false,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+                };
+                if relevant && !valid(&state, &s).await {
+                    break;
+                }
+            }
             _=tick.tick()=> {if !valid(&state,&s).await {break;}}
             msg=rx.recv()=> {let Some(msg)=msg else {break;};let ended=matches!(msg,ServerMsg::TunnelTerminate {..}|ServerMsg::TcpClosed {..});if !matches!(tokio::time::timeout(Duration::from_secs(3),socket.send(Message::Text(serde_json::to_string(&msg).unwrap_or_default().into()))).await,Ok(Ok(())))||ended{break;}}
             incoming=socket.recv()=> {

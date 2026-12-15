@@ -2,8 +2,9 @@
 // Copyright (C) 2026 G ROX EOOD
 //! FR-130 — `rc_resume_scope`: the orgs and devices a platform admin lets keep
 //! a live remote session through the loss of the device's control socket
-//! (spec §4.1, D4). One row per target, `{kind: all | org | device, id, note,
-//! by, at}`, unique `(kind, id)`; `all` has no id.
+//! (spec §4.1, D4). One row per target, `(kind, target_id, note, by, at)`,
+//! with PostgreSQL 17 `UNIQUE NULLS NOT DISTINCT (kind, target_id)` so the
+//! `('all', NULL)` singleton is enforced natively.
 //!
 //! Owned by the `fleet` module, which carries its index set and its route
 //! (`/api/admin/rc-resume-scope`): the agent hub that reads the scope when a
@@ -15,12 +16,13 @@
 //! reads the scope while it is 0. An id that names no org or device is kept
 //! and matches nothing. No TTL: an operator's list, as `growth_exclusions` is.
 
-use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
-use futures::TryStreamExt;
-use mongodb::{Collection, Database};
+use chrono::{DateTime, Utc};
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
-use super::base::DaoResult;
+use super::base::{DaoResult, map_pg_err};
 
 pub const RC_RESUME_SCOPE: &str = "rc_resume_scope";
 
@@ -69,16 +71,13 @@ pub struct ResumeScopeEntry {
     /// The platform admin who added it: an id, never an address.
     pub by: ObjectId,
     /// When it was added. A save that keeps the entry keeps this.
-    pub at: DateTime,
+    pub at: DateTime<Utc>,
 }
 
 impl ResumeScopeEntry {
-    /// The entry's place in the unique `(kind, id)` index.
-    pub fn target(&self) -> Document {
-        doc! {
-            "kind": self.kind.as_str(),
-            "id": self.id.map_or(Bson::Null, Bson::ObjectId),
-        }
+    /// The entry's natural key in the `UNIQUE NULLS NOT DISTINCT (kind, target_id)` constraint.
+    pub fn target(&self) -> (&'static str, Option<ObjectId>) {
+        (self.kind.as_str(), self.id)
     }
 
     pub fn same_target(&self, other: &Self) -> bool {
@@ -87,80 +86,173 @@ impl ResumeScopeEntry {
 }
 
 pub struct RcResumeScopeDao {
-    raw: Collection<Document>,
+    db: Database,
 }
 
 impl RcResumeScopeDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            raw: db.collection(RC_RESUME_SCOPE),
-        }
+        Self { db: db.clone() }
     }
 
     /// Every entry this build can read: `all` first, then the orgs, then the
     /// devices, each by id. A row a newer build wrote in a shape this one
     /// does not know is left out with a warning rather than failing the list.
     pub async fn list(&self) -> DaoResult<Vec<ResumeScopeEntry>> {
-        let docs: Vec<Document> = self.raw.find(doc! {}).await?.try_collect().await?;
-        let mut rows: Vec<ResumeScopeEntry> = Vec::with_capacity(docs.len());
-        for d in docs {
-            match bson::from_document::<ResumeScopeEntry>(d) {
-                Ok(row) => rows.push(row),
+        let raw_rows = sqlx::query("SELECT kind, target_id, note, by, at FROM rc_resume_scope")
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        let mut rows: Vec<ResumeScopeEntry> = Vec::with_capacity(raw_rows.len());
+        for r in raw_rows {
+            let kind_str: String = match r.try_get("kind") {
+                Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!(%e, "rc resume scope: an entry this build cannot read is left out")
+                    tracing::warn!(%e, "rc resume scope: skipping unreadable kind");
+                    continue;
                 }
-            }
+            };
+            let Some(kind) = ResumeScopeKind::parse(&kind_str) else {
+                tracing::warn!(
+                    kind = %kind_str,
+                    "rc resume scope: an entry this build cannot read is left out"
+                );
+                continue;
+            };
+            let target_str: Option<String> = match r.try_get("target_id") {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(%e, "rc resume scope: skipping unreadable target_id");
+                    continue;
+                }
+            };
+            let id = match target_str {
+                None => None,
+                Some(ref s) => match ObjectId::parse_str(s) {
+                    Ok(oid) => Some(oid),
+                    Err(e) => {
+                        tracing::warn!(%e, "rc resume scope: skipping invalid target_id");
+                        continue;
+                    }
+                },
+            };
+            let note: Option<String> = match r.try_get("note") {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(%e, "rc resume scope: skipping unreadable note");
+                    continue;
+                }
+            };
+            let by_str: String = match r.try_get("by") {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(%e, "rc resume scope: skipping unreadable by");
+                    continue;
+                }
+            };
+            let by = match ObjectId::parse_str(&by_str) {
+                Ok(oid) => oid,
+                Err(e) => {
+                    tracing::warn!(%e, "rc resume scope: skipping invalid by");
+                    continue;
+                }
+            };
+            let at: DateTime<Utc> = match r.try_get("at") {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(%e, "rc resume scope: skipping unreadable at");
+                    continue;
+                }
+            };
+            rows.push(ResumeScopeEntry {
+                kind,
+                id,
+                note,
+                by,
+                at,
+            });
         }
         rows.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(&b.id)));
         Ok(rows)
     }
 
-    /// Make the list `entries` (validated and folded by the caller): an entry
-    /// it no longer holds is deleted, one it keeps keeps its `by` and `at`
-    /// and takes the new note, and a new one is added. An entry that stays is
-    /// never absent in between, so a device whose cover did not change never
-    /// reads uncovered during a save. Not transactional: a save that fails
-    /// half way is finished by saving the same list again.
+    /// Atomically replace the scope list inside a transaction: an entry no
+    /// longer present is deleted, one that stays keeps its original `by` and
+    /// `at` while updating `note` via PostgreSQL 17 `ON CONFLICT (kind, target_id)
+    /// DO UPDATE` (matching `UNIQUE NULLS NOT DISTINCT (kind, target_id)`), and
+    /// new entries are inserted.
     pub async fn replace(&self, entries: &[ResumeScopeEntry]) -> DaoResult<()> {
-        let keep: Vec<Document> = entries.iter().map(ResumeScopeEntry::target).collect();
-        let dropped = if keep.is_empty() {
-            doc! {}
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+
+        if entries.is_empty() {
+            sqlx::query("DELETE FROM rc_resume_scope")
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
         } else {
-            doc! { "$nor": keep }
-        };
-        self.raw.delete_many(dropped).await?;
-        for e in entries {
-            let note = e.note.clone().map_or(Bson::Null, Bson::String);
-            self.raw
-                .update_one(
-                    e.target(),
-                    doc! {
-                        "$set": { "note": note },
-                        "$setOnInsert": { "by": e.by, "at": e.at },
-                    },
+            let keep_kinds: Vec<&str> = entries.iter().map(|e| e.kind.as_str()).collect();
+            let keep_targets: Vec<Option<ObjectId>> = entries.iter().map(|e| e.id).collect();
+            sqlx::query(
+                "DELETE FROM rc_resume_scope AS r \
+                 WHERE NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM UNNEST($1::text[], $2::text[]) AS keep(kind, target_id) \
+                     WHERE r.kind = keep.kind \
+                       AND r.target_id IS NOT DISTINCT FROM keep.target_id \
+                 )",
+            )
+            .bind(&keep_kinds)
+            .bind(&keep_targets)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+            for e in entries {
+                let row_id = ObjectId::new();
+                sqlx::query(
+                    "INSERT INTO rc_resume_scope (id, kind, target_id, note, by, at) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (kind, target_id) DO UPDATE \
+                     SET note = EXCLUDED.note",
                 )
-                .upsert(true)
-                .await?;
+                .bind(row_id)
+                .bind(e.kind.as_str())
+                .bind(e.id)
+                .bind(e.note.as_deref())
+                .bind(e.by)
+                .bind(e.at)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+            }
         }
+
+        tx.commit().await.map_err(map_pg_err)?;
         Ok(())
     }
 
     /// Is the device `agent_id`, of the org `tenant_id`, in the scope: `all`,
-    /// its org, or itself? One lookup on the `(kind, id)` index that reads no
-    /// entry back, so an entry of a kind a newer build wrote cannot fail it.
-    /// The read the hub makes at a device's registration from FR-130 P1b on;
-    /// nothing calls it before.
+    /// its org, or itself? One indexed existence check that decodes no entry
+    /// rows back, so an entry of a kind a newer build wrote cannot fail it.
     pub async fn covers(&self, tenant_id: ObjectId, agent_id: ObjectId) -> DaoResult<bool> {
-        let hit = self
-            .raw
-            .find_one(doc! { "$or": [
-                { "kind": ResumeScopeKind::All.as_str() },
-                { "kind": ResumeScopeKind::Org.as_str(), "id": tenant_id },
-                { "kind": ResumeScopeKind::Device.as_str(), "id": agent_id },
-            ]})
-            .projection(doc! { "_id": 1 })
-            .await?;
-        Ok(hit.is_some())
+        let covered: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM rc_resume_scope \
+                 WHERE kind = $1 \
+                    OR (kind = $2 AND target_id = $4) \
+                    OR (kind = $3 AND target_id = $5) \
+             )",
+        )
+        .bind(ResumeScopeKind::All.as_str())
+        .bind(ResumeScopeKind::Org.as_str())
+        .bind(ResumeScopeKind::Device.as_str())
+        .bind(tenant_id)
+        .bind(agent_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(covered)
     }
 }
 
@@ -188,12 +280,13 @@ mod tests {
         assert!(ResumeScopeKind::Org < ResumeScopeKind::Device);
     }
 
-    /// `all` is stored with no id and the index keys it as null, so the
-    /// list holds one at most; a note left out is not written.
+    /// `all` is stored with no id and the unique constraint keys it as NULL
+    /// (`UNIQUE NULLS NOT DISTINCT`), so the list holds one at most; a note
+    /// left out is omitted on JSON serialization.
     #[test]
     fn an_entry_stores_what_it_names_and_nothing_else() {
         let by = ObjectId::new();
-        let at = DateTime::from_millis(1_762_700_000_000);
+        let at = meshharbor_id::from_millis(1_762_700_000_000);
         let all = ResumeScopeEntry {
             kind: ResumeScopeKind::All,
             id: None,
@@ -201,10 +294,14 @@ mod tests {
             by,
             at,
         };
-        let d = bson::to_document(&all).unwrap();
-        assert_eq!(d.get_str("kind").unwrap(), "all");
-        assert!(!d.contains_key("id") && !d.contains_key("note"), "{d}");
-        assert_eq!(all.target(), doc! { "kind": "all", "id": Bson::Null });
+        let val = serde_json::to_value(&all).unwrap();
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.get("kind").and_then(|v| v.as_str()), Some("all"));
+        assert!(
+            !obj.contains_key("id") && !obj.contains_key("note"),
+            "{val}"
+        );
+        assert_eq!(all.target(), ("all", None));
 
         let dev = ObjectId::new();
         let device = ResumeScopeEntry {
@@ -214,21 +311,23 @@ mod tests {
             by,
             at,
         };
-        let d = bson::to_document(&device).unwrap();
-        let back: ResumeScopeEntry = bson::from_document(d).unwrap();
+        let val = serde_json::to_value(&device).unwrap();
+        let back: ResumeScopeEntry = serde_json::from_value(val).unwrap();
         assert_eq!(back, device);
-        assert_eq!(device.target(), doc! { "kind": "device", "id": dev });
+        assert_eq!(device.target(), ("device", Some(dev)));
         assert!(!device.same_target(&all));
         assert!(device.same_target(&ResumeScopeEntry {
             note: None,
             ..device.clone()
         }));
 
-        // `$set: {note: null}` on a kept entry reads back as no note.
-        let mut stored = bson::to_document(&device).unwrap();
-        stored.insert("note", Bson::Null);
-        stored.insert("_id", ObjectId::new());
-        let back: ResumeScopeEntry = bson::from_document(stored).unwrap();
+        // Explicit `note: null` deserializes as `None`.
+        let mut stored = serde_json::to_value(&device).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .insert("note".into(), serde_json::Value::Null);
+        let back: ResumeScopeEntry = serde_json::from_value(stored).unwrap();
         assert_eq!(back.note, None);
     }
 }

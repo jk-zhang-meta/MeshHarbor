@@ -20,17 +20,41 @@
 //! ⚠️ Fail CLOSED. A reading older than [`STALE`] (the watcher died, logind
 //! went away) is `Away`, and so is a seat logind cannot vouch for.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::WaitFor;
 
-/// How often the seat is read again, signal or not.
+/// How often the seat is read again while an automatic capture is active (`LIVE > 0`).
 const TICK: Duration = Duration::from_secs(1);
 
 /// A reading this old is no reading: the guard closes.
 const STALE: Duration = Duration::from_secs(5);
+
+static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+static WATCHER_SPAWNED: AtomicBool = AtomicBool::new(false);
+static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+
+fn watcher_notify() -> &'static Arc<tokio::sync::Notify> {
+    static NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+    NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+/// Register the daemon's Tokio runtime so the seat-guard watcher runs as an
+/// async task (using async `zbus::Connection::system()` rather than spawning
+/// dedicated OS threads or `zbus::blocking`'s pool) and parks with zero
+/// wakeups whenever `LIVE == 0`.
+pub(crate) fn set_runtime(handle: tokio::runtime::Handle) {
+    let _ = RUNTIME.set(handle);
+    if LIVE.load(Ordering::Acquire) > 0 {
+        ensure_watcher();
+    }
+}
+
+fn has_systemd() -> bool {
+    std::path::Path::new("/run/systemd/system").exists()
+}
 
 /// What the guard says about one bound session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,14 +138,80 @@ fn store(on_screen: Option<OnScreen>) {
     });
 }
 
-/// The seat's active session, from the watcher (started on first use, with
-/// one reading taken here first so the answer is never "not yet looked").
+/// The seat's active session for background capability queries (keeps a 5 s
+/// negative-result cache while `LIVE == 0` so idle probes avoid shelling out
+/// repeatedly).
+///
+/// While an automatic capture is active (`LIVE > 0`), the async watcher keeps
+/// [`SEEN`] fresh via logind D-Bus signals + 1 s fallback ticks. When idle
+/// (`LIVE == 0`), there is NO background polling loop; instead, callers perform
+/// a coalesced, bounded on-demand refresh here so the first reading is fresh
+/// without waking every second at idle.
 pub(crate) fn on_screen() -> Option<OnScreen> {
-    start();
+    on_screen_with(read_loginctl)
+}
+
+/// The seat's active session when opening a real capture (P1-2-03).
+///
+/// Reuses a fresh POSITIVE cached seat immediately, but bypasses a cached
+/// NEGATIVE (`None`) reading with one coalesced fresh lookup so a user who
+/// logged in within the 5 s background capability window never gets stuck on
+/// a frameless `NoopCapture`.
+#[cfg_attr(not(feature = "portal-capture"), allow(dead_code))]
+pub(crate) fn on_screen_for_capture() -> Option<OnScreen> {
+    on_screen_for_capture_with(read_loginctl)
+}
+
+#[cfg_attr(not(feature = "portal-capture"), allow(dead_code))]
+fn on_screen_for_capture_with<F>(refresh: F) -> Option<OnScreen>
+where
+    F: FnOnce() -> Option<OnScreen>,
+{
+    if let Some(Some(session)) = fresh_seen() {
+        return Some(session);
+    }
+    let requested_at = Instant::now();
+    let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = seen.as_ref() {
+            if s.on_screen.is_some() && s.at.elapsed() < STALE {
+                return s.on_screen.clone();
+            }
+            if s.at >= requested_at {
+                return s.on_screen.clone();
+            }
+        }
+    }
+    let reading = refresh();
+    store(reading.clone());
+    reading
+}
+
+fn on_screen_with<F>(refresh: F) -> Option<OnScreen>
+where
+    F: FnOnce() -> Option<OnScreen>,
+{
+    if let Some(fresh) = fresh_seen() {
+        return fresh;
+    }
+    if LIVE.load(Ordering::Acquire) == 0 || !WATCHER_SPAWNED.load(Ordering::Acquire) {
+        let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fresh) = fresh_seen() {
+            return fresh;
+        }
+        let reading = refresh();
+        store(reading.clone());
+        return reading;
+    }
+    None
+}
+
+fn fresh_seen() -> Option<Option<OnScreen>> {
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     seen.as_ref()
         .filter(|s| s.at.elapsed() < STALE)
-        .and_then(|s| s.on_screen.clone())
+        .map(|s| s.on_screen.clone())
 }
 
 /// The guard for `bound`, now.
@@ -159,7 +249,11 @@ pub(crate) struct ViewingMark(bool);
 
 impl Default for ViewingMark {
     fn default() -> Self {
-        LIVE.fetch_add(1, Ordering::Relaxed);
+        let prev = LIVE.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            ensure_watcher();
+            watcher_notify().notify_one();
+        }
         Self(false)
     }
 }
@@ -180,28 +274,38 @@ impl ViewingMark {
 impl Drop for ViewingMark {
     fn drop(&mut self) {
         self.set(false);
-        LIVE.fetch_sub(1, Ordering::Relaxed);
+        if LIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Wake the async watcher so it drops its D-Bus stream immediately
+            // and parks with zero idle wakeups.
+            watcher_notify().notify_one();
+        }
     }
 }
 
-/// Start the watcher, once per process.
-fn start() {
-    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    STARTED.get_or_init(|| {
-        store(read_loginctl());
-        let spawned = std::thread::Builder::new()
-            .name("seat-guard".into())
-            .spawn(watch);
-        if let Err(e) = spawned {
-            // No watcher: every reading goes stale, and the guard stays shut.
-            tracing::warn!(%e, "seat guard: no watcher thread; automatic capture stays closed (FR-95 P2)");
-        }
-    });
+/// Start the async watcher task once per process when an automatic capture
+/// becomes live (`LIVE > 0`).
+fn ensure_watcher() {
+    let handle = RUNTIME
+        .get()
+        .cloned()
+        .or_else(|| tokio::runtime::Handle::try_current().ok());
+    let Some(handle) = handle else {
+        return;
+    };
+    if WATCHER_SPAWNED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        handle.spawn(watch_async());
+    }
 }
 
-/// The seat's active session, read with `loginctl`: the first reading, and
-/// the watcher's in a build without zbus.
+/// The seat's active session, read with `loginctl`: used for cold-start
+/// coalesced on-demand reads and as fallback when logind D-Bus is unavailable.
 fn read_loginctl() -> Option<OnScreen> {
+    if !has_systemd() {
+        return None;
+    }
     let out = std::process::Command::new("loginctl")
         .args(["show-seat", "seat0", "-p", "ActiveSession", "--value"])
         .output()
@@ -219,33 +323,65 @@ fn read_loginctl() -> Option<OnScreen> {
     })
 }
 
-#[cfg(feature = "portal-capture")]
-fn watch() {
+async fn watch_async() {
+    let notify = watcher_notify();
     loop {
-        if let Err(e) = dbus::watch_once() {
-            tracing::warn!(%e, "seat guard: logind's bus unavailable; reading the seat with loginctl (FR-95 P2)");
+        while LIVE.load(Ordering::Acquire) == 0 {
+            notify.notified().await;
         }
-        // Until the bus is back: the same reading, the slow way.
-        for _ in 0..60 {
-            store(read_loginctl());
-            std::thread::sleep(TICK);
+        if !has_systemd() {
+            store(None);
+            while LIVE.load(Ordering::Acquire) > 0 {
+                notify.notified().await;
+            }
+            continue;
         }
-    }
-}
-
-#[cfg(not(feature = "portal-capture"))]
-fn watch() {
-    loop {
-        store(read_loginctl());
-        std::thread::sleep(TICK);
+        #[cfg(feature = "portal-capture")]
+        {
+            if let Err(e) = dbus::watch_while_live(notify).await {
+                tracing::warn!(
+                    %e,
+                    "seat guard: logind's bus unavailable; reading the seat with loginctl (FR-95 P2)"
+                );
+            }
+            if LIVE.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            // Until the bus is back: the same reading while a capture is live.
+            for _ in 0..60 {
+                if LIVE.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                if let Ok(reading) = tokio::task::spawn_blocking(read_loginctl).await {
+                    store(reading);
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(TICK) => {}
+                    _ = notify.notified() => {}
+                }
+            }
+        }
+        #[cfg(not(feature = "portal-capture"))]
+        {
+            while LIVE.load(Ordering::Acquire) > 0 {
+                if let Ok(reading) = tokio::task::spawn_blocking(read_loginctl).await {
+                    store(reading);
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(TICK) => {}
+                    _ = notify.notified() => {}
+                }
+            }
+        }
     }
 }
 
 #[cfg(feature = "portal-capture")]
 mod dbus {
-    use super::{OnScreen, TICK, store};
-    use std::sync::mpsc::RecvTimeoutError;
-    use zbus::blocking::Connection;
+    use super::{LIVE, OnScreen, TICK, store};
+    use futures::StreamExt;
+    use std::sync::atomic::Ordering;
+    use zbus::Connection;
     use zbus::zvariant::{OwnedValue, Value};
 
     const LOGIND: &str = "org.freedesktop.login1";
@@ -254,52 +390,50 @@ mod dbus {
     const SESSION: &str = "org.freedesktop.login1.Session";
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
-    pub(super) fn watch_once() -> anyhow::Result<()> {
-        let conn = Connection::system()?;
-        // zbus's blocking iterator has no timed `next`: the signals are read
-        // on their own thread and handed over a channel the tick waits on.
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        // By logind's object paths, not its bus name: a signal carries the
-        // sender's unique name, which a local filter would have to resolve.
+    pub(super) async fn watch_while_live(notify: &tokio::sync::Notify) -> anyhow::Result<()> {
+        let conn = Connection::system().await?;
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .path_namespace("/org/freedesktop/login1")?
             .interface(PROPERTIES)?
             .member("PropertiesChanged")?
             .build();
-        let mut signals = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, None)?;
-        std::thread::Builder::new()
-            .name("seat-guard-signals".into())
-            .spawn(move || {
-                for msg in &mut signals {
-                    if msg.is_err() || tx.send(()).is_err() {
-                        return;
+        let mut signals = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+        tracing::info!("seat guard: watching logind for locks and switches (FR-95 P2)");
+        while LIVE.load(Ordering::Acquire) > 0 {
+            store(read(&conn).await?);
+            tokio::select! {
+                msg = signals.next() => {
+                    match msg {
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => anyhow::bail!("logind PropertiesChanged error: {e}"),
+                        None => anyhow::bail!("logind's PropertiesChanged stream ended"),
                     }
                 }
-            })?;
-        tracing::info!("seat guard: watching logind for locks and switches (FR-95 P2)");
-        loop {
-            store(read(&conn)?);
-            match rx.recv_timeout(TICK) {
-                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    anyhow::bail!("logind's PropertiesChanged stream ended")
-                }
+                _ = tokio::time::sleep(TICK) => {}
+                _ = notify.notified() => {}
             }
         }
+        Ok(())
     }
 
     /// One `Properties.Get`, uncached: a proxy's property cache is updated by
     /// the same signal that wakes this, so it could still hold the old value.
-    fn get(conn: &Connection, path: &str, iface: &str, prop: &str) -> anyhow::Result<OwnedValue> {
-        let reply =
-            conn.call_method(Some(LOGIND), path, Some(PROPERTIES), "Get", &(iface, prop))?;
+    async fn get(
+        conn: &Connection,
+        path: &str,
+        iface: &str,
+        prop: &str,
+    ) -> anyhow::Result<OwnedValue> {
+        let reply = conn
+            .call_method(Some(LOGIND), path, Some(PROPERTIES), "Get", &(iface, prop))
+            .await?;
         Ok(reply.body().deserialize::<OwnedValue>()?)
     }
 
-    fn read(conn: &Connection) -> anyhow::Result<Option<OnScreen>> {
+    async fn read(conn: &Connection) -> anyhow::Result<Option<OnScreen>> {
         // `(so)`: the session's id and its object path; `("", "/")` for none.
-        let active = get(conn, SEAT0, SEAT, "ActiveSession")?;
+        let active = get(conn, SEAT0, SEAT, "ActiveSession").await?;
         let (id, path) = match &*active {
             Value::Structure(s) => match s.fields() {
                 [Value::Str(id), Value::ObjectPath(path)] => {
@@ -312,17 +446,17 @@ mod dbus {
         if id.is_empty() {
             return Ok(None);
         }
-        let class = match &*get(conn, &path, SESSION, "Class")? {
+        let class = match &*get(conn, &path, SESSION, "Class").await? {
             Value::Str(s) => s.as_str().to_string(),
             other => anyhow::bail!("Class: not a string: {other:?}"),
         };
-        let locked = match &*get(conn, &path, SESSION, "LockedHint")? {
+        let locked = match &*get(conn, &path, SESSION, "LockedHint").await? {
             Value::Bool(b) => *b,
             other => anyhow::bail!("LockedHint: not a boolean: {other:?}"),
         };
         // `online`, `active` or `closing`: only the last tells a logout that
         // is still the seat's active session (see `guard`).
-        let closing = match &*get(conn, &path, SESSION, "State")? {
+        let closing = match &*get(conn, &path, SESSION, "State").await? {
             Value::Str(s) => s.as_str() == "closing",
             other => anyhow::bail!("State: not a string: {other:?}"),
         };
@@ -424,5 +558,83 @@ mod tests {
         drop(a);
         assert_eq!(VIEWING.load(Ordering::Relaxed), view0);
         assert_eq!(LIVE.load(Ordering::Relaxed), live0);
+    }
+
+    /// Cold-start `on_screen()` while `LIVE == 0` performs a coalesced
+    /// on-demand refresh and caches it within `STALE` without starting a
+    /// background polling loop.
+    #[test]
+    fn cold_start_on_screen_refreshes_on_demand_and_caches_within_stale() {
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            *seen = None;
+        }
+        let calls = AtomicUsize::new(0);
+        let first = on_screen_with(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(s("9", "user", false))
+        });
+        assert_eq!(first, Some(s("9", "user", false)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second call within STALE uses the cached reading with 0 extra reads.
+        let second = on_screen_with(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(s("other", "user", true))
+        });
+        assert_eq!(second, Some(s("9", "user", false)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// P1-2-03 — A cached negative (`None`) seat reading from a background
+    /// capability query (`on_screen_with`) stays cached for background queries
+    /// within `STALE`, while `on_screen_for_capture_with` bypasses the negative
+    /// cache and performs a fresh lookup so a newly logged-in user gets video.
+    #[test]
+    fn capture_open_bypasses_cached_negative_seat_while_background_keeps_cache() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _tl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            *seen = None;
+        }
+        let bg_calls = AtomicUsize::new(0);
+        // Background capability query sees empty seat and caches `None`.
+        assert_eq!(
+            on_screen_with(|| {
+                bg_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            }),
+            None
+        );
+        assert_eq!(bg_calls.load(Ordering::SeqCst), 1);
+
+        // Another background query within STALE reuses cached `None`.
+        assert_eq!(
+            on_screen_with(|| {
+                bg_calls.fetch_add(1, Ordering::SeqCst);
+                Some(s("11", "user", false))
+            }),
+            None
+        );
+        assert_eq!(bg_calls.load(Ordering::SeqCst), 1);
+
+        // Real capture open bypasses the cached negative reading and discovers
+        // the newly logged-in user immediately.
+        let cap_calls = AtomicUsize::new(0);
+        let opened = on_screen_for_capture_with(|| {
+            cap_calls.fetch_add(1, Ordering::SeqCst);
+            Some(s("11", "user", false))
+        });
+        assert_eq!(opened, Some(s("11", "user", false)));
+        assert_eq!(cap_calls.load(Ordering::SeqCst), 1);
+
+        // Once positive, subsequent capture opens reuse the fresh positive cache.
+        let reused = on_screen_for_capture_with(|| {
+            cap_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        assert_eq!(reused, Some(s("11", "user", false)));
+        assert_eq!(cap_calls.load(Ordering::SeqCst), 1);
     }
 }

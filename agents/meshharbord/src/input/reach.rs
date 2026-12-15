@@ -293,7 +293,7 @@ pub fn predicted(route: Option<RouteKind>, wayland_session: bool, auto_system: b
         if wayland_session {
             x_server_if_running
         } else {
-            x_server
+            x_server_predicted
         },
         auto_system,
     );
@@ -367,20 +367,73 @@ fn gather_with(x: fn() -> XServer, planned_auto: bool) -> Facts {
     }
 }
 
+/// Resolve the X server probe taking into account the explicit Linux virtual
+/// desktop target (which does not export process-wide `DISPLAY`, P2-2-05).
+///
+/// - Active VD target (`current_target().is_some()`): always a real X server
+///   (XorgDummy or Xvfb), regardless of process `DISPLAY` env.
+/// - Armed-but-stopped VD (`armed() && !active`):
+///   - `for_prediction == true` (idle desktop brief): will start a real X
+///     server on first session → `XServer::Real`.
+///   - `for_prediction == false` (live session `told()`): startup failed and
+///     `enigo_backend` refuses fallback while VD is armed → `XServer::Absent`.
+/// - Disarmed VD (`!active && !armed`): probe `DISPLAY` env normally.
+#[cfg(any(test, all(target_os = "linux", feature = "enigo-input")))]
+fn x_server_for_vd(
+    vd_active: bool,
+    vd_armed: bool,
+    for_prediction: bool,
+    probe_env: impl FnOnce() -> XServer,
+) -> XServer {
+    if vd_active {
+        return XServer::Real;
+    }
+    if vd_armed {
+        return if for_prediction {
+            XServer::Real
+        } else {
+            XServer::Absent
+        };
+    }
+    probe_env()
+}
+
 /// [`x_server`], but only when an Xwayland already serves `DISPLAY`: never the
 /// connection that starts one (see [`predicted`]).
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 fn x_server_if_running() -> XServer {
-    let running = std::env::var("DISPLAY")
-        .ok()
-        .as_deref()
-        .and_then(display_number)
-        .is_some_and(xwayland_serves);
-    if running { x_server() } else { XServer::Absent }
+    x_server_for_vd(
+        crate::virtual_desktop::current_target().is_some(),
+        crate::virtual_desktop::armed(),
+        true,
+        || {
+            let running = std::env::var("DISPLAY")
+                .ok()
+                .as_deref()
+                .and_then(display_number)
+                .is_some_and(xwayland_serves);
+            if running { x_server_from_env() } else { XServer::Absent }
+        },
+    )
 }
 
 #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
 fn x_server_if_running() -> XServer {
+    XServer::Absent
+}
+
+#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+fn x_server_predicted() -> XServer {
+    x_server_for_vd(
+        crate::virtual_desktop::current_target().is_some(),
+        crate::virtual_desktop::armed(),
+        true,
+        x_server_from_env,
+    )
+}
+
+#[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
+fn x_server_predicted() -> XServer {
     XServer::Absent
 }
 
@@ -401,6 +454,16 @@ fn xwayland_serves(number: &str) -> bool {
 
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 fn x_server() -> XServer {
+    x_server_for_vd(
+        crate::virtual_desktop::current_target().is_some(),
+        crate::virtual_desktop::armed(),
+        false,
+        x_server_from_env,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+fn x_server_from_env() -> XServer {
     let Some(display) = std::env::var_os("DISPLAY") else {
         return XServer::Absent;
     };
@@ -1025,5 +1088,34 @@ mod tests {
         assert_eq!(v["t"], "rc:input-reach");
         assert_eq!(v["reach"], "none");
         assert_eq!(v["reason"], "a \"quoted\" reason");
+    }
+
+    /// P2-2-05 — An active Linux virtual desktop target (which intentionally
+    /// does not export process-wide `DISPLAY`) must report `XServer::Real` /
+    /// `Reach::Full` instead of a false "no input path" warning, while an
+    /// armed-but-stopped VD distinguishes idle prediction from a live session
+    /// whose startup failed.
+    #[test]
+    fn virtual_desktop_target_reports_full_reach_without_display_env() {
+        assert_eq!(
+            x_server_for_vd(true, true, false, || XServer::Absent),
+            XServer::Real,
+            "active VD must report Real even when DISPLAY env is unset"
+        );
+        assert_eq!(
+            x_server_for_vd(false, true, true, || XServer::Absent),
+            XServer::Real,
+            "idle prediction on armed on-demand VD must report Real"
+        );
+        assert_eq!(
+            x_server_for_vd(false, true, false, || XServer::Real),
+            XServer::Absent,
+            "live session with armed-but-stopped VD must report Absent"
+        );
+        assert_eq!(
+            x_server_for_vd(false, false, false, || XServer::Xwayland),
+            XServer::Xwayland,
+            "disarmed host falls back to DISPLAY env probe"
+        );
     }
 }

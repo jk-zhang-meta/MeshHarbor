@@ -4,19 +4,19 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use bson::{DateTime, Document, doc, oid::ObjectId};
-use futures::TryStreamExt;
+use chrono::{DateTime, Utc};
 use meshharbor_core::{
     ApiError, Core, extractors::auth::AuthUser, user_analytics::canonical_public_ip,
 };
-use meshharbor_db::models::{DeviceShareGrant, Tenant, TenantMember};
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
-    Agent, AgentStatus, DeviceZoneResolution, NetworkZone, OsKind, OverlayNetwork, OverlayNode,
-    PeerRelayPolicy, ZoneSource, resolve_device_zone_with_source,
+    AgentCaps, AgentStatus, DeviceZoneResolution, NetworkZone, OsKind, PeerRelayPolicy, ZoneSource,
+    resolve_device_zone_with_source,
 };
-use meshharbor_services::dao::base::DaoError;
+use meshharbor_services::dao::base::{DaoError, map_pg_err};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::IpAddr, time::Duration};
+use sqlx::Row;
+use std::{collections::HashMap, net::IpAddr};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,98 +77,25 @@ pub struct DevicePage {
     pub page: u64,
     pub total: u64,
 }
-#[derive(Deserialize)]
 struct StoredDevice {
-    #[serde(rename = "_id")]
     id: ObjectId,
     name: String,
-    #[serde(default)]
     display_name: Option<String>,
     os: OsKind,
     status: AgentStatus,
     tenant_id: ObjectId,
-    #[serde(default)]
     machine_id: Option<String>,
-    #[serde(default)]
     public_ip: Option<String>,
-    #[serde(default)]
     physical_public_ip: Option<String>,
-    #[serde(default)]
-    physical_seen_at: Option<DateTime>,
-    #[serde(default)]
+    physical_seen_at: Option<DateTime<Utc>>,
     last_clean_zone_id: Option<String>,
-    #[serde(default)]
-    country_code: Option<String>,
-    #[serde(default)]
     pinned_zone_id: Option<String>,
-    #[serde(default)]
-    capabilities: meshharbor_remote_control::models::AgentCaps,
-    #[serde(default)]
+    capabilities: AgentCaps,
     peer_relay_policy: PeerRelayPolicy,
-    #[serde(default)]
     gpu_server: bool,
-    #[serde(default)]
     gpu_inventory: Option<meshharbor_remote_control::gpu::GpuInventory>,
 }
-#[derive(Deserialize)]
-struct Count {
-    total: u64,
-}
-#[derive(Deserialize)]
-struct OwnPage {
-    items: Vec<StoredDevice>,
-    count: Vec<Count>,
-}
 
-// Aggregation $type inspects the field itself. Query equality/$type can traverse
-// arrays, so keep the first indexable match but fence every identity relationship.
-fn scalar_oid(path: &str) -> Document {
-    doc! {"$eq":[{"$type":path},"objectId"]}
-}
-fn exact_oid(path: &str, user: ObjectId) -> Document {
-    doc! {"$and":[scalar_oid(path),{"$eq":[path,user]}]}
-}
-fn false_or_missing(path: &str) -> Document {
-    doc! {"$or":[{"$eq":[{"$type":path},"missing"]},
-    {"$and":[{"$eq":[{"$type":path},"bool"]},{"$eq":[path,false]}]}]}
-}
-fn null_or_missing(path: &str) -> Document {
-    doc! {"$in":[{"$type":path},["missing","null"]]}
-}
-/// Neither an org role nor platform admin can broaden ownership. Legacy missing
-/// booleans mean false; arrays/null/nonboolean values never satisfy that default.
-fn owned_pipeline(user: ObjectId) -> Vec<Document> {
-    vec![
-        doc! {"$match":{"owner_user_id":user,"deleted_at":null,
-        "$expr":{"$and":[exact_oid("$owner_user_id",user),scalar_oid("$tenant_id"),null_or_missing("$deleted_at")]}}},
-        doc! {"$lookup":{"from":TenantMember::COLLECTION,"let":{"tid":"$tenant_id"},"pipeline":[
-            {"$match":{"user_id":user,"$expr":{"$and":[exact_oid("$user_id",user),scalar_oid("$tenant_id"),scalar_oid("$$tid"),
-                {"$eq":["$tenant_id","$$tid"]},false_or_missing("$is_pending")]}}},
-            {"$limit":1},{"$project":{"_id":1}}
-        ],"as":"_account_membership"}},
-        doc! {"$match":{"_account_membership.0":{"$exists":true}}},
-        doc! {"$lookup":{"from":Tenant::COLLECTION,"let":{"tid":"$tenant_id"},"pipeline":[
-            {"$match":{"deleted_at":null,"$expr":{"$and":[scalar_oid("$_id"),scalar_oid("$$tid"),
-                {"$eq":["$_id","$$tid"]},false_or_missing("$is_archived"),null_or_missing("$deleted_at")]}}},
-            {"$limit":1},{"$project":{"_id":1}}
-        ],"as":"_account_tenant"}},
-        doc! {"$match":{"_account_tenant.0":{"$exists":true}}},
-    ]
-}
-async fn aggregate_one(
-    core: &Core,
-    collection: &str,
-    pipeline: Vec<Document>,
-) -> Result<Option<Document>, ApiError> {
-    let mut cursor = core
-        .db
-        .collection::<Document>(collection)
-        .aggregate(pipeline)
-        .max_time(Duration::from_secs(5))
-        .await
-        .map_err(DaoError::from)?;
-    Ok(cursor.try_next().await.map_err(DaoError::from)?)
-}
 pub async fn list(
     State(state): State<crate::state::AppState>,
     auth: AuthUser,
@@ -182,50 +109,115 @@ pub async fn list(
         .checked_mul(size)
         .filter(|n| *n <= i64::MAX as u64)
         .ok_or_else(|| ApiError::BadRequest("Page out of range".into()))?;
-    let mut pipeline = owned_pipeline(auth.user_id);
-    // One facet guarantees items and total use the exact same authorization filter.
-    pipeline.push(doc! {"$facet":{
-        "items":[{"$sort":{"_id":1}},{"$skip":skip as i64},{"$limit":size as i64},
-            {"$project":{
-                "_id":1,"name":1,"display_name":1,"os":1,"status":1,"tenant_id":1,
-                "machine_id":1,"public_ip":1,"physical_public_ip":1,"physical_seen_at":1,
-                "last_clean_zone_id":1,"country_code":1,"pinned_zone_id":1,
-                "capabilities":1,"peer_relay_policy":1,"gpu_server":1,"gpu_inventory":1
-            }}],
-        "count":[{"$count":"total"}]
-    }});
-    let row = aggregate_one(core, Agent::COLLECTION, pipeline)
-        .await?
-        .ok_or_else(|| ApiError::Internal("Missing account directory aggregate".into()))?;
-    let row: OwnPage = bson::from_document(row).map_err(DaoError::from)?;
-    let total = row.count.first().map(|c| c.total).unwrap_or(0);
+
+    // Single SQL INNER JOIN: neither an org role nor platform admin can broaden
+    // ownership. `COUNT(*) OVER()` keeps items and total on the exact same
+    // authorization predicate.
+    let rows = sqlx::query(
+        "SELECT \
+             a.id, a.name, a.display_name, a.os, a.status, a.tenant_id, a.machine_id, \
+             a.public_ip, a.physical_public_ip, a.physical_seen_at, a.last_clean_zone_id, \
+             a.pinned_zone_id, a.capabilities, a.peer_relay_policy, a.gpu_server, \
+             a.gpu_inventory, COUNT(*) OVER()::BIGINT AS total \
+         FROM agents a \
+         INNER JOIN tenant_members tm \
+             ON tm.tenant_id = a.tenant_id AND tm.user_id = $1 AND NOT tm.is_pending \
+         INNER JOIN tenants t \
+             ON t.id = a.tenant_id AND t.deleted_at IS NULL AND NOT t.is_archived \
+         WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL \
+         ORDER BY a.id ASC \
+         LIMIT $2 OFFSET $3",
+    )
+    .bind(auth.user_id)
+    .bind(size as i64)
+    .bind(skip as i64)
+    .fetch_all(core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    let total: u64 = if let Some(first) = rows.first() {
+        u64::try_from(first.try_get::<i64, _>("total").map_err(map_pg_err)?).unwrap_or(0)
+    } else if page > 1 {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT \
+             FROM agents a \
+             INNER JOIN tenant_members tm \
+                 ON tm.tenant_id = a.tenant_id AND tm.user_id = $1 AND NOT tm.is_pending \
+             INNER JOIN tenants t \
+                 ON t.id = a.tenant_id AND t.deleted_at IS NULL AND NOT t.is_archived \
+             WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL",
+        )
+        .bind(auth.user_id)
+        .fetch_one(core.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        u64::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut stored_items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let os_str: String = r.try_get("os").map_err(map_pg_err)?;
+        let os: OsKind =
+            serde_json::from_value(serde_json::Value::String(os_str)).map_err(DaoError::Json)?;
+        let status_str: String = r.try_get("status").map_err(map_pg_err)?;
+        let status: AgentStatus = serde_json::from_value(serde_json::Value::String(status_str))
+            .map_err(DaoError::Json)?;
+        let caps_json: serde_json::Value = r.try_get("capabilities").map_err(map_pg_err)?;
+        let capabilities: AgentCaps = serde_json::from_value(caps_json).unwrap_or_default();
+        let policy_json: serde_json::Value = r.try_get("peer_relay_policy").map_err(map_pg_err)?;
+        let peer_relay_policy: PeerRelayPolicy =
+            serde_json::from_value(policy_json).unwrap_or_default();
+        let gpu_inv_json: Option<serde_json::Value> =
+            r.try_get("gpu_inventory").map_err(map_pg_err)?;
+        let gpu_inventory = gpu_inv_json.and_then(|v| serde_json::from_value(v).ok());
+
+        stored_items.push(StoredDevice {
+            id: r.try_get("id").map_err(map_pg_err)?,
+            name: r.try_get("name").map_err(map_pg_err)?,
+            display_name: r.try_get("display_name").map_err(map_pg_err)?,
+            os,
+            status,
+            tenant_id: r.try_get("tenant_id").map_err(map_pg_err)?,
+            machine_id: r.try_get("machine_id").map_err(map_pg_err)?,
+            public_ip: r.try_get("public_ip").map_err(map_pg_err)?,
+            physical_public_ip: r.try_get("physical_public_ip").map_err(map_pg_err)?,
+            physical_seen_at: r.try_get("physical_seen_at").map_err(map_pg_err)?,
+            last_clean_zone_id: r.try_get("last_clean_zone_id").map_err(map_pg_err)?,
+            pinned_zone_id: r.try_get("pinned_zone_id").map_err(map_pg_err)?,
+            capabilities,
+            peer_relay_policy,
+            gpu_server: r.try_get("gpu_server").map_err(map_pg_err)?,
+            gpu_inventory,
+        });
+    }
 
     // Best-effort enrichment for logical zones and fallback public IP from live overlay_nodes.
     let mut tenant_zones: HashMap<ObjectId, Vec<NetworkZone>> = HashMap::new();
     let mut node_public_ips: HashMap<(ObjectId, String), IpAddr> = HashMap::new();
-    if !row.items.is_empty() {
-        let mut tenant_ids: Vec<ObjectId> = row.items.iter().map(|a| a.tenant_id).collect();
+    if !stored_items.is_empty() {
+        let mut tenant_ids: Vec<ObjectId> = stored_items.iter().map(|a| a.tenant_id).collect();
         tenant_ids.sort_unstable();
         tenant_ids.dedup();
-        if let Ok(mut net_cursor) = core
-            .db
-            .collection::<Document>(OverlayNetwork::COLLECTION)
-            .find(doc! { "tenant_id": { "$in": &tenant_ids } })
-            .projection(doc! { "tenant_id": 1, "zones": 1 })
-            .max_time(Duration::from_secs(3))
-            .await
+        if let Ok(net_rows) = sqlx::query(
+            "SELECT tenant_id, zones FROM overlay_networks WHERE tenant_id = ANY($1)",
+        )
+        .bind(&tenant_ids)
+        .fetch_all(core.db.pool())
+        .await
         {
-            while let Ok(Some(doc)) = net_cursor.try_next().await {
-                if let Ok(tid) = doc.get_object_id("tenant_id")
-                    && let Some(raw_zones) = doc.get("zones")
-                    && let Ok(zones) = bson::from_bson::<Vec<NetworkZone>>(raw_zones.clone())
+            for nr in net_rows {
+                if let (Ok(tid), Ok(zones_json)) = (
+                    nr.try_get::<ObjectId, _>("tenant_id"),
+                    nr.try_get::<serde_json::Value, _>("zones"),
+                ) && let Ok(zones) = serde_json::from_value::<Vec<NetworkZone>>(zones_json)
                 {
                     tenant_zones.insert(tid, zones);
                 }
             }
         }
-        let missing_ip_machines: Vec<String> = row
-            .items
+        let missing_ip_machines: Vec<String> = stored_items
             .iter()
             .filter(|a| {
                 fleet
@@ -240,33 +232,36 @@ pub async fn list(
             .filter_map(|a| a.machine_id.clone().filter(|m| !m.is_empty()))
             .collect();
         if !missing_ip_machines.is_empty()
-            && let Ok(mut node_cursor) = core
-                .db
-                .collection::<OverlayNode>(OverlayNode::COLLECTION)
-                .find(doc! {
-                    "tenant_id": { "$in": &tenant_ids },
-                    "machine_id": { "$in": &missing_ip_machines },
-                    "deleted_at": null
-                })
-                .max_time(Duration::from_secs(3))
-                .await
+            && let Ok(node_rows) = sqlx::query(
+                "SELECT tenant_id, machine_id, srflx_endpoints, lan_endpoints \
+                 FROM overlay_nodes \
+                 WHERE tenant_id = ANY($1) AND machine_id = ANY($2) AND deleted_at IS NULL",
+            )
+            .bind(&tenant_ids)
+            .bind(&missing_ip_machines)
+            .fetch_all(core.db.pool())
+            .await
         {
-            while let Ok(Some(n)) = node_cursor.try_next().await {
-                if let Some(ip) = n
-                    .srflx_endpoints
+            for nr in node_rows {
+                if let (Ok(tid), Ok(machine_id), Ok(srflx), Ok(lan)) = (
+                    nr.try_get::<ObjectId, _>("tenant_id"),
+                    nr.try_get::<String, _>("machine_id"),
+                    nr.try_get::<Vec<String>, _>("srflx_endpoints"),
+                    nr.try_get::<Vec<String>, _>("lan_endpoints"),
+                ) && let Some(ip) = srflx
                     .iter()
-                    .chain(&n.lan_endpoints)
+                    .chain(&lan)
                     .filter_map(|e| e.parse::<std::net::SocketAddr>().ok())
                     .find_map(|sa| canonical_public_ip(sa.ip()))
                 {
-                    node_public_ips.insert((n.tenant_id, n.machine_id), ip);
+                    node_public_ips.insert((tid, machine_id), ip);
                 }
             }
         }
     }
 
-    let items = row
-        .items
+    let now_ms = now_ms_truncated().timestamp_millis();
+    let items = stored_items
         .into_iter()
         .map(|a| {
             let live_ip = fleet.and_then(|f| f.rc_hub.agent_live_public_ip(a.id));
@@ -282,7 +277,6 @@ pub async fn list(
                         .as_ref()
                         .and_then(|m| node_public_ips.get(&(a.tenant_id, m.clone())).copied())
                 });
-            let now_ms = DateTime::now().timestamp_millis();
             let physical_seen_at_ms = a.physical_seen_at.map(|dt| dt.timestamp_millis());
             let loc = meshharbor_mod_fleet::socket::lookup_display_location(
                 &core.geoip,
@@ -302,11 +296,7 @@ pub async fn list(
                     &a.peer_relay_policy.static_endpoints,
                 )
             });
-            let display_cc = loc
-                .country_code
-                .clone()
-                .or_else(|| zone_cc.clone())
-                .or(a.country_code);
+            let display_cc = loc.country_code.clone().or_else(|| zone_cc.clone());
             let geo_level = loc.effective_geo_level(display_cc.as_deref());
             let zones = tenant_zones
                 .get(&a.tenant_id)
@@ -318,9 +308,7 @@ pub async fn list(
                 .and_then(|s| s.parse::<IpAddr>().ok())
                 .and_then(canonical_public_ip)
                 .map(|ip| ip.to_string());
-            let physical_seen_at = a
-                .physical_seen_at
-                .and_then(|dt| dt.try_to_rfc3339_string().ok());
+            let physical_seen_at = a.physical_seen_at.map(|dt| dt.to_rfc3339_utc());
             let default_route_vpn = a.capabilities.default_route_vpn;
             let (zone_res, zone_source) = match fleet {
                 Some(f) => meshharbor_mod_fleet::socket::resolve_zone_from_fields_with_source(
@@ -409,59 +397,84 @@ pub struct Summary {
     pub received: ShareCounts,
     pub sent: ShareCounts,
 }
-#[derive(Deserialize)]
-struct GrantFacet {
-    received: Vec<ShareCounts>,
-    sent: Vec<ShareCounts>,
-}
 
-fn grant_counts(field: &str, user: ObjectId, now: DateTime) -> Vec<Document> {
-    let mut actor = Document::new();
-    actor.insert(field, user);
-    actor.insert("$expr", exact_oid(&format!("${field}"), user));
-    // These are time/ledger labels only, deliberately not DeviceShareGrant::live_at
-    // or a PDP: they do not certify membership, consent, MFA, agent existence or connectivity.
-    let unrevoked = doc! {"$eq":[{"$ifNull":["$revoked_at",null]},null]};
-    let active = doc! {"$and":[unrevoked.clone(),{"$gt":["$expires_at",now]}]};
-    let expired = doc! {"$and":[unrevoked,{"$lte":["$expires_at",now]}]};
-    let revoked = doc! {"$ne":[{"$ifNull":["$revoked_at",null]},null]};
-    vec![
-        doc! {"$match":actor},
-        // Group by device first so two active grants to one device count once.
-        doc! {"$group":{"_id":"$device_id","active_grants":{"$sum":{"$cond":[active,1,0]}},
-        "total_records":{"$sum":1},"expired_records":{"$sum":{"$cond":[expired,1,0]}},
-        "revoked_records":{"$sum":{"$cond":[revoked,1,0]}}}},
-        doc! {"$group":{"_id":null,"active_devices":{"$sum":{"$cond":[{"$gt":["$active_grants",0]},1,0]}},
-        "active_grants":{"$sum":"$active_grants"},"total_records":{"$sum":"$total_records"},
-        "expired_records":{"$sum":"$expired_records"},"revoked_records":{"$sum":"$revoked_records"}}},
-    ]
-}
 pub async fn summary(State(core): State<Core>, auth: AuthUser) -> Result<Json<Summary>, ApiError> {
     // Capture once for both directions. This is not a cross-collection DB snapshot.
-    let now = DateTime::now();
-    let mut own = owned_pipeline(auth.user_id);
-    own.push(doc! {"$count":"total"});
-    let own_devices = match aggregate_one(&core, Agent::COLLECTION, own).await? {
-        Some(doc) => {
-            bson::from_document::<Count>(doc)
-                .map_err(DaoError::from)?
-                .total
-        }
-        None => 0,
+    let now = now_ms_truncated();
+    let own_devices: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT \
+         FROM agents a \
+         INNER JOIN tenant_members tm \
+             ON tm.tenant_id = a.tenant_id AND tm.user_id = $1 AND NOT tm.is_pending \
+         INNER JOIN tenants t \
+             ON t.id = a.tenant_id AND t.deleted_at IS NULL AND NOT t.is_archived \
+         WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL",
+    )
+    .bind(auth.user_id)
+    .fetch_one(core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    // These are time/ledger labels only, deliberately not DeviceShareGrant::live_at
+    // or a PDP: they do not certify membership, consent, MFA, agent existence or connectivity.
+    // `COUNT(DISTINCT device_id)` ensures two active grants to one device count once.
+    let row = sqlx::query(
+        "SELECT \
+             COUNT(DISTINCT device_id) FILTER ( \
+                 WHERE recipient_user_id = $1 AND revoked_at IS NULL AND expires_at > $2 \
+             )::BIGINT AS rx_active_devices, \
+             COUNT(*) FILTER ( \
+                 WHERE recipient_user_id = $1 AND revoked_at IS NULL AND expires_at > $2 \
+             )::BIGINT AS rx_active_grants, \
+             COUNT(*) FILTER (WHERE recipient_user_id = $1)::BIGINT AS rx_total_records, \
+             COUNT(*) FILTER ( \
+                 WHERE recipient_user_id = $1 AND revoked_at IS NULL AND expires_at <= $2 \
+             )::BIGINT AS rx_expired_records, \
+             COUNT(*) FILTER ( \
+                 WHERE recipient_user_id = $1 AND revoked_at IS NOT NULL \
+             )::BIGINT AS rx_revoked_records, \
+             COUNT(DISTINCT device_id) FILTER ( \
+                 WHERE owner_user_id = $1 AND revoked_at IS NULL AND expires_at > $2 \
+             )::BIGINT AS tx_active_devices, \
+             COUNT(*) FILTER ( \
+                 WHERE owner_user_id = $1 AND revoked_at IS NULL AND expires_at > $2 \
+             )::BIGINT AS tx_active_grants, \
+             COUNT(*) FILTER (WHERE owner_user_id = $1)::BIGINT AS tx_total_records, \
+             COUNT(*) FILTER ( \
+                 WHERE owner_user_id = $1 AND revoked_at IS NULL AND expires_at <= $2 \
+             )::BIGINT AS tx_expired_records, \
+             COUNT(*) FILTER ( \
+                 WHERE owner_user_id = $1 AND revoked_at IS NOT NULL \
+             )::BIGINT AS tx_revoked_records \
+         FROM device_share_grants \
+         WHERE owner_user_id = $1 OR recipient_user_id = $1",
+    )
+    .bind(auth.user_id)
+    .bind(now)
+    .fetch_one(core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+
+    let col = |name: &str| -> Result<u64, ApiError> {
+        let v: i64 = row.try_get(name).map_err(map_pg_err)?;
+        Ok(u64::try_from(v).unwrap_or(0))
     };
-    let pipeline = vec![
-        doc! {"$match":{"$or":[{"owner_user_id":auth.user_id},{"recipient_user_id":auth.user_id}],
-        "$expr":{"$and":[scalar_oid("$owner_user_id"),scalar_oid("$recipient_user_id"),
-            scalar_oid("$device_id"),scalar_oid("$tenant_id")]}}},
-        doc! {"$facet":{"received":grant_counts("recipient_user_id",auth.user_id,now),"sent":grant_counts("owner_user_id",auth.user_id,now)}},
-    ];
-    let row = aggregate_one(&core, DeviceShareGrant::COLLECTION, pipeline)
-        .await?
-        .ok_or_else(|| ApiError::Internal("Missing account share aggregate".into()))?;
-    let mut row: GrantFacet = bson::from_document(row).map_err(DaoError::from)?;
+
     Ok(Json(Summary {
-        own_devices,
-        received: row.received.pop().unwrap_or_default(),
-        sent: row.sent.pop().unwrap_or_default(),
+        own_devices: u64::try_from(own_devices).unwrap_or(0),
+        received: ShareCounts {
+            active_devices: col("rx_active_devices")?,
+            active_grants: col("rx_active_grants")?,
+            total_records: col("rx_total_records")?,
+            expired_records: col("rx_expired_records")?,
+            revoked_records: col("rx_revoked_records")?,
+        },
+        sent: ShareCounts {
+            active_devices: col("tx_active_devices")?,
+            active_grants: col("tx_active_grants")?,
+            total_records: col("tx_total_records")?,
+            expired_records: col("tx_expired_records")?,
+            revoked_records: col("tx_revoked_records")?,
+        },
     }))
 }

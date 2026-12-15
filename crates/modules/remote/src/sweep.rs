@@ -29,14 +29,15 @@
 
 use std::time::Duration;
 
-use bson::{DateTime, doc};
+use chrono::{DateTime, Utc};
 use meshharbor_core::cluster::session_slots::SlotScope;
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_mod_fleet::hub::RowEnd;
 use meshharbor_mod_fleet::resume_scope::{ScopeTarget, covered_by};
 use meshharbor_remote_control::models::{EndReason, EndSource, RemoteSession};
 use meshharbor_services::dao::base::DaoError;
 use meshharbor_services::dao::rc_resume_scope::ResumeScopeKind;
-use meshharbor_services::dao::remote_session::RowCursor;
+use meshharbor_services::dao::remote_session::{QuietScopeFilter, RowCursor};
 use tracing::{debug, info, warn};
 
 use crate::RemoteState;
@@ -92,7 +93,7 @@ pub fn spawn(state: RemoteState) {
 
 /// One cycle (the table above). Public so a test drives it directly.
 pub async fn run_sweep(state: &RemoteState) -> Swept {
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let mut swept = Swept::default();
 
     match state.remote_sessions.detached_past(now, SWEEP_LIMIT).await {
@@ -127,7 +128,7 @@ pub async fn run_sweep(state: &RemoteState) -> Swept {
         return swept;
     };
     let window_ms = i64::from(window) * 1000;
-    let quiet_since = DateTime::from_millis(now.timestamp_millis().saturating_sub(window_ms));
+    let quiet_since = from_millis(now.timestamp_millis().saturating_sub(window_ms));
     let after = *state
         .sweep_cursor
         .lock()
@@ -165,7 +166,7 @@ pub async fn run_sweep(state: &RemoteState) -> Swept {
 /// The resume scope as a filter on the rows' org and device: `None` when it
 /// covers nothing (the read is skipped), `Some(None)` when it covers every
 /// org (`all`).
-fn scope_filter(targets: &[ScopeTarget]) -> Option<Option<bson::Document>> {
+fn scope_filter(targets: &[ScopeTarget]) -> Option<Option<QuietScopeFilter>> {
     if targets.is_empty() {
         return None;
     }
@@ -175,26 +176,22 @@ fn scope_filter(targets: &[ScopeTarget]) -> Option<Option<bson::Document>> {
     {
         return Some(None);
     }
-    let ids = |want: ResumeScopeKind| -> Vec<bson::oid::ObjectId> {
+    let ids = |want: ResumeScopeKind| -> Vec<ObjectId> {
         targets
             .iter()
             .filter(|(kind, _)| *kind == want)
             .filter_map(|(_, id)| *id)
             .collect()
     };
-    let mut any = Vec::new();
-    let orgs = ids(ResumeScopeKind::Org);
-    if !orgs.is_empty() {
-        any.push(doc! { "tenant_id": { "$in": orgs } });
-    }
-    let devices = ids(ResumeScopeKind::Device);
-    if !devices.is_empty() {
-        any.push(doc! { "agent_id": { "$in": devices } });
-    }
-    if any.is_empty() {
+    let tenant_ids = ids(ResumeScopeKind::Org);
+    let agent_ids = ids(ResumeScopeKind::Device);
+    if tenant_ids.is_empty() && agent_ids.is_empty() {
         return None;
     }
-    Some(Some(doc! { "$or": any }))
+    Some(Some(QuietScopeFilter {
+        tenant_ids,
+        agent_ids,
+    }))
 }
 
 /// A live row with no `resume_by` whose pod died without a word: its device
@@ -205,7 +202,7 @@ fn scope_filter(targets: &[ScopeTarget]) -> Option<Option<bson::Document>> {
 async fn abandoned(
     state: &RemoteState,
     row: &RemoteSession,
-    quiet_since: DateTime,
+    quiet_since: DateTime<Utc>,
     targets: &[ScopeTarget],
 ) -> bool {
     let Some(session_id) = row.id else {
@@ -239,7 +236,7 @@ async fn abandoned(
 
 /// End one row the sweep found, as it read it, dated `at`; its trail in the
 /// audit and its slot given back. `true` when it ended it.
-async fn end_row(state: &RemoteState, row: &RemoteSession, at: DateTime) -> bool {
+async fn end_row(state: &RemoteState, row: &RemoteSession, at: DateTime<Utc>) -> bool {
     let Some(session_id) = row.id else {
         return false;
     };
@@ -279,7 +276,6 @@ async fn end_row(state: &RemoteState, row: &RemoteSession, at: DateTime) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::oid::ObjectId;
 
     /// The scope becomes the rows' filter: nothing for an empty scope (the
     /// read is skipped), no filter for `all`, else the orgs and devices it
@@ -298,17 +294,20 @@ mod tests {
         );
         assert_eq!(
             scope_filter(&[(ResumeScopeKind::Org, Some(org))]),
-            Some(Some(doc! { "$or": [ { "tenant_id": { "$in": [org] } } ] }))
+            Some(Some(QuietScopeFilter {
+                tenant_ids: vec![org],
+                agent_ids: Vec::new(),
+            }))
         );
         assert_eq!(
             scope_filter(&[
                 (ResumeScopeKind::Org, Some(org)),
                 (ResumeScopeKind::Device, Some(dev)),
             ]),
-            Some(Some(doc! { "$or": [
-                { "tenant_id": { "$in": [org] } },
-                { "agent_id": { "$in": [dev] } },
-            ] }))
+            Some(Some(QuietScopeFilter {
+                tenant_ids: vec![org],
+                agent_ids: vec![dev],
+            }))
         );
         assert_eq!(
             scope_filter(&[(ResumeScopeKind::Device, None)]),

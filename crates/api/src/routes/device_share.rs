@@ -4,19 +4,21 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use meshharbor_core::{ApiError, Core, extractors::auth::AuthUser};
 use meshharbor_db::models::{
     DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions, User,
     device_share::valid_share_account,
 };
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{AgentStatus, OsKind};
 use meshharbor_services::dao::{
     agent::AgentDao,
-    base::{DaoError, PaginationParams},
+    base::{DaoError, PaginationParams, map_pg_err},
     device_share::DeviceShareDao,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize)]
@@ -107,6 +109,13 @@ impl From<DeviceShareGrant> for ShareView {
         }
     }
 }
+struct SharedAgentBrief {
+    name: String,
+    deleted_at: Option<DateTime<Utc>>,
+    gpu_server: bool,
+    gpu_inventory: Option<meshharbor_remote_control::gpu::GpuInventory>,
+}
+
 /// Attach device, GPU metadata, and account names to share records in batched reads.
 async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareView>, ApiError> {
     let devices: Vec<ObjectId> = grants
@@ -121,18 +130,31 @@ async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareVi
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let agent_map: HashMap<ObjectId, meshharbor_remote_control::models::Agent> =
-        if devices.is_empty() {
-            HashMap::new()
-        } else {
-            AgentDao::new(&core.db)
-                .base
-                .find_by_ids(&devices)
-                .await?
-                .into_iter()
-                .filter_map(|a| a.id.map(|id| (id, a)))
-                .collect()
-        };
+    let mut agent_map: HashMap<ObjectId, SharedAgentBrief> = HashMap::new();
+    if !devices.is_empty() {
+        let rows = sqlx::query(
+            "SELECT id, name, deleted_at, gpu_server, gpu_inventory \
+             FROM agents WHERE id = ANY($1)",
+        )
+        .bind(&devices)
+        .fetch_all(core.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        for r in rows {
+            let id: ObjectId = r.try_get("id").map_err(map_pg_err)?;
+            let inv_json: Option<serde_json::Value> =
+                r.try_get("gpu_inventory").map_err(map_pg_err)?;
+            agent_map.insert(
+                id,
+                SharedAgentBrief {
+                    name: r.try_get("name").map_err(map_pg_err)?,
+                    deleted_at: r.try_get("deleted_at").map_err(map_pg_err)?,
+                    gpu_server: r.try_get("gpu_server").map_err(map_pg_err)?,
+                    gpu_inventory: inv_json.and_then(|v| serde_json::from_value(v).ok()),
+                },
+            );
+        }
+    }
     let gpu_device_ids: Vec<ObjectId> = agent_map
         .iter()
         .filter(|(_, a)| a.gpu_server)
@@ -140,21 +162,19 @@ async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareVi
         .collect();
     let mut gpu_summaries: HashMap<ObjectId, ShareGpuSummary> = HashMap::new();
     if !gpu_device_ids.is_empty()
-        && let Ok(mut cur) = core
-            .db
-            .collection::<bson::Document>("gpu_snapshot")
-            .find(doc! { "_id": { "$in": &gpu_device_ids } })
+        && let Ok(snap_rows) = sqlx::query("SELECT id, report FROM gpu_snapshot WHERE id = ANY($1)")
+            .bind(&gpu_device_ids)
+            .fetch_all(core.db.pool())
             .await
     {
-        use futures::TryStreamExt as _;
-        let now_s = chrono::Utc::now().timestamp();
+        let now_s = Utc::now().timestamp();
         let thresholds = meshharbor_remote_control::gpu::GpuStateThresholds::default();
-        while let Ok(Some(d)) = cur.try_next().await {
-            if let Ok(aid) = d.get_object_id("_id")
-                && let Ok(rep_bson) = d.get_document("report")
-                && let Ok(rep) = bson::from_document::<meshharbor_remote_control::gpu::GpuReport>(
-                    rep_bson.clone(),
-                )
+        for sr in snap_rows {
+            if let (Ok(aid), Ok(rep_json)) = (
+                sr.try_get::<ObjectId, _>("id"),
+                sr.try_get::<serde_json::Value, _>("report"),
+            ) && let Ok(rep) =
+                serde_json::from_value::<meshharbor_remote_control::gpu::GpuReport>(rep_json)
             {
                 let gpu_total = rep.gpus.len();
                 let gpu_free = rep
@@ -181,14 +201,13 @@ async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareVi
         HashMap::new()
     } else {
         core.users
-            .base
             .find_by_ids(&people)
             .await?
             .into_iter()
             .filter_map(|u| u.id.map(|id| (id, u.username)))
             .collect()
     };
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     // Enforce the full device-share policy for every live GPU grant so
     // quarantined devices, archived orgs, removed owners, or unapproved
     // recipients never see live GPU inventory/summaries on `ShareView`.
@@ -373,7 +392,7 @@ fn account_rule_for_os(
         _ => Ok(()),
     }
 }
-fn ensure_share_still_live(expires_at: DateTime, now: DateTime) -> Result<(), ApiError> {
+fn ensure_share_still_live(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), ApiError> {
     if expires_at <= now {
         return Err(ApiError::Forbidden(
             "Device invitation expired before the share could be created".into(),
@@ -410,7 +429,7 @@ pub async fn create(
     } else {
         None
     };
-    let agent = AgentDao::new(&core.db).base.find_by_id(device).await?;
+    let agent = AgentDao::new(&core.db).find_by_id(device).await?;
     // Only actual ownership, never MANAGE_AGENTS, org admin, or platform admin.
     if agent.owner_user_id != auth.user_id
         || agent.deleted_at.is_some()
@@ -428,14 +447,14 @@ pub async fn create(
     }
     account_rule_for_os(agent.os, &body.permissions, body.ssh_account.as_deref())
         .map_err(|m| ApiError::BadRequest(m.into()))?;
-    let owner = core.users.base.find_by_id(auth.user_id).await?;
+    let owner = core.users.find_by_id(auth.user_id).await?;
     meshharbor_core::admission::require_user(&core, &owner, None)?;
     if !owner.is_verified {
         return Err(ApiError::Forbidden("Device owner must verify email".into()));
     }
     let recipient = match (by_id, named_login) {
         (Some(id), _) => {
-            let user = core.users.base.find_by_id(id).await?;
+            let user = core.users.find_by_id(id).await?;
             meshharbor_core::device_share::require_recipient(&user)?;
             id
         }
@@ -453,7 +472,7 @@ pub async fn create(
         }
         (None, None) => unreachable!("one recipient form was required above"),
     };
-    let tenant = core.tenants.base.find_by_id(agent.tenant_id).await?;
+    let tenant = core.tenants.find_by_id(agent.tenant_id).await?;
     if tenant.deleted_at.is_some() || tenant.is_archived {
         return Err(ApiError::Forbidden(
             "Device organization unavailable".into(),
@@ -468,8 +487,8 @@ pub async fn create(
             "Device owner no longer belongs to its organization".into(),
         ));
     }
-    let now = DateTime::now();
-    let mut expires_at = DateTime::from_millis(expires_at_ms(&body, now.timestamp_millis())?);
+    let now = now_ms_truncated();
+    let mut expires_at = from_millis(expires_at_ms(&body, now.timestamp_millis())?);
     if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
         &core,
         device,
@@ -482,7 +501,7 @@ pub async fn create(
         expires_at =
             ceiling.verify_and_clamp_share(&body.permissions, &body.tcp_ports, expires_at)?;
     }
-    let post_now = DateTime::now();
+    let post_now = now_ms_truncated();
     ensure_share_still_live(expires_at, post_now)?;
     let grant = DeviceShareGrant {
         id: None,
@@ -499,8 +518,8 @@ pub async fn create(
         ssh_account: body.ssh_account,
     };
     let dao = DeviceShareDao::new(&core.db);
-    let id = dao.base.insert_one(&grant).await?;
-    let stored = dao.base.find_by_id(id).await?;
+    let id = dao.insert(&grant).await?;
+    let stored = dao.find_by_id(id).await?;
     Ok(Json(named(&core, vec![stored]).await?.remove(0)))
 }
 #[derive(Deserialize, Default)]
@@ -521,9 +540,9 @@ pub async fn list(
     Query(query): Query<ShareListQuery>,
 ) -> Result<Json<SharePage>, ApiError> {
     meshharbor_core::device_share::require_enabled(&core)?;
-    let field = match query.direction.as_deref().unwrap_or("received") {
-        "received" => "recipient_user_id",
-        "sent" => "owner_user_id",
+    let is_sent = match query.direction.as_deref().unwrap_or("received") {
+        "received" => false,
+        "sent" => true,
         _ => {
             return Err(ApiError::BadRequest(
                 "direction must be received or sent".into(),
@@ -538,20 +557,17 @@ pub async fn list(
     {
         return Err(ApiError::BadRequest("Page out of range".into()));
     }
-    let mut filter = bson::Document::new();
-    filter.insert(field, auth.user_id);
-    let result = DeviceShareDao::new(&core.db)
-        .base
-        .find_paginated(
-            filter,
-            Some(doc! {"created_at":-1,"_id":-1}),
-            &PaginationParams {
-                page,
-                per_page,
-                before: None,
-            },
-        )
-        .await?;
+    let params = PaginationParams {
+        page,
+        per_page,
+        before: None,
+    };
+    let dao = DeviceShareDao::new(&core.db);
+    let result = if is_sent {
+        dao.list_for_owner(auth.user_id, &params).await?
+    } else {
+        dao.list_for_recipient(auth.user_id, &params).await?
+    };
     Ok(Json(SharePage {
         items: named(&core, result.items).await?,
         page,
@@ -575,12 +591,12 @@ pub async fn revoke(
     }
     let dao = DeviceShareDao::new(&core.db);
     let id = oid(&id)?;
-    let grant = dao.base.find_by_id(id).await?;
+    let grant = dao.find_by_id(id).await?;
     if grant.owner_user_id != auth.user_id {
         return Err(ApiError::NotFound("Share not found".into()));
     }
     let revised = dao
-        .revoke(id, auth.user_id, body.expected_revision, DateTime::now())
+        .revoke(id, auth.user_id, body.expected_revision, now_ms_truncated())
         .await?
         .ok_or_else(|| ApiError::Conflict("Share changed; reload before reviewing".into()))?;
     Ok(Json(revised.into()))
@@ -754,9 +770,9 @@ mod tests {
 
     #[test]
     fn post_resolution_expiry_guard_rejects_expired_grants() {
-        let t = DateTime::from_millis(10_000);
-        assert!(ensure_share_still_live(DateTime::from_millis(9_999), t).is_err());
-        assert!(ensure_share_still_live(DateTime::from_millis(10_000), t).is_err());
-        assert!(ensure_share_still_live(DateTime::from_millis(10_001), t).is_ok());
+        let t = from_millis(10_000);
+        assert!(ensure_share_still_live(from_millis(9_999), t).is_err());
+        assert!(ensure_share_still_live(from_millis(10_000), t).is_err());
+        assert!(ensure_share_still_live(from_millis(10_001), t).is_ok());
     }
 }

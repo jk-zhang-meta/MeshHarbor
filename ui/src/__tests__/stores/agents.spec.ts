@@ -1040,4 +1040,243 @@ describe('useAgentStore', () => {
     expect(rc.report!.outcome).toBe('applied')
     expect(rc.state).toBe('needs_restart')
   })
+
+  it('monotonic fetchSeq prevents a slow Tenant A response or error from overwriting Tenant B', async () => {
+    let resolveA!: (v: unknown) => void
+    let rejectA2!: (e: Error) => void
+    const slowA = new Promise((r) => {
+      resolveA = r
+    })
+    const tenantB = 'ten_b'
+    mockApi.get
+      .mockReturnValueOnce(slowA)
+      .mockResolvedValueOnce({
+        items: [mkAgent({ id: 'b1', tenant_id: tenantB, name: 'TenantB-Host' })],
+        total: 1,
+        page: 1,
+        per_page: 100,
+        total_pages: 1,
+      })
+
+    const s = useAgentStore()
+    const pA = s.fetchAgents('ten_a')
+    await s.fetchAgents(tenantB)
+    expect(s.agents.map((a) => a.id)).toEqual(['b1'])
+    expect(s.loading).toBe(false)
+
+    // Slow Tenant A response arrives late — must be discarded completely.
+    resolveA({
+      items: [mkAgent({ id: 'a1', tenant_id: 'ten_a', name: 'StaleA' })],
+      total: 1,
+      page: 1,
+      per_page: 100,
+      total_pages: 1,
+    })
+    await pA
+    expect(s.agents.map((a) => a.id)).toEqual(['b1'])
+    expect(s.total).toBe(1)
+
+    // Slow Tenant A rejection arriving after Tenant B must NOT clear Tenant B or set error.
+    const slowAFail = new Promise((_, rej) => {
+      rejectA2 = rej
+    })
+    mockApi.get
+      .mockReturnValueOnce(slowAFail)
+      .mockResolvedValueOnce({
+        items: [mkAgent({ id: 'b2', tenant_id: tenantB, name: 'TenantB-Host-2' })],
+        total: 1,
+        page: 1,
+        per_page: 100,
+        total_pages: 1,
+      })
+    const pAFail = s.fetchAgents('ten_a')
+    await s.fetchAgents(tenantB)
+    rejectA2(new Error('ten_a timeout'))
+    await pAFail
+    expect(s.agents.map((a) => a.id)).toEqual(['b2'])
+    expect(s.error).toBeNull()
+    expect(s.total).toBe(1)
+  })
+
+  it('discards a slow Tenant A fetch when active tenant switches to Tenant B without a second fetch', async () => {
+    const tenantStore = useTenantStore()
+    tenantStore.current = { id: 'ten_a', name: 'A', slug: 'a' }
+    let resolveA!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(
+      new Promise((r) => {
+        resolveA = r
+      }),
+    )
+
+    const s = useAgentStore()
+    const pA = s.fetchAgents('ten_a')
+    // Switch active tenant away before Tenant A finishes.
+    tenantStore.current = { id: 'ten_b', name: 'B', slug: 'b' }
+    resolveA({
+      items: [mkAgent({ id: 'a1', tenant_id: 'ten_a' })],
+      total: 1,
+      page: 1,
+      per_page: 100,
+      total_pages: 1,
+    })
+    await pA
+    expect(s.agents).toEqual([])
+    expect(s.loading).toBe(false)
+  })
+
+  it('applyPresence updates rows via O(1) map lookup and skips no-op writes', async () => {
+    const { watch } = await import('vue')
+    const s = useAgentStore()
+    s.agents = [
+      mkAgent({ id: 'a1', presence: 'online', is_online: true }),
+      mkAgent({ id: 'a2', presence: 'offline', is_online: false }),
+    ]
+    let changes = 0
+    watch(
+      () => s.agents[0]!.presence,
+      () => {
+        changes++
+      },
+      { flush: 'sync' },
+    )
+    // No-op presence write must not trigger watchers.
+    s.applyPresence([{ agent_id: 'a1', presence: 'online' }])
+    expect(changes).toBe(0)
+
+    // Real transition updates presence and is_online in place.
+    s.applyPresence([
+      { agent_id: 'a1', presence: 'stale' },
+      { agent_id: 'a2', presence: 'online' },
+      { agent_id: 'missing', presence: 'offline' },
+    ])
+    expect(changes).toBe(1)
+    expect(s.agents[0]!.presence).toBe('stale')
+    expect(s.agents[0]!.is_online).toBe(false)
+    expect(s.agents[1]!.presence).toBe('online')
+    expect(s.agents[1]!.is_online).toBe(true)
+  })
+
+  it('rejects a detached Tenant A fetch BEFORE bumping fetchSeq so Tenant B is never overwritten (P1-24)', async () => {
+    const tenantStore = useTenantStore()
+    tenantStore.current = { id: 'ten_b', name: 'B', slug: 'b' }
+
+    let resolveB!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(
+      new Promise((r) => {
+        resolveB = r
+      }),
+    )
+
+    const s = useAgentStore()
+    const pB = s.fetchAgents('ten_b')
+    expect(s.loading).toBe(true)
+
+    // A detached Tenant A continuation (e.g. from an unmounted TemporaryDevicesSection)
+    // calls fetchAgents('ten_a') while Tenant B is already active and in flight.
+    await s.fetchAgents('ten_a')
+    // Must not issue a network request or bump fetchSeq.
+    expect(mockApi.get).toHaveBeenCalledTimes(1)
+    expect(s.loading).toBe(true)
+
+    resolveB({
+      items: [mkAgent({ id: 'b1', tenant_id: 'ten_b', name: 'TenantB-Device' })],
+      total: 1,
+      page: 1,
+      per_page: 100,
+      total_pages: 1,
+    })
+    await pB
+    expect(s.agents.map((a) => a.id)).toEqual(['b1'])
+    expect(s.total).toBe(1)
+    expect(s.loading).toBe(false)
+  })
+
+  it('invalidates in-flight GETs on deleteAgent so a deleted device can never be resurrected (P1-31)', async () => {
+    let resolveOldGet!: (v: unknown) => void
+    let resolveSingleGet!: (v: unknown) => void
+    mockApi.get
+      .mockReturnValueOnce(
+        new Promise((r) => {
+          resolveOldGet = r
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((r) => {
+          resolveSingleGet = r
+        }),
+      )
+    mockApi.delete.mockResolvedValueOnce({ deleted: true })
+
+    const s = useAgentStore()
+    s.agents = [mkAgent({ id: 'a1' }), mkAgent({ id: 'a2' })]
+    s.total = 2
+
+    const pList = s.fetchAgents(TENANT_ID)
+    const pSingle = s.fetchAgent(TENANT_ID, 'a1')
+    expect(s.loading).toBe(true)
+
+    // Delete completes while pre-deletion GETs are still in flight.
+    await s.deleteAgent(TENANT_ID, 'a1')
+    expect(s.agents.map((a) => a.id)).toEqual(['a2'])
+    expect(s.total).toBe(1)
+    expect(s.loading).toBe(false)
+
+    // Both stale GETs return snapshots still containing 'a1'.
+    resolveOldGet({
+      items: [mkAgent({ id: 'a1' }), mkAgent({ id: 'a2' })],
+      total: 2,
+      page: 1,
+      per_page: 100,
+      total_pages: 1,
+    })
+    resolveSingleGet(mkAgent({ id: 'a1' }))
+    await Promise.all([pList, pSingle])
+
+    expect(s.agents.map((a) => a.id)).toEqual(['a2'])
+    expect(s.total).toBe(1)
+    expect(s.loading).toBe(false)
+  })
+
+  it('replaces complete snapshots cleanly so server-omitted optional fields disappear while keeping newer name_sync (P1-30)', async () => {
+    const s = useAgentStore()
+    const newerSync = { revision: '5', acked_revision: '5', event_seq: '10', state: 'synced' as const }
+    const olderSync = { revision: '4', acked_revision: null, event_seq: '8', state: 'pending' as const }
+    s.agents = [
+      mkAgent({
+        id: 'a1',
+        name: 'newer-name',
+        name_sync: newerSync,
+        display_name: 'Old Friendly',
+        tags: ['prod', 'gpu'],
+        gpu_server: true,
+        companion_version: '7.0.0',
+      }),
+    ]
+
+    // Server returns a complete snapshot where tags, display_name, gpu_server, and
+    // companion_version were intentionally omitted, alongside an older name_sync.
+    mockApi.get.mockResolvedValueOnce({
+      items: [
+        mkAgent({
+          id: 'a1',
+          name: 'stale-name',
+          name_sync: olderSync,
+        }),
+      ],
+      total: 1,
+      page: 1,
+      per_page: 100,
+      total_pages: 1,
+    })
+
+    await s.fetchAgents(TENANT_ID)
+    const row = s.agents[0]!
+    expect(row.tags).toBeUndefined()
+    expect(row.display_name).toBeUndefined()
+    expect(row.gpu_server).toBeUndefined()
+    expect(row.companion_version).toBeUndefined()
+    // Newer local name_sync is still preserved!
+    expect(row.name).toBe('newer-name')
+    expect(row.name_sync).toEqual(newerSync)
+  })
 })

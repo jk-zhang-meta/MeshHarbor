@@ -8,9 +8,9 @@ edition.workspace = true
 [dependencies]
 meshharbor-config = { path = "../config" }
 meshharbor-db = { path = "../db" }
+meshharbor-id = { workspace = true, features = ["sqlx"] }
 meshharbor-remote-control = { path = "../remote_control" }
-mongodb.workspace = true
-bson.workspace = true
+sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

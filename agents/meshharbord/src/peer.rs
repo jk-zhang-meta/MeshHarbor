@@ -326,9 +326,9 @@ pub struct AgentPeer {
     file_child_authorization: Arc<std::sync::Mutex<FileChildAuthorization>>,
     ice_servers: Vec<IceServer>,
     child_peers:
-        Arc<tokio::sync::Mutex<std::collections::HashMap<bson::oid::ObjectId, ChildPeerHandle>>>,
+        Arc<tokio::sync::Mutex<std::collections::HashMap<meshharbor_id::ObjectId, ChildPeerHandle>>>,
     pc: Arc<RTCPeerConnection>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     media_pump: Option<JoinHandle<()>>,
     /// System-audio → Opus pump. `Some` only when the session
     /// negotiated `audio_enabled` AND the `audio` feature is compiled
@@ -397,6 +397,11 @@ pub struct AgentPeer {
     host_candidate_count: Arc<std::sync::atomic::AtomicU32>,
     host_gather_done: Arc<std::sync::atomic::AtomicBool>,
     host_candidate_notify: Arc<tokio::sync::Notify>,
+    /// Keeps an on-demand Linux virtual desktop alive while this remote-control
+    /// session is active; dropping `AgentPeer` releases the lease into the
+    /// warm-idle grace window.
+    #[cfg(target_os = "linux")]
+    _vd_lease: Option<crate::virtual_desktop::VdLease>,
 }
 
 /// FR-16 L0 — the in-process latency harness's one seam into a session.
@@ -453,10 +458,10 @@ pub struct SessionTelemetry {
 /// `tell_the_screen` suppresses host notifications without plumbing an extra
 /// flag through every media-pump sub-function. Removed on `AgentPeer::drop`.
 static SILENT_MONITOR_SESSIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<bson::oid::ObjectId>>,
+    std::sync::Mutex<std::collections::HashSet<meshharbor_id::ObjectId>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-pub(crate) fn is_silent_monitor(session_id: bson::oid::ObjectId) -> bool {
+pub(crate) fn is_silent_monitor(session_id: meshharbor_id::ObjectId) -> bool {
     SILENT_MONITOR_SESSIONS
         .lock()
         .map(|s| s.contains(&session_id))
@@ -511,7 +516,7 @@ impl DcWireContext {
 impl AgentPeer {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         ice_servers: &[IceServer],
         outbound: mpsc::Sender<ClientMsg>,
         encoder_preference: encode::EncoderPreference,
@@ -526,7 +531,7 @@ impl AgentPeer {
         input_mode: Option<String>,
         rc_overlay: crate::rc_overlay::RcOverlay,
         rc_sessions: crate::rc_sessions::RcSessionRegistry,
-        carrier_ready_tx: mpsc::Sender<bson::oid::ObjectId>,
+        carrier_ready_tx: mpsc::Sender<meshharbor_id::ObjectId>,
     ) -> Result<Self> {
         Self::new_with_monitor(
             session_id,
@@ -567,7 +572,7 @@ impl AgentPeer {
     /// fall back to env var (= operator default).
     #[allow(clippy::too_many_arguments)]
     pub async fn new_with_monitor(
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         ice_servers: &[IceServer],
         outbound: mpsc::Sender<ClientMsg>,
         encoder_preference: encode::EncoderPreference,
@@ -617,7 +622,7 @@ impl AgentPeer {
         // session: the sample itself leaves through `outbound` above, the
         // peer's own sender (the seam), which for a delegated session is the
         // delegation channel to the daemon, never the worker's own WS.
-        carrier_ready_tx: mpsc::Sender<bson::oid::ObjectId>,
+        carrier_ready_tx: mpsc::Sender<meshharbor_id::ObjectId>,
         silent_monitor: bool,
         tenant_id: String,
     ) -> Result<Self> {
@@ -647,7 +652,7 @@ impl AgentPeer {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn new_with_opts(
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         ice_servers: &[IceServer],
         outbound: mpsc::Sender<ClientMsg>,
         encoder_preference: encode::EncoderPreference,
@@ -662,11 +667,28 @@ impl AgentPeer {
         input_mode: Option<String>,
         rc_overlay: crate::rc_overlay::RcOverlay,
         rc_sessions: crate::rc_sessions::RcSessionRegistry,
-        carrier_ready_tx: mpsc::Sender<bson::oid::ObjectId>,
+        carrier_ready_tx: mpsc::Sender<meshharbor_id::ObjectId>,
         silent_monitor: bool,
         tenant_id: String,
         wire_caps: SessionWireCaps,
     ) -> Result<Self> {
+        // Acquire an on-demand Linux virtual-desktop lease BEFORE capture,
+        // input, layout, or clipboard channels attach so an armed headless
+        // host starts its X server single-flight and keeps it alive until
+        // this `AgentPeer` drops.
+        #[cfg(target_os = "linux")]
+        let vd_lease = match crate::virtual_desktop::acquire_lease().await {
+            Ok(lease) => lease,
+            Err(e) => {
+                warn!(
+                    %session_id,
+                    error = %format!("{e:#}"),
+                    "virtual-desktop: on-demand startup failed"
+                );
+                None
+            }
+        };
+
         let mut engine = MediaEngine::default();
         engine
             .register_default_codecs()
@@ -781,9 +803,7 @@ impl AgentPeer {
         // the TURNS/TCP relay (the vendored webrtc-ice TCP branch), a single
         // stable TCP connection that survives it — the same escape hatch the
         // tunnel uses on corp VPNs. Opt-in: the default path is unchanged.
-        let relay_tcp = node_env("ICE_RELAY_TCP")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let relay_tcp = crate::virtual_desktop::prefer_ice_relay_tcp();
         // #1882 — an ICE server on an overlay address (the loopback-TURN
         // relay) is an overlay path. Gone unless the device allows it; the
         // Hub withholds it too, but an older server does not.
@@ -2143,6 +2163,8 @@ impl AgentPeer {
             host_candidate_count,
             host_gather_done,
             host_candidate_notify,
+            #[cfg(target_os = "linux")]
+            _vd_lease: vd_lease,
         })
     }
 
@@ -2252,7 +2274,7 @@ impl AgentPeer {
         out
     }
 
-    pub fn session_id(&self) -> bson::oid::ObjectId {
+    pub fn session_id(&self) -> meshharbor_id::ObjectId {
         self.session_id
     }
 
@@ -2510,7 +2532,7 @@ impl AgentPeer {
 
     pub async fn accept_file_child_offer(
         &self,
-        child_id: bson::oid::ObjectId,
+        child_id: meshharbor_id::ObjectId,
         transfer_id: String,
         offer_sdp: String,
     ) -> Result<String> {
@@ -2525,7 +2547,7 @@ impl AgentPeer {
 
     pub async fn accept_file_child_offer_for_direction(
         &self,
-        child_id: bson::oid::ObjectId,
+        child_id: meshharbor_id::ObjectId,
         transfer_id: String,
         direction: meshharbor_remote_control::signaling::FileChildDirection,
         offer_sdp: String,
@@ -2614,9 +2636,7 @@ impl AgentPeer {
             .with_setting_engine(setting)
             .build();
 
-        let relay_tcp = node_env("ICE_RELAY_TCP")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let relay_tcp = crate::virtual_desktop::prefer_ice_relay_tcp();
         let ice_servers = &self.rc_overlay.ice_servers(&self.ice_servers);
         let mut config = RTCConfiguration {
             ice_servers: if relay_tcp {
@@ -2779,7 +2799,7 @@ impl AgentPeer {
 
     pub async fn add_file_child_ice(
         &self,
-        child_id: bson::oid::ObjectId,
+        child_id: meshharbor_id::ObjectId,
         transfer_id: &str,
         candidate: serde_json::Value,
     ) -> Result<()> {
@@ -2835,7 +2855,7 @@ impl AgentPeer {
 
     pub async fn complete_file_child(
         &self,
-        child_id: bson::oid::ObjectId,
+        child_id: meshharbor_id::ObjectId,
         transfer_id: &str,
     ) -> bool {
         let removed = {
@@ -2978,12 +2998,18 @@ impl Drop for AgentPeer {
         // Wave 2 — release this session's telemetry counters; a
         // long-lived agent must not accumulate one entry per session.
         crate::session_telemetry::forget(session_id);
-        // `restore_for` touches the OS display API; keep it off this
-        // (possibly async-context) thread. Ownership-gated + idempotent.
+        // `restore_for_generation` touches the OS display API; keep it off this
+        // (possibly async-context) thread. Ownership-gated + VD-generation-fenced
+        // so a detached restore thread from an ended generation can never mutate
+        // a newer virtual desktop generation.
+        #[cfg(target_os = "linux")]
+        let vd_gen = self._vd_lease.as_ref().map(|l| l.generation());
+        #[cfg(not(target_os = "linux"))]
+        let vd_gen: Option<u64> = None;
         std::thread::spawn(move || {
             // FR-108 P1b — nothing waits for this session's unlock any more.
             crate::display_match::forget(session_id);
-            if crate::display_match::restore_for(session_id) {
+            if crate::display_match::restore_for_generation(session_id, vd_gen) {
                 tracing::info!(session = %session_id, "display-match: restored on peer drop (owner)");
             }
         });
@@ -3017,7 +3043,7 @@ impl Drop for AgentPeer {
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 async fn detect_constrained_transport(
     pc: &Arc<RTCPeerConnection>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
 ) -> bool {
     if crate::encode::transport_is_constrained() {
         return true;
@@ -3207,7 +3233,7 @@ impl GatherTally {
     /// onto the relay. Suppressed under `relay_tcp`, where relay-only is the
     /// deliberate configuration (`ice_transport_policy = Relay`) rather than a
     /// symptom.
-    fn log_summary(&self, session_id: bson::oid::ObjectId, relay_tcp: bool) {
+    fn log_summary(&self, session_id: meshharbor_id::ObjectId, relay_tcp: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let (host, srflx, prflx, relay) = (
             self.host.load(Relaxed),
@@ -3234,7 +3260,7 @@ impl GatherTally {
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 async fn current_pair_is_relay(
     pc: &Arc<RTCPeerConnection>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     previous: bool,
 ) -> Option<bool> {
     let sctp = pc.sctp();
@@ -3286,7 +3312,7 @@ async fn current_pair_is_relay(
 /// behaviour — a broken LocalAPI can never degrade a healthy direct session.
 /// Escape hatch: `MESHHARBORD_OVERLAY_TIER_DETECT=0`.
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-async fn overlay_remote_is_relay_tier(remote_addr: &str, session_id: bson::oid::ObjectId) -> bool {
+async fn overlay_remote_is_relay_tier(remote_addr: &str, session_id: meshharbor_id::ObjectId) -> bool {
     use tunnel_core::localapi::ConnectionType;
 
     // node_env: accepts MESHHARBORD_/MESHHARBOR_NODE_ prefixes + the
@@ -3384,7 +3410,7 @@ fn should_reencode_cached_frame_on_idle(
 
 #[allow(clippy::too_many_arguments)]
 async fn media_pump(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     track: Arc<TrackLocalStaticSample>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     invalidation_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -5045,7 +5071,7 @@ async fn send_video_bytes_dc_frame(
     frame_seq: u32,
     chunk_framing: bool,
     dc_fec: bool,
-    task_session: bson::oid::ObjectId,
+    task_session: meshharbor_id::ObjectId,
     pump_label: &str,
     send_errors: &std::sync::atomic::AtomicU64,
 ) -> bool {
@@ -5232,7 +5258,7 @@ fn vp9_chroma_is_444(chroma_pref: Option<&str>) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_dc_session(
     codec: FfmpegDcCodec,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
@@ -5321,7 +5347,7 @@ async fn run_ffmpeg_dc_session(
 #[cfg(feature = "vp9-444")]
 #[allow(clippy::too_many_arguments)]
 async fn run_vp9_444_dc_session(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
@@ -5418,7 +5444,7 @@ async fn run_vp9_444_dc_session(
 #[cfg(feature = "vp9-444")]
 #[allow(clippy::too_many_arguments)]
 async fn media_pump_vp9_444_dc(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
@@ -7216,7 +7242,7 @@ fn capture_unavailable_payload(reason: &crate::capture::CaptureUnavailable) -> S
     allow(dead_code)
 )]
 fn spawn_capture_unavailable_notice(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     reason: crate::capture::CaptureUnavailable,
 ) {
@@ -7267,7 +7293,7 @@ fn audio_unavailable_payload(reason: &crate::audio_source::AudioUnavailable) -> 
 /// (the pump is spawned before the SDP answer exists).
 #[cfg(feature = "audio")]
 fn spawn_audio_unavailable_notice(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     reason: crate::audio_source::AudioUnavailable,
 ) {
@@ -7303,7 +7329,7 @@ fn spawn_audio_unavailable_notice(
     allow(dead_code)
 )]
 fn tell_the_screen(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     arm: Option<crate::capture::CaptureArm>,
     rc_sessions: &crate::rc_sessions::RcSessionRegistry,
 ) {
@@ -7553,7 +7579,7 @@ impl CaptureWait {
     fn hold(
         &mut self,
         waits: Option<crate::capture::WaitFor>,
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     ) -> bool {
         if !media_waiting_enabled() {
@@ -7585,7 +7611,7 @@ impl CaptureWait {
     allow(dead_code)
 )]
 fn media_waiting_hook(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
 ) -> crate::capture::OnOpenWait {
     if !media_waiting_enabled() {
@@ -7688,7 +7714,7 @@ const FOLLOWERS_GONE_WAIT: Duration = Duration::from_secs(2);
 /// Never returns, and never reopens: the session's teardown aborts the pump,
 /// whose task this is.
 async fn end_stopped_at_screen(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     rc_sessions: &crate::rc_sessions::RcSessionRegistry,
     pipeline: Option<&crate::media_share::Pipeline>,
 ) -> std::convert::Infallible {
@@ -7742,7 +7768,7 @@ async fn end_stopped_at_screen(
     allow(dead_code)
 )]
 fn spawn_input_reach_notice(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
 ) {
     tokio::spawn(async move {
@@ -7916,7 +7942,7 @@ const VIDEO_INFO_RETRY: Duration = Duration::from_millis(500);
 #[allow(clippy::too_many_arguments)]
 async fn media_pump_ffmpeg_dc(
     codec: FfmpegDcCodec,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
@@ -11600,7 +11626,7 @@ async fn media_pump_ffmpeg_dc(
 /// carries the counts; this line is what names the field and the numbers.
 #[cfg(feature = "ffmpeg-encoder")]
 fn log_plan_divergences(
-    session_id: &bson::oid::ObjectId,
+    session_id: &meshharbor_id::ObjectId,
     codec_label: &str,
     first: Vec<crate::encode::plan::FirstDivergence>,
 ) {
@@ -11622,7 +11648,7 @@ fn log_plan_divergences(
 /// the heartbeat's `plan_stale_swaps` carries the count.
 #[cfg(feature = "ffmpeg-encoder")]
 fn log_plan_stale_swap(
-    session_id: &bson::oid::ObjectId,
+    session_id: &meshharbor_id::ObjectId,
     codec_label: &str,
     stale: Option<crate::encode::plan::StaleSwap>,
 ) {
@@ -11727,7 +11753,7 @@ fn attach_input_handler(
     // P6 — events route through the process-global InputArbiter keyed by
     // session (single fenced injection worker replaces the pre-P6
     // injector-per-session).
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     last_input_seq: Arc<std::sync::atomic::AtomicU32>,
     last_input_at_us: Arc<std::sync::atomic::AtomicU64>,
     input_epoch: std::time::Instant,
@@ -11992,12 +12018,12 @@ fn layout_json(snap: &crate::input::layout::LayoutSnapshot) -> String {
 /// Only a local ordinary Request and its local grant can bind this object.
 /// Unsupported sources stay Unknown; this is not the Off/Audit pin store.
 pub(crate) struct FileChildAuthorization {
-    parent_session_id: bson::oid::ObjectId,
+    parent_session_id: meshharbor_id::ObjectId,
     permissions: meshharbor_remote_control::permissions::Permissions,
     session_end: tokio_util::sync::CancellationToken,
     origin: FileChildParentOrigin,
     // (agent, controller), supplied by trusted parent setup, never child JSON.
-    identity: Option<(bson::oid::ObjectId, bson::oid::ObjectId)>,
+    identity: Option<(meshharbor_id::ObjectId, meshharbor_id::ObjectId)>,
     registration: Option<FileChildRegistration>,
     invalid_proofs: u8,
     control_closed: bool,
@@ -12005,10 +12031,10 @@ pub(crate) struct FileChildAuthorization {
 }
 
 struct FileChildRegistration {
-    parent_session_id: bson::oid::ObjectId,
-    identity: (bson::oid::ObjectId, bson::oid::ObjectId),
+    parent_session_id: meshharbor_id::ObjectId,
+    identity: (meshharbor_id::ObjectId, meshharbor_id::ObjectId),
     key: String,
-    children: std::collections::HashMap<bson::oid::ObjectId, PreparedFileChild>,
+    children: std::collections::HashMap<meshharbor_id::ObjectId, PreparedFileChild>,
     used_nonces: std::collections::HashSet<String>,
 }
 
@@ -12111,7 +12137,7 @@ pub(crate) enum FileChildDenial {
 
 impl FileChildAuthorization {
     pub(crate) fn unavailable(
-        parent_session_id: bson::oid::ObjectId,
+        parent_session_id: meshharbor_id::ObjectId,
         permissions: meshharbor_remote_control::permissions::Permissions,
         session_end: tokio_util::sync::CancellationToken,
     ) -> Self {
@@ -12188,7 +12214,7 @@ impl FileChildAuthorization {
                     .get("child_id")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(FileChildDenial::InvalidPreparation)?;
-                let child = bson::oid::ObjectId::parse_str(child_text)
+                let child = meshharbor_id::ObjectId::parse_str(child_text)
                     .map_err(|_| FileChildDenial::InvalidPreparation)?;
                 if child.to_hex() != child_text {
                     return Err(FileChildDenial::InvalidPreparation);
@@ -12344,7 +12370,7 @@ impl FileChildAuthorization {
 
     pub(crate) fn release_completed_child(
         &mut self,
-        child_id: bson::oid::ObjectId,
+        child_id: meshharbor_id::ObjectId,
         transfer_id: &str,
     ) -> bool {
         let Some(registration) = self.registration.as_mut() else {
@@ -12527,7 +12553,7 @@ impl AnnotationRateLimiter {
 #[allow(clippy::too_many_arguments)]
 fn attach_control_handler(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -12564,6 +12590,10 @@ fn attach_control_handler(
     // current mode restores it (a closing watcher tab must not revert the
     // driving session's mode).
     let file_child_for_close = file_child_authorization.clone();
+    let vd_gen_for_close = {
+        let g = crate::virtual_desktop::current_generation();
+        (g != 0).then_some(g)
+    };
     dc.on_close(Box::new(move || {
         let file_child_authorization = file_child_for_close.clone();
         Box::pin(async move {
@@ -12574,10 +12604,10 @@ fn attach_control_handler(
             // held keys, drop off the participants rail, hand the
             // exclusive floor to a surviving session). Idempotent.
             crate::input::arbiter::global().session_closed(session_id);
-            // Detach — restore is fire-and-forget (JoinHandle drop is fine).
+            // Detach — restore is fire-and-forget, fenced by VD generation.
             drop(tokio::task::spawn_blocking(move || {
                 crate::display_match::forget(session_id);
-                if crate::display_match::restore_for(session_id) {
+                if crate::display_match::restore_for_generation(session_id, vd_gen_for_close) {
                     tracing::info!(session = %session_id, "display-match: restored on session close (owner)");
                 }
             }));
@@ -12711,7 +12741,7 @@ fn attach_control_handler(
                     let to = val
                         .get("session")
                         .and_then(|v| v.as_str())
-                        .and_then(|s| bson::oid::ObjectId::parse_str(s).ok());
+                        .and_then(|s| meshharbor_id::ObjectId::parse_str(s).ok());
                     match to {
                         Some(to) => crate::input::arbiter::global().grant_floor(session_id, to),
                         None => {
@@ -13230,9 +13260,33 @@ fn host_cursor_confined() -> bool {
     }
 }
 
+/// Adaptive cursor polling interval (`CodexDesign-2` Area 5B):
+/// - Active motion / recent change (<150 ms): full `base_poll` cadence (8 ms / 125 Hz).
+/// - Short idle (150 ms .. 1 s): 32 ms (31 Hz).
+/// - Sustained idle (>= 1 s): 100 ms (10 Hz) when visible, 250 ms (4 Hz) when hidden.
+/// - Explicit `MESHHARBORD_CURSOR_POLL_MS` override: honors `base_poll` verbatim.
+fn cursor_backoff_interval(
+    base_poll: Duration,
+    custom_poll: bool,
+    idle_for: Duration,
+    hidden: bool,
+) -> Duration {
+    if custom_poll || idle_for < Duration::from_millis(150) {
+        return base_poll;
+    }
+    if idle_for < Duration::from_secs(1) {
+        return Duration::from_millis(32).max(base_poll);
+    }
+    if hidden {
+        Duration::from_millis(250).max(base_poll)
+    } else {
+        Duration::from_millis(100).max(base_poll)
+    }
+}
+
 fn attach_cursor_handler(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     // Shared with the media pump so the streamed cursor position tracks
     // the encoded frame's pixel space when the stream is downscaled
     // (rc.183 remote-cursor offset fix). `capture_native_dims` = the
@@ -13255,40 +13309,37 @@ fn attach_cursor_handler(
         // just-constructed RTCDataChannel hasn't completed the SCTP
         // handshake yet.
         let mut tracker = crate::capture::cursor::CursorTracker::new();
-        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (120 Hz) after the field-test host
-        // field test 2026-05-17 surfaced sluggish cursor tracking even
-        // when the controller's local pointermove was timely.
-        // Operator perceives "where the cursor is" via:
-        //   (a) the synthetic local cursor at the controller's
-        //       pointermove position (instant), and
-        //   (b) the remote-reported cursor canvas at the agent's
-        //       polled position (this poller's cadence).
-        // The browser hides (a) once (b) reports a shape, so the
-        // poller's cadence dominates "feels-responsive" once the
-        // first cursor shape arrives. 120 Hz matches RustDesk and is
-        // cheap: each tick is one GetCursorInfo + JSON encode + DC
-        // send_text, well under 1 ms even on weak hosts. Idle frames
-        // dedupe via the tracker's per-shape cache so we don't burn
-        // DC bandwidth on a static cursor.
-        // FR-98 C4 — the period is a knob for the field A/B
-        // (`MESHHARBORD_CURSOR_POLL_MS`), read once per session; 8 ms unless set.
-        let poll = crate::capture::cursor::poll_interval(node_env("CURSOR_POLL_MS").as_deref());
+        // FR-98 C4 — the active period is a knob for field A/B
+        // (`MESHHARBORD_CURSOR_POLL_MS`), 8 ms (125 Hz) while moving; when no
+        // cursor change occurs, back off adaptively (`cursor_backoff_interval`)
+        // and skip redundant `cursor:pos` sends so an idle cursor burns zero
+        // DC traffic and minimal wakeups instead of fixed 125 Hz polling.
+        let raw_poll = node_env("CURSOR_POLL_MS");
+        let poll = crate::capture::cursor::poll_interval(raw_poll.as_deref());
+        let custom_poll = raw_poll
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         if poll != crate::capture::cursor::DEFAULT_POLL {
             info!(
                 poll_ms = poll.as_millis() as u64,
                 "cursor poller: custom period (FR-98 C4)"
             );
         }
-        let mut ticker = tokio::time::interval(poll);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Emit cursor:hide once when the cursor disappears so the
         // browser can clear its overlay; don't keep re-emitting.
         let mut last_hidden = false;
         let mut last_confined = false;
+        let mut last_sent_pos: Option<(u64, i32, i32)> = None;
+        let mut last_change_at = std::time::Instant::now();
+        let mut next_sleep = Duration::ZERO;
         loop {
-            tokio::select! {
-                _ = session_end.cancelled() => return,
-                _ = ticker.tick() => {}
+            if !next_sleep.is_zero() {
+                tokio::select! {
+                    _ = session_end.cancelled() => return,
+                    _ = tokio::time::sleep(next_sleep) => {}
+                }
+            } else if session_end.is_cancelled() {
+                return;
             }
             // ⚠️ `Closing` too, not only `Closed`: a channel the device
             // closed itself often stops at `Closing` for good. Where the
@@ -13304,12 +13355,15 @@ fn attach_cursor_handler(
             // first): a send now would fail and end the poller for good, so
             // wait for `Open` (found in review; Windows with a pointer).
             if state == webrtc::data_channel::data_channel_state::RTCDataChannelState::Connecting {
+                next_sleep = Duration::from_millis(25);
                 continue;
             }
+            let mut changed = false;
             if cursor_clip {
                 let confined = host_cursor_confined();
                 if confined != last_confined {
                     last_confined = confined;
+                    changed = true;
                     let clip_msg = serde_json::json!({
                         "t": "cursor:clip",
                         "confined": confined,
@@ -13324,8 +13378,13 @@ fn attach_cursor_handler(
             }
             match tracker.poll() {
                 Some(tick) => {
-                    last_hidden = false;
-                    if let Some(shape) = &tick.shape {
+                    if last_hidden {
+                        last_hidden = false;
+                        last_sent_pos = None;
+                        changed = true;
+                    }
+                    let shape_sent = if let Some(shape) = &tick.shape {
+                        changed = true;
                         let b64 = BASE64.encode(&shape.bgra);
                         let msg = serde_json::json!({
                             "t": "cursor:shape",
@@ -13346,7 +13405,10 @@ fn attach_cursor_handler(
                         if let Ok(s) = serde_json::to_string(&msg) {
                             let _ = dc.send_text(s).await;
                         }
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     // Express the native-pixel cursor position in the
                     // encoded frame's pixel space so the browser overlay
                     // (which divides by the decoded `mediaIntrinsicW/H`)
@@ -13358,22 +13420,31 @@ fn attach_cursor_handler(
                         capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
                         encoded_dims.load(std::sync::atomic::Ordering::Relaxed),
                     );
-                    let msg = serde_json::json!({
-                        "t": "cursor:pos",
-                        "id": tick.shape_id,
-                        "x": (tick.x as f32 * sx).round() as i32,
-                        "y": (tick.y as f32 * sy).round() as i32,
-                    });
-                    if let Ok(s) = serde_json::to_string(&msg)
-                        && dc.send_text(s).await.is_err()
-                    {
-                        debug!(%session_id, "cursor DC closed — stopping pump");
-                        return;
+                    let scaled_x = (tick.x as f32 * sx).round() as i32;
+                    let scaled_y = (tick.y as f32 * sy).round() as i32;
+                    let pos_key = (tick.shape_id, scaled_x, scaled_y);
+                    if shape_sent || last_sent_pos != Some(pos_key) {
+                        last_sent_pos = Some(pos_key);
+                        changed = true;
+                        let msg = serde_json::json!({
+                            "t": "cursor:pos",
+                            "id": tick.shape_id,
+                            "x": scaled_x,
+                            "y": scaled_y,
+                        });
+                        if let Ok(s) = serde_json::to_string(&msg)
+                            && dc.send_text(s).await.is_err()
+                        {
+                            debug!(%session_id, "cursor DC closed — stopping pump");
+                            return;
+                        }
                     }
                 }
                 None => {
                     if !last_hidden {
                         last_hidden = true;
+                        last_sent_pos = None;
+                        changed = true;
                         let msg = serde_json::json!({ "t": "cursor:hide" });
                         if let Ok(s) = serde_json::to_string(&msg) {
                             let _ = dc.send_text(s).await;
@@ -13381,6 +13452,28 @@ fn attach_cursor_handler(
                     }
                 }
             }
+            let now = std::time::Instant::now();
+            if changed {
+                last_change_at = now;
+            }
+            let backoff = cursor_backoff_interval(
+                poll,
+                custom_poll,
+                now.saturating_duration_since(last_change_at),
+                last_hidden,
+            );
+            next_sleep = if custom_poll {
+                backoff
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    backoff.min(tracker.recommended_wait(now).max(poll))
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    backoff
+                }
+            };
         }
     })
 }
@@ -13744,7 +13837,7 @@ fn cursor_scale_from_dims(native_dims: u64, encoded_dims: u64) -> (f32, f32) {
 /// Placeholder handler for data channels that aren't wired to OS output
 /// yet (`files`). Logs message sizes so we can see activity without
 /// spamming the log with contents.
-fn attach_log_only(dc: Arc<RTCDataChannel>, session_id: bson::oid::ObjectId) {
+fn attach_log_only(dc: Arc<RTCDataChannel>, session_id: meshharbor_id::ObjectId) {
     let label = dc.label().to_string();
     dc.on_message(Box::new(move |msg| {
         debug!(%session_id, %label, bytes = msg.data.len(), "DC msg (unhandled)");
@@ -13761,7 +13854,7 @@ fn attach_log_only(dc: Arc<RTCDataChannel>, session_id: bson::oid::ObjectId) {
 /// FR-101 P3 — count one clipboard transfer for the session's audit: how
 /// many and how many bytes, never what.
 #[cfg(feature = "clipboard")]
-fn tally_clipboard(session_id: bson::oid::ObjectId, dir: TransferDirection, bytes: usize) {
+fn tally_clipboard(session_id: meshharbor_id::ObjectId, dir: TransferDirection, bytes: usize) {
     let counters = crate::session_telemetry::counters(session_id);
     let tally = match dir {
         TransferDirection::ToHost => &counters.clipboard_to_host,
@@ -13787,7 +13880,7 @@ fn tally_clipboard(session_id: bson::oid::ObjectId, dir: TransferDirection, byte
 #[cfg(feature = "clipboard")]
 fn attach_clipboard_handler(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     permissions: meshharbor_remote_control::permissions::Permissions,
     session_end: &tokio_util::sync::CancellationToken,
 ) {
@@ -14393,7 +14486,7 @@ fn attach_clipboard_handler(
 #[cfg(feature = "clipboard")]
 async fn finish_rich_write(
     dc: &Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     cb: &crate::clipboard::Clipboard,
     rich_rx: &Arc<std::sync::Mutex<crate::clipboard::RichRx>>,
     id: &str,
@@ -14465,7 +14558,7 @@ async fn finish_rich_write(
 #[cfg(feature = "clipboard")]
 async fn send_clipboard_native(
     dc: &Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     payload: crate::clipboard::NativePayload,
     req_id: Option<u64>,
     tx_lock: &tokio::sync::Mutex<()>,
@@ -14537,7 +14630,7 @@ async fn send_clipboard_native(
 #[cfg(feature = "clipboard")]
 async fn send_clipboard_html(
     dc: &Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     payload: crate::clipboard::HtmlPayload,
     req_id: Option<u64>,
     tx_lock: &tokio::sync::Mutex<()>,
@@ -14603,7 +14696,7 @@ async fn send_clipboard_html(
 #[cfg(feature = "clipboard")]
 async fn send_clipboard_text_event(
     dc: &Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     text: &str,
     event_seq: u64,
 ) {
@@ -14650,7 +14743,7 @@ async fn send_clipboard_text_event(
 #[cfg(feature = "clipboard")]
 async fn send_clipboard_image(
     dc: &Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     img: crate::clipboard::PngImage,
     req_id: Option<u64>,
     tx_lock: &tokio::sync::Mutex<()>,
@@ -14726,7 +14819,7 @@ async fn send_clipboard_image(
 /// posture; installed when the session's grant lacks `Permissions::FILES`.
 pub fn attach_files_denied(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     session_end: &tokio_util::sync::CancellationToken,
 ) {
     info!(
@@ -14794,7 +14887,7 @@ fn attach_files_refusing(
 /// always; a SHARED session's runs every step as the share account, or the
 /// channel refuses with the reason (`crate::share_files`). `Err` = refuse.
 fn files_handler_for(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     org_scope: Option<String>,
 ) -> Result<crate::files::FilesHandler, String> {
     match crate::share_files::for_session(session_id) {
@@ -14815,7 +14908,7 @@ fn files_handler_for(
 
 pub fn attach_files_handler(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     // An upload in flight holds its file open: let go when the session
     // ends, whether or not the channel says it closed.
     session_end: &tokio_util::sync::CancellationToken,
@@ -14825,7 +14918,7 @@ pub fn attach_files_handler(
 
 fn attach_files_handler_scoped(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     session_end: &tokio_util::sync::CancellationToken,
     org_scope: Option<String>,
 ) {
@@ -14877,7 +14970,7 @@ fn attach_files_handler_scoped(
 
 pub fn attach_child_files_handler(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     child_end: &tokio_util::sync::CancellationToken,
 ) {
     // The hub never gives a shared session file children; were one to
@@ -14935,7 +15028,7 @@ pub fn attach_child_files_handler(
 async fn handle_child_files_control(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     data: &[u8],
     dc_cancel: tokio_util::sync::CancellationToken,
 ) {
@@ -15025,7 +15118,7 @@ async fn handle_child_files_control(
 
 pub fn attach_child_upload_files_handler(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     transfer_id: String,
     viewer_report: Arc<crate::encode::viewer_rate::ViewerFeedback>,
     child_end: &tokio_util::sync::CancellationToken,
@@ -15151,7 +15244,7 @@ pub fn attach_child_upload_files_handler(
 
 async fn handle_child_upload_files_control(
     dc: Arc<RTCDataChannel>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     bound_transfer_id: &str,
     bound_stripe_id: &Arc<tokio::sync::Mutex<Option<String>>>,
     viewer_report: &Arc<crate::encode::viewer_rate::ViewerFeedback>,
@@ -15447,7 +15540,7 @@ fn on_session_end<F, Fut>(
 async fn handle_files_control(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     data: &[u8],
     dc_cancel: tokio_util::sync::CancellationToken,
 ) {
@@ -15758,7 +15851,7 @@ async fn handle_files_control(
 fn spawn_outgoing_pump_range(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     id: String,
     requested_path: String,
     offset: Option<u64>,
@@ -15916,7 +16009,7 @@ fn spawn_outgoing_pump_range(
 fn spawn_outgoing_zip_pump(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     id: String,
     requested_path: String,
     dc_cancel: tokio_util::sync::CancellationToken,
@@ -16159,7 +16252,7 @@ async fn pump_outgoing_file<S: DownloadSink>(
     dc: &S,
     handler: &crate::files::FilesHandler,
     offer: &crate::files::OutgoingOffer,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
 ) -> anyhow::Result<u64> {
     pump_outgoing_file_with_limit(dc, handler, offer, session_id, 4 * 1024 * 1024).await
 }
@@ -16169,7 +16262,7 @@ async fn pump_outgoing_file_with_limit<S: DownloadSink>(
     dc: &S,
     handler: &crate::files::FilesHandler,
     offer: &crate::files::OutgoingOffer,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     backpressure_high: usize,
 ) -> anyhow::Result<u64> {
     let (total, _sha) =
@@ -16181,7 +16274,7 @@ async fn pump_outgoing_file_with_hash<S: DownloadSink>(
     dc: &S,
     handler: &crate::files::FilesHandler,
     offer: &crate::files::OutgoingOffer,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     backpressure_high: usize,
 ) -> anyhow::Result<(u64, String)> {
     use tokio::io::AsyncReadExt;
@@ -16278,7 +16371,7 @@ async fn pump_outgoing_file_with_hash<S: DownloadSink>(
 async fn handle_files_chunk(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     data: &[u8],
 ) {
     // Capture the active transfer's id BEFORE we run chunk(); on the
@@ -16677,7 +16770,7 @@ fn build_audio_codec_cap() -> RTCRtpCodecCapability {
 /// Aborted by `AgentPeer::close()`.
 #[cfg(feature = "audio")]
 async fn audio_pump(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     audio_track: Arc<TrackLocalStaticSample>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
 ) {
@@ -17767,6 +17860,36 @@ mod tests {
         assert_eq!(super::cursor_scale_from_dims(some, 0), (1.0, 1.0));
     }
 
+    #[test]
+    fn cursor_backoff_interval_scales_down_when_idle() {
+        let base = std::time::Duration::from_millis(8);
+        assert_eq!(
+            super::cursor_backoff_interval(base, false, std::time::Duration::from_millis(20), false),
+            base,
+            "active motion stays at 8ms"
+        );
+        assert_eq!(
+            super::cursor_backoff_interval(base, false, std::time::Duration::from_millis(300), false),
+            std::time::Duration::from_millis(32),
+            "short idle backs off to 32ms"
+        );
+        assert_eq!(
+            super::cursor_backoff_interval(base, false, std::time::Duration::from_secs(2), false),
+            std::time::Duration::from_millis(100),
+            "sustained idle backs off to 100ms"
+        );
+        assert_eq!(
+            super::cursor_backoff_interval(base, false, std::time::Duration::from_secs(2), true),
+            std::time::Duration::from_millis(250),
+            "hidden cursor backs off to 250ms"
+        );
+        assert_eq!(
+            super::cursor_backoff_interval(base, true, std::time::Duration::from_secs(10), true),
+            base,
+            "explicit MESHHARBORD_CURSOR_POLL_MS override is honored"
+        );
+    }
+
     // rc.190 — agent-side resolution caps (B1 relay hard / B2 SW soft).
     use super::TargetResolution as TR;
 
@@ -18570,7 +18693,7 @@ mod overlay_tier_tests {
 
     #[tokio::test]
     async fn tier_query_fails_open_for_non_overlay_remote_and_hatch() {
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         // Non-overlay remote: must return false without touching LocalAPI.
         assert!(!overlay_remote_is_relay_tier("203.0.113.9", sid).await);
         // Escape hatch: overlay remote, detection disabled → false fast,
@@ -18589,7 +18712,7 @@ mod file_child_authorization_tests {
     use super::*;
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use meshharbor_remote_control::permissions::Permissions;
     use meshharbor_remote_control::signaling::{
         FileChildDirection, FileChildOfferProof, ServerMsg, file_child_offer_transcript,
@@ -19591,7 +19714,7 @@ mod session_end_tests {
         let dims = Arc::new(AtomicU64::new(0));
         let poller = attach_cursor_handler(
             dc.clone(),
-            bson::oid::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
             dims.clone(),
             dims,
             CancellationToken::new(),
@@ -19617,7 +19740,7 @@ mod session_end_tests {
         let end = CancellationToken::new();
         let poller = attach_cursor_handler(
             dc.clone(),
-            bson::oid::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
             dims.clone(),
             dims,
             end.clone(),
@@ -19693,7 +19816,7 @@ mod session_end_tests {
     async fn the_files_handler_lets_go_when_its_session_ends() {
         let (_pc, dc) = lone_channel("files").await;
         let end = CancellationToken::new();
-        attach_files_handler(dc.clone(), bson::oid::ObjectId::new(), &end);
+        attach_files_handler(dc.clone(), meshharbor_id::ObjectId::new(), &end);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let attached = Arc::strong_count(&dc);
         end.cancel();
@@ -19804,7 +19927,7 @@ mod download_stop_tests {
         };
         let h = handler.clone();
         let pump = tokio::spawn(async move {
-            pump_outgoing_file(&sink, &h, &offer, bson::oid::ObjectId::new()).await
+            pump_outgoing_file(&sink, &h, &offer, meshharbor_id::ObjectId::new()).await
         });
         tokio::time::timeout(Duration::from_secs(5), parked.notified())
             .await
@@ -19832,7 +19955,7 @@ mod download_stop_tests {
         };
         let h = handler.clone();
         let pump = tokio::spawn(async move {
-            pump_outgoing_file(&sink, &h, &offer, bson::oid::ObjectId::new()).await
+            pump_outgoing_file(&sink, &h, &offer, meshharbor_id::ObjectId::new()).await
         });
         tokio::time::timeout(Duration::from_secs(5), parked.notified())
             .await
@@ -19881,7 +20004,7 @@ mod download_stop_tests {
             .expect("begin_outgoing");
         let got = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Collect { bytes: got.clone() };
-        let sent = pump_outgoing_file(&sink, &handler, &offer, bson::oid::ObjectId::new())
+        let sent = pump_outgoing_file(&sink, &handler, &offer, meshharbor_id::ObjectId::new())
             .await
             .expect("the download completes");
         let want = std::fs::read(&path).expect("read the file back");
@@ -19911,7 +20034,7 @@ mod download_stop_tests {
             &probe_sink,
             &probe_handler,
             &probe_offer,
-            bson::oid::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
             crate::files::CHILD_OUTGOING_BUFFER_HIGH_BYTES,
         )
         .await
@@ -19948,7 +20071,7 @@ mod download_stop_tests {
                     &sink,
                     &handler,
                     &offer,
-                    bson::oid::ObjectId::new(),
+                    meshharbor_id::ObjectId::new(),
                     crate::files::CHILD_OUTGOING_BUFFER_HIGH_BYTES,
                 )
                 .await
@@ -20000,7 +20123,7 @@ mod download_stop_tests {
         let (agent_open_tx, agent_open_rx) = tokio::sync::oneshot::channel();
         let agent_open_tx = Arc::new(std::sync::Mutex::new(Some(agent_open_tx)));
         let stop_for_cb = stop.clone();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         agent_pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             attach_child_files_handler(dc.clone(), sid, &stop_for_cb);
             let open_tx = agent_open_tx.clone();
@@ -20287,7 +20410,7 @@ mod download_stop_tests {
     }
 
     async fn connected_webrtc_upload_files_pair(
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         transfer_id: &str,
         viewer_report: Arc<crate::encode::viewer_rate::ViewerFeedback>,
         stop: &tokio_util::sync::CancellationToken,
@@ -20434,10 +20557,10 @@ mod download_stop_tests {
         filename: &str,
         stripe_count: usize,
     ) -> (Duration, std::path::PathBuf) {
-        let session_id = bson::oid::ObjectId::new();
+        let session_id = meshharbor_id::ObjectId::new();
         let transfer_id = format!(
             "up-bench-{stripe_count}-{}",
-            bson::oid::ObjectId::new().to_hex()
+            meshharbor_id::ObjectId::new().to_hex()
         );
         let viewer_report = Arc::new(crate::encode::viewer_rate::ViewerFeedback::new());
         let total_size = source.len() as u64;
@@ -20693,7 +20816,7 @@ mod download_stop_tests {
         );
 
         // 2. Upload child channel rejects download and browse commands with "file child channel is upload-only".
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let vr = Arc::new(crate::encode::viewer_rate::ViewerFeedback::new());
         let child_stop = tokio_util::sync::CancellationToken::new();
         let (b_pc, b_dc, raw_b_dc, a_pc, a_dc, mut strings_rx) =
@@ -20799,7 +20922,7 @@ mod download_stop_tests {
 mod stopped_at_screen_tests {
     use super::*;
     use crate::rc_sessions::RcSessionRegistry;
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
 
     fn listed(reg: &RcSessionRegistry, session: ObjectId, kill: crate::rc_sessions::KillSender) {
         reg.insert(
@@ -21005,7 +21128,7 @@ mod stopped_at_screen_tests {
         use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
         use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 
-        let session_id = bson::oid::ObjectId::new();
+        let session_id = meshharbor_id::ObjectId::new();
         let (tx, _rx) = mpsc::channel(32);
         let peer = AgentPeer::new(
             session_id,

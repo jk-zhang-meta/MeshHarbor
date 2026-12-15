@@ -51,7 +51,7 @@
     </v-app-bar>
 
     <!-- Hero -->
-    <section class="hero-section">
+    <section class="hero-section mh-ambient-animation">
       <v-container>
         <v-row align="center" justify="center">
           <v-col cols="12" md="6" lg="5" class="text-center text-md-left hero-copy">

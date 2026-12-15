@@ -489,15 +489,14 @@ async fn exec_runs_through_the_service_and_the_claim_is_single_use() {
     // The claim closes early: with no consent prompt, CLAIM_WINDOW after the
     // dispatch, so a command claimed at the last moment still has its whole
     // 20 s budget inside the caller's deadline (20 s + RESULT_GRACE).
-    let row = app
-        .db
-        .collection::<bson::Document>("exec_pending")
-        .find_one(bson::doc! { "request_id": &request_id })
-        .await
-        .unwrap()
-        .expect("the dispatch queued the command");
-    let window = row.get_datetime("claim_by").unwrap().timestamp_millis()
-        - row.get_datetime("created_at").unwrap().timestamp_millis();
+    let (created_at, claim_by): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT created_at, claim_by FROM exec_pending WHERE request_id = $1")
+            .bind(&request_id)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
+            .expect("the dispatch queued the command");
+    let window = claim_by.timestamp_millis() - created_at.timestamp_millis();
     assert_eq!(
         window, 10_000,
         "the claim window, not the caller's deadline"
@@ -848,22 +847,23 @@ async fn a_withdrawn_or_expired_command_cannot_be_claimed() {
 
     // Expired: a pending row whose `claim_by` has passed.
     let expired_id = "fr94-expired-1";
-    let now = bson::DateTime::now().timestamp_millis();
-    app.db
-        .collection::<bson::Document>("exec_pending")
-        .insert_one(bson::doc! {
-            "request_id": expired_id,
-            "tenant_id": bson::oid::ObjectId::parse_str(&seeded.tenant_id).unwrap(),
-            "agent_id": bson::oid::ObjectId::parse_str(&agent_id).unwrap(),
-            "shell": "powershell", "command": "whoami",
-            "timeout_ms": 1000_i64, "max_output_bytes": 1024_i64,
-            "caller": "test", "run_as": "system", "state": "pending",
-            "created_at": bson::DateTime::from_millis(now - 60_000),
-            "claim_by": bson::DateTime::from_millis(now - 1_000),
-            "expires_at": bson::DateTime::from_millis(now + 600_000),
-        })
-        .await
-        .unwrap();
+    let now = meshharbor_id::now_ms_truncated().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO exec_pending \
+         (id, request_id, tenant_id, agent_id, shell, command, timeout_ms, max_output_bytes, \
+          caller, run_as, state, created_at, claim_by, expires_at) \
+         VALUES ($1, $2, $3, $4, 'powershell', 'whoami', 1000, 1024, 'test', 'system', 'pending', $5, $6, $7)",
+    )
+    .bind(meshharbor_id::ObjectId::new())
+    .bind(expired_id)
+    .bind(meshharbor_id::ObjectId::parse_str(&seeded.tenant_id).unwrap())
+    .bind(meshharbor_id::ObjectId::parse_str(&agent_id).unwrap())
+    .bind(meshharbor_id::from_millis(now - 60_000))
+    .bind(meshharbor_id::from_millis(now - 1_000))
+    .bind(meshharbor_id::from_millis(now + 600_000))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         claim(&app, &service, expired_id).await.status(),
         404,

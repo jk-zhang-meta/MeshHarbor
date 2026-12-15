@@ -12,15 +12,17 @@
 //! and the listener reads this state.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::{Notify, watch};
 use tunnel_core::localapi::{
-    ConnectionType, ConsentRequest, DaemonMode, ExternalPasswordState, FlowInfo, LocalApiState,
+    ConnectionType, ConsentRequest, DaemonMode, EventAdmission, EventRevisions,
+    EventSubscribeError, EventSubscription, ExternalPasswordState, FlowInfo, LocalApiState,
     LocalVpnApplyReq, LocalVpnStatus, NodeStatus, OverlayView, PeerInfo, Response, Secret,
     ServiceEndpointStatus, ServiceView, WhyCheckState, WhyDiagCheck, WhyDiagReport, WhyMode,
 };
@@ -39,6 +41,14 @@ const RTT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// by the prober task, read by [`DaemonState::peers`].
 pub type RttCache = Arc<Mutex<HashMap<String, (u32, Instant)>>>;
 
+tokio::task_local! {
+    /// Set to `true` inside background RTT probes so [`OsPinger`] refuses to
+    /// spawn `/bin/ping` or `ping.exe` even when reached via a fallback chain
+    /// (e.g. `NsPinger::ping` falling back to `OsPinger`). Foreground `mh ping`
+    /// and Desktop Ping run outside this scope and keep using `OsPinger`.
+    static IN_BACKGROUND_RTT_PROBE: bool;
+}
+
 /// The netstack ICMP backend behind the `ping` verb, abstracted so
 /// [`DaemonState`] never names the feature-gated `NetstackHandle` type. The
 /// concrete impl lives in `crate::overlay` (feature `overlay-netstack`); `None`
@@ -48,19 +58,32 @@ pub trait NetstackPinger: Send + Sync {
     /// ICMP-ping `dst` (already resolved, either family) over the netstack;
     /// `Ok(rtt)` on reply.
     async fn ping(&self, dst: IpAddr, timeout: Duration) -> Result<Duration, String>;
+
+    /// Whether this pinger executes purely in-process without spawning an
+    /// external OS `ping` subprocess. Background RTT probing only runs on
+    /// in-process pingers; OS-TUN nodes rely on Disco / `overlay_echo` or
+    /// foreground `mh ping`.
+    fn is_in_process(&self) -> bool {
+        true
+    }
 }
 
-/// P8-cosmetics — OS-level ICMP pinger for OS-TUN nodes, so the `peers` RTT
-/// column is populated everywhere (it was netstack-only before — "— by-design
-/// on OS-TUN"). Shells the platform `ping` once per probe and parses ping's
-/// OWN reported round-trip (subprocess spawn cost never pollutes the number).
-/// The overlay ICMP path is exactly what a user's own `ping 100.64.x.y`
-/// exercises, so the column now shows the same truth they'd measure.
+/// P8-cosmetics — OS-level ICMP pinger for foreground `mh ping` / Desktop Ping
+/// on OS-TUN nodes. Shells the platform `ping` once per foreground request and
+/// parses ping's OWN reported round-trip. Never permitted inside background
+/// RTT probing (`spawn_rtt_prober`).
 pub struct OsPinger;
 
 #[async_trait]
 impl NetstackPinger for OsPinger {
+    fn is_in_process(&self) -> bool {
+        false
+    }
+
     async fn ping(&self, dst: IpAddr, timeout: Duration) -> Result<Duration, String> {
+        if IN_BACKGROUND_RTT_PROBE.try_with(|&bg| bg).unwrap_or(false) {
+            return Err("OS ping subprocess disabled during background RTT probing".into());
+        }
         let target = dst.to_string();
         let mut cmd = tokio::process::Command::new("ping");
         #[cfg(windows)]
@@ -245,7 +268,7 @@ pub struct DaemonState {
     /// so `retire_primary_runtime` disconnects ONLY primary RC sessions without
     /// disrupting surviving secondary org sessions in the shared `rc_sessions`
     /// registry.
-    primary_rc_session_ids: Option<Arc<Mutex<std::collections::HashSet<bson::oid::ObjectId>>>>,
+    primary_rc_session_ids: Option<Arc<Mutex<std::collections::HashSet<meshharbor_id::ObjectId>>>>,
     /// P1.6 — frozen at daemon startup from the loaded `AgentConfig` (never
     /// re-read live from disk in `status()`), so a same-ID credential
     /// replacement written on disk by another process can never be reported as
@@ -258,6 +281,16 @@ pub struct DaemonState {
     primary_http_registry: Option<crate::self_view::OrgHttpRegistry>,
     /// Unified Smart Mesh VPN runtime manager backing the `Vpn*` LocalAPI verbs.
     vpn: Option<Arc<crate::vpn::VpnRuntimeManager>>,
+    /// Monotonic LocalAPI state-revision publisher backing `Request::SubscribeEvents`
+    /// and `NodeStatus::revisions`.
+    revisions_tx: Arc<watch::Sender<EventRevisions>>,
+    /// Bounded admission controller for concurrent `SubscribeEvents` subscribers.
+    event_admission: EventAdmission,
+    /// Guards on-demand startup/teardown of the lightweight in-process event
+    /// observer task (runs ONLY while >=1 subscriber is connected).
+    observer_running: Arc<Mutex<bool>>,
+    /// Dropped when `DaemonState` drops so any active event observer exits immediately.
+    observer_stop: watch::Sender<bool>,
 }
 
 /// FR-84 D3 — what the `RestartDaemon` verb needs from `run_cmd`: who
@@ -552,7 +585,143 @@ impl DaemonState {
             startup_config_generation: None,
             primary_http_registry: None,
             vpn: None,
+            revisions_tx: Arc::new(watch::channel(EventRevisions::default()).0),
+            event_admission: EventAdmission::default(),
+            observer_running: Arc::new(Mutex::new(false)),
+            observer_stop: watch::channel(false).0,
         }
+    }
+
+    /// Override the concurrent `SubscribeEvents` subscriber cap (default: 8).
+    pub fn with_event_admission(mut self, admission: EventAdmission) -> Self {
+        self.event_admission = admission;
+        self
+    }
+
+    /// Current monotonic [`EventRevisions`] snapshot.
+    pub fn event_revisions(&self) -> EventRevisions {
+        *self.revisions_tx.borrow()
+    }
+
+    /// Advance `status_rev` (signaling / overlay / device / peer / GPU-alert state).
+    pub fn bump_status(&self) {
+        self.revisions_tx.send_modify(|r| {
+            r.status_rev = r.status_rev.wrapping_add(1);
+        });
+    }
+
+    /// Advance `vpn_rev` (Smart Mesh VPN enabled / mode / exit / rule / group / template).
+    pub fn bump_vpn(&self) {
+        self.revisions_tx.send_modify(|r| {
+            r.vpn_rev = r.vpn_rev.wrapping_add(1);
+        });
+    }
+
+    /// Advance `sessions_rev` (remote-control / consent / recording / keep-busy state).
+    pub fn bump_sessions(&self) {
+        self.revisions_tx.send_modify(|r| {
+            r.sessions_rev = r.sessions_rev.wrapping_add(1);
+        });
+    }
+
+    /// Advance `config_rev` (config / account / enrollment / invitation / profile state).
+    pub fn bump_config(&self) {
+        self.revisions_tx.send_modify(|r| {
+            r.config_rev = r.config_rev.wrapping_add(1);
+        });
+    }
+
+    /// Advance `update_rev` (self-updater status / staging state).
+    pub fn bump_update(&self) {
+        self.revisions_tx.send_modify(|r| {
+            r.update_rev = r.update_rev.wrapping_add(1);
+        });
+    }
+
+    /// External notification hook aliases for modules mutating daemon state.
+    pub fn notify_status(&self) {
+        self.bump_status();
+    }
+    pub fn notify_vpn(&self) {
+        self.bump_vpn();
+    }
+    pub fn notify_sessions(&self) {
+        self.bump_sessions();
+    }
+    pub fn notify_config(&self) {
+        self.bump_config();
+    }
+    pub fn notify_update(&self) {
+        self.bump_update();
+    }
+
+    /// Returns `true` on a two-half macOS install where this unprivileged
+    /// per-user daemon has no local overlay node and delegates its network/peer
+    /// view to the separate root LaunchDaemon's person socket. In that mode,
+    /// direct `SubscribeEvents` on this per-user half would miss root-half
+    /// overlay transitions, so we advertise `supports_event_stream = false`
+    /// and let desktop clients fall back cleanly.
+    fn is_macos_delegated_mode(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            if self.privileged {
+                return false;
+            }
+            // SAFETY: geteuid never fails.
+            let euid = unsafe { libc::geteuid() };
+            let own_has_ip = self.overlay.borrow().self_ip.is_some();
+            crate::person_socket::network_view_wanted(own_has_ip.then_some("x"), euid)
+                && tunnel_core::localapi::person_socket_path(euid).exists()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Lazily spawn the lightweight in-process event observer when the first
+    /// `SubscribeEvents` subscriber connects. Exits automatically as soon as
+    /// all subscribers disconnect or `DaemonState` is dropped (zero overhead on
+    /// headless daemons).
+    fn ensure_event_observer_running(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let mut running = self
+            .observer_running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *running {
+            return;
+        }
+        *running = true;
+        drop(running);
+
+        let mut ctx = EventObserverCtx {
+            revisions_tx: Arc::downgrade(&self.revisions_tx),
+            observer_running: self.observer_running.clone(),
+            stop_rx: self.observer_stop.subscribe(),
+            shutdown_rx: self.restart.as_ref().map(|r| r.shutdown_rx()),
+            overlay_rx: self.overlay.clone(),
+            connected: self.connected.clone(),
+            primary_retired: self.primary_retired.clone(),
+            orgs: self.orgs.clone(),
+            org_views: self.org_views.clone(),
+            rc_sessions: self.rc_sessions.clone(),
+            keep_busy_worker: self.keep_busy_worker.clone(),
+            consent_dir: self.consent.sentinel_dir().to_path_buf(),
+            #[cfg(feature = "recording")]
+            recorder: self.recorder.clone(),
+            remote_config: self.remote_config.clone(),
+            vpn: self.vpn.clone(),
+            config_path: self.config_persist.as_ref().map(|(p, _)| p.clone()),
+        };
+        // P1-3-01 — capture ALL synchronous baselines BEFORE returning
+        // `EventSubscription` so a state change arriving between initial
+        // subscribe and the first poll of `run_event_observer` can never be
+        // silently absorbed as the initial baseline.
+        let baseline = ctx.capture_sync_baseline();
+        tokio::spawn(run_event_observer(ctx, baseline));
     }
 
     /// Attach the unified Smart Mesh VPN runtime manager so the LocalAPI
@@ -602,7 +771,7 @@ impl DaemonState {
     /// RC sessions intact.
     pub fn with_primary_rc_session_ids(
         mut self,
-        ids: Arc<Mutex<std::collections::HashSet<bson::oid::ObjectId>>>,
+        ids: Arc<Mutex<std::collections::HashSet<meshharbor_id::ObjectId>>>,
     ) -> Self {
         self.primary_rc_session_ids = Some(ids);
         self
@@ -1330,7 +1499,7 @@ impl DaemonState {
         if let Some(reg) = self.rc_sessions.as_ref() {
             for s in reg.list() {
                 if (!only_temporary || retired_labels.iter().any(|l| l == &s.org))
-                    && let Ok(oid) = bson::oid::ObjectId::parse_str(&s.session_id)
+                    && let Ok(oid) = meshharbor_id::ObjectId::parse_str(&s.session_id)
                 {
                     let _ = reg.disconnect(&oid);
                 }
@@ -1457,7 +1626,7 @@ impl DaemonState {
         // org RC sessions in the shared registry MUST remain untouched (P1.1).
         if let Some(reg) = self.rc_sessions.as_ref() {
             if let Some(primary_ids) = self.primary_rc_session_ids.as_ref() {
-                let ids: Vec<bson::oid::ObjectId> = primary_ids
+                let ids: Vec<meshharbor_id::ObjectId> = primary_ids
                     .lock()
                     .map(|set| set.iter().copied().collect())
                     .unwrap_or_default();
@@ -1473,7 +1642,7 @@ impl DaemonState {
                     {
                         continue;
                     }
-                    if let Ok(oid) = bson::oid::ObjectId::parse_str(&s.session_id) {
+                    if let Ok(oid) = meshharbor_id::ObjectId::parse_str(&s.session_id) {
                         let _ = reg.disconnect(&oid);
                     }
                 }
@@ -1515,6 +1684,9 @@ impl DaemonState {
             let _ = std::fs::remove_file(dir.join(meshharbor_node_core::notify::ATTENTION_FILENAME));
         }
         crate::notify::clear_attention();
+        self.bump_status();
+        self.bump_config();
+        self.bump_sessions();
 
         if drain_errors.is_empty() {
             let _ = (&prev_nid, &prev_tid);
@@ -1981,15 +2153,26 @@ impl LocalApiState for DaemonState {
             },
             egress: crate::egress_probe::current_status(),
             companion_version: crate::companion::connected_version(),
+            supports_event_stream: !self.is_macos_delegated_mode(),
+            revisions: (!self.is_macos_delegated_mode()).then(|| self.event_revisions()),
         }
     }
 
     fn companion_hello(&self, version: &str, pid: Option<u32>) -> bool {
-        crate::companion::record_connected_version(version, pid)
+        let prev = crate::companion::connected_version();
+        let ok = crate::companion::record_connected_version(version, pid);
+        if ok && prev != crate::companion::connected_version() {
+            self.bump_status();
+        }
+        ok
     }
 
     fn companion_bye(&self, pid: Option<u32>) -> bool {
-        crate::companion::clear_connected_version(pid)
+        let ok = crate::companion::clear_connected_version(pid);
+        if ok {
+            self.bump_status();
+        }
+        ok
     }
 
     fn update_status(&self) -> tunnel_core::localapi::UpdateStatusInfo {
@@ -1997,11 +2180,15 @@ impl LocalApiState for DaemonState {
     }
 
     async fn check_update(&self) -> Response {
-        Response::UpdateStatus(Box::new(crate::updater::check_update_via_localapi().await))
+        let snap = crate::updater::check_update_via_localapi().await;
+        self.bump_update();
+        Response::UpdateStatus(Box::new(snap))
     }
 
     async fn apply_update(&self) -> Response {
-        Response::UpdateStatus(Box::new(crate::updater::apply_update_via_localapi().await))
+        let snap = crate::updater::apply_update_via_localapi().await;
+        self.bump_update();
+        Response::UpdateStatus(Box::new(snap))
     }
 
     fn encoder_caps(&self) -> Option<tunnel_core::localapi::EncoderCapsSummary> {
@@ -2206,7 +2393,11 @@ impl LocalApiState for DaemonState {
         // Record via the LIVE broker: honored ONLY if the session is actively
         // being prompted (no pre-approval / confused-deputy — the decision is an
         // answer to a question the broker is currently asking).
-        self.consent.record_decision(session_id, allow)
+        let ok = self.consent.record_decision(session_id, allow);
+        if ok {
+            self.bump_sessions();
+        }
+        ok
     }
 
     fn rc_sessions(&self) -> Vec<tunnel_core::localapi::RcSessionInfo> {
@@ -2238,7 +2429,7 @@ impl LocalApiState for DaemonState {
             );
             return false;
         }
-        let Ok(oid) = bson::oid::ObjectId::parse_str(session_id) else {
+        let Ok(oid) = meshharbor_id::ObjectId::parse_str(session_id) else {
             return false;
         };
         if self
@@ -2246,12 +2437,18 @@ impl LocalApiState for DaemonState {
             .as_ref()
             .is_some_and(|reg| reg.disconnect(&oid))
         {
+            self.bump_sessions();
             return true;
         }
         // FR-43 P3 — not ours: perhaps the attached GUI worker's.
-        self.keep_busy_worker
+        let ok = self
+            .keep_busy_worker
             .as_ref()
-            .is_some_and(|h| h.disconnect_worker_session(session_id))
+            .is_some_and(|h| h.disconnect_worker_session(session_id));
+        if ok {
+            self.bump_sessions();
+        }
+        ok
     }
 
     async fn ping(&self, target: &str, timeout_ms: u64, prefer_v6: bool) -> Response {
@@ -2314,7 +2511,10 @@ impl LocalApiState for DaemonState {
             .create_forward(node, local, remote, transport, start_transport)
             .await
         {
-            Ok(id) => Response::FlowCreated { id },
+            Ok(id) => {
+                self.bump_status();
+                Response::FlowCreated { id }
+            }
             Err(message) => Response::Error { message },
         }
     }
@@ -2324,13 +2524,20 @@ impl LocalApiState for DaemonState {
             return Self::primary_retired_error();
         }
         match self.tunnel_hub.create_socks5(node, local, transport).await {
-            Ok(id) => Response::FlowCreated { id },
+            Ok(id) => {
+                self.bump_status();
+                Response::FlowCreated { id }
+            }
             Err(message) => Response::Error { message },
         }
     }
 
     fn kill_flow(&self, id: &str) -> bool {
-        self.tunnel_hub.kill_flow(id)
+        let ok = self.tunnel_hub.kill_flow(id);
+        if ok {
+            self.bump_status();
+        }
+        ok
     }
 
     fn route_list(&self) -> Vec<tunnel_core::localapi::RouteInfo> {
@@ -2350,7 +2557,11 @@ impl LocalApiState for DaemonState {
             };
         };
         match routes.add(route).await {
-            Ok(route) => Response::RouteAdded { route },
+            Ok(route) => {
+                self.bump_config();
+                self.bump_status();
+                Response::RouteAdded { route }
+            }
             Err(message) => Response::Error { message },
         }
     }
@@ -2365,10 +2576,14 @@ impl LocalApiState for DaemonState {
             };
         };
         match services.names.propose(name).await {
-            Ok((name, state)) => Response::DeviceNameSet {
-                name,
-                name_sync: Some(state),
-            },
+            Ok((name, state)) => {
+                self.bump_config();
+                self.bump_status();
+                Response::DeviceNameSet {
+                    name,
+                    name_sync: Some(state),
+                }
+            }
             Err(error) => Response::Error {
                 message: format!("device name proposal: {error}"),
             },
@@ -2385,7 +2600,13 @@ impl LocalApiState for DaemonState {
             };
         };
         match routes.remove(id).await {
-            Ok(ok) => Response::RouteRemoved { ok },
+            Ok(ok) => {
+                if ok {
+                    self.bump_config();
+                    self.bump_status();
+                }
+                Response::RouteRemoved { ok }
+            }
             Err(message) => Response::Error { message },
         }
     }
@@ -2400,7 +2621,13 @@ impl LocalApiState for DaemonState {
             };
         };
         match routes.set_enabled(id, enabled).await {
-            Ok(ok) => Response::RouteUpdated { ok },
+            Ok(ok) => {
+                if ok {
+                    self.bump_config();
+                    self.bump_status();
+                }
+                Response::RouteUpdated { ok }
+            }
             Err(message) => Response::Error { message },
         }
     }
@@ -2417,7 +2644,11 @@ impl LocalApiState for DaemonState {
             };
         };
         match routes.replace(route).await {
-            Ok(route) => Response::RouteReplaced { route },
+            Ok(route) => {
+                self.bump_config();
+                self.bump_status();
+                Response::RouteReplaced { route }
+            }
             Err(message) => Response::Error { message },
         }
     }
@@ -2519,6 +2750,11 @@ impl LocalApiState for DaemonState {
                 // keep-busy in progress and refuses a new one, and the cap
                 // word follows on the next heartbeat.
                 crate::keep_busy::set_device_enabled(cfg.keep_busy_enabled);
+                // Live power_policy watch: notify the event-driven power keeper
+                // immediately so `never`/`on_ac`/`always` applies without restart.
+                crate::power::set_device_policy(crate::power::PowerPolicy::parse(
+                    &cfg.power_policy,
+                ));
                 // FR-99 P1b — and privacy mode's: off takes every curtain that
                 // is up down (the viewer is told why), and `privacy-mode`
                 // leaves the caps on the next heartbeat. The console gate on
@@ -2539,6 +2775,13 @@ impl LocalApiState for DaemonState {
                 tracing::info!(key = %entry.key, value = ?entry.value,
                     applies = if entry.restart_required { "restart" } else { "live" },
                     "localapi: config key updated");
+                self.bump_config();
+                if entry.key.starts_with("vpn_") {
+                    self.bump_vpn();
+                }
+                if entry.key.starts_with("record_") || entry.key == "keep_busy_enabled" {
+                    self.bump_sessions();
+                }
                 Response::ConfigUpdated { entry }
             }
             Err(message) => Response::Error { message },
@@ -2624,6 +2867,7 @@ impl LocalApiState for DaemonState {
                         gate3_enabled = state.enabled,
                         "localapi: external-access password set"
                     );
+                    self.bump_config();
                     Response::ExternalPassword(state)
                 }
                 Err(message) => Response::Error { message },
@@ -2672,6 +2916,7 @@ impl LocalApiState for DaemonState {
         match saved {
             Ok((had, state)) => {
                 tracing::info!(had, "localapi: external-access password cleared");
+                self.bump_config();
                 Response::ExternalPassword(state)
             }
             Err(message) => Response::Error { message },
@@ -2745,7 +2990,13 @@ impl LocalApiState for DaemonState {
     #[cfg(feature = "recording")]
     async fn record_start(&self, opts: tunnel_core::localapi::RecordStartOpts) -> Response {
         match &self.recorder {
-            Some(r) => r.start(opts).await,
+            Some(r) => {
+                let resp = r.start(opts).await;
+                if !matches!(resp, Response::Error { .. }) {
+                    self.bump_sessions();
+                }
+                resp
+            }
             None => recording_unavailable(),
         }
     }
@@ -2753,7 +3004,13 @@ impl LocalApiState for DaemonState {
     #[cfg(feature = "recording")]
     async fn record_stop(&self) -> Response {
         match &self.recorder {
-            Some(r) => r.stop().await,
+            Some(r) => {
+                let resp = r.stop().await;
+                if !matches!(resp, Response::Error { .. }) {
+                    self.bump_sessions();
+                }
+                resp
+            }
             None => recording_unavailable(),
         }
     }
@@ -2778,6 +3035,7 @@ impl LocalApiState for DaemonState {
     async fn keep_busy_off(&self) -> Response {
         let info = self.keep_busy_answer(true).await;
         tracing::info!(on = info.on, "localapi: keep busy stopped at this computer");
+        self.bump_sessions();
         Response::KeepBusy(info)
     }
 
@@ -2808,6 +3066,7 @@ impl LocalApiState for DaemonState {
                     reason = s.reason.map(|r| r.wire()).unwrap_or("-"),
                     "localapi: keep busy turned on at this computer"
                 );
+                self.bump_sessions();
                 Response::KeepBusy(crate::keep_busy::local_info(&s))
             }
             Err(message) => Response::Error { message },
@@ -2825,7 +3084,13 @@ impl LocalApiState for DaemonState {
     #[cfg(feature = "recording")]
     async fn recording_delete(&self, name: &str) -> Response {
         match &self.recorder {
-            Some(r) => r.delete(name).await,
+            Some(r) => {
+                let resp = r.delete(name).await;
+                if !matches!(resp, Response::Error { .. }) {
+                    self.bump_sessions();
+                }
+                resp
+            }
             None => recording_unavailable(),
         }
     }
@@ -2970,10 +3235,14 @@ impl LocalApiState for DaemonState {
         }
         .await;
         match close {
-            Ok(()) => Response::AccessClosed {
-                invite_id: invite_id.into(),
-                features_revision: revision,
-            },
+            Ok(()) => {
+                self.bump_config();
+                self.bump_sessions();
+                Response::AccessClosed {
+                    invite_id: invite_id.into(),
+                    features_revision: revision,
+                }
+            }
             Err(message) => Response::Error {
                 message: format!("access policy remains pending: {message}"),
             },
@@ -3153,7 +3422,7 @@ impl LocalApiState for DaemonState {
             };
         };
 
-        let request_id = bson::oid::ObjectId::new().to_hex();
+        let request_id = meshharbor_id::ObjectId::new().to_hex();
         // Register the waiter BEFORE sending, or a fast answer could arrive
         // with nowhere to go.
         let (_guard, rx) = crate::exec::expect_response(&request_id);
@@ -3244,7 +3513,7 @@ impl LocalApiState for DaemonState {
             };
         };
 
-        let request_id = bson::oid::ObjectId::new().to_hex();
+        let request_id = meshharbor_id::ObjectId::new().to_hex();
         // Register the waiter BEFORE sending, or a fast answer could arrive
         // with nowhere to go.
         let (_guard, rx) = crate::ssh_origin::expect_response(&request_id);
@@ -3534,6 +3803,8 @@ impl LocalApiState for DaemonState {
                     }
                 }
                 let restart_needed = outcome.needs_restart && !restart_triggered;
+                self.bump_config();
+                self.bump_status();
                 Response::JoinInviteResult(tunnel_core::localapi::JoinInviteResult {
                     agent_id: outcome.agent_id,
                     invite_id: outcome.invite_id,
@@ -3581,6 +3852,8 @@ impl LocalApiState for DaemonState {
                         ),
                     };
                 }
+                self.bump_config();
+                self.bump_status();
                 Response::LeaveInviteResult {
                     left: outcome.left,
                     signed_out: outcome.signed_out,
@@ -3673,6 +3946,8 @@ impl LocalApiState for DaemonState {
                             ),
                         };
                     }
+                    self.bump_config();
+                    self.bump_status();
                     return Response::PersonalSignedOut(
                         tunnel_core::localapi::PersonalSignOutResult {
                             signed_out: outcome.signed_out,
@@ -3787,6 +4062,8 @@ impl LocalApiState for DaemonState {
                 "signed out personal account and cleared guest invites; entering standby",
             )
             .await;
+        self.bump_config();
+        self.bump_status();
         Response::PersonalSignedOut(tunnel_core::localapi::PersonalSignOutResult {
             signed_out: outcome.signed_out,
             stale: false,
@@ -3926,6 +4203,8 @@ impl LocalApiState for DaemonState {
         //    committed so the LocalAPI dispatcher commits the restart.
         let (restart_triggered, _restart_needed) =
             self.try_arm_supervisor_restart("switching active profile").await;
+        self.bump_config();
+        self.bump_status();
         Response::ProfileSwitched {
             active_profile_id: manifest
                 .active_profile_id
@@ -3943,10 +4222,13 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         match meshharbor_node_core::profiles::delete_saved_profile(path, profile_id) {
-            Ok(manifest) => Response::ProfileDeleted {
-                profile_id: profile_id.to_string(),
-                generation: manifest.generation,
-            },
+            Ok(manifest) => {
+                self.bump_config();
+                Response::ProfileDeleted {
+                    profile_id: profile_id.to_string(),
+                    generation: manifest.generation,
+                }
+            }
             Err(e) => Response::Error {
                 message: format!("{e:#}"),
             },
@@ -4034,6 +4316,8 @@ impl LocalApiState for DaemonState {
                                 ),
                             };
                         }
+                        self.bump_config();
+                        self.bump_status();
                         return Response::InviteFeaturesResult(
                             tunnel_core::localapi::EditInviteFeaturesResult {
                                 invite_id: invite_id.to_string(),
@@ -4467,6 +4751,8 @@ impl LocalApiState for DaemonState {
                 format!("Invitation {invite_id}: {features_text} (revision {revision}).")
             };
 
+            self.bump_config();
+            self.bump_status();
             return Response::InviteFeaturesResult(
                 tunnel_core::localapi::EditInviteFeaturesResult {
                     invite_id: invite_id.to_string(),
@@ -4559,7 +4845,14 @@ impl LocalApiState for DaemonState {
     async fn status_view(&self) -> NodeStatus {
         #[cfg(target_os = "macos")]
         {
-            crate::person_socket::or_machine_status(self.status()).await
+            let own = self.status();
+            let own_has_ip = own.overlay_ip.is_some();
+            let mut merged = crate::person_socket::or_machine_status(own).await;
+            if !own_has_ip && merged.overlay_ip.is_some() {
+                merged.supports_event_stream = false;
+                merged.revisions = None;
+            }
+            merged
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -4666,6 +4959,7 @@ impl LocalApiState for DaemonState {
                     archived = %archived.display(),
                     "localapi: archived stale config copy"
                 );
+                self.bump_config();
                 Response::ConfigCleaned {
                     ok: true,
                     detail: format!(
@@ -4700,7 +4994,10 @@ impl LocalApiState for DaemonState {
             };
         };
         match vpn.local_apply(req).await {
-            Ok(status) => Response::VpnStatus(Box::new(status)),
+            Ok(status) => {
+                self.bump_vpn();
+                Response::VpnStatus(Box::new(status))
+            }
             Err(e) => Response::Error {
                 message: e.to_string(),
             },
@@ -4714,7 +5011,10 @@ impl LocalApiState for DaemonState {
             };
         };
         match vpn.local_select_group(group, member).await {
-            Ok(status) => Response::VpnStatus(Box::new(status)),
+            Ok(status) => {
+                self.bump_vpn();
+                Response::VpnStatus(Box::new(status))
+            }
             Err(e) => Response::Error {
                 message: e.to_string(),
             },
@@ -4728,12 +5028,605 @@ impl LocalApiState for DaemonState {
             };
         };
         match vpn.local_probe(group).await {
-            Ok(items) => Response::VpnProbe(items),
+            Ok(items) => {
+                self.bump_vpn();
+                Response::VpnProbe(items)
+            }
             Err(e) => Response::Error {
                 message: e.to_string(),
             },
         }
     }
+
+    fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
+        if self.is_macos_delegated_mode() {
+            return Err(EventSubscribeError::Unsupported(
+                "event streaming is not supported in macOS delegated mode".into(),
+            ));
+        }
+        let permit = self
+            .event_admission
+            .try_acquire()
+            .ok_or(EventSubscribeError::Saturated {
+                max: self.event_admission.capacity(),
+            })?;
+        let rx = self.revisions_tx.subscribe();
+        self.ensure_event_observer_running();
+        Ok(EventSubscription { rx, permit })
+    }
+}
+
+/// Lightweight in-process observer context spawned lazily when >=1
+/// `SubscribeEvents` subscriber is attached. Exits immediately when the last
+/// subscriber disconnects or `DaemonState` drops — zero overhead on headless
+/// daemons.
+struct EventObserverCtx {
+    revisions_tx: Weak<watch::Sender<EventRevisions>>,
+    observer_running: Arc<Mutex<bool>>,
+    stop_rx: watch::Receiver<bool>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    overlay_rx: watch::Receiver<OverlayView>,
+    connected: Arc<AtomicBool>,
+    primary_retired: Arc<AtomicBool>,
+    orgs: Option<OrgStatusRegistry>,
+    org_views: Option<OrgViewRegistry>,
+    rc_sessions: Option<crate::rc_sessions::RcSessionRegistry>,
+    keep_busy_worker: Option<crate::delegate::DelegateHost>,
+    consent_dir: std::path::PathBuf,
+    #[cfg(feature = "recording")]
+    recorder: Option<Arc<crate::recording::manager::RecordingManager>>,
+    remote_config: Option<crate::remote_config::RemoteConfigServices>,
+    vpn: Option<Arc<crate::vpn::VpnRuntimeManager>>,
+    config_path: Option<std::path::PathBuf>,
+}
+
+/// Fast in-process check interval for safety-critical external state changes
+/// (remote consent prompts, incoming RC viewers, signaling connect/disconnect,
+/// GPU alerts) — zero IPC, zero JSON, zero allocations when idle.
+const EVENT_OBSERVER_FAST_TICK: Duration = Duration::from_millis(1500);
+/// Slow reconciliation runs every N fast ticks (10 * 1.5s = 15s) for updater
+/// staging, remote-pushed VPN state, attention sentinel, and out-of-band
+/// config file edits.
+const EVENT_OBSERVER_SLOW_DIVISOR: u64 = 10;
+
+fn hash_value<T: Hash>(v: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+/// Semantic hash of [`OverlayView`] excluding volatile timing/counter fields
+/// (`last_seen_ms`, `rtt_ms`, `rx_pkts`, `last_rx_age_s`, `warm_relay.age_s`)
+/// so idle keepalives never trigger spurious `status_rev` pushes.
+fn overlay_semantic_hash(v: &OverlayView) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.self_ip.hash(&mut h);
+    v.self_ip6.hash(&mut h);
+    v.overlay_socks5_port.hash(&mut h);
+    if let Some(ref exit) = v.exit_node {
+        true.hash(&mut h);
+        exit.selector.hash(&mut h);
+        exit.active.hash(&mut h);
+        exit.withheld_reason.hash(&mut h);
+        exit.v6_active.hash(&mut h);
+        exit.dns_steered.hash(&mut h);
+        exit.socks5_port.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    v.route_offer_withheld.hash(&mut h);
+    if let Some(ref dns) = v.dns {
+        true.hash(&mut h);
+        dns.magic_domain.hash(&mut h);
+        dns.resolver_bound.hash(&mut h);
+        dns.os_steer_active.hash(&mut h);
+        dns.os_steer_bypassed.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    v.peers.len().hash(&mut h);
+    for p in &v.peers {
+        p.node_id.hash(&mut h);
+        p.name.hash(&mut h);
+        p.org.hash(&mut h);
+        p.overlay_ip.hash(&mut h);
+        p.online.hash(&mut h);
+        (p.connection as u8).hash(&mut h);
+    }
+    v.services.len().hash(&mut h);
+    for s in &v.services {
+        s.service_id.hash(&mut h);
+        s.healthy.hash(&mut h);
+        s.revision.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Semantic hash of [`LocalVpnStatus`] excluding active traffic counters
+/// (`bytes_tx`, `bytes_rx`, `active_flows_*`) and jittery `rtt_ms` probes so
+/// normal VPN data flow never causes `vpn_rev` storms.
+fn vpn_semantic_hash(st: &LocalVpnStatus) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    st.running.hash(&mut h);
+    st.gateway_mode.hash(&mut h);
+    st.route_mode.hash(&mut h);
+    st.listen_addr.hash(&mut h);
+    st.system_proxy_enabled.hash(&mut h);
+    st.allow_lan.hash(&mut h);
+    st.template_preset.hash(&mut h);
+    st.template_sha256.hash(&mut h);
+    st.cn_bypass.hash(&mut h);
+    st.adblock_enabled.hash(&mut h);
+    st.ipv6_policy.hash(&mut h);
+    st.applied_rev.hash(&mut h);
+    st.apply_state.hash(&mut h);
+    st.apply_error.hash(&mut h);
+    st.topology_loaded.hash(&mut h);
+    st.last_error.hash(&mut h);
+    st.active_paths.len().hash(&mut h);
+    for p in &st.active_paths {
+        p.group.hash(&mut h);
+        p.target.hash(&mut h);
+        p.exit_node_id.hash(&mut h);
+        p.healthy.hash(&mut h);
+    }
+    if let Some(groups) = st.groups.as_array() {
+        groups.len().hash(&mut h);
+        for g in groups {
+            g.get("name").and_then(|v| v.as_str()).hash(&mut h);
+            g.get("selected").and_then(|v| v.as_str()).hash(&mut h);
+            if let Some(members) = g.get("members").and_then(|v| v.as_array()) {
+                members.len().hash(&mut h);
+                for m in members {
+                    m.get("name").and_then(|v| v.as_str()).hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+fn update_semantic_hash(info: &tunnel_core::localapi::UpdateStatusInfo) -> u64 {
+    hash_value(&(
+        &info.stage,
+        info.update_available,
+        &info.latest,
+        info.staged_ready,
+        &info.owner,
+        &info.defer_reason,
+        &info.message,
+    ))
+}
+
+fn keep_busy_semantic_hash(info: &tunnel_core::localapi::KeepBusyInfo) -> u64 {
+    hash_value(&(info.available, info.on, &info.phase, &info.reason))
+}
+
+/// Fast `mtime`-guarded scan of `.pending` consent sentinel filenames (never
+/// reads or parses file bodies). When the sentinel directory is unchanged and
+/// older than 2 s, skips `read_dir` completely except when `force_scan` is set.
+fn scan_consent_pending_hash(
+    dir: &std::path::Path,
+    last_mtime: &mut Option<std::time::SystemTime>,
+    last_hash: u64,
+    force_scan: bool,
+) -> u64 {
+    let Ok(meta) = std::fs::metadata(dir) else {
+        *last_mtime = None;
+        return 0;
+    };
+    let mtime = meta.modified().ok();
+    if !force_scan
+        && mtime.is_some()
+        && mtime == *last_mtime
+        && mtime
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(2))
+    {
+        return last_hash;
+    }
+    *last_mtime = mtime;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten().take(64) {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && s.ends_with(".pending")
+        {
+            names.push(s.to_string());
+        }
+    }
+    if names.is_empty() {
+        return 0;
+    }
+    names.sort();
+    hash_value(&names)
+}
+
+fn config_file_stamp(path: &std::path::Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+impl EventObserverCtx {
+    fn sample_status_fast(&self, last_gpu_seq: &mut u64) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.connected.load(Ordering::Relaxed).hash(&mut h);
+        self.primary_retired.load(Ordering::Relaxed).hash(&mut h);
+        if let Some(orgs) = self.orgs.as_ref()
+            && let Ok(rows) = orgs.lock()
+        {
+            rows.len().hash(&mut h);
+            for row in rows.iter() {
+                row.label.hash(&mut h);
+                row.enabled.hash(&mut h);
+                row.connected.load(Ordering::Relaxed).hash(&mut h);
+                row.overlay_mode.hash(&mut h);
+                row.terminal_error
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false)
+                    .hash(&mut h);
+            }
+        }
+        if let Some(views) = self.org_views.as_ref()
+            && let Ok(rows) = views.lock()
+        {
+            rows.len().hash(&mut h);
+            for (label, rx) in rows.iter() {
+                label.hash(&mut h);
+                overlay_semantic_hash(&rx.borrow()).hash(&mut h);
+            }
+        }
+        if let Some(rc) = self.remote_config.as_ref() {
+            if let Some((name, sync)) = rc.names.snapshot() {
+                name.hash(&mut h);
+                sync.state.hash(&mut h);
+                sync.revision.hash(&mut h);
+            }
+            let fresh = rc.gpu().alerts_after(*last_gpu_seq);
+            if let Some(max_seq) = fresh.iter().map(|a| a.seq).max() {
+                *last_gpu_seq = max_seq;
+            }
+        }
+        last_gpu_seq.hash(&mut h);
+        h.finish()
+    }
+
+    fn sample_sessions_fast(
+        &self,
+        consent_mtime: &mut Option<std::time::SystemTime>,
+        last_consent_hash: &mut u64,
+        force_consent_scan: bool,
+    ) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let own = self
+            .rc_sessions
+            .as_ref()
+            .map(|r| r.list())
+            .unwrap_or_default();
+        let worker = self
+            .keep_busy_worker
+            .as_ref()
+            .map(|w| w.worker_sessions())
+            .unwrap_or_default();
+        let merged = merge_sessions(own, worker);
+        merged.len().hash(&mut h);
+        for s in &merged {
+            s.session_id.hash(&mut h);
+            s.recording.hash(&mut h);
+            s.reconnecting.hash(&mut h);
+            s.asking.hash(&mut h);
+        }
+        let consent_hash = scan_consent_pending_hash(
+            &self.consent_dir,
+            consent_mtime,
+            *last_consent_hash,
+            force_consent_scan,
+        );
+        *last_consent_hash = consent_hash;
+        consent_hash.hash(&mut h);
+        #[cfg(feature = "recording")]
+        if let Some(rec) = self.recorder.as_ref() {
+            let st = rec.state();
+            st.active.hash(&mut h);
+            st.available.hash(&mut h);
+            st.unavailable_reason.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn sample_attention_and_egress(&self) -> u64 {
+        let attention = self
+            .config_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .and_then(|dir| {
+                meshharbor_node_core::notify::read_attention_at(
+                    &dir.join(meshharbor_node_core::notify::ATTENTION_FILENAME),
+                )
+            })
+            .or_else(meshharbor_node_core::notify::read_any_attention)
+            .map(|i| (i.reason, i.message));
+        let egress = crate::egress_probe::current_status()
+            .map(|e| (e.zone_id, e.zone_source, e.default_route_vpn));
+        hash_value(&(attention, egress))
+    }
+
+    fn capture_sync_baseline(&mut self) -> EventObserverBaseline {
+        let last_overlay_hash = overlay_semantic_hash(&self.overlay_rx.borrow_and_update());
+        let mut keep_busy_rx = crate::keep_busy::subscribe();
+        let last_kb_hash = keep_busy_rx.as_mut().map(|rx| {
+            keep_busy_semantic_hash(&crate::keep_busy::local_info(&rx.borrow_and_update()))
+        });
+        let mut last_gpu_seq: u64 = self
+            .remote_config
+            .as_ref()
+            .and_then(|rc| rc.gpu().alerts_after(0).into_iter().map(|a| a.seq).max())
+            .unwrap_or(0);
+        let last_status_fast = self.sample_status_fast(&mut last_gpu_seq);
+        let mut consent_mtime: Option<std::time::SystemTime> = None;
+        let mut last_consent_hash: u64 = 0;
+        let last_sessions_fast =
+            self.sample_sessions_fast(&mut consent_mtime, &mut last_consent_hash, true);
+        let last_attention_hash = self.sample_attention_and_egress();
+        let last_update_hash = update_semantic_hash(&crate::updater::update_status_snapshot());
+        let last_config_stamp = self.config_path.as_deref().and_then(config_file_stamp);
+        EventObserverBaseline {
+            last_overlay_hash,
+            keep_busy_rx,
+            last_kb_hash,
+            last_gpu_seq,
+            last_status_fast,
+            consent_mtime,
+            last_consent_hash,
+            last_sessions_fast,
+            last_attention_hash,
+            last_update_hash,
+            last_config_stamp,
+        }
+    }
+}
+
+struct EventObserverBaseline {
+    last_overlay_hash: u64,
+    keep_busy_rx: Option<watch::Receiver<crate::keep_busy::engine::Snapshot>>,
+    last_kb_hash: Option<u64>,
+    last_gpu_seq: u64,
+    last_status_fast: u64,
+    consent_mtime: Option<std::time::SystemTime>,
+    last_consent_hash: u64,
+    last_sessions_fast: u64,
+    last_attention_hash: u64,
+    last_update_hash: u64,
+    last_config_stamp: Option<(Option<std::time::SystemTime>, u64)>,
+}
+
+async fn run_event_observer(mut ctx: EventObserverCtx, baseline: EventObserverBaseline) {
+    let EventObserverBaseline {
+        mut last_overlay_hash,
+        mut keep_busy_rx,
+        mut last_kb_hash,
+        mut last_gpu_seq,
+        mut last_status_fast,
+        mut consent_mtime,
+        mut last_consent_hash,
+        mut last_sessions_fast,
+        mut last_attention_hash,
+        mut last_update_hash,
+        mut last_config_stamp,
+    } = baseline;
+
+    let mut last_vpn_hash: Option<u64> = match ctx.vpn.as_ref() {
+        Some(vpn) => {
+            let h = Some(vpn_semantic_hash(&vpn.local_status().await));
+            // VPN status requires an async lock, so publish one reconciliation
+            // bump on `vpn_rev` after baseline capture so any VPN transition
+            // in the subscribe->baseline gap is never absorbed (P1-3-01).
+            if let Some(tx) = ctx.revisions_tx.upgrade()
+                && tx.receiver_count() > 0
+            {
+                tx.send_modify(|r| {
+                    r.vpn_rev = r.vpn_rev.wrapping_add(1);
+                });
+            }
+            h
+        }
+        None => None,
+    };
+
+    let mut tick_count: u64 = 0;
+    let mut fast_interval = tokio::time::interval(EVENT_OBSERVER_FAST_TICK);
+    fast_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Do NOT discard the immediate first tick: comparing against the baseline
+    // captured synchronously in `subscribe_events()` immediately surfaces any
+    // transition that occurred between subscribe and observer startup (with
+    // zero spurious bumps when nothing changed).
+
+    loop {
+        let Some(tx) = ctx.revisions_tx.upgrade() else {
+            break;
+        };
+        if tx.receiver_count() == 0 {
+            let mut running = ctx
+                .observer_running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tx.receiver_count() == 0 {
+                *running = false;
+                return;
+            }
+        }
+        drop(tx);
+
+        let wait_kb = async {
+            if let Some(rx) = keep_busy_rx.as_mut() {
+                rx.changed().await
+            } else {
+                std::future::pending().await
+            }
+        };
+        let wait_shutdown = async {
+            if let Some(rx) = ctx.shutdown_rx.as_mut() {
+                let _ = rx.changed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        enum Wake {
+            Stop,
+            Overlay,
+            KeepBusy(bool),
+            Tick,
+        }
+
+        let wake = tokio::select! {
+            biased;
+            _ = ctx.stop_rx.changed() => Wake::Stop,
+            _ = wait_shutdown => Wake::Stop,
+            res = ctx.overlay_rx.changed() => {
+                if res.is_err() {
+                    Wake::Stop
+                } else {
+                    Wake::Overlay
+                }
+            }
+            res = wait_kb => Wake::KeepBusy(res.is_ok()),
+            _ = fast_interval.tick() => Wake::Tick,
+        };
+
+        let Some(tx) = ctx.revisions_tx.upgrade() else {
+            break;
+        };
+        match wake {
+            Wake::Stop => break,
+            Wake::Overlay => {
+                let next_hash = overlay_semantic_hash(&ctx.overlay_rx.borrow_and_update());
+                if next_hash != last_overlay_hash {
+                    last_overlay_hash = next_hash;
+                    tx.send_modify(|r| r.status_rev = r.status_rev.wrapping_add(1));
+                }
+            }
+            Wake::KeepBusy(ok) => {
+                if !ok {
+                    keep_busy_rx = None;
+                } else if let Some(rx) = keep_busy_rx.as_mut() {
+                    let next = Some(keep_busy_semantic_hash(&crate::keep_busy::local_info(
+                        &rx.borrow_and_update(),
+                    )));
+                    if next != last_kb_hash {
+                        last_kb_hash = next;
+                        tx.send_modify(|r| r.sessions_rev = r.sessions_rev.wrapping_add(1));
+                    }
+                }
+            }
+            Wake::Tick => {
+                if tx.receiver_count() == 0 {
+                    let mut running = ctx
+                        .observer_running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if tx.receiver_count() == 0 {
+                        *running = false;
+                        return;
+                    }
+                }
+                tick_count = tick_count.wrapping_add(1);
+                let is_slow = tick_count % EVENT_OBSERVER_SLOW_DIVISOR == 0;
+
+                let mut bump_status = false;
+                let mut bump_sessions = false;
+                let mut bump_vpn = false;
+                let mut bump_config = false;
+                let mut bump_update = false;
+
+                let status_fast = ctx.sample_status_fast(&mut last_gpu_seq);
+                if status_fast != last_status_fast {
+                    last_status_fast = status_fast;
+                    bump_status = true;
+                }
+
+                let sessions_fast =
+                    ctx.sample_sessions_fast(&mut consent_mtime, &mut last_consent_hash, is_slow);
+                if sessions_fast != last_sessions_fast {
+                    last_sessions_fast = sessions_fast;
+                    bump_sessions = true;
+                }
+
+                if is_slow {
+                    if keep_busy_rx.is_none()
+                        && let Some(mut rx) = crate::keep_busy::subscribe()
+                    {
+                        let next = Some(keep_busy_semantic_hash(&crate::keep_busy::local_info(
+                            &rx.borrow_and_update(),
+                        )));
+                        if last_kb_hash.is_some() && next != last_kb_hash {
+                            bump_sessions = true;
+                        }
+                        last_kb_hash = next;
+                        keep_busy_rx = Some(rx);
+                    }
+
+                    let attn_hash = ctx.sample_attention_and_egress();
+                    if attn_hash != last_attention_hash {
+                        last_attention_hash = attn_hash;
+                        bump_status = true;
+                    }
+
+                    if let Some(vpn) = ctx.vpn.as_ref() {
+                        let vpn_hash = Some(vpn_semantic_hash(&vpn.local_status().await));
+                        if vpn_hash != last_vpn_hash {
+                            last_vpn_hash = vpn_hash;
+                            bump_vpn = true;
+                        }
+                    }
+
+                    let upd_hash = update_semantic_hash(&crate::updater::update_status_snapshot());
+                    if upd_hash != last_update_hash {
+                        last_update_hash = upd_hash;
+                        bump_update = true;
+                    }
+
+                    if let Some(path) = ctx.config_path.as_deref() {
+                        let stamp = config_file_stamp(path);
+                        if stamp != last_config_stamp {
+                            last_config_stamp = stamp;
+                            bump_config = true;
+                        }
+                    }
+                }
+
+                if bump_status || bump_sessions || bump_vpn || bump_config || bump_update {
+                    tx.send_modify(|r| {
+                        if bump_status {
+                            r.status_rev = r.status_rev.wrapping_add(1);
+                        }
+                        if bump_sessions {
+                            r.sessions_rev = r.sessions_rev.wrapping_add(1);
+                        }
+                        if bump_vpn {
+                            r.vpn_rev = r.vpn_rev.wrapping_add(1);
+                        }
+                        if bump_config {
+                            r.config_rev = r.config_rev.wrapping_add(1);
+                        }
+                        if bump_update {
+                            r.update_rev = r.update_rev.wrapping_add(1);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let mut running = ctx
+        .observer_running
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *running = false;
 }
 
 /// Overlay [`ConnectionType::Tunnel`] onto every peer whose WG carrier is down
@@ -4781,25 +5674,41 @@ pub(crate) fn rtt_prober_targets(
 }
 
 /// Spawn the RTT prober (P3b-3): every [`RTT_PROBE_INTERVAL`], ICMP-ping each
-/// carrier-reachable peer (via the userspace netstack or [`OsPinger`]) and cache
+/// carrier-reachable peer **in-process** (userspace netstack only) and cache
 /// the round-trip so `peers()` can surface `rtt_ms`.
 ///
-/// Probes **only** `Direct`/`Relay` peers — a `Blocked`/`Offline` peer has no
-/// working carrier, so a ping just burns the full timeout. Uses bounded
-/// concurrency (4 on Windows to limit `ping.exe` creation bursts, 8 on Unix)
-/// so larger meshes refresh well inside [`RTT_PROBE_INTERVAL`]. Exits cleanly
-/// on `shutdown` or sender drop.
+/// Refuses non-in-process pingers ([`OsPinger`]) and wraps every probe task in
+/// [`IN_BACKGROUND_RTT_PROBE`] so background probing never spawns `/bin/ping`
+/// or `ping.exe` (including through `NsPinger`'s OS-TUN fallback). Parks on
+/// `overlay.changed()` when there are no carrier-reachable peers so idle nodes
+/// incur zero periodic timer wakeups. Exits cleanly on `shutdown` or sender drop.
 pub fn spawn_rtt_prober(
     pinger: Arc<dyn NetstackPinger>,
-    overlay: watch::Receiver<OverlayView>,
+    mut overlay: watch::Receiver<OverlayView>,
     cache: RttCache,
     mut shutdown: watch::Receiver<bool>,
     on_sample: Option<RttSampleHook>,
 ) {
+    if !pinger.is_in_process() {
+        tracing::debug!("rtt prober: skipping background task for non-in-process OS pinger");
+        return;
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RTT_PROBE_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if rtt_prober_targets(&overlay.borrow(), on_demand_rtt_prober_suppressed()).is_empty() {
+                tokio::select! {
+                    biased;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() { return; }
+                    }
+                    res = overlay.changed() => {
+                        if res.is_err() { return; }
+                        continue;
+                    }
+                }
+            }
             tokio::select! {
                 biased;
                 res = shutdown.changed() => {
@@ -4810,6 +5719,9 @@ pub fn spawn_rtt_prober(
             // Snapshot the peers to probe, then release the watch borrow before
             // any await (the borrow is not held across the ping).
             let targets = rtt_prober_targets(&overlay.borrow(), on_demand_rtt_prober_suppressed());
+            if targets.is_empty() {
+                continue;
+            }
             let mut join_set = tokio::task::JoinSet::new();
             let mut iter = targets.into_iter();
             #[cfg(windows)]
@@ -4821,7 +5733,7 @@ pub fn spawn_rtt_prober(
                     let pinger = pinger.clone();
                     let cache = cache.clone();
                     let on_sample = on_sample.clone();
-                    js.spawn(async move {
+                    js.spawn(IN_BACKGROUND_RTT_PROBE.scope(true, async move {
                         if let Ok(rtt) = pinger.ping(ip, RTT_PROBE_TIMEOUT).await {
                             let ms = rtt.as_millis().min(u32::MAX as u128) as u32;
                             if let Ok(mut c) = cache.lock() {
@@ -4834,7 +5746,7 @@ pub fn spawn_rtt_prober(
                                 hook(&node_id, ms);
                             }
                         }
-                    });
+                    }));
                 };
             for _ in 0..MAX_CONCURRENT_PROBES {
                 if let Some(t) = iter.next() {
@@ -12564,8 +13476,8 @@ mod tests {
         let rc_reg = crate::rc_sessions::RcSessionRegistry::new();
         let (primary_kill_tx, mut primary_kill_rx) = tokio::sync::mpsc::channel(4);
         let (sec_kill_tx, mut sec_kill_rx) = tokio::sync::mpsc::channel(4);
-        let primary_sid = bson::oid::ObjectId::new();
-        let secondary_sid = bson::oid::ObjectId::new();
+        let primary_sid = meshharbor_id::ObjectId::new();
+        let secondary_sid = meshharbor_id::ObjectId::new();
         rc_reg.insert(
             primary_sid,
             "PrimaryViewer".into(),
@@ -14523,5 +15435,177 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_state_event_stream_pushes_overlay_and_bumps_and_suppresses_noise() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let (overlay_tx, overlay_rx) = watch::channel(OverlayView::default());
+        let state = Arc::new(
+            DaemonState::new(
+                "507f1f77bcf86cd799439011".into(),
+                "devbox".into(),
+                DaemonMode::Service,
+                Some("t1".into()),
+                connected,
+                overlay_rx,
+                consent_broker("event-stream"),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_event_admission(EventAdmission::new(2)),
+        );
+
+        let st_snap = state.status();
+        assert!(st_snap.supports_event_stream);
+        assert_eq!(st_snap.revisions, Some(EventRevisions::default()));
+
+        let (c_io, s_io) = tokio::io::duplex(8192);
+        let st_srv = state.clone();
+        let srv = tokio::spawn(async move {
+            tunnel_core::localapi::serve_connection(s_io, &*st_srv).await
+        });
+
+        let mut stream = tunnel_core::localapi::Client::from_stream(c_io)
+            .into_event_stream()
+            .await
+            .unwrap();
+        let initial = stream.next().await.unwrap().unwrap();
+        assert_eq!(initial, EventRevisions::default());
+
+        // Direct bump helpers push immediately.
+        state.bump_vpn();
+        let after_vpn = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_vpn.vpn_rev, 1);
+        assert_eq!(after_vpn.status_rev, 0);
+
+        // Non-semantic OverlayView noise (e.g. direct_socks rx_pkts) must NOT bump status_rev.
+        overlay_tx.send_modify(|v| {
+            v.direct_socks.push(tunnel_core::localapi::DirectSockStatus {
+                local: "0.0.0.0:12345".into(),
+                rx_pkts: 42,
+                last_rx_age_s: Some(1),
+            });
+        });
+        let noise_res = tokio::time::timeout(Duration::from_millis(120), stream.next()).await;
+        assert!(
+            noise_res.is_err(),
+            "non-semantic direct_socks counter update must not trigger spurious status_rev push"
+        );
+
+        // Semantic OverlayView update (self_ip assigned) MUST bump status_rev immediately.
+        overlay_tx.send_modify(|v| {
+            v.self_ip = Some("100.64.0.9".into());
+        });
+        let after_overlay = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_overlay.status_rev, 1);
+
+        // Clean disconnect releases admission permit immediately.
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.event_admission.active(), 0);
+    }
+
+    #[test]
+    fn vpn_semantic_hash_ignores_traffic_counters_and_rtt_jitter() {
+        let base = LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            bytes_tx: 100,
+            bytes_rx: 200,
+            active_flows_tcp: 2,
+            active_paths: vec![tunnel_core::localapi::LocalVpnActivePath {
+                group: "Auto".into(),
+                target: "HK-1".into(),
+                exit_node_id: "exit-1".into(),
+                rtt_ms: Some(25),
+                healthy: true,
+                ..Default::default()
+            }],
+            groups: serde_json::json!([
+                {
+                    "name": "Auto",
+                    "selected": "HK-1",
+                    "members": [
+                        { "name": "HK-1", "rtt_ms": 25 },
+                        { "name": "SG-1", "rtt_ms": 40 }
+                    ]
+                }
+            ]),
+            ..Default::default()
+        };
+        let mut noisy = base.clone();
+        noisy.bytes_tx = 999_999;
+        noisy.bytes_rx = 888_888;
+        noisy.active_flows_tcp = 15;
+        noisy.active_paths[0].rtt_ms = Some(31);
+        noisy.groups = serde_json::json!([
+            {
+                "name": "Auto",
+                "selected": "HK-1",
+                "members": [
+                    { "name": "HK-1", "rtt_ms": 31 },
+                    { "name": "SG-1", "rtt_ms": 44 }
+                ]
+            }
+        ]);
+        assert_eq!(vpn_semantic_hash(&base), vpn_semantic_hash(&noisy));
+
+        let mut switched = base.clone();
+        switched.active_paths[0].target = "SG-1".into();
+        assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&switched));
+    }
+
+    /// P1-3-01 — A state transition occurring immediately after
+    /// `subscribe_events()` returns (BEFORE `run_event_observer` has even been
+    /// polled once) must NEVER be silently absorbed as the observer's initial
+    /// baseline.
+    #[tokio::test]
+    async fn p1_3_01_event_observer_never_absorbs_transition_after_subscribe() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let (_overlay_tx, overlay_rx) = watch::channel(OverlayView::default());
+        let state = Arc::new(
+            DaemonState::new(
+                "507f1f77bcf86cd799439022".into(),
+                "race-box".into(),
+                DaemonMode::Service,
+                Some("t1".into()),
+                connected.clone(),
+                overlay_rx,
+                consent_broker("event-stream-startup-race"),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_event_admission(EventAdmission::new(2)),
+        );
+
+        let mut sub = state.subscribe_events().expect("subscribe_events");
+        // Immediately flip `connected` BEFORE yielding to the runtime so the
+        // spawned `run_event_observer` task has not executed yet.
+        connected.store(false, Ordering::SeqCst);
+
+        // The observer must detect the flip against its synchronously-captured
+        // pre-return baseline and bump `status_rev` right away.
+        tokio::time::timeout(Duration::from_secs(1), sub.rx.changed())
+            .await
+            .expect("observer must publish status_rev instead of absorbing startup transition")
+            .unwrap();
+        let revs = *sub.rx.borrow();
+        assert_eq!(revs.status_rev, 1);
     }
 }

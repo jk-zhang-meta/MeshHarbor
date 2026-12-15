@@ -416,15 +416,24 @@ mod runtime {
         running: bool,
         listen_addr: Option<String>,
         applied_rev: u64,
+        latest_desired_rev: u64,
         apply_state: String,
         apply_error: Option<String>,
         last_error: Option<String>,
         topology: Option<VpnTopologySnapshot>,
         cached_templates: HashMap<String, VpnTemplatePayload>,
+        /// Expected server SHA-256 digests keyed by normalized template ID (P1-2),
+        /// preserved across topology staging so reconciliation detects updated rules
+        /// under an existing template ID!
+        staged_template_digests: HashMap<String, String>,
         active_template_sha256: Option<String>,
         sys_proxy: sys_proxy::SystemProxyGuard,
         #[cfg(target_os = "linux")]
         openwrt_mix: Option<openwrt_mix::OpenWrtMixController>,
+        /// Tracked independently of `openwrt_mix` so listener stop/replace failure can
+        /// NEVER cause OFF or daemon shutdown to skip firewall teardown (P0-1)!
+        #[cfg(target_os = "linux")]
+        firewall_installed: bool,
     }
 
     #[cfg(feature = "vpn-ingress")]
@@ -503,10 +512,18 @@ mod runtime {
         binder: SharedSocketBinder,
         #[cfg(target_os = "linux")]
         mark_binder: Arc<ConditionalUnixMarkBinder>,
+        #[cfg(target_os = "linux")]
+        openwrt_worker: openwrt_mix::OpenWrtFirewallWorker,
         #[cfg(feature = "overlay-netstack")]
         netstack_dialer: Arc<DaemonOverlayNetstackDialer>,
         #[cfg(feature = "overlay-netstack")]
         netstack_rx: watch::Receiver<Option<tunnel_core::overlay::netstack::NetstackHandle>>,
+        /// Serializes all gateway lifecycle transitions (ON/OFF/reload/topology/shutdown)
+        /// so an older ON revision can NEVER overwrite a newer OFF revision (P1-1) and a
+        /// topology refresh can NEVER supersede a Teardown (P0-2).
+        reconcile_lock: tokio::sync::Mutex<()>,
+        /// Monotonic gateway lifecycle epoch bumped on every transition/teardown.
+        lifecycle_epoch: std::sync::atomic::AtomicU64,
         state: tokio::sync::Mutex<ManagerState>,
         config_persist: Option<(PathBuf, WriteLock)>,
         ws_sink: WsSinkSlot,
@@ -576,24 +593,32 @@ mod runtime {
                 binder,
                 #[cfg(target_os = "linux")]
                 mark_binder,
+                #[cfg(target_os = "linux")]
+                openwrt_worker: openwrt_mix::OpenWrtFirewallWorker::new(),
                 #[cfg(feature = "overlay-netstack")]
                 netstack_dialer,
                 #[cfg(feature = "overlay-netstack")]
                 netstack_rx,
+                reconcile_lock: tokio::sync::Mutex::new(()),
+                lifecycle_epoch: std::sync::atomic::AtomicU64::new(1),
                 state: tokio::sync::Mutex::new(ManagerState {
                     cfg: gw_cfg,
                     running: false,
                     listen_addr: None,
                     applied_rev: 0,
+                    latest_desired_rev: 0,
                     apply_state: "idle".to_string(),
                     apply_error: None,
                     last_error: None,
                     topology: None,
                     cached_templates: HashMap::new(),
+                    staged_template_digests: HashMap::new(),
                     active_template_sha256: None,
                     sys_proxy: sys_proxy::SystemProxyGuard::new(sys_proxy::default_backup_path()),
                     #[cfg(target_os = "linux")]
                     openwrt_mix: None,
+                    #[cfg(target_os = "linux")]
+                    firewall_installed: false,
                 }),
                 config_persist,
                 ws_sink: Arc::new(std::sync::RwLock::new(None)),
@@ -643,6 +668,7 @@ mod runtime {
         /// **Headless server safety guard**: completely inert unless `vpn_enabled == true`
         /// AND an explicit non-`"off"` gateway mode is configured.
         pub async fn bootstrap_from_config(&self) {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
             let should_start = {
                 let st = self.state.lock().await;
                 st.cfg.enabled && st.cfg.gateway_mode != "off"
@@ -650,14 +676,66 @@ mod runtime {
             if !should_start {
                 return;
             }
-            if let Err(e) = self.reconcile_gateway().await {
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            if let Err(e) = self.reconcile_gateway_locked(epoch).await {
                 tracing::warn!(%e, "vpn: bootstrap gateway reconciliation failed");
             }
+        }
+
+        /// Tear down OpenWrt transparent firewall rules via the serialized background worker
+        /// (MUST be called while holding `self.reconcile_lock`, NEVER holding `self.state`
+        /// across blocking shell subprocesses!).
+        ///
+        /// Checks explicit `firewall_installed || openwrt_mix.is_some()` (P0-1), bumps
+        /// `lifecycle_epoch` before submitting `Teardown` (P0-2), and preserves
+        /// `firewall_installed` + listeners until firewall cleanup succeeds (unless `force`).
+        #[cfg(target_os = "linux")]
+        async fn teardown_openwrt_if_active(&self, force: bool) -> Result<()> {
+            let needs_teardown = {
+                let st = self.state.lock().await;
+                st.firewall_installed || st.openwrt_mix.is_some()
+            };
+            if !needs_teardown {
+                self.mark_binder.set_require_mark(false);
+                return Ok(());
+            }
+            let teardown_epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            let fw_res = self
+                .openwrt_worker
+                .apply_and_wait_for_epoch(teardown_epoch, openwrt_mix::OpenWrtFirewallTarget::Teardown)
+                .await;
+            if let Err(e) = fw_res {
+                if !force {
+                    return Err(e);
+                }
+                tracing::warn!(%e, "openwrt_mix: forced shutdown teardown returned error");
+            } else {
+                self.state.lock().await.firewall_installed = false;
+            }
+            let prev = {
+                let mut st = self.state.lock().await;
+                if force {
+                    st.firewall_installed = false;
+                }
+                st.openwrt_mix.take()
+            };
+            if let Some(ctrl) = prev {
+                ctrl.stop_listeners().await;
+            }
+            self.mark_binder.set_require_mark(false);
+            Ok(())
         }
 
         /// Graceful daemon shutdown: stop proxy, DNS, OpenWrt firewall rules, ingress
         /// servers, and restore any desktop OS system proxy override.
         pub async fn shutdown(&self) {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
             #[cfg(feature = "vpn-ingress")]
             {
                 let mut ing = self.ingress.lock().await;
@@ -666,29 +744,37 @@ mod runtime {
                 }
                 ing.stop_all().await;
             }
-            let mut st = self.state.lock().await;
-            st.sys_proxy.disable();
             #[cfg(target_os = "linux")]
             {
-                if let Some(ctrl) = st.openwrt_mix.take() {
-                    ctrl.stop();
-                }
-                self.mark_binder.set_require_mark(false);
+                let _ = self.teardown_openwrt_if_active(true).await;
+                self.openwrt_worker.stop_worker();
             }
-            st.running = false;
-            st.listen_addr = None;
-            drop(st);
+            {
+                let mut st = self.state.lock().await;
+                st.sys_proxy.disable();
+                st.running = false;
+                st.listen_addr = None;
+            }
             self.engine.stop().await;
         }
 
         /// Handle `ServerMsg::VpnTopology`: convert wire payload to `VpnTopologySnapshot`,
         /// download/refresh the server-hosted template when ETag changed, and compile/hot-apply.
         pub async fn handle_topology(&self, payload: VpnTopologyPayload) -> Result<()> {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            self.handle_topology_inner_locked(payload, true).await
+        }
+
+        async fn handle_topology_inner_locked(
+            &self,
+            payload: VpnTopologyPayload,
+            apply_engine_now: bool,
+        ) -> Result<()> {
             let snapshot =
                 convert_topology_payload(&payload, self.server_host.as_deref());
             self.bridge.update_from_topology(&snapshot);
 
-            let (selections, custom_rules, template_id, preset, mut start_cfg) = {
+            let (selections, custom_rules, template_id, expected_sha, preset, mut start_cfg) = {
                 let mut st = self.state.lock().await;
                 // Adopt server-synced user profile defaults when present.
                 if let Some(ref prof) = payload.profile {
@@ -710,20 +796,70 @@ mod runtime {
                         st.cfg.ipv6_policy = normalize_ipv6_policy(&prof.ipv6_policy);
                     }
                 }
+                // P1-2: Preserve `template_sha256` alongside `template_id` during topology staging
+                // so managed gateways always detect rule updates published under an existing template ID!
+                for meta in &payload.available_templates {
+                    let meta_id = normalize_template_preset(&meta.id);
+                    let meta_sha = meta.sha256.trim();
+                    if meta_id != NONE_TEMPLATE_ID && !meta_sha.is_empty() {
+                        st.staged_template_digests
+                            .insert(meta_id, meta_sha.to_string());
+                    }
+                }
+                if let Some(raw_sha) = payload.template_sha256.as_deref().map(str::trim)
+                    && !raw_sha.is_empty()
+                {
+                    let staged_id = payload
+                        .template_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(normalize_template_preset)
+                        .unwrap_or_else(|| st.cfg.template_preset.clone());
+                    if staged_id != NONE_TEMPLATE_ID {
+                        st.staged_template_digests
+                            .insert(staged_id, raw_sha.to_string());
+                    }
+                }
                 st.topology = Some(snapshot.clone());
                 let sel_map = effective_group_selections(&st.cfg);
                 let tpl_id = st.cfg.template_preset.clone();
+                let exp_sha = st
+                    .staged_template_digests
+                    .get(&tpl_id)
+                    .cloned()
+                    .or_else(|| {
+                        payload
+                            .template_sha256
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    });
                 let preset = parse_template_preset(&tpl_id);
                 let start_cfg = build_vpn_start_config(&st.cfg);
-                (sel_map, st.cfg.custom_rules.clone(), tpl_id, preset, start_cfg)
+                (
+                    sel_map,
+                    st.cfg.custom_rules.clone(),
+                    tpl_id,
+                    exp_sha,
+                    preset,
+                    start_cfg,
+                )
             };
 
+            if !apply_engine_now {
+                tracing::info!(
+                    exits = payload.exits.len(),
+                    entries = payload.entries.len(),
+                    cred_rev = payload.credential_rev,
+                    "vpn: staged topology snapshot (gateway off; skipped engine compile)"
+                );
+                return Ok(());
+            }
+
             let resolved_template = match self
-                .ensure_template_cached(
-                    &template_id,
-                    payload.template_sha256.as_deref(),
-                    false,
-                )
+                .ensure_template_cached(&template_id, expected_sha.as_deref(), false)
                 .await
             {
                 Ok(tpl) => tpl,
@@ -739,11 +875,11 @@ mod runtime {
                 }
             };
 
-            // Update route/adblock/ipv6 base settings before applying topology snapshot.
+            // Single-pass base config + topology apply (ZERO double-apply, ZERO spurious Fake-IP reset!).
             start_cfg.active_group = GROUP_NODE_SELECT.to_string();
-            let _ = self.engine.update_config(start_cfg).await;
             self.engine
-                .apply_topology_with_template(
+                .apply_topology_with_base_config(
+                    start_cfg,
                     snapshot,
                     resolved_template.as_ref(),
                     &selections,
@@ -762,15 +898,28 @@ mod runtime {
                 let _ = self.engine.select_group_member(g, m);
             }
 
-            // Refresh OpenWrt bypass IPs if router_mix is active.
+            // Refresh OpenWrt bypass IPs off the async state mutex via epoch-fenced background worker.
             #[cfg(target_os = "linux")]
             {
-                let mut st = self.state.lock().await;
-                let mix_cfg = build_openwrt_mix_config(&st.cfg, st.topology.as_ref());
-                if let Some(ctrl) = st.openwrt_mix.as_mut() {
-                    if let Err(e) = ctrl.update_firewall(mix_cfg) {
-                        tracing::warn!(%e, "openwrt_mix: failed to refresh bypass IPs after topology push");
+                let cur_epoch = self
+                    .lifecycle_epoch
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let mix_cfg_opt = {
+                    let st = self.state.lock().await;
+                    if st.cfg.enabled
+                        && st.cfg.gateway_mode == "router_mix"
+                        && st.firewall_installed
+                        && st.openwrt_mix.is_some()
+                    {
+                        Some(build_openwrt_mix_config(&st.cfg, st.topology.as_ref()))
+                    } else {
+                        None
                     }
+                };
+                if let Some(mix_cfg) = mix_cfg_opt {
+                    let _ = self
+                        .openwrt_worker
+                        .enqueue_apply_for_epoch(cur_epoch, mix_cfg);
                 }
             }
 
@@ -1399,11 +1548,38 @@ mod runtime {
 
         /// Handle `ServerMsg::VpnGatewayConfig`: validate and apply remote declarative
         /// router/gateway state, persist to `config.toml`, and return `ClientMsg::VpnGatewayStatus`.
+        ///
+        /// Serialized by `reconcile_lock` + monotonic `latest_desired_rev` so an older ON
+        /// revision can NEVER overwrite a newer OFF revision (P1-1).
         pub async fn handle_gateway_config(&self, payload: VpnGatewayConfigPayload) -> ClientMsg {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
             let desired_rev = payload.desired_rev;
 
-            // 1. Apply the entitlement-scoped topology snapshot first.
-            if let Err(e) = self.handle_topology(payload.topology.clone()).await {
+            {
+                let mut st = self.state.lock().await;
+                if desired_rev > 0 && desired_rev < st.latest_desired_rev {
+                    tracing::info!(
+                        desired_rev,
+                        latest_desired_rev = st.latest_desired_rev,
+                        "vpn: ignoring stale VpnGatewayConfig revision"
+                    );
+                    drop(st);
+                    return self.build_server_gateway_status().await;
+                }
+                st.latest_desired_rev = st.latest_desired_rev.max(desired_rev);
+            }
+
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+
+            // 1. Stage topology metadata + expected template digests (skip compiling engine
+            //    here; `reconcile_gateway_locked` handles OFF-first teardown vs single-pass compile!).
+            if let Err(e) = self
+                .handle_topology_inner_locked(payload.topology.clone(), false)
+                .await
+            {
                 let mut st = self.state.lock().await;
                 st.applied_rev = st.applied_rev.max(desired_rev);
                 st.apply_state = "failed".to_string();
@@ -1413,7 +1589,8 @@ mod runtime {
                 return self.build_server_gateway_status().await;
             }
 
-            // 2. Stage desired gateway fields.
+            // 2. Stage desired gateway fields (and bind topology's expected template_sha256
+            //    to `payload.template_preset` as well for P1-2!).
             {
                 let mut st = self.state.lock().await;
                 st.cfg.enabled = payload.enabled;
@@ -1421,6 +1598,14 @@ mod runtime {
                 st.cfg.route_mode = route_mode_wire_to_str(payload.route_mode).to_string();
                 if !payload.template_preset.is_empty() {
                     st.cfg.template_preset = normalize_template_preset(&payload.template_preset);
+                }
+                if let Some(raw_sha) = payload.topology.template_sha256.as_deref().map(str::trim)
+                    && !raw_sha.is_empty()
+                    && st.cfg.template_preset != NONE_TEMPLATE_ID
+                {
+                    let tpl_id = st.cfg.template_preset.clone();
+                    st.staged_template_digests
+                        .insert(tpl_id, raw_sha.to_string());
                 }
                 st.cfg.group_selections = payload.group_selections.clone();
                 st.cfg.custom_rules = payload.custom_rules.clone();
@@ -1433,7 +1618,7 @@ mod runtime {
             }
 
             // 3. Reconcile data-plane proxy / DNS / OpenWrt firewall rules.
-            let reconcile_res = self.reconcile_gateway().await;
+            let reconcile_res = self.reconcile_gateway_locked(epoch).await;
             let cfg_to_persist = {
                 let mut st = self.state.lock().await;
                 st.applied_rev = st.applied_rev.max(desired_rev);
@@ -1611,6 +1796,8 @@ mod runtime {
                 bail!("listen_port must be 1..=65535");
             }
 
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+
             // Optional inline template payload injection (e.g., from Desktop companion HTTP fetch).
             if let Some(ref tpl_val) = req.template_payload_json {
                 let parsed: VpnTemplatePayload = serde_json::from_value(tpl_val.clone())
@@ -1621,6 +1808,8 @@ mod runtime {
                     .map_err(|e| anyhow!("invalid template_payload_json '{id}': {e}"))?;
                 self.save_disk_template_cache(&id, &parsed);
                 let mut st = self.state.lock().await;
+                st.staged_template_digests
+                    .insert(id.clone(), parsed.sha256.clone());
                 st.cached_templates.insert(id, parsed);
             }
 
@@ -1628,7 +1817,7 @@ mod runtime {
             if let Some(ref topo_val) = req.topology_json {
                 let parsed: VpnTopologyPayload = serde_json::from_value(topo_val.clone())
                     .context("invalid topology_json in VpnApply")?;
-                self.handle_topology(parsed).await?;
+                self.handle_topology_inner_locked(parsed, true).await?;
             }
 
             let force_sync = req.force_template_sync.unwrap_or(false);
@@ -1698,19 +1887,29 @@ mod runtime {
 
             if force_sync || preset_changed {
                 let tpl_id = self.state.lock().await.cfg.template_preset.clone();
-                if let Err(e) = self.ensure_template_cached(&tpl_id, None, force_sync).await {
-                    let mut st = self.state.lock().await;
-                    if preset_changed {
-                        st.cfg.template_preset = prev_template_preset;
+                match self.ensure_template_cached(&tpl_id, None, force_sync).await {
+                    Ok(tpl) => {
+                        self.state.lock().await.active_template_sha256 =
+                            tpl.as_ref().map(|t| t.sha256.clone());
                     }
-                    st.apply_state = "failed".to_string();
-                    st.apply_error = Some(e.to_string());
-                    st.last_error = Some(e.to_string());
-                    return Err(e);
+                    Err(e) => {
+                        let mut st = self.state.lock().await;
+                        if preset_changed {
+                            st.cfg.template_preset = prev_template_preset;
+                        }
+                        st.apply_state = "failed".to_string();
+                        st.apply_error = Some(e.to_string());
+                        st.last_error = Some(e.to_string());
+                        return Err(e);
+                    }
                 }
             }
 
-            let res = self.reconcile_gateway().await;
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            let res = self.reconcile_gateway_locked(epoch).await;
             let cfg_to_persist = {
                 let mut st = self.state.lock().await;
                 match &res {
@@ -1866,7 +2065,7 @@ mod runtime {
             }
 
             if self.server_url.is_empty() || self.agent_token.is_empty() {
-                if force_sync || cached.is_none() {
+                if force_sync || cached.is_none() || (expected_sha256.is_some() && !sha_matches) {
                     bail!(
                         "cannot download VPN template '{id}': daemon has no configured server_url or agent_token"
                     );
@@ -1923,22 +2122,60 @@ mod runtime {
 
         // ─────────────────────── Internal Reconciliation ───────────────────────
 
-        async fn reconcile_gateway(&self) -> Result<()> {
-            let (cfg_snap, topo_opt, mut cached_tpl) = {
+        async fn reconcile_gateway_locked(&self, epoch: u64) -> Result<()> {
+            let (cfg_snap, topo_opt, mut cached_tpl, expected_sha) = {
                 let st = self.state.lock().await;
                 let tpl = st
                     .cached_templates
                     .get(&st.cfg.template_preset)
                     .cloned();
-                (st.cfg.clone(), st.topology.clone(), tpl)
+                let exp_sha = st
+                    .staged_template_digests
+                    .get(&st.cfg.template_preset)
+                    .cloned();
+                (st.cfg.clone(), st.topology.clone(), tpl, exp_sha)
             };
 
+            // 1. Check OFF / disabled FIRST before downloading templates or compiling VpnEngine!
+            if !cfg_snap.enabled || cfg_snap.gateway_mode == "off" {
+                self.engine.stop_local_proxy().await;
+                self.engine.stop_local_dns().await;
+                #[cfg(target_os = "linux")]
+                {
+                    // Preserve OpenWrt teardown state until firewall cleanup actually succeeds!
+                    self.teardown_openwrt_if_active(false).await?;
+                }
+                self.engine.stop().await;
+                self.engine.purge_idle_state();
+                let mut st = self.state.lock().await;
+                st.sys_proxy.disable();
+                st.running = false;
+                st.listen_addr = None;
+                // Retain disk-only template cache when OFF (freeing in-memory template payloads).
+                if self.template_cache_dir.is_some() {
+                    st.cached_templates.clear();
+                    st.cached_templates.shrink_to_fit();
+                }
+                return Ok(());
+            }
+
+            // P1-2: Validate BOTH memory and disk cached templates against any staged expected
+            // SHA-256 digest before reusing; surface explicit refresh failures when digest changed!
+            let digest_mismatch = expected_sha.as_deref().is_some_and(|want| {
+                cached_tpl
+                    .as_ref()
+                    .is_none_or(|t| !t.sha256.eq_ignore_ascii_case(want))
+            });
             if topo_opt.is_some()
-                && cached_tpl.is_none()
                 && cfg_snap.template_preset != NONE_TEMPLATE_ID
+                && (cached_tpl.is_none() || digest_mismatch)
             {
                 match self
-                    .ensure_template_cached(&cfg_snap.template_preset, None, false)
+                    .ensure_template_cached(
+                        &cfg_snap.template_preset,
+                        expected_sha.as_deref(),
+                        false,
+                    )
                     .await
                 {
                     Ok(tpl) => cached_tpl = tpl,
@@ -1946,24 +2183,25 @@ mod runtime {
                         tracing::warn!(
                             %e,
                             template_id = %cfg_snap.template_preset,
-                            "vpn: cold-cache template download failed during gateway reconciliation"
+                            "vpn: template sync failed during gateway reconciliation"
                         );
                         self.state.lock().await.last_error = Some(e.to_string());
+                        if expected_sha.is_some() {
+                            return Err(e);
+                        }
                     }
                 }
             }
 
-            // 1. Update routing engine rules/mode/template.
+            // 2. Single-pass routing engine update (ZERO double-apply / spurious Fake-IP reset!).
             let mut start_cfg = build_vpn_start_config(&cfg_snap);
-            if topo_opt.is_some() {
-                start_cfg.active_group = GROUP_NODE_SELECT.to_string();
-            }
-            self.engine.update_config(start_cfg).await?;
             let sel_map = effective_group_selections(&cfg_snap);
             if let Some(topo) = topo_opt.clone() {
+                start_cfg.active_group = GROUP_NODE_SELECT.to_string();
                 let preset = parse_template_preset(&cfg_snap.template_preset);
                 self.engine
-                    .apply_topology_with_template(
+                    .apply_topology_with_base_config(
+                        start_cfg,
                         topo,
                         cached_tpl.as_ref(),
                         &sel_map,
@@ -1973,31 +2211,15 @@ mod runtime {
                     .await?;
                 self.state.lock().await.active_template_sha256 =
                     cached_tpl.as_ref().map(|t| t.sha256.clone());
+            } else {
+                self.engine.update_config(start_cfg).await?;
             }
             for (g, m) in &sel_map {
                 let _ = self.engine.select_group_member(g, m);
             }
 
-            // 2. If disabled or mode == "off", cleanly tear down proxy, DNS, OpenWrt rules, and sys proxy.
-            if !cfg_snap.enabled || cfg_snap.gateway_mode == "off" {
-                self.engine.stop_local_proxy().await;
-                self.engine.stop_local_dns().await;
-                let mut st = self.state.lock().await;
-                st.sys_proxy.disable();
-                #[cfg(target_os = "linux")]
-                {
-                    if let Some(ctrl) = st.openwrt_mix.take() {
-                        ctrl.stop();
-                    }
-                    self.mark_binder.set_require_mark(false);
-                }
-                st.running = false;
-                st.listen_addr = None;
-                return Ok(());
-            }
-
             // 3. Always start the single-port Mixed HTTP CONNECT + SOCKS5 local proxy
-            //    (used directly in `proxy` mode and alongside `tun` / `router_mix`).
+            //    (reuses unchanged listener so routine reloads don't drop established sessions — P1-4).
             let proxy_cfg = LocalProxyConfig {
                 listen_addr: SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -2012,14 +2234,11 @@ mod runtime {
             match cfg_snap.gateway_mode.as_str() {
                 "proxy" => {
                     self.engine.stop_local_dns().await;
-                    let mut st = self.state.lock().await;
                     #[cfg(target_os = "linux")]
                     {
-                        if let Some(ctrl) = st.openwrt_mix.take() {
-                            ctrl.stop();
-                        }
-                        self.mark_binder.set_require_mark(false);
+                        self.teardown_openwrt_if_active(false).await?;
                     }
+                    let mut st = self.state.lock().await;
                     if cfg_snap.system_proxy {
                         if let Err(e) = st.sys_proxy.enable("127.0.0.1", bound_proxy.port()) {
                             tracing::warn!(%e, "vpn: could not enable OS system proxy; mixed proxy remains active");
@@ -2041,15 +2260,12 @@ mod runtime {
                     if let Err(e) = self.engine.start_local_dns(dns_bind).await {
                         tracing::warn!(%e, "vpn: local DNS failed to bind for tun mode");
                     }
-                    let mut st = self.state.lock().await;
-                    st.sys_proxy.disable();
                     #[cfg(target_os = "linux")]
                     {
-                        if let Some(ctrl) = st.openwrt_mix.take() {
-                            ctrl.stop();
-                        }
-                        self.mark_binder.set_require_mark(false);
+                        self.teardown_openwrt_if_active(false).await?;
                     }
+                    let mut st = self.state.lock().await;
+                    st.sys_proxy.disable();
                     st.running = true;
                     st.listen_addr = Some(bound_proxy.to_string());
                 }
@@ -2063,28 +2279,161 @@ mod runtime {
                         }
                         self.engine.stop_local_dns().await;
                         let mix_cfg = build_openwrt_mix_config(&cfg_snap, topo_opt.as_ref());
-                        let mut st = self.state.lock().await;
-                        st.sys_proxy.disable();
-                        if let Some(prev) = st.openwrt_mix.take() {
-                            prev.stop();
-                        }
-                        // Enable fail-closed SO_MARK BEFORE installing firewall redirect rules!
-                        self.mark_binder.set_require_mark(true);
-                        match openwrt_mix::OpenWrtMixController::start(mix_cfg, &self.engine).await
-                        {
-                            Ok(ctrl) => {
-                                st.openwrt_mix = Some(ctrl);
-                                st.running = true;
-                                st.listen_addr = Some(bound_proxy.to_string());
+
+                        // P1-4: Reuse unchanged healthy listeners so routine reloads do NOT
+                        // drop established LAN sessions!
+                        let (reuse_existing, prev_ctrl_to_stop, had_firewall) = {
+                            let mut st = self.state.lock().await;
+                            st.sys_proxy.disable();
+                            let had_fw = st.firewall_installed;
+                            if st
+                                .openwrt_mix
+                                .as_ref()
+                                .is_some_and(|c| c.matches_listener_ports(&mix_cfg))
+                            {
+                                (true, None, had_fw)
+                            } else {
+                                (false, st.openwrt_mix.take(), had_fw)
                             }
-                            Err(e) => {
-                                self.mark_binder.set_require_mark(false);
-                                return Err(e);
+                        };
+
+                        if reuse_existing {
+                            self.mark_binder.set_require_mark(true);
+                            self.state.lock().await.firewall_installed = true;
+                            match self
+                                .openwrt_worker
+                                .apply_and_wait_for_epoch(
+                                    epoch,
+                                    openwrt_mix::OpenWrtFirewallTarget::Apply(mix_cfg),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let mut st = self.state.lock().await;
+                                    st.firewall_installed = true;
+                                    st.running = true;
+                                    st.listen_addr = Some(bound_proxy.to_string());
+                                }
+                                Err(e) => {
+                                    // Confirm firewall teardown before returning failure so LAN
+                                    // is never left half-redirected (P0-1)!
+                                    let td_epoch = self
+                                        .lifecycle_epoch
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                        .wrapping_add(1);
+                                    if self
+                                        .openwrt_worker
+                                        .apply_and_wait_for_epoch(
+                                            td_epoch,
+                                            openwrt_mix::OpenWrtFirewallTarget::Teardown,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        let prev = {
+                                            let mut st = self.state.lock().await;
+                                            st.firewall_installed = false;
+                                            st.running = false;
+                                            st.openwrt_mix.take()
+                                        };
+                                        if let Some(ctrl) = prev {
+                                            ctrl.stop_listeners().await;
+                                        }
+                                        self.mark_binder.set_require_mark(false);
+                                    }
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            // Await previous listener shutdown BEFORE rebinding so ports are
+                            // deterministically released (P0-1 + P1-3).
+                            if let Some(prev) = prev_ctrl_to_stop {
+                                prev.stop_listeners().await;
+                            }
+                            // Enable fail-closed SO_MARK BEFORE installing firewall redirect rules!
+                            self.mark_binder.set_require_mark(true);
+                            let listeners = match openwrt_mix::OpenWrtMixController::start_listeners(
+                                &mix_cfg,
+                                &self.engine,
+                            )
+                            .await
+                            {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    // P0-1: If firewall rules were previously installed, confirm
+                                    // teardown BEFORE returning so redirects never point at closed
+                                    // sockets! Keep `firewall_installed = true` if teardown fails.
+                                    if had_firewall {
+                                        let td_epoch = self
+                                            .lifecycle_epoch
+                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                            .wrapping_add(1);
+                                        if self
+                                            .openwrt_worker
+                                            .apply_and_wait_for_epoch(
+                                                td_epoch,
+                                                openwrt_mix::OpenWrtFirewallTarget::Teardown,
+                                            )
+                                            .await
+                                            .is_ok()
+                                        {
+                                            let mut st = self.state.lock().await;
+                                            st.firewall_installed = false;
+                                            st.running = false;
+                                            self.mark_binder.set_require_mark(false);
+                                        }
+                                    } else {
+                                        self.mark_binder.set_require_mark(false);
+                                    }
+                                    return Err(e);
+                                }
+                            };
+
+                            // Mark firewall potentially installed BEFORE submitting Apply so any
+                            // partial installation is always cleaned up on subsequent OFF/shutdown.
+                            self.state.lock().await.firewall_installed = true;
+                            match self
+                                .openwrt_worker
+                                .apply_and_wait_for_epoch(
+                                    epoch,
+                                    openwrt_mix::OpenWrtFirewallTarget::Apply(mix_cfg),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let mut st = self.state.lock().await;
+                                    st.openwrt_mix = Some(listeners);
+                                    st.firewall_installed = true;
+                                    st.running = true;
+                                    st.listen_addr = Some(bound_proxy.to_string());
+                                }
+                                Err(e) => {
+                                    // Confirm firewall teardown before stopping listeners (P0-1)!
+                                    let td_epoch = self
+                                        .lifecycle_epoch
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                        .wrapping_add(1);
+                                    if self
+                                        .openwrt_worker
+                                        .apply_and_wait_for_epoch(
+                                            td_epoch,
+                                            openwrt_mix::OpenWrtFirewallTarget::Teardown,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        self.state.lock().await.firewall_installed = false;
+                                    }
+                                    listeners.stop_listeners().await;
+                                    self.mark_binder.set_require_mark(false);
+                                    return Err(e);
+                                }
                             }
                         }
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
+                        let _ = epoch;
                         bail!("router_mix transparent LAN gateway is only supported on Linux / OpenWrt");
                     }
                 }
@@ -3547,8 +3896,17 @@ mod runtime {
             assert_eq!(ipv6_policy_to_core("dual_stack"), Ipv6Policy::Proxy);
             assert_eq!(ipv6_policy_to_core("proxy"), Ipv6Policy::Proxy);
 
+            let free_proxy_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
             let st_no_cn = mgr
                 .local_apply(LocalVpnApplyReq {
+                    enabled: Some(true),
+                    gateway_mode: Some("proxy".into()),
+                    listen_port: Some(free_proxy_port),
+                    system_proxy: Some(false),
                     cn_bypass: Some(false),
                     ipv6_policy: Some("proxy".into()),
                     ..Default::default()

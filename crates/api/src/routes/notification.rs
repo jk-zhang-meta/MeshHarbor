@@ -4,7 +4,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::{DateTimeExt, ObjectId};
 use serde::Serialize;
 
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
@@ -161,6 +161,6 @@ fn to_response(n: meshharbor_db::models::Notification) -> NotificationResponse {
         body: n.body,
         link: n.link,
         is_read: n.is_read,
-        created_at: n.created_at.try_to_rfc3339_string().unwrap_or_default(),
+        created_at: n.created_at.to_rfc3339_utc(),
     }
 }

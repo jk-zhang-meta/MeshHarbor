@@ -15,30 +15,32 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use bson::oid::ObjectId;
 use meshharbor_core::business_authority::{AuthenticatedDevice, connection_zone};
 use meshharbor_core::ice_zones::host_of;
 use meshharbor_core::user_analytics::{GeoIp, canonical_public_ip};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::hub::AgentZoneIcePolicy;
 use meshharbor_mod_fleet::socket::{
-    agent_effective_country, effective_peer_relay_serve_revision, physical_ip_country,
+    agent_effective_country, effective_country_from_sources, effective_peer_relay_serve_revision,
+    physical_ip_country,
 };
 use meshharbor_remote_control::models::{
     Agent, CrossZoneMode, DeviceZoneInputs, DeviceZoneResolution, NetworkZone, NodeRef,
     OverlayNode, ZoneSource, resolve_device_zone, resolve_device_zone_with_source,
 };
+use meshharbor_services::dao::{agent::AgentZoneProjection, base::DaoError};
 use tracing::warn;
 
 use crate::NetworkState;
 
-/// Process-local per-tenant mutex serializing zone policy & backbone endpoint publications.
-pub static ZONE_SNAPSHOT_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<ObjectId, (std::time::Instant, TenantZoneSnapshot)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-/// Drop any cached zone snapshot for `tenant_id`.
-pub fn invalidate_tenant_cache(tenant_id: ObjectId) {
-    ZONE_SNAPSHOT_CACHE.remove(&tenant_id);
+/// Drop any cached zone snapshot, overlay network, and projected agent zone
+/// metadata for `tenant_id` on this server instance.
+pub fn invalidate_tenant_cache(state: &NetworkState, tenant_id: ObjectId) {
+    state.overlay_caches.zone_snapshot.invalidate(&tenant_id);
+    state
+        .core
+        .control_cache
+        .invalidate_tenant_overlay(tenant_id, None);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +85,7 @@ static BACKBONE_RECONCILE_SLOTS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(dashmap::DashMap::new);
 
 fn backbone_now_ms() -> i64 {
-    bson::DateTime::now().timestamp_millis()
+    now_ms_truncated().timestamp_millis()
 }
 
 fn backbone_jitter_unit() -> f64 {
@@ -620,7 +622,7 @@ pub async fn reconcile_relay_backbone_endpoints_if_changed(
         .await
     {
         Ok(Some(updated)) => {
-            invalidate_tenant_cache(tenant_id);
+            invalidate_tenant_cache(state, tenant_id);
             updated.zone_revision
         }
         Ok(None) => return Err(()),
@@ -819,7 +821,7 @@ impl TenantZoneSnapshot {
         zones: Vec<NetworkZone>,
         active_agents: &[Agent],
     ) -> Self {
-        let captured_at_ms = bson::DateTime::now().timestamp_millis();
+        let captured_at_ms = now_ms_truncated().timestamp_millis();
         let mut agents = HashMap::with_capacity(active_agents.len());
         let mut serving_countries: HashMap<ObjectId, Option<String>> = HashMap::new();
         for a in active_agents {
@@ -841,6 +843,52 @@ impl TenantZoneSnapshot {
                 },
             );
         }
+        Self::finish_from_maps(state, revision, zones, agents, serving_countries, captured_at_ms)
+    }
+
+    pub fn from_projections(
+        state: &NetworkState,
+        revision: u64,
+        zones: Vec<NetworkZone>,
+        active_agents: &[AgentZoneProjection],
+    ) -> Self {
+        let captured_at_ms = now_ms_truncated().timestamp_millis();
+        let mut agents = HashMap::with_capacity(active_agents.len());
+        let mut serving_countries: HashMap<ObjectId, Option<String>> = HashMap::new();
+        for a in active_agents {
+            let cc = effective_country_from_sources(
+                &state.fleet,
+                Some(a.id),
+                a.public_ip.as_deref(),
+                &a.peer_relay_static_endpoints,
+            );
+            let phys_cc = physical_ip_country(&state.fleet, a.physical_public_ip.as_deref());
+            if a.peer_relay_serve {
+                serving_countries.insert(a.id, cc.clone());
+            }
+            agents.insert(
+                a.id,
+                AgentZoneFacts {
+                    pinned_zone_id: a.pinned_zone_id.clone(),
+                    country_code: cc,
+                    physical_country: phys_cc,
+                    physical_seen_at_ms: a.physical_seen_at.map(|dt| dt.timestamp_millis()),
+                    default_route_vpn: a.default_route_vpn,
+                    last_clean_zone_id: a.last_clean_zone_id.clone(),
+                },
+            );
+        }
+        Self::finish_from_maps(state, revision, zones, agents, serving_countries, captured_at_ms)
+    }
+
+    fn finish_from_maps(
+        state: &NetworkState,
+        revision: u64,
+        zones: Vec<NetworkZone>,
+        agents: HashMap<ObjectId, AgentZoneFacts>,
+        serving_countries: HashMap<ObjectId, Option<String>>,
+        captured_at_ms: i64,
+    ) -> Self {
         if zones.is_empty() {
             return Self {
                 revision,
@@ -909,13 +957,28 @@ impl TenantZoneSnapshot {
         }
     }
 
-    /// Linearizable double-checked snapshot loader (`net1 -> active_agents -> net2`
+    /// Linearizable double-checked snapshot loader (`net1 -> projected_agents -> net2`
     /// with `net1.zone_revision == net2.zone_revision`, up to 5 attempts).
-    /// Returns `Self::failed()` (`read_failed = true`) on DB I/O errors and
-    /// `Self::superseded()` (`superseded = true`, `read_failed = false`) when
-    /// concurrent `zone_revision` bumps race all 5 attempts.
+    /// Captures cache slot epochs BEFORE loading from DB and publishes via
+    /// epoch-fenced, revision-monotonic `put_if_epoch_and` so a concurrent
+    /// revision `R+1` write/invalidation can never be overwritten by revision `R` (`P1-21`).
     pub async fn load_consistent(state: &NetworkState, tenant_id: ObjectId) -> Self {
         for _ in 0..5 {
+            let net_epoch = state
+                .core
+                .control_cache
+                .overlay_network
+                .capture_epoch(&tenant_id);
+            let agents_epoch = state
+                .core
+                .control_cache
+                .tenant_zone_agents
+                .capture_epoch(&tenant_id);
+            let snap_epoch = state
+                .overlay_caches
+                .zone_snapshot
+                .capture_epoch(&tenant_id);
+
             let net1 = match state.overlay_networks.find_for_tenant(tenant_id).await {
                 Ok(n) => n,
                 Err(e) => {
@@ -926,12 +989,12 @@ impl TenantZoneSnapshot {
             let active_agents = match state
                 .fleet
                 .agents
-                .list_all_active_for_tenant(tenant_id)
+                .list_zone_projections_for_tenant(tenant_id)
                 .await
             {
-                Ok(rows) => rows,
+                Ok(rows) => Arc::new(rows),
                 Err(e) => {
-                    warn!(%tenant_id, %e, "network zones: active agents read failed");
+                    warn!(%tenant_id, %e, "network zones: active agent zone projections read failed");
                     return Self::failed();
                 }
             };
@@ -944,19 +1007,57 @@ impl TenantZoneSnapshot {
             };
             match (net1, net2) {
                 (None, None) => {
-                    let snap = Self::from_parts(state, 0, Vec::new(), &active_agents);
-                    if !crate::hot_cache_ttl(state).is_zero() {
-                        ZONE_SNAPSHOT_CACHE
-                            .insert(tenant_id, (std::time::Instant::now(), snap.clone()));
-                    }
+                    let _ = state
+                        .core
+                        .control_cache
+                        .tenant_zone_agents
+                        .put_if_epoch(tenant_id, agents_epoch, Arc::clone(&active_agents));
+                    let snap = Self::from_projections(state, 0, Vec::new(), &active_agents);
+                    let _ = state.overlay_caches.zone_snapshot.put_if_epoch_and(
+                        tenant_id,
+                        snap_epoch,
+                        Arc::new(snap.clone()),
+                        |cur| cur.revision == 0,
+                    );
                     return snap;
                 }
                 (Some(n1), Some(n2)) if n1.zone_revision == n2.zone_revision => {
-                    let snap = Self::from_parts(state, n1.zone_revision, n1.zones, &active_agents);
-                    if !crate::hot_cache_ttl(state).is_zero() {
-                        ZONE_SNAPSHOT_CACHE
-                            .insert(tenant_id, (std::time::Instant::now(), snap.clone()));
-                    }
+                    let net_arc = Arc::new(n1);
+                    let new_zone_rev = net_arc.zone_revision;
+                    let new_auth_rev = net_arc.auth_revision;
+                    let _ = state
+                        .core
+                        .control_cache
+                        .overlay_network
+                        .put_if_epoch_and(
+                            tenant_id,
+                            net_epoch,
+                            Arc::clone(&net_arc),
+                            |cur| {
+                                new_zone_rev >= cur.zone_revision
+                                    && new_auth_rev >= cur.auth_revision
+                            },
+                        );
+                    let _ = state
+                        .core
+                        .control_cache
+                        .tenant_zone_agents
+                        .put_if_epoch(tenant_id, agents_epoch, Arc::clone(&active_agents));
+                    state
+                        .overlay_caches
+                        .record_tenant_auth_rev(tenant_id, net_arc.auth_revision);
+                    let snap = Self::from_projections(
+                        state,
+                        net_arc.zone_revision,
+                        net_arc.zones.clone(),
+                        &active_agents,
+                    );
+                    let _ = state.overlay_caches.zone_snapshot.put_if_epoch_and(
+                        tenant_id,
+                        snap_epoch,
+                        Arc::new(snap.clone()),
+                        |cur| snap.revision >= cur.revision,
+                    );
                     return snap;
                 }
                 _ => continue,
@@ -966,19 +1067,69 @@ impl TenantZoneSnapshot {
     }
 
     pub async fn load(state: &NetworkState, tenant_id: ObjectId) -> Self {
-        let ttl = crate::hot_cache_ttl(state);
-        if !ttl.is_zero()
-            && let Some(entry) = ZONE_SNAPSHOT_CACHE.get(&tenant_id)
-            && entry.value().0.elapsed() < ttl
+        if let Some(hit) = state.overlay_caches.zone_snapshot.get_cached(&tenant_id) {
+            return (*hit).clone();
+        }
+        let snap_epoch = state
+            .overlay_caches
+            .zone_snapshot
+            .capture_epoch(&tenant_id);
+        let net_opt = match state
+            .core
+            .control_cache
+            .overlay_network
+            .get_or_load(&tenant_id, || async {
+                match state.overlay_networks.find_for_tenant(tenant_id).await {
+                    Ok(Some(net)) => Ok(Arc::new(net)),
+                    Ok(None) => Err(DaoError::NotFound),
+                    Err(e) => Err(e),
+                }
+            })
+            .await
         {
-            return entry.value().1.clone();
-        }
-        let snap = Self::load_consistent(state, tenant_id).await;
-        if snap.superseded {
-            // Read-only callers (`derp_acl`, `business_isolation`, `path_candidate`)
-            // check `read_failed` to fail closed on new admissions and preserve live tables.
-            return Self::failed();
-        }
+            Ok(net) => Some(net),
+            Err(DaoError::NotFound) => None,
+            Err(e) => {
+                warn!(%tenant_id, %e, "network zones: cached overlay_network load failed");
+                return Self::failed();
+            }
+        };
+        let active_agents = match state
+            .core
+            .control_cache
+            .tenant_zone_agents
+            .get_or_load(&tenant_id, || async {
+                state
+                    .fleet
+                    .agents
+                    .list_zone_projections_for_tenant(tenant_id)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(%tenant_id, %e, "network zones: cached tenant_zone_agents load failed");
+                return Self::failed();
+            }
+        };
+        let (revision, zones) = match net_opt {
+            Some(net) => {
+                state
+                    .overlay_caches
+                    .record_tenant_auth_rev(tenant_id, net.auth_revision);
+                (net.zone_revision, net.zones.clone())
+            }
+            None => (0, Vec::new()),
+        };
+        let snap = Self::from_projections(state, revision, zones, &active_agents);
+        let _ = state.overlay_caches.zone_snapshot.put_if_epoch_and(
+            tenant_id,
+            snap_epoch,
+            Arc::new(snap.clone()),
+            |cur| snap.revision >= cur.revision,
+        );
         snap
     }
 
@@ -1018,7 +1169,7 @@ impl TenantZoneSnapshot {
         let now_ms = if self.captured_at_ms > 0 {
             self.captured_at_ms
         } else {
-            bson::DateTime::now().timestamp_millis()
+            now_ms_truncated().timestamp_millis()
         };
         resolve_device_zone_with_source(
             &self.zones,

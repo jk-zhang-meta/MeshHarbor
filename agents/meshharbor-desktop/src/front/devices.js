@@ -275,6 +275,7 @@
   let grid = null;
   let graph = null;
   let networkMap = null;
+  let networkMapGen = 0;
   let searchTimer = null;
 
   /* ── small helpers ──────────────────────────────────────────────── */
@@ -1785,6 +1786,10 @@
     const org = st.org;
     const mine = ++mapFeed.seq;
     const epoch = get ? get('authEpoch') : 0;
+    // P1-9: capture live map instance & generation BEFORE awaiting pagination
+    // so teardown or reconstruction never causes null derefs or stale writes.
+    const targetMap = networkMap;
+    const targetMapGen = networkMapGen;
     mapFeed.inFlight += 1;
     let page = null;
     try {
@@ -1801,13 +1806,70 @@
     } finally {
       mapFeed.inFlight -= 1;
     }
-    if (!isPersonalReady() || (get && get('authEpoch') !== epoch) || org !== st.org || mine < mapFeed.applied) return;
+    if (
+      !isPersonalReady() ||
+      (get && get('authEpoch') !== epoch) ||
+      org !== st.org ||
+      mine < mapFeed.applied ||
+      !networkMap ||
+      networkMap !== targetMap ||
+      networkMapGen !== targetMapGen
+    ) {
+      return;
+    }
     mapFeed.applied = mine;
     if (page && Array.isArray(page.items)) {
       mapFeed.rows = page.items;
       mapFeed.lastAskAt = Date.now();
-      networkMap.setDevices(mapFeed.rows);
+      targetMap.setDevices(mapFeed.rows);
     }
+  }
+
+  function ensureNetworkMap() {
+    if (networkMap) return networkMap;
+    if (!R.NetworkMap || !$('dv-map-stage')) return null;
+    patchReducedMotionMapAnimations();
+    networkMapGen += 1;
+    networkMap = R.NetworkMap.create({
+      stage: $('dv-map-stage'),
+      canvas: $('dv-map-canvas'),
+      fresnel: $('dv-map-fresnel'),
+      fallback: $('dv-map-fallback'),
+      summary: $('dv-map-summary'),
+      unlocated: $('dv-map-unlocated'),
+      foot: $('dv-map-foot'),
+      status: $('dv-map-status'),
+      tooltip: $('dv-map-tooltip'),
+      zoomIn: $('dv-map-zoom-in'),
+      zoomOut: $('dv-map-zoom-out'),
+      reset: $('dv-map-reset'),
+      reducedMotion: prefersReducedMotion(),
+      invoke,
+    });
+    if (networkMap && typeof networkMap.setLang === 'function') {
+      networkMap.setLang(window.MeshHarborI18n ? window.MeshHarborI18n.getLang() : 'en');
+    }
+    if (networkMap && mesh.view && mesh.view.enabled && typeof networkMap.setMesh === 'function') {
+      networkMap.setMesh(mesh.view);
+    }
+    return networkMap;
+  }
+
+  function destroyNetworkMap() {
+    if (!networkMap) return;
+    const inst = networkMap;
+    networkMap = null;
+    networkMapGen += 1;
+    mapFeed.applied = ++mapFeed.seq;
+    if (typeof inst.setActive === 'function') inst.setActive(false);
+    if (typeof inst.destroy === 'function') inst.destroy();
+  }
+
+  function isDocHidden() {
+    return (
+      typeof document !== 'undefined' &&
+      (document.hidden === true || document.visibilityState === 'hidden')
+    );
   }
 
   function syncMapDevices(dv) {
@@ -1897,7 +1959,7 @@
       if (typeof networkMap.setDevices === 'function') networkMap.setDevices([]);
       if (typeof networkMap.setMesh === 'function') networkMap.setMesh(null);
       if (typeof networkMap.resetOrg === 'function') networkMap.resetOrg();
-      networkMap.setActive(false);
+      destroyNetworkMap();
     }
   }
 
@@ -1954,7 +2016,7 @@
       stopConnProbe(false);
       show($('devices-unavailable'));
       hide($('devices-content'));
-      if (networkMap) networkMap.setActive(false);
+      destroyNetworkMap();
       return;
     }
     hide($('devices-unavailable'));
@@ -1965,9 +2027,15 @@
     grid.render(v.rows);
     paintPager(v);
     paintNotes(v);
-    if (networkMap) {
-      networkMap.setActive(currentView() === 'devices' && st.vizMode === 'globe');
-      syncMapDevices(dv);
+    const showGlobe = currentView() === 'devices' && st.vizMode === 'globe' && !isDocHidden();
+    if (showGlobe) {
+      const nm = ensureNetworkMap();
+      if (nm) {
+        nm.setActive(true);
+        syncMapDevices(dv);
+      }
+    } else if (networkMap) {
+      destroyNetworkMap();
     }
   }
 
@@ -2003,12 +2071,18 @@
     if (!isPersonalReady()) return;
     const dv = get('deviceView');
     if (isGlobe) {
-      if (networkMap) {
-        networkMap.setActive(!!(dv && dv.available && currentView() === 'devices'));
-        if (dv && dv.available) syncMapDevices(dv);
+      const shouldShow = !!(dv && dv.available && currentView() === 'devices' && !isDocHidden());
+      if (shouldShow) {
+        const nm = ensureNetworkMap();
+        if (nm) {
+          nm.setActive(true);
+          syncMapDevices(dv);
+        }
+      } else if (networkMap) {
+        destroyNetworkMap();
       }
     } else {
-      if (networkMap) networkMap.setActive(false);
+      destroyNetworkMap();
       if (mesh.view && graph) {
         const drawNow = () => {
           if (st.vizMode !== 'mesh' || !mesh.view) return;
@@ -2406,25 +2480,6 @@
       legend: $('dv-mesh-legend'),
       controls: $('dv-mesh-controls'),
     });
-    if (R.NetworkMap && $('dv-map-stage')) {
-      patchReducedMotionMapAnimations();
-      networkMap = R.NetworkMap.create({
-        stage: $('dv-map-stage'),
-        canvas: $('dv-map-canvas'),
-        fresnel: $('dv-map-fresnel'),
-        fallback: $('dv-map-fallback'),
-        summary: $('dv-map-summary'),
-        unlocated: $('dv-map-unlocated'),
-        foot: $('dv-map-foot'),
-        status: $('dv-map-status'),
-        tooltip: $('dv-map-tooltip'),
-        zoomIn: $('dv-map-zoom-in'),
-        zoomOut: $('dv-map-zoom-out'),
-        reset: $('dv-map-reset'),
-        reducedMotion: prefersReducedMotion(),
-        invoke,
-      });
-    }
     wireControls();
     applyVizMode({ domOnly: true });
     paintColsButton();
@@ -2513,7 +2568,7 @@
         clearTimeout(st.timer);
         clearTimeout(mesh.timer);
         stopConnProbe(false);
-        if (networkMap) networkMap.setActive(false);
+        destroyNetworkMap();
       }
     });
 
@@ -2533,7 +2588,19 @@
         clearTimeout(st.timer);
         clearTimeout(mesh.timer);
         stopConnProbe(false);
+        if (isDocHidden() || currentView() !== 'devices') {
+          destroyNetworkMap();
+        }
         return;
+      }
+      // Back on screen: reconstruct MapLibre if Globe mode is active and replay state.
+      const dv = get('deviceView');
+      if (st.vizMode === 'globe' && dv && dv.available) {
+        const nm = ensureNetworkMap();
+        if (nm) {
+          nm.setActive(true);
+          syncMapDevices(dv);
+        }
       }
       // Back on screen: ask again if the last answer is older than a cycle.
       if (Date.now() - st.lastAskAt >= REFRESH_MS) void refresh({ force: true });

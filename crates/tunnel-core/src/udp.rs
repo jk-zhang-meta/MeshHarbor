@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, bail};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::{ClientMsg, CloseReason};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UdpSocket};

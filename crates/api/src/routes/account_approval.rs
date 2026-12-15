@@ -4,11 +4,12 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{Document, doc, oid::ObjectId};
 use meshharbor_core::{ApiError, Core, extractors::auth::AuthUser};
-use meshharbor_db::models::{AccountApprovalState, User};
-use meshharbor_services::dao::base::PaginationParams;
+use meshharbor_db::models::{AccountApproval, AccountApprovalState, User};
+use meshharbor_id::ObjectId;
+use meshharbor_services::dao::base::{DaoError, PaginationParams, map_pg_err};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
 #[derive(Serialize)]
 pub struct ApprovalStatus {
@@ -86,7 +87,7 @@ impl ApprovalListQuery {
     fn pagination(&self) -> Result<PaginationParams, ApiError> {
         let page = self.page.unwrap_or(1).max(1);
         let per_page = self.per_page.unwrap_or(25).clamp(1, 100);
-        // MongoDB skip is signed. Check before DAO multiplication, including
+        // Offset is signed in PostgreSQL. Check before multiplication, including
         // debug builds, and never wrap a requested page back to earlier users.
         if (page - 1)
             .checked_mul(per_page)
@@ -102,42 +103,25 @@ impl ApprovalListQuery {
     }
 }
 
-fn queue_filter(state: Option<AccountApprovalState>, owner: ObjectId) -> Document {
-    // The bootstrap owner's persisted state may remain pending. It is not a
-    // reviewable row and must not appear as a pending request in the console.
-    let mut filter = doc! { "deleted_at": null, "_id": { "$ne": owner } };
+/// SQL predicate on `account_approval->>'state'` for the central review queue.
+///
+/// The bootstrap owner (`id <> $1`) and soft-deleted rows (`deleted_at IS NULL`)
+/// are always excluded by the outer `WHERE` clause.
+fn queue_state_sql(state: Option<AccountApprovalState>) -> &'static str {
     match state {
         None => {
-            filter.insert(
-                "$or",
-                bson::bson!([
-                    { "account_approval.state": { "$in": ["pending", "legacy_unreviewed"] } },
-                    { "account_approval.state": { "$exists": false } }
-                ]),
-            );
+            "(account_approval->>'state' IS NULL \
+             OR account_approval->>'state' IN ('pending', 'legacy_unreviewed'))"
         }
         Some(AccountApprovalState::LegacyUnreviewed) => {
-            filter.insert(
-                "$or",
-                bson::bson!([
-                    { "account_approval.state": "legacy_unreviewed" },
-                    { "account_approval.state": { "$exists": false } }
-                ]),
-            );
+            "(account_approval->>'state' IS NULL \
+             OR account_approval->>'state' = 'legacy_unreviewed')"
         }
-        Some(state) => {
-            // Exhaustive mapping: a new state cannot silently broaden a query.
-            let value = match state {
-                AccountApprovalState::Pending => "pending",
-                AccountApprovalState::Approved => "approved",
-                AccountApprovalState::Rejected => "rejected",
-                AccountApprovalState::Suspended => "suspended",
-                AccountApprovalState::LegacyUnreviewed => unreachable!(),
-            };
-            filter.insert("account_approval.state", value);
-        }
+        Some(AccountApprovalState::Pending) => "account_approval->>'state' = 'pending'",
+        Some(AccountApprovalState::Approved) => "account_approval->>'state' = 'approved'",
+        Some(AccountApprovalState::Rejected) => "account_approval->>'state' = 'rejected'",
+        Some(AccountApprovalState::Suspended) => "account_approval->>'state' = 'suspended'",
     }
-    filter
 }
 
 #[derive(Serialize)]
@@ -154,19 +138,58 @@ pub async fn list(
 ) -> Result<Json<ApprovalQueue>, ApiError> {
     let owner = require_owner(&core, &auth)?;
     let page = query.pagination()?;
-    let result = core
-        .users
-        .base
-        .find_paginated(
-            queue_filter(query.state, owner),
-            Some(doc! { "created_at": 1 }),
-            &page,
-        )
-        .await?;
+    let state_clause = queue_state_sql(query.state);
+    let offset = ((page.page - 1) * page.per_page) as i64;
+    let limit = page.per_page as i64;
+
+    let count_sql = format!(
+        "SELECT COUNT(*)::BIGINT FROM users WHERE deleted_at IS NULL AND id <> $1 AND {state_clause}"
+    );
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(owner)
+        .fetch_one(core.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+    let list_sql = format!(
+        "SELECT id, username, email, account_approval, is_verified \
+         FROM users \
+         WHERE deleted_at IS NULL AND id <> $1 AND {state_clause} \
+         ORDER BY created_at ASC \
+         LIMIT $2 OFFSET $3"
+    );
+    let rows = sqlx::query(&list_sql)
+        .bind(owner)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(core.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+        let username: String = row.try_get("username").map_err(map_pg_err)?;
+        let email: String = row.try_get("email").map_err(map_pg_err)?;
+        let approval_json: serde_json::Value =
+            row.try_get("account_approval").map_err(map_pg_err)?;
+        let approval: AccountApproval =
+            serde_json::from_value(approval_json).map_err(DaoError::Json)?;
+        let is_verified: bool = row.try_get("is_verified").map_err(map_pg_err)?;
+        items.push(ApprovalStatus {
+            user_id: id.to_hex(),
+            username,
+            email,
+            state: approval.state,
+            revision: approval.revision,
+            email_verified: is_verified,
+        });
+    }
+
     Ok(Json(ApprovalQueue {
-        items: result.items.into_iter().map(Into::into).collect(),
-        total: result.total,
-        page: result.page,
+        items,
+        total: u64::try_from(total).unwrap_or(0),
+        page: page.page,
     }))
 }
 
@@ -212,11 +235,16 @@ pub async fn review(
             "Account missing, deleted, or review revision changed".into(),
         ));
     }
-    meshharbor_core::admission::invalidate_user_admission(id);
+    meshharbor_core::admission::invalidate_user_admission(&core, id);
+    crate::state::publish_cache_invalidation(
+        &core,
+        serde_json::json!({ "kind": "user_revoked", "user_id": id.to_hex() }),
+    )
+    .await;
     // User JWTs are invalidated by the new revision on their next admission check.
     // Existing direct data-plane sessions require explicit network revocation work.
     tracing::info!(reviewer = %owner, user_id = %id, state = ?body.state, "Account admission reviewed");
-    Ok(Json(core.users.base.find_by_id(id).await?.into()))
+    Ok(Json(core.users.find_by_id(id).await?.into()))
 }
 
 #[cfg(test)]
@@ -252,48 +280,35 @@ mod tests {
     }
     #[test]
     fn review_queue_defaults_to_pending_and_legacy_excluding_owner_and_deleted() {
-        let owner = ObjectId::new();
-        let filter = queue_filter(None, owner);
-        assert_eq!(
-            filter
-                .get_document("_id")
-                .unwrap()
-                .get_object_id("$ne")
-                .unwrap(),
-            owner
-        );
-        assert_eq!(filter.get("deleted_at"), Some(&bson::Bson::Null));
-        assert_eq!(filter.get_array("$or").unwrap().len(), 2);
+        let clause = queue_state_sql(None);
+        assert!(clause.contains("IS NULL"));
+        assert!(clause.contains("'pending'"));
+        assert!(clause.contains("'legacy_unreviewed'"));
+        assert!(!clause.contains("'approved'"));
+        assert!(!clause.contains("'rejected'"));
+        assert!(!clause.contains("'suspended'"));
     }
 
     #[test]
     fn explicit_review_tabs_never_include_other_states() {
         for (state, label) in [
-            (AccountApprovalState::Pending, "pending"),
-            (AccountApprovalState::Approved, "approved"),
-            (AccountApprovalState::Rejected, "rejected"),
-            (AccountApprovalState::Suspended, "suspended"),
+            (AccountApprovalState::Pending, "'pending'"),
+            (AccountApprovalState::Approved, "'approved'"),
+            (AccountApprovalState::Rejected, "'rejected'"),
+            (AccountApprovalState::Suspended, "'suspended'"),
         ] {
-            let filter = queue_filter(Some(state), ObjectId::new());
-            assert_eq!(filter.get_str("account_approval.state").unwrap(), label);
-            assert!(!filter.contains_key("$or"));
-            assert_eq!(filter.get("deleted_at"), Some(&bson::Bson::Null));
+            let clause = queue_state_sql(Some(state));
+            assert_eq!(clause, format!("account_approval->>'state' = {label}"));
+            assert!(!clause.contains("IS NULL"));
         }
     }
 
     #[test]
     fn legacy_review_tab_includes_documents_without_approval_state() {
-        let filter = queue_filter(
-            Some(AccountApprovalState::LegacyUnreviewed),
-            ObjectId::new(),
-        );
-        assert_eq!(
-            filter.get_array("$or").unwrap(),
-            &vec![
-                bson::bson!({ "account_approval.state": "legacy_unreviewed" }),
-                bson::bson!({ "account_approval.state": { "$exists": false } }),
-            ]
-        );
+        let clause = queue_state_sql(Some(AccountApprovalState::LegacyUnreviewed));
+        assert!(clause.contains("IS NULL"));
+        assert!(clause.contains("'legacy_unreviewed'"));
+        assert!(!clause.contains("'pending'"));
     }
     #[test]
     fn account_approval_review_rejects_pending_or_legacy_as_decisions() {

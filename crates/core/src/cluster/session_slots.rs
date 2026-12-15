@@ -43,7 +43,7 @@
 //! session id, so a retried claim for the same session renews it rather
 //! than spending a second slot.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use redis::aio::ConnectionManager;
 
 /// How long a lease lives without renewal: three renewal rounds, the same

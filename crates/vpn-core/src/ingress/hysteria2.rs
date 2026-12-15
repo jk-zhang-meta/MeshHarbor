@@ -7,7 +7,6 @@
 //! - Handles `0x401` TCP streams and fragmented QUIC Datagram UDP relay -> Exit egress
 //!   or Entry -> Exit `MHVF1`, terminating active connections immediately on revocation!
 
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -15,21 +14,27 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
-use parking_lot::Mutex as SyncMutex;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Endpoint, EndpointConfig, TransportConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 use crate::flow_proto::{AuthenticatedUser, FlowRevokeWatch, NodeAuthTable};
-use crate::ingress::{IngressRouter, IngressServerHandle, relay_tcp_with_quota};
+use crate::ingress::{
+    INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, INGRESS_MAX_HY2_STREAMS_PER_CONN,
+    INGRESS_MAX_HY2_UDP_SESSIONS_PER_CONN, IngressRouter, IngressServerHandle,
+    relay_tcp_with_quota,
+};
 use crate::outbounds::hysteria2::{
-    HY2_AUTH_SUCCESS_STATUS, HY2_TCP_REQUEST_ID, ProtectedHy2UdpSocket, QuicBiStream,
+    HY2_AUTH_SUCCESS_STATUS, HY2_FRAG_MAX_BYTES, HY2_FRAG_MAX_ENTRIES, HY2_FRAG_TTL,
+    HY2_TCP_REQUEST_ID, Hy2FragReassembler, ProtectedHy2UdpSocket, QuicBiStream,
     SalamanderObfuscator, decode_hy2_udp_datagram, decode_qpack_response_headers,
     encode_hy2_udp_datagrams, encode_quic_varint, qpack_encode_literal, read_quic_varint,
 };
-use crate::types::TargetAddr;
+use crate::types::{AmortizedIdleState, CancelToken, SupervisedUdpFlowTable, TargetAddr};
+
+const HY2_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct Hysteria2ServerConfig {
@@ -81,7 +86,9 @@ impl Hysteria2Server {
         let qsc = QuicServerConfig::try_from(srv_tls).context("build QuicServerConfig")?;
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
-        transport.keep_alive_interval(Some(Duration::from_secs(15)));
+        // Keepalive is client-driven while active_refs > 0; avoid server-initiated
+        // keepalives waking idle/retiring mobile clients.
+        transport.keep_alive_interval(None);
         transport.datagram_receive_buffer_size(Some(512 * 1024));
         transport.datagram_send_buffer_size(512 * 1024);
 
@@ -115,39 +122,66 @@ impl Hysteria2Server {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
+        let cancel = CancelToken::new();
         let default_exit_id = cfg.default_exit_id.clone();
 
         let sf = Arc::clone(&stop_flag);
         let sn = Arc::clone(&stop_notify);
+        let cancel_loop = cancel.clone();
+        let endpoint_close = endpoint.clone();
+        let conn_sem = Arc::new(Semaphore::new(INGRESS_MAX_CONCURRENT_CONNS));
         let task = tokio::spawn(async move {
+            let mut children = tokio::task::JoinSet::new();
             while !sf.load(Ordering::Relaxed) {
+                while children.try_join_next().is_some() {}
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    _ = sn.notified() => break,
+                    _ = children.join_next(), if !children.is_empty() => continue,
+                    res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
                     _ = sn.notified() => break,
                     incoming = endpoint.accept() => {
                         let Some(inc) = incoming else { break };
                         let auth = Arc::clone(&auth_table);
                         let rt = Arc::clone(&router);
                         let exit_id = default_exit_id.clone();
-                        tokio::spawn(async move {
+                        let cancel_conn = cancel_loop.clone();
+                        children.spawn(async move {
+                            let _permit = permit;
                             let peer = inc.remote_address();
-                            match inc.await {
-                                Ok(conn) => {
-                                    if let Err(e) =
-                                        handle_hy2_connection(conn, auth, rt, exit_id).await
-                                    {
+                            tokio::select! {
+                                biased;
+                                _ = cancel_conn.cancelled() => {}
+                                res = tokio::time::timeout(INGRESS_HANDSHAKE_TIMEOUT, inc) => match res {
+                                    Ok(Ok(conn)) => {
+                                        if let Err(e) =
+                                            handle_hy2_connection(conn, auth, rt, exit_id, cancel_conn.clone()).await
+                                        {
+                                            tracing::debug!(
+                                                %peer,
+                                                error = %e,
+                                                "Hysteria2Server connection ended with error"
+                                            );
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
                                         tracing::debug!(
                                             %peer,
                                             error = %e,
-                                            "Hysteria2Server connection ended with error"
+                                            "Hysteria2Server QUIC handshake failed"
                                         );
                                     }
-                                }
-                                Err(e) => {
-                                    tracing::debug!(
-                                        %peer,
-                                        error = %e,
-                                        "Hysteria2Server QUIC handshake failed"
-                                    );
+                                    Err(_) => {
+                                        tracing::debug!(%peer, "Hysteria2Server QUIC handshake timeout");
+                                    }
                                 }
                             }
                         });
@@ -155,12 +189,18 @@ impl Hysteria2Server {
                 }
             }
             endpoint.close(0u32.into(), b"server-stop");
+            children.abort_all();
+            while children.join_next().await.is_some() {}
         });
 
         Ok(IngressServerHandle::new(
             local_addr,
             stop_flag,
             stop_notify,
+            cancel,
+            Some(Box::new(move || {
+                endpoint_close.close(0u32.into(), b"server-stop");
+            })),
             vec![task],
         ))
     }
@@ -184,24 +224,42 @@ async fn handle_hy2_connection(
     auth_table: Arc<NodeAuthTable>,
     router: Arc<IngressRouter>,
     default_exit_id: Option<String>,
+    listener_cancel: CancelToken,
 ) -> Result<()> {
-    // 1. Accept HTTP/3 auth bidirectional stream
-    let (mut auth_send, mut auth_recv) = conn
-        .accept_bi()
-        .await
-        .context("accept Hysteria2 H3 auth stream")?;
-    let frame_type = read_quic_varint(&mut auth_recv).await?;
-    if frame_type != 0x01 {
-        conn.close(0u32.into(), b"invalid-h3");
+    // 1. Accept HTTP/3 auth bidirectional stream within the pre-auth timeout
+    let (mut auth_send, mut auth_recv) = tokio::time::timeout(
+        INGRESS_HANDSHAKE_TIMEOUT,
+        conn.accept_bi(),
+    )
+    .await
+    .map_err(|_| {
+        conn.close(0u32.into(), b"auth-timeout");
+        anyhow!("Hysteria2 H3 auth accept timeout")
+    })?
+    .context("accept Hysteria2 H3 auth stream")?;
+    let hbuf = tokio::time::timeout(INGRESS_HANDSHAKE_TIMEOUT, async {
+        let frame_type = read_quic_varint(&mut auth_recv).await?;
+        if frame_type != 0x01 {
+            conn.close(0u32.into(), b"invalid-h3");
+            return Ok::<Option<Vec<u8>>, anyhow::Error>(None);
+        }
+        let frame_len = read_quic_varint(&mut auth_recv).await? as usize;
+        if frame_len > 16384 {
+            conn.close(0u32.into(), b"oversized-auth");
+            return Ok(None);
+        }
+        let mut hbuf = vec![0u8; frame_len];
+        auth_recv.read_exact(&mut hbuf).await?;
+        Ok(Some(hbuf))
+    })
+    .await
+    .map_err(|_| {
+        conn.close(0u32.into(), b"auth-timeout");
+        anyhow!("Hysteria2 H3 auth read timeout")
+    })??;
+    let Some(hbuf) = hbuf else {
         return Ok(());
-    }
-    let frame_len = read_quic_varint(&mut auth_recv).await? as usize;
-    if frame_len > 16384 {
-        conn.close(0u32.into(), b"oversized-auth");
-        return Ok(());
-    }
-    let mut hbuf = vec![0u8; frame_len];
-    auth_recv.read_exact(&mut hbuf).await?;
+    };
     let (_st, hdrs) = decode_qpack_response_headers(&hbuf)?;
     let auth_token = hdrs.get("hysteria-auth").map(String::as_str).unwrap_or("");
 
@@ -252,22 +310,33 @@ async fn handle_hy2_connection(
     auth_send.write_all(&ok_frame).await?;
     let _ = auth_send.finish();
 
-    // 2. Spawn live revocation watcher that closes the entire QUIC connection on revoke!
+    // 2. Own all per-connection helper & stream tasks in a `JoinSet` so listener stop
+    //    or connection drop immediately aborts every child task and closes QUIC (P1-5).
+    let mut sub_tasks = tokio::task::JoinSet::new();
     let conn_rev = conn.clone();
     let mut revoke_conn = revoke.clone();
-    let rev_task = tokio::spawn(async move {
-        revoke_conn.cancelled().await;
-        conn_rev.close(0u32.into(), b"revoked");
+    let cancel_rev = listener_cancel.clone();
+    sub_tasks.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = cancel_rev.cancelled() => {
+                conn_rev.close(0u32.into(), b"server-stop");
+            }
+            _ = revoke_conn.cancelled() => {
+                conn_rev.close(0u32.into(), b"revoked");
+            }
+        }
     });
 
-    // 3. Spawn QUIC Datagram UDP relay task
+    // 3. Spawn QUIC Datagram UDP relay task (owned by `sub_tasks`)
     let conn_udp = conn.clone();
     let user_udp = user.clone();
     let auth_udp = Arc::clone(&auth_table);
     let rt_udp = Arc::clone(&router);
     let exit_udp = default_exit_id.clone();
     let mut revoke_udp = revoke.clone();
-    let udp_task = tokio::spawn(async move {
+    let cancel_udp = listener_cancel.clone();
+    sub_tasks.spawn(async move {
         run_hy2_udp_loop(
             conn_udp,
             client_ip,
@@ -276,13 +345,27 @@ async fn handle_hy2_connection(
             rt_udp,
             exit_udp,
             &mut revoke_udp,
+            cancel_udp,
         )
         .await;
     });
 
-    // 4. Accept Hysteria2 `0x401` TCP streams
+    // 4. Accept Hysteria2 `0x401` TCP streams (bounded per connection, owned by `sub_tasks`)
+    let stream_sem = Arc::new(Semaphore::new(INGRESS_MAX_HY2_STREAMS_PER_CONN));
     loop {
+        while sub_tasks.try_join_next().is_some() {}
+        let stream_permit = tokio::select! {
+            biased;
+            _ = listener_cancel.cancelled() => break,
+            _ = revoke.cancelled() => break,
+            res = Arc::clone(&stream_sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
         tokio::select! {
+            biased;
+            _ = listener_cancel.cancelled() => break,
             _ = revoke.cancelled() => break,
             bi = conn.accept_bi() => {
                 let Ok((send, recv)) = bi else { break };
@@ -291,23 +374,30 @@ async fn handle_hy2_connection(
                 let rt = Arc::clone(&router);
                 let ex = default_exit_id.clone();
                 let rev = revoke.clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        handle_hy2_tcp_stream(send, recv, client_ip, u, auth_t, rt, ex, rev).await
-                    {
-                        tracing::debug!(
-                            peer = %client_ip,
-                            error = %e,
-                            "Hysteria2Server TCP stream ended with error"
-                        );
+                let cancel_s = listener_cancel.clone();
+                sub_tasks.spawn(async move {
+                    let _stream_permit = stream_permit;
+                    tokio::select! {
+                        biased;
+                        _ = cancel_s.cancelled() => {}
+                        res = handle_hy2_tcp_stream(send, recv, client_ip, u, auth_t, rt, ex, rev) => {
+                            if let Err(e) = res {
+                                tracing::debug!(
+                                    peer = %client_ip,
+                                    error = %e,
+                                    "Hysteria2Server TCP stream ended with error"
+                                );
+                            }
+                        }
                     }
                 });
             }
         }
     }
 
-    rev_task.abort();
-    udp_task.abort();
+    conn.close(0u32.into(), b"conn-closed");
+    sub_tasks.abort_all();
+    while sub_tasks.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -322,24 +412,33 @@ async fn handle_hy2_tcp_stream(
     default_exit_id: Option<String>,
     mut revoke: FlowRevokeWatch,
 ) -> Result<()> {
-    let req_id = read_quic_varint(&mut recv).await?;
-    if req_id != HY2_TCP_REQUEST_ID {
-        return Ok(());
-    }
-    let addr_len = read_quic_varint(&mut recv).await? as usize;
-    if addr_len == 0 || addr_len > 512 {
-        return Ok(());
-    }
-    let mut addr_buf = vec![0u8; addr_len];
-    recv.read_exact(&mut addr_buf).await?;
-    let addr_str = std::str::from_utf8(&addr_buf).map_err(|_| anyhow!("invalid UTF-8 hy2 addr"))?;
-    let target = TargetAddr::parse_host_port(addr_str)?;
+    let target = tokio::time::timeout(INGRESS_HANDSHAKE_TIMEOUT, async {
+        let req_id = read_quic_varint(&mut recv).await?;
+        if req_id != HY2_TCP_REQUEST_ID {
+            return Ok::<Option<TargetAddr>, anyhow::Error>(None);
+        }
+        let addr_len = read_quic_varint(&mut recv).await? as usize;
+        if addr_len == 0 || addr_len > 512 {
+            return Ok(None);
+        }
+        let mut addr_buf = vec![0u8; addr_len];
+        recv.read_exact(&mut addr_buf).await?;
+        let addr_str =
+            std::str::from_utf8(&addr_buf).map_err(|_| anyhow!("invalid UTF-8 hy2 addr"))?;
+        let target = TargetAddr::parse_host_port(addr_str)?;
 
-    let pad_len = read_quic_varint(&mut recv).await? as usize;
-    if pad_len > 0 && pad_len <= 4096 {
-        let mut pad = vec![0u8; pad_len];
-        recv.read_exact(&mut pad).await?;
-    }
+        let pad_len = read_quic_varint(&mut recv).await? as usize;
+        if pad_len > 0 && pad_len <= 4096 {
+            let mut pad = vec![0u8; pad_len];
+            recv.read_exact(&mut pad).await?;
+        }
+        Ok(Some(target))
+    })
+    .await
+    .map_err(|_| anyhow!("Hysteria2 TCP stream header timeout"))??;
+    let Some(target) = target else {
+        return Ok(());
+    };
 
     let (effective_exit, require_direct) = match router.resolve_public_flow_policy(
         &user,
@@ -443,13 +542,6 @@ async fn handle_hy2_tcp_stream(
     Ok(())
 }
 
-struct ServerFragBuf {
-    frag_count: u8,
-    received: u8,
-    addr: TargetAddr,
-    parts: Vec<Option<Vec<u8>>>,
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_hy2_udp_loop(
     conn: Connection,
@@ -459,14 +551,23 @@ async fn run_hy2_udp_loop(
     router: Arc<IngressRouter>,
     default_exit_id: Option<String>,
     revoke: &mut FlowRevokeWatch,
+    listener_cancel: CancelToken,
 ) {
-    let sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<(Vec<u8>, TargetAddr)>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let reassembly: SyncMutex<HashMap<(u32, u16), ServerFragBuf>> = SyncMutex::new(HashMap::new());
+    let udp_sem = Arc::new(Semaphore::new(INGRESS_MAX_HY2_UDP_SESSIONS_PER_CONN));
+    let mut sessions: SupervisedUdpFlowTable<u32, (Vec<u8>, TargetAddr)> =
+        SupervisedUdpFlowTable::new(udp_sem);
+    let mut children = tokio::task::JoinSet::new();
+    let mut reassembly: Hy2FragReassembler<(u32, u16)> =
+        Hy2FragReassembler::new(HY2_FRAG_MAX_ENTRIES, HY2_FRAG_MAX_BYTES, HY2_FRAG_TTL);
 
     loop {
+        while children.try_join_next().is_some() {}
         let raw = tokio::select! {
+            biased;
+            _ = listener_cancel.cancelled() => break,
             _ = revoke.cancelled() => break,
+            _ = sessions.recv_completed() => continue,
+            _ = children.join_next(), if !children.is_empty() => continue,
             d = conn.read_datagram() => match d {
                 Ok(b) => b,
                 Err(_) => break,
@@ -480,187 +581,183 @@ async fn run_hy2_udp_loop(
         let (payload, target) = if frame.frag_count == 1 {
             (frame.data, frame.addr)
         } else {
-            let assembled = {
-                let mut map = reassembly.lock();
-                if map.len() > 128 {
-                    map.clear();
-                }
-                let entry = map
-                    .entry((frame.session_id, frame.packet_id))
-                    .or_insert_with(|| ServerFragBuf {
-                        frag_count: frame.frag_count,
-                        received: 0,
-                        addr: frame.addr.clone(),
-                        parts: vec![None; frame.frag_count as usize],
-                    });
-                let idx = frame.frag_id as usize;
-                if idx < entry.parts.len() && entry.parts[idx].is_none() {
-                    entry.parts[idx] = Some(frame.data);
-                    entry.received += 1;
-                }
-                if entry.received == entry.frag_count {
-                    let done = map.remove(&(frame.session_id, frame.packet_id)).unwrap();
-                    let mut combined = Vec::new();
-                    for p in done.parts.into_iter().flatten() {
-                        combined.extend_from_slice(&p);
-                    }
-                    Some((combined, done.addr))
-                } else {
-                    None
-                }
-            };
-            match assembled {
+            match reassembly.insert(
+                (frame.session_id, frame.packet_id),
+                frame.frag_id,
+                frame.frag_count,
+                frame.addr,
+                frame.data,
+            ) {
                 Some(pair) => pair,
                 None => continue,
             }
         };
 
-        let tx = {
-            let mut map = sessions.lock().await;
-            if let Some(existing) = map.get(&frame.session_id) {
-                if !existing.is_closed() {
-                    Some(existing.clone())
-                } else {
-                    map.remove(&frame.session_id);
-                    spawn_hy2_udp_session(
-                        frame.session_id,
-                        client_ip,
-                        &target,
-                        &conn,
-                        &user,
-                        &auth_table,
-                        &router,
-                        default_exit_id.clone(),
-                        revoke.clone(),
-                        &mut map,
-                    )
-                }
-            } else {
-                spawn_hy2_udp_session(
-                    frame.session_id,
-                    client_ip,
-                    &target,
-                    &conn,
-                    &user,
-                    &auth_table,
-                    &router,
-                    default_exit_id.clone(),
-                    revoke.clone(),
-                    &mut map,
-                )
-            }
-        };
-        if let Some(tx) = tx {
+        if let Some(tx) = sessions.get_live(&frame.session_id) {
             let _ = tx.try_send((payload, target));
+            continue;
         }
-    }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_hy2_udp_session(
-    session_id: u32,
-    client_ip: IpAddr,
-    initial_target: &TargetAddr,
-    conn: &Connection,
-    user: &AuthenticatedUser,
-    auth_table: &Arc<NodeAuthTable>,
-    router: &Arc<IngressRouter>,
-    default_exit_id: Option<String>,
-    mut revoke: FlowRevokeWatch,
-    map: &mut HashMap<u32, mpsc::Sender<(Vec<u8>, TargetAddr)>>,
-) -> Option<mpsc::Sender<(Vec<u8>, TargetAddr)>> {
-    let permit = auth_table
-        .check_and_acquire_flow(&user.user_id, Some(client_ip))
-        .ok()?;
-    let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(32);
-    map.insert(session_id, tx.clone());
-    let conn = conn.clone();
-    let user = user.clone();
-    let router = Arc::clone(router);
-    let init_target = initial_target.clone();
-
-    tokio::spawn(async move {
-        let (effective_exit, require_direct) = match router.resolve_public_flow_policy(
-            &user,
-            default_exit_id.as_deref(),
-            &init_target,
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::debug!(
-                    peer = %client_ip,
-                    user_id = %user.user_id,
-                    target = %init_target.host_port_string(),
-                    error = %e,
-                    "Hysteria2Server UDP session denied by policy"
-                );
-                return;
-            }
+        // Acquire bounded UDP session permit BEFORE allocating channel or spawning!
+        let Some(sem_permit) = sessions.try_acquire_permit() else {
+            tracing::debug!(
+                peer = %client_ip,
+                user_id = %user.user_id,
+                "Hysteria2Server UDP session dropped: per-connection session cap reached"
+            );
+            continue;
         };
-        revoke.narrow_scope(effective_exit, require_direct);
-        if !revoke.is_valid() {
-            return;
-        }
-        let udp = match router
-            .dispatch_udp_checked(
-                &user,
-                default_exit_id.as_deref(),
+
+        let Ok(quota_permit) = auth_table.check_and_acquire_flow(&user.user_id, Some(client_ip))
+        else {
+            drop(sem_permit);
+            continue;
+        };
+
+        let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(32);
+        let _ = tx.try_send((payload, target.clone()));
+        let (_gen, flow_cancel, flow_guard) =
+            sessions.register(frame.session_id, tx, sem_permit);
+
+        let session_id = frame.session_id;
+        let conn_c = conn.clone();
+        let user_c = user.clone();
+        let router_c = Arc::clone(&router);
+        let exit_c = default_exit_id.clone();
+        let mut revoke_c = revoke.clone();
+        let init_target = target;
+
+        let cancel_worker = listener_cancel.clone();
+        children.spawn(async move {
+            let _guard = flow_guard;
+            let permit = quota_permit;
+            let (effective_exit, require_direct) = match router_c.resolve_public_flow_policy(
+                &user_c,
+                exit_c.as_deref(),
                 &init_target,
-                require_direct,
-            )
-            .await
-        {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::debug!(
-                    peer = %client_ip,
-                    user_id = %user.user_id,
-                    target = %init_target.host_port_string(),
-                    error = %e,
-                    "Hysteria2Server UDP dispatch failed"
-                );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %client_ip,
+                        user_id = %user_c.user_id,
+                        target = %init_target.host_port_string(),
+                        error = %e,
+                        "Hysteria2Server UDP session denied by policy"
+                    );
+                    return;
+                }
+            };
+            revoke_c.narrow_scope(effective_exit, require_direct);
+            if !revoke_c.is_valid() {
                 return;
             }
-        };
-        let packet_id = AtomicU16::new(0);
-        let mut rbuf = vec![0u8; 4096];
-        loop {
+            // P1-5 + P1-6 + P1-7: Race listener cancel, flow cancel, and revocation against
+            // the ENTIRE dial + relay lifecycle and bound dial/send timeouts!
             tokio::select! {
-                _ = revoke.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(60)) => break,
-                msg = rx.recv() => {
-                    let Some((data, dst)) = msg else { break };
-                    if !permit.consume_tx(data.len()).await {
-                        break;
-                    }
-                    if udp.send_to(&data, &dst).await.is_err() {
-                        break;
-                    }
-                }
-                res = udp.recv_from(&mut rbuf) => {
-                    match res {
-                        Ok((n, src)) => {
-                            if !permit.consume_rx(n).await {
-                                break;
+                biased;
+                _ = cancel_worker.cancelled() => {}
+                _ = flow_cancel.cancelled() => {}
+                _ = revoke_c.cancelled() => {}
+                _ = async {
+                    let udp = match tokio::time::timeout(
+                        INGRESS_HANDSHAKE_TIMEOUT,
+                        router_c.dispatch_udp_checked(
+                            &user_c,
+                            exit_c.as_deref(),
+                            &init_target,
+                            require_direct,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(u)) => u,
+                        Ok(Err(e)) => {
+                            tracing::debug!(
+                                peer = %client_ip,
+                                user_id = %user_c.user_id,
+                                target = %init_target.host_port_string(),
+                                error = %e,
+                                "Hysteria2Server UDP dispatch failed"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                peer = %client_ip,
+                                user_id = %user_c.user_id,
+                                target = %init_target.host_port_string(),
+                                "Hysteria2Server UDP dispatch timed out"
+                            );
+                            return;
+                        }
+                    };
+                    let packet_id = AtomicU16::new(0);
+                    let mut rbuf = vec![0u8; 4096];
+                    let (mut idle_state, deadline) =
+                        AmortizedIdleState::new(HY2_UDP_IDLE_TIMEOUT);
+                    let idle_sleep = tokio::time::sleep_until(deadline);
+                    tokio::pin!(idle_sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut idle_sleep => {
+                                if idle_state.check_expired(idle_sleep.as_mut()) {
+                                    break;
+                                }
                             }
-                            let pid = packet_id.fetch_add(1, Ordering::Relaxed);
-                            let max_dgram = conn.max_datagram_size().unwrap_or(1200);
-                            if let Ok(dgrams) = encode_hy2_udp_datagrams(session_id, pid, &src, &rbuf[..n], max_dgram) {
-                                for d in dgrams {
-                                    if conn.send_datagram(Bytes::from(d)).is_err() {
-                                        return;
+                            msg = rx.recv() => {
+                                let Some((data, dst)) = msg else { break };
+                                idle_state.record_activity(idle_sleep.as_mut());
+                                if !permit.consume_tx(data.len()).await {
+                                    break;
+                                }
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        INGRESS_HANDSHAKE_TIMEOUT,
+                                        udp.send_to(&data, &dst),
+                                    )
+                                    .await,
+                                    Ok(Ok(_))
+                                ) {
+                                    break;
+                                }
+                            }
+                            res = udp.recv_from(&mut rbuf) => {
+                                match res {
+                                    Ok((n, src)) => {
+                                        idle_state.record_activity(idle_sleep.as_mut());
+                                        if !permit.consume_rx(n).await {
+                                            break;
+                                        }
+                                        let pid = packet_id.fetch_add(1, Ordering::Relaxed);
+                                        let max_dgram = conn_c.max_datagram_size().unwrap_or(1200);
+                                        if let Ok(dgrams) = encode_hy2_udp_datagrams(
+                                            session_id,
+                                            pid,
+                                            &src,
+                                            &rbuf[..n],
+                                            max_dgram,
+                                        ) {
+                                            for d in dgrams {
+                                                if conn_c.send_datagram(Bytes::from(d)).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
                                     }
+                                    Err(_) => break,
                                 }
                             }
                         }
-                        Err(_) => break,
                     }
-                }
+                } => {}
             }
-        }
-    });
+        });
+    }
 
-    Some(tx)
+    sessions.cancel_all();
+    children.abort_all();
+    while children.join_next().await.is_some() {}
 }
 
 #[cfg(test)]

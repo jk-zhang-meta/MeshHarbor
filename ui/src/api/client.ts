@@ -10,10 +10,39 @@ const BASE_URL = appPath('/api')
 
 const AUTH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/oauth/']
 
-interface RequestOptions {
+export interface RequestOptions {
   method?: string
   body?: unknown
   headers?: Record<string, string>
+  signal?: AbortSignal
+}
+
+function abortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('The operation was aborted.', 'AbortError')
+  }
+  const err = new Error('The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e)
+      },
+    )
+  })
 }
 
 class ApiError extends Error {
@@ -205,7 +234,7 @@ async function request<T>(
   retried = false,
   requireLogoutSession = true,
 ): Promise<T> {
-  const { method = 'GET', body, headers = {} } = options
+  const { method = 'GET', body, headers = {}, signal } = options
 
   // No Authorization header. `BASE_URL` is `/api`, so every call here is
   // same-origin and the browser attaches the `access_token` cookie itself —
@@ -223,11 +252,13 @@ async function request<T>(
     fetchHeaders['Content-Type'] = 'application/json'
   }
 
-  const resp = await fetch(`${BASE_URL}${path}`, {
+  const fetchInit: RequestInit = {
     method,
     headers: fetchHeaders,
     body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
-  })
+    ...(signal ? { signal } : {}),
+  }
+  const resp = await fetch(`${BASE_URL}${path}`, fetchInit)
 
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({}))
@@ -320,13 +351,14 @@ async function request<T>(
 
   const contentType = resp.headers.get('content-type') || ''
   if (contentType.includes('application/json')) {
-    return resp.json() as Promise<T>
+    return raceWithSignal(resp.json() as Promise<T>, signal)
   }
-  return resp.blob() as unknown as Promise<T>
+  return raceWithSignal(resp.blob() as unknown as Promise<T>, signal)
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>(path),
+  get: <T>(path: string, options?: Pick<RequestOptions, 'headers' | 'signal'>) =>
+    options ? request<T>(path, options) : request<T>(path),
   post: <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body }),
   put: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PUT', body }),
   patch: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PATCH', body }),

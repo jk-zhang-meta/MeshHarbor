@@ -7,7 +7,7 @@
 //! builds its table before the node is served (`derp_acl::ensure_built`).
 use crate::fixtures::test_app::TestApp;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use meshharbor_remote_control::models::NodeRef;
 use std::time::Duration;

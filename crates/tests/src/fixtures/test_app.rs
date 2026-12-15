@@ -2,11 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 use meshharbor_api::{build_router, state::AppState};
 use meshharbor_config::Settings;
-use meshharbor_db::indexes::ensure_indexes;
-use mongodb::{
-    Client, Database,
-    options::{ClientOptions, ServerAddress},
-};
+use meshharbor_db::Database;
 use std::{
     io::Read as _,
     net::SocketAddr,
@@ -18,15 +14,22 @@ use std::{
 };
 use tokio::{net::TcpListener, task::AbortHandle};
 
-/// Per-`TestApp` loopback TCP gate in front of `mongod`.
+/// Default PostgreSQL 17 connection URL for integration tests when neither
+/// `MESHHARBOR__DATABASE__URL` nor a local config override is supplied.
+const DEFAULT_TEST_PG_URL: &str = "postgres://postgres:postgres@127.0.0.1:5432/meshharbor_test";
+
+/// Built-in default from `Settings::load()` (production-shaped `meshharbor` role).
+const SETTINGS_DEFAULT_PG_URL: &str = "postgres://meshharbor:meshharbor@127.0.0.1:5432/meshharbor";
+
+/// Per-`TestApp` loopback TCP gate in front of PostgreSQL.
 ///
 /// `TestApp::drop` blocks the test thread while the test's Tokio runtime is
-/// paused, so calling async `mongodb::Client::shutdown().await` would deadlock
-/// waiting on topology tasks parked on that runtime. Routing this `TestApp`'s
-/// `Client` through a local gate lets `Drop` synchronously `SHUT_RDWR` every
-/// client socket at the OS level before `dropDatabase` runs — preventing
-/// detached `axum::serve` connection tasks or background loops from writing
-/// milliseconds after `dropDatabase` and resurrecting the dropped database.
+/// paused, so calling async `PgPool::close().await` would deadlock waiting on
+/// tasks parked on that runtime. Routing this `TestApp`'s `Database` pool
+/// through a local gate lets `Drop` synchronously `SHUT_RDWR` every client
+/// socket at the OS level before `DROP SCHEMA ... CASCADE` runs — preventing
+/// detached `axum::serve` connection tasks or background loops from racing with
+/// schema teardown or keeping locks alive.
 struct DbGate {
     accept_abort: AbortHandle,
     conn_aborts: Arc<Mutex<Vec<AbortHandle>>>,
@@ -38,7 +41,7 @@ impl DbGate {
     async fn spawn(upstream_host: String, upstream_port: u16) -> (u16, Self) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("Failed to bind MongoDB gate listener");
+            .expect("Failed to bind PostgreSQL gate listener");
         let port = listener.local_addr().unwrap().port();
         let conn_aborts = Arc::new(Mutex::new(Vec::new()));
         let downstream_sockets = Arc::new(Mutex::new(Vec::new()));
@@ -105,23 +108,29 @@ impl DbGate {
     }
 }
 
-/// RAII lease over one `TestApp`'s MongoDB gate and shared-DB reference count.
-/// Armed BEFORE `ensure_indexes` so a mid-boot panic still drops the partial DB,
-/// and refcounted across `spawn_pair` so pod 1's drop keeps the shared DB alive
-/// for pod 2 while pod 2's drop removes it once zero writers remain.
+/// RAII lease over one `TestApp`'s PostgreSQL gate and shared-schema reference
+/// count. Armed BEFORE `run_migrations` so a mid-boot panic still drops the
+/// partial schema, and refcounted across `spawn_pair` so pod 1's drop keeps the
+/// shared schema alive for pod 2 while pod 2's drop removes it once zero
+/// writers remain.
 struct DbLease {
-    uri: String,
-    name: String,
+    upstream_url: String,
+    schema: String,
     owners: Arc<AtomicUsize>,
     gate: Option<DbGate>,
 }
 
 impl DbLease {
-    fn new(uri: String, name: String, owners: Arc<AtomicUsize>, gate: DbGate) -> Self {
+    fn new(
+        upstream_url: String,
+        schema: String,
+        owners: Arc<AtomicUsize>,
+        gate: DbGate,
+    ) -> Self {
         owners.fetch_add(1, Ordering::Relaxed);
         Self {
-            uri,
-            name,
+            upstream_url,
+            schema,
             owners,
             gate: Some(gate),
         }
@@ -139,12 +148,12 @@ impl DbLease {
             }
             return;
         }
-        let uri = self.uri.clone();
-        let name = self.name.clone();
+        let upstream_url = self.upstream_url.clone();
+        let schema = self.schema.clone();
         let _ = std::thread::spawn(move || {
-            // Wait (bounded) for mongod to observe our TCP FIN and finish any
-            // already-buffered command on this pod's connections before we
-            // issue `dropDatabase` on a fresh connection.
+            // Wait (bounded) for PostgreSQL backends to observe our TCP FIN and
+            // release locks on this pod's connections before we issue
+            // `DROP SCHEMA ... CASCADE` on a fresh connection.
             let drain_deadline = Instant::now() + Duration::from_millis(250);
             let mut buf = [0u8; 64];
             for mut s in upstreams {
@@ -168,6 +177,9 @@ impl DbLease {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
 
+            if meshharbor_db::validate_schema_ident(&schema).is_err() {
+                return;
+            }
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -175,21 +187,36 @@ impl DbLease {
                 return;
             };
             rt.block_on(async {
-                // ⚠️ Bound the wait. If mongod is already gone — which is
-                // exactly the state this teardown exists to prevent — the
-                // driver's 30 s default server selection would be spent once
-                // PER TEST, and ~290 of those turn a diagnosable failure into
-                // a job that hits its wall-clock limit having reported
-                // nothing. Three seconds is generous for a local socket.
-                let Ok(mut opts) = ClientOptions::parse(&uri).await else {
+                // Bound the wait so a down PostgreSQL instance fails teardown
+                // quickly rather than stalling every test on drop.
+                let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(3))
+                    .connect(&upstream_url)
+                    .await
+                else {
                     return;
                 };
-                opts.server_selection_timeout = Some(Duration::from_secs(3));
-                opts.connect_timeout = Some(Duration::from_secs(3));
-                opts.max_pool_size = Some(1);
-                if let Ok(client) = Client::with_options(opts) {
-                    let _ = client.database(&name).drop().await;
-                }
+                // Safety belt alongside `DbGate::sever`: terminate any backend still
+                // holding a lock in this test's isolated schema before dropping it,
+                // and bound the lock wait so teardown can never hang.
+                let _ = sqlx::query(
+                    "SELECT pg_terminate_backend(pid) \
+                     FROM ( \
+                         SELECT DISTINCT l.pid \
+                         FROM pg_locks l \
+                         JOIN pg_class c ON c.oid = l.relation \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = $1 AND l.pid <> pg_backend_pid() \
+                     ) stuck",
+                )
+                .bind(&schema)
+                .execute(&pool)
+                .await;
+                let _ = sqlx::query("SET lock_timeout = '5s'").execute(&pool).await;
+                let drop_sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+                let _ = sqlx::query(&drop_sql).execute(&pool).await;
+                pool.close().await;
             });
         })
         .join();
@@ -202,7 +229,7 @@ impl Drop for DbLease {
     }
 }
 
-/// A running test application with its own MongoDB database.
+/// A running test application with its own isolated PostgreSQL 17 schema.
 pub struct TestApp {
     pub addr: SocketAddr,
     pub base_url: String,
@@ -229,35 +256,6 @@ pub struct TestApp {
 /// Opt-in rather than always-on: the suite is chatty and most runs don't want
 /// it. `with_test_writer` routes through the harness capture, so output shows
 /// up under `--nocapture` and stays attached to the failing test otherwise.
-/// Keep each `TestApp`'s connection pool tiny.
-///
-/// Every test builds its OWN `Client` against its OWN database, and the
-/// driver's default pool is 10 connections — so a full suite run can ask one
-/// mongod for a couple of thousand sockets, each of which is a file
-/// descriptor on the server.
-///
-/// ⚠️ This fixed NOTHING, and the measurement says so. I read `conn1333` in
-/// the crash log as "too many connections" and capped the pool; the next run
-/// failed identically. Sampling mongod during a run (CI run 32767662554)
-/// settled it — connections are FLAT while files explode:
-///
-/// ```text
-///   19:30:34  fds=51    wt_files=14    conns=5   leaked_dbs=0
-///   19:30:50  fds=5192  wt_files=5166  conns=11  leaked_dbs=21
-/// ```
-///
-/// 5 166 files for 21 databases is ~246 WiredTiger files per database (one
-/// per collection AND per index), so `fds ≈ 26 + 246 × databases` and the
-/// 64 000 `nofile` ceiling arrives at ~260 databases — mid-suite. The cause
-/// is the teardown that never ran; see `impl Drop for TestApp`.
-///
-/// The cap stays because it is genuinely free: a test needs ~1 connection at
-/// a time, so 2 is generous. It is not a fix for anything.
-fn cap_pool(opts: &mut ClientOptions) {
-    opts.max_pool_size = Some(2);
-    opts.min_pool_size = Some(0);
-}
-
 fn init_tracing() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -274,35 +272,39 @@ fn init_tracing() {
 }
 
 impl TestApp {
-    /// Spawn a new test server connected to the test MongoDB.
+    /// Spawn a new test server connected to the test PostgreSQL 17 instance.
     ///
-    /// Requires a running MongoDB at localhost:27019.
-    /// Set MESHHARBOR__DATABASE__URL env var to override the connection string.
-    /// Each test gets a unique database name for isolation.
+    /// Defaults to `postgres://postgres:postgres@127.0.0.1:5432/meshharbor_test`.
+    /// Set `MESHHARBOR__DATABASE__URL` env var to override the connection string.
+    /// Each test gets a unique PostgreSQL schema (`mh_test_<uuid>`) for isolation.
     pub async fn spawn() -> Self {
         Self::spawn_with_settings(|_| {}).await
+    }
+
+    pub fn pool(&self) -> &sqlx::PgPool {
+        self.db.pool()
     }
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
 
-    /// Phase A-1 — model TWO pods: two servers over ONE database (and the
-    /// one shared Redis at :6379), each with its own pod-local in-memory
+    /// Phase A-1 — model TWO pods: two servers over ONE PostgreSQL schema (and
+    /// the one shared Redis at :6379), each with its own pod-local in-memory
     /// state (rc-hub, room manager, …). The second app shortens nothing;
     /// pass a `mutator` applied to BOTH apps' settings for e.g. short
     /// liveness deadlines. A closure works too (FR-130's tests hand both pods
     /// the window they run under).
     pub async fn spawn_pair(mutator: impl Fn(&mut Settings) + Clone) -> (Self, Self) {
         init_tracing();
-        let shared_db = format!("meshharbor_test_{}", uuid::Uuid::new_v4().simple());
+        let shared_schema = format!("mh_test_{}", uuid::Uuid::new_v4().simple());
         let owners = Arc::new(AtomicUsize::new(0));
         let run = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
-        let (db1, pod1) = (shared_db.clone(), format!("testpod1-{run}"));
+        let (schema1, pod1) = (shared_schema.clone(), format!("testpod1-{run}"));
         let first = mutator.clone();
         let app1 = Box::pin(Self::spawn_inner(
             move |s| {
-                s.database.name = db1.clone();
+                s.database.schema = Some(schema1.clone());
                 // C-1: distinct stable pod identities per in-process app (env
                 // vars are process-global, so identity must ride Settings).
                 s.app.pod_id = Some(pod1.clone());
@@ -312,10 +314,10 @@ impl TestApp {
             Arc::clone(&owners),
         ))
         .await;
-        let (db2, pod2) = (shared_db, format!("testpod2-{run}"));
+        let (schema2, pod2) = (shared_schema, format!("testpod2-{run}"));
         let app2 = Box::pin(Self::spawn_inner(
             move |s| {
-                s.database.name = db2.clone();
+                s.database.schema = Some(schema2.clone());
                 s.app.pod_id = Some(pod2.clone());
                 mutator(s);
             },
@@ -326,7 +328,7 @@ impl TestApp {
         (app1, app2)
     }
 
-    /// Sever this pod's loopback MongoDB gate while keeping the shared database
+    /// Sever this pod's loopback PostgreSQL gate while keeping the shared schema
     /// lease alive until `Drop`, allowing deterministic storage-failure tests.
     pub fn sever_db(&self) {
         if let Some(gate) = &self.db_lease.gate {
@@ -383,52 +385,69 @@ impl TestApp {
         db_owners: Arc<AtomicUsize>,
     ) -> Self {
         init_tracing();
-        let db_name = format!("meshharbor_test_{}", uuid::Uuid::new_v4().simple());
+        let schema_name = format!("mh_test_{}", uuid::Uuid::new_v4().simple());
 
         let mut settings = Settings::load().unwrap_or_else(|_| {
             // Fallback to minimal settings for tests
             test_settings()
         });
-        // Allow env var override for database URL
+        // Allow env var override for database URL; fall back from Settings::load()'s
+        // prod-shaped default to the local test PostgreSQL URL.
         if let Ok(url) = std::env::var("MESHHARBOR__DATABASE__URL") {
             settings.database.url = url;
+        } else if settings.database.url == SETTINGS_DEFAULT_PG_URL {
+            settings.database.url = DEFAULT_TEST_PG_URL.to_string();
         }
-        settings.database.name = db_name;
+        settings.database.name = meshharbor_db::derive_db_name_from_url(&settings.database.url);
+        settings.database.schema = Some(schema_name);
+        settings.database.max_pool_size = Some(4);
+        settings.database.min_pool_size = Some(1);
 
-        // Apply caller's customizations
+        // Apply caller's customizations (`spawn_pair` overrides `database.schema`
+        // so both pods share one isolated schema).
         mutator(&mut settings);
 
-        let mut client_options = ClientOptions::parse(&settings.database.url)
-            .await
-            .expect("Failed to parse MongoDB URL");
-        cap_pool(&mut client_options);
-        let (upstream_host, upstream_port) = match client_options.hosts.first() {
-            Some(ServerAddress::Tcp { host, port }) => (host.clone(), port.unwrap_or(27017)),
-            other => panic!("TestApp requires a single TCP MongoDB host, got {other:?}"),
-        };
+        let upstream_url = settings.database.url.clone();
+        let mut gated_url =
+            url::Url::parse(&upstream_url).expect("Failed to parse PostgreSQL URL");
+        let upstream_host = gated_url
+            .host_str()
+            .expect("PostgreSQL URL must contain a host")
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        let upstream_port = gated_url.port().unwrap_or(5432);
         let (gate_port, gate) = DbGate::spawn(upstream_host, upstream_port).await;
-        client_options.hosts = vec![ServerAddress::Tcp {
-            host: "127.0.0.1".to_string(),
-            port: Some(gate_port),
-        }];
-        let db_lease = DbLease::new(
-            settings.database.url.clone(),
-            settings.database.name.clone(),
-            db_owners,
-            gate,
-        );
+        gated_url
+            .set_host(Some("127.0.0.1"))
+            .expect("Failed to rewrite PostgreSQL gate host");
+        gated_url
+            .set_port(Some(gate_port))
+            .expect("Failed to rewrite PostgreSQL gate port");
 
-        let mongo_client =
-            Client::with_options(client_options).expect("Failed to create MongoDB client");
-        // Phase A-1: honor a mutator-overridden db name — `spawn_pair`
-        // models two pods by pointing two TestApps at ONE database (+ the
-        // already-shared Redis). Pre-A-1 this line used the local
-        // `db_name`, silently ignoring the override.
-        let db = mongo_client.database(&settings.database.name);
+        let active_schema = settings
+            .database
+            .schema
+            .clone()
+            .expect("TestApp requires settings.database.schema to be set");
+        meshharbor_db::validate_schema_ident(&active_schema)
+            .expect("Invalid TestApp PostgreSQL schema identifier");
+        // Partition logical DB name by active schema so Redis keys/pubsub and
+        // multi-DB authority checks never collide across sibling TestApps.
+        settings.database.name = active_schema.clone();
+        let db_lease = DbLease::new(upstream_url, active_schema, db_owners, gate);
 
-        ensure_indexes(&db, settings.overlay.multi_block_enabled)
+        let mut gated_db_settings = settings.database.clone();
+        gated_db_settings.url = gated_url.to_string();
+        let db = Database::connect(&gated_db_settings)
             .await
-            .expect("Failed to create indexes");
+            .expect("Failed to connect to PostgreSQL");
+
+        db.run_migrations()
+            .await
+            .expect("Failed to run PG migrations");
+        db.ensure_multi_block_index(settings.overlay.multi_block_enabled)
+            .await
+            .expect("Failed to set multi-block index");
 
         // FR-69 P4 — boxed: the server-construction future (every module init,
         // the mediasoup worker pool) is the largest state machine in the crate,
@@ -479,41 +498,23 @@ impl TestApp {
 impl TestApp {
     /// Activate a user by email (bypass email verification for tests).
     pub async fn activate_user(&self, email: &str) {
-        use bson::doc;
-        self.db
-            .collection::<bson::Document>("users")
-            .update_one(
-                doc! { "email": email },
-                doc! { "$set": { "is_verified": true } },
-            )
+        sqlx::query("UPDATE users SET is_verified = TRUE WHERE email = $1")
+            .bind(email)
+            .execute(self.db.pool())
             .await
             .expect("Failed to activate user");
     }
 }
 
 impl Drop for TestApp {
-    /// Drop this test's database — **synchronously**.
+    /// Drop this test's PostgreSQL schema — **synchronously**.
     ///
-    /// This used to be a detached `tokio::spawn`, which **never ran**. Every
-    /// test here is a plain `#[tokio::test]` (all 291 of them), so the body is
-    /// driven by `block_on` on a current-thread runtime; this `Drop` fires as
-    /// that body completes, queues a task, and `block_on` returns on the very
-    /// next step. The runtime is then dropped with the task still queued and
-    /// never polled — so *every* test database survived its test. Same shape
-    /// as #602: a dropped `JoinHandle` detaches, and detached is not "later",
-    /// it is "never" once the runtime goes.
-    ///
-    /// Measured cost of the leak (CI run 32767662554): 29 tests → 29 databases
-    /// → ~246 WiredTiger files each. A full suite crossed mongod's 64 000
-    /// descriptor ceiling around the 260th database, hit `EMFILE`, and aborted
-    /// on fatal assertion 50853 — which surfaced as dozens of unrelated-looking
-    /// tests failing on `Connection refused`.
-    ///
-    /// ⚠️ The new client is **not** redundant with `self.db`, and reusing the
-    /// existing one deadlocks. We block this thread on `join()`, so the test's
-    /// runtime stops driving its IO driver — and `self.db`'s sockets are
-    /// registered with exactly that driver, so their readiness would never be
-    /// delivered. The cleanup must own every part of its own I/O.
+    /// A detached `tokio::spawn` never runs when the current-thread test runtime
+    /// exits, and reusing `self.db` inside `Drop` would deadlock because the
+    /// test thread blocks on `join()` while the runtime's IO driver is parked.
+    /// The cleanup therefore severs the loopback gate and opens its own
+    /// 1-connection pool on a dedicated runtime thread to execute
+    /// `DROP SCHEMA IF EXISTS "<schema>" CASCADE`.
     fn drop(&mut self) {
         self.server_abort.abort();
         self.db_lease.teardown();
@@ -550,9 +551,10 @@ fn test_settings() -> Settings {
             pod_id: None,
         },
         database: meshharbor_config::DatabaseSettings {
-            url: "mongodb://localhost:27019".to_string(),
+            url: DEFAULT_TEST_PG_URL.to_string(),
             name: "meshharbor_test".to_string(),
-            max_pool_size: Some(5),
+            schema: None,
+            max_pool_size: Some(4),
             min_pool_size: Some(1),
         },
         jwt: meshharbor_config::JwtSettings {

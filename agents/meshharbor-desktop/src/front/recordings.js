@@ -136,6 +136,10 @@
     return s;
   }
 
+  function isBootingNow() {
+    return typeof appMode === 'function' && appMode() === 'booting';
+  }
+
   function isSignedInNow() {
     if (typeof appMode === 'function') return appMode() === 'signedIn';
     if (typeof isPersonalSignedIn === 'function') return !!isPersonalSignedIn();
@@ -157,6 +161,7 @@
   let remoteOpSeq = 0;
   let refreshOpSeq = 0;
   let pendingDelete = null; // the name whose Delete was clicked once
+  let pendingRecordingError = null; // P1-3: queued error arriving while appMode === 'booting'
   const rows = new Map(); // name → { tr, cells, del }
 
   function visible() {
@@ -660,18 +665,28 @@
     );
   }
 
+  function notifyConfigChanged(key) {
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('meshharbor:config-changed', { detail: { key } }));
+    }
+  }
+
   function changeFolder() {
     return withBusy('rec-folder-error', null, async () => {
       const current = lastGood && lastGood.listing ? lastGood.listing.dir : null;
       const picked = await invoke('cmd_pick_record_dir', { current });
-      if (picked) await invoke('cmd_config_set', { key: 'record_dir', value: picked });
+      if (picked) {
+        await invoke('cmd_config_set', { key: 'record_dir', value: picked });
+        notifyConfigChanged('record_dir');
+      }
     });
   }
 
   function useDefaultFolder() {
-    return withBusy('rec-folder-error', null, () =>
-      invoke('cmd_config_set', { key: 'record_dir', value: null }),
-    );
+    return withBusy('rec-folder-error', null, async () => {
+      await invoke('cmd_config_set', { key: 'record_dir', value: null });
+      notifyConfigChanged('record_dir');
+    });
   }
 
   async function openRecording(name, reveal) {
@@ -763,16 +778,40 @@
       });
     }
     if (typeof on === 'function') {
-      on('identityReset', resetRecordingsState);
-      on('auth', () => {
+      on('identityReset', () => {
+        pendingRecordingError = null;
+        resetRecordingsState();
+      });
+      const onAuthResolved = () => {
+        if (isBootingNow()) return;
         if (!isSignedInNow()) {
+          pendingRecordingError = null;
           resetRecordingsState();
           return;
         }
         askEngine();
+        if (pendingRecordingError !== null) {
+          const queued = pendingRecordingError;
+          pendingRecordingError = null;
+          showError(queued);
+          return;
+        }
         if (visible()) void refresh({ force: true });
+      };
+      on('auth', onAuthResolved);
+      on('status', () => {
+        if (pendingRecordingError !== null && !isBootingNow()) {
+          onAuthResolved();
+        }
       });
     }
+    document.addEventListener('meshharbor:daemon-events', (ev) => {
+      const detail = ev && ev.detail;
+      if (!detail || (!detail.sessions && !detail.config && !detail.reconnected)) return;
+      if (isSignedInNow() && visible()) {
+        void refresh({ force: true });
+      }
+    });
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'recordings' && isSignedInNow() && visible()) {
         void refresh({ force: true });
@@ -800,6 +839,11 @@
       askEngine();
       if (visible()) void refresh({ force: true });
     }
+    if (window.__meshharbor_pending_recording_error) {
+      const pendingErr = window.__meshharbor_pending_recording_error;
+      window.__meshharbor_pending_recording_error = null;
+      showError(pendingErr);
+    }
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
@@ -808,7 +852,18 @@
   // The tray's Start/Stop reports a refusal here — it has nowhere else to
   // put a sentence (tray.rs `toggle_recording`).
   function showError(message) {
-    if (!isSignedInNow()) return;
+    // P1-3: during cold boot, initial account/mode resolution may still be
+    // pending when cmd_window_ready replays the recording error. Queue it until
+    // mode resolves instead of discarding it!
+    if (isBootingNow()) {
+      pendingRecordingError = String(message || '');
+      return;
+    }
+    if (!isSignedInNow()) {
+      pendingRecordingError = null;
+      return;
+    }
+    pendingRecordingError = null;
     const el = $('rec-error');
     if (el) {
       const raw = String(message || '');

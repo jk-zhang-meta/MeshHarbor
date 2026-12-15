@@ -25,6 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,12 +45,35 @@ const WRITE_DEBOUNCE: Duration = Duration::from_secs(30);
 /// learned endpoints and clock floors still flush periodically.
 const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(120);
 
+static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_writer_id() -> u64 {
+    NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+struct PendingWrite {
+    path: PathBuf,
+    bytes: Arc<[u8]>,
+    writer_id: u64,
+    generation: u64,
+}
+
 struct TenantWriteState {
+    /// Monotonic non-reusable ID assigned when this entry is created.
+    /// Combined with `generation` inside the per-key `io_lock` so a delayed
+    /// `spawn_blocking` write from a deleted writer can NEVER match a newly
+    /// re-created writer that happens to share the same `generation`.
+    writer_id: u64,
     last_authoritative_at_ms: u64,
     last_authoritative_revision: u64,
     monotonic_clock_floor_ms: u64,
     generation: u64,
     first_dirty_at: Option<std::time::Instant>,
+    /// Latest sealed debounced write stored in the registry (NOT inside an
+    /// abortable timer closure) so [`flush_pending`] can drain it cleanly on
+    /// daemon shutdown.
+    pending: Option<PendingWrite>,
     pending_timer: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -64,6 +88,16 @@ struct CacheRegistry {
     /// seeding is skipped while present (also persisted as `.suspended`),
     /// without deleting the cache file on disk.
     suspended: HashSet<String>,
+    /// Number of active `flush_pending()` calls (P1-1-01). While non-zero or
+    /// while `shutting_down` is set, `handle_snapshot` writes synchronously
+    /// instead of spawning new 30 s debounce timers.
+    flushing_depth: usize,
+    /// Terminal daemon-shutdown latch set by [`flush_pending_for_shutdown`] so
+    /// even post-flush offline snapshots write through synchronously (P1-1-01).
+    shutting_down: bool,
+    /// Count of `handle_snapshot` invocations currently between advancing
+    /// `generation` and persisting/recording their sealed bytes.
+    in_flight_snapshots: usize,
 }
 
 fn registry() -> &'static Mutex<CacheRegistry> {
@@ -186,10 +220,11 @@ pub fn delete_cache(config_path: &Path, tenant_id: &str) {
     let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut st) = reg.writers.remove(tenant_id)
-            && let Some(h) = st.pending_timer.take()
-        {
-            h.abort();
+        if let Some(mut st) = reg.writers.remove(tenant_id) {
+            st.pending = None;
+            if let Some(h) = st.pending_timer.take() {
+                h.abort();
+            }
         }
         reg.suspended.remove(tenant_id);
     }
@@ -287,11 +322,13 @@ fn load_verified_at(
                 .writers
                 .entry(org_key.clone())
                 .or_insert_with(|| TenantWriteState {
+                    writer_id: alloc_writer_id(),
                     last_authoritative_at_ms: payload.last_authoritative_at_ms,
                     last_authoritative_revision: payload.last_authoritative_revision,
                     monotonic_clock_floor_ms: payload.monotonic_clock_floor_ms.max(now_ms),
                     generation: 0,
                     first_dirty_at: None,
+                    pending: None,
                     pending_timer: None,
                 });
             entry.last_authoritative_at_ms = payload.last_authoritative_at_ms;
@@ -358,8 +395,25 @@ fn handle_snapshot(
     now_ms: u64,
     debounce: Duration,
 ) {
-    let (payload, urgent_flush, effective_debounce, gen_now, authoritative) = {
+    struct InFlightSnapshotGuard;
+    impl Drop for InFlightSnapshotGuard {
+        fn drop(&mut self) {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.in_flight_snapshots = reg.in_flight_snapshots.saturating_sub(1);
+        }
+    }
+
+    let (
+        payload,
+        urgent_flush,
+        effective_debounce,
+        writer_id,
+        gen_now,
+        authoritative,
+        _in_flight_guard,
+    ) = {
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let force_sync = reg.shutting_down || reg.flushing_depth > 0;
         if snap.authoritative {
             reg.suspended.remove(org_key);
         }
@@ -367,11 +421,13 @@ fn handle_snapshot(
             .writers
             .entry(org_key.to_string())
             .or_insert_with(|| TenantWriteState {
+                writer_id: alloc_writer_id(),
                 last_authoritative_at_ms: 0,
                 last_authoritative_revision: 0,
                 monotonic_clock_floor_ms: now_ms,
                 generation: 0,
                 first_dirty_at: None,
+                pending: None,
                 pending_timer: None,
             });
         if snap.authoritative {
@@ -384,11 +440,13 @@ fn handle_snapshot(
         }
         st.monotonic_clock_floor_ms = st.monotonic_clock_floor_ms.max(now_ms);
         st.generation = st.generation.wrapping_add(1);
+        let writer_id = st.writer_id;
         let gen_now = st.generation;
+        st.pending = None;
         if let Some(prev) = st.pending_timer.take() {
             prev.abort();
         }
-        let effective_debounce = if snap.urgent_flush || debounce.is_zero() {
+        let effective_debounce = if snap.urgent_flush || debounce.is_zero() || force_sync {
             st.first_dirty_at = None;
             Duration::ZERO
         } else {
@@ -412,12 +470,15 @@ fn handle_snapshot(
             monotonic_clock_floor_ms: st.monotonic_clock_floor_ms,
             learned_endpoints: snap.learned_endpoints,
         };
+        reg.in_flight_snapshots += 1;
         (
             payload,
             snap.urgent_flush,
             effective_debounce,
+            writer_id,
             gen_now,
             snap.authoritative,
+            InFlightSnapshotGuard,
         )
     };
 
@@ -448,22 +509,19 @@ fn handle_snapshot(
         }
     };
 
-    if urgent_flush
-        || effective_debounce.is_zero()
-        || tokio::runtime::Handle::try_current().is_err()
-    {
+    let write_sync_now = |bytes: &[u8]| {
         let io_lock = tenant_io_lock(org_key);
         let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let still_current = {
             let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
             reg.writers
                 .get(org_key)
-                .is_some_and(|st| st.generation == gen_now)
+                .is_some_and(|st| st.writer_id == writer_id && st.generation == gen_now)
         };
         if !still_current {
             return;
         }
-        if let Err(e) = write_private_atomic(path, &bytes) {
+        if let Err(e) = write_private_atomic(path, bytes) {
             warn!(org = %org_key, tenant = %tenant_id, path = %path.display(), %e, "overlay cache: synchronous flush failed");
             // Fail closed on authority-reducing writes: never leave a stale
             // broader-permission cache file on disk if we cannot replace it.
@@ -473,9 +531,11 @@ fn handle_snapshot(
         } else {
             let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = reg.writers.get_mut(org_key)
+                && st.writer_id == writer_id
                 && st.generation == gen_now
             {
                 st.first_dirty_at = None;
+                st.pending = None;
             }
             debug!(
                 org = %org_key,
@@ -485,43 +545,182 @@ fn handle_snapshot(
                 "overlay cache: flushed synchronously"
             );
         }
+    };
+
+    if urgent_flush
+        || effective_debounce.is_zero()
+        || tokio::runtime::Handle::try_current().is_err()
+    {
+        write_sync_now(&bytes);
         return;
     }
 
-    let path_owned = path.to_path_buf();
+    // Re-check shutdown/flushing mode under the registry lock BEFORE recording
+    // a deferred write so a `flush_pending()` that started while we were
+    // sealing cannot miss this generation (P1-1-01).
+    let must_write_sync = {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if reg.shutting_down || reg.flushing_depth > 0 {
+            true
+        } else {
+            let pending = PendingWrite {
+                path: path.to_path_buf(),
+                bytes: Arc::from(bytes.clone()),
+                writer_id,
+                generation: gen_now,
+            };
+            match reg.writers.get_mut(org_key) {
+                Some(st) if st.writer_id == writer_id && st.generation == gen_now => {
+                    st.pending = Some(pending);
+                    false
+                }
+                _ => return,
+            }
+        }
+    };
+    if must_write_sync {
+        write_sync_now(&bytes);
+        return;
+    }
+
     let org_owned = org_key.to_string();
     let timer = tokio::spawn(async move {
         tokio::time::sleep(effective_debounce).await;
-        let io_lock = tenant_io_lock(&org_owned);
-        let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let still_current = {
-            let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            reg.writers
-                .get(&org_owned)
-                .is_some_and(|st| st.generation == gen_now)
-        };
-        if !still_current {
-            return;
-        }
-        if let Err(e) = write_private_atomic(&path_owned, &bytes) {
-            warn!(org = %org_owned, path = %path_owned.display(), %e, "overlay cache: debounced write failed");
-        } else {
-            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(st) = reg.writers.get_mut(&org_owned)
-                && st.generation == gen_now
-            {
-                st.first_dirty_at = None;
-            }
-            debug!(org = %org_owned, "overlay cache: debounced snapshot persisted");
-        }
+        persist_pending_for_key(org_owned, writer_id, gen_now).await;
     });
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(st) = reg.writers.get_mut(org_key)
+    let flushing_now = reg.shutting_down || reg.flushing_depth > 0;
+    if !flushing_now
+        && let Some(st) = reg.writers.get_mut(org_key)
+        && st.writer_id == writer_id
         && st.generation == gen_now
     {
         st.pending_timer = Some(timer);
     } else {
         timer.abort();
+    }
+}
+
+/// Persist the pending debounced snapshot for `org_key` on a blocking thread,
+/// verifying `(writer_id, generation)` INSIDE the per-key I/O lock so a
+/// revocation/deletion or newer snapshot always wins.
+async fn persist_pending_for_key(org_key: String, writer_id: u64, gen_now: u64) {
+    let pending = {
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        match reg.writers.get(&org_key) {
+            Some(st) if st.writer_id == writer_id && st.generation == gen_now => st.pending.clone(),
+            _ => return,
+        }
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+    if pending.writer_id != writer_id || pending.generation != gen_now {
+        return;
+    }
+    let org_for_io = org_key.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        persist_pending_blocking(&org_for_io, &pending);
+    })
+    .await;
+}
+
+fn persist_pending_blocking(org_key: &str, pending: &PendingWrite) {
+    let io_lock = tenant_io_lock(org_key);
+    let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let still_current = {
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.writers.get(org_key).is_some_and(|st| {
+            st.writer_id == pending.writer_id
+                && st.generation == pending.generation
+                && st.pending.as_ref().is_some_and(|p| {
+                    p.writer_id == pending.writer_id && p.generation == pending.generation
+                })
+        })
+    };
+    if !still_current {
+        return;
+    }
+    if let Err(e) = write_private_atomic(&pending.path, &pending.bytes) {
+        warn!(
+            org = %org_key,
+            path = %pending.path.display(),
+            %e,
+            "overlay cache: debounced write failed"
+        );
+    } else {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = reg.writers.get_mut(org_key)
+            && st.writer_id == pending.writer_id
+            && st.generation == pending.generation
+        {
+            st.first_dirty_at = None;
+            st.pending = None;
+        }
+        debug!(org = %org_key, "overlay cache: debounced snapshot persisted");
+    }
+}
+
+/// Enter terminal shutdown write-through mode and drain all pending netmap
+/// cache snapshots before daemon exit (P1-1-01).
+pub async fn flush_pending_for_shutdown() {
+    {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.shutting_down = true;
+    }
+    flush_pending().await;
+}
+
+/// Flush all pending debounced netmap cache snapshots before daemon exit.
+///
+/// Sealed bytes are stored in the registry rather than inside abortable timer
+/// closures, so aborting sleeping debounce timers and draining here preserves
+/// recent snapshots while still verifying `(writer_id, generation)` under each
+/// tenant's I/O lock so a concurrent `delete_cache` always wins.
+///
+/// P1-1-01: while draining, sets `flushing_depth > 0` so any concurrent
+/// `handle_snapshot` switches to synchronous write-through (never spawning a
+/// new 30 s debounce timer) and loops boundedly (up to 4 passes) until no
+/// dirty generation or in-flight snapshot remains.
+pub async fn flush_pending() {
+    struct FlushGuard;
+    impl Drop for FlushGuard {
+        fn drop(&mut self) {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.flushing_depth = reg.flushing_depth.saturating_sub(1);
+        }
+    }
+    {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.flushing_depth += 1;
+    }
+    let _flush_guard = FlushGuard;
+
+    const MAX_DRAIN_PASSES: usize = 4;
+    for _pass in 0..MAX_DRAIN_PASSES {
+        let (work, in_flight): (Vec<(String, u64, u64)>, usize) = {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            let mut items = Vec::new();
+            for (org_key, st) in reg.writers.iter_mut() {
+                if let Some(timer) = st.pending_timer.take() {
+                    timer.abort();
+                }
+                if let Some(pending) = st.pending.as_ref() {
+                    items.push((org_key.clone(), pending.writer_id, pending.generation));
+                }
+            }
+            (items, reg.in_flight_snapshots)
+        };
+        if work.is_empty() {
+            if in_flight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        }
+        for (org_key, writer_id, gen_now) in work {
+            persist_pending_for_key(org_key, writer_id, gen_now).await;
+        }
     }
 }
 
@@ -581,7 +780,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use meshharbor_remote_control::signaling::{NetmapPeer, OverlayNetworkInfo};
     use std::collections::BTreeMap;
     use tunnel_core::overlay::netmap_cache::LearnedPeerEndpoint;
@@ -905,5 +1104,199 @@ mod tests {
             "legacy .suspended marker must block legacy cache fallback"
         );
         delete_cache(&cfg_path, &cfg.tenant_id);
+    }
+
+    #[tokio::test]
+    async fn flush_pending_persists_debounced_snapshot_and_writer_id_fences_recreated_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let kp = WgKeypair::generate();
+        let tenant = format!("tenant-flush-{}", ObjectId::new().to_hex());
+        let cfg = test_cfg(&tenant, &kp);
+        let org_key = cfg.org_runtime_key();
+        let path = cache_path(&cfg_path, &org_key).unwrap();
+        let p1 = sample_peer("100.64.0.2", "peer-one");
+        let t0 = 1_700_000_000_000u64;
+
+        // 1. Schedule a long-debounced write (30 s); file is not on disk yet.
+        handle_snapshot(
+            &path,
+            &org_key,
+            &tenant,
+            &cfg.agent_id,
+            &kp.secret.to_bytes(),
+            &kp.public_base64(),
+            NetmapSnapshot {
+                self_ip: "100.64.0.1".into(),
+                network: sample_net(7),
+                peers: vec![p1.clone()],
+                auth_revision: 7,
+                authoritative: true,
+                urgent_flush: false,
+                learned_endpoints: BTreeMap::new(),
+            },
+            t0,
+            Duration::from_secs(30),
+        );
+        assert!(!path.exists(), "debounced write must not have flushed yet");
+
+        // Grab a stale clone of the old PendingWrite (writer_id = W1, gen = 1).
+        let stale_pending = {
+            let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.writers
+                .get(&org_key)
+                .and_then(|st| st.pending.clone())
+                .expect("pending write stored in registry")
+        };
+
+        // 2. Shutdown `flush_pending()` persists the registry-backed snapshot immediately.
+        flush_pending().await;
+        let loaded = load_verified_at(&cfg_path, &cfg, &kp, t0 + 1_000)
+            .expect("flush_pending must persist debounced snapshot");
+        assert_eq!(loaded.last_authoritative_revision, 7);
+
+        // 3. Delete cache and re-create the SAME org_key at generation = 1 (new writer_id = W2).
+        delete_cache(&cfg_path, &org_key);
+        assert!(!path.exists());
+        handle_snapshot(
+            &path,
+            &org_key,
+            &tenant,
+            &cfg.agent_id,
+            &kp.secret.to_bytes(),
+            &kp.public_base64(),
+            NetmapSnapshot {
+                self_ip: "100.64.0.1".into(),
+                network: sample_net(8),
+                peers: vec![],
+                auth_revision: 8,
+                authoritative: true,
+                urgent_flush: false,
+                learned_endpoints: BTreeMap::new(),
+            },
+            t0 + 2_000,
+            Duration::from_secs(30),
+        );
+
+        // Even though the new writer also has `generation == 1`, its `writer_id`
+        // differs, so attempting to persist `stale_pending` MUST be rejected.
+        persist_pending_blocking(&org_key, &stale_pending);
+        assert!(
+            !path.exists(),
+            "stale writer_id must never overwrite or resurrect across delete + re-create"
+        );
+
+        flush_pending().await;
+        let loaded2 = load_verified_at(&cfg_path, &cfg, &kp, t0 + 3_000).unwrap();
+        assert_eq!(loaded2.last_authoritative_revision, 8);
+        assert!(loaded2.peers.is_empty());
+        delete_cache(&cfg_path, &org_key);
+    }
+
+    /// P1-1-01 — A replacement non-urgent snapshot arriving concurrently while
+    /// `flush_pending()` is active must write through synchronously instead of
+    /// spawning a doomed 30 s debounce timer and losing the newer revision.
+    #[tokio::test]
+    async fn p1_1_01_replacement_generation_during_flush_pending_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let kp = WgKeypair::generate();
+        let tenant = format!("tenant-flush-race-{}", ObjectId::new().to_hex());
+        let cfg = test_cfg(&tenant, &kp);
+        let org_key = cfg.org_runtime_key();
+        let path = cache_path(&cfg_path, &org_key).unwrap();
+        let p1 = sample_peer("100.64.0.2", "peer-one");
+        let p2 = sample_peer("100.64.0.3", "peer-two");
+        let t0 = 1_700_000_000_000u64;
+
+        // 1. Seed a debounced gen-1 snapshot.
+        handle_snapshot(
+            &path,
+            &org_key,
+            &tenant,
+            &cfg.agent_id,
+            &kp.secret.to_bytes(),
+            &kp.public_base64(),
+            NetmapSnapshot {
+                self_ip: "100.64.0.1".into(),
+                network: sample_net(10),
+                peers: vec![p1.clone()],
+                auth_revision: 10,
+                authoritative: true,
+                urgent_flush: false,
+                learned_endpoints: BTreeMap::new(),
+            },
+            t0,
+            Duration::from_secs(30),
+        );
+        assert!(!path.exists());
+
+        // 2. Hold the tenant I/O lock so `flush_pending()` pauses mid-flush
+        //    while `flushing_depth > 0`, then arrive with a replacement gen-2
+        //    non-urgent snapshot (30 s debounce) on a background thread.
+        let io_lock = tenant_io_lock(&org_key);
+        let io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let flush_task = tokio::spawn(async {
+            flush_pending().await;
+        });
+
+        // Wait until `flush_pending()` has entered flushing mode.
+        let entered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .flushing_depth
+                    > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert!(entered.is_ok(), "flush_pending must enter flushing_depth > 0");
+
+        let path_c = path.clone();
+        let org_c = org_key.clone();
+        let tenant_c = tenant.clone();
+        let agent_id_c = cfg.agent_id.clone();
+        let secret_c = kp.secret.to_bytes();
+        let pub_c = kp.public_base64();
+        let replacement = tokio::task::spawn_blocking(move || {
+            handle_snapshot(
+                &path_c,
+                &org_c,
+                &tenant_c,
+                &agent_id_c,
+                &secret_c,
+                &pub_c,
+                NetmapSnapshot {
+                    self_ip: "100.64.0.1".into(),
+                    network: sample_net(11),
+                    peers: vec![p1, p2],
+                    auth_revision: 11,
+                    authoritative: true,
+                    urgent_flush: false,
+                    learned_endpoints: BTreeMap::new(),
+                },
+                t0 + 1_000,
+                Duration::from_secs(30),
+            );
+        });
+
+        // Release I/O lock so both gen-1 (now stale) and gen-2 complete.
+        drop(io_guard);
+        replacement.await.unwrap();
+        flush_task.await.unwrap();
+
+        let loaded = load_verified_at(&cfg_path, &cfg, &kp, t0 + 2_000)
+            .expect("replacement generation written during flush_pending must be on disk");
+        assert_eq!(
+            loaded.last_authoritative_revision, 11,
+            "newest replacement generation must win over stale gen-1 and must not be deferred 30s"
+        );
+        assert_eq!(loaded.peers.len(), 2);
+        delete_cache(&cfg_path, &org_key);
     }
 }

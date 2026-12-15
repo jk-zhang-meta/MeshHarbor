@@ -12,24 +12,26 @@
 //! key it actually joined with afterwards is `agents.overlay_identity` (what
 //! the server verified). Three records, three trust levels — never fold them.
 //!
-//! Writes are best-effort and must never gate the request. Rows TTL out after
-//! 90 days (`crates/db/src/indexes.rs`), matching the other audit logs.
+//! Writes are best-effort and must never gate the request. Rows expire after
+//! 90 days via `crates/db/src/retention.rs`, matching the other audit logs.
 
-use bson::{DateTime, doc, oid::ObjectId};
+use meshharbor_db::{
+    Database,
+    sqlx::{self, Row},
+};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::KeyRotationAuditEvent;
-use mongodb::Database;
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err};
 
+#[derive(Clone)]
 pub struct KeyRotationAuditDao {
-    pub base: BaseDao<KeyRotationAuditEvent>,
+    db: Database,
 }
 
 impl KeyRotationAuditDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, KeyRotationAuditEvent::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
     /// Record one decision. Exactly one of `dispatch` (`pushed` / `queued`)
@@ -68,18 +70,33 @@ impl KeyRotationAuditDao {
         denied: Option<&str>,
         reason: Option<&str>,
     ) -> DaoResult<ObjectId> {
+        let id = ObjectId::new();
+        let at = now_ms_truncated();
         let event = KeyRotationAuditEvent {
-            id: None,
+            id: Some(id),
             tenant_id,
             agent_id,
             user_id,
-            at: DateTime::now(),
+            at,
             request_id: request_id.to_string(),
             dispatch: dispatch.map(|s| s.to_string()),
             denied: denied.map(|s| s.to_string()),
             reason: reason.map(|s| s.to_string()),
         };
-        self.base.insert_one(&event).await
+        let payload = PgDaoHelpers::to_jsonb(&event)?;
+        sqlx::query(
+            "INSERT INTO key_rotation_audit (id, tenant_id, agent_id, at, payload) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(at)
+        .bind(payload)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(id)
     }
 
     /// "Who has been rotating this device's key?", newest first.
@@ -89,12 +106,46 @@ impl KeyRotationAuditDao {
         agent_id: ObjectId,
         pagination: &PaginationParams,
     ) -> DaoResult<PaginatedResult<KeyRotationAuditEvent>> {
-        self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id, "agent_id": agent_id },
-                Some(doc! { "at": -1 }),
-                pagination,
-            )
-            .await
+        let per_page = pagination.clamped_per_page();
+        let total_i64: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM key_rotation_audit WHERE tenant_id = $1 AND agent_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let total = u64::try_from(total_i64).unwrap_or(0);
+
+        let rows = sqlx::query(
+            "SELECT id, payload FROM key_rotation_audit \
+             WHERE tenant_id = $1 AND agent_id = $2 \
+             ORDER BY at DESC \
+             LIMIT $3 OFFSET $4",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(pagination.limit())
+        .bind(pagination.offset())
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+            let payload: serde_json::Value = row.try_get("payload").map_err(map_pg_err)?;
+            let mut event: KeyRotationAuditEvent = PgDaoHelpers::from_jsonb(payload)?;
+            event.id = Some(id);
+            items.push(event);
+        }
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: pagination.page.max(1),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total, per_page),
+        })
     }
 }

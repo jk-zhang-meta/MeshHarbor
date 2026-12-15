@@ -141,7 +141,131 @@ pub(crate) enum ClipboardCmd {
     Shutdown,
 }
 
-/// Handle to a thread-pinned `arboard::Clipboard`. Cheap to clone
+/// Process-shared clipboard slot
+/// `(Option<(Clipboard, vd_gen)>, Option<(failed_at, failed_vd_gen)>)`.
+/// Lifted to module scope so [`reset_for_vd_teardown`] can cleanly tear down
+/// the worker and clear stale backoff whenever a virtual desktop generation ends.
+/// Qualifying the failure timestamp by `vd_gen` ensures an init failure recorded
+/// while an on-demand virtual desktop was stopped (`gen 0`) never blocks
+/// clipboard attachment once the desktop starts (`gen 1+`, P2-2-07).
+static SHARED: std::sync::Mutex<(
+    Option<(Clipboard, u64)>,
+    Option<(std::time::Instant, u64)>,
+)> = std::sync::Mutex::new((None, None));
+
+fn should_skip_retry_backoff(
+    last_failure: Option<(std::time::Instant, u64)>,
+    cur_gen: u64,
+    backoff: std::time::Duration,
+) -> bool {
+    matches!(
+        last_failure,
+        Some((failed_at, failed_gen)) if failed_gen == cur_gen && failed_at.elapsed() < backoff
+    )
+}
+
+/// Tear down the process-shared clipboard worker and clear cached state when
+/// a Linux virtual desktop generation stops so the next generation starts with
+/// a fresh X11 connection and change gate.
+pub fn reset_for_vd_teardown() {
+    let old = {
+        let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = None;
+        guard.0.take()
+    };
+    if let Some((cb, _gen)) = old {
+        let _ = cb.tx.send(ClipboardCmd::Shutdown);
+    }
+}
+
+/// Platform clipboard handle owned exclusively by the clipboard worker thread.
+///
+/// On Linux virtual desktops, uses a per-worker `x11rb` client connected
+/// explicitly to `(display, xauthority)` from `virtual_desktop::current_target`
+/// (avoiding both `DISPLAY`/`XAUTHORITY` env mutation and `arboard`'s
+/// process-global `CLIPBOARD` static which cannot recover after X server
+/// teardown). Elsewhere delegates directly to `arboard::Clipboard`.
+enum ClipboardBackend {
+    Arboard(arboard::Clipboard),
+    #[cfg(target_os = "linux")]
+    X11Vd(x11_vd_clipboard::X11VdClipboard),
+}
+
+impl ClipboardBackend {
+    fn open() -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(target) = crate::virtual_desktop::current_target() {
+                let x11 = x11_vd_clipboard::X11VdClipboard::connect(&target)
+                    .context("connecting VD X11 clipboard")?;
+                return Ok(Self::X11Vd(x11));
+            }
+            if crate::virtual_desktop::armed() {
+                anyhow::bail!("virtual desktop is currently stopped");
+            }
+        }
+        arboard::Clipboard::new()
+            .map(Self::Arboard)
+            .map_err(|e| anyhow::anyhow!("arboard::Clipboard::new: {e}"))
+    }
+
+    fn get_text(&mut self) -> std::result::Result<String, arboard::Error> {
+        match self {
+            Self::Arboard(cb) => cb.get_text(),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => cb.get_text(),
+        }
+    }
+
+    fn set_text(&mut self, text: String) -> std::result::Result<(), arboard::Error> {
+        match self {
+            Self::Arboard(cb) => cb.set_text(text),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => cb.set_text(text),
+        }
+    }
+
+    fn get_image(&mut self) -> std::result::Result<arboard::ImageData<'static>, arboard::Error> {
+        match self {
+            Self::Arboard(cb) => cb.get_image(),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => cb.get_image(),
+        }
+    }
+
+    fn set_image(
+        &mut self,
+        img: arboard::ImageData<'_>,
+    ) -> std::result::Result<(), arboard::Error> {
+        match self {
+            Self::Arboard(cb) => cb.set_image(img),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => cb.set_image(img),
+        }
+    }
+
+    fn get_html(&mut self) -> std::result::Result<String, arboard::Error> {
+        match self {
+            Self::Arboard(cb) => cb.get().html(),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => cb.get_html(),
+        }
+    }
+
+    fn set_html(
+        &mut self,
+        html: &str,
+        alt: Option<&str>,
+    ) -> std::result::Result<(), arboard::Error> {
+        match self {
+            Self::Arboard(cb) => cb.set_html(html, alt),
+            #[cfg(target_os = "linux")]
+            Self::X11Vd(cb) => cb.set_html(html, alt),
+        }
+    }
+}
+
+/// Handle to a thread-pinned clipboard backend. Cheap to clone
 /// (`Sender` is Arc'd internally) so multiple data channels in the
 /// same session can share one worker.
 #[derive(Clone)]
@@ -150,10 +274,9 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
-    /// Spin up the worker thread. The `arboard::Clipboard` is
-    /// constructed on the worker so the handle never crosses thread
-    /// boundaries, which matters on Windows (the OpenClipboard
-    /// ownership is per-thread).
+    /// Spin up the worker thread. The clipboard handle is constructed on the
+    /// worker so it never crosses thread boundaries, which matters on Windows
+    /// (the OpenClipboard ownership is per-thread).
     pub fn new() -> Result<Self> {
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
         let (tx, rx) = std_mpsc::channel::<ClipboardCmd>();
@@ -161,13 +284,13 @@ impl Clipboard {
         thread::Builder::new()
             .name("meshharbord-clipboard".into())
             .spawn(move || {
-                let mut cb = match arboard::Clipboard::new() {
+                let mut cb = match ClipboardBackend::open() {
                     Ok(c) => {
                         let _ = ready_tx.send(Ok(()));
                         c
                     }
                     Err(e) => {
-                        let _ = ready_tx.send(Err(anyhow::anyhow!("arboard::Clipboard::new: {e}")));
+                        let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
@@ -188,6 +311,8 @@ impl Clipboard {
                 let mut gate: Option<x11_gate::Gate> = None;
                 #[cfg(target_os = "linux")]
                 let mut gate_tried = false;
+                #[cfg(target_os = "linux")]
+                let mut gate_vd_gen = crate::virtual_desktop::current_generation();
                 loop {
                     // Block indefinitely when nothing is watching (the
                     // pre-v2 behavior — zero idle wakeups); poll at the
@@ -241,6 +366,12 @@ impl Clipboard {
                         Some(ClipboardCmd::Watch { id, events, tx }) => {
                             #[cfg(target_os = "linux")]
                             let gate_seq = {
+                                let cur_gen = crate::virtual_desktop::current_generation();
+                                if cur_gen != gate_vd_gen {
+                                    gate = None;
+                                    gate_tried = false;
+                                    gate_vd_gen = cur_gen;
+                                }
                                 if gate.is_none() && !gate_tried {
                                     gate_tried = true;
                                     gate = x11_gate::Gate::open();
@@ -273,8 +404,10 @@ impl Clipboard {
                     // FR-97 P3e-3a — no watcher, no gate: an idle worker
                     // blocks on its commands and would read no events, and
                     // an X server buffers what a client does not read.
+                    // Always reset `gate_tried` too so a transient failed open
+                    // (e.g., while VD was stopped) is never permanently stuck.
                     #[cfg(target_os = "linux")]
-                    if watchers.is_empty() && gate.is_some() {
+                    if watchers.is_empty() {
                         gate = None;
                         gate_tried = false;
                     }
@@ -406,26 +539,30 @@ impl Clipboard {
     /// up recovers cleanly instead of locking clipboard off permanently.
     pub fn shared() -> Option<Clipboard> {
         const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
-        static SHARED: std::sync::Mutex<(Option<Clipboard>, Option<std::time::Instant>)> =
-            std::sync::Mutex::new((None, None));
+        let cur_gen = crate::virtual_desktop::current_generation();
         let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = guard.0.as_ref() {
-            return Some(c.clone());
+        if let Some((c, vd_gen)) = guard.0.as_ref() {
+            if *vd_gen == cur_gen {
+                return Some(c.clone());
+            }
+            if let Some((old, _)) = guard.0.take() {
+                let _ = old.tx.send(ClipboardCmd::Shutdown);
+            }
+            guard.1 = None;
         }
-        if let Some(failed_at) = guard.1
-            && failed_at.elapsed() < RETRY_BACKOFF
-        {
+        if should_skip_retry_backoff(guard.1, cur_gen, RETRY_BACKOFF) {
             return None;
         }
+        guard.1 = None;
         match Clipboard::new() {
             Ok(c) => {
-                guard.0 = Some(c.clone());
+                guard.0 = Some((c.clone(), cur_gen));
                 guard.1 = None;
                 Some(c)
             }
             Err(e) => {
                 tracing::warn!(%e, "clipboard: shared worker init failed — will retry on later session");
-                guard.1 = Some(std::time::Instant::now());
+                guard.1 = Some((std::time::Instant::now(), cur_gen));
                 None
             }
         }
@@ -660,6 +797,9 @@ pub(crate) mod x11_gate {
     }
 
     fn x11_session() -> bool {
+        if crate::virtual_desktop::active() {
+            return true;
+        }
         std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
             && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|w| w.is_empty())
     }
@@ -680,13 +820,20 @@ pub(crate) mod x11_gate {
             Self::connect()
         }
 
-        /// The gate on `$DISPLAY`'s server, whatever session this is: what
-        /// [`Gate::open`] does once it decided to (and what the real-X test
-        /// drives, since a WSLg shell names a Wayland display too).
+        /// The gate on the active VD target (if any) or `$DISPLAY`'s server,
+        /// whatever session this is: what [`Gate::open`] does once it decided
+        /// to (and what the real-X test drives, since a WSLg shell names a
+        /// Wayland display too).
         pub(super) fn connect() -> Option<Self> {
-            let (conn, screen) = x11rb::connect(None)
-                .map_err(|e| tracing::info!(%e, "clipboard: no X connection for the change gate"))
-                .ok()?;
+            let (conn, screen) = if crate::virtual_desktop::armed() {
+                crate::virtual_desktop::connect_x11()?
+            } else {
+                x11rb::connect(None)
+                    .map_err(|e| {
+                        tracing::info!(%e, "clipboard: no X connection for the change gate")
+                    })
+                    .ok()?
+            };
             let root = conn.setup().roots.get(screen)?.root;
             conn.xfixes_query_version(5, 0).ok()?.reply().ok()?;
             let clipboard = conn
@@ -734,9 +881,556 @@ pub(crate) mod x11_gate {
 
     /// Whether copied images on this host are watched: an X11 session whose
     /// server takes the gate. Asked once, for the hello.
+    ///
+    /// On an armed on-demand virtual desktop, short-circuits `true` without
+    /// connecting so the `OnceLock` is never poisoned while VD is `Stopped`.
     pub fn available() -> bool {
+        if !enabled() {
+            return false;
+        }
+        if crate::virtual_desktop::armed() {
+            return true;
+        }
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| Gate::open().is_some())
+    }
+}
+
+/// Self-contained per-worker X11 clipboard backend for Linux virtual desktops.
+///
+/// Connects explicitly via `virtual_desktop::connect_x11_target` (no `DISPLAY`
+/// or `XAUTHORITY` env mutation) and keeps its selection-owner thread scoped
+/// to this instance (dropped cleanly on [`reset_for_vd_teardown`]), avoiding
+/// `arboard`'s process-global `CLIPBOARD` static which breaks permanently
+/// across virtual-desktop teardown/restart cycles.
+#[cfg(target_os = "linux")]
+mod x11_vd_clipboard {
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::{Duration, Instant};
+
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
+        SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Time, Window,
+        WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+    use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE};
+
+    const READ_TIMEOUT: Duration = Duration::from_millis(2000);
+    const INCR_CHUNK_TIMEOUT: Duration = Duration::from_millis(500);
+
+    #[derive(Clone, Copy)]
+    struct Atoms {
+        clipboard: Atom,
+        targets: Atom,
+        atom: Atom,
+        incr: Atom,
+        utf8_string: Atom,
+        utf8_mime: Atom,
+        string: Atom,
+        text: Atom,
+        html: Atom,
+        png: Atom,
+        prop: Atom,
+    }
+
+    impl Atoms {
+        fn intern(conn: &RustConnection) -> Option<Self> {
+            let get = |name: &[u8]| -> Option<Atom> {
+                Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom)
+            };
+            Some(Self {
+                clipboard: get(b"CLIPBOARD")?,
+                targets: get(b"TARGETS")?,
+                atom: get(b"ATOM")?,
+                incr: get(b"INCR")?,
+                utf8_string: get(b"UTF8_STRING")?,
+                utf8_mime: get(b"text/plain;charset=utf-8")?,
+                string: get(b"STRING")?,
+                text: get(b"TEXT")?,
+                html: get(b"text/html")?,
+                png: get(b"image/png")?,
+                prop: get(b"MESHHARBOR_CLIPBOARD")?,
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct Entry {
+        format: Atom,
+        bytes: Vec<u8>,
+    }
+
+    struct OwnerState {
+        conn: RustConnection,
+        win: Window,
+        atoms: Atoms,
+        /// Serializes `write_entries` (`SetSelectionOwner` + `flush`) against
+        /// `SelectionClear` ownership verification (`GetSelectionOwner`) on
+        /// the same X11 connection so a stale `SelectionClear` queued before
+        /// a newer acknowledged remote write can never erase it (P1-2-05).
+        ownership_lock: Mutex<()>,
+        /// Monotonic write sequence bumped on every `write_entries` call.
+        write_seq: AtomicU64,
+        data: RwLock<Option<(u64, Vec<Entry>)>>,
+        stopped: AtomicBool,
+    }
+
+    /// Pure ownership-clear decision for `SelectionClear` handling (P1-2-05):
+    /// clear the stored payload ONLY when we no longer own the X11 selection
+    /// AND no newer `write_entries` sequence superseded `observed_seq`.
+    pub(super) fn should_clear_entries_on_selection_clear(
+        still_owner: bool,
+        observed_seq: u64,
+        current_seq: u64,
+    ) -> bool {
+        !still_owner && observed_seq == current_seq
+    }
+
+    pub struct X11VdClipboard {
+        target: crate::virtual_desktop::VdTarget,
+        owner: Arc<OwnerState>,
+        serve_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl X11VdClipboard {
+        pub fn connect(target: &crate::virtual_desktop::VdTarget) -> anyhow::Result<Self> {
+            let (conn, screen) = crate::virtual_desktop::connect_x11_target(
+                &target.display,
+                target.xauthority.as_deref(),
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!("could not connect to VD X11 display {}", target.display)
+            })?;
+            let root = conn
+                .setup()
+                .roots
+                .get(screen)
+                .ok_or_else(|| anyhow::anyhow!("no X11 root screen"))?
+                .root;
+            let atoms = Atoms::intern(&conn)
+                .ok_or_else(|| anyhow::anyhow!("interning X11 clipboard atoms failed"))?;
+            let win = conn.generate_id()?;
+            conn.create_window(
+                COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::COPY_FROM_PARENT,
+                COPY_FROM_PARENT,
+                &CreateWindowAux::new()
+                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+            )?;
+            conn.flush()?;
+
+            let owner = Arc::new(OwnerState {
+                conn,
+                win,
+                atoms,
+                ownership_lock: Mutex::new(()),
+                write_seq: AtomicU64::new(0),
+                data: RwLock::new(None),
+                stopped: AtomicBool::new(false),
+            });
+            let owner_bg = Arc::clone(&owner);
+            let serve_thread = match std::thread::Builder::new()
+                .name("meshharbord-vd-clip-owner".into())
+                .spawn(move || serve_owner_loop(owner_bg))
+            {
+                Ok(handle) => handle,
+                Err(e) => {
+                    owner.stopped.store(true, Ordering::Relaxed);
+                    let _ = owner.conn.destroy_window(owner.win);
+                    let _ = owner.conn.flush();
+                    return Err(anyhow::Error::new(e)
+                        .context("spawning VD X11 clipboard owner thread"));
+                }
+            };
+            Ok(Self {
+                target: target.clone(),
+                owner,
+                serve_thread: Some(serve_thread),
+            })
+        }
+
+        fn read_formats(
+            &self,
+            formats: &[Atom],
+        ) -> std::result::Result<(Atom, Vec<u8>), arboard::Error> {
+            if let Ok(owner_reply) = self
+                .owner
+                .conn
+                .get_selection_owner(self.owner.atoms.clipboard)
+                .map_err(x11rb::errors::ReplyError::from)
+                .and_then(|c| c.reply())
+                && owner_reply.owner == self.owner.win
+            {
+                let guard = self.owner.data.read().unwrap_or_else(|e| e.into_inner());
+                if let Some((_seq, entries)) = guard.as_ref() {
+                    for &fmt in formats {
+                        if let Some(e) = entries.iter().find(|e| e.format == fmt) {
+                            return Ok((e.format, e.bytes.clone()));
+                        }
+                    }
+                }
+                return Err(arboard::Error::ContentNotAvailable);
+            }
+
+            let (conn, screen) = crate::virtual_desktop::connect_x11_target(
+                &self.target.display,
+                self.target.xauthority.as_deref(),
+            )
+            .ok_or_else(|| arboard::Error::Unknown {
+                description: "VD X11 server unreachable".into(),
+            })?;
+            let root = conn
+                .setup()
+                .roots
+                .get(screen)
+                .ok_or_else(|| arboard::Error::Unknown {
+                    description: "no X11 screen".into(),
+                })?
+                .root;
+            let win = conn.generate_id().map_err(|e| arboard::Error::Unknown {
+                description: e.to_string(),
+            })?;
+            conn.create_window(
+                COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::COPY_FROM_PARENT,
+                COPY_FROM_PARENT,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .map_err(|e| arboard::Error::Unknown {
+                description: e.to_string(),
+            })?;
+            let _ = conn.flush();
+
+            for &fmt in formats {
+                match read_one_format(&conn, win, &self.owner.atoms, fmt) {
+                    Ok(bytes) => {
+                        let _ = conn.destroy_window(win);
+                        let _ = conn.flush();
+                        return Ok((fmt, bytes));
+                    }
+                    Err(arboard::Error::ContentNotAvailable) => continue,
+                    Err(e) => {
+                        let _ = conn.destroy_window(win);
+                        let _ = conn.flush();
+                        return Err(e);
+                    }
+                }
+            }
+            let _ = conn.destroy_window(win);
+            let _ = conn.flush();
+            Err(arboard::Error::ContentNotAvailable)
+        }
+
+        fn write_entries(&self, entries: Vec<Entry>) -> std::result::Result<(), arboard::Error> {
+            if self.owner.stopped.load(Ordering::Relaxed) {
+                return Err(arboard::Error::Unknown {
+                    description: "VD X11 clipboard owner stopped".into(),
+                });
+            }
+            let _own = self
+                .owner
+                .ownership_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = self.owner.write_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            *self.owner.data.write().unwrap_or_else(|e| e.into_inner()) = Some((seq, entries));
+            self.owner
+                .conn
+                .set_selection_owner(self.owner.win, self.owner.atoms.clipboard, Time::CURRENT_TIME)
+                .map_err(|e| arboard::Error::Unknown {
+                    description: e.to_string(),
+                })?;
+            self.owner
+                .conn
+                .flush()
+                .map_err(|e| arboard::Error::Unknown {
+                    description: e.to_string(),
+                })?;
+            Ok(())
+        }
+
+        pub fn get_text(&mut self) -> std::result::Result<String, arboard::Error> {
+            let a = self.owner.atoms;
+            let (fmt, bytes) =
+                self.read_formats(&[a.utf8_string, a.utf8_mime, a.string, a.text])?;
+            if fmt == a.string {
+                Ok(bytes.into_iter().map(|c| c as char).collect())
+            } else {
+                String::from_utf8(bytes).map_err(|_| arboard::Error::ConversionFailure)
+            }
+        }
+
+        pub fn set_text(&mut self, text: String) -> std::result::Result<(), arboard::Error> {
+            let a = self.owner.atoms;
+            self.write_entries(vec![Entry {
+                format: a.utf8_string,
+                bytes: text.into_bytes(),
+            }])
+        }
+
+        pub fn get_image(&mut self) -> std::result::Result<arboard::ImageData<'static>, arboard::Error> {
+            let (_fmt, png_bytes) = self.read_formats(&[self.owner.atoms.png])?;
+            let (w, h, rgba) =
+                super::png_to_rgba(&png_bytes).map_err(|_| arboard::Error::ConversionFailure)?;
+            Ok(arboard::ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: Cow::Owned(rgba),
+            })
+        }
+
+        pub fn set_image(
+            &mut self,
+            img: arboard::ImageData<'_>,
+        ) -> std::result::Result<(), arboard::Error> {
+            let png = super::rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
+                .map_err(|_| arboard::Error::ConversionFailure)?;
+            self.write_entries(vec![Entry {
+                format: self.owner.atoms.png,
+                bytes: png,
+            }])
+        }
+
+        pub fn get_html(&mut self) -> std::result::Result<String, arboard::Error> {
+            let (_fmt, bytes) = self.read_formats(&[self.owner.atoms.html])?;
+            String::from_utf8(bytes).map_err(|_| arboard::Error::ConversionFailure)
+        }
+
+        pub fn set_html(
+            &mut self,
+            html: &str,
+            alt: Option<&str>,
+        ) -> std::result::Result<(), arboard::Error> {
+            let a = self.owner.atoms;
+            let mut entries = Vec::with_capacity(2);
+            if let Some(t) = alt {
+                entries.push(Entry {
+                    format: a.utf8_string,
+                    bytes: t.as_bytes().to_vec(),
+                });
+            }
+            entries.push(Entry {
+                format: a.html,
+                bytes: html.as_bytes().to_vec(),
+            });
+            self.write_entries(entries)
+        }
+    }
+
+    impl Drop for X11VdClipboard {
+        fn drop(&mut self) {
+            self.owner.stopped.store(true, Ordering::Relaxed);
+            let _ = self.owner.conn.destroy_window(self.owner.win);
+            let _ = self.owner.conn.flush();
+            if let Some(handle) = self.serve_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_one_format(
+        conn: &RustConnection,
+        win: Window,
+        atoms: &Atoms,
+        target_fmt: Atom,
+    ) -> std::result::Result<Vec<u8>, arboard::Error> {
+        let _ = conn.delete_property(win, atoms.prop);
+        conn.convert_selection(win, atoms.clipboard, target_fmt, atoms.prop, Time::CURRENT_TIME)
+            .map_err(|e| arboard::Error::Unknown {
+                description: e.to_string(),
+            })?;
+        conn.flush().map_err(|e| arboard::Error::Unknown {
+            description: e.to_string(),
+        })?;
+        let mut deadline = Instant::now() + READ_TIMEOUT;
+        let mut using_incr = false;
+        let mut incr_buf = Vec::new();
+        while Instant::now() < deadline {
+            match conn.poll_for_event() {
+                Ok(Some(Event::SelectionNotify(ev))) => {
+                    if ev.selection != atoms.clipboard {
+                        continue;
+                    }
+                    if ev.property == NONE {
+                        return Err(arboard::Error::ContentNotAvailable);
+                    }
+                    let reply = conn
+                        .get_property(true, ev.requestor, ev.property, AtomEnum::ANY, 0, u32::MAX / 4)
+                        .map_err(x11rb::errors::ReplyError::from)
+                        .and_then(|c| c.reply())
+                        .map_err(|e| arboard::Error::Unknown {
+                            description: e.to_string(),
+                        })?;
+                    if reply.type_ == atoms.incr {
+                        using_incr = true;
+                        deadline = Instant::now() + INCR_CHUNK_TIMEOUT;
+                        continue;
+                    }
+                    if reply.type_ == target_fmt || reply.type_ == atoms.utf8_string {
+                        return Ok(reply.value);
+                    }
+                    return Err(arboard::Error::ContentNotAvailable);
+                }
+                Ok(Some(Event::PropertyNotify(ev)))
+                    if using_incr
+                        && ev.window == win
+                        && ev.atom == atoms.prop
+                        && ev.state == Property::NEW_VALUE =>
+                {
+                    let reply = conn
+                        .get_property(true, win, atoms.prop, AtomEnum::ANY, 0, u32::MAX / 4)
+                        .map_err(x11rb::errors::ReplyError::from)
+                        .and_then(|c| c.reply())
+                        .map_err(|e| arboard::Error::Unknown {
+                            description: e.to_string(),
+                        })?;
+                    if reply.value_len == 0 {
+                        return Ok(incr_buf);
+                    }
+                    incr_buf.extend_from_slice(&reply.value);
+                    deadline = Instant::now() + INCR_CHUNK_TIMEOUT;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => {
+                    return Err(arboard::Error::Unknown {
+                        description: e.to_string(),
+                    });
+                }
+            }
+        }
+        Err(arboard::Error::ContentNotAvailable)
+    }
+
+    fn serve_owner_loop(owner: Arc<OwnerState>) {
+        loop {
+            if owner.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            match owner.conn.wait_for_event() {
+                Ok(Event::DestroyNotify(ev)) if ev.window == owner.win => {
+                    owner.stopped.store(true, Ordering::Relaxed);
+                    return;
+                }
+                Ok(Event::SelectionClear(ev)) if ev.selection == owner.atoms.clipboard => {
+                    // Serialize with `write_entries` on the same X11 connection:
+                    // X11 FIFO ordering guarantees `GetSelectionOwner` executes
+                    // strictly AFTER any already-flushed `SetSelectionOwner`,
+                    // so a stale queued `SelectionClear` can never wipe a newer
+                    // remote write (P1-2-05).
+                    let _own = owner
+                        .ownership_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let observed_seq = owner.write_seq.load(Ordering::SeqCst);
+                    let still_owner = owner
+                        .conn
+                        .get_selection_owner(owner.atoms.clipboard)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .is_some_and(|r| r.owner == owner.win);
+                    let current_seq = owner.write_seq.load(Ordering::SeqCst);
+                    if should_clear_entries_on_selection_clear(
+                        still_owner,
+                        observed_seq,
+                        current_seq,
+                    ) {
+                        *owner.data.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                }
+                Ok(Event::SelectionRequest(ev)) => {
+                    handle_selection_request(&owner, ev);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    owner.stopped.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_selection_request(owner: &OwnerState, ev: SelectionRequestEvent) {
+        let a = owner.atoms;
+        let prop = if ev.property == NONE {
+            ev.target
+        } else {
+            ev.property
+        };
+        let mut success = false;
+        if ev.selection == a.clipboard {
+            let guard = owner.data.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((_seq, entries)) = guard.as_ref() {
+                if ev.target == a.targets {
+                    let mut targets = Vec::with_capacity(entries.len() + 3);
+                    targets.push(a.targets);
+                    for e in entries {
+                        targets.push(e.format);
+                        if e.format == a.utf8_string {
+                            targets.push(a.utf8_mime);
+                            targets.push(a.string);
+                        }
+                    }
+                    success = owner
+                        .conn
+                        .change_property32(PropMode::REPLACE, ev.requestor, prop, a.atom, &targets)
+                        .is_ok();
+                } else {
+                    let found = entries.iter().find(|e| {
+                        e.format == ev.target
+                            || (e.format == a.utf8_string
+                                && (ev.target == a.utf8_mime
+                                    || ev.target == a.string
+                                    || ev.target == a.text))
+                    });
+                    if let Some(entry) = found {
+                        success = owner
+                            .conn
+                            .change_property8(
+                                PropMode::REPLACE,
+                                ev.requestor,
+                                prop,
+                                ev.target,
+                                &entry.bytes,
+                            )
+                            .is_ok();
+                    }
+                }
+            }
+        }
+        let notify = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: ev.time,
+            requestor: ev.requestor,
+            selection: ev.selection,
+            target: ev.target,
+            property: if success { prop } else { NONE },
+        };
+        let _ = owner
+            .conn
+            .send_event(false, ev.requestor, EventMask::NO_EVENT, notify);
+        let _ = owner.conn.flush();
     }
 }
 
@@ -753,7 +1447,7 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn worker_read_text(cb: &mut arboard::Clipboard) -> Result<String> {
+fn worker_read_text(cb: &mut ClipboardBackend) -> Result<String> {
     match cb.get_text() {
         // Canonicalize to wire form (LF) so browser-side hashing and
         // display are host-convention-free.
@@ -768,7 +1462,7 @@ fn worker_read_text(cb: &mut arboard::Clipboard) -> Result<String> {
 }
 
 fn worker_write_text(
-    cb: &mut arboard::Clipboard,
+    cb: &mut ClipboardBackend,
     wire_text: &str,
     marks: &mut SelfMarks,
 ) -> Result<()> {
@@ -786,7 +1480,7 @@ fn worker_write_text(
     Ok(())
 }
 
-fn worker_read_image(cb: &mut arboard::Clipboard) -> Result<Option<PngImage>> {
+fn worker_read_image(cb: &mut ClipboardBackend) -> Result<Option<PngImage>> {
     let img = match cb.get_image() {
         Ok(i) => i,
         Err(arboard::Error::ContentNotAvailable) => return Ok(None),
@@ -807,7 +1501,7 @@ fn worker_read_image(cb: &mut arboard::Clipboard) -> Result<Option<PngImage>> {
 }
 
 fn worker_write_image(
-    cb: &mut arboard::Clipboard,
+    cb: &mut ClipboardBackend,
     png_bytes: &[u8],
     marks: &mut SelfMarks,
 ) -> Result<()> {
@@ -847,8 +1541,8 @@ pub(crate) fn html_event_hash(html: &str, text: &str) -> u64 {
     fnv1a64(&bytes)
 }
 
-fn worker_read_html(cb: &mut arboard::Clipboard) -> Result<Option<HtmlPayload>> {
-    let html = match cb.get().html() {
+fn worker_read_html(cb: &mut ClipboardBackend) -> Result<Option<HtmlPayload>> {
+    let html = match cb.get_html() {
         Ok(h) => h,
         Err(arboard::Error::ContentNotAvailable) => return Ok(None),
         Err(e) => return Err(anyhow::anyhow!("clipboard get html: {e}")),
@@ -866,7 +1560,7 @@ fn worker_read_html(cb: &mut arboard::Clipboard) -> Result<Option<HtmlPayload>> 
 }
 
 fn worker_write_html(
-    cb: &mut arboard::Clipboard,
+    cb: &mut ClipboardBackend,
     html: &str,
     wire_text: &str,
     marks: &mut SelfMarks,
@@ -887,7 +1581,7 @@ fn worker_write_html(
     // later tick reads different bytes than our input; hash what the
     // tick will actually see. Read-back failure → mark from the input
     // (better than nothing; the Windows seq mark still guards).
-    marks.html_hash = match cb.get().html() {
+    marks.html_hash = match cb.get_html() {
         Ok(back) => html_event_hash(&back, wire_text),
         Err(_) => html_event_hash(html, wire_text),
     };
@@ -927,13 +1621,13 @@ fn append_rtf_raw(rtf: &[u8]) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("set RTF: {e}"))
 }
 
-fn worker_read_native(cb: &mut arboard::Clipboard) -> Result<Option<NativePayload>> {
+fn worker_read_native(cb: &mut ClipboardBackend) -> Result<Option<NativePayload>> {
     #[cfg(windows)]
     {
         let Some(rtf) = read_rtf_raw() else {
             return Ok(None);
         };
-        let html = cb.get().html().unwrap_or_default();
+        let html = cb.get_html().unwrap_or_default();
         let text = cb.get_text().map(|t| host_to_wire(&t)).unwrap_or_default();
         if rtf.len() + html.len() + text.len() > CLIPBOARD_NATIVE_MAX_BYTES {
             return Ok(None);
@@ -948,7 +1642,7 @@ fn worker_read_native(cb: &mut arboard::Clipboard) -> Result<Option<NativePayloa
 }
 
 fn worker_write_native(
-    cb: &mut arboard::Clipboard,
+    cb: &mut ClipboardBackend,
     payload: &NativePayload,
     marks: &mut SelfMarks,
 ) -> Result<()> {
@@ -980,7 +1674,7 @@ fn worker_write_native(
 /// pre-existing content is never pushed on subscribe — only changes
 /// from here on.
 fn install_watcher(
-    cb: &mut arboard::Clipboard,
+    cb: &mut ClipboardBackend,
     events: WatchEvents,
     tx: tokio::sync::mpsc::Sender<ClipboardChange>,
     gate_seq: Option<u32>,
@@ -1022,7 +1716,7 @@ fn install_watcher(
     };
     // Snapshot current html too — otherwise the first tick after
     // subscribe would push pre-existing rich content.
-    let html_hash = match cb.get().html() {
+    let html_hash = match cb.get_html() {
         Ok(h) => {
             let text = cb.get_text().map(|t| host_to_wire(&t)).unwrap_or_default();
             html_event_hash(&h, &text)
@@ -1054,7 +1748,7 @@ fn install_watcher(
 /// syscall; elsewhere: one text read + hash). Text wins over image
 /// when both are present.
 fn watch_tick(
-    cb: &mut arboard::Clipboard,
+    cb: &mut ClipboardBackend,
     w: &mut WatcherState,
     marks: &SelfMarks,
     gate_seq: Option<u32>,
@@ -1103,7 +1797,7 @@ fn watch_tick(
             w.last_native_hash = h;
             return;
         }
-        let html = cb.get().html().unwrap_or_default();
+        let html = cb.get_html().unwrap_or_default();
         let text = cb.get_text().map(|t| host_to_wire(&t)).unwrap_or_default();
         if rtf.len() + html.len() + text.len() > CLIPBOARD_NATIVE_MAX_BYTES {
             w.last_native_hash = h;
@@ -1124,7 +1818,7 @@ fn watch_tick(
     }
     // v2.1 — html (carries a text alt) beats plain text beats image.
     if w.events.html
-        && let Ok(html) = cb.get().html()
+        && let Ok(html) = cb.get_html()
         && !html.is_empty()
         && html.len() <= CLIPBOARD_HTML_MAX_BYTES
     {
@@ -2607,5 +3301,59 @@ mod tests {
             .await
             .expect("worker must still be alive after a clone was dropped");
         let _ = cb.read().await;
+    }
+
+    #[test]
+    fn reset_for_vd_teardown_clears_shared_slot_and_backoff() {
+        {
+            let mut g = SHARED.lock().unwrap();
+            g.1 = Some((std::time::Instant::now(), 0));
+        }
+        reset_for_vd_teardown();
+        let g = SHARED.lock().unwrap();
+        assert!(g.0.is_none());
+        assert!(g.1.is_none());
+    }
+
+    /// P2-2-07 — A clipboard init failure recorded while an on-demand VD was
+    /// stopped (`gen 0`) applies backoff only within `gen 0`; as soon as VD
+    /// starts (`gen 1`), the backoff is immediately bypassed.
+    #[test]
+    fn p2_2_07_clipboard_retry_backoff_is_qualified_by_vd_generation() {
+        let now = std::time::Instant::now();
+        let backoff = std::time::Duration::from_secs(5);
+        assert!(
+            should_skip_retry_backoff(Some((now, 0)), 0, backoff),
+            "same VD generation within backoff window still throttles retries"
+        );
+        assert!(
+            !should_skip_retry_backoff(Some((now, 0)), 1, backoff),
+            "starting VD gen 1 must immediately bypass gen 0 failure backoff"
+        );
+        assert!(
+            !should_skip_retry_backoff(Some((now, 1)), 2, backoff),
+            "restarting VD gen 2 must bypass gen 1 failure backoff"
+        );
+        assert!(!should_skip_retry_backoff(None, 0, backoff));
+    }
+
+    /// P1-2-05 — A delayed `SelectionClear` must NOT clear clipboard entries if
+    /// our window reclaimed ownership (`still_owner == true`) or a newer write
+    /// sequence arrived.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p1_2_05_stale_selection_clear_never_erases_newer_remote_write() {
+        assert!(
+            !x11_vd_clipboard::should_clear_entries_on_selection_clear(true, 5, 5),
+            "still owning selection after reclaiming via SetSelectionOwner must keep data"
+        );
+        assert!(
+            !x11_vd_clipboard::should_clear_entries_on_selection_clear(false, 5, 6),
+            "newer write sequence must prevent stale clear"
+        );
+        assert!(
+            x11_vd_clipboard::should_clear_entries_on_selection_clear(false, 5, 5),
+            "genuinely lost selection with unchanged write sequence clears data"
+        );
     }
 }

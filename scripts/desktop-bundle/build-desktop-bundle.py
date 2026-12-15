@@ -46,6 +46,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ARCHES = {
@@ -231,15 +232,26 @@ def assemble(arch, stage, vd, pkgs):
     # Autostart entries that hand the program to systemd first
     # (`systemctl --user start x.service || exec /usr/lib/...`) would start
     # the HOST's unit, outside this session: run the program itself.
+    # Also disable eager `Thunar --daemon` autostart (-21 MiB idle RAM;
+    # Thunar still opens on demand from the menu).
     adir = os.path.join(root, "etc/xdg/autostart")
     for fn in sorted(os.listdir(adir)) if os.path.isdir(adir) else []:
         f = os.path.join(adir, fn)
         text = open(f).read()
+        if re.search(r"^Exec=.*(?:^|/|\s)[Tt]hunar\b[^\n]*--daemon\b", text, flags=re.M):
+            os.remove(f)
+            continue
         fixed = re.sub(r'^Exec=sh -c "systemctl --user start \S+ 2>/dev/null \|\| exec ([^"]+)"$',
                        r"Exec=\1", text, flags=re.M)
         if fixed != text:
             with open(f, "w") as fh:
                 fh.write(fixed)
+
+    # Trim bundled Xfce defaults: strip eager `Thunar --daemon` from failsafe
+    # clients and configure `xfdesktop` with a solid-color backdrop + no
+    # trash/removable/filesystem/thumbnail scanning (preserving xfdesktop,
+    # xfwm4, xfce4-panel, xfce4-whiskermenu-plugin, and D-Bus xfce4-notifyd).
+    trim_bundled_xfce_defaults(root)
 
     ld = f"usr/lib/{triplet}/{ldso}"
     if not os.path.exists(os.path.join(root, ld)):
@@ -463,6 +475,121 @@ def place_generated(vd, root, triplet, gen, src_triplet):
         fh.write(os.path.relpath(cache, vd) + "\n" + os.path.relpath(imcache, vd) + "\netc/session.conf\n")
     for rel in BUILD_ONLY_DIRS:
         shutil.rmtree(os.path.join(root, rel), ignore_errors=True)
+
+
+XFCE4_DESKTOP_DEFAULT_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-desktop" version="1.0">
+  <property name="backdrop" type="empty">
+    <property name="single-workspace-mode" type="bool" value="true"/>
+    <property name="screen0" type="empty">
+      <property name="monitor0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.11"/>
+            <value type="double" value="0.15"/>
+            <value type="double" value="0.21"/>
+            <value type="double" value="1.0"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitorscreen" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.11"/>
+            <value type="double" value="0.15"/>
+            <value type="double" value="0.21"/>
+            <value type="double" value="1.0"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitordefault" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.11"/>
+            <value type="double" value="0.15"/>
+            <value type="double" value="0.21"/>
+            <value type="double" value="1.0"/>
+          </property>
+        </property>
+      </property>
+    </property>
+  </property>
+  <property name="desktop-icons" type="empty">
+    <property name="show-thumbnails" type="bool" value="false"/>
+    <property name="file-icons" type="empty">
+      <property name="show-removable" type="bool" value="false"/>
+      <property name="show-trash" type="bool" value="false"/>
+      <property name="show-filesystem" type="bool" value="false"/>
+    </property>
+  </property>
+</channel>
+"""
+
+
+def strip_thunar_daemon_from_session_xml(xml_text):
+    """Remove eager `Thunar --daemon` entries from Xfce failsafe session XML
+    and renumber remaining ClientN_* properties + Count sequentially."""
+    tree = ET.fromstring(xml_text)
+    for failsafe in tree.findall(".//property[@name='Failsafe']"):
+        clients = {}
+        others = []
+        count_el = None
+        for child in list(failsafe):
+            name = child.attrib.get("name", "")
+            m = re.match(r"^Client(\d+)_(.+)$", name)
+            if m:
+                idx = int(m.group(1))
+                clients.setdefault(idx, []).append((m.group(2), child))
+            elif name == "Count":
+                count_el = child
+                others.append(child)
+            else:
+                others.append(child)
+            failsafe.remove(child)
+        kept = []
+        for idx in sorted(clients):
+            props = clients[idx]
+            is_thunar_daemon = False
+            for suffix, el in props:
+                if suffix == "Command":
+                    vals = [v.attrib.get("value", "") for v in el.findall("value")]
+                    if vals and os.path.basename(vals[0]).lower() == "thunar" and "--daemon" in vals[1:]:
+                        is_thunar_daemon = True
+                        break
+            if not is_thunar_daemon:
+                kept.append(props)
+        for el in others:
+            failsafe.append(el)
+        if count_el is not None:
+            count_el.set("value", str(len(kept)))
+        for new_idx, props in enumerate(kept):
+            for suffix, el in props:
+                el.set("name", f"Client{new_idx}_{suffix}")
+                failsafe.append(el)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(tree, encoding="unicode") + "\n"
+
+
+def trim_bundled_xfce_defaults(root):
+    """Strip eager Thunar --daemon from bundled failsafe clients and install
+    trimmed solid-color, scan-free xfdesktop defaults inside the bundle."""
+    xmldir = os.path.join(root, "etc/xdg/xfce4/xfconf/xfce-perchannel-xml")
+    os.makedirs(xmldir, exist_ok=True)
+    sess = os.path.join(xmldir, "xfce4-session.xml")
+    if os.path.isfile(sess):
+        with open(sess, encoding="utf-8") as fh:
+            orig = fh.read()
+        trimmed = strip_thunar_daemon_from_session_xml(orig)
+        with open(sess, "w", encoding="utf-8") as fh:
+            fh.write(trimmed)
+    desk = os.path.join(xmldir, "xfce4-desktop.xml")
+    with open(desk, "w", encoding="utf-8") as fh:
+        fh.write(XFCE4_DESKTOP_DEFAULT_XML)
 
 
 WRAPPER = """#!/bin/sh

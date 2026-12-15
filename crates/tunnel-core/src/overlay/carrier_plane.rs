@@ -4280,7 +4280,7 @@ mod tests {
         let handle = plane.attach(dev.plane_hooks());
 
         let mk_peer = |kp: &WgKeypair, ip: &str, backbone_only: bool| NetmapPeer {
-            node_id: bson::oid::ObjectId::new(),
+            node_id: meshharbor_id::ObjectId::new(),
             overlay_ip: ip.into(),
             name: String::new(),
             wg_public_key: kp.public_base64(),

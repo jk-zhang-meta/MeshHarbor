@@ -29,7 +29,7 @@
 //! the control-WS mint. Until then a relay serves probes and holds no sessions,
 //! which is exactly P1's behaviour.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::watch;

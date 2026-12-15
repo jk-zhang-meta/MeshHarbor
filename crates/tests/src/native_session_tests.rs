@@ -1,13 +1,13 @@
 //! Explicit PKCE user grants, never device credentials, back native web sessions.
 use crate::fixtures::test_app::TestApp;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use bson::{DateTime, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
-use meshharbor_db::models::{DeviceShareGrant, User};
-use meshharbor_remote_control::models::{Agent, AgentCaps, OsKind};
+use meshharbor_id::{ObjectId, now_ms_truncated};
+use meshharbor_remote_control::models::{AgentCaps, OsKind};
 use meshharbor_services::dao::agent::AgentDao;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Row as _;
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -105,14 +105,11 @@ async fn native_user_session_is_explicit_pkce_bound_and_revocable_after_refresh(
     let session = grant(&app, &user.access_token).await;
     assert_eq!(session["user"]["id"], user.id);
     assert_eq!(session["user"]["email_verified"], true);
-    assert_eq!(
-        app.db
-            .collection::<bson::Document>("agents")
-            .count_documents(bson::doc! {})
-            .await
-            .unwrap(),
-        0
-    );
+    let agent_count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM agents")
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(agent_count, 0);
     let access = session["access_token"].as_str().unwrap();
     assert_eq!(
         app.auth_get("/api/auth/me", access)
@@ -495,13 +492,16 @@ async fn handoff_enforces_loopback_origin_single_use_cookie_only_complete_and_li
             u.id = Some(id);
             u.is_verified = true;
             u.account_approval.state = AccountApprovalState::Approved;
-            let coll = app.db.collection::<User>("users");
-            if id != gen_id {
-                coll.delete_one(doc! {"_id": gen_id}).await.unwrap();
-                coll.insert_one(&u).await.unwrap();
-            } else {
-                coll.replace_one(doc! {"_id": id}, &u).await.unwrap();
-            }
+            let approval_json = serde_json::to_value(&u.account_approval).unwrap();
+            sqlx::query(
+                "UPDATE users SET id = $1, is_verified = TRUE, account_approval = $2 WHERE id = $3",
+            )
+            .bind(id)
+            .bind(&approval_json)
+            .bind(gen_id)
+            .execute(app.db.pool())
+            .await
+            .unwrap();
             let tok = app
                 .state
                 .auth
@@ -560,9 +560,11 @@ async fn handoff_enforces_loopback_origin_single_use_cookie_only_complete_and_li
         rpc: vec!["shared-session-lease-v1".into()],
         ..Default::default()
     };
-    app.db
-        .collection::<Agent>("agents")
-        .replace_one(doc! {"_id": agent_oid}, &agent)
+    let caps_json = serde_json::to_value(&agent.capabilities).unwrap();
+    sqlx::query("UPDATE agents SET capabilities = $1 WHERE id = $2")
+        .bind(&caps_json)
+        .bind(agent_oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let (_tx, _cancel, _rx) = app.state.fleet().rc_hub.register_agent(
@@ -848,12 +850,10 @@ async fn handoff_enforces_loopback_origin_single_use_cookie_only_complete_and_li
         .json()
         .await
         .unwrap();
-    app.db
-        .collection::<bson::Document>(DeviceShareGrant::COLLECTION)
-        .update_one(
-            doc! {"_id": ObjectId::parse_str(share_id).unwrap()},
-            doc! {"$set": {"revoked_at": DateTime::now()}},
-        )
+    sqlx::query("UPDATE device_share_grants SET revoked_at = $1 WHERE id = $2")
+        .bind(now_ms_truncated())
+        .bind(ObjectId::parse_str(share_id).unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     let revoked_consume = no_redirect
@@ -870,12 +870,9 @@ async fn handoff_enforces_loopback_origin_single_use_cookie_only_complete_and_li
     );
 
     // Credential security_rev bump invalidates browser handoff refresh cookie too
-    app.db
-        .collection::<User>("users")
-        .update_one(
-            doc! {"_id": owner_oid},
-            doc! {"$inc": {"security_rev": 1_i64}},
-        )
+    sqlx::query("UPDATE users SET security_rev = COALESCE(security_rev, 0) + 1 WHERE id = $1")
+        .bind(owner_oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -1325,9 +1322,11 @@ async fn ws_upgrade_preserves_403_401_and_503_admission_statuses() {
     let pending_id = pending.id.unwrap();
     pending.is_verified = true;
     pending.account_approval.state = AccountApprovalState::Pending;
-    app2.db
-        .collection::<User>("users")
-        .replace_one(doc! {"_id": pending_id}, &pending)
+    let pending_approval = serde_json::to_value(&pending.account_approval).unwrap();
+    sqlx::query("UPDATE users SET is_verified = TRUE, account_approval = $1 WHERE id = $2")
+        .bind(&pending_approval)
+        .bind(pending_id)
+        .execute(app2.db.pool())
         .await
         .unwrap();
     let pending_tokens = app2
@@ -1364,9 +1363,11 @@ async fn ws_upgrade_preserves_403_401_and_503_admission_statuses() {
     let approved_id = approved.id.unwrap();
     approved.is_verified = true;
     approved.account_approval.state = AccountApprovalState::Approved;
-    app2.db
-        .collection::<User>("users")
-        .replace_one(doc! {"_id": approved_id}, &approved)
+    let approved_approval = serde_json::to_value(&approved.account_approval).unwrap();
+    sqlx::query("UPDATE users SET is_verified = TRUE, account_approval = $1 WHERE id = $2")
+        .bind(&approved_approval)
+        .bind(approved_id)
+        .execute(app2.db.pool())
         .await
         .unwrap();
     let approved_tokens = app2
@@ -1416,14 +1417,20 @@ async fn ws_upgrade_preserves_403_401_and_503_admission_statuses() {
     assert_eq!(outage_ws.status().as_u16(), 503);
 
     // 4. Bump approval_revision on approved user -> stale token WS upgrade must be 401 (NOT 403!)
-    app2.db
-        .collection::<bson::Document>("users")
-        .update_one(
-            doc! {"_id": approved_id},
-            doc! {"$inc": {"account_approval.revision": 1_i32}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE users \
+         SET account_approval = jsonb_set(\
+             account_approval, \
+             '{revision}', \
+             to_jsonb(COALESCE((account_approval->>'revision')::bigint, 0) + 1), \
+             true\
+         ) \
+         WHERE id = $1",
+    )
+    .bind(approved_id)
+    .execute(app2.db.pool())
+    .await
+    .unwrap();
     let stale_rev_ws = app2
         .client
         .get(app2.url(&format!("/ws?token={}", approved_tokens.access_token)))
@@ -1538,33 +1545,21 @@ async fn personal_device_login_mints_anchor_token_and_defaults_to_system_privile
     let agent_id_str = enrolled["agent_id"].as_str().unwrap().to_string();
     let agent_oid = ObjectId::parse_str(&agent_id_str).unwrap();
 
-    // Verify raw MongoDB document has explicit system/daemon defaults.
-    let raw_doc = app
-        .state
-        .core
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(doc! { "_id": agent_oid })
-        .await
-        .unwrap()
-        .expect("agent row exists");
-    assert_eq!(
-        raw_doc
-            .get_document("exec_policy")
-            .unwrap()
-            .get_str("run_as")
-            .unwrap(),
-        "system"
-    );
-    assert_eq!(
-        raw_doc
-            .get_document("ssh_policy")
-            .unwrap()
-            .get_str("account_mode")
-            .unwrap(),
-        "daemon"
-    );
-    assert_eq!(raw_doc.get_str("enrolled_with_jti").unwrap(), first_jti);
+    // Verify raw persisted row has explicit system/daemon defaults.
+    let raw_row = sqlx::query(
+        "SELECT exec_policy, ssh_policy, enrolled_with_jti FROM agents WHERE id = $1",
+    )
+    .bind(agent_oid)
+    .fetch_optional(app.state.core.db.pool())
+    .await
+    .unwrap()
+    .expect("agent row exists");
+    let exec_policy: Value = raw_row.get("exec_policy");
+    let ssh_policy: Value = raw_row.get("ssh_policy");
+    let enrolled_with_jti: Option<String> = raw_row.get("enrolled_with_jti");
+    assert_eq!(exec_policy["run_as"].as_str().unwrap(), "system");
+    assert_eq!(ssh_policy["account_mode"].as_str().unwrap(), "daemon");
+    assert_eq!(enrolled_with_jti.as_deref().unwrap(), first_jti);
 
     // Second use: POST /api/agent/anchor with the SAME enrollment token succeeds
     // for Windows SYSTEM exec + SYSTEM SSH ceiling.
@@ -1587,16 +1582,15 @@ async fn personal_device_login_mints_anchor_token_and_defaults_to_system_privile
     );
 
     // Admin subsequently vetoes exec_policy.mode -> "off" and run_as -> "console_user".
-    app.state
-        .core
-        .db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": agent_oid },
-            doc! { "$set": { "exec_policy.mode": "off", "exec_policy.run_as": "console_user" } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET exec_policy = exec_policy || '{\"mode\":\"off\",\"run_as\":\"console_user\"}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(agent_oid)
+    .execute(app.state.core.db.pool())
+    .await
+    .unwrap();
 
     // Re-login (`Purpose::Enrollment`, e.g. `mh login --replace` or promotion of
     // an unprivileged personal install) updates `enrolled_with_jti` for anchoring
@@ -1664,36 +1658,22 @@ async fn personal_device_login_mints_anchor_token_and_defaults_to_system_privile
         .unwrap();
     assert_eq!(re_enrolled.status().as_u16(), 200);
 
-    let raw_after = app
-        .state
-        .core
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(doc! { "_id": agent_oid })
-        .await
-        .unwrap()
-        .unwrap();
+    let raw_after = sqlx::query(
+        "SELECT exec_policy, enrolled_with_jti FROM agents WHERE id = $1",
+    )
+    .bind(agent_oid)
+    .fetch_one(app.state.core.db.pool())
+    .await
+    .unwrap();
+    let exec_after: Value = raw_after.get("exec_policy");
+    let jti_after: Option<String> = raw_after.get("enrolled_with_jti");
     assert_eq!(
-        raw_after
-            .get_document("exec_policy")
-            .unwrap()
-            .get_str("mode")
-            .unwrap(),
+        exec_after["mode"].as_str().unwrap(),
         "off",
         "re-login must preserve explicit admin veto"
     );
-    assert_eq!(
-        raw_after
-            .get_document("exec_policy")
-            .unwrap()
-            .get_str("run_as")
-            .unwrap(),
-        "console_user"
-    );
-    assert_eq!(
-        raw_after.get_str("enrolled_with_jti").unwrap(),
-        relogin_claims.jti
-    );
+    assert_eq!(exec_after["run_as"].as_str().unwrap(), "console_user");
+    assert_eq!(jti_after.as_deref().unwrap(), relogin_claims.jti);
 }
 
 /// The desktop's "Grant administrator rights": the GUI's saved native session

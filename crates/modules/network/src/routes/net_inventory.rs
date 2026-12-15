@@ -10,10 +10,11 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use meshharbor_core::guards::require_permission;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_remote_control::net_inventory::{NetInventory, Section, SectionState};
 use serde::Serialize;
 
@@ -72,11 +73,11 @@ pub struct InventorySummary {
 }
 
 impl InventorySummary {
-    fn of(r: &InventoryRow, now: DateTime) -> Self {
+    fn of(r: &InventoryRow, now: DateTime<Utc>) -> Self {
         let i = &r.inventory;
         InventorySummary {
             agent_id: r.agent_id.to_hex(),
-            received_at: r.received_at.try_to_rfc3339_string().unwrap_or_default(),
+            received_at: r.received_at.to_rfc3339_utc(),
             fresh: r.fresh(now),
             stale_after_secs: FRESH_FOR.as_secs(),
             observed_at_ms: r.observed_at_ms,
@@ -106,7 +107,7 @@ pub async fn list(
     let rows = net_inventory::list(&state, tid)
         .await
         .map_err(|e| ApiError::Internal(format!("net inventory: {e}")))?;
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     Ok(Json(InventoryListResponse {
         items: rows.iter().map(|r| InventorySummary::of(r, now)).collect(),
     }))
@@ -132,7 +133,7 @@ pub async fn get(
         .map_err(|e| ApiError::Internal(format!("net inventory: {e}")))?
         .ok_or_else(|| ApiError::NotFound("no inventory for this agent".to_string()))?;
     Ok(Json(InventoryDetailResponse {
-        summary: InventorySummary::of(&row, DateTime::now()),
+        summary: InventorySummary::of(&row, now_ms_truncated()),
         inventory: row.inventory,
     }))
 }

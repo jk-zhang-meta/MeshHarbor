@@ -7,8 +7,9 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use bson::oid::ObjectId;
 use futures::{SinkExt, StreamExt};
+use meshharbor_core::control_cache::RevocationEvent;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -234,12 +235,21 @@ async fn handle_socket(
     dialed_tid: Option<String>,
     claims: meshharbor_services::auth::Claims,
 ) {
+    // Subscribe to the control-plane revocation bus BEFORE verifying initial
+    // admission so a logout/ban/session-revoke racing with socket registration
+    // is never missed.
+    let mut rev_rx = state.core.control_cache.revocation_tx.subscribe();
+    let claims_native_sid = claims
+        .native_sid
+        .as_deref()
+        .and_then(|s| ObjectId::parse_str(s).ok());
+
     // Close the upgrade-to-registration race before registering any controller.
     if !admission_current(&state.core, &claims).await {
         return;
     }
     let connection_id = Uuid::new_v4().to_string();
-    let conn_established_ms = bson::DateTime::now().timestamp_millis();
+    let conn_established_ms = now_ms_truncated().timestamp_millis();
     info!(?user_id, %connection_id, "WebSocket connected");
 
     let (sender, mut receiver) = socket.split();
@@ -289,7 +299,7 @@ async fn handle_socket(
             // approval notifications. The JWT only carries the login username, so
             // look up the profile's display_name here, falling back to the
             // username when it's unset.
-            let controller_display = match state.users.base.find_by_id(user_id).await {
+            let controller_display = match state.users.find_by_id(user_id).await {
                 Ok(u) if !u.display_name.trim().is_empty() => u.display_name,
                 _ => username,
             };
@@ -297,7 +307,11 @@ async fn handle_socket(
             while let Some(msg) = receiver.next().await {
                 match msg {
                     Ok(Message::Text(text)) => {
-                        if !admission_current(&state.core, &claims).await {
+                        // Pure in-memory JWT expiry check on the frame hot path
+                        // (zero DB queries per frame). Live revocation is driven
+                        // instantaneously (<10 ms) by `control_cache.revocation_tx`
+                        // and backed by the 5 s cache/reconciler watchdog below.
+                        if claims.exp <= chrono::Utc::now().timestamp() {
                             break;
                         }
                         handle_client_message(
@@ -328,10 +342,37 @@ async fn handle_socket(
             }
         },
         async {
+            // Instant (<10 ms) push revocation via `control_cache.revocation_tx`
+            // backed by a 5 s cached admission reconciler preserving the
+            // 6 s / 10 s SLA without uncached per-frame DB storms.
+            let cadence = std::time::Duration::from_secs(5);
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                if admission_revoked(&state.core, &claims).await {
-                    return;
+                tokio::select! {
+                    rev = rev_rx.recv() => {
+                        let relevant = match rev {
+                            Ok(RevocationEvent::UserRevoked { user_id: uid }) => uid == user_id,
+                            Ok(RevocationEvent::NativeSessionRevoked { session_id, user_id: uid }) => {
+                                uid == user_id && claims_native_sid == Some(session_id)
+                            }
+                            Ok(
+                                RevocationEvent::AgentRevoked { .. }
+                                | RevocationEvent::TenantSecurityBumped { .. }
+                                | RevocationEvent::OverlayKeyRevoked { .. },
+                            ) => false,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+                        };
+                        if relevant && admission_revoked(&state.core, &claims).await {
+                            return;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if admission_revoked(&state.core, &claims).await {
+                            return;
+                        }
+                    }
                 }
             }
         },

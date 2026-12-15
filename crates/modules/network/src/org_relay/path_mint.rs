@@ -31,6 +31,14 @@ fn legacy_endpoint_zone_mismatch(
         || (!same_zone_only && first_zone == last_zone)
 }
 
+pub(super) enum MintAttempt {
+    Minted,
+    /// Multi-hop did not mint; optionally returns an already-computed
+    /// `ZoneScope::Pair` verdict from the same eligibility epoch so callers
+    /// can skip a redundant second `plan_mint_candidates` call.
+    Fallback(Option<(u64, Result<Plan, Deny>)>),
+}
+
 /// Attempt a selected multi-relay path. No grants are sent if
 /// a policy, live identity, edge, capacity, VNI or crossing audit check fails.
 pub(super) async fn mint(
@@ -40,13 +48,20 @@ pub(super) async fn mint(
     warn_only: bool,
     same_zone_request: bool,
     charged_relay: &mut Option<ObjectId>,
-) -> Result<bool, Deny> {
+) -> Result<MintAttempt, Deny> {
     let (Some(a), Some(b)) = (requester.id, peer.id) else {
         return Err(Deny::RequesterUnsupported);
     };
-    let Ok(original) = path_candidate::prepare(state, requester, peer, false).await else {
-        return Ok(false); // Established two-relay planning remains available.
-    };
+    let (original, cached_pair) =
+        match path_candidate::prepare_with_pair_fallback(state, requester, peer, false, None).await
+        {
+            Ok(pair) => pair,
+            Err((_, cached_err)) => {
+                return Ok(MintAttempt::Fallback(
+                    cached_err.map(|(ep, deny)| (ep, Err(deny))),
+                )); // Established two-relay or single-relay planning remains available.
+            }
+        };
     if original.warn_only != warn_only {
         return Err(Deny::PolicyUnreadable);
     }
@@ -55,21 +70,21 @@ pub(super) async fn mint(
         false
     } else {
         let (Some(za), Some(zb)) = (original.requester_zone, original.peer_zone) else {
-            return Ok(false);
+            return Ok(MintAttempt::Fallback(cached_pair));
         };
         let szo = same_zone_request
             && (za == zb
                 || crate::business_isolation::mode(state)
                     == crate::business_isolation::Mode::Enforce);
         if (szo && za != zb) || (!szo && za == zb) {
-            return Ok(false);
+            return Ok(MintAttempt::Fallback(cached_pair));
         }
         szo
     };
     let Some(selected) =
         path_select::select_for_mint(state, original, same_zone_only).unwrap_or(None)
     else {
-        return Ok(false);
+        return Ok(MintAttempt::Fallback(cached_pair));
     };
     let graph = &selected.prepared.graph;
     let indices = &selected.path.path.relays;
@@ -78,7 +93,7 @@ pub(super) async fn mint(
     // under Logical Network Zones, 2+-hop router paths also mint directly here.
     let min_hops = if nz_active { 2 } else { 3 };
     if indices.len() < min_hops {
-        return Ok(false);
+        return Ok(MintAttempt::Fallback(cached_pair));
     }
     if edge_indices.len() + 1 != indices.len() {
         return Err(Deny::PolicyUnreadable);
@@ -105,17 +120,15 @@ pub(super) async fn mint(
     // replaced identity or changed public key cannot inherit the old request.
     let fresh_a = state
         .overlay_nodes
-        .base
         .find_by_id(a)
         .await
         .map_err(|_| Deny::PolicyUnreadable)?;
     let fresh_b = state
         .overlay_nodes
-        .base
         .find_by_id(b)
         .await
         .map_err(|_| Deny::PolicyUnreadable)?;
-    let now_dt = bson::DateTime::now();
+    let now_dt = meshharbor_id::now_ms_truncated();
     if fresh_a.node_ref != requester.node_ref
         || fresh_b.node_ref != peer.node_ref
         || fresh_a.wg_public_key != requester.wg_public_key
@@ -317,7 +330,7 @@ pub(super) async fn mint(
             serve: None,
             vni: None,
             warn_only,
-            at: DateTime::now(),
+            at: meshharbor_id::now_ms_truncated(),
             denied: None,
             reason: Some("multi_hop_same_zone_attempt".into()),
         };
@@ -355,7 +368,7 @@ pub(super) async fn mint(
             serve: None,
             vni: None,
             warn_only,
-            at: DateTime::now(),
+            at: meshharbor_id::now_ms_truncated(),
             denied: None,
             reason: Some(format!("cross_border_edge:{}", hop.relay_agent_id)),
         };
@@ -371,7 +384,7 @@ pub(super) async fn mint(
         return Err(Deny::PolicyUnreadable);
     }
     if warn_only {
-        return Ok(true);
+        return Ok(MintAttempt::Minted);
     }
     let epoch = fresh.eligibility_epoch;
     #[cfg(feature = "path-planner-test-support")]
@@ -390,7 +403,7 @@ pub(super) async fn mint(
         trial::MintClaim::Inserted => {}
         // A concurrent winner may have a different path or authorization;
         // leave it untouched and let the requester retry through normal gates.
-        trial::MintClaim::Existing(_) => return Ok(true),
+        trial::MintClaim::Existing(_) => return Ok(MintAttempt::Minted),
         trial::MintClaim::Full => return Err(Deny::NoRelay),
         trial::MintClaim::Rejected => return Err(Deny::PolicyUnreadable),
     }
@@ -487,7 +500,7 @@ pub(super) async fn mint(
         .await;
         return Err(Deny::PolicyUnreadable);
     }
-    Ok(true)
+    Ok(MintAttempt::Minted)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -555,17 +568,15 @@ pub(super) async fn reauthorize(
     }
     let fresh_a = state
         .overlay_nodes
-        .base
         .find_by_id(a)
         .await
         .map_err(|_| ReauthorizationError::Unavailable)?;
     let fresh_b = state
         .overlay_nodes
-        .base
         .find_by_id(b)
         .await
         .map_err(|_| ReauthorizationError::Unavailable)?;
-    let now_dt = bson::DateTime::now();
+    let now_dt = meshharbor_id::now_ms_truncated();
     for (old, fresh) in [(requester, &fresh_a), (peer, &fresh_b)] {
         if fresh.id != old.id
             || fresh.node_ref != old.node_ref

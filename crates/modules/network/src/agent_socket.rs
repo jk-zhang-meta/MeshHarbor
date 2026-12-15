@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use meshharbor_core::{AgentCtx, AgentMsgHandler, AgentSocketLifecycle};
 use meshharbor_remote_control::signaling::ClientMsg;
@@ -544,7 +544,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
         {
             Ok(0) => {}
             Ok(_) => {
-                crate::overlay::invalidate_current_node_for_agent(ctx.agent_id);
+                crate::overlay::invalidate_current_node_for_agent(&self.state, ctx.agent_id);
             }
             Err(e) => {
                 tracing::warn!(agent = %ctx.agent_id, %e, "overlay-node warm-relay mirror failed");

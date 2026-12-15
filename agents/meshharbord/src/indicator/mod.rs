@@ -41,7 +41,7 @@ const MAX_PER_SESSION_ANNOTATIONS: usize = 16;
 /// host's click-through overlay.
 #[derive(Clone, Debug)]
 pub struct ActiveAnnotation {
-    pub session_id: bson::oid::ObjectId,
+    pub session_id: meshharbor_id::ObjectId,
     pub kind: AnnotationKind,
     pub rgb: (u8, u8, u8),
     pub points: Vec<[f32; 2]>,
@@ -83,7 +83,7 @@ impl AnnotationQueue {
         self.items.retain(|a| a.expires_at > now);
     }
 
-    fn push(&mut self, session_id: bson::oid::ObjectId, msg: AnnotationMsg, now: Instant) {
+    fn push(&mut self, session_id: meshharbor_id::ObjectId, msg: AnnotationMsg, now: Instant) {
         self.prune(now);
         let Ok(clean) = msg.validate_and_normalize() else {
             return;
@@ -123,7 +123,7 @@ impl AnnotationQueue {
         });
     }
 
-    fn clear_session(&mut self, session_id: bson::oid::ObjectId) {
+    fn clear_session(&mut self, session_id: meshharbor_id::ObjectId) {
         self.items.retain(|a| a.session_id != session_id);
     }
 }
@@ -144,7 +144,7 @@ fn notify_platform_annotations() {
 
 /// Enqueue a validated meeting-style annotation for rendering on the host's
 /// transparent click-through overlay (no-op on headless/non-GUI hosts).
-pub fn push_annotation(session_id: bson::oid::ObjectId, msg: AnnotationMsg) {
+pub fn push_annotation(session_id: meshharbor_id::ObjectId, msg: AnnotationMsg) {
     if let Ok(mut q) = annotation_queue().lock() {
         q.push(session_id, msg, Instant::now());
     }
@@ -153,7 +153,7 @@ pub fn push_annotation(session_id: bson::oid::ObjectId, msg: AnnotationMsg) {
 
 /// Remove all active annotations owned by `session_id` (explicit `clear` or
 /// session disconnect).
-pub fn clear_annotations(session_id: bson::oid::ObjectId) {
+pub fn clear_annotations(session_id: meshharbor_id::ObjectId) {
     if let Ok(mut q) = annotation_queue().lock() {
         q.clear_session(session_id);
     }
@@ -188,7 +188,7 @@ pub fn has_annotations(now: Instant) -> bool {
 /// is polled by `connect_once`'s `select!`. `run()` retains its own
 /// clone so the channel never fully closes (which would busy-spin the
 /// select!) even when the overlay is disabled.
-pub type KillSender = tokio::sync::mpsc::Sender<bson::oid::ObjectId>;
+pub type KillSender = tokio::sync::mpsc::Sender<meshharbor_id::ObjectId>;
 
 /// FR-27 — where an operator's Approve/Deny click on a NATIVE prompt comes
 /// back: `(session hex, allowed)`.
@@ -259,7 +259,7 @@ pub struct ViewerIndicator {
     /// for the recording's re-attach grace). Kept here, not read back from
     /// the registry or the native badge, because either may lack the entry.
     recordings:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<bson::oid::ObjectId, bool>>>,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<meshharbor_id::ObjectId, bool>>>,
     /// FR-93 P6f — the consent questions on screen as desktop notifications.
     /// `None` on a handle built by [`Self::disabled`]: it has no
     /// `ConsentSender` for an answer to go to.
@@ -345,7 +345,7 @@ impl ViewerIndicator {
     /// through. Callers with that context should prefer it.
     pub fn show_session_full(
         &self,
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         controller_name: String,
         permissions: String,
         org: String,
@@ -421,7 +421,7 @@ impl ViewerIndicator {
     /// must be told before the first frame is written.
     pub fn set_recording(
         &self,
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         recording: bool,
     ) -> RecordingShown {
         if let Ok(mut r) = self.recordings.lock() {
@@ -446,7 +446,7 @@ impl ViewerIndicator {
     /// ([`Self::hide_session`]) always takes the curtain down.
     pub fn set_privacy(
         &self,
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         on: bool,
         controller_name: &str,
     ) -> bool {
@@ -465,10 +465,10 @@ impl ViewerIndicator {
         // FR-93 P6g — a being-viewed notification comes down with its session,
         // a recording's grace or not: nobody is viewing any more.
         #[cfg(all(target_os = "linux", feature = "portal-capture"))]
-        if let Ok(oid) = bson::oid::ObjectId::parse_str(&session_id) {
+        if let Ok(oid) = meshharbor_id::ObjectId::parse_str(&session_id) {
             notify::viewing_ended(&oid);
         }
-        if let Ok(oid) = bson::oid::ObjectId::parse_str(&session_id) {
+        if let Ok(oid) = meshharbor_id::ObjectId::parse_str(&session_id) {
             clear_annotations(oid);
             // FR-99 P3 — the session is over whether or not a recording keeps
             // its banner: the last end locks, when the decisions say so.
@@ -493,7 +493,7 @@ impl ViewerIndicator {
     /// and a banner that was kept only for the recording (its session
     /// already gone) comes down. On a live session this is exactly
     /// `set_recording(session_id, false)`.
-    pub fn end_recording(&self, session_id: bson::oid::ObjectId) {
+    pub fn end_recording(&self, session_id: meshharbor_id::ObjectId) {
         let detached = self
             .recordings
             .lock()
@@ -770,7 +770,7 @@ mod tests {
     #[test]
     fn a_recording_sessions_banner_outlives_the_session_until_the_recording_ends() {
         let (ind, reg) = with_banner();
-        let (a, b) = (bson::oid::ObjectId::new(), bson::oid::ObjectId::new());
+        let (a, b) = (meshharbor_id::ObjectId::new(), meshharbor_id::ObjectId::new());
         ind.show_session_full(a, "Rec".into(), "VIEW | RECORD".into(), String::new());
         ind.show_session_full(b, "Watch".into(), "VIEW".into(), String::new());
         assert!(ind.set_recording(a, true).listed);
@@ -798,7 +798,7 @@ mod tests {
     #[test]
     fn a_recording_that_ends_on_a_live_session_keeps_the_session_on_screen() {
         let (ind, reg) = with_banner();
-        let a = bson::oid::ObjectId::new();
+        let a = meshharbor_id::ObjectId::new();
         ind.show_session_full(a, "Rec".into(), "VIEW | RECORD".into(), String::new());
         ind.set_recording(a, true);
         ind.end_recording(a);
@@ -816,8 +816,8 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let mut q = AnnotationQueue::default();
-        let s1 = bson::oid::ObjectId::new();
-        let s2 = bson::oid::ObjectId::new();
+        let s1 = meshharbor_id::ObjectId::new();
+        let s2 = meshharbor_id::ObjectId::new();
         let t0 = Instant::now();
 
         // Laser replaces previous laser for the same session.

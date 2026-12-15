@@ -8,12 +8,23 @@
 //! companion version in server heartbeats and `NodeStatus` instead of reading
 //! a file on disk. Older daemons that predate the verb are tolerated silently.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const HELLO_INTERVAL: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const BYE_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Set exclusively by [`notify_bye_and_exit`] before exiting so Tauri's
+/// `RunEvent::ExitRequested` distinguishes intentional process quit from
+/// window destruction / Tier 2 eviction (which must keep the tray resident).
+static EXPLICIT_QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether an explicit process exit has been requested via [`notify_bye_and_exit`].
+pub fn is_explicit_quit() -> bool {
+    EXPLICIT_QUIT.load(Ordering::Acquire)
+}
 
 /// Background loop spawned from Tauri `.setup()`: announces this companion
 /// immediately and refreshes every 30 s (retrying every 5 s while the daemon
@@ -69,9 +80,10 @@ pub async fn send_bye_best_effort() {
     let _ = tokio::time::timeout(BYE_TIMEOUT, exchange).await;
 }
 
-/// Clear our `companion-instance.json` record, send a best-effort
-/// `CompanionBye` with a short timeout, and exit the Tauri app cleanly.
+/// Mark explicit quit, clear our `companion-instance.json` record, send a
+/// best-effort `CompanionBye` with a short timeout, and exit the Tauri app cleanly.
 pub fn notify_bye_and_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    EXPLICIT_QUIT.store(true, Ordering::Release);
     crate::singleton::clear_own_instance_record();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {

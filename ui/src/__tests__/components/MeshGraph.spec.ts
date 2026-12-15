@@ -119,6 +119,47 @@ describe('MeshGraph', () => {
     await w.vm.$nextTick()
     expect(w.find('.mesh-tooltip').text()).toContain('v0.7.2')
   })
+
+  it('hovering or pinning an edge updates stroke-width without recomputing visibleEdges splines or gradient IDs', async () => {
+    const asymEdges = [
+      {
+        from: 'n1',
+        to: 'n2',
+        carrier: 'direct',
+        rtt_ms: 12,
+        ends: [
+          { node: 'n1', carrier: 'direct', rtt_ms: 12 },
+          { node: 'n2', carrier: 'relay', relay: 'fra', rtt_ms: 42 },
+        ],
+      },
+      { from: 'n1', to: 'n3', carrier: 'derp', rtt_ms: 90, stalled: true },
+    ]
+    const w = mountGraph({ edges: asymEdges })
+    const pathsBefore = w.findAll('path.mesh-edge')
+    const dBefore = pathsBefore.map((p) => p.attributes('d'))
+    const strokeBefore = pathsBefore.map((p) => p.attributes('stroke'))
+    const vm = w.vm as unknown as {
+      visibleEdges: unknown[]
+      hoverEdge: string | null
+    }
+    const edgesRefBefore = vm.visibleEdges
+
+    await w.findAll('path.mesh-edge-hit')[0].trigger('mouseenter')
+    await w.vm.$nextTick()
+
+    expect(w.findAll('path.mesh-edge')[0].attributes('stroke-width')).toBe('3')
+    expect(w.findAll('path.mesh-edge')[0].classes()).toContain('is-hovered')
+    expect(w.find('.mesh-tooltip').exists()).toBe(true)
+    // Exact same array reference proves visibleEdges computed did NOT re-run on hover!
+    expect(vm.visibleEdges).toBe(edgesRefBefore)
+    expect(w.findAll('path.mesh-edge').map((p) => p.attributes('d'))).toEqual(dBefore)
+    expect(w.findAll('path.mesh-edge').map((p) => p.attributes('stroke'))).toEqual(strokeBefore)
+
+    await w.findAll('path.mesh-edge-hit')[0].trigger('mouseleave')
+    await w.vm.$nextTick()
+    expect(w.findAll('path.mesh-edge')[0].attributes('stroke-width')).toBe('1.6')
+    expect(vm.visibleEdges).toBe(edgesRefBefore)
+  })
 })
 
 // FR-120 P1 — a carrier's line (its carrier and round trip) was hover-only, on

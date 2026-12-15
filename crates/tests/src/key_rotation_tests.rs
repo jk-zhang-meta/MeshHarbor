@@ -10,7 +10,7 @@
 //! field-verification criterion in the spec; the wire frames are locked by
 //! unit tests in `remote_control`.
 
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde_json::{Value, json};
 
 use crate::fixtures::test_app::TestApp;
@@ -101,21 +101,17 @@ async fn an_offline_device_is_queued_and_the_state_is_honest_about_it() {
     assert!(a["overlay_public_key"].is_null(), "{a}");
 
     // ONE audit row, recording the dispatch.
-    let rows: Vec<bson::Document> = app
-        .db
-        .collection::<bson::Document>("key_rotation_audit")
-        .find(doc! { "agent_id": ObjectId::parse_str(&aid).unwrap() })
-        .await
-        .unwrap()
-        .try_collect_vec()
-        .await;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM key_rotation_audit WHERE agent_id = $1",
+    )
+    .bind(ObjectId::parse_str(&aid).unwrap())
+    .fetch_all(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].get_str("dispatch").ok(), Some("queued"));
-    assert_eq!(
-        rows[0].get_str("request_id").ok(),
-        Some(request_id.as_str())
-    );
-    assert!(rows[0].get("denied").is_none(), "{:?}", rows[0]);
+    assert_eq!(rows[0]["dispatch"].as_str(), Some("queued"));
+    assert_eq!(rows[0]["request_id"].as_str(), Some(request_id.as_str()));
+    assert!(rows[0]["denied"].is_null(), "{:?}", rows[0]);
 }
 
 /// The per-device ceiling: a second order inside a minute is refused, and
@@ -152,19 +148,17 @@ async fn a_second_order_within_a_minute_is_refused_and_audited() {
         first["request_id"].as_str()
     );
 
-    let rows: Vec<bson::Document> = app
-        .db
-        .collection::<bson::Document>("key_rotation_audit")
-        .find(doc! { "agent_id": ObjectId::parse_str(&aid).unwrap() })
-        .sort(doc! { "at": 1 })
-        .await
-        .unwrap()
-        .try_collect_vec()
-        .await;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM key_rotation_audit WHERE agent_id = $1 ORDER BY at ASC",
+    )
+    .bind(ObjectId::parse_str(&aid).unwrap())
+    .fetch_all(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].get_str("dispatch").ok(), Some("queued"));
-    assert_eq!(rows[1].get_str("denied").ok(), Some("rate_limited"));
-    assert!(rows[1].get("dispatch").is_none(), "{:?}", rows[1]);
+    assert_eq!(rows[0]["dispatch"].as_str(), Some("queued"));
+    assert_eq!(rows[1]["denied"].as_str(), Some("rate_limited"));
+    assert!(rows[1]["dispatch"].is_null(), "{:?}", rows[1]);
 }
 
 /// Membership and MANAGE_AGENTS gate the route; a foreign agent id is a
@@ -227,7 +221,7 @@ async fn a_verified_identity_change_resolves_rotated_without_a_report() {
     let identity = |key: &str, epoch: u32| OverlayIdentity {
         public_key: key.into(),
         key_epoch: epoch,
-        joined_at: bson::DateTime::now(),
+        joined_at: now_ms_truncated(),
     };
 
     // The device holds OLD== when the order is placed.
@@ -278,7 +272,7 @@ async fn a_verified_identity_change_resolves_rotated_without_a_report() {
             new_public_key: None,
             key_epoch: 1,
             detail: None,
-            reported_at: bson::DateTime::now(),
+            reported_at: now_ms_truncated(),
         },
     )
     .await
@@ -315,7 +309,7 @@ async fn a_refusal_never_overwrites_a_rotated_report_for_the_same_order() {
         new_public_key: Some("NEW==".into()),
         key_epoch: 1,
         detail: None,
-        reported_at: bson::DateTime::now(),
+        reported_at: now_ms_truncated(),
     };
 
     let read = || async {
@@ -368,18 +362,3 @@ async fn a_refusal_never_overwrites_a_rotated_report_for_the_same_order() {
     );
 }
 
-/// Small helper so the audit reads stay one expression.
-trait TryCollectVec {
-    async fn try_collect_vec(self) -> Vec<bson::Document>;
-}
-
-impl TryCollectVec for mongodb::Cursor<bson::Document> {
-    async fn try_collect_vec(mut self) -> Vec<bson::Document> {
-        use futures::StreamExt;
-        let mut out = Vec::new();
-        while let Some(item) = self.next().await {
-            out.push(item.unwrap());
-        }
-        out
-    }
-}

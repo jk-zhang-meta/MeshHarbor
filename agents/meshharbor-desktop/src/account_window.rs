@@ -250,7 +250,7 @@ fn open_destination<R: tauri::Runtime>(
         .build()
         .map_err(|_| "Cannot open the account window")?;
     #[cfg(target_os = "linux")]
-    crate::web_proxy::on_main_window(&win);
+    crate::web_proxy::apply_to_webview_window(&win);
     #[cfg(not(target_os = "linux"))]
     let _ = win;
     Ok(())

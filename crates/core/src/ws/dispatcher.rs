@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 use axum::extract::ws::Message;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::SinkExt;
 use std::sync::Arc;
 use tracing::{debug, warn};

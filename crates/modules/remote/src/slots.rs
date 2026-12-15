@@ -30,12 +30,13 @@
 
 use std::sync::LazyLock;
 
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use dashmap::DashSet;
 use meshharbor_core::cluster::metrics::{RC_SLOT_CLAIM_FAILED_TOTAL, RC_SLOT_FULL_TOTAL, bump};
 use meshharbor_core::cluster::session_slots::{
     Lease, SLOT_KEEP_PAST_RESUME_MS, SlotClaim, SlotHolder, SlotScope,
 };
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::SessionPhase;
 use meshharbor_services::dao::base::DaoError;
 use tracing::{debug, warn};
@@ -138,7 +139,7 @@ async fn over(state: &RemoteState, scope: SlotScope, session: ObjectId) -> bool 
         return by
             .timestamp_millis()
             .saturating_add(SLOT_KEEP_PAST_RESUME_MS)
-            <= DateTime::now().timestamp_millis();
+            <= now_ms_truncated().timestamp_millis();
     }
     match state
         .fleet
@@ -275,7 +276,7 @@ pub async fn keep(
     state: &RemoteState,
     tenant_id: ObjectId,
     session: ObjectId,
-    resume_by: DateTime,
+    resume_by: DateTime<Utc>,
 ) {
     if !enabled(state) {
         return;

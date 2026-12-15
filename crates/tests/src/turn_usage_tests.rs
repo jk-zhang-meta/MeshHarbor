@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 //! FR-115 P4b (AC8) — coturn's statistics DB into `turn_bytes` per org,
-//! through real servers, a real Redis and a real MongoDB. The test plays
+//! through real servers, a real Redis and a real PostgreSQL database. The test plays
 //! coturn: it publishes an allocation's totals on coturn's channels, in
 //! coturn's format, under usernames issued the way the server issues them
 //! (`turn_creds::charged`).
@@ -12,8 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use bson::{Document, doc, oid::ObjectId};
-use futures::TryStreamExt;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::turn_creds::{charged, org_of_username};
 use serde_json::{Value, json};
 
@@ -25,17 +24,13 @@ fn attribution_on(s: &mut meshharbor_config::Settings) {
 
 /// The database's `turn_bytes` for `tenant`, summed over its buckets.
 async fn turn_bytes(app: &TestApp, tenant: ObjectId) -> i64 {
-    let mut cursor = app
-        .db
-        .collection::<Document>("stats_usage")
-        .find(doc! { "tenant_id": tenant, "meter": "turn_bytes" })
-        .await
-        .unwrap();
-    let mut total = 0i64;
-    while let Some(row) = cursor.try_next().await.unwrap() {
-        total += row.get_i64("value").unwrap_or(0);
-    }
-    total
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(SUM(value), 0)::BIGINT FROM stats_usage WHERE tenant_id = $1 AND meter = 'turn_bytes'",
+    )
+    .bind(tenant)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap()
 }
 
 /// coturn's two total channels for one allocation: the client leg, and the

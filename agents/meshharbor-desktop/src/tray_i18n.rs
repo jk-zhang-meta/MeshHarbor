@@ -488,8 +488,51 @@ pub const fn check_updates(lang: Lang) -> &'static str {
     }
 }
 
+/// Format a version or feed tag (`"7.0.0"`, `"agent-v7.0.0"`, `"7.1.0"`,
+/// `"7.1.2"`) using MeshHarbor's generation display style (`"v7"`, `"v7.1"`,
+/// `"v7.1.2"`), while preserving legacy `0.x.y` strings (`"0.4.217"`).
+pub fn format_display_version(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("agent-v")
+        .or_else(|| s.strip_prefix("AGENT-V"))
+        .unwrap_or(s);
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s)
+        .trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && !parts[0].starts_with('0')
+    {
+        if parts[1] == "0" && parts[2] == "0" {
+            return format!("v{}", parts[0]);
+        }
+        if parts[2] == "0" && !parts[1].starts_with('0') {
+            return format!("v{}.{}", parts[0], parts[1]);
+        }
+        return format!("v{s}");
+    }
+    if (parts.len() == 1 || parts.len() == 2)
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && !parts[0].starts_with('0')
+    {
+        return format!("v{s}");
+    }
+    s.to_string()
+}
+
 pub fn update_ready(lang: Lang, version: &str) -> String {
-    let ver = version.strip_prefix("agent-v").unwrap_or(version);
+    let ver = format_display_version(version);
     match lang {
         Lang::En => format!("Update Ready ({ver}) — Install"),
         Lang::ZhCn => format!("有新版本（{ver}）· 点击升级"),
@@ -497,7 +540,7 @@ pub fn update_ready(lang: Lang, version: &str) -> String {
 }
 
 pub fn update_available(lang: Lang, version: &str) -> String {
-    let ver = version.strip_prefix("agent-v").unwrap_or(version);
+    let ver = format_display_version(version);
     match lang {
         Lang::En => format!("Update Available ({ver})"),
         Lang::ZhCn => format!("发现新版本（{ver}）"),
@@ -1042,6 +1085,137 @@ pub fn gpu_servers_status(
     }
 }
 
+// ─── Smart Mesh VPN tray quick-control strings ──────────────────────────────
+
+pub const fn vpn_mode_rule(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Rule",
+        Lang::ZhCn => "规则模式",
+    }
+}
+
+pub const fn vpn_mode_global(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Global",
+        Lang::ZhCn => "全局模式",
+    }
+}
+
+pub const fn vpn_mode_direct(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Direct",
+        Lang::ZhCn => "直连模式",
+    }
+}
+
+pub const fn vpn_mode_label(lang: Lang, route_mode: &str) -> &'static str {
+    if route_mode.eq_ignore_ascii_case("global") {
+        vpn_mode_global(lang)
+    } else if route_mode.eq_ignore_ascii_case("direct") {
+        vpn_mode_direct(lang)
+    } else {
+        vpn_mode_rule(lang)
+    }
+}
+
+pub fn vpn_status_on(lang: Lang, route_mode: &str, target: Option<&str>) -> String {
+    let mode = vpn_mode_label(lang, route_mode);
+    match (lang, target.map(str::trim).filter(|s| !s.is_empty())) {
+        (Lang::En, Some(t)) => format!("VPN: ON · {mode} · {t}"),
+        (Lang::En, None) => format!("VPN: ON · {mode}"),
+        (Lang::ZhCn, Some(t)) => format!("VPN：已开启 · {mode} · {t}"),
+        (Lang::ZhCn, None) => format!("VPN：已开启 · {mode}"),
+    }
+}
+
+pub const fn vpn_status_off(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "VPN: OFF",
+        Lang::ZhCn => "VPN：已关闭",
+    }
+}
+
+pub const fn vpn_status_applying(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "VPN: Applying…",
+        Lang::ZhCn => "VPN：应用中…",
+    }
+}
+
+pub const fn vpn_status_unavailable(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "VPN: Unavailable",
+        Lang::ZhCn => "VPN：不可用",
+    }
+}
+
+pub fn vpn_status_error(lang: Lang, summary: &str) -> String {
+    match lang {
+        Lang::En => format!("VPN: Error — {summary}"),
+        Lang::ZhCn => format!("VPN：错误 — {summary}"),
+    }
+}
+
+pub const fn vpn_status_start_failed(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "VPN: Start failed",
+        Lang::ZhCn => "VPN：启动失败",
+    }
+}
+
+pub const fn vpn_enable(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Enable VPN",
+        Lang::ZhCn => "开启 VPN",
+    }
+}
+
+pub const fn vpn_mode_submenu(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Proxy Mode",
+        Lang::ZhCn => "代理模式",
+    }
+}
+
+pub const fn vpn_system_proxy(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "System Proxy",
+        Lang::ZhCn => "系统代理",
+    }
+}
+
+pub const fn vpn_proxy_group_submenu(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Proxy Node",
+        Lang::ZhCn => "代理节点",
+    }
+}
+
+pub fn vpn_proxy_group_with_name(lang: Lang, group_name: &str) -> String {
+    let trimmed = group_name.trim();
+    if trimmed.is_empty() {
+        return vpn_proxy_group_submenu(lang).to_string();
+    }
+    match lang {
+        Lang::En => format!("Proxy Node ({trimmed})"),
+        Lang::ZhCn => format!("代理节点（{trimmed}）"),
+    }
+}
+
+pub const fn vpn_no_nodes(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "No nodes available",
+        Lang::ZhCn => "暂无可用节点",
+    }
+}
+
+pub const fn vpn_all_groups_and_nodes(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "All groups and nodes…",
+        Lang::ZhCn => "全部策略组与节点…",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1453,6 +1627,87 @@ mod tests {
                 move_failed(Lang::En, "denied"),
                 move_failed(Lang::ZhCn, "denied"),
             ),
+            // Smart Mesh VPN tray quick-control strings
+            (
+                "vpn_mode_rule",
+                vpn_mode_rule(Lang::En).into(),
+                vpn_mode_rule(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_mode_global",
+                vpn_mode_global(Lang::En).into(),
+                vpn_mode_global(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_mode_direct",
+                vpn_mode_direct(Lang::En).into(),
+                vpn_mode_direct(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_status_on",
+                vpn_status_on(Lang::En, "rule", Some("HK-01")),
+                vpn_status_on(Lang::ZhCn, "rule", Some("HK-01")),
+            ),
+            (
+                "vpn_status_off",
+                vpn_status_off(Lang::En).into(),
+                vpn_status_off(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_status_applying",
+                vpn_status_applying(Lang::En).into(),
+                vpn_status_applying(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_status_unavailable",
+                vpn_status_unavailable(Lang::En).into(),
+                vpn_status_unavailable(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_status_error",
+                vpn_status_error(Lang::En, "timeout"),
+                vpn_status_error(Lang::ZhCn, "timeout"),
+            ),
+            (
+                "vpn_status_start_failed",
+                vpn_status_start_failed(Lang::En).into(),
+                vpn_status_start_failed(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_enable",
+                vpn_enable(Lang::En).into(),
+                vpn_enable(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_mode_submenu",
+                vpn_mode_submenu(Lang::En).into(),
+                vpn_mode_submenu(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_system_proxy",
+                vpn_system_proxy(Lang::En).into(),
+                vpn_system_proxy(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_proxy_group_submenu",
+                vpn_proxy_group_submenu(Lang::En).into(),
+                vpn_proxy_group_submenu(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_proxy_group_with_name",
+                vpn_proxy_group_with_name(Lang::En, "HK"),
+                vpn_proxy_group_with_name(Lang::ZhCn, "HK"),
+            ),
+            (
+                "vpn_no_nodes",
+                vpn_no_nodes(Lang::En).into(),
+                vpn_no_nodes(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_all_groups_and_nodes",
+                vpn_all_groups_and_nodes(Lang::En).into(),
+                vpn_all_groups_and_nodes(Lang::ZhCn).into(),
+            ),
         ];
 
         assert_eq!(app_name(Lang::En), "MeshHarbor");
@@ -1535,6 +1790,24 @@ mod tests {
                 "reauthRequired"
             ),
             "alice@example.com (mesh.example/org) · Acme — 需要重新登录"
+        );
+        // P1-33: generation-style version formatting.
+        assert_eq!(format_display_version("7.0.0"), "v7");
+        assert_eq!(format_display_version("agent-v7.0.0"), "v7");
+        assert_eq!(format_display_version("7.1.0"), "v7.1");
+        assert_eq!(format_display_version("agent-v7.1.2"), "v7.1.2");
+        assert_eq!(format_display_version("agent-v0.4.217"), "0.4.217");
+        assert_eq!(
+            update_ready(Lang::En, "agent-v7.0.0"),
+            "Update Ready (v7) — Install"
+        );
+        assert_eq!(
+            update_ready(Lang::ZhCn, "agent-v7.0.0"),
+            "有新版本（v7）· 点击升级"
+        );
+        assert_eq!(
+            update_available(Lang::En, "7.1.0"),
+            "Update Available (v7.1)"
         );
     }
 }

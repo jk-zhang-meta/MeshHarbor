@@ -433,7 +433,7 @@ async fn the_history_needs_manage_agents_and_never_crosses_a_tenant() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["kind"], "org_denied");
     // A still has none — not even by asking for B's "device" under A.
-    let fake_agent = bson::oid::ObjectId::new().to_hex();
+    let fake_agent = meshharbor_id::ObjectId::new().to_hex();
     let v: Value = history(
         &app,
         &a.tenant_id,
@@ -545,7 +545,7 @@ async fn a_put_records_only_a_change_and_names_the_admin() {
     assert_eq!(rest[0]["kind"], "org_allowed");
     assert_eq!(rest[1]["kind"], "org_denied");
     // The device filter matches no org row.
-    let fake_agent = bson::oid::ObjectId::new().to_hex();
+    let fake_agent = meshharbor_id::ObjectId::new().to_hex();
     let none: Vec<Value> = history(&app, &tid, &admin, &format!("?agent_id={fake_agent}"))
         .await
         .json()

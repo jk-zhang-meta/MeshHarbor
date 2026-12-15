@@ -13,7 +13,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::{
@@ -207,12 +207,19 @@ pub async fn two_factor(
     // without waiting for a reconnect.
     if answer.refused.is_none()
         && answer.enabled != agent.capabilities.two_factor
-        && let Err(e) = state
+    {
+        match state
             .agents
             .set_two_factor_reported(aid, answer.enabled)
             .await
-    {
-        warn!(%aid, error = %e, "two-factor: could not record the device's state");
+        {
+            Ok(_) => {
+                crate::invalidate_agent_row_cluster(&state, tid, aid).await;
+            }
+            Err(e) => {
+                warn!(%aid, error = %e, "two-factor: could not record the device's state");
+            }
+        }
     }
     let message = answer
         .refused

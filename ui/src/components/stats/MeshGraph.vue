@@ -128,11 +128,12 @@
                   v-for="e in visibleEdges"
                   :key="e.key"
                   class="mesh-edge"
+                  :class="{ 'is-hovered': shownEdge === e.key }"
                   :d="e.d"
                   :stroke="e.stroke"
                   :stroke-dasharray="e.stalled ? '4 3' : undefined"
-                  :stroke-width="e.hovered ? 3 : 1.6"
-                  :opacity="e.hovered ? 1 : 0.65"
+                  :stroke-width="shownEdge === e.key ? 3 : 1.6"
+                  :opacity="shownEdge === e.key ? 1 : 0.65"
                   fill="none"
                 />
                 <!-- FR-120 P1 — each carrier's 14 px invisible hit line, over the
@@ -301,6 +302,7 @@ const carrierItems = computed(() =>
   CARRIER_KEYS.map((key) => ({ key, label: t(`mh.mesh.carriers.${key}`) })),
 )
 const shownCarriers = ref<string[]>(['direct', 'relay', 'derp', 'tunnel', 'blocked'])
+const shownCarrierSet = computed(() => new Set(shownCarriers.value))
 const showOffline = ref(true)
 const showControlPlane = ref(true)
 const webglCapable = ref(isWebGL2Supported())
@@ -425,7 +427,6 @@ interface DrawnEdge {
   grad?: EdgeGradient
   asymmetric: boolean
   stalled: boolean
-  hovered: boolean
   tip: string
   raw: MeshEdge
   fromColor: string
@@ -445,11 +446,12 @@ function directionLine(fromName: string, toName: string, end: MeshEdgeEnd): stri
 
 const visibleEdges = computed<DrawnEdge[]>(() => {
   const byId = new Map(visibleNodes.value.map((n) => [n.id, n]))
+  const enabledCarriers = shownCarrierSet.value
   const out: DrawnEdge[] = []
   for (const e of props.edges) {
     // Visible if ANY participating class is enabled: hiding "relay" must
     // not also hide the direct half of an asymmetric pair.
-    if (!participatingCarriers(e.carrier, e.ends).some((c) => shownCarriers.value.includes(c)))
+    if (!participatingCarriers(e.carrier, e.ends).some((c) => enabledCarriers.has(c)))
       continue
     const a = byId.get(e.from)
     const b = byId.get(e.to)
@@ -504,7 +506,6 @@ const visibleEdges = computed<DrawnEdge[]>(() => {
       grad,
       asymmetric: sides.asymmetric,
       stalled: !!e.stalled,
-      hovered: shownEdge.value === key,
       tip: lines.join('\n'),
       raw: e,
       fromColor,
@@ -580,12 +581,15 @@ const gradientDefs = computed<EdgeGradient[]>(() =>
 )
 const asymmetricCount = computed(() => visibleEdges.value.filter((e) => e.asymmetric).length)
 
+const visibleEdgeByKey = computed(() => new Map(visibleEdges.value.map((e) => [e.key, e])))
+const placedById = computed(() => new Map(placed.value.map((n) => [n.id, n])))
+
 const tooltip = computed(() => {
   if (shownEdge.value) {
-    return visibleEdges.value.find((e) => e.key === shownEdge.value)?.tip ?? null
+    return visibleEdgeByKey.value.get(shownEdge.value)?.tip ?? null
   }
   if (hoverNode.value) {
-    const n = placed.value.find((x) => x.id === hoverNode.value)
+    const n = placedById.value.get(hoverNode.value)
     if (!n) return null
     const bits = [n.name, n.online ? t('mh.mesh.status.online') : t('mh.mesh.status.offline')]
     if (n.relay_home) bits.push(t('mh.mesh.homePrefix', { region: n.relay_home }))

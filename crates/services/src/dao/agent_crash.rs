@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! DAO for the `agent_crashes` MongoDB collection.
+//! DAO for the `agent_crashes` PostgreSQL table.
 //!
 //! Backs the Task 9 crash-log feature. The agent's `crash_uploader`
 //! POSTs an [`AgentCrashPayload`] to `/api/agent/crash`; the route
@@ -12,26 +12,24 @@
 //! which respects the tenant boundary so a cross-tenant query
 //! returns an empty list rather than another tenant's data.
 //!
-//! TTL: the `agent_crashes` collection has a TTL index on
-//! `reported_at` set to 90 days in `crates/db/src/indexes.rs`. The
-//! DAO doesn't manage retention — Mongo does.
+//! Retention is managed by the centralized PostgreSQL retention sweeper
+//! in `crates/db/src/retention.rs`.
 
-use bson::{DateTime, doc, oid::ObjectId};
-use futures::TryStreamExt;
-use meshharbor_remote_control::models::{AgentCrashPayload, AgentCrashRecord};
-use mongodb::Database;
+use chrono::{DateTime, Utc};
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::ObjectId;
+use meshharbor_remote_control::models::{AgentCrashPayload, AgentCrashRecord, CrashReason};
+use sqlx::Row;
 
-use super::base::{BaseDao, DaoError, DaoResult};
+use super::base::{DaoResult, PgDaoHelpers, map_pg_err};
 
 pub struct AgentCrashDao {
-    pub base: BaseDao<AgentCrashRecord>,
+    db: Database,
 }
 
 impl AgentCrashDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, AgentCrashRecord::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
     /// Persist a crash record. `tenant_id` + `agent_id` are resolved
@@ -44,14 +42,29 @@ impl AgentCrashDao {
         agent_id: ObjectId,
         payload: AgentCrashPayload,
     ) -> DaoResult<ObjectId> {
-        let record = AgentCrashRecord {
-            id: None,
-            tenant_id,
-            agent_id,
-            reported_at: DateTime::now(),
-            payload,
-        };
-        self.base.insert_one(&record).await
+        let id = ObjectId::new();
+        let reported_at = meshharbor_id::now_ms_truncated();
+        let crashed_at_unix = payload.crashed_at_unix;
+        let reason = crash_reason_str(payload.reason);
+        let payload_json = PgDaoHelpers::to_jsonb(&payload)?;
+
+        sqlx::query(
+            "INSERT INTO agent_crashes \
+             (id, tenant_id, agent_id, reported_at, crashed_at_unix, reason, payload) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(reported_at)
+        .bind(crashed_at_unix)
+        .bind(reason)
+        .bind(payload_json)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(id)
     }
 
     /// List the most-recent N crash records for `agent_id` scoped to
@@ -66,20 +79,44 @@ impl AgentCrashDao {
         agent_id: ObjectId,
         limit: i64,
     ) -> DaoResult<Vec<AgentCrashRecord>> {
-        let filter = doc! { "tenant_id": tenant_id, "agent_id": agent_id };
-        let mut cursor = self
-            .base
-            .collection()
-            .find(filter)
-            .sort(doc! { "crashedAtUnix": -1 })
-            .limit(limit)
-            .await
-            .map_err(DaoError::Mongo)?;
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, agent_id, reported_at, payload \
+             FROM agent_crashes \
+             WHERE tenant_id = $1 AND agent_id = $2 \
+             ORDER BY crashed_at_unix DESC, id DESC \
+             LIMIT $3",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(limit.max(0))
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
 
-        let mut out = Vec::new();
-        while let Some(rec) = cursor.try_next().await.map_err(DaoError::Mongo)? {
-            out.push(rec);
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+            let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+            let agent_id: ObjectId = row.try_get("agent_id").map_err(map_pg_err)?;
+            let reported_at: DateTime<Utc> = row.try_get("reported_at").map_err(map_pg_err)?;
+            let payload_val: serde_json::Value = row.try_get("payload").map_err(map_pg_err)?;
+            let payload: AgentCrashPayload = PgDaoHelpers::from_jsonb(payload_val)?;
+            out.push(AgentCrashRecord {
+                id: Some(id),
+                tenant_id,
+                agent_id,
+                reported_at,
+                payload,
+            });
         }
         Ok(out)
+    }
+}
+
+fn crash_reason_str(reason: CrashReason) -> &'static str {
+    match reason {
+        CrashReason::Panic => "panic",
+        CrashReason::WatchdogStall => "watchdog_stall",
+        CrashReason::SupervisorDetected => "supervisor_detected",
     }
 }

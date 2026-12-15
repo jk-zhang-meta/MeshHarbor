@@ -1,54 +1,384 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The grant ledger; expiry is enforced in queries, not eventual TTL cleanup.
-use super::base::{BaseDao, DaoResult};
-use bson::{DateTime, Document, doc, oid::ObjectId};
-use meshharbor_db::models::DeviceShareGrant;
-use mongodb::{Database, options::ReturnDocument};
+
+use chrono::{DateTime, Utc};
+use meshharbor_db::{
+    Database,
+    models::{DeviceShareGrant, DeviceSharePermissions},
+    sqlx,
+};
+use meshharbor_id::ObjectId;
+use sqlx::{Row, postgres::PgRow};
+
+use super::base::{
+    DaoError, DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err,
+};
+
+const SELECT_COLS: &str = "\
+    id, device_id, tenant_id, owner_user_id, recipient_user_id, \
+    permissions, tcp_ports, created_at, expires_at, revoked_at, \
+    revision, ssh_account";
 
 pub struct DeviceShareDao {
-    pub base: BaseDao<DeviceShareGrant>,
+    db: Database,
 }
+
 impl DeviceShareDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, DeviceShareGrant::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
-    pub fn live_filter(recipient: ObjectId, device: ObjectId, now: DateTime) -> Document {
-        doc! {"recipient_user_id":recipient,"device_id":device,"revoked_at":null,"created_at":{"$lte":now},"expires_at":{"$gt":now}}
+
+    pub async fn insert(&self, grant: &DeviceShareGrant) -> DaoResult<ObjectId> {
+        let id = grant.id.unwrap_or_else(ObjectId::new);
+        let permissions_json = PgDaoHelpers::to_jsonb(&grant.permissions)?;
+        let tcp_ports: Vec<i32> = grant.tcp_ports.iter().map(|&p| i32::from(p)).collect();
+        let revision = i32::try_from(grant.revision)
+            .map_err(|_| DaoError::InvalidInput("share revision out of range".into()))?;
+
+        sqlx::query(
+            "INSERT INTO device_share_grants \
+             (id, device_id, tenant_id, owner_user_id, recipient_user_id, \
+              permissions, tcp_ports, created_at, expires_at, revoked_at, \
+              revision, ssh_account) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(id)
+        .bind(grant.device_id)
+        .bind(grant.tenant_id)
+        .bind(grant.owner_user_id)
+        .bind(grant.recipient_user_id)
+        .bind(permissions_json)
+        .bind(&tcp_ports)
+        .bind(grant.created_at)
+        .bind(grant.expires_at)
+        .bind(grant.revoked_at)
+        .bind(revision)
+        .bind(grant.ssh_account.as_deref())
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(id)
     }
+
+    pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<DeviceShareGrant> {
+        let sql = format!("SELECT {SELECT_COLS} FROM device_share_grants WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_grant(&row)
+    }
+
     /// One grant must itself allow the requested operation; no implicit service union.
     pub async fn active_for(
         &self,
         recipient: ObjectId,
         device: ObjectId,
-        now: DateTime,
+        now: DateTime<Utc>,
     ) -> DaoResult<Vec<DeviceShareGrant>> {
-        let mut cursor = self
-            .base
-            .collection()
-            .find(Self::live_filter(recipient, device, now))
-            .sort(doc! {"created_at":-1,"_id":-1})
-            .limit(128)
-            .await?;
-        use futures::TryStreamExt;
-        let mut grants = Vec::new();
-        while let Some(grant) = cursor.try_next().await? {
-            grants.push(grant)
-        }
-        Ok(grants)
+        let sql = format!(
+            "SELECT {SELECT_COLS} \
+             FROM device_share_grants \
+             WHERE recipient_user_id = $1 \
+               AND device_id = $2 \
+               AND revoked_at IS NULL \
+               AND created_at <= $3 \
+               AND expires_at > $3 \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT 128"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(recipient)
+            .bind(device)
+            .bind(now)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_grant).collect()
     }
+
+    /// All currently active (unrevoked, unexpired) grants received by `recipient`.
+    pub async fn list_active_for_recipient(
+        &self,
+        recipient: ObjectId,
+        now: DateTime<Utc>,
+    ) -> DaoResult<Vec<DeviceShareGrant>> {
+        let sql = format!(
+            "SELECT {SELECT_COLS} \
+             FROM device_share_grants \
+             WHERE recipient_user_id = $1 \
+               AND revoked_at IS NULL \
+               AND created_at <= $2 \
+               AND expires_at > $2 \
+             ORDER BY created_at DESC, id DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(recipient)
+            .bind(now)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_grant).collect()
+    }
+
+    /// Paginated shares sent by `owner_user_id`, newest first (`created_at DESC, id DESC`).
+    pub async fn list_for_owner(
+        &self,
+        owner_user_id: ObjectId,
+        params: &PaginationParams,
+    ) -> DaoResult<PaginatedResult<DeviceShareGrant>> {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM device_share_grants WHERE owner_user_id = $1")
+                .bind(owner_user_id)
+                .fetch_one(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+
+        let sql = format!(
+            "SELECT {SELECT_COLS} \
+             FROM device_share_grants \
+             WHERE owner_user_id = $1 \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $2 OFFSET $3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(owner_user_id)
+            .bind(params.limit())
+            .bind(params.offset())
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        let items = rows
+            .iter()
+            .map(row_to_grant)
+            .collect::<DaoResult<Vec<_>>>()?;
+        let total_u64 = u64::try_from(total).unwrap_or(0);
+        let per_page = params.clamped_per_page();
+        Ok(PaginatedResult {
+            items,
+            total: total_u64,
+            page: params.page.max(1),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total_u64, per_page),
+        })
+    }
+
+    /// Paginated shares received by `recipient_user_id`, newest first (`created_at DESC, id DESC`).
+    pub async fn list_for_recipient(
+        &self,
+        recipient_user_id: ObjectId,
+        params: &PaginationParams,
+    ) -> DaoResult<PaginatedResult<DeviceShareGrant>> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM device_share_grants WHERE recipient_user_id = $1",
+        )
+        .bind(recipient_user_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let sql = format!(
+            "SELECT {SELECT_COLS} \
+             FROM device_share_grants \
+             WHERE recipient_user_id = $1 \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $2 OFFSET $3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(recipient_user_id)
+            .bind(params.limit())
+            .bind(params.offset())
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        let items = rows
+            .iter()
+            .map(row_to_grant)
+            .collect::<DaoResult<Vec<_>>>()?;
+        let total_u64 = u64::try_from(total).unwrap_or(0);
+        let per_page = params.clamped_per_page();
+        Ok(PaginatedResult {
+            items,
+            total: total_u64,
+            page: params.page.max(1),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total_u64, per_page),
+        })
+    }
+
+    /// Keyset/cursor-paginated shares sent by `owner_user_id`, ordered by
+    /// `(created_at DESC, id DESC)` using `idx_device_share_grants_owner_created`.
+    pub async fn list_for_owner_cursor(
+        &self,
+        owner_user_id: ObjectId,
+        before: Option<(DateTime<Utc>, ObjectId)>,
+        limit: i64,
+    ) -> DaoResult<Vec<DeviceShareGrant>> {
+        let limit = limit.clamp(1, 100);
+        let rows = match before {
+            Some((before_ts, before_id)) => {
+                let sql = format!(
+                    "SELECT {SELECT_COLS} \
+                     FROM device_share_grants \
+                     WHERE owner_user_id = $1 \
+                       AND (created_at, id) < ($2, $3) \
+                     ORDER BY created_at DESC, id DESC \
+                     LIMIT $4"
+                );
+                sqlx::query(&sql)
+                    .bind(owner_user_id)
+                    .bind(before_ts)
+                    .bind(before_id)
+                    .bind(limit)
+                    .fetch_all(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {SELECT_COLS} \
+                     FROM device_share_grants \
+                     WHERE owner_user_id = $1 \
+                     ORDER BY created_at DESC, id DESC \
+                     LIMIT $2"
+                );
+                sqlx::query(&sql)
+                    .bind(owner_user_id)
+                    .bind(limit)
+                    .fetch_all(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?
+            }
+        };
+        rows.iter().map(row_to_grant).collect()
+    }
+
+    /// Keyset/cursor-paginated shares received by `recipient_user_id`, ordered by
+    /// `(created_at DESC, id DESC)` using `idx_device_share_grants_recipient_created`.
+    pub async fn list_for_recipient_cursor(
+        &self,
+        recipient_user_id: ObjectId,
+        before: Option<(DateTime<Utc>, ObjectId)>,
+        limit: i64,
+    ) -> DaoResult<Vec<DeviceShareGrant>> {
+        let limit = limit.clamp(1, 100);
+        let rows = match before {
+            Some((before_ts, before_id)) => {
+                let sql = format!(
+                    "SELECT {SELECT_COLS} \
+                     FROM device_share_grants \
+                     WHERE recipient_user_id = $1 \
+                       AND (created_at, id) < ($2, $3) \
+                     ORDER BY created_at DESC, id DESC \
+                     LIMIT $4"
+                );
+                sqlx::query(&sql)
+                    .bind(recipient_user_id)
+                    .bind(before_ts)
+                    .bind(before_id)
+                    .bind(limit)
+                    .fetch_all(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {SELECT_COLS} \
+                     FROM device_share_grants \
+                     WHERE recipient_user_id = $1 \
+                     ORDER BY created_at DESC, id DESC \
+                     LIMIT $2"
+                );
+                sqlx::query(&sql)
+                    .bind(recipient_user_id)
+                    .bind(limit)
+                    .fetch_all(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?
+            }
+        };
+        rows.iter().map(row_to_grant).collect()
+    }
+
+    /// Atomically revoke an unrevoked share owned by `owner` at `expected_revision`,
+    /// bumping `revision = revision + 1` and returning the updated row.
     pub async fn revoke(
         &self,
         id: ObjectId,
         owner: ObjectId,
         expected_revision: u32,
-        now: DateTime,
+        now: DateTime<Utc>,
     ) -> DaoResult<Option<DeviceShareGrant>> {
-        let row=self.base.collection().find_one_and_update(
-            doc!{"_id":id,"owner_user_id":owner,"revoked_at":null,"revision":i64::from(expected_revision)},
-            doc!{"$set":{"revoked_at":now},"$inc":{"revision":1}},
-        ).return_document(ReturnDocument::After).await?;
-        Ok(row)
+        let Ok(exp_rev) = i32::try_from(expected_revision) else {
+            return Ok(None);
+        };
+        if exp_rev == i32::MAX {
+            return Ok(None);
+        }
+
+        let sql = format!(
+            "UPDATE device_share_grants \
+             SET revoked_at = $4, \
+                 revision = revision + 1 \
+             WHERE id = $1 \
+               AND owner_user_id = $2 \
+               AND revoked_at IS NULL \
+               AND revision = $3 \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(owner)
+            .bind(exp_rev)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        row.as_ref().map(row_to_grant).transpose()
     }
+}
+
+fn row_to_grant(row: &PgRow) -> DaoResult<DeviceShareGrant> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let device_id: ObjectId = row.try_get("device_id").map_err(map_pg_err)?;
+    let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+    let owner_user_id: ObjectId = row.try_get("owner_user_id").map_err(map_pg_err)?;
+    let recipient_user_id: ObjectId = row.try_get("recipient_user_id").map_err(map_pg_err)?;
+    let permissions_val: serde_json::Value = row.try_get("permissions").map_err(map_pg_err)?;
+    let permissions: DeviceSharePermissions = PgDaoHelpers::from_jsonb(permissions_val)?;
+    let raw_ports: Vec<i32> = row.try_get("tcp_ports").map_err(map_pg_err)?;
+    let tcp_ports = raw_ports
+        .into_iter()
+        .map(|p| {
+            u16::try_from(p)
+                .map_err(|_| DaoError::Other(format!("invalid device_share_grants.tcp_port: {p}")))
+        })
+        .collect::<DaoResult<Vec<u16>>>()?;
+    let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_pg_err)?;
+    let expires_at: DateTime<Utc> = row.try_get("expires_at").map_err(map_pg_err)?;
+    let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").map_err(map_pg_err)?;
+    let revision_i32: i32 = row.try_get("revision").map_err(map_pg_err)?;
+    let revision = u32::try_from(revision_i32).unwrap_or(0);
+    let ssh_account: Option<String> = row.try_get("ssh_account").map_err(map_pg_err)?;
+
+    Ok(DeviceShareGrant {
+        id: Some(id),
+        device_id,
+        tenant_id,
+        owner_user_id,
+        recipient_user_id,
+        permissions,
+        tcp_ports,
+        created_at,
+        expires_at,
+        revoked_at,
+        revision,
+        ssh_account,
+    })
 }

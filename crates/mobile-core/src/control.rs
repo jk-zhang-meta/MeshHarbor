@@ -26,8 +26,10 @@ use crate::error::{MobileError, Result};
 use crate::overlay::{OverlayEngine, connect_protected_ws};
 use crate::types::{AccountProfile, MobileOs, OverlayBridge, SharedSocketProtector};
 
-const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+/// Coalesced mobile WS cadence (unifies previous 25s ping + 30s heartbeat into one wakeup).
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// Suppress redundant WS `Ping` when inbound traffic arrived within this window.
+const WS_PING_SUPPRESS_WINDOW: Duration = Duration::from_secs(20);
 const WS_RX_DEADLINE: Duration = Duration::from_secs(80);
 const WS_BACKOFF_MAX: Duration = Duration::from_secs(15);
 
@@ -493,13 +495,12 @@ impl ControlPlane {
         info!("control ws: connected; sent rc:agent.hello + rc:overlay.join");
         self.emit_event(json!({ "type": "control.connected" }));
 
-        let mut keepalive = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
-
-        let mut heartbeat = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat.tick().await;
+        // Coalesced single 30s cadence: always send required app heartbeat and check
+        // independent RX liveness deadline; suppress redundant WS Ping when inbound
+        // frames recently arrived (halving cellular radio wakeups).
+        let mut cadence = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
+        cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        cadence.tick().await;
 
         let mut last_rx = Instant::now();
 
@@ -513,16 +514,12 @@ impl ControlPlane {
                     info!("control ws: network rebind — cycling WS");
                     return WsExit::ReconnectImmediate;
                 }
-                _ = keepalive.tick() => {
-                    if last_rx.elapsed() > WS_RX_DEADLINE {
-                        warn!(silent_s = last_rx.elapsed().as_secs(), "control ws: RX deadline exceeded — half-open socket");
+                _ = cadence.tick() => {
+                    let silent = last_rx.elapsed();
+                    if silent > WS_RX_DEADLINE {
+                        warn!(silent_s = silent.as_secs(), "control ws: RX deadline exceeded — half-open socket");
                         return WsExit::ReconnectBackoff(true);
                     }
-                    if tx.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        return WsExit::ReconnectBackoff(true);
-                    }
-                }
-                _ = heartbeat.tick() => {
                     let hb = json!({
                         "t": "rc:agent.heartbeat",
                         "rss_mb": 0,
@@ -530,6 +527,11 @@ impl ControlPlane {
                         "active_sessions": 0
                     });
                     if tx.send(Message::Text(hb.to_string().into())).await.is_err() {
+                        return WsExit::ReconnectBackoff(true);
+                    }
+                    if silent >= WS_PING_SUPPRESS_WINDOW
+                        && tx.send(Message::Ping(Vec::new().into())).await.is_err()
+                    {
                         return WsExit::ReconnectBackoff(true);
                     }
                 }

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::ws::dispatcher::send_to_connection_routed;
 use meshharbor_core::{WsCtx, WsHandler};
 use meshharbor_remote_control::models::RpcCap;

@@ -23,7 +23,7 @@
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use meshharbor_remote_control::models::{OverlayNetwork, overlay_host};
 use meshharbor_services::dao::overlay_network::OverlayNetworkDao;
@@ -102,12 +102,10 @@ async fn join(ws: &mut Ws, seed: u8) -> Value {
 
 /// Drive the tenant's IPAM cursor to `next`, faking the devices between.
 async fn set_cursor(app: &TestApp, network_id: ObjectId, next: u32) {
-    OverlayNetworkDao::new(&app.db)
-        .base
-        .update_one(
-            doc! { "_id": network_id },
-            doc! { "$set": { "next_host": next as i64 } },
-        )
+    sqlx::query("UPDATE overlay_networks SET next_host = $1 WHERE id = $2")
+        .bind(i64::from(next))
+        .bind(network_id)
+        .execute(app.db.pool())
         .await
         .unwrap();
 }
@@ -171,7 +169,7 @@ async fn a_device_past_the_block_ceiling_joins_into_an_appended_block() {
     let crosser_ip = nm2["self_ip"].as_str().unwrap().to_string();
 
     // The org grew.
-    let grown = dao.base.find_by_id(network_id).await.unwrap();
+    let grown = dao.find_by_id(network_id).await.unwrap();
     let blocks = dao.block_list(&grown).await;
     assert_eq!(
         blocks.cidrs().len(),
@@ -246,15 +244,14 @@ async fn a_device_past_the_block_ceiling_joins_into_an_appended_block() {
     );
 
     // The point of growth: the first device did not move.
-    let still = app
-        .db
-        .collection::<bson::Document>("overlay_nodes")
-        .find_one(doc! { "_id": first_agent_node_id(&app, &first_agent).await })
+    let still_ip: String = sqlx::query_scalar("SELECT overlay_ip FROM overlay_nodes WHERE id = $1")
+        .bind(first_agent_node_id(&app, &first_agent).await)
+        .fetch_optional(app.db.pool())
         .await
         .unwrap()
         .expect("the first node still exists");
     assert_eq!(
-        still.get_str("overlay_ip").unwrap(),
+        still_ip,
         first_ip,
         "growth must not move an existing device's address"
     );
@@ -270,12 +267,12 @@ async fn a_device_past_the_block_ceiling_joins_into_an_appended_block() {
 /// The overlay node row id backing an agent.
 async fn first_agent_node_id(app: &TestApp, agent_id: &str) -> ObjectId {
     let aid = ObjectId::parse_str(agent_id).unwrap();
-    app.db
-        .collection::<bson::Document>("overlay_nodes")
-        .find_one(doc! { "node_ref.id": aid, "deleted_at": null })
-        .await
-        .unwrap()
-        .expect("the agent has an overlay node")
-        .get_object_id("_id")
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT id FROM overlay_nodes WHERE node_ref_id = $1 AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(aid)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .expect("the agent has an overlay node")
 }

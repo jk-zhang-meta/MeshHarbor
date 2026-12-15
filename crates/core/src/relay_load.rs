@@ -421,10 +421,10 @@ pub fn spawn_poller(
                             if delta == 0 {
                                 continue;
                             }
-                            let Ok(nid) = bson::oid::ObjectId::parse_str(network) else {
+                            let Ok(nid) = meshharbor_id::ObjectId::parse_str(network) else {
                                 continue;
                             };
-                            match nets.base.find_by_id(nid).await {
+                            match nets.find_by_id(nid).await {
                                 Ok(n) => {
                                     if let Err(e) = st
                                         .add_usage(

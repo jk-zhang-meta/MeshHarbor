@@ -83,16 +83,54 @@ function checkCssAndRustContracts() {
   assert.doesNotMatch(webCss, /@keyframes\s+mh-breathe/, 'web theme.css must not define infinite box-shadow mh-breathe');
   assert.doesNotMatch(webCss, /animation:\s*mh-breathe/, 'web theme.css must not animate online dots with mh-breathe');
 
+  const tauriConf = JSON.parse(fs.readFileSync(path.join(desktopDir, 'tauri.conf.json'), 'utf8'));
+  assert.deepEqual(tauriConf.app.windows, [], 'tauri.conf.json must declare empty windows[] for Tier 0 silent boot');
+
   const mainRs = fs.readFileSync(path.join(desktopDir, 'src/main.rs'), 'utf8');
+  assert.match(mainRs, /mod\s+window_mgr;/, 'main.rs must wire window_mgr lifecycle coordinator');
   assert.match(mainRs, /pub\(crate\)\s+fn\s+hide_webview_window/, 'main.rs must define hide_webview_window');
   assert.match(mainRs, /pub\(crate\)\s+fn\s+show_webview_window/, 'main.rs must define show_webview_window');
-  assert.match(mainRs, /AsRef::<tauri::Webview>::as_ref\(&window\)\.hide\(\)/, 'main.rs setup must hide webview on hidden tray startup');
+  assert.match(mainRs, /window_mgr::is_main_window_hidden\(\)/, 'main.rs is_main_window_hidden must delegate atomically to window_mgr');
   assert.match(mainRs, /for\s+wv\s+in\s+window\.webviews\(\)/, 'main.rs CloseRequested/minimize must hide attached webviews');
   assert.match(mainRs, /HIDDEN_WEBVIEW_LABELS/, 'main.rs must track per-window hidden webviews across all windows');
   assert.match(mainRs, /SetMemoryUsageTargetLevel/, 'main.rs must set WebView2 low-memory target on hide');
-  assert.match(mainRs, /TrySuspend/, 'main.rs must suspend hidden WebView2 after grace period');
+  assert.doesNotMatch(mainRs, /TrySuspendCompletedHandler|\.TrySuspend\(/, 'main.rs must NOT call WebView2 TrySuspend (CodexDesign-3 P1)');
+  assert.doesNotMatch(mainRs, /WEBVIEW_VIS_GEN/, 'main.rs must NOT keep legacy resettable WEBVIEW_VIS_GEN map');
+  assert.match(mainRs, /RunEvent::ExitRequested\s*\{[\s\S]*!companion_hello::is_explicit_quit\(\)[\s\S]*api\.prevent_exit\(\)/, 'main.rs must prevent implicit exit on window destroy');
   assert.match(mainRs, /FindFirstChangeNotificationW/, 'main.rs must use event-driven OS directory watch for Windows exit sentinels');
   assert.match(mainRs, /consent_watch_wake\(\)\.notified\(\)\.await/, 'main.rs consent_watch_loop must park on Notify when gated off');
+  assert.match(mainRs, /confirmed_presented/, 'main.rs consent_watch_loop must track confirmed_presented separately from pending');
+
+  const companionHelloRs = fs.readFileSync(path.join(desktopDir, 'src/companion_hello.rs'), 'utf8');
+  assert.match(companionHelloRs, /static\s+EXPLICIT_QUIT:\s*AtomicBool/, 'companion_hello.rs must centralize EXPLICIT_QUIT');
+
+  const windowMgrRs = fs.readFileSync(path.join(desktopDir, 'src/window_mgr.rs'), 'utf8');
+  assert.match(windowMgrRs, /MESHHARBOR_DESKTOP_MAIN_EVICT/, 'window_mgr.rs must honor MESHHARBOR_DESKTOP_MAIN_EVICT');
+  assert.match(windowMgrRs, /DESTROY_COOLDOWN:\s*Duration\s*=\s*Duration::from_millis\(180\)/, 'window_mgr.rs must enforce >=150ms post-Destroyed cooldown');
+  assert.match(windowMgrRs, /pub\s+enum\s+LeaseKind/, 'window_mgr.rs must define serialized LeaseKind');
+  for (const kind of [
+    'NativeDialog',
+    'EditorDirty',
+    'EditorSaving',
+    'ExportActive',
+    'LoginInteractive',
+    'AccountTransition',
+    'FirstRunInteractive',
+    'ConsentFallback',
+  ]) {
+    assert.match(windowMgrRs, new RegExp(`\\b${kind}\\b`), `window_mgr.rs LeaseKind missing ${kind}`);
+  }
+  assert.match(windowMgrRs, /pub\s+async\s+fn\s+cmd_window_ready/, 'window_mgr.rs must expose cmd_window_ready');
+  assert.match(windowMgrRs, /WebviewUrl::App\(url_str\.into\(\)\)/, 'window_mgr.rs must launch index.html#<route>');
+
+  for (const rel of ['src/main.rs', 'src/tray.rs', 'src/panels.rs', 'src/commands.rs', 'src/editor.rs']) {
+    const src = fs.readFileSync(path.join(desktopDir, rel), 'utf8');
+    assert.doesNotMatch(
+      src,
+      /\.get_webview_window\(\s*"main"\s*\)/,
+      `${rel} must route all "main" accesses through window_mgr instead of direct get_webview_window("main")`,
+    );
+  }
 
   const panelsRs = fs.readFileSync(path.join(desktopDir, 'src/panels.rs'), 'utf8');
   assert.match(panelsRs, /crate::hide_webview_window\(&w\)/, 'panels::hide must hide webview too');
@@ -100,17 +138,34 @@ function checkCssAndRustContracts() {
   assert.match(panelsRs, /crate::show_embedded_webview\(win\)/, 'panels::present must reveal embedded webview');
   assert.match(panelsRs, /Condvar/, 'panels.rs reveal_watch must park on Condvar when banner is inactive');
   assert.doesNotMatch(panelsRs, /std::thread::sleep\(TICK\)/, 'panels.rs reveal_watch must not spin with unconditional 120ms sleep');
+  assert.match(panelsRs, /PANEL_EVICT_DELAY:\s*Duration\s*=\s*Duration::from_secs\(30\)/, 'panels.rs must evict idle panels 30s after logical end');
+  assert.match(panelsRs, /OpenIntent::consent_fallback\(\)/, 'panels.rs must trigger cold-main consent fallback when panel creation fails');
+
+  const webProxyRs = fs.readFileSync(path.join(desktopDir, 'src/web_proxy.rs'), 'utf8');
+  assert.match(webProxyRs, /pub\s+fn\s+before_any_webview\(\)/, 'web_proxy.rs must preserve Windows before_any_webview');
+  assert.match(webProxyRs, /pub\s+fn\s+apply_to_webview_window/, 'web_proxy.rs must decouple Linux WebKitGTK proxy init from eager main');
 
   const commandsRs = fs.readFileSync(path.join(desktopDir, 'src/commands.rs'), 'utf8');
   assert.match(commandsRs, /SERVICE_PROBE_CACHE/, 'commands.rs must cache service-state probes');
   assert.match(commandsRs, /SERVER_ORIGIN_CACHE/, 'commands.rs must cache server_origin lookups');
   assert.match(commandsRs, /service_kind_from_node_status/, 'commands.rs must derive service flavor from live LocalAPI NodeStatus');
+  assert.match(commandsRs, /LeaseKind::NativeDialog/, 'commands.rs file pickers must hold RAII NativeDialog lease');
+
+  const editorRs = fs.readFileSync(path.join(desktopDir, 'src/editor.rs'), 'utf8');
+  assert.match(editorRs, /LeaseKind::NativeDialog/, 'editor.rs music picker must hold RAII NativeDialog lease');
+  assert.match(editorRs, /LeaseKind::ExportActive/, 'editor.rs export engine must hold RAII ExportActive lease');
 
   const pmtilesRs = fs.readFileSync(path.join(desktopDir, 'src/pmtiles_proxy.rs'), 'utf8');
   assert.match(pmtilesRs, /cached_server_origin\(\)/, 'pmtiles_proxy.rs must read cached server_origin per tile range');
 
   const trayRs = fs.readFileSync(path.join(desktopDir, 'src/tray.rs'), 'utf8');
   assert.match(trayRs, /localapi_pool::with_client/, 'tray.rs watchers must reuse pooled persistent LocalAPI connections');
+  assert.match(trayRs, /TASKBAR_DARK_CACHE/, 'tray.rs must cache Windows taskbar_dark() with 60s TTL');
+  assert.match(trayRs, /const\s+MENU_INSERT_POS:\s*usize\s*=\s*7/, 'tray.rs must preserve GPU MENU_INSERT_POS = 7');
+  assert.match(trayRs, /&sep,\s*&vpn_status,\s*&vpn_toggle,\s*&vpn_mode_sub,\s*&vpn_sysproxy,\s*&vpn_group_sub/, 'tray.rs must insert VPN block after sep');
+  assert.equal((trayRs.match(/\.set_menu\(/g) || []).length, 1, 'tray.rs must NEVER call TrayIcon::set_menu() after install()');
+  assert.match(trayRs, /tray_vpn_grp:/, 'tray.rs must use opaque generation-bound VPN group member menu IDs');
+  assert.match(trayRs, /restore_vpn_checkmarks/, 'tray.rs must protect against native OS CheckMenuItem auto-toggle');
 
   const gpuJs = fs.readFileSync(path.join(frontDir, 'gpu.js'), 'utf8');
   assert.match(gpuJs, /if\s*\(document\.hidden\)\s*\{\s*clearTimer\(\);\s*stopTickTimer\(\);/, 'gpu.js must stop tickTimer when document is hidden');
@@ -374,10 +429,361 @@ async function testNetworkMapDedupeAndHiddenSkip() {
   ctrl.destroy();
 }
 
+async function testOnboardingAndSettingsHiddenTimerCleanup() {
+  // 1) settings.js: logTimer suspends on visibilitychange->hidden WITHOUT clearing
+  //    #log-follow.checked, and resumes automatically on visibilitychange->visible.
+  {
+    const clock = makeFakeClock();
+    const docListeners = new Map();
+    const elListeners = new Map();
+    const makeEl = (id) => ({
+      id,
+      value: 'agent',
+      checked: false,
+      hidden: false,
+      textContent: '',
+      scrollHeight: 100,
+      scrollTop: 0,
+      clientHeight: 100,
+      dataset: {},
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute() {},
+      replaceChildren() {},
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      addEventListener(ev, fn) {
+        const key = id + ':' + ev;
+        (elListeners.get(key) || elListeners.set(key, []).get(key)).push(fn);
+      },
+    });
+    const elems = {
+      'log-follow': makeEl('log-follow'),
+      'log-source': makeEl('log-source'),
+      'log-view': makeEl('log-view'),
+      'log-filter': makeEl('log-filter'),
+      'log-path': makeEl('log-path'),
+    };
+    const doc = {
+      hidden: false,
+      visibilityState: 'visible',
+      documentElement: { dataset: {}, classList: { toggle() {} } },
+      body: { dataset: {} },
+      getElementById: (id) => elems[id] || null,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: () => makeEl('dyn'),
+      addEventListener(ev, fn) {
+        (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn);
+      },
+      dispatch(ev, detail) {
+        for (const fn of docListeners.get(ev) || []) fn(detail || {});
+      },
+    };
+    let tailCalls = 0;
+    const realm = {
+      document: doc,
+      console,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      window: {
+        MeshHarbor: {
+          $: (id) => elems[id] || null,
+          invoke: async (cmd) => {
+            if (cmd === 'cmd_tail_log') {
+              tailCalls += 1;
+              return { path: '/tmp/agent.log', size: 10, content: 'line1' };
+            }
+            return {};
+          },
+          show() {},
+          hide() {},
+          setText() {},
+          on() {},
+          get: (k) => (k === 'authEpoch' ? 1 : k === 'status' ? { enrolled: true, personal_enrolled: true } : null),
+          isPersonalSignedIn: () => true,
+          currentView: () => 'settings',
+          navigate() {},
+          refreshStatus() {},
+        },
+      },
+    };
+    realm.window.document = doc;
+    realm.globalThis = realm;
+    const ctx = vm.createContext(realm);
+    vm.runInContext(fs.readFileSync(path.join(frontDir, 'settings.js'), 'utf8'), ctx);
+    doc.dispatch('DOMContentLoaded');
+    await flushMicrotasks();
+
+    // Enable log follow -> arms 3s timer.
+    elems['log-follow'].checked = true;
+    for (const fn of elListeners.get('log-follow:change') || []) fn({ target: elems['log-follow'] });
+    await flushMicrotasks();
+    const afterEnable = tailCalls;
+    clock.advance(6000);
+    await flushMicrotasks();
+    assert.ok(tailCalls > afterEnable, 'visible settings log follow must poll');
+
+    // Hide window -> suspends logTimer while keeping checkbox checked!
+    doc.hidden = true;
+    doc.visibilityState = 'hidden';
+    doc.dispatch('visibilitychange');
+    const whileHiddenStart = tailCalls;
+    clock.advance(60_000);
+    await flushMicrotasks();
+    assert.equal(tailCalls, whileHiddenStart, 'hidden settings window must suspend logTimer with 0 polls');
+    assert.equal(elems['log-follow'].checked, true, 'hiding must preserve user log-follow checkbox preference');
+
+    // Show window -> resumes logTimer automatically!
+    doc.hidden = false;
+    doc.visibilityState = 'visible';
+    doc.dispatch('visibilitychange');
+    await flushMicrotasks();
+    const afterResume = tailCalls;
+    assert.ok(afterResume > whileHiddenStart, 'visible settings window must refresh immediately on resume');
+    clock.advance(6000);
+    await flushMicrotasks();
+    assert.ok(tailCalls > afterResume, 'visible settings window must resume 3s logTimer');
+  }
+
+  // 2) onboarding.js: 60s countdown setInterval is stored and cleared on hide / route leave.
+  {
+    const obSrc = fs.readFileSync(path.join(frontDir, 'onboarding.js'), 'utf8');
+    assert.doesNotMatch(obSrc, /^\s*setInterval\(/m, 'onboarding.js must not leak anonymous unstored setInterval');
+    assert.match(obSrc, /stopInvCountdownTimer\(\)/, 'onboarding.js must clear invCountdownTimer on hide/route exit');
+  }
+}
+
+async function testDevicesMapLibreDestroyAndReconstruct() {
+  let createCount = 0;
+  let destroyCount = 0;
+  let activeCalls = [];
+  const docListeners = new Map();
+  let curView = 'devices';
+  const makeStubEl = (id) => ({
+    id,
+    hidden: false,
+    value: '',
+    textContent: '',
+    dataset: {},
+    style: {},
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    replaceChildren() {},
+    appendChild() {},
+    focus() {},
+  });
+  const byId = Object.create(null);
+  const getEl = (id) => byId[id] || (byId[id] = makeStubEl(id));
+  const doc = {
+    hidden: false,
+    visibilityState: 'visible',
+    activeElement: null,
+    documentElement: { dataset: {}, classList: { toggle() {}, contains: () => false } },
+    body: { dataset: {} },
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => makeStubEl('dyn'),
+    addEventListener(ev, fn) {
+      (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn);
+    },
+    dispatch(ev, detail) {
+      for (const fn of docListeners.get(ev) || []) fn(detail || {});
+    },
+  };
+  const dvState = { available: true, status: { connected: true, orgs: [{ label: 'primary', primary: true }] }, peers: [] };
+  const listeners = {};
+  const realm = {
+    document: doc,
+    console,
+    CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i && i.detail; } },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MeshHarbor: {
+      $: getEl,
+      show: (el) => { if (el) el.hidden = false; },
+      hide: (el) => { if (el) el.hidden = true; },
+      setText: (el, txt) => { if (el) el.textContent = txt; },
+      invoke: async (cmd) => {
+        if (cmd === 'cmd_devices') return { items: [], total: 0, page: 1, per_page: 25 };
+        if (cmd === 'cmd_mesh') return { enabled: true, nodes: [], edges: [] };
+        return {};
+      },
+      on: (k, fn) => { (listeners[k] = listeners[k] || []).push(fn); },
+      get: (k) => (k === 'deviceView' ? dvState : k === 'authEpoch' ? 1 : k === 'status' ? { enrolled: true, personal_enrolled: true } : null),
+      isPersonalSignedIn: () => true,
+      isInvitedOnly: () => false,
+      appMode: () => 'signedIn',
+      currentView: () => curView,
+      navigate() {},
+      Grid: { create: () => ({ render() {}, patchLive() {}, relayout() {}, setStorageKey() {}, openMenu() {}, reset() {}, customized: () => false, visibleCount: () => 5, totalCount: () => 5 }) },
+      Mesh: { create: () => ({ render() {}, rerender() {} }) },
+      NetworkMap: {
+        create: () => {
+          createCount += 1;
+          return {
+            setActive: (v) => activeCalls.push(v),
+            setDevices() {},
+            setLiveContext() {},
+            setMesh() {},
+            setLang() {},
+            resetOrg() {},
+            destroy: () => { destroyCount += 1; },
+          };
+        },
+      },
+    },
+  };
+  realm.window = realm;
+  realm.globalThis = realm;
+  const ctx = vm.createContext(realm);
+  vm.runInContext(fs.readFileSync(path.join(frontDir, 'devices.js'), 'utf8'), ctx);
+  doc.dispatch('DOMContentLoaded');
+  assert.equal(createCount, 0, 'devices.js must not eagerly instantiate MapLibre before entering visible Devices');
+
+  doc.dispatch('meshharbor:view', { detail: 'devices' });
+  await flushMicrotasks();
+  assert.equal(createCount, 1, 'entering visible Devices in Globe mode must construct MapLibre');
+
+  // Hide document -> destroys MapLibre completely!
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+  doc.dispatch('visibilitychange');
+  assert.equal(destroyCount, 1, 'visibilitychange->hidden must destroy MapLibre');
+
+  // Return to visible -> cleanly reconstructs MapLibre!
+  doc.hidden = false;
+  doc.visibilityState = 'visible';
+  doc.dispatch('visibilitychange');
+  assert.equal(createCount, 2, 'visibilitychange->visible on Devices Globe must reconstruct MapLibre');
+
+  // Leave Devices view -> destroys MapLibre!
+  curView = 'overview';
+  doc.dispatch('meshharbor:view', { detail: 'overview' });
+  assert.equal(destroyCount, 2, 'leaving Devices view must destroy MapLibre');
+}
+
+async function testEditorDirtyLeaseTracking() {
+  const clock = makeFakeClock();
+  const leaseEvents = [];
+  let resolveSave = null;
+  const makeEl = (id) => ({
+    id,
+    hidden: false,
+    disabled: false,
+    value: '2',
+    textContent: '',
+    checked: false,
+    paused: true,
+    currentTime: 5,
+    dataset: {},
+    style: {},
+    classList: { toggle() {} },
+    addEventListener() {},
+    removeAttribute() {},
+    getAttribute: () => null,
+    querySelectorAll: () => [],
+    insertBefore() {},
+    pause() {},
+  });
+  const elems = Object.create(null);
+  const getEl = (id) => (elems[id] || (elems[id] = makeEl(id)));
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    getElementById: getEl,
+    createElement: () => makeEl('btn'),
+    addEventListener() {},
+    dispatchEvent() {},
+  };
+  const realm = {
+    document: doc,
+    console,
+    CustomEvent: class CustomEvent { constructor(t) { this.type = t; } },
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    window: {
+      MeshHarbor: {
+        $: getEl,
+        show: (el) => { if (el) el.hidden = false; },
+        hide: (el) => { if (el) el.hidden = true; },
+        setText: (id, txt) => { getEl(id).textContent = txt; },
+        fmtBytes: () => '1 MiB',
+        setLifecycleLease: (kind, active) => leaseEvents.push({ kind, active }),
+        invoke: (cmd) => {
+          if (cmd === 'cmd_media_probe') return Promise.resolve({ ev: 'probe', editable: true, duration_ms: 10000, audio: true });
+          if (cmd === 'cmd_edit_load') return Promise.resolve(null);
+          if (cmd === 'cmd_export_status') return Promise.resolve({ running: false });
+          if (cmd === 'cmd_edit_save') {
+            return new Promise((res) => { resolveSave = res; });
+          }
+          return Promise.resolve(null);
+        },
+      },
+    },
+  };
+  realm.window.document = doc;
+  realm.globalThis = realm;
+  const ctx = vm.createContext(realm);
+  vm.runInContext(fs.readFileSync(path.join(frontDir, 'editor.js'), 'utf8'), ctx);
+
+  await realm.window.MeshHarborEditor.open('demo.mp4');
+  assert.equal(realm.window.MeshHarborEditor.isDirty(), false);
+
+  // Trigger an edit via #ed-cut -> marks editor_dirty immediately!
+  const listeners = new Map();
+  getEl('ed-cut').addEventListener = (ev, fn) => listeners.set(ev, fn);
+  // Re-wire by triggering volume input? Even simpler: inspect button listener from boot!
+  // Let's re-run with tracked listeners on #ed-cut.
+  const cutListeners = [];
+  elems['ed-cut'] = Object.assign(makeEl('ed-cut'), {
+    addEventListener: (ev, fn) => { if (ev === 'click') cutListeners.push(fn); },
+  });
+  const ctx2 = vm.createContext(realm);
+  vm.runInContext(fs.readFileSync(path.join(frontDir, 'editor.js'), 'utf8'), ctx2);
+  leaseEvents.length = 0;
+  await realm.window.MeshHarborEditor.open('demo.mp4');
+  cutListeners[0]();
+  assert.equal(realm.window.MeshHarborEditor.isDirty(), true, 'unsaved edit must set isDirty=true');
+  assert.ok(
+    leaseEvents.some((e) => e.kind === 'editor_dirty' && e.active === true),
+    'unsaved edit must acquire editor_dirty lease',
+  );
+
+  // Advance debounce (400ms) -> enters cmd_edit_save (editor_saving=true).
+  clock.advance(450);
+  await flushMicrotasks();
+  assert.ok(
+    leaseEvents.some((e) => e.kind === 'editor_saving' && e.active === true),
+    'in-flight save must acquire editor_saving lease',
+  );
+  assert.ok(resolveSave, 'cmd_edit_save should be in flight');
+
+  // Complete save -> clears editor_dirty and editor_saving!
+  resolveSave();
+  await flushMicrotasks();
+  assert.equal(realm.window.MeshHarborEditor.isDirty(), false, 'completed save must clear isDirty');
+  const lastDirty = [...leaseEvents].reverse().find((e) => e.kind === 'editor_dirty');
+  const lastSaving = [...leaseEvents].reverse().find((e) => e.kind === 'editor_saving');
+  assert.equal(lastDirty && lastDirty.active, false, 'editor_dirty lease must clear after save');
+  assert.equal(lastSaving && lastSaving.active, false, 'editor_saving lease must clear after save');
+}
+
 async function main() {
   checkCssAndRustContracts();
   await testHiddenPollingThrottle();
   await testNetworkMapDedupeAndHiddenSkip();
+  await testOnboardingAndSettingsHiddenTimerCleanup();
+  await testDevicesMapLibreDestroyAndReconstruct();
+  await testEditorDirtyLeaseTracking();
   console.log('idle-gpu-and-hidden-throttle: ok');
 }
 

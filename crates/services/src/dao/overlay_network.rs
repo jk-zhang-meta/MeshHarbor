@@ -1,34 +1,128 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, doc, oid::ObjectId};
-use meshharbor_remote_control::models::{BlockList, OverlayAclMode, OverlayNetwork, PeerRelayMode};
-use mongodb::Database;
-use mongodb::options::ReturnDocument;
+use chrono::{DateTime, Utc};
+use meshharbor_db::{
+    Database,
+    sqlx::{self, Row},
+};
+use meshharbor_id::{ObjectId, now_ms_truncated};
+use meshharbor_remote_control::models::{
+    BlockList, NetworkZone, OverlayAclMode, OverlayNetwork, PeerRelayMode, ServerLink,
+    cidr_max_host,
+};
 
-use super::base::{BaseDao, DaoError, DaoResult};
+use super::base::{DaoError, DaoResult, PgDaoHelpers, map_pg_err};
 use super::overlay_block::OverlayBlockDao;
 
+const SELECT_COLS: &str = "id, tenant_id, cidr, next_host, free_hosts, mtu, acl_mode, \
+                           peer_relay_mode, server_links, auth_revision, zones, zone_revision, \
+                           vpn_auth_secret, vpn_revision, created_at, updated_at";
+
+fn acl_mode_to_str(mode: OverlayAclMode) -> &'static str {
+    match mode {
+        OverlayAclMode::Off => "off",
+        OverlayAclMode::Warn => "warn",
+        OverlayAclMode::Enforce => "enforce",
+    }
+}
+
+fn str_to_acl_mode(raw: &str) -> DaoResult<OverlayAclMode> {
+    match raw {
+        "off" => Ok(OverlayAclMode::Off),
+        "warn" => Ok(OverlayAclMode::Warn),
+        "enforce" => Ok(OverlayAclMode::Enforce),
+        other => Err(DaoError::Other(format!(
+            "unknown overlay_networks.acl_mode value: {other:?}"
+        ))),
+    }
+}
+
+fn peer_relay_mode_to_str(mode: PeerRelayMode) -> &'static str {
+    match mode {
+        PeerRelayMode::Off => "off",
+        PeerRelayMode::Warn => "warn",
+        PeerRelayMode::On => "on",
+        PeerRelayMode::Auto => "auto",
+    }
+}
+
+fn str_to_peer_relay_mode(raw: &str) -> DaoResult<PeerRelayMode> {
+    match raw {
+        "off" => Ok(PeerRelayMode::Off),
+        "warn" => Ok(PeerRelayMode::Warn),
+        "on" => Ok(PeerRelayMode::On),
+        "auto" => Ok(PeerRelayMode::Auto),
+        other => Err(DaoError::Other(format!(
+            "unknown overlay_networks.peer_relay_mode value: {other:?}"
+        ))),
+    }
+}
+
+fn row_to_network(row: &sqlx::postgres::PgRow) -> DaoResult<OverlayNetwork> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+    let cidr: String = row.try_get("cidr").map_err(map_pg_err)?;
+    let next_host_i64: i64 = row.try_get("next_host").map_err(map_pg_err)?;
+    let free_hosts_i64: Vec<i64> = row.try_get("free_hosts").map_err(map_pg_err)?;
+    let mtu_i16: i16 = row.try_get("mtu").map_err(map_pg_err)?;
+    let acl_mode_raw: String = row.try_get("acl_mode").map_err(map_pg_err)?;
+    let peer_relay_mode_raw: String = row.try_get("peer_relay_mode").map_err(map_pg_err)?;
+    let server_links_val: serde_json::Value = row.try_get("server_links").map_err(map_pg_err)?;
+    let auth_revision_i64: i64 = row.try_get("auth_revision").map_err(map_pg_err)?;
+    let zones_val: serde_json::Value = row.try_get("zones").map_err(map_pg_err)?;
+    let zone_revision_i64: i64 = row.try_get("zone_revision").map_err(map_pg_err)?;
+    let vpn_auth_secret: Option<String> = row.try_get("vpn_auth_secret").map_err(map_pg_err)?;
+    let vpn_revision_i64: i64 = row.try_get("vpn_revision").map_err(map_pg_err)?;
+    let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_pg_err)?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_pg_err)?;
+
+    let server_links: Vec<ServerLink> = PgDaoHelpers::from_jsonb(server_links_val)?;
+    let zones: Vec<NetworkZone> = PgDaoHelpers::from_jsonb(zones_val)?;
+
+    Ok(OverlayNetwork {
+        id: Some(id),
+        tenant_id,
+        cidr,
+        next_host: u32::try_from(next_host_i64).unwrap_or(1),
+        free_hosts: free_hosts_i64
+            .into_iter()
+            .filter_map(|v| u32::try_from(v).ok())
+            .collect(),
+        mtu: u16::try_from(mtu_i16).unwrap_or(OverlayNetwork::DEFAULT_MTU),
+        acl_mode: str_to_acl_mode(&acl_mode_raw)?,
+        peer_relay_mode: str_to_peer_relay_mode(&peer_relay_mode_raw)?,
+        server_links,
+        auth_revision: u64::try_from(auth_revision_i64).unwrap_or(0),
+        zones,
+        zone_revision: u64::try_from(zone_revision_i64).unwrap_or(0),
+        vpn_auth_secret,
+        vpn_revision: u64::try_from(vpn_revision_i64).unwrap_or(0),
+        created_at,
+        updated_at,
+    })
+}
+
 /// IPAM authority for tenant overlay networks. One row per tenant; the
-/// host cursor (`next_host`) is bumped atomically so concurrent joins
-/// never collide on an overlay IP.
+/// host cursor (`next_host`) and recycled pool (`free_hosts`) are serialized
+/// inside a PostgreSQL row-locked transaction so concurrent joins never collide
+/// on an overlay IP.
+#[derive(Clone)]
 pub struct OverlayNetworkDao {
-    pub base: BaseDao<OverlayNetwork>,
+    db: Database,
     /// P2b — the global block registry. Owned here (not injected) because
     /// carving a block is part of creating a network: every caller of
     /// `get_or_create` must get a network whose CIDR already matches the
     /// registry, or the two authorities drift.
     blocks: OverlayBlockDao,
     /// P2b — when set, a NEWLY created network is carved a block of this
-    /// prefix instead of sharing the legacy `100.64.0.0/10`. `None` (the
-    /// default, and the shipped default until the flag is flipped per
-    /// deployment) keeps the pre-P2b behaviour exactly.
+    /// prefix instead of sharing the legacy `100.64.0.0/10`.
     block_prefix: Option<u8>,
 }
 
 impl OverlayNetworkDao {
     pub fn new(db: &Database) -> Self {
         Self {
-            base: BaseDao::new(db, OverlayNetwork::COLLECTION),
+            db: db.clone(),
             blocks: OverlayBlockDao::new(db),
             block_prefix: None,
         }
@@ -49,16 +143,6 @@ impl OverlayNetworkDao {
     }
 
     /// FR-47 P5b — a network's address space as a [`BlockList`].
-    ///
-    /// One entry today for every network in existence, so this is the
-    /// single-block path and therefore byte-for-byte the old
-    /// `overlay_ip`/`overlay_host` behaviour (pinned by
-    /// `a_single_block_list_is_exactly_the_old_pair`). It becomes multi-entry
-    /// only once P5c starts appending blocks on exhaustion.
-    ///
-    /// Falls back to the network's own `cidr` when the registry has nothing:
-    /// that is a LEGACY network on the shared `/10`, which never had a block
-    /// row and must still be addressable.
     pub async fn block_list(&self, net: &OverlayNetwork) -> BlockList {
         let Some(network_id) = net.id else {
             return BlockList::single(&net.cidr);
@@ -69,10 +153,6 @@ impl OverlayNetworkDao {
             .await
         {
             Ok(blocks) if !blocks.is_empty() => BlockList::new(blocks.into_iter().map(|b| b.cidr)),
-            // A registry read failure must not invent an address space. The
-            // network's own cidr is what every pre-P5b code path used, so
-            // falling back to it degrades to today's behaviour rather than to
-            // an empty list that would refuse every lease.
             Ok(_) => BlockList::single(&net.cidr),
             Err(e) => {
                 tracing::warn!(%network_id, %e, "overlay: block list read failed; using the network cidr");
@@ -86,100 +166,116 @@ impl OverlayNetworkDao {
         self.block_prefix
     }
 
+    pub async fn find_by_id(&self, network_id: ObjectId) -> DaoResult<OverlayNetwork> {
+        let sql = format!("SELECT {SELECT_COLS} FROM overlay_networks WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(network_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_network(&row)
+    }
+
+    /// List every overlay network across all tenants (used by global block
+    /// administration routes).
+    pub async fn list_all(&self) -> DaoResult<Vec<OverlayNetwork>> {
+        let sql = format!("SELECT {SELECT_COLS} FROM overlay_networks");
+        let rows = sqlx::query(&sql)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_network).collect()
+    }
+
     /// The tenant's network if it HAS one, without creating it.
-    ///
-    /// [`Self::get_or_create`] is right for anything joining the mesh;
-    /// teardown paths (archiving an org) must not conjure a network row for
-    /// a tenant that never had one just to ask whether it did.
     pub async fn find_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<Option<OverlayNetwork>> {
-        self.base.find_one(doc! { "tenant_id": tenant_id }).await
+        let sql = format!("SELECT {SELECT_COLS} FROM overlay_networks WHERE tenant_id = $1");
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_network).transpose()
     }
 
     /// FR-134 — every overlay network that has at least one logical zone configured,
     /// used at startup to warn about legacy zones that predate the non-empty gateway rule.
     pub async fn list_with_zones(&self) -> DaoResult<Vec<OverlayNetwork>> {
-        self.base
-            .find_many(doc! { "zones.0": { "$exists": true } }, None)
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM overlay_networks \
+             WHERE jsonb_array_length(zones) > 0"
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_network).collect()
     }
 
     /// Fetch the tenant's overlay network, creating it with the default
-    /// CIDR/MTU on first use. Race-safe via the `(tenant_id)` unique
-    /// index: a losing concurrent insert re-reads the winner's row.
+    /// CIDR/MTU on first use. Race-safe via `ON CONFLICT (tenant_id) DO NOTHING`:
+    /// a losing concurrent insert re-reads the winner's row.
     pub async fn get_or_create(&self, tenant_id: ObjectId) -> DaoResult<OverlayNetwork> {
-        if let Some(mut net) = self.base.find_one(doc! { "tenant_id": tenant_id }).await? {
+        if let Some(mut net) = self.find_for_tenant(tenant_id).await? {
             if net.auth_revision == 0 {
                 if let Some(id) = net.id {
-                    let _ = self
-                        .base
-                        .update_one(
-                            doc! {
-                                "_id": id,
-                                "$or": [
-                                    { "auth_revision": { "$exists": false } },
-                                    { "auth_revision": { "$lt": 1i64 } },
-                                ],
-                            },
-                            doc! { "$set": { "auth_revision": 1i64 } },
-                        )
-                        .await;
+                    let _ = sqlx::query(
+                        "UPDATE overlay_networks \
+                         SET auth_revision = 1 \
+                         WHERE id = $1 AND auth_revision < 1",
+                    )
+                    .bind(id)
+                    .execute(self.db.pool())
+                    .await;
                 }
                 net.auth_revision = 1;
             }
             return self.ensure_block(net).await;
         }
-        let now = DateTime::now();
-        let net = OverlayNetwork {
-            id: None,
-            tenant_id,
-            cidr: OverlayNetwork::DEFAULT_CIDR.to_string(),
-            // Host 0 is the network address — start handing out from 1.
-            next_host: 1,
-            free_hosts: Vec::new(),
-            mtu: OverlayNetwork::DEFAULT_MTU,
-            // New networks start permissive too — the ACL is opt-in per tenant
-            // so that turning the feature on can never black-hole a live mesh.
-            acl_mode: OverlayAclMode::default(),
-            peer_relay_mode: Default::default(),
-            server_links: Vec::new(),
-            auth_revision: 1,
-            zones: Vec::new(),
-            zone_revision: 0,
-            vpn_auth_secret: None,
-            vpn_revision: 0,
-            created_at: now,
-            updated_at: now,
-        };
-        let created = match self.base.insert_one(&net).await {
-            Ok(id) => self.base.find_by_id(id).await?,
-            // Lost the create race — the other writer's row is now
-            // present; read it back.
-            Err(DaoError::DuplicateKey(_)) => self
-                .base
-                .find_one(doc! { "tenant_id": tenant_id })
+
+        let id = ObjectId::new();
+        let now = now_ms_truncated();
+        let default_max_host = cidr_max_host(OverlayNetwork::DEFAULT_CIDR).map(i64::from);
+        let empty_free: Vec<i64> = Vec::new();
+        let empty_arr = serde_json::json!([]);
+
+        let sql = format!(
+            "INSERT INTO overlay_networks \
+                 (id, tenant_id, cidr, next_host, max_host, free_hosts, mtu, acl_mode, \
+                  peer_relay_mode, server_links, auth_revision, zones, zone_revision, \
+                  vpn_auth_secret, vpn_revision, created_at, updated_at) \
+             VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, 1, $9, 0, NULL, 0, $10, $10) \
+             ON CONFLICT (tenant_id) DO NOTHING \
+             RETURNING {SELECT_COLS}"
+        );
+        let inserted = sqlx::query(&sql)
+            .bind(id)
+            .bind(tenant_id)
+            .bind(OverlayNetwork::DEFAULT_CIDR)
+            .bind(default_max_host)
+            .bind(&empty_free)
+            .bind(OverlayNetwork::DEFAULT_MTU as i16)
+            .bind(acl_mode_to_str(OverlayAclMode::default()))
+            .bind(peer_relay_mode_to_str(PeerRelayMode::default()))
+            .bind(&empty_arr)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        let created = match inserted {
+            Some(row) => row_to_network(&row)?,
+            // Lost the create race — the winner's row is now committed; read it back.
+            None => self
+                .find_for_tenant(tenant_id)
                 .await?
                 .ok_or(DaoError::NotFound)?,
-            Err(e) => return Err(e),
         };
         self.ensure_block(created).await
     }
 
     /// P2b — give a VIRGIN network its own block out of the global registry.
-    ///
-    /// Idempotent and cheap: with carving off (the default) it is a pure
-    /// return, and once a network's CIDR is a block the guard below short-
-    /// circuits on the very next call, so the overlay join path pays at most
-    /// one extra query per network — ever.
-    ///
-    /// The virginity guard is deliberate. A network that has already leased
-    /// an address (`next_host > 1`, or anything in the free pool) must NOT be
-    /// silently re-based under live nodes: changing `cidr` alone would leave
-    /// every leased `overlay_ip` outside the new block, which
-    /// [`overlay_host`](meshharbor_remote_control::models::overlay_host) then
-    /// refuses to invert — the fleet would keep its old addresses while the
-    /// server believed they were unleased. Migrating a populated network is
-    /// the renumber endpoint's job: it rewrites the node rows and cycles the
-    /// sockets in the same operation.
     async fn ensure_block(&self, net: OverlayNetwork) -> DaoResult<OverlayNetwork> {
         let Some(prefix) = self.block_prefix else {
             return Ok(net);
@@ -202,20 +298,6 @@ impl OverlayNetworkDao {
             {
                 Ok(b) => b,
                 Err(e) => {
-                    // Never fail the join over this: the tenant simply stays
-                    // on the legacy shared range, which is exactly where it
-                    // was before P2b. Loud, because a full registry needs an
-                    // operator.
-                    //
-                    // FR-47 — the message names the CONSEQUENCE, not just the
-                    // failure. Landing on the shared `/10` is not a degraded
-                    // mode this tenant absorbs privately: every tenant that
-                    // takes this branch is seeded at `.1`, so they hold each
-                    // OTHER's addresses, and a device enrolled in two of them
-                    // is refused outright. That is the exact collision class
-                    // blocks exist to prevent, so an operator reading the log
-                    // has to see it stated rather than inferred from "carve
-                    // failed".
                     tracing::error!(
                         tenant_id = %net.tenant_id, %network_id, %e,
                         alert = "overlay_block_carve_failed",
@@ -228,12 +310,21 @@ impl OverlayNetworkDao {
             },
         };
 
-        self.base
-            .update_one(
-                doc! { "_id": network_id },
-                doc! { "$set": { "cidr": &block.cidr, "updated_at": DateTime::now() } },
-            )
-            .await?;
+        let now = now_ms_truncated();
+        let max_host = cidr_max_host(&block.cidr).map(i64::from);
+        sqlx::query(
+            "UPDATE overlay_networks \
+             SET cidr = $2, max_host = $3, updated_at = $4 \
+             WHERE id = $1",
+        )
+        .bind(network_id)
+        .bind(&block.cidr)
+        .bind(max_host)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
         tracing::info!(
             tenant_id = %net.tenant_id, %network_id, cidr = %block.cidr, slot = block.slot,
             "overlay blocks: carved a tenant block"
@@ -245,34 +336,36 @@ impl OverlayNetworkDao {
 
     /// P2b — commit a renumber: re-base the network on `new_cidr` and reset
     /// the IPAM cursor to match the freshly-written node addresses.
-    ///
-    /// The free pool is CLEARED, not translated: its entries are ordinals of
-    /// the OLD block, and the renumber has already compacted every live node
-    /// into the new one, so anything below the new cursor is genuinely free
-    /// and will be handed out by the cursor branch anyway.
     pub async fn apply_renumber(
         &self,
         network_id: ObjectId,
         new_cidr: &str,
         next_host: u32,
     ) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                doc! { "_id": network_id },
-                doc! { "$set": {
-                    "cidr": new_cidr,
-                    "next_host": next_host,
-                    "free_hosts": Vec::<i64>::new(),
-                    "updated_at": DateTime::now(),
-                }},
-            )
-            .await
+        let now = now_ms_truncated();
+        let max_host = cidr_max_host(new_cidr).map(i64::from);
+        let empty_free: Vec<i64> = Vec::new();
+        let res = sqlx::query(
+            "UPDATE overlay_networks \
+             SET cidr = $2, \
+                 next_host = $3, \
+                 max_host = $4, \
+                 free_hosts = $5, \
+                 updated_at = $6 \
+             WHERE id = $1",
+        )
+        .bind(network_id)
+        .bind(new_cidr)
+        .bind(i64::from(next_host))
+        .bind(max_host)
+        .bind(&empty_free)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
-    /// Set the tenant's overlay ACL posture (`off` | `warn` | `enforce`).
-    ///
-    /// Creates the network row if the tenant has never joined the overlay, so
-    /// an admin can stage the posture before the first node appears.
     /// Add, enable or disable the server link between agents `x` and `y`
     /// (replacing any row for the pair), or remove it (`enabled: None`).
     pub async fn set_server_link(
@@ -282,47 +375,65 @@ impl OverlayNetworkDao {
         y: ObjectId,
         enabled: Option<bool>,
     ) -> DaoResult<bool> {
-        let (a, b) = meshharbor_remote_control::models::ServerLink::ordered(x, y);
+        let (a, b) = ServerLink::ordered(x, y);
         self.get_or_create(tenant_id).await?;
-        self.base
-            .update_one(
-                doc! { "tenant_id": tenant_id },
-                doc! { "$pull": { "server_links": { "a": a, "b": b } } },
-            )
-            .await?;
-        let Some(enabled) = enabled else {
-            self.bump_auth_revision(tenant_id).await?;
-            return Ok(true);
+
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let row = sqlx::query(
+            "SELECT server_links FROM overlay_networks WHERE tenant_id = $1 FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let Some(row) = row else {
+            return Ok(false);
         };
-        self.base
-            .update_one(
-                doc! { "tenant_id": tenant_id },
-                doc! {
-                    "$push": { "server_links": { "a": a, "b": b, "enabled": enabled } },
-                    "$inc": { "auth_revision": 1i64 },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .await
+
+        let existing_val: serde_json::Value = row.try_get("server_links").map_err(map_pg_err)?;
+        let mut links: Vec<ServerLink> = PgDaoHelpers::from_jsonb(existing_val)?;
+        links.retain(|link| !(link.a == a && link.b == b));
+        if let Some(enabled) = enabled {
+            links.push(ServerLink { a, b, enabled });
+        }
+
+        let updated_val = PgDaoHelpers::to_jsonb(&links)?;
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE overlay_networks \
+             SET server_links = $2, \
+                 auth_revision = auth_revision + 1, \
+                 updated_at = $3 \
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .bind(updated_val)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// B3 — atomically increment and return the tenant's `auth_revision`.
     pub async fn bump_auth_revision(&self, tenant_id: ObjectId) -> DaoResult<u64> {
         self.get_or_create(tenant_id).await?;
-        let updated = self
-            .base
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id },
-                doc! {
-                    "$inc": { "auth_revision": 1i64 },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or(DaoError::NotFound)?;
-        Ok(updated.auth_revision.max(1))
+        let now = now_ms_truncated();
+        let rev: i64 = sqlx::query_scalar(
+            "UPDATE overlay_networks \
+             SET auth_revision = auth_revision + 1, \
+                 updated_at = $2 \
+             WHERE tenant_id = $1 \
+             RETURNING auth_revision",
+        )
+        .bind(tenant_id)
+        .bind(now)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(DaoError::NotFound)?;
+        Ok(u64::try_from(rev).unwrap_or(1).max(1))
     }
 
     /// B3 — read the tenant's current `auth_revision` (1 for a fresh network).
@@ -336,30 +447,29 @@ impl OverlayNetworkDao {
     pub async fn set_network_zones(
         &self,
         tenant_id: ObjectId,
-        zones: &[meshharbor_remote_control::models::NetworkZone],
+        zones: &[NetworkZone],
     ) -> DaoResult<OverlayNetwork> {
         self.get_or_create(tenant_id).await?;
-        let zones_bson = bson::to_bson(zones)?;
-        let updated = self
-            .base
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id },
-                doc! {
-                    "$set": {
-                        "zones": zones_bson,
-                        "updated_at": DateTime::now(),
-                    },
-                    "$inc": {
-                        "zone_revision": 1i64,
-                        "auth_revision": 1i64,
-                    },
-                },
-            )
-            .return_document(ReturnDocument::After)
-            .await?
+        let zones_val = PgDaoHelpers::to_jsonb(&zones)?;
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE overlay_networks \
+             SET zones = $2, \
+                 zone_revision = zone_revision + 1, \
+                 auth_revision = auth_revision + 1, \
+                 updated_at = $3 \
+             WHERE tenant_id = $1 \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(zones_val)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
             .ok_or(DaoError::NotFound)?;
-        Ok(updated)
+        row_to_network(&row)
     }
 
     /// Atomically bump `zone_revision` (and `auth_revision`) on a device
@@ -367,102 +477,74 @@ impl OverlayNetworkDao {
     /// carry a strictly newer monotonic revision.
     pub async fn bump_zone_revision(&self, tenant_id: ObjectId) -> DaoResult<OverlayNetwork> {
         self.get_or_create(tenant_id).await?;
-        let updated = self
-            .base
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id },
-                doc! {
-                    "$inc": {
-                        "zone_revision": 1i64,
-                        "auth_revision": 1i64,
-                    },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .return_document(ReturnDocument::After)
-            .await?
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE overlay_networks \
+             SET zone_revision = zone_revision + 1, \
+                 auth_revision = auth_revision + 1, \
+                 updated_at = $2 \
+             WHERE tenant_id = $1 \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
             .ok_or(DaoError::NotFound)?;
-        Ok(updated)
+        row_to_network(&row)
     }
 
     /// Atomically advance ONLY `zone_revision` (never `auth_revision`) for
     /// dynamic relay backbone endpoint refreshes using a compare-and-swap on
     /// `expected_zone_revision`.
-    ///
-    /// Returns `Ok(Some(updated))` when the CAS matched and incremented
-    /// `zone_revision`, or `Ok(None)` if the tenant network does not exist or
-    /// another writer already advanced `zone_revision`. Real zone/policy
-    /// mutations must continue calling [`Self::bump_zone_revision`] or
-    /// [`Self::set_network_zones`].
     pub async fn advance_backbone_generation_if_current(
         &self,
         tenant_id: ObjectId,
         expected_zone_revision: u64,
     ) -> DaoResult<Option<OverlayNetwork>> {
-        let filter = if expected_zone_revision == 0 {
-            doc! {
-                "tenant_id": tenant_id,
-                "$or": [
-                    { "zone_revision": { "$exists": false } },
-                    { "zone_revision": 0i64 },
-                ],
-            }
-        } else {
-            doc! {
-                "tenant_id": tenant_id,
-                "zone_revision": expected_zone_revision as i64,
-            }
-        };
-        let updated = self
-            .base
-            .collection()
-            .find_one_and_update(
-                filter,
-                doc! {
-                    "$inc": { "zone_revision": 1i64 },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .return_document(ReturnDocument::After)
-            .await?;
-        Ok(updated)
+        let expected_i64 = i64::try_from(expected_zone_revision)
+            .map_err(|_| DaoError::Validation("zone_revision overflow".to_string()))?;
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE overlay_networks \
+             SET zone_revision = zone_revision + 1, \
+                 updated_at = $3 \
+             WHERE tenant_id = $1 AND zone_revision = $2 \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(expected_i64)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_network).transpose()
     }
 
     pub async fn set_acl_mode(&self, tenant_id: ObjectId, mode: OverlayAclMode) -> DaoResult<bool> {
         self.get_or_create(tenant_id).await?;
-        self.base
-            .update_one(
-                doc! { "tenant_id": tenant_id },
-                doc! {
-                    "$set": {
-                        "acl_mode": bson::to_bson(&mode).unwrap_or(bson::Bson::Null),
-                        "updated_at": DateTime::now(),
-                    },
-                    "$inc": { "auth_revision": 1i64 },
-                },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE overlay_networks \
+             SET acl_mode = $2, \
+                 auth_revision = auth_revision + 1, \
+                 updated_at = $3 \
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .bind(acl_mode_to_str(mode))
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// FR-47 P5c — claim a host ordinal, **growing the address space** rather
     /// than refusing when it is full.
-    ///
-    /// The ordinal space is the network's blocks concatenated in allocation
-    /// order, so appending a block at the tail adds ordinals above everything
-    /// already leased and moves nothing. That is what makes growth free: no
-    /// device changes address, no WS is cycled, no version floor applies —
-    /// none of the things that make a *renumber* disruptive.
-    ///
-    /// ⚠️ Only a network that already HAS a block can grow. A legacy network
-    /// on the shared `/10` is deliberately excluded: appending to it would be
-    /// its first registry row and would re-base its addresses, which is the
-    /// renumber endpoint's job. It also cannot need this — a `/10` holds 4.19
-    /// million ordinals.
-    ///
-    /// Returns the same `Validation` exhaustion error as
-    /// [`Self::allocate_host`] when growth is impossible, so the caller's
-    /// refusal path is unchanged.
     pub async fn allocate_host_or_grow(&self, net: &OverlayNetwork, prefix: u8) -> DaoResult<u32> {
         let Some(network_id) = net.id else {
             return Err(DaoError::NotFound);
@@ -471,7 +553,7 @@ impl OverlayNetworkDao {
         match self.allocate_host(network_id, blocks.capacity()).await {
             Ok(h) => return Ok(h),
             // Only exhaustion is worth growing for. A store fault must
-            // propagate: carving a block because Mongo hiccuped would spend a
+            // propagate: carving a block because Postgres hiccuped would spend a
             // globally-unique range on a retryable error.
             Err(DaoError::Validation(_)) => {}
             Err(e) => return Err(e),
@@ -482,7 +564,7 @@ impl OverlayNetworkDao {
             .find_assigned_for_network_ordered(network_id)
             .await?;
         if assigned.is_empty() {
-            // Legacy network — see the note above. Report exhaustion as-is.
+            // Legacy network — report exhaustion as-is.
             return self.allocate_host(network_id, blocks.capacity()).await;
         }
         let seq = assigned.len() as u32;
@@ -497,159 +579,163 @@ impl OverlayNetworkDao {
              block(s) and was appended a new range; no existing device changed address"
         );
 
-        // Re-read the space WITH the new block and allocate from the extended
-        // ceiling. Deliberately a fresh read rather than arithmetic on the old
-        // capacity: the registry is the authority on what this network holds,
-        // and a concurrent grow would make a computed ceiling wrong.
         let grown = self.block_list(net).await;
         self.allocate_host(network_id, grown.capacity()).await
     }
 
     /// FR-19 gate 1 — set the tenant's peer-relay posture (`off` | `warn` |
-    /// `on`). Same shape as [`Self::set_acl_mode`], including creating the
-    /// row, so an admin can stage the posture before the first node joins.
+    /// `on` | `auto`).
     pub async fn set_peer_relay_mode(
         &self,
         tenant_id: ObjectId,
         mode: PeerRelayMode,
     ) -> DaoResult<bool> {
         self.get_or_create(tenant_id).await?;
-        self.base
-            .update_one(
-                doc! { "tenant_id": tenant_id },
-                doc! {
-                    "$set": {
-                        "peer_relay_mode": bson::to_bson(&mode).unwrap_or(bson::Bson::Null),
-                        "updated_at": DateTime::now(),
-                    },
-                    "$inc": { "auth_revision": 1i64 },
-                },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE overlay_networks \
+             SET peer_relay_mode = $2, \
+                 auth_revision = auth_revision + 1, \
+                 updated_at = $3 \
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .bind(peer_relay_mode_to_str(mode))
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
-    /// Claim a host number for `network_id`. Prefers a RECYCLED host from the
-    /// tenant's free pool (FIFO — oldest release first, so an address gets the
-    /// longest cool-down before reuse); falls back to bumping the monotonic
-    /// `next_host` cursor when the pool is empty.
-    ///
-    /// Both branches are single atomic `find_one_and_update`s, so N concurrent
-    /// joiners can never be handed the same host: MongoDB serialises updates to
-    /// one document, and each racer gets its OWN pre-image — racer A sees
-    /// `[7, 9]` and takes 7 while racer B sees `[9]` and takes 9.
-    ///
-    /// Multi-org P2a — `max_host` is the network's OWN block ceiling
-    /// ([`OverlayNetwork::max_host`], computed by the caller from the row it
-    /// already holds). The cursor previously grew unbounded; under
-    /// tenant-block addressing (P2b) that would silently walk into the
-    /// NEIGHBOR tenant's block — the exact collision class blocks exist to
-    /// kill. Exhaustion is a loud [`DaoError::Validation`], never a
-    /// wrapped-around or out-of-block address. A popped pool entry above the
-    /// ceiling (a since-shrunk CIDR) is DISCARDED — a leak, never a
-    /// conflict — and the cursor branch decides.
+    /// Claim a host number for `network_id` inside a PostgreSQL row-locked
+    /// transaction (`SELECT ... FOR UPDATE`). Prefers a RECYCLED host from
+    /// `free_hosts` (FIFO — `free_hosts[1]` first); falls back to incrementing
+    /// `next_host <= max_host` when the pool has no eligible entry.
     pub async fn allocate_host(&self, network_id: ObjectId, max_host: u32) -> DaoResult<u32> {
-        // 1) The pool. `free_hosts.0: {$exists: true}` is the "array is
-        //    non-empty" test — an empty pool simply fails to match and we fall
-        //    through to the cursor.
-        let popped = self
-            .base
-            .collection()
-            .find_one_and_update(
-                doc! { "_id": network_id, "free_hosts.0": { "$exists": true } },
-                doc! {
-                    "$pop": { "free_hosts": -1 },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .return_document(ReturnDocument::Before)
-            .await?;
-        if let Some(before) = popped
-            && let Some(host) = before.free_hosts.first().copied()
-        {
-            if host <= max_host {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let row = sqlx::query(
+            "SELECT next_host, max_host, free_hosts \
+             FROM overlay_networks \
+             WHERE id = $1 \
+             FOR UPDATE",
+        )
+        .bind(network_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let Some(row) = row else {
+            return Err(DaoError::NotFound);
+        };
+
+        let next_host_i64: i64 = row.try_get("next_host").map_err(map_pg_err)?;
+        let _stored_max_host: Option<i64> = row.try_get("max_host").map_err(map_pg_err)?;
+        let mut remaining: Vec<i64> = row.try_get("free_hosts").map_err(map_pg_err)?;
+
+        let now = now_ms_truncated();
+        let mut pool_changed = false;
+
+        // 1) FIFO pop from `free_hosts` (PostgreSQL `free_hosts[1]`), discarding
+        //    any entry above `max_host` (a since-shrunk CIDR).
+        while !remaining.is_empty() {
+            let candidate = remaining.remove(0);
+            pool_changed = true;
+            if let Ok(host) = u32::try_from(candidate)
+                && host > 0
+                && host <= max_host
+            {
+                sqlx::query(
+                    "UPDATE overlay_networks \
+                     SET free_hosts = $2, updated_at = $3 \
+                     WHERE id = $1",
+                )
+                .bind(network_id)
+                .bind(&remaining)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                tx.commit().await.map_err(map_pg_err)?;
                 return Ok(host);
             }
             tracing::warn!(
-                %network_id, host, max_host,
+                %network_id,
+                host = candidate,
+                max_host,
                 "overlay ipam: discarding pooled host above the block ceiling \
                  (CIDR shrank since it was released)"
             );
         }
 
-        // 2) Pool empty — bump the cursor, but ONLY while it is within the
-        //    block. The bound rides the atomic filter, so N concurrent
-        //    joiners racing the last host serialize correctly: exactly one
-        //    gets it, the rest fail the match and land in the exhaustion arm.
-        let before = self
-            .base
-            .collection()
-            .find_one_and_update(
-                doc! { "_id": network_id, "next_host": { "$lte": max_host as i64 } },
-                doc! { "$inc": { "next_host": 1 }, "$set": { "updated_at": DateTime::now() } },
+        // 2) Pool empty — bump the monotonic cursor while `next_host <= max_host`.
+        if next_host_i64 <= i64::from(max_host) {
+            let allocated = u32::try_from(next_host_i64).map_err(|_| {
+                DaoError::Validation(format!(
+                    "overlay network {network_id} has invalid next_host cursor {next_host_i64}"
+                ))
+            })?;
+            sqlx::query(
+                "UPDATE overlay_networks \
+                 SET next_host = next_host + 1, \
+                     free_hosts = $2, \
+                     updated_at = $3 \
+                 WHERE id = $1",
             )
-            .return_document(ReturnDocument::Before)
-            .await?;
-        match before {
-            Some(b) => Ok(b.next_host),
-            None => {
-                // Row missing vs cursor-past-ceiling: only the latter is
-                // exhaustion; keep NotFound honest for a deleted network.
-                if self.base.find_by_id(network_id).await.is_ok() {
-                    Err(DaoError::Validation(format!(
-                        "overlay network {network_id} exhausted: every host \
-                         ordinal up to {max_host} is leased (grow the tenant's \
-                         block or release unused devices)"
-                    )))
-                } else {
-                    Err(DaoError::NotFound)
-                }
-            }
+            .bind(network_id)
+            .bind(&remaining)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(allocated);
         }
+
+        if pool_changed {
+            sqlx::query(
+                "UPDATE overlay_networks \
+                 SET free_hosts = $2, updated_at = $3 \
+                 WHERE id = $1",
+            )
+            .bind(network_id)
+            .bind(&remaining)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+        }
+
+        Err(DaoError::Validation(format!(
+            "overlay network {network_id} exhausted: every host \
+             ordinal up to {max_host} is leased (grow the tenant's \
+             block or release unused devices)"
+        )))
     }
 
     /// Return a host number to the tenant's free pool so a future join can
     /// recycle it. `true` when the pool actually accepted it.
-    ///
-    /// `$addToSet` (not `$push`) is deliberate: a double release — an admin
-    /// evicting a node at the same moment the agent DELETE fires — would
-    /// otherwise seed the pool with a duplicate, hand two live nodes the same
-    /// overlay IP, and trip the unique `(tenant_id, network_id, overlay_ip)`
-    /// index on the second `create`, locking that device out of the overlay
-    /// permanently. The caller's compare-and-swap tombstone makes that
-    /// unreachable; this is the second layer.
-    ///
-    /// A rejected release is never an error for the caller: the host simply
-    /// LEAKS out of a 4.2 M-address `/10`.
     pub async fn release_host(&self, network_id: ObjectId, host: u32) -> DaoResult<bool> {
         // Host 0 is the network address and was never issued.
         if host == 0 {
             return Ok(false);
         }
-        let mut filter = doc! {
-            "_id": network_id,
-            // Only recycle a host the cursor actually issued. Guards against a
-            // CIDR edit making the ip→host inverse meaningless.
-            "next_host": { "$gt": host as i64 },
-        };
-        // Size cap: the element at index MAX being absent ⇒ len <= MAX.
-        filter.insert(
-            format!("free_hosts.{}", OverlayNetwork::MAX_FREE_HOSTS),
-            doc! { "$exists": false },
-        );
-
-        // NOT via `BaseDao::update_one`: that helper builds an empty
-        // `$setOnInsert` when the update carries no `$set`, which Mongo rejects.
-        let res = self
-            .base
-            .collection()
-            .update_one(
-                filter,
-                doc! {
-                    "$addToSet": { "free_hosts": host as i64 },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .await?;
-        Ok(res.modified_count > 0)
+        let max_free_hosts = i32::try_from(OverlayNetwork::MAX_FREE_HOSTS).unwrap_or(i32::MAX);
+        let res = sqlx::query(
+            "UPDATE overlay_networks \
+             SET free_hosts = array_append(free_hosts, $2), \
+                 updated_at = NOW() \
+             WHERE id = $1 \
+               AND next_host > $2 \
+               AND cardinality(free_hosts) < $3 \
+               AND NOT ($2 = ANY(free_hosts))",
+        )
+        .bind(network_id)
+        .bind(i64::from(host))
+        .bind(max_free_hosts)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 }

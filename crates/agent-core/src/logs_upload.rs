@@ -24,19 +24,21 @@
 //! - Channel full (uploader too slow / network dead) → newest events
 //!   dropped at the layer (`try_send` returns Err). Acceptable for
 //!   diagnostic data; the rolling on-disk file logs retain everything.
-//! - 401 / 403 from server → batch dropped, full [`MAX_RETRY_BACKOFF_SECS`]
-//!   wait before retrying (likely JWT expired / agent unenrolled).
+//! - 401 / 403 from server → batch dropped, full [`AUTH_REJECTED_BACKOFF_SECS`]
+//!   wait before retrying (likely JWT expired / agent unenrolled), decoupled
+//!   from transient retry backoff.
 //! - #2512: the control socket heard the server refuse this enrollment's
 //!   token → nothing is posted (batches held, shed when full) until a new
 //!   token or the socket's next accepted upgrade.
 //! - 400 / 413 / 422 from server → split multi-line batches to isolate
 //!   bad lines; quarantine permanently rejected single lines.
 //! - Other transient failures → batch retained, independent jittered
-//!   retry deadline capped at 60 s.
+//!   retry deadline capped at 120 s ([`MAX_RETRY_BACKOFF_SECS`]).
 
-use bson::{Bson, DateTime, Document};
+use meshharbor_id::{DbDateTime, now_ms_truncated};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -50,9 +52,9 @@ use tracing_subscriber::registry::LookupSpan;
 
 // Wire types — mirror the shape in `crates/db/src/models/agent_log.rs`
 // so the agent doesn't need a `meshharbor-db` dependency (which would
-// drag the MongoDB driver into the agent binary). Serde reps below
+// drag SQLx into the agent binary). Serde reps below
 // MUST stay in sync with the db-side types; the integration test
-// `crates/tests/src/agent_log.rs` will lock both.
+// `crates/tests/src/agent_log.rs` locks both.
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -104,12 +106,13 @@ impl Drop for QueueByteLease {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogLine {
-    pub ts: DateTime,
+    #[serde(with = "meshharbor_id::serde_lenient_datetime")]
+    pub ts: DbDateTime,
     pub level: LogLevel,
     pub target: String,
     pub msg: String,
-    #[serde(default, skip_serializing_if = "Document::is_empty")]
-    pub fields: Document,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
     #[serde(skip)]
     queue_lease: Option<Arc<QueueByteLease>>,
 }
@@ -133,6 +136,12 @@ pub const QUEUE_SOFT_BYTE_BUDGET: usize = 4 * 1024 * 1024;
 
 /// Hard queued-bytes ceiling (6 MiB) enforced even for `WARN`/`ERROR` lines.
 pub const QUEUE_HARD_BYTE_BUDGET: usize = 6 * 1024 * 1024;
+
+/// Constrained / router channel capacity and queue budgets (`256 KiB` soft /
+/// `512 KiB` hard) so low-RAM / OpenWrt hosts never pin multi-MiB log queues.
+pub const CONSTRAINED_CHANNEL_CAPACITY: usize = 512;
+pub const CONSTRAINED_QUEUE_SOFT_BYTE_BUDGET: usize = 256 * 1024;
+pub const CONSTRAINED_QUEUE_HARD_BYTE_BUDGET: usize = 512 * 1024;
 
 /// Ordinary flush deadline from the first buffered `INFO`/`DEBUG`/`TRACE`
 /// line (never reset on subsequent arriving lines).
@@ -186,7 +195,12 @@ pub const DEDUP_MAX_KEYS: usize = 256;
 /// failure up to [`MAX_RETRY_BACKOFF_SECS`] (with jitter), resets on success.
 pub const INITIAL_RETRY_BACKOFF_SECS: u64 = 5;
 
-pub const MAX_RETRY_BACKOFF_SECS: u64 = 60;
+/// Ceiling for transient upload retries (network outage, 5xx).
+pub const MAX_RETRY_BACKOFF_SECS: u64 = 120;
+
+/// Retry delay after HTTP 401 / 403 auth rejection — kept decoupled from the
+/// transient retry cap so token recovery timing does not drift with outage backoff.
+pub const AUTH_REJECTED_BACKOFF_SECS: u64 = 60;
 
 const DEDUP_MSG_PREFIX_MAX_CHARS: usize = 128;
 
@@ -201,15 +215,56 @@ pub struct LogUploadLayer {
     hard_byte_budget: usize,
 }
 
+fn is_constrained_host() -> bool {
+    if std::env::var("MESHHARBORD_CONSTRAINED_LOGS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    {
+        return true;
+    }
+    if cfg!(all(target_os = "linux", target_env = "musl")) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+            && let Some(kb) = meminfo.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            && kb <= 512 * 1024
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl LogUploadLayer {
     /// Construct a layer + receiver pair. Receiver is given to the
     /// background uploader task; if no uploader is started, the layer
     /// silently drops events when the channel or byte budget fills.
+    /// Automatically scales to [`CONSTRAINED_QUEUE_SOFT_BYTE_BUDGET`] /
+    /// [`CONSTRAINED_QUEUE_HARD_BYTE_BUDGET`] on router / <=512 MiB hosts.
     pub fn new() -> (Self, mpsc::Receiver<LogLine>) {
+        if is_constrained_host() {
+            Self::new_constrained()
+        } else {
+            Self::with_budgets(
+                CHANNEL_CAPACITY,
+                QUEUE_SOFT_BYTE_BUDGET,
+                QUEUE_HARD_BYTE_BUDGET,
+            )
+        }
+    }
+
+    /// Construct a layer sized for constrained/router hosts (256 KiB soft /
+    /// 512 KiB hard queue budgets).
+    pub fn new_constrained() -> (Self, mpsc::Receiver<LogLine>) {
         Self::with_budgets(
-            CHANNEL_CAPACITY,
-            QUEUE_SOFT_BYTE_BUDGET,
-            QUEUE_HARD_BYTE_BUDGET,
+            CONSTRAINED_CHANNEL_CAPACITY,
+            CONSTRAINED_QUEUE_SOFT_BYTE_BUDGET,
+            CONSTRAINED_QUEUE_HARD_BYTE_BUDGET,
         )
     }
 
@@ -305,16 +360,16 @@ where
         let mut fields = visitor.fields;
         if let Some(orig_len) = visitor.msg_truncated_orig_len {
             fields.insert(
-                "msg_truncated_bytes",
-                orig_len.min(i64::MAX as usize) as i64,
+                "msg_truncated_bytes".to_string(),
+                Value::from(orig_len.min(i64::MAX as usize) as i64),
             );
         }
         if visitor.fields_truncated {
-            fields.insert("fields_truncated", true);
+            fields.insert("fields_truncated".to_string(), Value::Bool(true));
         }
 
         let line = LogLine {
-            ts: DateTime::now(),
+            ts: now_ms_truncated(),
             level,
             target,
             msg: visitor.message,
@@ -331,7 +386,7 @@ where
 #[derive(Default)]
 struct FieldVisitor {
     message: String,
-    fields: Document,
+    fields: Map<String, Value>,
     msg_truncated_orig_len: Option<usize>,
     fields_truncated: bool,
 }
@@ -362,11 +417,15 @@ impl FieldVisitor {
             self.fields_truncated = true;
         }
         if json_escaped_str_len(value) <= MAX_SINGLE_FIELD_VALUE_BYTES {
-            self.fields.insert(key, value.to_string());
+            self.fields.insert(key, Value::String(value.to_string()));
         } else {
             self.fields.insert(
                 key,
-                slice_to_json_budget(value, MAX_SINGLE_FIELD_VALUE_BYTES, TRUNC_SUFFIX),
+                Value::String(slice_to_json_budget(
+                    value,
+                    MAX_SINGLE_FIELD_VALUE_BYTES,
+                    TRUNC_SUFFIX,
+                )),
             );
             self.fields_truncated = true;
         }
@@ -398,36 +457,41 @@ impl tracing::field::Visit for FieldVisitor {
             self.fields_truncated = true;
             return;
         }
-        self.fields.insert(bounded_field_key(field.name()), value);
+        self.fields
+            .insert(bounded_field_key(field.name()), Value::from(value));
     }
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         if self.fields.len() >= MAX_VISITOR_FIELDS && !self.fields.contains_key(field.name()) {
             self.fields_truncated = true;
             return;
         }
-        // BSON i64 is the closest fit; clamp on overflow to keep the
-        // round-trip lossless for the common case (Unix timestamps,
-        // byte counts under 2^63).
+        // Clamp to i64::MAX so server-side integer queries stay lossless for
+        // the common case (Unix timestamps, byte counts under 2^63).
         let v = if value <= i64::MAX as u64 {
             value as i64
         } else {
             i64::MAX
         };
-        self.fields.insert(bounded_field_key(field.name()), v);
+        self.fields
+            .insert(bounded_field_key(field.name()), Value::from(v));
     }
     fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
         if self.fields.len() >= MAX_VISITOR_FIELDS && !self.fields.contains_key(field.name()) {
             self.fields_truncated = true;
             return;
         }
-        self.fields.insert(bounded_field_key(field.name()), value);
+        let val = serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(value.to_string()));
+        self.fields.insert(bounded_field_key(field.name()), val);
     }
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
         if self.fields.len() >= MAX_VISITOR_FIELDS && !self.fields.contains_key(field.name()) {
             self.fields_truncated = true;
             return;
         }
-        self.fields.insert(bounded_field_key(field.name()), value);
+        self.fields
+            .insert(bounded_field_key(field.name()), Value::Bool(value));
     }
 }
 
@@ -467,6 +531,7 @@ struct Pace {
     dedup_max_keys: usize,
     initial_backoff: Duration,
     max_backoff: Duration,
+    auth_backoff: Duration,
 }
 
 impl Pace {
@@ -480,6 +545,7 @@ impl Pace {
         dedup_max_keys: DEDUP_MAX_KEYS,
         initial_backoff: Duration::from_secs(INITIAL_RETRY_BACKOFF_SECS),
         max_backoff: Duration::from_secs(MAX_RETRY_BACKOFF_SECS),
+        auth_backoff: Duration::from_secs(AUTH_REJECTED_BACKOFF_SECS),
     };
 }
 
@@ -571,8 +637,10 @@ impl InfoDeduper {
             entry.suppressed = 0;
             entry.last_suppressed = None;
             if prev > 0 {
-                line.fields
-                    .insert("suppressed_repeats", prev.min(i64::MAX as u64) as i64);
+                line.fields.insert(
+                    "suppressed_repeats".to_string(),
+                    Value::from(prev.min(i64::MAX as u64) as i64),
+                );
                 sanitize_line(&mut line);
             }
             return vec![line];
@@ -595,8 +663,8 @@ impl InfoDeduper {
                 && let Some(mut summary) = evicted.last_suppressed.take()
             {
                 summary.fields.insert(
-                    "suppressed_repeats",
-                    evicted.suppressed.min(i64::MAX as u64) as i64,
+                    "suppressed_repeats".to_string(),
+                    Value::from(evicted.suppressed.min(i64::MAX as u64) as i64),
                 );
                 sanitize_line(&mut summary);
                 emitted.push(summary);
@@ -631,8 +699,8 @@ impl InfoDeduper {
                 && let Some(mut summary) = e.last_suppressed.take()
             {
                 summary.fields.insert(
-                    "suppressed_repeats",
-                    e.suppressed.min(i64::MAX as u64) as i64,
+                    "suppressed_repeats".to_string(),
+                    Value::from(e.suppressed.min(i64::MAX as u64) as i64),
                 );
                 sanitize_line(&mut summary);
                 out.push(summary);
@@ -649,8 +717,8 @@ impl InfoDeduper {
                 && let Some(mut summary) = e.last_suppressed.take()
             {
                 summary.fields.insert(
-                    "suppressed_repeats",
-                    e.suppressed.min(i64::MAX as u64) as i64,
+                    "suppressed_repeats".to_string(),
+                    Value::from(e.suppressed.min(i64::MAX as u64) as i64),
                 );
                 sanitize_line(&mut summary);
                 out.push(summary);
@@ -727,34 +795,38 @@ fn bounded_field_key(key: &str) -> String {
     }
 }
 
-fn sanitize_bson_value(v: Bson, max_value_bytes: usize, truncated: &mut bool) -> Bson {
-    if estimate_bson_bytes(&v) <= max_value_bytes {
+fn sanitize_json_value(v: Value, max_value_bytes: usize, truncated: &mut bool) -> Value {
+    if estimate_json_value_bytes(&v) <= max_value_bytes {
         return v;
     }
     *truncated = true;
     match v {
-        Bson::String(s) => Bson::String(slice_to_json_budget(&s, max_value_bytes, TRUNC_SUFFIX)),
-        Bson::Document(doc) => {
-            let mut kept = Document::new();
+        Value::String(s) => Value::String(slice_to_json_budget(&s, max_value_bytes, TRUNC_SUFFIX)),
+        Value::Object(map) => {
+            let mut kept = Map::new();
             let mut acc = 2usize;
-            for (k, val) in doc {
+            for (k, val) in map {
                 let bk = bounded_field_key(&k);
                 let sub_budget = max_value_bytes
                     .saturating_sub(acc + json_escaped_str_len(&bk) + 2);
                 if sub_budget < 8 {
                     break;
                 }
-                let sv = sanitize_bson_value(val, sub_budget.min(MAX_SINGLE_FIELD_VALUE_BYTES), truncated);
-                let entry_bytes = json_escaped_str_len(&bk) + 2 + estimate_bson_bytes(&sv);
+                let sv = sanitize_json_value(
+                    val,
+                    sub_budget.min(MAX_SINGLE_FIELD_VALUE_BYTES),
+                    truncated,
+                );
+                let entry_bytes = json_escaped_str_len(&bk) + 2 + estimate_json_value_bytes(&sv);
                 if acc + entry_bytes > max_value_bytes {
                     break;
                 }
                 acc += entry_bytes;
                 kept.insert(bk, sv);
             }
-            Bson::Document(kept)
+            Value::Object(kept)
         }
-        Bson::Array(arr) => {
+        Value::Array(arr) => {
             let mut kept = Vec::new();
             let mut acc = 2usize;
             for val in arr {
@@ -762,19 +834,23 @@ fn sanitize_bson_value(v: Bson, max_value_bytes: usize, truncated: &mut bool) ->
                 if sub_budget < 8 {
                     break;
                 }
-                let sv = sanitize_bson_value(val, sub_budget.min(MAX_SINGLE_FIELD_VALUE_BYTES), truncated);
-                let item_bytes = estimate_bson_bytes(&sv) + 1;
+                let sv = sanitize_json_value(
+                    val,
+                    sub_budget.min(MAX_SINGLE_FIELD_VALUE_BYTES),
+                    truncated,
+                );
+                let item_bytes = estimate_json_value_bytes(&sv) + 1;
                 if acc + item_bytes > max_value_bytes {
                     break;
                 }
                 acc += item_bytes;
                 kept.push(sv);
             }
-            Bson::Array(kept)
+            Value::Array(kept)
         }
         other => {
-            let rendered = format!("{other:?}");
-            Bson::String(slice_to_json_budget(
+            let rendered = other.to_string();
+            Value::String(slice_to_json_budget(
                 &rendered,
                 max_value_bytes,
                 TRUNC_SUFFIX,
@@ -783,15 +859,15 @@ fn sanitize_bson_value(v: Bson, max_value_bytes: usize, truncated: &mut bool) ->
     }
 }
 
-fn sanitize_fields_to_budget(fields: &mut Document, max_fields_bytes: usize) {
+fn sanitize_fields_to_budget(fields: &mut Map<String, Value>, max_fields_bytes: usize) {
     if fields.is_empty() {
         return;
     }
     let has_oversized_entry = fields.iter().any(|(k, v)| {
         json_escaped_str_len(k) > MAX_SINGLE_FIELD_KEY_BYTES
-            || estimate_bson_bytes(v) > MAX_SINGLE_FIELD_VALUE_BYTES
+            || estimate_json_value_bytes(v) > MAX_SINGLE_FIELD_VALUE_BYTES
     });
-    if !has_oversized_entry && estimate_doc_bytes(fields) <= max_fields_bytes {
+    if !has_oversized_entry && estimate_map_bytes(fields) <= max_fields_bytes {
         return;
     }
 
@@ -802,9 +878,12 @@ fn sanitize_fields_to_budget(fields: &mut Document, max_fields_bytes: usize) {
     ];
     let trunc_marker_bytes = json_escaped_str_len("fields_truncated") + 2 + 5;
     let orig = std::mem::take(fields);
-    let mut kept = Document::new();
+    let mut kept = Map::new();
     let mut acc = 2usize; // `{}`
-    let mut any_truncated = orig.get_bool("fields_truncated").unwrap_or(false);
+    let mut any_truncated = orig
+        .get("fields_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     // Reserve small diagnostic metadata keys first when budget permits.
     for meta_key in META_KEYS {
@@ -812,10 +891,10 @@ fn sanitize_fields_to_budget(fields: &mut Document, max_fields_bytes: usize) {
             continue;
         }
         if let Some(val) = orig.get(meta_key) {
-            let entry_bytes = json_escaped_str_len(meta_key) + 2 + estimate_bson_bytes(val);
+            let entry_bytes = json_escaped_str_len(meta_key) + 2 + estimate_json_value_bytes(val);
             if acc + entry_bytes + trunc_marker_bytes <= max_fields_bytes {
                 acc += entry_bytes;
-                kept.insert(meta_key, val.clone());
+                kept.insert(meta_key.to_string(), val.clone());
             } else {
                 any_truncated = true;
             }
@@ -838,8 +917,8 @@ fn sanitize_fields_to_budget(fields: &mut Document, max_fields_bytes: usize) {
             continue;
         }
         let val_budget = remaining.min(MAX_SINGLE_FIELD_VALUE_BYTES);
-        let sv = sanitize_bson_value(v, val_budget, &mut any_truncated);
-        let entry_bytes = key_overhead + estimate_bson_bytes(&sv);
+        let sv = sanitize_json_value(v, val_budget, &mut any_truncated);
+        let entry_bytes = key_overhead + estimate_json_value_bytes(&sv);
         if acc + entry_bytes + trunc_marker_bytes > max_fields_bytes {
             any_truncated = true;
             continue;
@@ -849,7 +928,7 @@ fn sanitize_fields_to_budget(fields: &mut Document, max_fields_bytes: usize) {
     }
 
     if any_truncated && acc + trunc_marker_bytes <= max_fields_bytes {
-        kept.insert("fields_truncated", true);
+        kept.insert("fields_truncated".to_string(), Value::Bool(true));
     }
     *fields = kept;
 }
@@ -861,9 +940,9 @@ fn sanitize_line(line: &mut LogLine) {
 
     let orig_msg_len = line.msg.len();
     if truncate_to_json_budget(&mut line.msg, MAX_LINE_MSG_BYTES, TRUNC_SUFFIX) {
-        line.fields.entry("msg_truncated_bytes".to_string()).or_insert_with(|| {
-            Bson::Int64(orig_msg_len.min(i64::MAX as usize) as i64)
-        });
+        line.fields
+            .entry("msg_truncated_bytes".to_string())
+            .or_insert_with(|| Value::from(orig_msg_len.min(i64::MAX as usize) as i64));
     }
 
     sanitize_fields_to_budget(&mut line.fields, MAX_LINE_FIELDS_BYTES);
@@ -885,7 +964,7 @@ fn sanitize_line(line: &mut LogLine) {
         let fields_bytes = if line.fields.is_empty() {
             0
         } else {
-            estimate_doc_bytes(&line.fields) + 10
+            estimate_map_bytes(&line.fields) + 10
         };
         let msg_room = MAX_LINE_TOTAL_BYTES
             .saturating_sub(96 + json_escaped_str_len(&line.target) + fields_bytes)
@@ -894,35 +973,37 @@ fn sanitize_line(line: &mut LogLine) {
     }
 }
 
-fn estimate_bson_bytes(v: &Bson) -> usize {
+fn estimate_json_value_bytes(v: &Value) -> usize {
     match v {
-        Bson::String(s) => json_escaped_str_len(s),
-        Bson::Document(d) => estimate_doc_bytes(d),
-        Bson::Array(arr) => 2 + arr.iter().map(|x| estimate_bson_bytes(x) + 1).sum::<usize>(),
-        Bson::Int32(_) => 12,
-        Bson::Int64(_) => 40,
-        Bson::Double(_) => 32,
-        Bson::Boolean(_) | Bson::Null => 5,
-        Bson::DateTime(_) => 48,
-        _ => 64,
+        Value::String(s) => json_escaped_str_len(s),
+        Value::Object(m) => estimate_map_bytes(m),
+        Value::Array(arr) => 2 + arr.iter().map(|x| estimate_json_value_bytes(x) + 1).sum::<usize>(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                24
+            } else {
+                32
+            }
+        }
+        Value::Bool(_) | Value::Null => 5,
     }
 }
 
-fn estimate_doc_bytes(doc: &Document) -> usize {
-    2 + doc
+fn estimate_map_bytes(map: &Map<String, Value>) -> usize {
+    2 + map
         .iter()
-        .map(|(k, v)| json_escaped_str_len(k) + 2 + estimate_bson_bytes(v))
+        .map(|(k, v)| json_escaped_str_len(k) + 2 + estimate_json_value_bytes(v))
         .sum::<usize>()
 }
 
 /// Conservative serialized JSON byte estimate for one [`LogLine`], guaranteed
-/// `>= serde_json::to_vec(line).len()` including JSON string escaping and BSON
+/// `>= serde_json::to_vec(line).len()` including JSON string escaping and JSON
 /// field keys/values.
 fn estimate_line_json_bytes(line: &LogLine) -> usize {
     let fields_bytes = if line.fields.is_empty() {
         0
     } else {
-        estimate_doc_bytes(&line.fields) + 10
+        estimate_map_bytes(&line.fields) + 10
     };
     96 + json_escaped_str_len(&line.target) + json_escaped_str_len(&line.msg) + fields_bytes
 }
@@ -1248,11 +1329,11 @@ async fn run_uploader_paced(mut rx: mpsc::Receiver<LogLine>, config: UploadConfi
                 }
                 SendOutcome::AuthRejected => {
                     // Permanent for this JWT — drop the buffered batch and
-                    // wait the full long backoff before retrying (#2512).
+                    // wait the decoupled auth-rejection backoff (#2512).
                     batch.clear();
-                    backoff = pace.max_backoff;
+                    backoff = pace.auth_backoff;
                     adaptive_chunk_cap = None;
-                    retry_deadline = Some(after + pace.max_backoff);
+                    retry_deadline = Some(after + pace.auth_backoff);
                 }
                 SendOutcome::RejectedPayload { status } => {
                     if chunk.len() > 1 {
@@ -1511,6 +1592,7 @@ mod tests {
         dedup_max_keys: DEDUP_MAX_KEYS,
         initial_backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(600),
+        auth_backoff: Duration::from_millis(600),
     };
 
     /// A loopback HTTP server that reads each whole request, records the JSON
@@ -1588,11 +1670,11 @@ mod tests {
 
     fn mk_line(level: LogLevel, target: &str, msg: &str) -> LogLine {
         LogLine {
-            ts: DateTime::now(),
+            ts: now_ms_truncated(),
             level,
             target: target.into(),
             msg: msg.into(),
-            fields: Document::new(),
+            fields: Map::new(),
             queue_lease: None,
         }
     }
@@ -1615,11 +1697,11 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let line = LogLine {
-                    ts: DateTime::now(),
+                    ts: now_ms_truncated(),
                     level: LogLevel::Warn,
                     target: "test".into(),
                     msg: "overlay derp: /derp connect failed".into(),
-                    fields: Document::new(),
+                    fields: Map::new(),
                     queue_lease: None,
                 };
                 if tx.send(line).await.is_err() {
@@ -1930,7 +2012,10 @@ mod tests {
         );
         assert_eq!(out_next.len(), 1);
         assert_eq!(
-            out_next[0].fields.get_i64("suppressed_repeats").ok(),
+            out_next[0]
+                .fields
+                .get("suppressed_repeats")
+                .and_then(Value::as_i64),
             Some(2)
         );
 
@@ -2063,15 +2148,15 @@ mod tests {
 
         // Construct an adversarial line with a 128 KiB control-char-heavy message
         // (worst-case 6x JSON escaping) and 200 KiB of structured fields.
-        let mut giant_fields = Document::new();
+        let mut giant_fields = Map::new();
         for i in 0..80 {
             giant_fields.insert(
                 format!("field_{i}_\"quoted\""),
-                format!("{}\\\"\x00\n", "v".repeat(2500)),
+                Value::String(format!("{}\\\"\x00\n", "v".repeat(2500))),
             );
         }
         let giant_line = LogLine {
-            ts: DateTime::now(),
+            ts: now_ms_truncated(),
             level: LogLevel::Error,
             target: "t".repeat(1024),
             msg: format!("{}\"\x00\\", "E".repeat(128 * 1024)),
@@ -2091,9 +2176,9 @@ mod tests {
             MAX_LINE_MSG_BYTES
         );
         assert!(
-            estimate_doc_bytes(&queued.fields) <= MAX_LINE_FIELDS_BYTES,
+            estimate_map_bytes(&queued.fields) <= MAX_LINE_FIELDS_BYTES,
             "fields estimate {} exceeded {}",
-            estimate_doc_bytes(&queued.fields),
+            estimate_map_bytes(&queued.fields),
             MAX_LINE_FIELDS_BYTES
         );
         assert!(
@@ -2105,10 +2190,20 @@ mod tests {
             "conservative JSON estimate ({estimated_len}) must be >= actual serialized length ({actual_json_len})"
         );
         assert!(
-            queued.fields.get_i64("msg_truncated_bytes").is_ok(),
+            queued
+                .fields
+                .get("msg_truncated_bytes")
+                .and_then(Value::as_i64)
+                .is_some(),
             "truncated msg should record original byte count"
         );
-        assert_eq!(queued.fields.get_bool("fields_truncated").ok(), Some(true));
+        assert_eq!(
+            queued
+                .fields
+                .get("fields_truncated")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
 
         // Dropping the received line releases its atomic byte lease back to 0.
         drop(queued);
@@ -2118,7 +2213,7 @@ mod tests {
         let mut deduper = InfoDeduper::new(Duration::from_secs(60), 16);
         let t0 = Instant::now();
         let make_giant_info = || LogLine {
-            ts: DateTime::now(),
+            ts: now_ms_truncated(),
             level: LogLevel::Info,
             target: "dedup".into(),
             msg: format!("repeat-prefix {}", "\x01\"\\".repeat(32 * 1024)),
@@ -2143,11 +2238,11 @@ mod tests {
         let (layer, mut rx) = LogUploadLayer::with_budgets(1000, 12 * 1024, 20 * 1024);
 
         let make_sized = |level: LogLevel, idx: usize| LogLine {
-            ts: DateTime::now(),
+            ts: now_ms_truncated(),
             level,
             target: "budget".into(),
             msg: format!("line-{idx}-{}", "a".repeat(3500)),
-            fields: Document::new(),
+            fields: Map::new(),
             queue_lease: None,
         };
 
@@ -2187,17 +2282,23 @@ mod tests {
     }
 
     #[test]
-    fn conservative_json_estimator_never_underestimates_escaped_or_nested_bson() {
-        let mut doc = Document::new();
-        doc.insert("quotes_and_slashes", "\"hello\"\\world\n\r\t\x00\x1f");
-        doc.insert("unicode", "中文🚀日本語");
-        doc.insert("i64_min", i64::MIN);
-        doc.insert("i32_min", i32::MIN);
-        doc.insert("flag", false);
-        doc.insert("nested", bson::doc! { "k\"1": [1i64, "a\nb\x07", true] });
+    fn conservative_json_estimator_never_underestimates_escaped_or_nested_json() {
+        let mut doc = Map::new();
+        doc.insert(
+            "quotes_and_slashes".to_string(),
+            Value::String("\"hello\"\\world\n\r\t\x00\x1f".to_string()),
+        );
+        doc.insert("unicode".to_string(), Value::String("中文🚀日本語".to_string()));
+        doc.insert("i64_min".to_string(), Value::from(i64::MIN));
+        doc.insert("i32_min".to_string(), Value::from(i32::MIN));
+        doc.insert("flag".to_string(), Value::Bool(false));
+        doc.insert(
+            "nested".to_string(),
+            serde_json::json!({ "k\"1": [1i64, "a\nb\x07", true] }),
+        );
 
         let line = LogLine {
-            ts: DateTime::now(),
+            ts: now_ms_truncated(),
             level: LogLevel::Warn,
             target: "target::\"test\"\\\n".into(),
             msg: "msg with \x00\x08\x0c\"\\\n\r\t and 中文".into(),

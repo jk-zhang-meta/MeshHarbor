@@ -152,7 +152,7 @@ pub fn peer_config_from_netmap(peer: &NetmapPeer) -> Option<PeerConfig> {
 mod tests {
     use super::*;
     use crate::overlay::WgKeypair;
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
 
     fn netmap_peer(pubkey_b64: &str, ip: &str, reachable: bool) -> NetmapPeer {
         NetmapPeer {

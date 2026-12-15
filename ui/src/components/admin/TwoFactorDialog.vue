@@ -274,6 +274,7 @@ import QRCode from 'qrcode'
 import TwoFactorCodeInput from '@/components/common/TwoFactorCodeInput.vue'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { deviceLabel } from '@/composables/useHideDeviceName'
+import { formatDisplayVersion } from '@/utils/format'
 import { useAgentStore, type Agent, type TwoFactorStepResult } from '@/stores/agents'
 import {
   codeForWire,
@@ -341,7 +342,7 @@ let gen = 0
 
 const supported = computed(() => supportsTwoFactor(props.agent?.capabilities))
 const name = computed(() => deviceLabel(props.agent))
-const version = computed(() => props.agent?.agent_version || '?')
+const version = computed(() => formatDisplayVersion(props.agent?.agent_version) || '?')
 const groupedKey = computed(() => groupKey(secret.value))
 const appName = computed(() => t(`mh.tfa.app.${app.value}`))
 const otherApp = computed<AuthApp>(() => (app.value === 'microsoft' ? 'google' : 'microsoft'))

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Target-side typed SSH stream slots. No caller-controlled destination host or
 //! port exists; each scoped peer can consume one prepared embedded-SSH stream.
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 #[cfg(feature = "ssh-server")]
 use meshharbor_remote_control::signaling::SharedSshSetup;
 use meshharbor_remote_control::signaling::{ClientMsg, RejectKind};

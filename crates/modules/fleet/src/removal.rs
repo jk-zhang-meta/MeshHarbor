@@ -11,7 +11,7 @@
 //! [`meshharbor_core::hooks::HOOK_ORDER`] — session holders, then lease holders,
 //! then this, the record owner. Same order as before, one owner per step.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::hooks::ReleasedLease;
 use meshharbor_remote_control::models::Agent;
 use meshharbor_services::dao::base::{DaoError, DaoResult};
@@ -95,13 +95,18 @@ pub async fn remove_agent_device(
         state.agents.soft_delete(agent.tenant_id, aid).await?;
     }
 
-    // Kick the socket last — locally, and on whichever pod holds it.
+    // Kick the socket first (so `#2267` Goodbye is queued and the Hub slot is
+    // removed before `RevocationEvent::AgentRevoked` wakes any local listener),
+    // then evict cached admission/zone facts and broadcast immediate revocation.
     kick(
         state,
         aid,
         tells_the_device(reason, state.settings.rc.removal_goodbye),
     )
     .await;
+
+    crate::invalidate_agent_cluster(state, agent.tenant_id, aid).await;
+    state.gpu.invalidate_agent(aid);
 
     Ok(released)
 }

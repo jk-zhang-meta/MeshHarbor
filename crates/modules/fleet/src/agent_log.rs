@@ -24,10 +24,10 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use bson::{DateTime, Document, oid::ObjectId};
 use meshharbor_db::models::{AgentLogBatch, LogLevel, LogLine, LogSource};
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 
@@ -64,7 +64,7 @@ pub struct LogsListResponse {
 
 /// View-model for an admin-UI log batch row. Mirrors the wire shape
 /// but exposes `id` as hex string + `created_at` as RFC 3339 so the
-/// SPA doesn't need to handle BSON dates.
+/// SPA always receives plain string timestamps.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentLogBatchView {
@@ -80,23 +80,21 @@ pub struct AgentLogBatchView {
     pub lines: Vec<LogLineView>,
 }
 
-/// One line as the SPA reads it: `ts` as RFC 3339, like `created_at`. A bare
-/// `bson::DateTime` serialises to JSON as `{"$date": …}`, which the logs dialog
-/// printed verbatim in place of the time.
+/// One line as the SPA reads it: `ts` as RFC 3339, like `created_at`.
 #[derive(Debug, Serialize)]
 pub struct LogLineView {
     pub ts: String,
     pub level: LogLevel,
     pub target: String,
     pub msg: String,
-    #[serde(skip_serializing_if = "Document::is_empty")]
-    pub fields: Document,
+    #[serde(skip_serializing_if = "JsonMap::is_empty")]
+    pub fields: JsonMap<String, JsonValue>,
 }
 
 impl From<LogLine> for LogLineView {
     fn from(l: LogLine) -> Self {
         Self {
-            ts: l.ts.try_to_rfc3339_string().unwrap_or_default(),
+            ts: l.ts.to_rfc3339_utc(),
             level: l.level,
             target: l.target,
             msg: l.msg,
@@ -116,7 +114,7 @@ impl From<AgentLogBatch> for AgentLogBatchView {
             host_id_hash: b.host_id_hash,
             agent_version: b.agent_version,
             line_count: b.line_count,
-            created_at: b.created_at.try_to_rfc3339_string().unwrap_or_default(),
+            created_at: b.created_at.to_rfc3339_utc(),
             lines: b.lines.into_iter().map(Into::into).collect(),
         }
     }
@@ -297,7 +295,7 @@ fn build_batch(
         host_id_hash: payload.host_id_hash,
         agent_version: payload.agent_version,
         line_count: payload.lines.len() as u32,
-        created_at: DateTime::now(),
+        created_at: now_ms_truncated(),
         lines: payload.lines,
     })
 }
@@ -376,10 +374,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn listed_lines_carry_an_rfc3339_time_not_a_bson_date() {
+    fn listed_lines_carry_an_rfc3339_time_not_extended_json() {
         let mut line = sample_line("hello");
-        line.ts = DateTime::from_millis(1_793_734_833_625);
-        line.fields = bson::doc! { "k": 1 };
+        line.ts = meshharbor_id::from_millis(1_793_734_833_625);
+        line.fields = json!({ "k": 1 }).as_object().cloned().unwrap();
         let batch = AgentLogBatch {
             id: Some(ObjectId::new()),
             tenant_id: ObjectId::new(),
@@ -390,7 +388,7 @@ mod tests {
             host_id_hash: None,
             agent_version: None,
             line_count: 1,
-            created_at: DateTime::now(),
+            created_at: now_ms_truncated(),
             lines: vec![line],
         };
         let v = serde_json::to_value(AgentLogBatchView::from(batch)).unwrap();
@@ -403,11 +401,11 @@ mod tests {
 
     fn sample_line(msg: &str) -> LogLine {
         LogLine {
-            ts: DateTime::now(),
+            ts: now_ms_truncated(),
             level: LogLevel::Info,
             target: "test".to_string(),
             msg: msg.to_string(),
-            fields: bson::doc! {},
+            fields: JsonMap::new(),
         }
     }
 
@@ -489,7 +487,7 @@ mod tests {
     /// FR-22 part 4 — the RC viewer's connect-timing record, in exactly the
     /// shape `ui/src/composables/rcConnectTimingUpload.ts` emits. The browser
     /// has no other way to learn that its `ts` (canonical extended JSON —
-    /// what `bson::DateTime` round-trips through `serde_json`) and its
+    /// accepted by `meshharbor_id::serde_lenient_datetime`) and its
     /// `fields` document parse on this route: a POST that 422s is swallowed
     /// by design, so a shape drift would show up as `agent_logs` staying
     /// empty — which is indistinguishable from nobody connecting.
@@ -532,20 +530,27 @@ mod tests {
         assert_eq!(line.ts.timestamp_millis(), 1_758_826_800_000);
         assert_eq!(line.level, LogLevel::Info);
         assert_eq!(line.target, "rc.connect");
-        assert_eq!(line.fields.get_str("outcome"), Ok("first_frame"));
-        assert_eq!(line.fields.get_bool("hidden"), Ok(false));
+        assert_eq!(
+            line.fields.get("outcome").and_then(|v| v.as_str()),
+            Some("first_frame")
+        );
+        assert_eq!(
+            line.fields.get("hidden").and_then(|v| v.as_bool()),
+            Some(false)
+        );
         assert!(matches!(
             line.fields.get("stalled_at"),
-            Some(bson::Bson::Null)
+            Some(JsonValue::Null)
         ));
-        let marks = line.fields.get_document("marks").expect("marks doc");
-        // serde_json hands an integer to bson as i64 or i32 depending on the
-        // path; the record only promises "a number of milliseconds".
-        let first_frame = match marks.get("first_frame") {
-            Some(bson::Bson::Int32(v)) => i64::from(*v),
-            Some(bson::Bson::Int64(v)) => *v,
-            other => panic!("first_frame should be an integer, got {other:?}"),
-        };
+        let marks = line
+            .fields
+            .get("marks")
+            .and_then(|v| v.as_object())
+            .expect("marks doc");
+        let first_frame = marks
+            .get("first_frame")
+            .and_then(|v| v.as_i64())
+            .expect("first_frame integer");
         assert_eq!(first_frame, 2736);
         // An unreached mark is ABSENT, never zero: its absence is the finding.
         assert!(marks.get("answer").is_none());
@@ -583,9 +588,18 @@ mod tests {
             build_batch(tid, None, Some(ObjectId::new()), payload.inner).expect("build_batch");
         let line = &batch.lines[0];
         assert_eq!(line.level, LogLevel::Warn);
-        assert_eq!(line.fields.get_str("stalled_at"), Ok("session_created"));
-        assert_eq!(line.fields.get_bool("hidden"), Ok(true));
-        assert!(matches!(line.fields.get("ttff_ms"), Some(bson::Bson::Null)));
+        assert_eq!(
+            line.fields.get("stalled_at").and_then(|v| v.as_str()),
+            Some("session_created")
+        );
+        assert_eq!(
+            line.fields.get("hidden").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(matches!(
+            line.fields.get("ttff_ms"),
+            Some(JsonValue::Null)
+        ));
     }
 
     /// FR-16 L4 — the bench viewer's input-to-photon record, in exactly the
@@ -626,12 +640,20 @@ mod tests {
         let line = &batch.lines[0];
         assert_eq!(line.target, "rc.l4");
         assert_eq!(line.level, LogLevel::Info);
-        assert_eq!(line.fields.get_f64("p50_ms"), Ok(45.6));
-        let rtts = line.fields.get_array("rtt_ms").expect("rtt_ms array");
+        assert_eq!(
+            line.fields.get("p50_ms").and_then(|v| v.as_f64()),
+            Some(45.6)
+        );
+        let rtts = line
+            .fields
+            .get("rtt_ms")
+            .and_then(|v| v.as_array())
+            .expect("rtt_ms array");
         assert_eq!(rtts.len(), 3);
         assert_eq!(
             line.fields
-                .get_array("paths")
+                .get("paths")
+                .and_then(|v| v.as_array())
                 .expect("paths")
                 .first()
                 .and_then(|p| p.as_str()),

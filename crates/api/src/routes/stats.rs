@@ -20,9 +20,9 @@
 //! 403". It does not any more (FR-82) — a 403 is an answer, not an expired
 //! credential. The 404s stay; their real reasons are the ones above.
 //!
-//! Series contract: every pipeline projects `t` (unix SECONDS) plus plain
-//! numbers/strings only — no BSON dates or ObjectIds leak into the JSON
-//! (bson's serde would render them as `{"$date":…}`/`{"$oid":…}`).
+//! Series contract: every query projects `t` (unix SECONDS) plus plain
+//! numbers/strings only (with `meshharbor_id::serde_ext_date` preserved ONLY on
+//! `build_mesh` `nodes[].last_seen_at` for `localapi/src/devices.rs` wire parity).
 //! Range → source tier: `24h` = raw grouped to 5 min, `7d`/`30d` = `_1h`,
 //! `1y` = `_1d`.
 
@@ -30,9 +30,10 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
-use futures::TryStreamExt;
-use serde::Deserialize;
+use chrono::{DateTime, Utc};
+use meshharbor_id::{DateTimeExt, ObjectId, from_millis, now_ms_truncated};
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use std::collections::HashMap;
 
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
@@ -57,7 +58,7 @@ pub struct RangeQuery {
     pub tenant_id: Option<String>,
 }
 
-/// (window secs, tier). Tier picks the source collection suffix.
+/// (window secs, tier). Tier picks the source table suffix.
 pub(crate) fn range_spec(range: Option<&str>) -> Result<(i64, Tier), ApiError> {
     match range.unwrap_or("24h") {
         "24h" => Ok((86_400, Tier::Raw)),
@@ -77,269 +78,11 @@ pub(crate) enum Tier {
     Day,
 }
 
-pub(crate) fn floor_dt(window_secs: i64) -> DateTime {
-    DateTime::from_millis(DateTime::now().timestamp_millis() - window_secs * 1000)
+pub(crate) fn floor_dt(window_secs: i64) -> DateTime<Utc> {
+    from_millis(now_ms_truncated().timestamp_millis() - window_secs * 1000)
 }
 
-/// Group key for the raw tier: 5-minute bins; rollup tiers are already
-/// bucketed, group by their own ts.
-fn bucket_expr(tier: Tier) -> Document {
-    match tier {
-        Tier::Raw => doc! { "$dateTrunc": { "date": "$ts", "unit": "minute", "binSize": 5 } },
-        Tier::Hour | Tier::Day => doc! { "$dateTrunc": { "date": "$ts", "unit": "hour" } },
-    }
-}
-
-/// `_id` (a date) → `t` unix seconds.
-pub(crate) fn t_secs() -> Document {
-    doc! { "$toLong": { "$divide": [ { "$toLong": "$_id" }, 1000 ] } }
-}
-
-pub(crate) async fn agg(
-    state: &Core,
-    coll: &str,
-    pipeline: Vec<Document>,
-) -> Result<Vec<serde_json::Value>, ApiError> {
-    let mut cur = state
-        .db
-        .collection::<Document>(coll)
-        .aggregate(pipeline)
-        .await
-        .map_err(|e| ApiError::Internal(format!("stats query failed: {e}")))?;
-    let mut out = Vec::new();
-    while let Some(d) = cur
-        .try_next()
-        .await
-        .map_err(|e| ApiError::Internal(format!("stats cursor failed: {e}")))?
-    {
-        out.push(serde_json::to_value(&d).unwrap_or(serde_json::Value::Null));
-    }
-    Ok(out)
-}
-
-pub(crate) fn disabled_payload() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "enabled": false }))
-}
-
-// ── Series pipelines ────────────────────────────────────────────────────
-
-fn machine_series_pipeline(tenant: ObjectId, floor: DateTime, tier: Tier) -> Vec<Document> {
-    let group = match tier {
-        Tier::Raw => doc! {
-            "_id": bucket_expr(tier),
-            "online_set": { "$addToSet": "$agent_id" },
-            "active_sessions": { "$avg": "$active_sessions" },
-            "cpu_pct": { "$avg": "$sys.cpu_pct" },
-            "rss_mb": { "$avg": "$sys.rss_mb" },
-            "peer_rtt_ms": { "$avg": "$sys.peer_rtt_ms" },
-            "direct": { "$avg": "$sys.transports.direct" },
-            "relay": { "$avg": "$sys.transports.relay" },
-            "derp": { "$avg": "$sys.transports.derp" },
-            "tunnel_flows": { "$avg": "$sys.tunnel_flows" },
-            "rc_sessions": { "$avg": "$sys.rc_sessions" },
-        },
-        _ => doc! {
-            "_id": "$ts",
-            "online": { "$sum": { "$cond": [ { "$gt": [ "$online_minutes", 0 ] }, 1, 0 ] } },
-            "online_minutes": { "$sum": "$online_minutes" },
-            "active_sessions": { "$avg": "$active_sessions_max" },
-            "cpu_pct": { "$avg": "$cpu_pct" },
-            "rss_mb": { "$avg": "$rss_mb" },
-            "peer_rtt_ms": { "$avg": "$peer_rtt_ms" },
-            "direct": { "$avg": "$direct" },
-            "relay": { "$avg": "$relay" },
-            "derp": { "$avg": "$derp" },
-            "tunnel_flows": { "$avg": "$tunnel_flows" },
-            "rc_sessions": { "$avg": "$rc_sessions" },
-        },
-    };
-    let mut set = doc! { "t": t_secs() };
-    if tier == Tier::Raw {
-        set.insert("online", doc! { "$size": "$online_set" });
-    }
-    vec![
-        doc! { "$match": { "tenant_id": tenant, "ts": { "$gte": floor } } },
-        doc! { "$group": group },
-        doc! { "$set": set },
-        doc! { "$unset": [ "_id", "online_set" ] },
-        doc! { "$sort": { "t": 1 } },
-    ]
-}
-
-/// Wave 3 — overlay + tunnel BYTES moved per bucket.
-///
-/// Its own pipeline rather than more columns on `machine_series_pipeline`,
-/// because volume needs a different shape: the agent reports cumulative
-/// counters, so the per-bucket delta is `max - min` **per agent** before
-/// anything is summed across the fleet. Folding that into the existing
-/// single-stage group would have changed how the shipped cpu/rss averages
-/// are weighted, which is not a change worth making by accident.
-///
-/// A carrier rebuild (or an agent restart) resets its counters mid-bucket,
-/// so that bucket under-reports rather than going negative — the same
-/// trade the host-total `net_*_bytes` columns already make.
-fn machine_volume_pipeline(tenant: Option<ObjectId>, floor: DateTime, tier: Tier) -> Vec<Document> {
-    let mut match_doc = doc! { "ts": { "$gte": floor } };
-    if let Some(t) = tenant {
-        match_doc.insert("tenant_id", t);
-    }
-    // Only rows that actually CARRY the counter. Without this, a fleet with
-    // no reporting agent yields a full set of buckets whose `$ifNull` deltas
-    // are all zero — and a flat zero line reads as "no traffic" when the
-    // truth is "nobody is measuring yet". No rows ⇒ empty series ⇒ the chart
-    // says so. Once agents report, a genuinely idle bucket still shows 0.
-    let counter_field = if tier == Tier::Raw {
-        "sys.overlay_rx_bytes"
-    } else {
-        "overlay_rx_bytes_max"
-    };
-    match_doc.insert(counter_field, doc! { "$exists": true });
-    let delta = |max: &str, min: &str| {
-        doc! { "$max": [ 0, { "$subtract": [
-            { "$ifNull": [ format!("${max}"), 0 ] },
-            { "$ifNull": [ format!("${min}"), 0 ] },
-        ]}]}
-    };
-    // Raw samples hold the counter itself; rollup rows already hold the
-    // per-agent min/max for their bucket.
-    let per_agent = if tier == Tier::Raw {
-        doc! { "$group": {
-            "_id": { "a": "$agent_id", "b": bucket_expr(tier) },
-            "orx_max": { "$max": "$sys.overlay_rx_bytes" },
-            "orx_min": { "$min": "$sys.overlay_rx_bytes" },
-            "otx_max": { "$max": "$sys.overlay_tx_bytes" },
-            "otx_min": { "$min": "$sys.overlay_tx_bytes" },
-            "trx_max": { "$max": "$sys.tunnel_rx_bytes" },
-            "trx_min": { "$min": "$sys.tunnel_rx_bytes" },
-            "ttx_max": { "$max": "$sys.tunnel_tx_bytes" },
-            "ttx_min": { "$min": "$sys.tunnel_tx_bytes" },
-        }}
-    } else {
-        doc! { "$group": {
-            "_id": { "a": "$agent_id", "b": "$ts" },
-            "orx_max": { "$max": "$overlay_rx_bytes_max" },
-            "orx_min": { "$min": "$overlay_rx_bytes_min" },
-            "otx_max": { "$max": "$overlay_tx_bytes_max" },
-            "otx_min": { "$min": "$overlay_tx_bytes_min" },
-            "trx_max": { "$max": "$tunnel_rx_bytes_max" },
-            "trx_min": { "$min": "$tunnel_rx_bytes_min" },
-            "ttx_max": { "$max": "$tunnel_tx_bytes_max" },
-            "ttx_min": { "$min": "$tunnel_tx_bytes_min" },
-        }}
-    };
-    vec![
-        doc! { "$match": match_doc },
-        per_agent,
-        doc! { "$group": {
-            "_id": "$_id.b",
-            "overlay_rx": { "$sum": delta("orx_max", "orx_min") },
-            "overlay_tx": { "$sum": delta("otx_max", "otx_min") },
-            "tunnel_rx": { "$sum": delta("trx_max", "trx_min") },
-            "tunnel_tx": { "$sum": delta("ttx_max", "ttx_min") },
-        }},
-        doc! { "$set": { "t": t_secs() } },
-        doc! { "$unset": "_id" },
-        doc! { "$sort": { "t": 1 } },
-    ]
-}
-
-fn call_series_pipeline(tenant: Option<ObjectId>, floor: DateTime, tier: Tier) -> Vec<Document> {
-    let mut match_doc = doc! { "ts": { "$gte": floor } };
-    if let Some(t) = tenant {
-        match_doc.insert("tenant_id", t);
-    }
-    let group = match tier {
-        Tier::Raw => doc! {
-            "_id": bucket_expr(tier),
-            "participant_seconds": { "$sum": { "$multiply": [ "$participants", 30 ] } },
-            "relayed_seconds": { "$sum": { "$multiply": [ "$relayed", 30 ] } },
-            "direct_seconds": { "$sum": { "$multiply": [ "$direct", 30 ] } },
-            "call_seconds": { "$sum": 30 },
-            "peak_participants": { "$max": "$participants" },
-            "send_bps": { "$avg": "$send_bps" },
-            "recv_bps": { "$avg": "$recv_bps" },
-            "loss_pct": { "$avg": "$loss_pct" },
-            "rooms": { "$addToSet": "$room_id" },
-        },
-        _ => doc! {
-            "_id": "$ts",
-            "participant_seconds": { "$sum": "$participant_seconds" },
-            "relayed_seconds": { "$sum": "$relayed_seconds" },
-            "direct_seconds": { "$sum": "$direct_seconds" },
-            "call_seconds": { "$sum": "$call_seconds" },
-            "peak_participants": { "$max": "$peak_participants" },
-            "send_bps": { "$avg": "$send_bps" },
-            "recv_bps": { "$avg": "$recv_bps" },
-            "loss_pct": { "$avg": "$loss_pct" },
-        },
-    };
-    let mut set = doc! { "t": t_secs() };
-    if tier == Tier::Raw {
-        set.insert("distinct_rooms", doc! { "$size": "$rooms" });
-    }
-    vec![
-        doc! { "$match": match_doc },
-        doc! { "$group": group },
-        doc! { "$set": set },
-        doc! { "$unset": [ "_id", "rooms" ] },
-        doc! { "$sort": { "t": 1 } },
-    ]
-}
-
-fn relay_series_pipeline(region: &str, floor: DateTime, tier: Tier) -> Vec<Document> {
-    let group = match tier {
-        Tier::Raw => doc! {
-            "_id": bucket_expr(tier),
-            "sample_count": { "$sum": 1 },
-            "healthy_count": { "$sum": { "$cond": [ "$healthy", 1, 0 ] } },
-            "poll_rtt_ms": { "$avg": "$poll_rtt_ms" },
-            "load1": { "$avg": "$load1" },
-            "cpus": { "$max": "$cpus" },
-            "mem_available_pct": { "$avg": { "$cond": [
-                { "$gt": [ "$mem_total_kb", 0 ] },
-                { "$divide": [ "$mem_available_kb", "$mem_total_kb" ] },
-                Bson::Null,
-            ] } },
-            "rx_mbps": { "$avg": "$rx_mbps" },
-            "tx_mbps": { "$avg": "$tx_mbps" },
-            "tx_mbps_max": { "$max": "$tx_mbps" },
-            "allocations": { "$avg": "$allocations" },
-            "coturn_sessions": { "$avg": "$coturn_sessions" },
-            "derp_registrations": { "$avg": "$derp_registrations" },
-        },
-        _ => doc! {
-            "_id": "$ts",
-            "sample_count": { "$sum": "$sample_count" },
-            "healthy_count": { "$sum": "$healthy_count" },
-            "poll_rtt_ms": { "$avg": "$poll_rtt_ms" },
-            "load1": { "$avg": "$load1" },
-            "cpus": { "$max": "$cpus" },
-            "mem_available_pct": { "$avg": "$mem_available_pct" },
-            "rx_mbps": { "$avg": "$rx_mbps" },
-            "tx_mbps": { "$avg": "$tx_mbps" },
-            "tx_mbps_max": { "$max": "$tx_mbps_max" },
-            "allocations": { "$avg": "$allocations" },
-            "coturn_sessions": { "$avg": "$coturn_sessions" },
-            "derp_registrations": { "$avg": "$derp_registrations" },
-        },
-    };
-    vec![
-        doc! { "$match": { "region": region, "ts": { "$gte": floor } } },
-        doc! { "$group": group },
-        doc! { "$set": {
-            "t": t_secs(),
-            "healthy_pct": { "$cond": [
-                { "$gt": [ "$sample_count", 0 ] },
-                { "$multiply": [ { "$divide": [ "$healthy_count", "$sample_count" ] }, 100.0 ] },
-                Bson::Null,
-            ] },
-        }},
-        doc! { "$unset": "_id" },
-        doc! { "$sort": { "t": 1 } },
-    ]
-}
-
-/// Suffix for the tier's source collection.
+/// Suffix for the tier's source table.
 pub(crate) fn tier_coll(base: &str, tier: Tier) -> String {
     match tier {
         Tier::Raw => base.to_string(),
@@ -348,35 +91,410 @@ pub(crate) fn tier_coll(base: &str, tier: Tier) -> String {
     }
 }
 
+fn stats_err(e: sqlx::Error) -> ApiError {
+    ApiError::Internal(format!("stats query failed: {e}"))
+}
+
+pub(crate) fn disabled_payload() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "enabled": false }))
+}
+
+// ── Series queries ──────────────────────────────────────────────────────
+
+async fn machine_series(
+    state: &Core,
+    tenant: ObjectId,
+    floor: DateTime<Utc>,
+    tier: Tier,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let table = tier_coll("stats_machine", tier);
+    let rows = match tier {
+        Tier::Raw => {
+            sqlx::query(
+                "SELECT \
+                     (FLOOR(EXTRACT(EPOCH FROM ts) / 300.0)::BIGINT * 300) AS t, \
+                     COUNT(DISTINCT agent_id)::BIGINT AS online, \
+                     AVG(active_sessions::DOUBLE PRECISION) AS active_sessions, \
+                     AVG((sys->>'cpu_pct')::DOUBLE PRECISION) AS cpu_pct, \
+                     AVG((sys->>'rss_mb')::DOUBLE PRECISION) AS rss_mb, \
+                     AVG((sys->>'peer_rtt_ms')::DOUBLE PRECISION) AS peer_rtt_ms, \
+                     AVG((sys->'transports'->>'direct')::DOUBLE PRECISION) AS direct, \
+                     AVG((sys->'transports'->>'relay')::DOUBLE PRECISION) AS relay, \
+                     AVG((sys->'transports'->>'derp')::DOUBLE PRECISION) AS derp, \
+                     AVG((sys->>'tunnel_flows')::DOUBLE PRECISION) AS tunnel_flows, \
+                     AVG((sys->>'rc_sessions')::DOUBLE PRECISION) AS rc_sessions \
+                 FROM stats_machine \
+                 WHERE tenant_id = $1 AND ts >= $2 \
+                 GROUP BY 1 \
+                 ORDER BY 1 ASC",
+            )
+            .bind(tenant)
+            .bind(floor)
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(stats_err)?
+        }
+        Tier::Hour | Tier::Day => {
+            let sql = format!(
+                "SELECT \
+                     EXTRACT(EPOCH FROM ts)::BIGINT AS t, \
+                     SUM(CASE WHEN online_minutes > 0 THEN 1 ELSE 0 END)::BIGINT AS online, \
+                     SUM(online_minutes)::BIGINT AS online_minutes, \
+                     AVG(active_sessions_max::DOUBLE PRECISION) AS active_sessions, \
+                     AVG((metrics->>'cpu_pct')::DOUBLE PRECISION) AS cpu_pct, \
+                     AVG((metrics->>'rss_mb')::DOUBLE PRECISION) AS rss_mb, \
+                     AVG((metrics->>'peer_rtt_ms')::DOUBLE PRECISION) AS peer_rtt_ms, \
+                     AVG((metrics->>'direct')::DOUBLE PRECISION) AS direct, \
+                     AVG((metrics->>'relay')::DOUBLE PRECISION) AS relay, \
+                     AVG((metrics->>'derp')::DOUBLE PRECISION) AS derp, \
+                     AVG((metrics->>'tunnel_flows')::DOUBLE PRECISION) AS tunnel_flows, \
+                     AVG((metrics->>'rc_sessions')::DOUBLE PRECISION) AS rc_sessions \
+                 FROM {table} \
+                 WHERE tenant_id = $1 AND ts >= $2 \
+                 GROUP BY ts \
+                 ORDER BY t ASC"
+            );
+            sqlx::query(&sql)
+                .bind(tenant)
+                .bind(floor)
+                .fetch_all(state.db.pool())
+                .await
+                .map_err(stats_err)?
+        }
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut obj = serde_json::json!({
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "online": row.try_get::<i64, _>("online").map_err(stats_err)?,
+            "active_sessions": row.try_get::<Option<f64>, _>("active_sessions").map_err(stats_err)?,
+            "cpu_pct": row.try_get::<Option<f64>, _>("cpu_pct").map_err(stats_err)?,
+            "rss_mb": row.try_get::<Option<f64>, _>("rss_mb").map_err(stats_err)?,
+            "peer_rtt_ms": row.try_get::<Option<f64>, _>("peer_rtt_ms").map_err(stats_err)?,
+            "direct": row.try_get::<Option<f64>, _>("direct").map_err(stats_err)?,
+            "relay": row.try_get::<Option<f64>, _>("relay").map_err(stats_err)?,
+            "derp": row.try_get::<Option<f64>, _>("derp").map_err(stats_err)?,
+            "tunnel_flows": row.try_get::<Option<f64>, _>("tunnel_flows").map_err(stats_err)?,
+            "rc_sessions": row.try_get::<Option<f64>, _>("rc_sessions").map_err(stats_err)?,
+        });
+        if tier != Tier::Raw {
+            obj["online_minutes"] =
+                serde_json::json!(row.try_get::<i64, _>("online_minutes").map_err(stats_err)?);
+        }
+        out.push(obj);
+    }
+    Ok(out)
+}
+
+/// Wave 3 — overlay + tunnel BYTES moved per bucket.
+///
+/// Separate query rather than more columns on `machine_series`, because volume
+/// needs a different shape: the agent reports cumulative counters, so the
+/// per-bucket delta is `max - min` **per agent** before anything is summed
+/// across the fleet.
+///
+/// Only rows that actually CARRY the counter are matched (`sys ? 'overlay_rx_bytes'`
+/// or `metrics ? 'overlay_rx_bytes_max'`), so a fleet with no reporting agent
+/// returns an empty series rather than a flat zero line.
+async fn machine_volume(
+    state: &Core,
+    tenant: Option<ObjectId>,
+    floor: DateTime<Utc>,
+    tier: Tier,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let table = tier_coll("stats_machine", tier);
+    let sql = match tier {
+        Tier::Raw => {
+            "WITH per_agent AS ( \
+                 SELECT \
+                     agent_id, \
+                     (FLOOR(EXTRACT(EPOCH FROM ts) / 300.0)::BIGINT * 300) AS t, \
+                     MAX((sys->>'overlay_rx_bytes')::DOUBLE PRECISION) AS orx_max, \
+                     MIN((sys->>'overlay_rx_bytes')::DOUBLE PRECISION) AS orx_min, \
+                     MAX((sys->>'overlay_tx_bytes')::DOUBLE PRECISION) AS otx_max, \
+                     MIN((sys->>'overlay_tx_bytes')::DOUBLE PRECISION) AS otx_min, \
+                     MAX((sys->>'tunnel_rx_bytes')::DOUBLE PRECISION) AS trx_max, \
+                     MIN((sys->>'tunnel_rx_bytes')::DOUBLE PRECISION) AS trx_min, \
+                     MAX((sys->>'tunnel_tx_bytes')::DOUBLE PRECISION) AS ttx_max, \
+                     MIN((sys->>'tunnel_tx_bytes')::DOUBLE PRECISION) AS ttx_min \
+                 FROM stats_machine \
+                 WHERE ts >= $1 \
+                   AND ($2::TEXT IS NULL OR tenant_id = $2) \
+                   AND sys ? 'overlay_rx_bytes' \
+                 GROUP BY agent_id, 2 \
+             ) \
+             SELECT \
+                 t, \
+                 SUM(GREATEST(0.0, COALESCE(orx_max, 0.0) - COALESCE(orx_min, 0.0))) AS overlay_rx, \
+                 SUM(GREATEST(0.0, COALESCE(otx_max, 0.0) - COALESCE(otx_min, 0.0))) AS overlay_tx, \
+                 SUM(GREATEST(0.0, COALESCE(trx_max, 0.0) - COALESCE(trx_min, 0.0))) AS tunnel_rx, \
+                 SUM(GREATEST(0.0, COALESCE(ttx_max, 0.0) - COALESCE(ttx_min, 0.0))) AS tunnel_tx \
+             FROM per_agent \
+             GROUP BY t \
+             ORDER BY t ASC"
+                .to_string()
+        }
+        Tier::Hour | Tier::Day => format!(
+            "WITH per_agent AS ( \
+                 SELECT \
+                     agent_id, \
+                     EXTRACT(EPOCH FROM ts)::BIGINT AS t, \
+                     MAX((metrics->>'overlay_rx_bytes_max')::DOUBLE PRECISION) AS orx_max, \
+                     MIN((metrics->>'overlay_rx_bytes_min')::DOUBLE PRECISION) AS orx_min, \
+                     MAX((metrics->>'overlay_tx_bytes_max')::DOUBLE PRECISION) AS otx_max, \
+                     MIN((metrics->>'overlay_tx_bytes_min')::DOUBLE PRECISION) AS otx_min, \
+                     MAX((metrics->>'tunnel_rx_bytes_max')::DOUBLE PRECISION) AS trx_max, \
+                     MIN((metrics->>'tunnel_rx_bytes_min')::DOUBLE PRECISION) AS trx_min, \
+                     MAX((metrics->>'tunnel_tx_bytes_max')::DOUBLE PRECISION) AS ttx_max, \
+                     MIN((metrics->>'tunnel_tx_bytes_min')::DOUBLE PRECISION) AS ttx_min \
+                 FROM {table} \
+                 WHERE ts >= $1 \
+                   AND ($2::TEXT IS NULL OR tenant_id = $2) \
+                   AND metrics ? 'overlay_rx_bytes_max' \
+                 GROUP BY agent_id, ts \
+             ) \
+             SELECT \
+                 t, \
+                 SUM(GREATEST(0.0, COALESCE(orx_max, 0.0) - COALESCE(orx_min, 0.0))) AS overlay_rx, \
+                 SUM(GREATEST(0.0, COALESCE(otx_max, 0.0) - COALESCE(otx_min, 0.0))) AS overlay_tx, \
+                 SUM(GREATEST(0.0, COALESCE(trx_max, 0.0) - COALESCE(trx_min, 0.0))) AS tunnel_rx, \
+                 SUM(GREATEST(0.0, COALESCE(ttx_max, 0.0) - COALESCE(ttx_min, 0.0))) AS tunnel_tx \
+             FROM per_agent \
+             GROUP BY t \
+             ORDER BY t ASC"
+        ),
+    };
+
+    let rows = sqlx::query(&sql)
+        .bind(floor)
+        .bind(tenant)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(serde_json::json!({
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "overlay_rx": row.try_get::<f64, _>("overlay_rx").map_err(stats_err)?,
+            "overlay_tx": row.try_get::<f64, _>("overlay_tx").map_err(stats_err)?,
+            "tunnel_rx": row.try_get::<f64, _>("tunnel_rx").map_err(stats_err)?,
+            "tunnel_tx": row.try_get::<f64, _>("tunnel_tx").map_err(stats_err)?,
+        }));
+    }
+    Ok(out)
+}
+
+async fn call_series(
+    state: &Core,
+    tenant: Option<ObjectId>,
+    floor: DateTime<Utc>,
+    tier: Tier,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let table = tier_coll("stats_call", tier);
+    let rows = match tier {
+        Tier::Raw => {
+            sqlx::query(
+                "SELECT \
+                     (FLOOR(EXTRACT(EPOCH FROM ts) / 300.0)::BIGINT * 300) AS t, \
+                     COALESCE(SUM(COALESCE((payload->>'participants')::BIGINT, 0) * 30), 0)::BIGINT AS participant_seconds, \
+                     COALESCE(SUM(COALESCE((payload->>'relayed')::BIGINT, 0) * 30), 0)::BIGINT AS relayed_seconds, \
+                     COALESCE(SUM(COALESCE((payload->>'direct')::BIGINT, 0) * 30), 0)::BIGINT AS direct_seconds, \
+                     (COUNT(*) * 30)::BIGINT AS call_seconds, \
+                     MAX((payload->>'participants')::BIGINT) AS peak_participants, \
+                     AVG((payload->>'send_bps')::DOUBLE PRECISION) AS send_bps, \
+                     AVG((payload->>'recv_bps')::DOUBLE PRECISION) AS recv_bps, \
+                     AVG((payload->>'loss_pct')::DOUBLE PRECISION) AS loss_pct, \
+                     COUNT(DISTINCT room_id)::BIGINT AS distinct_rooms \
+                 FROM stats_call \
+                 WHERE ts >= $1 AND ($2::TEXT IS NULL OR tenant_id = $2) \
+                 GROUP BY 1 \
+                 ORDER BY 1 ASC",
+            )
+            .bind(floor)
+            .bind(tenant)
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(stats_err)?
+        }
+        Tier::Hour | Tier::Day => {
+            let sql = format!(
+                "SELECT \
+                     EXTRACT(EPOCH FROM ts)::BIGINT AS t, \
+                     COALESCE(SUM(COALESCE((payload->>'participant_seconds')::BIGINT, 0)), 0)::BIGINT AS participant_seconds, \
+                     COALESCE(SUM(COALESCE((payload->>'relayed_seconds')::BIGINT, 0)), 0)::BIGINT AS relayed_seconds, \
+                     COALESCE(SUM(COALESCE((payload->>'direct_seconds')::BIGINT, 0)), 0)::BIGINT AS direct_seconds, \
+                     COALESCE(SUM(COALESCE((payload->>'call_seconds')::BIGINT, 0)), 0)::BIGINT AS call_seconds, \
+                     MAX((payload->>'peak_participants')::BIGINT) AS peak_participants, \
+                     AVG((payload->>'send_bps')::DOUBLE PRECISION) AS send_bps, \
+                     AVG((payload->>'recv_bps')::DOUBLE PRECISION) AS recv_bps, \
+                     AVG((payload->>'loss_pct')::DOUBLE PRECISION) AS loss_pct \
+                 FROM {table} \
+                 WHERE ts >= $1 AND ($2::TEXT IS NULL OR tenant_id = $2) \
+                 GROUP BY ts \
+                 ORDER BY t ASC"
+            );
+            sqlx::query(&sql)
+                .bind(floor)
+                .bind(tenant)
+                .fetch_all(state.db.pool())
+                .await
+                .map_err(stats_err)?
+        }
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut obj = serde_json::json!({
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "participant_seconds": row.try_get::<i64, _>("participant_seconds").map_err(stats_err)?,
+            "relayed_seconds": row.try_get::<i64, _>("relayed_seconds").map_err(stats_err)?,
+            "direct_seconds": row.try_get::<i64, _>("direct_seconds").map_err(stats_err)?,
+            "call_seconds": row.try_get::<i64, _>("call_seconds").map_err(stats_err)?,
+            "peak_participants": row.try_get::<Option<i64>, _>("peak_participants").map_err(stats_err)?,
+            "send_bps": row.try_get::<Option<f64>, _>("send_bps").map_err(stats_err)?,
+            "recv_bps": row.try_get::<Option<f64>, _>("recv_bps").map_err(stats_err)?,
+            "loss_pct": row.try_get::<Option<f64>, _>("loss_pct").map_err(stats_err)?,
+        });
+        if tier == Tier::Raw {
+            obj["distinct_rooms"] =
+                serde_json::json!(row.try_get::<i64, _>("distinct_rooms").map_err(stats_err)?);
+        }
+        out.push(obj);
+    }
+    Ok(out)
+}
+
+async fn relay_series(
+    state: &Core,
+    region: &str,
+    floor: DateTime<Utc>,
+    tier: Tier,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let table = tier_coll("stats_relay", tier);
+    let rows = match tier {
+        Tier::Raw => {
+            sqlx::query(
+                "SELECT \
+                     (FLOOR(EXTRACT(EPOCH FROM ts) / 300.0)::BIGINT * 300) AS t, \
+                     COUNT(*)::BIGINT AS sample_count, \
+                     COUNT(*) FILTER (WHERE healthy)::BIGINT AS healthy_count, \
+                     AVG(poll_rtt_ms::DOUBLE PRECISION) AS poll_rtt_ms, \
+                     AVG(load1) AS load1, \
+                     MAX(cpus) AS cpus, \
+                     AVG(CASE WHEN mem_total_kb > 0 THEN mem_available_kb / mem_total_kb ELSE NULL END) AS mem_available_pct, \
+                     AVG(rx_mbps) AS rx_mbps, \
+                     AVG(tx_mbps) AS tx_mbps, \
+                     MAX(tx_mbps) AS tx_mbps_max, \
+                     AVG(allocations) AS allocations, \
+                     AVG(coturn_sessions) AS coturn_sessions, \
+                     AVG(derp_registrations) AS derp_registrations \
+                 FROM stats_relay \
+                 WHERE region = $1 AND ts >= $2 \
+                 GROUP BY 1 \
+                 ORDER BY 1 ASC",
+            )
+            .bind(region)
+            .bind(floor)
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(stats_err)?
+        }
+        Tier::Hour | Tier::Day => {
+            let sql = format!(
+                "SELECT \
+                     EXTRACT(EPOCH FROM ts)::BIGINT AS t, \
+                     SUM(sample_count)::BIGINT AS sample_count, \
+                     SUM(healthy_count)::BIGINT AS healthy_count, \
+                     AVG(poll_rtt_ms) AS poll_rtt_ms, \
+                     AVG(load1) AS load1, \
+                     MAX(cpus) AS cpus, \
+                     AVG(mem_available_pct) AS mem_available_pct, \
+                     AVG(rx_mbps) AS rx_mbps, \
+                     AVG(tx_mbps) AS tx_mbps, \
+                     MAX(tx_mbps_max) AS tx_mbps_max, \
+                     AVG(allocations) AS allocations, \
+                     AVG(coturn_sessions) AS coturn_sessions, \
+                     AVG(derp_registrations) AS derp_registrations \
+                 FROM {table} \
+                 WHERE region = $1 AND ts >= $2 \
+                 GROUP BY ts \
+                 ORDER BY t ASC"
+            );
+            sqlx::query(&sql)
+                .bind(region)
+                .bind(floor)
+                .fetch_all(state.db.pool())
+                .await
+                .map_err(stats_err)?
+        }
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sample_count: i64 = row.try_get("sample_count").map_err(stats_err)?;
+        let healthy_count: i64 = row.try_get("healthy_count").map_err(stats_err)?;
+        let healthy_pct = if sample_count > 0 {
+            Some((healthy_count as f64 / sample_count as f64) * 100.0)
+        } else {
+            None
+        };
+        out.push(serde_json::json!({
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "sample_count": sample_count,
+            "healthy_count": healthy_count,
+            "healthy_pct": healthy_pct,
+            "poll_rtt_ms": row.try_get::<Option<f64>, _>("poll_rtt_ms").map_err(stats_err)?,
+            "load1": row.try_get::<Option<f64>, _>("load1").map_err(stats_err)?,
+            "cpus": row.try_get::<Option<f64>, _>("cpus").map_err(stats_err)?,
+            "mem_available_pct": row.try_get::<Option<f64>, _>("mem_available_pct").map_err(stats_err)?,
+            "rx_mbps": row.try_get::<Option<f64>, _>("rx_mbps").map_err(stats_err)?,
+            "tx_mbps": row.try_get::<Option<f64>, _>("tx_mbps").map_err(stats_err)?,
+            "tx_mbps_max": row.try_get::<Option<f64>, _>("tx_mbps_max").map_err(stats_err)?,
+            "allocations": row.try_get::<Option<f64>, _>("allocations").map_err(stats_err)?,
+            "coturn_sessions": row.try_get::<Option<f64>, _>("coturn_sessions").map_err(stats_err)?,
+            "derp_registrations": row.try_get::<Option<f64>, _>("derp_registrations").map_err(stats_err)?,
+        }));
+    }
+    Ok(out)
+}
+
 /// FR-93 P2b (AC13) — devices by desktop type and the capture arm that would
 /// serve them, from each device's own `capabilities.desktop` (its hello and
-/// heartbeat). A device that never sent one (Windows, macOS, an agent older
-/// than P2b) is not counted, so this is what the fleet SAYS. `machines.total`
-/// beside it says how many devices there are. `extra` narrows the match (a
-/// tenant), and the rest of the match is fixed.
-pub(crate) fn desktop_breakdown_pipeline(extra: Document) -> Vec<Document> {
-    let mut filter = extra;
-    filter.insert("deleted_at", Bson::Null);
-    filter.insert("capabilities.desktop", doc! { "$type": "object" });
-    vec![
-        doc! { "$match": filter },
-        doc! { "$group": {
-            "_id": {
-                "type": "$capabilities.desktop.type",
-                "capture_arm": "$capabilities.desktop.capture_arm",
-            },
-            "total": { "$sum": 1 },
-            "online": { "$sum": { "$cond": [ { "$eq": [ "$last_presence", "online" ] }, 1, 0 ] } },
-        }},
-        doc! { "$project": {
-            "_id": 0,
-            "type": "$_id.type",
-            "capture_arm": "$_id.capture_arm",
-            "total": 1,
-            "online": 1,
-        }},
-        doc! { "$sort": { "type": 1, "capture_arm": 1 } },
-    ]
+/// heartbeat).
+async fn desktop_breakdown(
+    state: &Core,
+    tenant_id: Option<ObjectId>,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT \
+             capabilities->'desktop'->>'type' AS dtype, \
+             capabilities->'desktop'->>'capture_arm' AS capture_arm, \
+             COUNT(*)::BIGINT AS total, \
+             COUNT(*) FILTER (WHERE last_presence = 'online')::BIGINT AS online \
+         FROM agents \
+         WHERE deleted_at IS NULL \
+           AND jsonb_typeof(capabilities->'desktop') = 'object' \
+           AND ($1::TEXT IS NULL OR tenant_id = $1) \
+         GROUP BY 1, 2 \
+         ORDER BY 1 ASC NULLS FIRST, 2 ASC NULLS FIRST",
+    )
+    .bind(tenant_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(serde_json::json!({
+            "type": row.try_get::<Option<String>, _>("dtype").map_err(stats_err)?,
+            "capture_arm": row.try_get::<Option<String>, _>("capture_arm").map_err(stats_err)?,
+            "total": row.try_get::<i64, _>("total").map_err(stats_err)?,
+            "online": row.try_get::<i64, _>("online").map_err(stats_err)?,
+        }));
+    }
+    Ok(out)
 }
 
 // ── Tenant endpoints ────────────────────────────────────────────────────
@@ -394,91 +512,72 @@ pub async fn tenant_overview(
         return Ok(disabled_payload());
     }
 
-    let machines_total = state
-        .db
-        .collection::<Document>("agents")
-        .count_documents(doc! { "tenant_id": tid, "deleted_at": Bson::Null })
-        .await
-        .unwrap_or(0);
-    let machines_online = state
-        .db
-        .collection::<Document>("agents")
-        .count_documents(
-            doc! { "tenant_id": tid, "deleted_at": Bson::Null, "last_presence": "online" },
-        )
-        .await
-        .unwrap_or(0);
-    let calls_active = state
-        .db
-        .collection::<Document>("rooms")
-        .count_documents(doc! { "tenant_id": tid, "conference_status": "in_progress" })
-        .await
-        .unwrap_or(0);
+    let (machines_total, machines_online): (u64, u64) = match sqlx::query(
+        "SELECT \
+             COUNT(*)::BIGINT AS total, \
+             COUNT(*) FILTER (WHERE last_presence = 'online')::BIGINT AS online \
+         FROM agents \
+         WHERE tenant_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(tid)
+    .fetch_one(state.db.pool())
+    .await
+    {
+        Ok(row) => (
+            u64::try_from(row.try_get::<i64, _>("total").unwrap_or(0)).unwrap_or(0),
+            u64::try_from(row.try_get::<i64, _>("online").unwrap_or(0)).unwrap_or(0),
+        ),
+        Err(_) => (0, 0),
+    };
+    // Chat/conference rooms were retired in 0.5.0.
+    let calls_active = 0u64;
 
     // Minutes today + 7d daily sparkline from call_sessions (live calls
     // count up to now).
     let day_floor = floor_dt(7 * 86_400);
     let today_floor = {
-        let now = DateTime::now().timestamp_millis() / 1000;
-        DateTime::from_millis((now - now.rem_euclid(86_400)) * 1000)
+        let now = now_ms_truncated().timestamp_millis() / 1000;
+        from_millis((now - now.rem_euclid(86_400)) * 1000)
     };
-    let minutes_rows = agg(
-        &state,
-        "call_sessions",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "started_at": { "$gte": day_floor } } },
-            doc! { "$set": {
-                "end_eff": { "$ifNull": [ "$ended_at", "$$NOW" ] },
-            }},
-            doc! { "$group": {
-                "_id": { "$dateTrunc": { "date": "$started_at", "unit": "day" } },
-                "minutes": { "$sum": { "$divide": [
-                    { "$subtract": [ "$end_eff", "$started_at" ] },
-                    60_000,
-                ] } },
-                "calls": { "$sum": 1 },
-            }},
-            doc! { "$set": { "t": t_secs() } },
-            doc! { "$unset": "_id" },
-            doc! { "$sort": { "t": 1 } },
-        ],
+    let spark_rows = sqlx::query(
+        "SELECT \
+             EXTRACT(EPOCH FROM (date_trunc('day', started_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))::BIGINT AS t, \
+             COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)) / 60.0), 0.0)::DOUBLE PRECISION AS minutes, \
+             COUNT(*)::BIGINT AS calls \
+         FROM call_sessions \
+         WHERE tenant_id = $1 AND started_at >= $2 \
+         GROUP BY 1 \
+         ORDER BY 1 ASC",
     )
-    .await?;
-    let minutes_today = agg(
-        &state,
-        "call_sessions",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "started_at": { "$gte": today_floor } } },
-            doc! { "$set": { "end_eff": { "$ifNull": [ "$ended_at", "$$NOW" ] } } },
-            doc! { "$group": {
-                "_id": Bson::Null,
-                "minutes": { "$sum": { "$divide": [
-                    { "$subtract": [ "$end_eff", "$started_at" ] },
-                    60_000,
-                ] } },
-            }},
-            doc! { "$unset": "_id" },
-        ],
+    .bind(tid)
+    .bind(day_floor)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut minutes_rows = Vec::with_capacity(spark_rows.len());
+    for row in spark_rows {
+        minutes_rows.push(serde_json::json!({
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "minutes": row.try_get::<f64, _>("minutes").map_err(stats_err)?,
+            "calls": row.try_get::<i64, _>("calls").map_err(stats_err)?,
+        }));
+    }
+
+    let minutes_today: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)) / 60.0), 0.0)::DOUBLE PRECISION \
+         FROM call_sessions \
+         WHERE tenant_id = $1 AND started_at >= $2",
     )
-    .await?
-    .first()
-    .and_then(|v| v.get("minutes").and_then(|m| m.as_f64()))
-    .unwrap_or(0.0);
+    .bind(tid)
+    .bind(today_floor)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(stats_err)?;
 
     // 24 h machines-online sparkline from the hourly rollup.
-    let spark_machines = agg(
-        &state,
-        "stats_machine_1h",
-        machine_series_pipeline(tid, floor_dt(86_400), Tier::Hour),
-    )
-    .await?;
+    let spark_machines = machine_series(&state, tid, floor_dt(86_400), Tier::Hour).await?;
     // FR-93 P2b — the org's Linux desktops and the arm serving each.
-    let desktops = agg(
-        &state,
-        "agents",
-        desktop_breakdown_pipeline(doc! { "tenant_id": tid }),
-    )
-    .await?;
+    let desktops = desktop_breakdown(&state, Some(tid)).await?;
 
     Ok(Json(serde_json::json!({
         "enabled": true,
@@ -512,43 +611,55 @@ async fn machines_payload(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (window, tier) = range_spec(range)?;
     let floor = floor_dt(window);
-    let series = agg(
-        state,
-        &tier_coll("stats_machine", tier),
-        machine_series_pipeline(tid, floor, tier),
-    )
-    .await?;
+    let series = machine_series(state, tid, floor, tier).await?;
     // Per-agent totals over the window (names resolve client-side from
     // the agents store the UI already holds).
-    let per_agent = agg(
-        state,
-        &tier_coll("stats_machine", tier),
-        vec![
-            doc! { "$match": { "tenant_id": tid, "ts": { "$gte": floor } } },
-            doc! { "$group": {
-                "_id": "$agent_id",
-                "online_minutes": { "$sum": if tier == Tier::Raw {
-                    doc! { "$cond": [ "$online", 1, 0 ] }.into()
-                } else {
-                    Bson::String("$online_minutes".to_string())
-                } },
-                "cpu_pct": { "$avg": if tier == Tier::Raw { "$sys.cpu_pct" } else { "$cpu_pct" } },
-                "peer_rtt_ms": { "$avg": if tier == Tier::Raw { "$sys.peer_rtt_ms" } else { "$peer_rtt_ms" } },
-            }},
-            doc! { "$set": { "agent_id": { "$toString": "$_id" } } },
-            doc! { "$unset": "_id" },
-            doc! { "$sort": { "online_minutes": -1 } },
-            doc! { "$limit": 100 },
-        ],
-    )
-    .await?;
+    let table = tier_coll("stats_machine", tier);
+    let per_agent_sql = match tier {
+        Tier::Raw => {
+            "SELECT \
+                 agent_id, \
+                 SUM(CASE WHEN online THEN 1 ELSE 0 END)::BIGINT AS online_minutes, \
+                 AVG((sys->>'cpu_pct')::DOUBLE PRECISION) AS cpu_pct, \
+                 AVG((sys->>'peer_rtt_ms')::DOUBLE PRECISION) AS peer_rtt_ms \
+             FROM stats_machine \
+             WHERE tenant_id = $1 AND ts >= $2 \
+             GROUP BY agent_id \
+             ORDER BY online_minutes DESC \
+             LIMIT 100"
+                .to_string()
+        }
+        Tier::Hour | Tier::Day => format!(
+            "SELECT \
+                 agent_id, \
+                 SUM(online_minutes)::BIGINT AS online_minutes, \
+                 AVG((metrics->>'cpu_pct')::DOUBLE PRECISION) AS cpu_pct, \
+                 AVG((metrics->>'peer_rtt_ms')::DOUBLE PRECISION) AS peer_rtt_ms \
+             FROM {table} \
+             WHERE tenant_id = $1 AND ts >= $2 \
+             GROUP BY agent_id \
+             ORDER BY online_minutes DESC \
+             LIMIT 100"
+        ),
+    };
+    let agent_rows = sqlx::query(&per_agent_sql)
+        .bind(tid)
+        .bind(floor)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
+    let mut per_agent = Vec::with_capacity(agent_rows.len());
+    for row in agent_rows {
+        per_agent.push(serde_json::json!({
+            "agent_id": row.try_get::<String, _>("agent_id").map_err(stats_err)?,
+            "online_minutes": row.try_get::<i64, _>("online_minutes").map_err(stats_err)?,
+            "cpu_pct": row.try_get::<Option<f64>, _>("cpu_pct").map_err(stats_err)?,
+            "peer_rtt_ms": row.try_get::<Option<f64>, _>("peer_rtt_ms").map_err(stats_err)?,
+        }));
+    }
+
     let uptime = uptime_intervals(state, tid, floor).await?;
-    let volume = agg(
-        state,
-        &tier_coll("stats_machine", tier),
-        machine_volume_pipeline(Some(tid), floor, tier),
-    )
-    .await?;
+    let volume = machine_volume(state, Some(tid), floor, tier).await?;
     Ok(Json(serde_json::json!({
         "enabled": true,
         "range": range.unwrap_or("24h"),
@@ -580,74 +691,61 @@ const UPTIME_MAX_INTERVALS: usize = 500;
 async fn uptime_intervals(
     state: &Core,
     tid: ObjectId,
-    floor: DateTime,
+    floor: DateTime<Utc>,
 ) -> Result<Vec<serde_json::Value>, ApiError> {
     // Live tail + display names, and the agent set we report on.
-    let agents = agg(
-        state,
-        "agents",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "deleted_at": Bson::Null } },
-            doc! { "$set": { "id": { "$toString": "$_id" } } },
-            doc! { "$project": { "_id": 0, "id": 1, "name": 1, "display_name": 1, "last_presence": 1 } },
-            doc! { "$limit": UPTIME_MAX_AGENTS as i64 },
-        ],
+    let agents = sqlx::query(
+        "SELECT id, name, display_name, last_presence \
+         FROM agents \
+         WHERE tenant_id = $1 AND deleted_at IS NULL \
+         LIMIT $2",
     )
-    .await?;
+    .bind(tid)
+    .bind(UPTIME_MAX_AGENTS as i64)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
     if agents.is_empty() {
         return Ok(Vec::new());
     }
 
     // State at window open: the newest transition strictly before floor.
     let mut prior: HashMap<String, String> = HashMap::new();
-    for d in agg(
-        state,
-        meshharbor_services::dao::stats::STATS_EVENTS,
-        vec![
-            doc! { "$match": { "tenant_id": tid, "ts": { "$lt": floor } } },
-            doc! { "$sort": { "ts": -1 } },
-            doc! { "$group": { "_id": "$agent_id", "presence": { "$first": "$presence" } } },
-            doc! { "$set": { "agent_id": { "$toString": "$_id" } } },
-            doc! { "$unset": "_id" },
-        ],
+    let prior_rows = sqlx::query(
+        "SELECT DISTINCT ON (agent_id) agent_id, presence \
+         FROM stats_events \
+         WHERE tenant_id = $1 AND ts < $2 \
+         ORDER BY agent_id, ts DESC",
     )
-    .await?
-    {
-        if let (Some(a), Some(p)) = (
-            d.get("agent_id").and_then(|v| v.as_str()),
-            d.get("presence").and_then(|v| v.as_str()),
-        ) {
-            prior.insert(a.to_string(), p.to_string());
-        }
+    .bind(tid)
+    .bind(floor)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    for row in prior_rows {
+        let a: String = row.try_get("agent_id").map_err(stats_err)?;
+        let p: String = row.try_get("presence").map_err(stats_err)?;
+        prior.insert(a, p);
     }
 
     // Transitions inside the window, oldest first per agent.
     let mut events: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-    for d in agg(
-        state,
-        meshharbor_services::dao::stats::STATS_EVENTS,
-        vec![
-            doc! { "$match": { "tenant_id": tid, "ts": { "$gte": floor } } },
-            doc! { "$sort": { "ts": 1 } },
-            doc! { "$set": {
-                "agent_id": { "$toString": "$agent_id" },
-                "t": { "$toLong": { "$divide": [ { "$toLong": "$ts" }, 1000 ] } },
-            }},
-            doc! { "$project": { "_id": 0, "agent_id": 1, "t": 1, "presence": 1 } },
-        ],
+    let event_rows = sqlx::query(
+        "SELECT agent_id, EXTRACT(EPOCH FROM ts)::BIGINT AS t, presence \
+         FROM stats_events \
+         WHERE tenant_id = $1 AND ts >= $2 \
+         ORDER BY ts ASC",
     )
-    .await?
-    {
-        if let (Some(a), Some(t), Some(p)) = (
-            d.get("agent_id").and_then(|v| v.as_str()),
-            d.get("t").and_then(|v| v.as_i64()),
-            d.get("presence").and_then(|v| v.as_str()),
-        ) {
-            events
-                .entry(a.to_string())
-                .or_default()
-                .push((t, p.to_string()));
-        }
+    .bind(tid)
+    .bind(floor)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    for row in event_rows {
+        let a: String = row.try_get("agent_id").map_err(stats_err)?;
+        let t: i64 = row.try_get("t").map_err(stats_err)?;
+        let p: String = row.try_get("presence").map_err(stats_err)?;
+        events.entry(a).or_default().push((t, p));
     }
 
     // When the ledger itself starts. Before this instant we recorded
@@ -656,31 +754,29 @@ async fn uptime_intervals(
     // history that predates the feature. AFTER it, silence is real
     // information: `note_transition` records every change, so an agent
     // with no events simply never changed state.
-    let ledger_start = agg(
-        state,
-        meshharbor_services::dao::stats::STATS_EVENTS,
-        vec![
-            doc! { "$match": { "tenant_id": tid } },
-            doc! { "$group": { "_id": Bson::Null, "first": { "$min": "$ts" } } },
-            doc! { "$set": { "t": { "$toLong": { "$divide": [ { "$toLong": "$first" }, 1000 ] } } } },
-            doc! { "$project": { "_id": 0, "t": 1 } },
-        ],
+    let ledger_start: Option<i64> = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM MIN(ts))::BIGINT \
+         FROM stats_events \
+         WHERE tenant_id = $1",
     )
-    .await?
-    .first()
-    .and_then(|d| d.get("t").and_then(|v| v.as_i64()));
+    .bind(tid)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(stats_err)?;
 
     let from = floor.timestamp_millis() / 1000;
-    let now = DateTime::now().timestamp_millis() / 1000;
+    let now = now_ms_truncated().timestamp_millis() / 1000;
     let mut out = Vec::with_capacity(agents.len());
-    for a in &agents {
-        let Some(id) = a.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let has_prior = prior.contains_key(id);
+    for a in agents {
+        let id: String = a.try_get("id").map_err(stats_err)?;
+        let name: String = a.try_get("name").map_err(stats_err)?;
+        let display_name: Option<String> = a.try_get("display_name").map_err(stats_err)?;
+        let last_presence: Option<String> = a.try_get("last_presence").map_err(stats_err)?;
+
+        let has_prior = prior.contains_key(&id);
         let mut cursor = from;
         let mut state_now = prior
-            .get(id)
+            .get(&id)
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
         let mut intervals: Vec<serde_json::Value> = Vec::new();
@@ -696,7 +792,7 @@ async fn uptime_intervals(
             }));
             cursor = start;
         }
-        for (t, presence) in events.get(id).map(Vec::as_slice).unwrap_or(&[]) {
+        for (t, presence) in events.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
             let t = (*t).clamp(from, now);
             if t > cursor {
                 intervals.push(serde_json::json!({
@@ -712,11 +808,7 @@ async fn uptime_intervals(
         // Live tail: the ledger's last word is authoritative for history,
         // but the CURRENT state comes from the agents row (the sweeper
         // heals stale/offline there even when no event was queued).
-        let tail = a
-            .get("last_presence")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&state_now)
-            .to_string();
+        let tail = last_presence.unwrap_or_else(|| state_now.clone());
         if now > cursor {
             intervals.push(serde_json::json!({
                 "from": cursor, "to": now, "presence": tail,
@@ -724,15 +816,12 @@ async fn uptime_intervals(
         }
         out.push(serde_json::json!({
             "agent_id": id,
-            "name": a.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            "name": name,
             // FR-116 D4 — additive: the admin's friendly name, null when the
             // device has none. `name` stays the machine's name for every
             // reader that already parses it; the web shows this first (the
             // `HeartbeatBefore::label` rule), as the device list does.
-            "display_name": a
-                .get("display_name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty()),
+            "display_name": display_name.filter(|s| !s.is_empty()),
             "intervals": intervals,
         }));
     }
@@ -865,78 +954,91 @@ pub(crate) fn to_payload(
     out
 }
 
+/// Wire shape for mesh node entries — preserves `{"$date": {"$numberLong": "<ms>"}}`
+/// on `last_seen_at` ONLY for strict `crates/localapi/src/devices.rs` wire parity.
+#[derive(Serialize)]
+struct MeshNodeWire {
+    id: String,
+    agent_id_hex: Option<String>,
+    name: String,
+    overlay_ip: String,
+    relay_home: Option<String>,
+    status: String,
+    #[serde(with = "meshharbor_id::serde_ext_date")]
+    last_seen_at: DateTime<Utc>,
+}
+
 /// The org's overlay topology, merged: every live node, every live agent,
 /// and one undirected edge per reported pair (the worse carrier, the lower
 /// RTT, both ends' own views).
 pub(crate) async fn build_mesh(state: &Core, tid: ObjectId) -> Result<BuiltMesh, ApiError> {
     // Nodes: every live device, with the overlay identity the mesh
-    // edges are keyed by.
-    let nodes = agg(
-        state,
-        "overlay_nodes",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "deleted_at": Bson::Null } },
-            doc! { "$set": {
-                "id": { "$toString": "$_id" },
-                // An overlay node points at its owner through
-                // `node_ref: {kind, id}` — there is NO flat `agent_id`.
-                // Reading the wrong field yielded nulls, which silently
-                // emptied the agent→node map and drew a graph with no
-                // edges at all. Tunnel-client nodes have no agent, so
-                // they resolve to null here by design.
-                "agent_id_hex": { "$cond": [
-                    { "$eq": [ "$node_ref.kind", "agent" ] },
-                    { "$toString": "$node_ref.id" },
-                    Bson::Null,
-                ]},
-            }},
-            doc! { "$project": {
-                "_id": 0, "id": 1, "agent_id_hex": 1, "name": 1,
-                "overlay_ip": 1, "relay_home": 1, "status": 1, "last_seen_at": 1,
-            }},
-            doc! { "$limit": 500 },
-        ],
+    // edges are keyed by. Tunnel-client nodes have no agent (`agent_id_hex = null`).
+    let node_rows = sqlx::query(
+        "SELECT \
+             id, \
+             CASE WHEN node_ref_kind = 'agent' THEN node_ref_id ELSE NULL END AS agent_id_hex, \
+             name, overlay_ip, relay_home, status, last_seen_at \
+         FROM overlay_nodes \
+         WHERE tenant_id = $1 AND deleted_at IS NULL \
+         LIMIT 500",
     )
-    .await?;
+    .bind(tid)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut nodes = Vec::with_capacity(node_rows.len());
+    for row in node_rows {
+        let wire = MeshNodeWire {
+            id: row.try_get("id").map_err(stats_err)?,
+            agent_id_hex: row.try_get("agent_id_hex").map_err(stats_err)?,
+            name: row.try_get("name").map_err(stats_err)?,
+            overlay_ip: row.try_get("overlay_ip").map_err(stats_err)?,
+            relay_home: row.try_get("relay_home").map_err(stats_err)?,
+            status: row.try_get("status").map_err(stats_err)?,
+            last_seen_at: row.try_get("last_seen_at").map_err(stats_err)?,
+        };
+        nodes.push(serde_json::to_value(wire).unwrap_or(serde_json::Value::Null));
+    }
 
     // Agents carry presence + version; joined client-side by hex id so
     // the graph can grey out a device that is enrolled but offline.
-    let agents = agg(
-        state,
-        "agents",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "deleted_at": Bson::Null } },
-            doc! { "$set": { "id": { "$toString": "$_id" } } },
-            doc! { "$project": {
-                "_id": 0, "id": 1, "name": 1, "display_name": 1, "last_presence": 1,
-                "agent_version": 1, "relay_home": 1, "os": 1,
-            }},
-            doc! { "$limit": 500 },
-        ],
+    let agent_rows = sqlx::query(
+        "SELECT id, name, display_name, last_presence, agent_version, relay_home, os \
+         FROM agents \
+         WHERE tenant_id = $1 AND deleted_at IS NULL \
+         LIMIT 500",
     )
-    .await?;
+    .bind(tid)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut agents = Vec::with_capacity(agent_rows.len());
+    for row in agent_rows {
+        agents.push(serde_json::json!({
+            "id": row.try_get::<String, _>("id").map_err(stats_err)?,
+            "name": row.try_get::<String, _>("name").map_err(stats_err)?,
+            "display_name": row.try_get::<Option<String>, _>("display_name").map_err(stats_err)?,
+            "last_presence": row.try_get::<Option<String>, _>("last_presence").map_err(stats_err)?,
+            "agent_version": row.try_get::<String, _>("agent_version").map_err(stats_err)?,
+            "relay_home": row.try_get::<Option<String>, _>("relay_home").map_err(stats_err)?,
+            "os": row.try_get::<String, _>("os").map_err(stats_err)?,
+        }));
+    }
 
-    // Edges: merge the two ends' snapshots. Both report the same pair,
-    // and they can legitimately disagree — take the worse carrier and
-    // the lower RTT, and remember whether both ends actually agreed.
-    // Freshness gate (wave 4): a snapshot is one heartbeat old at most
-    // while its agent lives, and FROZEN forever once it dies — a dead
-    // agent's last "direct to X" claim would otherwise keep outvoting the
-    // live end's "offline" for up to the 7-day TTL. Letting per-direction
-    // `ends` through without this turned 40 of 62 prod edges "asymmetric"
-    // on first render: stale-vs-live disagreements wearing the costume of
-    // routing asymmetry. Six missed heartbeats = no vote.
-    let fresh_floor = DateTime::from_millis(DateTime::now().timestamp_millis() - 180 * 1000);
-    let snapshots = agg(
-        state,
-        meshharbor_services::dao::stats::STATS_MESH,
-        vec![
-            doc! { "$match": { "tenant_id": tid, "ts": { "$gte": fresh_floor } } },
-            doc! { "$set": { "from": { "$toString": "$agent_id" } } },
-            doc! { "$project": { "_id": 0, "from": 1, "links": 1 } },
-        ],
+    // Edges: merge the two ends' snapshots. Freshness gate (wave 4): six
+    // missed heartbeats (180 s) = no vote.
+    let fresh_floor = from_millis(now_ms_truncated().timestamp_millis() - 180 * 1000);
+    let snap_rows = sqlx::query(
+        "SELECT agent_id, links \
+         FROM stats_mesh \
+         WHERE tenant_id = $1 AND ts >= $2",
     )
-    .await?;
+    .bind(tid)
+    .bind(fresh_floor)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
 
     #[derive(Default)]
     struct Edge {
@@ -944,18 +1046,9 @@ pub(crate) async fn build_mesh(state: &Core, tid: ObjectId) -> Result<BuiltMesh,
         rtt_ms: Option<i64>,
         stalled: bool,
         reports: u8,
-        // Wave 4 — each end's OWN view of the pair (`node` = the reporter,
-        // `carrier`/`relay`/`rtt_ms` = how it reaches the other end). The
-        // merged fields above stay for the class toggle and colour, but an
-        // asymmetric pair — direct one way, relayed the other — is real
-        // routing information the pessimistic merge was erasing.
         ends: Vec<serde_json::Value>,
     }
-    // The two ends of an edge arrive in DIFFERENT id spaces: a snapshot
-    // is keyed by the reporting AGENT, while the links inside it name
-    // peers by their OVERLAY NODE id (that's what the overlay runtime
-    // knows). Translate the reporter into node-space first, or every
-    // edge silently fails to match a node and the graph draws nothing.
+    // Translate the reporting agent_id into overlay node-id space.
     let node_of_agent: HashMap<String, String> = nodes
         .iter()
         .filter_map(|n| {
@@ -967,19 +1060,13 @@ pub(crate) async fn build_mesh(state: &Core, tid: ObjectId) -> Result<BuiltMesh,
         .collect();
 
     let mut edges: HashMap<(String, String), Edge> = HashMap::new();
-    for snap in &snapshots {
-        let Some(from) = snap
-            .get("from")
-            .and_then(|v| v.as_str())
-            .and_then(|a| node_of_agent.get(a))
-            .map(String::as_str)
-        else {
-            // A snapshot from an agent with no live overlay node (left
-            // the mesh, or reported before joining) has nothing to
-            // anchor its edges to.
+    for snap in snap_rows {
+        let from_agent: String = snap.try_get("agent_id").map_err(stats_err)?;
+        let Some(from) = node_of_agent.get(&from_agent).map(String::as_str) else {
             continue;
         };
-        let Some(links) = snap.get("links").and_then(|v| v.as_array()) else {
+        let links_val: serde_json::Value = snap.try_get("links").map_err(stats_err)?;
+        let Some(links) = links_val.as_array() else {
             continue;
         };
         for l in links {
@@ -1065,50 +1152,46 @@ async fn calls_payload(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (window, tier) = range_spec(range)?;
     let floor = floor_dt(window);
-    let series = agg(
-        state,
-        &tier_coll("stats_call", tier),
-        call_series_pipeline(tid, floor, tier),
-    )
-    .await?;
+    let series = call_series(state, tid, floor, tier).await?;
     // Totals from the call ledger (exact regardless of tier).
-    let mut match_doc = doc! { "started_at": { "$gte": floor } };
-    if let Some(t) = tid {
-        match_doc.insert("tenant_id", t);
-    }
-    let totals = agg(
-        state,
-        "call_sessions",
-        vec![
-            doc! { "$match": match_doc },
-            doc! { "$set": { "end_eff": { "$ifNull": [ "$ended_at", "$$NOW" ] } } },
-            doc! { "$group": {
-                "_id": Bson::Null,
-                "calls": { "$sum": 1 },
-                "minutes": { "$sum": { "$divide": [
-                    { "$subtract": [ "$end_eff", "$started_at" ] },
-                    60_000,
-                ] } },
-                "participant_minutes": { "$sum": { "$divide": [ "$participant_seconds", 60 ] } },
-                "peak_participants": { "$max": "$peak_participants" },
-            }},
-            doc! { "$unset": "_id" },
-        ],
+    let totals_row = sqlx::query(
+        "SELECT \
+             COUNT(*)::BIGINT AS calls, \
+             COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)) / 60.0), 0.0)::DOUBLE PRECISION AS minutes, \
+             COALESCE(SUM(participant_seconds::DOUBLE PRECISION / 60.0), 0.0)::DOUBLE PRECISION AS participant_minutes, \
+             MAX(peak_participants)::BIGINT AS peak_participants \
+         FROM call_sessions \
+         WHERE started_at >= $1 AND ($2::TEXT IS NULL OR tenant_id = $2)",
     )
-    .await?;
+    .bind(floor)
+    .bind(tid)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let calls_count: i64 = totals_row.try_get("calls").map_err(stats_err)?;
+    let totals = if calls_count > 0 {
+        serde_json::json!({
+            "calls": calls_count,
+            "minutes": totals_row.try_get::<f64, _>("minutes").map_err(stats_err)?,
+            "participant_minutes": totals_row.try_get::<f64, _>("participant_minutes").map_err(stats_err)?,
+            "peak_participants": totals_row.try_get::<Option<i64>, _>("peak_participants").map_err(stats_err)?,
+        })
+    } else {
+        serde_json::json!({
+            "calls": 0, "minutes": 0.0, "participant_minutes": 0.0,
+        })
+    };
     Ok(Json(serde_json::json!({
         "enabled": true,
         "range": range.unwrap_or("24h"),
         "series": series,
-        "totals": totals.into_iter().next().unwrap_or(serde_json::json!({
-            "calls": 0, "minutes": 0.0, "participant_minutes": 0.0,
-        })),
+        "totals": totals,
     })))
 }
 
 /// GET /api/tenant/{tid}/stats/tunnels?range= — MANAGE_AGENTS. Aggregates
 /// the existing tunnel_audit ledger (bytes + RelayMode per closed flow;
-/// 90 d TTL bounds `1y` to what exists).
+/// 90 d retention bounds `1y` to what exists).
 pub async fn tenant_tunnels(
     State(state): State<Core>,
     auth: AuthUser,
@@ -1122,31 +1205,45 @@ pub async fn tenant_tunnels(
     }
     let (window, tier) = range_spec(q.range.as_deref())?;
     let floor = floor_dt(window);
-    let unit = match tier {
-        Tier::Raw => doc! { "$dateTrunc": { "date": "$at", "unit": "minute", "binSize": 5 } },
-        Tier::Hour => doc! { "$dateTrunc": { "date": "$at", "unit": "hour" } },
-        Tier::Day => doc! { "$dateTrunc": { "date": "$at", "unit": "day" } },
+    let bucket_expr = match tier {
+        Tier::Raw => "(FLOOR(EXTRACT(EPOCH FROM at) / 300.0)::BIGINT * 300)",
+        Tier::Hour => {
+            "EXTRACT(EPOCH FROM (date_trunc('hour', at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))::BIGINT"
+        }
+        Tier::Day => {
+            "EXTRACT(EPOCH FROM (date_trunc('day', at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))::BIGINT"
+        }
     };
-    let series = agg(
-        &state,
-        "tunnel_audit",
-        vec![
-            doc! { "$match": { "tenant_id": tid, "at": { "$gte": floor } } },
-            doc! { "$group": {
-                "_id": unit,
-                "bytes_in": { "$sum": "$bytes_in" },
-                "bytes_out": { "$sum": "$bytes_out" },
-                "events": { "$sum": 1 },
-                // RelayMode serializes snake_case ("direct"|"turn_udp"|"turn_tcp").
-                "direct": { "$sum": { "$cond": [ { "$eq": [ "$relay", "direct" ] }, 1, 0 ] } },
-                "relayed": { "$sum": { "$cond": [ { "$in": [ "$relay", [ "turn_udp", "turn_tcp" ] ] }, 1, 0 ] } },
-            }},
-            doc! { "$set": { "t": t_secs() } },
-            doc! { "$unset": "_id" },
-            doc! { "$sort": { "t": 1 } },
-        ],
-    )
-    .await?;
+    let sql = format!(
+        "SELECT \
+             {bucket_expr} AS t, \
+             COALESCE(SUM(COALESCE((payload->>'bytes_in')::BIGINT, 0)), 0)::BIGINT AS bytes_in, \
+             COALESCE(SUM(COALESCE((payload->>'bytes_out')::BIGINT, 0)), 0)::BIGINT AS bytes_out, \
+             COUNT(*)::BIGINT AS events, \
+             COUNT(*) FILTER (WHERE payload->>'relay' = 'direct')::BIGINT AS direct, \
+             COUNT(*) FILTER (WHERE payload->>'relay' IN ('turn_udp', 'turn_tcp'))::BIGINT AS relayed \
+         FROM tunnel_audit \
+         WHERE tenant_id = $1 AND at >= $2 \
+         GROUP BY 1 \
+         ORDER BY 1 ASC"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(tid)
+        .bind(floor)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
+    let mut series = Vec::with_capacity(rows.len());
+    for row in rows {
+        series.push(serde_json::json!({
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "bytes_in": row.try_get::<i64, _>("bytes_in").map_err(stats_err)?,
+            "bytes_out": row.try_get::<i64, _>("bytes_out").map_err(stats_err)?,
+            "events": row.try_get::<i64, _>("events").map_err(stats_err)?,
+            "direct": row.try_get::<i64, _>("direct").map_err(stats_err)?,
+            "relayed": row.try_get::<i64, _>("relayed").map_err(stats_err)?,
+        }));
+    }
     Ok(Json(serde_json::json!({
         "enabled": true,
         "range": q.range.as_deref().unwrap_or("24h"),
@@ -1181,28 +1278,34 @@ pub async fn page_view(
     }
     const MAX_BATCH: usize = 50;
     let tenant = body.tenant_id.as_deref().and_then(|t| parse_tid(t).ok());
-    let now = DateTime::now();
-    let docs: Vec<Document> = body
+    let now = now_ms_truncated();
+    let paths: Vec<String> = body
         .paths
         .iter()
         .take(MAX_BATCH)
-        .map(|p| {
-            doc! {
-                "user_id": auth.user_id,
-                "tenant_id": tenant,
-                "path": crate::user_analytics::normalize_path(p),
-                "ts": now,
-            }
-        })
+        .map(|p| crate::user_analytics::normalize_path(p))
         .collect();
-    if docs.is_empty() {
+    if paths.is_empty() {
         return Ok(Json(serde_json::json!({ "recorded": 0 })));
     }
-    let n = docs.len();
-    if let Err(e) = state
-        .db
-        .collection::<Document>(crate::user_analytics::PAGE_VIEWS)
-        .insert_many(docs)
+    let n = paths.len();
+    let ids: Vec<ObjectId> = (0..n).map(|_| ObjectId::new()).collect();
+    let tenant_ids: Vec<Option<ObjectId>> = vec![tenant; n];
+    let user_ids: Vec<ObjectId> = vec![auth.user_id; n];
+    let timestamps: Vec<DateTime<Utc>> = vec![now; n];
+
+    let sql = format!(
+        "INSERT INTO {} (id, tenant_id, user_id, path, ts) \
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::timestamptz[])",
+        crate::user_analytics::PAGE_VIEWS
+    );
+    if let Err(e) = sqlx::query(&sql)
+        .bind(&ids)
+        .bind(&tenant_ids)
+        .bind(&user_ids)
+        .bind(&paths)
+        .bind(&timestamps)
+        .execute(state.db.pool())
         .await
     {
         // Analytics must never fail a user's navigation.
@@ -1226,113 +1329,169 @@ pub async fn admin_users(
     }
     let (window, tier) = range_spec(q.range.as_deref())?;
     let floor = floor_dt(window);
-    let unit = match tier {
-        Tier::Raw => doc! { "$dateTrunc": { "date": "$started_at", "unit": "hour" } },
-        Tier::Hour => doc! { "$dateTrunc": { "date": "$started_at", "unit": "hour" } },
-        Tier::Day => doc! { "$dateTrunc": { "date": "$started_at", "unit": "day" } },
+    let trunc_unit = match tier {
+        Tier::Raw | Tier::Hour => "hour",
+        Tier::Day => "day",
     };
     let ws = crate::user_analytics::WS_SESSIONS;
 
     // Sessions + distinct users per bucket. A still-open session counts
-    // toward "now" via $$NOW so a live connection isn't invisible.
-    let series = agg(
-        &state,
-        ws,
-        vec![
-            doc! { "$match": { "started_at": { "$gte": floor } } },
-            doc! { "$set": { "end_eff": { "$ifNull": [ "$ended_at", "$$NOW" ] } } },
-            doc! { "$group": {
-                "_id": unit,
-                "sessions": { "$sum": 1 },
-                "users": { "$addToSet": "$user_id" },
-                "avg_duration_s": { "$avg": { "$divide": [
-                    { "$subtract": [ "$end_eff", "$started_at" ] }, 1000,
-                ] } },
-            }},
-            doc! { "$set": { "t": t_secs(), "users": { "$size": "$users" } } },
-            doc! { "$unset": "_id" },
-            doc! { "$sort": { "t": 1 } },
-        ],
-    )
-    .await?;
+    // toward "now" via NOW() so a live connection isn't invisible.
+    let series_sql = format!(
+        "SELECT \
+             EXTRACT(EPOCH FROM (date_trunc('{trunc_unit}', started_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))::BIGINT AS t, \
+             COUNT(*)::BIGINT AS sessions, \
+             COUNT(DISTINCT user_id)::BIGINT AS users, \
+             AVG(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)))::DOUBLE PRECISION AS avg_duration_s \
+         FROM {ws} \
+         WHERE started_at >= $1 \
+         GROUP BY 1 \
+         ORDER BY 1 ASC"
+    );
+    let series_rows = sqlx::query(&series_sql)
+        .bind(floor)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
+    let mut series = Vec::with_capacity(series_rows.len());
+    for row in series_rows {
+        series.push(serde_json::json!({
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "sessions": row.try_get::<i64, _>("sessions").map_err(stats_err)?,
+            "users": row.try_get::<i64, _>("users").map_err(stats_err)?,
+            "avg_duration_s": row.try_get::<Option<f64>, _>("avg_duration_s").map_err(stats_err)?,
+        }));
+    }
 
     // One breakdown shape, three fields.
-    let breakdown = |field: &str| {
-        vec![
-            doc! { "$match": { "started_at": { "$gte": floor } } },
-            doc! { "$group": { "_id": format!("${field}"), "sessions": { "$sum": 1 } } },
-            doc! { "$set": { "key": { "$ifNull": [ "$_id", "unknown" ] } } },
-            doc! { "$unset": "_id" },
-            doc! { "$sort": { "sessions": -1 } },
-            doc! { "$limit": 25 },
-        ]
-    };
-    let browsers = agg(&state, ws, breakdown("browser")).await?;
-    let platforms = agg(&state, ws, breakdown("platform")).await?;
-    let countries = agg(&state, ws, breakdown("country")).await?;
+    async fn query_breakdown(
+        state: &Core,
+        ws: &str,
+        field: &str,
+        floor: DateTime<Utc>,
+    ) -> Result<Vec<serde_json::Value>, ApiError> {
+        let sql = format!(
+            "SELECT COALESCE({field}, 'unknown') AS key, COUNT(*)::BIGINT AS sessions \
+             FROM {ws} \
+             WHERE started_at >= $1 \
+             GROUP BY 1 \
+             ORDER BY sessions DESC \
+             LIMIT 25"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(floor)
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(stats_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(serde_json::json!({
+                "key": row.try_get::<String, _>("key").map_err(stats_err)?,
+                "sessions": row.try_get::<i64, _>("sessions").map_err(stats_err)?,
+            }));
+        }
+        Ok(out)
+    }
+    let browsers = query_breakdown(&state, ws, "browser", floor).await?;
+    let platforms = query_breakdown(&state, ws, "platform", floor).await?;
+    let countries = query_breakdown(&state, ws, "country", floor).await?;
 
     // Per-org: sessions, distinct users, total connected time.
-    let orgs = agg(
-        &state,
-        ws,
-        vec![
-            doc! { "$match": { "started_at": { "$gte": floor }, "tenant_id": { "$ne": Bson::Null } } },
-            doc! { "$set": { "end_eff": { "$ifNull": [ "$ended_at", "$$NOW" ] } } },
-            doc! { "$group": {
-                "_id": "$tenant_id",
-                "sessions": { "$sum": 1 },
-                "users": { "$addToSet": "$user_id" },
-                "connected_minutes": { "$sum": { "$divide": [
-                    { "$subtract": [ "$end_eff", "$started_at" ] }, 60_000,
-                ] } },
-            }},
-            doc! { "$set": { "tenant_id": { "$toString": "$_id" }, "users": { "$size": "$users" } } },
-            doc! { "$unset": "_id" },
-            doc! { "$sort": { "connected_minutes": -1 } },
-            doc! { "$limit": 100 },
-        ],
-    )
-    .await?;
+    let orgs_sql = format!(
+        "SELECT \
+             tenant_id, \
+             COUNT(*)::BIGINT AS sessions, \
+             COUNT(DISTINCT user_id)::BIGINT AS users, \
+             COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)) / 60.0), 0.0)::DOUBLE PRECISION AS connected_minutes \
+         FROM {ws} \
+         WHERE started_at >= $1 AND tenant_id IS NOT NULL \
+         GROUP BY tenant_id \
+         ORDER BY connected_minutes DESC \
+         LIMIT 100"
+    );
+    let org_rows = sqlx::query(&orgs_sql)
+        .bind(floor)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
+    let mut orgs = Vec::with_capacity(org_rows.len());
+    for row in org_rows {
+        orgs.push(serde_json::json!({
+            "tenant_id": row.try_get::<String, _>("tenant_id").map_err(stats_err)?,
+            "sessions": row.try_get::<i64, _>("sessions").map_err(stats_err)?,
+            "users": row.try_get::<i64, _>("users").map_err(stats_err)?,
+            "connected_minutes": row.try_get::<f64, _>("connected_minutes").map_err(stats_err)?,
+        }));
+    }
 
-    let pages = agg(
-        &state,
-        crate::user_analytics::PAGE_VIEWS,
-        vec![
-            doc! { "$match": { "ts": { "$gte": floor } } },
-            doc! { "$group": {
-                "_id": "$path",
-                "views": { "$sum": 1 },
-                "users": { "$addToSet": "$user_id" },
-            }},
-            doc! { "$set": { "path": "$_id", "users": { "$size": "$users" } } },
-            doc! { "$unset": "_id" },
-            doc! { "$sort": { "views": -1 } },
-            doc! { "$limit": 25 },
-        ],
-    )
-    .await?;
+    let pages_sql = format!(
+        "SELECT path, COUNT(*)::BIGINT AS views, COUNT(DISTINCT user_id)::BIGINT AS users \
+         FROM {} \
+         WHERE ts >= $1 \
+         GROUP BY path \
+         ORDER BY views DESC \
+         LIMIT 25",
+        crate::user_analytics::PAGE_VIEWS
+    );
+    let page_rows = sqlx::query(&pages_sql)
+        .bind(floor)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
+    let mut pages = Vec::with_capacity(page_rows.len());
+    for row in page_rows {
+        pages.push(serde_json::json!({
+            "path": row.try_get::<String, _>("path").map_err(stats_err)?,
+            "views": row.try_get::<i64, _>("views").map_err(stats_err)?,
+            "users": row.try_get::<i64, _>("users").map_err(stats_err)?,
+        }));
+    }
 
-    // Duration histogram — the shape of a session, not just its mean.
-    let durations = agg(
-        &state,
-        ws,
-        vec![
-            doc! { "$match": { "started_at": { "$gte": floor } } },
-            doc! { "$set": { "end_eff": { "$ifNull": [ "$ended_at", "$$NOW" ] } } },
-            doc! { "$set": { "secs": { "$divide": [
-                { "$subtract": [ "$end_eff", "$started_at" ] }, 1000,
-            ] } } },
-            doc! { "$bucket": {
-                "groupBy": "$secs",
-                "boundaries": [0, 60, 300, 900, 3600, 14400, 86_400],
-                "default": "86400+",
-                "output": { "sessions": { "$sum": 1 } },
-            }},
-            doc! { "$set": { "bucket": { "$toString": "$_id" } } },
-            doc! { "$unset": "_id" },
-        ],
-    )
-    .await?;
+    // Duration histogram — boundaries [0, 60, 300, 900, 3600, 14400, 86400], default "86400+".
+    let dur_sql = format!(
+        "WITH d AS ( \
+             SELECT EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at))::DOUBLE PRECISION AS secs \
+             FROM {ws} \
+             WHERE started_at >= $1 \
+         ), b AS ( \
+             SELECT \
+                 CASE \
+                     WHEN secs >= 0 AND secs < 60 THEN '0' \
+                     WHEN secs >= 60 AND secs < 300 THEN '60' \
+                     WHEN secs >= 300 AND secs < 900 THEN '300' \
+                     WHEN secs >= 900 AND secs < 3600 THEN '900' \
+                     WHEN secs >= 3600 AND secs < 14400 THEN '3600' \
+                     WHEN secs >= 14400 AND secs < 86400 THEN '14400' \
+                     ELSE '86400+' \
+                 END AS bucket, \
+                 CASE \
+                     WHEN secs >= 0 AND secs < 60 THEN 1 \
+                     WHEN secs >= 60 AND secs < 300 THEN 2 \
+                     WHEN secs >= 300 AND secs < 900 THEN 3 \
+                     WHEN secs >= 900 AND secs < 3600 THEN 4 \
+                     WHEN secs >= 3600 AND secs < 14400 THEN 5 \
+                     WHEN secs >= 14400 AND secs < 86400 THEN 6 \
+                     ELSE 7 \
+                 END AS ord \
+             FROM d \
+         ) \
+         SELECT bucket, COUNT(*)::BIGINT AS sessions \
+         FROM b \
+         GROUP BY bucket, ord \
+         ORDER BY ord ASC"
+    );
+    let dur_rows = sqlx::query(&dur_sql)
+        .bind(floor)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(stats_err)?;
+    let mut durations = Vec::with_capacity(dur_rows.len());
+    for row in dur_rows {
+        durations.push(serde_json::json!({
+            "bucket": row.try_get::<String, _>("bucket").map_err(stats_err)?,
+            "sessions": row.try_get::<i64, _>("sessions").map_err(stats_err)?,
+        }));
+    }
 
     Ok(Json(serde_json::json!({
         "enabled": true,
@@ -1367,38 +1526,65 @@ pub async fn admin_relay_current(
     }
 
     // Newest sample per region (any region seen in the last 10 min).
-    let latest = agg(
-        &state,
-        "stats_relay",
-        vec![
-            doc! { "$match": { "ts": { "$gte": floor_dt(600) } } },
-            doc! { "$sort": { "ts": -1 } },
-            doc! { "$group": { "_id": "$region", "doc": { "$first": "$$ROOT" } } },
-            doc! { "$replaceRoot": { "newRoot": "$doc" } },
-            doc! { "$set": { "t": { "$toLong": { "$divide": [ { "$toLong": "$ts" }, 1000 ] } } } },
-            doc! { "$unset": [ "_id", "ts" ] },
-        ],
+    let latest_rows = sqlx::query(
+        "SELECT DISTINCT ON (region) \
+             region, \
+             EXTRACT(EPOCH FROM ts)::BIGINT AS t, \
+             healthy, poll_rtt_ms, cpus, load1, load5, mem_total_kb, mem_available_kb, \
+             rx_mbps, tx_mbps, allocations, coturn_sessions, derp_registrations, uptime_s \
+         FROM stats_relay \
+         WHERE ts >= $1 \
+         ORDER BY region, ts DESC",
     )
-    .await?;
+    .bind(floor_dt(600))
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut latest = Vec::with_capacity(latest_rows.len());
+    for row in latest_rows {
+        latest.push(serde_json::json!({
+            "region": row.try_get::<String, _>("region").map_err(stats_err)?,
+            "t": row.try_get::<i64, _>("t").map_err(stats_err)?,
+            "healthy": row.try_get::<bool, _>("healthy").map_err(stats_err)?,
+            "poll_rtt_ms": row.try_get::<Option<i64>, _>("poll_rtt_ms").map_err(stats_err)?,
+            "cpus": row.try_get::<Option<f64>, _>("cpus").map_err(stats_err)?,
+            "load1": row.try_get::<Option<f64>, _>("load1").map_err(stats_err)?,
+            "load5": row.try_get::<Option<f64>, _>("load5").map_err(stats_err)?,
+            "mem_total_kb": row.try_get::<Option<f64>, _>("mem_total_kb").map_err(stats_err)?,
+            "mem_available_kb": row.try_get::<Option<f64>, _>("mem_available_kb").map_err(stats_err)?,
+            "rx_mbps": row.try_get::<Option<f64>, _>("rx_mbps").map_err(stats_err)?,
+            "tx_mbps": row.try_get::<Option<f64>, _>("tx_mbps").map_err(stats_err)?,
+            "allocations": row.try_get::<Option<f64>, _>("allocations").map_err(stats_err)?,
+            "coturn_sessions": row.try_get::<Option<f64>, _>("coturn_sessions").map_err(stats_err)?,
+            "derp_registrations": row.try_get::<Option<f64>, _>("derp_registrations").map_err(stats_err)?,
+            "uptime_s": row.try_get::<Option<f64>, _>("uptime_s").map_err(stats_err)?,
+        }));
+    }
 
     // Fleet-eye RTT per region from persisted agent probe tables.
-    let agent_rtt = agg(
-        &state,
-        "agents",
-        vec![
-            doc! { "$match": { "deleted_at": Bson::Null, "relay_rtt": { "$type": "array" } } },
-            doc! { "$unwind": "$relay_rtt" },
-            doc! { "$match": { "relay_rtt.rtt_ms": { "$ne": Bson::Null } } },
-            doc! { "$group": {
-                "_id": "$relay_rtt.region",
-                "rtt_avg_ms": { "$avg": "$relay_rtt.rtt_ms" },
-                "agents": { "$sum": 1 },
-            }},
-            doc! { "$set": { "region": "$_id" } },
-            doc! { "$unset": "_id" },
-        ],
+    let rtt_rows = sqlx::query(
+        "SELECT \
+             elem->>'region' AS region, \
+             AVG((elem->>'rtt_ms')::DOUBLE PRECISION) AS rtt_avg_ms, \
+             COUNT(*)::BIGINT AS agents \
+         FROM agents, \
+              LATERAL jsonb_array_elements(relay_rtt) AS elem \
+         WHERE deleted_at IS NULL \
+           AND jsonb_typeof(relay_rtt) = 'array' \
+           AND elem->>'rtt_ms' IS NOT NULL \
+         GROUP BY elem->>'region'",
     )
-    .await?;
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut agent_rtt = Vec::with_capacity(rtt_rows.len());
+    for row in rtt_rows {
+        agent_rtt.push(serde_json::json!({
+            "region": row.try_get::<Option<String>, _>("region").map_err(stats_err)?,
+            "rtt_avg_ms": row.try_get::<Option<f64>, _>("rtt_avg_ms").map_err(stats_err)?,
+            "agents": row.try_get::<i64, _>("agents").map_err(stats_err)?,
+        }));
+    }
 
     // Region roster from config, with busy from the live map.
     let regions: Vec<serde_json::Value> = state
@@ -1444,12 +1630,7 @@ pub async fn admin_relay_history(
         .as_deref()
         .ok_or_else(|| ApiError::BadRequest("region is required".into()))?;
     let (window, tier) = range_spec(q.range.as_deref())?;
-    let series = agg(
-        &state,
-        &tier_coll("stats_relay", tier),
-        relay_series_pipeline(region, floor_dt(window), tier),
-    )
-    .await?;
+    let series = relay_series(&state, region, floor_dt(window), tier).await?;
     Ok(Json(serde_json::json!({
         "enabled": true,
         "region": region,
@@ -1468,67 +1649,88 @@ pub async fn admin_orgs(
         return Ok(disabled_payload());
     }
 
-    let tenants = agg(
-        &state,
-        "tenants",
-        vec![
-            doc! { "$match": { "deleted_at": Bson::Null } },
-            doc! { "$set": { "id": { "$toString": "$_id" }, "created": "$created_at" } },
-            doc! { "$project": { "_id": 0, "id": 1, "name": 1, "slug": 1, "created": 1 } },
-            doc! { "$limit": 500 },
-        ],
+    let tenant_rows = sqlx::query(
+        "SELECT id, name, slug, created_at \
+         FROM tenants \
+         WHERE deleted_at IS NULL \
+         LIMIT 500",
     )
-    .await?;
-    // Members per org — the third activity signal (an org with one
-    // member, no devices and no calls is almost always a test artifact;
-    // this deployment carries ~60 of them from integration runs).
-    let members = agg(
-        &state,
-        "tenant_members",
-        vec![
-            doc! { "$group": { "_id": "$tenant_id", "members": { "$sum": 1 } } },
-            doc! { "$set": { "tenant_id": { "$toString": "$_id" } } },
-            doc! { "$unset": "_id" },
-        ],
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut tenants = Vec::with_capacity(tenant_rows.len());
+    for row in tenant_rows {
+        let created_at: DateTime<Utc> = row.try_get("created_at").map_err(stats_err)?;
+        tenants.push(serde_json::json!({
+            "id": row.try_get::<String, _>("id").map_err(stats_err)?,
+            "name": row.try_get::<String, _>("name").map_err(stats_err)?,
+            "slug": row.try_get::<String, _>("slug").map_err(stats_err)?,
+            "created": created_at.to_rfc3339_utc(),
+        }));
+    }
+
+    // Members per org — the third activity signal.
+    let member_rows = sqlx::query(
+        "SELECT tenant_id, COUNT(*)::BIGINT AS members \
+         FROM tenant_members \
+         GROUP BY tenant_id",
     )
-    .await?;
-    let machines = agg(
-        &state,
-        "agents",
-        vec![
-            doc! { "$match": { "deleted_at": Bson::Null } },
-            doc! { "$group": {
-                "_id": "$tenant_id",
-                "total": { "$sum": 1 },
-                "online": { "$sum": { "$cond": [ { "$eq": [ "$last_presence", "online" ] }, 1, 0 ] } },
-            }},
-            doc! { "$set": { "tenant_id": { "$toString": "$_id" } } },
-            doc! { "$unset": "_id" },
-        ],
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut members = Vec::with_capacity(member_rows.len());
+    for row in member_rows {
+        members.push(serde_json::json!({
+            "tenant_id": row.try_get::<String, _>("tenant_id").map_err(stats_err)?,
+            "members": row.try_get::<i64, _>("members").map_err(stats_err)?,
+        }));
+    }
+
+    let machine_rows = sqlx::query(
+        "SELECT \
+             tenant_id, \
+             COUNT(*)::BIGINT AS total, \
+             COUNT(*) FILTER (WHERE last_presence = 'online')::BIGINT AS online \
+         FROM agents \
+         WHERE deleted_at IS NULL \
+         GROUP BY tenant_id",
     )
-    .await?;
-    let calls = agg(
-        &state,
-        "call_sessions",
-        vec![
-            doc! { "$match": { "started_at": { "$gte": floor_dt(30 * 86_400) } } },
-            doc! { "$set": { "end_eff": { "$ifNull": [ "$ended_at", "$$NOW" ] } } },
-            doc! { "$group": {
-                "_id": "$tenant_id",
-                "calls_30d": { "$sum": 1 },
-                "minutes_30d": { "$sum": { "$divide": [
-                    { "$subtract": [ "$end_eff", "$started_at" ] },
-                    60_000,
-                ] } },
-            }},
-            doc! { "$set": { "tenant_id": { "$toString": "$_id" } } },
-            doc! { "$unset": "_id" },
-        ],
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut machines = Vec::with_capacity(machine_rows.len());
+    for row in machine_rows {
+        machines.push(serde_json::json!({
+            "tenant_id": row.try_get::<String, _>("tenant_id").map_err(stats_err)?,
+            "total": row.try_get::<i64, _>("total").map_err(stats_err)?,
+            "online": row.try_get::<i64, _>("online").map_err(stats_err)?,
+        }));
+    }
+
+    let call_rows = sqlx::query(
+        "SELECT \
+             tenant_id, \
+             COUNT(*)::BIGINT AS calls_30d, \
+             COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)) / 60.0), 0.0)::DOUBLE PRECISION AS minutes_30d \
+         FROM call_sessions \
+         WHERE started_at >= $1 \
+         GROUP BY tenant_id",
     )
-    .await?;
-    // FR-93 P2b — the whole fleet's Linux desktops: the denominator a field
-    // check after a roll needs, which an exec sweep (online only) cannot give.
-    let desktops = agg(&state, "agents", desktop_breakdown_pipeline(doc! {})).await?;
+    .bind(floor_dt(30 * 86_400))
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(stats_err)?;
+    let mut calls = Vec::with_capacity(call_rows.len());
+    for row in call_rows {
+        calls.push(serde_json::json!({
+            "tenant_id": row.try_get::<String, _>("tenant_id").map_err(stats_err)?,
+            "calls_30d": row.try_get::<i64, _>("calls_30d").map_err(stats_err)?,
+            "minutes_30d": row.try_get::<f64, _>("minutes_30d").map_err(stats_err)?,
+        }));
+    }
+
+    // FR-93 P2b — the whole fleet's Linux desktops.
+    let desktops = desktop_breakdown(&state, None).await?;
     Ok(Json(serde_json::json!({
         "enabled": true,
         "tenants": tenants,

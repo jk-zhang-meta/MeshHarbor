@@ -421,7 +421,7 @@ fn revoke_event(trial: &Trial, reason: &str) -> PeerRelayAuditEvent {
         serve: None,
         vni: Some(s.vni),
         warn_only: false,
-        at: DateTime::now(),
+        at: meshharbor_id::now_ms_truncated(),
         denied: None,
         reason: Some(reason.to_string()),
     }
@@ -526,7 +526,7 @@ async fn audit_trial_path(
             serve: None,
             vni: None,
             warn_only: false,
-            at: DateTime::now(),
+            at: meshharbor_id::now_ms_truncated(),
             denied: None,
             reason: Some(format!("cross_border_edge:{}", target.agent_id)),
         };
@@ -854,7 +854,7 @@ pub async fn request(
     if !state.org_relay.trials.rate.check_bounded(req_id, req_id, 2) {
         return;
     }
-    let Ok(peer) = state.overlay_nodes.base.find_by_id(peer_id).await else {
+    let Ok(peer) = state.overlay_nodes.find_by_id(peer_id).await else {
         return;
     };
     let _ = request_inner(
@@ -883,7 +883,7 @@ async fn request_inner(
     if req_id == peer_id
         || peer.tenant_id != requester.tenant_id
         || peer.deleted_at.is_some()
-        || !peer.is_key_authorized_at(bson::DateTime::now())
+        || !peer.is_key_authorized_at(meshharbor_id::now_ms_truncated())
     {
         return None;
     }

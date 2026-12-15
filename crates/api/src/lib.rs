@@ -405,24 +405,45 @@ pub fn build_router(state: AppState) -> Router {
     // `/api` (`crates/api/src/compose.rs`).
     let api = state.modules.mount(api);
 
-    // Apply rate limiting only to API routes (not health/ws which need unrestricted access)
-    let rate_limited_api =
-        Router::new()
-            .nest("/api", api)
-            .layer(axum::middleware::from_fn_with_state(
-                api_rate_limit_state,
-                api_rate_limit,
-            ));
+    // Apply rate limiting + bounded HTTP concurrency / load-shedding ONLY to
+    // HTTP API routes — NEVER to `/ws`, `/derp`, or `/health` so long-lived
+    // WebSockets and health probes are never charged against HTTP permits.
+    let max_inflight_http = std::env::var("MESHHARBOR_MAX_INFLIGHT_HTTP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(512);
+    let http_concurrency_sem = Arc::new(tokio::sync::Semaphore::new(max_inflight_http));
 
-    // FR-69 — the module crates' ungoverned routes join at the root: the
-    // Stripe webhook (S5) is signature-authed, and retry bursts from Stripe's
-    // fixed IPs would trip the per-IP limiter and mark the endpoint failing
-    // on their dashboard.
-    let root = state
+    let rate_limited_api = Router::new()
+        .nest("/api", api)
+        .layer(axum::middleware::from_fn_with_state(
+            api_rate_limit_state,
+            api_rate_limit,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            http_concurrency_sem.clone(),
+            http_concurrency_limit,
+        ));
+
+    // FR-69 — the module crates' ungoverned HTTP routes join at the root:
+    // signature-authed webhooks bypass the per-IP rate limiter, but still sit
+    // behind the bounded HTTP concurrency guard so HTTP floods cannot starve
+    // WebSockets or health checks.
+    let unlimited_http = state
         .modules
-        .mount_unlimited(Router::new().merge(rate_limited_api).merge(health));
+        .mount_unlimited(Router::new())
+        .layer(axum::middleware::from_fn_with_state(
+            http_concurrency_sem,
+            http_concurrency_limit,
+        ));
+    let root = Router::new()
+        .merge(rate_limited_api)
+        .merge(unlimited_http)
+        .merge(health);
     // FR-69 P7b — a module's own upgrade endpoints join the root too: `/derp`
-    // is the network module's, mounted at the path it has always had.
+    // is the network module's, mounted at the path it has always had — NEVER
+    // behind the HTTP concurrency semaphore.
     let root = state.modules.mount_upgrades(root);
 
     root.route("/ws", get(ws::handler::ws_upgrade))
@@ -448,6 +469,34 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Bounded in-flight HTTP concurrency / load-shedding guard for non-WS HTTP
+/// routes. Immediately returns 503 when saturated instead of queueing unbounded
+/// requests onto PostgreSQL and worker threads. Long-lived `/ws` and `/derp`
+/// upgrades and `/health*` probes are mounted outside this layer.
+async fn http_concurrency_limit(
+    axum::extract::State(sem): axum::extract::State<Arc<tokio::sync::Semaphore>>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Ok(_permit) = sem.try_acquire_owned() else {
+        tracing::warn!(
+            path = %req.uri().path(),
+            "HTTP concurrency limit reached; shedding load with 503"
+        );
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (axum::http::header::RETRY_AFTER, "1"),
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+            ],
+            r#"{"error":"service_unavailable","message":"Server is temporarily overloaded. Please retry shortly."}"#,
+        )
+            .into_response();
+    };
+    next.run(req).await
+}
+
 async fn health_check(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::Json<serde_json::Value> {
@@ -465,7 +514,7 @@ async fn health_check(
     }))
 }
 
-/// Readiness: 200 only when Mongo answers a ping, the Redis publisher
+/// Readiness: 200 only when PostgreSQL answers `SELECT 1`, the Redis publisher
 /// round-trips a PING, and the pub/sub subscriber currently holds a live
 /// subscription. 503 otherwise, with per-check detail in the body. A pod
 /// that booted without Redis (`redis_pubsub: None`) reports not-ready —
@@ -476,13 +525,10 @@ async fn readiness_check(
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
     use std::time::Duration;
 
-    let mongo_ok = tokio::time::timeout(
-        Duration::from_secs(2),
-        state.db.run_command(bson::doc! { "ping": 1 }),
-    )
-    .await
-    .map(|r| r.is_ok())
-    .unwrap_or(false);
+    let postgres_ok = tokio::time::timeout(Duration::from_secs(2), state.core.db.ping())
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
 
     let (redis_ok, subscriber_ok) = match &state.redis_pubsub {
         Some(pubsub) => {
@@ -500,7 +546,7 @@ async fn readiness_check(
         None => (false, false),
     };
 
-    let ready = mongo_ok && redis_ok && subscriber_ok;
+    let ready = postgres_ok && redis_ok && subscriber_ok;
     let status = if ready {
         axum::http::StatusCode::OK
     } else {
@@ -511,7 +557,7 @@ async fn readiness_check(
         axum::Json(serde_json::json!({
             "status": if ready { "ready" } else { "not_ready" },
             "checks": {
-                "mongo": mongo_ok,
+                "postgres": postgres_ok,
                 "redis": redis_ok,
                 "redis_subscriber": subscriber_ok,
             },

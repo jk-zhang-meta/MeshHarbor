@@ -34,8 +34,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bson::DateTime;
-use bson::oid::ObjectId;
+use meshharbor_id::{DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_core::cluster::session_slots::{Lease, SLOT_KEEP_PAST_RESUME_MS};
 use meshharbor_remote_control::models::{AuditKind, EndReason, EndSource};
 use meshharbor_remote_control::permissions::Permissions;
@@ -283,8 +282,8 @@ impl Hub {
         if mine.is_empty() {
             return;
         }
-        let resume_by = DateTime::from_millis(
-            DateTime::now()
+        let resume_by = from_millis(
+            now_ms_truncated()
                 .timestamp_millis()
                 .saturating_add(i64::from(window_secs) * 1000),
         );
@@ -885,15 +884,10 @@ mod tests {
     use super::*;
     use meshharbor_remote_control::audit::AuditSink;
     use meshharbor_remote_control::models::{ConsentMode, OsKind, SessionPhase};
-    use mongodb::Client;
 
     async fn hub() -> Hub {
-        // As the hub's own tests: Mongo is never contacted unless the sink
-        // flushes, and a failed write there is only logged.
-        let client = Client::with_uri_str("mongodb://localhost:27017")
-            .await
-            .expect("mongo for tests");
-        let (audit, _h) = AuditSink::spawn(client.database("rc_test"));
+        let (audit, rx) = AuditSink::channel_for_tests();
+        std::mem::forget(rx);
         Hub::new(audit, None)
     }
 
@@ -1035,7 +1029,7 @@ mod tests {
             } if *session_id == live_sid => Some(*resume_by),
             _ => None,
         });
-        let now = u64::try_from(DateTime::now().timestamp_millis()).unwrap();
+        let now = u64::try_from(now_ms_truncated().timestamp_millis()).unwrap();
         let by = told.expect("the viewer is told it is kept");
         assert!((now + 59_000..=now + 60_500).contains(&by), "{by} vs {now}");
 
@@ -1159,8 +1153,8 @@ mod tests {
             tenant_id: tenant,
             controller_user_id: user,
             permissions: Permissions::VIEW,
-            created_at: DateTime::now(),
-            started_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            started_at: now_ms_truncated(),
             attach_seq: 1,
             max_duration: None,
             external: false,
@@ -1242,8 +1236,8 @@ mod tests {
             tenant_id: tenant,
             controller_user_id: user,
             permissions: Permissions::VIEW | Permissions::FILES,
-            created_at: DateTime::now(),
-            started_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            started_at: now_ms_truncated(),
             attach_seq: 1,
             max_duration: None,
             external: false,
@@ -1430,8 +1424,8 @@ mod tests {
             tenant_id: tenant,
             controller_user_id: user,
             permissions: Permissions::VIEW | Permissions::FILES,
-            created_at: DateTime::now(),
-            started_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            started_at: now_ms_truncated(),
             attach_seq: 1,
             max_duration: None,
             external: false,
@@ -1499,8 +1493,8 @@ mod tests {
             tenant_id: tenant,
             controller_user_id: user,
             permissions: Permissions::VIEW,
-            created_at: DateTime::now(),
-            started_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            started_at: now_ms_truncated(),
             attach_seq: 1,
             max_duration: None,
             external: false,
@@ -1696,8 +1690,8 @@ mod tests {
             tenant_id: tenant,
             controller_user_id: user,
             permissions: Permissions::VIEW,
-            created_at: DateTime::now(),
-            started_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            started_at: now_ms_truncated(),
             attach_seq: 1,
             max_duration: None,
             external: false,
@@ -1744,8 +1738,8 @@ mod tests {
             tenant_id: tenant,
             controller_user_id: user,
             permissions: Permissions::VIEW,
-            created_at: DateTime::now(),
-            started_at: DateTime::now(),
+            created_at: now_ms_truncated(),
+            started_at: now_ms_truncated(),
             attach_seq: 1,
             max_duration: None,
             external: false,

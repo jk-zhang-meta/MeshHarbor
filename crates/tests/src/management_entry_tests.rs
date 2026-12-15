@@ -14,7 +14,7 @@
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 use crate::peer_relay_mint_tests::{Ws, approve, put, recv_t, set_mode};
-use bson::{Document, doc, oid::ObjectId};
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use meshharbor_remote_control::management_entry::{EntryKey, derive_key, sign};
 use serde_json::{Value, json};
@@ -156,21 +156,12 @@ async fn close(app: &TestApp, mut ws: Ws, agent_id: &str) {
     panic!("{agent_id} still online after its socket closed");
 }
 
-async fn agent_row(app: &TestApp, agent_id: &str) -> Document {
-    app.db
-        .collection::<Document>("agents")
-        .find_one(doc! { "_id": oid(agent_id) })
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("no agents row for {agent_id}"))
-}
-
 async fn public_ip(app: &TestApp, agent_id: &str) -> Option<String> {
-    agent_row(app, agent_id)
+    sqlx::query_scalar("SELECT public_ip FROM agents WHERE id = $1")
+        .bind(oid(agent_id))
+        .fetch_one(app.db.pool())
         .await
-        .get_str("public_ip")
-        .ok()
-        .map(str::to_owned)
+        .unwrap_or_else(|_| panic!("no agents row for {agent_id}"))
 }
 
 fn live_ip(app: &TestApp, agent_id: &str) -> Option<IpAddr> {
@@ -180,13 +171,16 @@ fn live_ip(app: &TestApp, agent_id: &str) -> Option<IpAddr> {
 /// The key the centre derives for `entry_id`: from the test app's own server secret and the
 /// entry's current token generation, read from its row.
 async fn entry_key_bytes(app: &TestApp, entry_id: &str) -> Vec<u8> {
-    let row = agent_row(app, entry_id).await;
-    let token_gen = match row.get("token_gen") {
-        Some(bson::Bson::Int32(v)) => *v as u32,
-        Some(bson::Bson::Int64(v)) => *v as u32,
-        _ => 0,
-    };
-    derive_key(app.settings.jwt.secret.as_bytes(), entry_id, token_gen)
+    let token_gen: i64 = sqlx::query_scalar("SELECT token_gen FROM agents WHERE id = $1")
+        .bind(oid(entry_id))
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap_or_else(|_| panic!("no agents row for {entry_id}"));
+    derive_key(
+        app.settings.jwt.secret.as_bytes(),
+        entry_id,
+        token_gen as u32,
+    )
 }
 
 fn attest(key: &[u8], entry_id: &str, ip: &str, now: i64) -> String {
@@ -573,14 +567,20 @@ async fn a_device_in_a_strict_zone_without_the_centre_is_told_its_entries_and_no
     zone_with_gateways(&app, &seeded, &[&gw_id]).await;
     // The admin's static endpoint, written straight to the row: the route refuses
     // documentation-range addresses, which the path's own public-literal rule accepts.
-    app.db
-        .collection::<Document>("agents")
-        .update_one(
-            doc! { "_id": oid(&gw_id) },
-            doc! { "$set": { "peer_relay_policy.static_endpoints": ["198.51.100.10:3478"] } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET peer_relay_policy = jsonb_set(\
+             peer_relay_policy, \
+             '{static_endpoints}', \
+             '[\"198.51.100.10:3478\"]'::jsonb, \
+             true\
+         ) \
+         WHERE id = $1",
+    )
+    .bind(oid(&gw_id))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let (s, body) = put(
         &app,
         &tenant_url(&seeded, &format!("/agent/{d_id}/zone-assignment")),
@@ -1044,7 +1044,7 @@ async fn fr134_centre_zone_allows_non_serving_gateway_while_other_zones_require_
     );
 
     // 2. A centre zone listing a nonexistent device ObjectId must still be refused (400).
-    let missing_oid = bson::oid::ObjectId::new().to_hex();
+    let missing_oid = ObjectId::new().to_hex();
     let (s_missing, body_missing) = put(
         &app,
         &tenant_url(&seeded, "/network-zones"),

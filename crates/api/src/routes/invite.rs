@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use bson::oid::ObjectId;
+use meshharbor_id::{DateTimeExt, ObjectId};
 use meshharbor_services::quota;
 use serde::{Deserialize, Serialize};
 
@@ -126,8 +126,8 @@ pub async fn get_invite_info(
 
     let is_valid = state.invites.validate(&invite).is_ok();
 
-    let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
-    let inviter = state.users.base.find_by_id(invite.inviter_id).await?;
+    let tenant = state.tenants.find_by_id(invite.tenant_id).await?;
+    let inviter = state.users.find_by_id(invite.inviter_id).await?;
 
     let already_member = if let Some(auth) = &optional_auth.0 {
         Some(
@@ -193,7 +193,7 @@ pub async fn accept_invite(
     // the one an invitee walks, and leaving this open would make the cap a
     // formality any tenant could route around by sending invite links.
     {
-        let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
+        let tenant = state.tenants.find_by_id(invite.tenant_id).await?;
         let used = state.tenants.count_members(invite.tenant_id).await?;
         // FR-102 P4 — through core, which also counts the collision per org.
         if let Err(d) =
@@ -224,6 +224,9 @@ pub async fn accept_invite(
             Some(invite.inviter_id),
         )
         .await?;
+    state
+        .control_cache
+        .invalidate_tenant_member(invite.tenant_id, auth.user_id);
 
     // Atomically increment the use count
     state
@@ -232,7 +235,7 @@ pub async fn accept_invite(
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
+    let tenant = state.tenants.find_by_id(invite.tenant_id).await?;
 
     Ok(Json(AcceptInviteResponse {
         tenant_id: tenant.id.unwrap().to_hex(),
@@ -533,7 +536,7 @@ pub async fn add_member(
     // (`Limit::is_established`): refused in every `plan_enforcement` mode,
     // `warn` included.
     {
-        let tenant = state.tenants.base.find_by_id(tid).await?;
+        let tenant = state.tenants.find_by_id(tid).await?;
         let used = state.tenants.count_members(tid).await?;
         // FR-102 P4 — through core, which also counts the collision per org.
         if let Err(d) =
@@ -563,6 +566,7 @@ pub async fn add_member(
         .tenants
         .add_member(tid, user_id, role_ids, Some(auth.user_id))
         .await?;
+    state.control_cache.invalidate_tenant_member(tid, user_id);
 
     Ok((
         StatusCode::CREATED,
@@ -586,7 +590,6 @@ struct InviteEmailCtx {
 async fn invite_email_ctx(state: &Core, inviter_id: ObjectId, tid: ObjectId) -> InviteEmailCtx {
     let inviter_name = state
         .users
-        .base
         .find_by_id(inviter_id)
         .await
         .ok()
@@ -594,7 +597,6 @@ async fn invite_email_ctx(state: &Core, inviter_id: ObjectId, tid: ObjectId) -> 
         .unwrap_or_default();
     let tenant_name = state
         .tenants
-        .base
         .find_by_id(tid)
         .await
         .ok()
@@ -682,13 +684,8 @@ fn invite_to_response(invite: meshharbor_db::models::Invite) -> InviteResponse {
             .iter()
             .map(|id| id.to_hex())
             .collect(),
-        expires_at: invite
-            .expires_at
-            .map(|d| d.try_to_rfc3339_string().unwrap_or_default()),
-        created_at: invite
-            .created_at
-            .try_to_rfc3339_string()
-            .unwrap_or_default(),
+        expires_at: invite.expires_at.map(|d| d.to_rfc3339_utc()),
+        created_at: invite.created_at.to_rfc3339_utc(),
         email_sent: false,
     }
 }

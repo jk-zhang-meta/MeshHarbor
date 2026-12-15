@@ -1101,7 +1101,8 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     }
 
     suspend fun updateVpnConfig(transform: (VpnConfig) -> VpnConfig): RpcResult<Unit> {
-        val nextConfig = transform(_preferences.value.vpnConfig)
+        val prevConfig = _preferences.value.vpnConfig
+        val nextConfig = transform(prevConfig)
         updatePreferences { it.copy(vpnConfig = nextConfig) }
         _engineStatus.update {
             it.copy(
@@ -1109,7 +1110,18 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                 activeExitOrProxy = nextConfig.activeOutbound ?: nextConfig.activeGroup,
             )
         }
-        val res = invokeRpcRaw("vpn.update_config", nextConfig.toJsonObject())
+        // Zero-retention VPN-OFF: when VPN is inactive, persist preferences to disk/UI only
+        // without compiling native VpnEngine state in RAM (compiled lazily on vpnStartFd).
+        if (!vpnActive.get()) {
+            return RpcResult.Ok(Unit)
+        }
+        // Narrow route-mode switch when only routeMode changed (preserves external sub & Fake-IP!).
+        val onlyRouteModeChanged = prevConfig.copy(routeMode = nextConfig.routeMode) == nextConfig
+        val res = if (onlyRouteModeChanged) {
+            invokeRpcRaw("vpn.set_route_mode", JSONObject().put("route_mode", nextConfig.routeMode.wire))
+        } else {
+            invokeRpcRaw("vpn.update_config", nextConfig.toJsonObject())
+        }
         return when (res) {
             is RpcResult.Ok -> RpcResult.Ok(Unit)
             is RpcResult.Err -> res
@@ -1231,10 +1243,10 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                         vpnConfig = updatedConfig,
                     )
                 }
-                if (compiledJson != null) {
+                if (compiledJson != null && vpnActive.get()) {
                     invokeRpcRaw("vpn.update_config", _preferences.value.vpnConfig.toJsonObject())
+                    refreshProxies()
                 }
-                refreshProxies()
                 RpcResult.Ok(count)
             }
         }
@@ -1260,7 +1272,7 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                 prefs.copy(subscriptions = remaining)
             }
         }
-        if (clearedProfile) {
+        if (clearedProfile && vpnActive.get()) {
             scope.launch {
                 invokeRpcRaw("vpn.update_config", _preferences.value.vpnConfig.toJsonObject())
                 refreshProxies()
@@ -1333,10 +1345,15 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         }
         val syncSeq = topologySyncSeq.incrementAndGet()
         val expectedAccountId = acc.id
-        val shouldApplyNative = applyNativeProfile && !hasActiveExternalSubscription
+        // Let Rust's authoritative `vpn_active` + `vpn_lifecycle_epoch` under `native_apply_lock`
+        // decide at commit time whether to compile into `VpnEngine` (P1-20), so OFF->ON transitions
+        // mid-fetch still apply immediately and ON->OFF transitions never reinstall stopped state!
+        val wantNativeApply = applyNativeProfile && !hasActiveExternalSubscription
         _isSyncingTopology.value = true
         return try {
-            val params = JSONObject().put("apply_native_profile", shouldApplyNative)
+            val params = JSONObject()
+                .put("apply_native_profile", wantNativeApply)
+                .put("only_if_vpn_active", true)
             when (val res = invokeRpcRaw("vpn.sync_topology", params)) {
                 is RpcResult.Err -> res
                 is RpcResult.Ok -> {
@@ -1352,13 +1369,14 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                         return RpcResult.Ok(_vpnTopology.value ?: topo)
                     }
                     _vpnTopology.value = topo
-                    if (shouldApplyNative && !hasActiveExternalSubscription) {
+                    val appliedNative = root.optBoolean("applied_native_profile", false)
+                    if (appliedNative && !hasActiveExternalSubscription) {
                         applyCompiledNativeResponse(root)
                     }
                     appendLog(
                         "INFO",
                         "SmartVPN",
-                        "Synced topology (exits=${topo.exits.size}, regions=${topo.regions.size}, gateways=${topo.manageableGateways.size}, preset=${topo.profile.templatePreset.wire}, applyNative=$shouldApplyNative)",
+                        "Synced topology (exits=${topo.exits.size}, regions=${topo.regions.size}, gateways=${topo.manageableGateways.size}, preset=${topo.profile.templatePreset.wire}, applyNative=$appliedNative)",
                     )
                     RpcResult.Ok(topo)
                 }
@@ -1426,7 +1444,11 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     }
 
     suspend fun setTemplatePreset(preset: TemplatePreset): RpcResult<Unit> {
-        val params = JSONObject().put("preset", preset.wire)
+        val params = JSONObject().apply {
+            put("preset", preset.wire)
+            put("apply_native_profile", !hasActiveExternalSubscription)
+            put("only_if_vpn_active", true)
+        }
         return when (val res = invokeRpcRaw("vpn.set_template_preset", params)) {
             is RpcResult.Err -> res
             is RpcResult.Ok -> {

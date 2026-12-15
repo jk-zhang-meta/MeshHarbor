@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{DbDateTime as DateTime, ObjectId, now_ms_truncated};
 use meshharbor_config::GpuSettings;
 use meshharbor_remote_control::gpu::{
     GpuHostStatus, GpuReport, GpuState, GpuStateThresholds, classify_gpu_state,
@@ -84,7 +84,7 @@ impl GpuAlertRule {
             fault_alert: true,
             machine_alert: true,
             lang: "en".to_string(),
-            updated_at: DateTime::now(),
+            updated_at: now_ms_truncated(),
         }
     }
 }

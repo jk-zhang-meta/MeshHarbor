@@ -83,7 +83,7 @@ struct LoginResponse {
 /// Caller supplies a secret in memory only. Never Debug/Serialize the response.
 async fn login(server: &str, share: &str, email: &str, password: String) -> Result<String> {
     let server = server_base(server)?;
-    let share = bson::oid::ObjectId::parse_str(share)
+    let share = meshharbor_id::ObjectId::parse_str(share)
         .map_err(|_| anyhow::anyhow!("Exact share ID required"))?;
     if !valid_email(email) || password.is_empty() || password.len() > 4096 {
         bail!("Account email and nonempty password required");
@@ -98,7 +98,7 @@ async fn login(server: &str, share: &str, email: &str, password: String) -> Resu
     if body.access_token.is_empty()
         || body.access_token.len() > 16 * 1024
         || body.expires_in == 0
-        || bson::oid::ObjectId::parse_str(&body.user_id).is_err()
+        || meshharbor_id::ObjectId::parse_str(&body.user_id).is_err()
     {
         bail!("Invalid native authentication response");
     }
@@ -120,7 +120,7 @@ pub async fn interactive(
     args: &[String],
 ) -> Result<i32> {
     let server = server_base(server)?;
-    bson::oid::ObjectId::parse_str(share)
+    meshharbor_id::ObjectId::parse_str(share)
         .map_err(|_| anyhow::anyhow!("Exact share ID required"))?;
     if !valid_email(email) {
         bail!("Account email required (--email)");
@@ -171,7 +171,7 @@ pub async fn browser_approve(
     args: &[String],
 ) -> Result<i32> {
     let server = server_base(server)?;
-    let share = bson::oid::ObjectId::parse_str(share)
+    let share = meshharbor_id::ObjectId::parse_str(share)
         .map_err(|_| anyhow::anyhow!("Exact share ID required"))?;
     let requested_secs = if session_secs == 0 {
         meshharbor_remote_control::models::ssh_limits::MAX_SESSION_SECS
@@ -202,7 +202,7 @@ pub async fn browser_approve(
         );
     }
     let started: StartAuthorizationResponse = bounded_json(start_res).await?;
-    if bson::oid::ObjectId::parse_str(&started.authorization_id).is_err()
+    if meshharbor_id::ObjectId::parse_str(&started.authorization_id).is_err()
         || started.user_code.len() != 12
         || started.device_code.len() != 43
         || started.expires_in == 0
@@ -255,8 +255,8 @@ pub async fn browser_approve(
             || body.scope.operation != "ssh"
             || body.scope.share_grant_id != share.to_hex()
             || body.scope.public_key != public_key
-            || bson::oid::ObjectId::parse_str(&body.scope.device_id).is_err()
-            || bson::oid::ObjectId::parse_str(&body.scope.recipient_user_id).is_err()
+            || meshharbor_id::ObjectId::parse_str(&body.scope.device_id).is_err()
+            || meshharbor_id::ObjectId::parse_str(&body.scope.recipient_user_id).is_err()
         {
             bail!("Invalid native SSH authorization exchange response");
         }

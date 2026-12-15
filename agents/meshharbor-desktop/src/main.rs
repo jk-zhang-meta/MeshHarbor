@@ -40,6 +40,7 @@ mod companion_hello;
 mod desktop_log;
 mod editor;
 mod error_map;
+mod event_stream;
 mod first_run;
 mod globe_url;
 mod localapi_pool;
@@ -52,6 +53,7 @@ mod tray;
 mod tray_i18n;
 mod user_account;
 mod web_proxy;
+mod window_mgr;
 
 use tauri::Manager;
 
@@ -122,6 +124,9 @@ fn main() {
 
     tauri::Builder::default()
         .manage(account_window::CenterPolicy::default())
+        // P1-1: register pending-activation queue BEFORE single-instance plugin
+        // so early second-instance activations before `.setup()` are never lost.
+        .manage(window_mgr::PendingActivations::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // T11 — graceful version handover: if a strictly newer companion
             // forwarded `--handover-version=<ver>`, release our instance record,
@@ -153,17 +158,7 @@ fn main() {
                 first_run::SecondLaunch::Show => None,
                 first_run::SecondLaunch::ShowView(view) => Some(view),
             };
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                show_webview_window(&window);
-                // The name is whitelisted to ascii-alphanumeric by the parser
-                // before it goes near eval; the router maps anything unknown
-                // to Overview.
-                if let Some(view) = view {
-                    let _ = window.eval(format!("window.location.hash = '#/{view}'"));
-                }
-                let _ = window.set_focus();
-            }
+            window_mgr::request_show(app, window_mgr::OpenIntent::show_or_route(view));
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -286,35 +281,51 @@ fn main() {
             // T8 — shared UI language (en + zh-CN) persisted for webviews + tray.
             tray_i18n::get_ui_language,
             tray_i18n::set_ui_language,
+            // Pillar 1 — Two-tier tray window lifecycle coordinator IPC.
+            window_mgr::cmd_window_ready,
+            window_mgr::cmd_report_main_route,
+            window_mgr::cmd_set_lifecycle_lease,
         ])
         .on_window_event(|window, event| {
-            // Close-to-hide: the MAIN window is a view over a resident tray
-            // app. Letting its close destroy the last window would exit the
-            // process (Tauri default) and take the consent watcher down with
-            // it — remote-control prompts would silently stop surfacing.
+            // Close-to-hide (Tier 1 warm hide -> Tier 2 90 s safe eviction):
+            // the MAIN window is a view over a resident tray app. Closing hides
+            // the embedded webview + outer window and notifies the lifecycle
+            // coordinator; destroying the window during Tier 2 eviction never
+            // exits the process (guarded by `EXPLICIT_QUIT` in `RunEvent::ExitRequested`).
             //
-            // S7: label-gated — the embedded MeshHarbor web window must really
-            // close (default destroy), else it becomes a hidden WebView2
-            // zombie holding memory. The main window stays alive, so window
-            // count never hits zero and the app keeps running.
+            // S7: label-gated — the embedded MeshHarbor web window closes
+            // immediately so it never lingers as a hidden WebView2 zombie.
             match event {
-                tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                tauri::WindowEvent::CloseRequested { api, .. }
+                    if window.label() == window_mgr::MAIN_LABEL =>
+                {
                     api.prevent_close();
                     hide_attached_webviews(window);
                     let _ = window.hide();
+                    window_mgr::notify_close_requested(window.app_handle());
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true) => {
                     if window.is_minimized().unwrap_or(false) {
                         sync_window_webview_visibility(window, false);
+                        if window.label() == window_mgr::MAIN_LABEL {
+                            window_mgr::notify_minimized(window.app_handle());
+                        }
                     } else if window.is_visible().unwrap_or(false) {
                         sync_window_webview_visibility(window, true);
+                        if window.label() == window_mgr::MAIN_LABEL {
+                            window_mgr::notify_restored(window.app_handle());
+                        }
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
                     if let Ok(mut set) = HIDDEN_WEBVIEW_LABELS.lock() {
                         set.remove(window.label());
                     }
-                    clear_webview_visibility_gen(window.label());
+                    if window.label() == window_mgr::MAIN_LABEL {
+                        window_mgr::notify_destroyed(window.app_handle());
+                    } else if matches!(window.label(), panels::CONSENT | panels::VIEWING) {
+                        panels::notify_panel_destroyed(window.label());
+                    }
                 }
                 _ => {}
             }
@@ -326,36 +337,27 @@ fn main() {
             singleton::record_own_instance(env!("CARGO_PKG_VERSION"));
             tauri::async_runtime::spawn(companion_hello::run_loop());
 
-            // Install the tray icon + menu. The main window starts
-            // hidden (visible:false in tauri.conf.json); operator
-            // opens it from the tray menu.
+            // Pillar 1: start the message-passing `"main"` lifecycle coordinator
+            // BEFORE installing the tray or opening any window, then drain any
+            // early single-instance activations queued before `.setup()`.
+            app.manage(window_mgr::WindowMgr::start(app.handle()));
+            window_mgr::drain_pending_activations(app.handle());
+
+            // Install the tray icon + menu. `tauri.conf.json` defines `"windows": []`,
+            // so silent autostart (`StartupAction::Tray`) spawns 0 WebView processes!
             tray::install(app.handle())?;
-            // FR-135 — the shared web context skips the proxy before any window loads the centre.
-            #[cfg(target_os = "linux")]
-            if let Some(window) = app.get_webview_window("main") {
-                web_proxy::on_main_window(&window);
-            }
-            // FR-84 D6 — a launch that asked for a view (the Welcome on a
-            // first run, `--first-run`, `--view=`) shows the window at once;
-            // the page routes itself from `cmd_launch_intent` when it loads.
-            // Otherwise the window starts hidden in the tray: explicitly hide
-            // its embedded WebView too so WebView2 sets IsVisible=FALSE instead
-            // of compositing frames to DWM while hidden.
-            if let Some(window) = app.get_webview_window("main") {
-                if show_view.is_some() {
-                    show_webview_window(&window);
-                    let _ = window.set_focus();
-                } else {
-                    match AsRef::<tauri::Webview>::as_ref(&window).hide() {
-                        Ok(()) => {
-                            record_webview_hidden(window.label(), true);
-                            on_webview_hidden(window.app_handle(), window.label(), AsRef::<tauri::Webview>::as_ref(&window));
-                        }
-                        Err(err) => {
-                            tracing::warn!(%err, "startup: failed to hide initial main webview");
-                        }
-                    }
-                }
+
+            // Spawn the single resilient LocalAPI `SubscribeEvents` push stream
+            // so all background watchers park at 0 RPCs/min while hidden & idle.
+            event_stream::spawn(app.handle().clone());
+
+            // Build `"main"` lazily ONLY when startup explicitly requested a view
+            // (first-run Welcome, `--first-run`, or `--view=<name>`).
+            if let Some(view) = show_view {
+                window_mgr::request_show(
+                    app.handle(),
+                    window_mgr::OpenIntent::route(format!("/{view}")),
+                );
             }
             // Every start, not only a login start or a first run: a person
             // who double-clicks MeshHarbor while the device service is down
@@ -368,8 +370,7 @@ fn main() {
             ));
             // Phase 3 — watch the shared consent dir; when the agent drops a new
             // `.pending` marker (a remote session awaiting approval), surface the
-            // window so the operator sees the Approve/Deny modal the SPA renders
-            // from `cmd_get_pending_consents`.
+            // consent panel (or cold-main fallback if panel creation fails).
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(consent_watch_loop(handle));
             #[cfg(target_os = "windows")]
@@ -380,9 +381,28 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while building meshharbor-desktop")
-        .run(|_app, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
+                if code.is_none() && !companion_hello::is_explicit_quit() {
+                    api.prevent_exit();
+                }
+            }
+            // P2-9: clicking the macOS Dock icon after Tier 0 silent boot or
+            // Tier 2 eviction must reopen the lazy `"main"` window.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows || window_mgr::is_main_window_hidden() {
+                    window_mgr::request_show(app, window_mgr::OpenIntent::raise());
+                }
+            }
+            tauri::RunEvent::Exit => {
                 singleton::clear_own_instance_record();
+            }
+            _ => {
+                let _ = app;
             }
         });
 }
@@ -390,36 +410,6 @@ fn main() {
 static HIDDEN_WEBVIEW_LABELS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-static WEBVIEW_VIS_GEN: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(target_os = "windows")]
-const WEBVIEW2_SUSPEND_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn bump_webview_visibility_gen(label: &str) -> u64 {
-    let mut map = WEBVIEW_VIS_GEN.lock().unwrap_or_else(|e| e.into_inner());
-    let next = map.get(label).copied().unwrap_or(0).wrapping_add(1);
-    map.insert(label.to_string(), next);
-    next
-}
-
-#[cfg(target_os = "windows")]
-fn current_webview_visibility_gen(label: &str) -> u64 {
-    WEBVIEW_VIS_GEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(label)
-        .copied()
-        .unwrap_or(0)
-}
-
-fn clear_webview_visibility_gen(label: &str) {
-    if let Ok(mut map) = WEBVIEW_VIS_GEN.lock() {
-        map.remove(label);
-    }
-}
 
 fn record_webview_hidden(label: &str, hidden: bool) {
     if let Ok(mut set) = HIDDEN_WEBVIEW_LABELS.lock() {
@@ -437,179 +427,88 @@ fn is_webview_recorded_hidden(label: &str) -> bool {
         .is_ok_and(|set| set.contains(label))
 }
 
+/// Derived atomically from `window_mgr`'s coordinator phase (`Visible => false`,
+/// ALL other phases including `Absent` and `Minimized` => `true`).
 pub(crate) fn is_main_window_hidden() -> bool {
-    is_webview_recorded_hidden("main")
+    window_mgr::is_main_window_hidden()
 }
 
+/// Best-effort WebView2 memory target level (`LOW` while hidden/minimized,
+/// `NORMAL` when visible). Deliberately omits `ICoreWebView2_3::TrySuspend` /
+/// `Resume` (eliminates COM/WebView2 suspend races while relying on Tier 1 JS
+/// pause + MapLibre destroy and Tier 2 90 s safe eviction).
 #[cfg(target_os = "windows")]
-fn set_windows_webview_low_memory<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
-    let _ = wv.with_webview(|platform| {
+fn set_windows_webview_memory_level<R: tauri::Runtime>(wv: &tauri::Webview<R>, low: bool) {
+    let _ = wv.with_webview(move |platform| {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_19,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
         };
         use windows_core::Interface;
 
         // SAFETY: `with_webview` runs on the WebView2 UI thread with a live controller.
         unsafe {
             let controller = platform.controller();
-            let mut visible = windows_core::BOOL(1);
-            if controller.IsVisible(&mut visible).is_ok() && visible.as_bool() {
-                return;
+            if low {
+                let mut visible = windows_core::BOOL(1);
+                if controller.IsVisible(&mut visible).is_ok() && visible.as_bool() {
+                    return;
+                }
             }
             if let Ok(core) = controller.CoreWebView2()
                 && let Ok(wv19) = core.cast::<ICoreWebView2_19>()
             {
-                let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = wv19.SetMemoryUsageTargetLevel(level);
             }
         }
     });
 }
 
-#[cfg(target_os = "windows")]
-fn suspend_windows_webview<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
-    let _ = wv.with_webview(|platform| {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_3, ICoreWebView2_19,
-        };
-        use webview2_com::TrySuspendCompletedHandler;
-        use windows_core::Interface;
-
-        // SAFETY: `with_webview` runs on the WebView2 UI thread with a live controller.
-        unsafe {
-            let controller = platform.controller();
-            let mut visible = windows_core::BOOL(1);
-            // WebView2 requires IsVisible == FALSE before TrySuspend; also guards
-            // against a show() racing ahead of this queued UI-thread callback.
-            if controller.IsVisible(&mut visible).is_ok() && visible.as_bool() {
-                return;
-            }
-            let Ok(core) = controller.CoreWebView2() else {
-                return;
-            };
-            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-            }
-            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
-                let handler = TrySuspendCompletedHandler::create(Box::new(|res, is_successful| {
-                    if let Err(err) = res {
-                        tracing::debug!(%err, "webview2 TrySuspend returned error");
-                    } else {
-                        tracing::debug!(is_successful, "webview2 TrySuspend completed");
-                    }
-                    Ok(())
-                }));
-                let _ = wv3.TrySuspend(&handler);
-            }
-        }
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn resume_windows_webview<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
-    let _ = wv.with_webview(|platform| {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
-        };
-        use windows_core::Interface;
-
-        // SAFETY: `with_webview` runs on the WebView2 UI thread with a live controller.
-        unsafe {
-            let Ok(core) = platform.controller().CoreWebView2() else {
-                return;
-            };
-            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                let _ =
-                    wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-            }
-            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
-                let _ = wv3.Resume();
-            }
-        }
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn schedule_windows_webview_suspend<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    vis_gen: u64,
-) {
-    let app = app.clone();
-    let label = label.to_string();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(WEBVIEW2_SUSPEND_GRACE).await;
-        if current_webview_visibility_gen(&label) != vis_gen
-            || !is_webview_recorded_hidden(&label)
-        {
-            return;
-        }
-        if let Some(win) = app.get_webview_window(&label) {
-            suspend_windows_webview(AsRef::<tauri::Webview<R>>::as_ref(&win));
-        }
-    });
-}
-
-fn on_webview_hidden<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    wv: &tauri::Webview<R>,
-) {
-    let vis_gen = bump_webview_visibility_gen(label);
+fn on_webview_hidden<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
     #[cfg(target_os = "windows")]
-    {
-        set_windows_webview_low_memory(wv);
-        schedule_windows_webview_suspend(app, label, vis_gen);
-    }
+    set_windows_webview_memory_level(wv, true);
     #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (app, wv, vis_gen);
-    }
+    let _ = wv;
 }
 
 fn on_webview_shown<R: tauri::Runtime>(label: &str, wv: &tauri::Webview<R>) {
-    let _ = bump_webview_visibility_gen(label);
     #[cfg(target_os = "windows")]
-    resume_windows_webview(wv);
-    #[cfg(not(target_os = "windows"))]
-    let _ = wv;
-    if label == "main" {
+    set_windows_webview_memory_level(wv, false);
+    if label == window_mgr::MAIN_LABEL {
         tray::wake_on_main_window_show();
+        event_stream::flush_pending_to_main(wv.app_handle());
     }
 }
 
 fn hide_attached_webviews<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let mut all_ok = true;
-    let vis_gen = bump_webview_visibility_gen(window.label());
     for wv in window.webviews() {
         if let Err(err) = wv.hide() {
             all_ok = false;
             tracing::warn!(label = %window.label(), %err, "failed to hide attached webview");
         } else {
-            #[cfg(target_os = "windows")]
-            set_windows_webview_low_memory(&wv);
+            on_webview_hidden(&wv);
         }
     }
     if all_ok {
         record_webview_hidden(window.label(), true);
-        #[cfg(target_os = "windows")]
-        schedule_windows_webview_suspend(window.app_handle(), window.label(), vis_gen);
-        #[cfg(not(target_os = "windows"))]
-        let _ = vis_gen;
     }
 }
 
 /// Hide both the embedded webview (`ICoreWebView2Controller::SetIsVisible(FALSE)`
-/// + low-memory / delayed `TrySuspend` on Windows, `WKWebView.setHidden(true)`
-/// on macOS, GTK `hide()` on Linux) and the outer OS window. Tauri 2's
-/// `WebviewWindow::hide()` only hides the outer window, leaving WebView2's
-/// `IsVisible = TRUE` so `document.visibilityState` stays `"visible"` and
-/// Chromium keeps compositing frames to DWM in the tray.
+/// + `SetMemoryUsageTargetLevel(LOW)` on Windows, `WKWebView.setHidden(true)` on
+/// macOS, GTK `hide()` on Linux) and the outer OS window.
 pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     let wv = AsRef::<tauri::Webview<R>>::as_ref(window);
     match wv.hide() {
         Ok(()) => {
             record_webview_hidden(window.label(), true);
-            on_webview_hidden(window.app_handle(), window.label(), wv);
+            on_webview_hidden(wv);
         }
         Err(err) => {
             tracing::warn!(label = %window.label(), %err, "failed to hide embedded webview");
@@ -650,10 +549,9 @@ fn sync_window_webview_visibility<R: tauri::Runtime>(window: &tauri::Window<R>, 
     }
     if show {
         let mut all_ok = true;
-        let _ = bump_webview_visibility_gen(label);
         for wv in window.webviews() {
             #[cfg(target_os = "windows")]
-            resume_windows_webview(&wv);
+            set_windows_webview_memory_level(&wv, false);
             if let Err(err) = wv.show() {
                 all_ok = false;
                 tracing::warn!(%label, %err, "failed to restore embedded webview");
@@ -661,8 +559,9 @@ fn sync_window_webview_visibility<R: tauri::Runtime>(window: &tauri::Window<R>, 
         }
         if all_ok {
             record_webview_hidden(label, false);
-            if label == "main" {
+            if label == window_mgr::MAIN_LABEL {
                 tray::wake_on_main_window_show();
+                event_stream::flush_pending_to_main(window.app_handle());
             }
         }
     } else {
@@ -679,15 +578,23 @@ fn sync_window_webview_visibility<R: tauri::Runtime>(window: &tauri::Window<R>, 
 async fn consent_watch_loop(app: tauri::AppHandle) {
     use std::collections::HashSet;
 
-    let mut seen: HashSet<String> = HashSet::new();
+    // Consents whose prompt is confirmed presented (panel shown, or cold/warm
+    // main window actually visible in fallback mode). Never updated on failed
+    // presentation so retries are never silently suppressed!
+    let mut confirmed_presented: HashSet<String> = HashSet::new();
+    // Consents for which a cold-main fallback open is currently in flight.
+    let mut fallback_in_flight: HashSet<String> = HashSet::new();
+    let mut fallback_lease: Option<window_mgr::LeaseGuard> = None;
     let mut banner_up = false;
     let mut skipped_quiet = false;
     loop {
         if commands::should_skip_consent_poll() {
-            if !seen.is_empty() {
-                seen.clear();
+            if !confirmed_presented.is_empty() || !fallback_in_flight.is_empty() {
+                confirmed_presented.clear();
+                fallback_in_flight.clear();
                 panels::hide(&app, panels::CONSENT);
             }
+            fallback_lease = None;
             if banner_up {
                 banner_up = false;
                 panels::hide(&app, panels::VIEWING);
@@ -724,10 +631,12 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
         let (pending, live) = match poll_res {
             Ok(None) => {
                 // Mode probe discovered idle / reauthRequired; next iteration parks.
-                if !seen.is_empty() {
-                    seen.clear();
+                if !confirmed_presented.is_empty() || !fallback_in_flight.is_empty() {
+                    confirmed_presented.clear();
+                    fallback_in_flight.clear();
                     panels::hide(&app, panels::CONSENT);
                 }
+                fallback_lease = None;
                 if banner_up {
                     banner_up = false;
                     panels::hide(&app, panels::VIEWING);
@@ -769,15 +678,59 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
             }
         };
 
-        // FR-27 — a newly-appeared prompt opens the small always-on-top CONSENT
-        // window, not the whole 1100×740 app. The old behaviour showed the
-        // entire SPA over whatever the person was doing, to ask one yes/no.
-        if pending.difference(&seen).next().is_some() {
-            panels::show_consent(&app);
-        } else if !seen.is_empty() && pending.is_empty() {
-            panels::hide(&app, panels::CONSENT);
+        // Reconcile pending vs confirmed-presented consents cleanly.
+        if pending.is_empty() {
+            if !confirmed_presented.is_empty() || !fallback_in_flight.is_empty() {
+                confirmed_presented.clear();
+                fallback_in_flight.clear();
+                panels::hide(&app, panels::CONSENT);
+            }
+            fallback_lease = None;
+        } else {
+            confirmed_presented.retain(|id| pending.contains(id));
+            fallback_in_flight.retain(|id| pending.contains(id));
+            // Promote in-flight cold-main fallbacks once `"main"` is genuinely visible;
+            // if `"main"` returned to `Absent` (build failure), clear `fallback_in_flight`
+            // so the prompt is immediately retried!
+            if !fallback_in_flight.is_empty() {
+                match window_mgr::current_phase() {
+                    window_mgr::MainPhase::Visible => {
+                        confirmed_presented.extend(fallback_in_flight.drain());
+                    }
+                    window_mgr::MainPhase::Absent => {
+                        fallback_in_flight.clear();
+                    }
+                    _ => {}
+                }
+            }
+            let needs_present = pending
+                .iter()
+                .any(|id| !confirmed_presented.contains(id) && !fallback_in_flight.contains(id));
+            if needs_present {
+                match panels::show_consent(&app).await {
+                    panels::ConsentPresentation::PanelShown => {
+                        confirmed_presented = pending.clone();
+                        fallback_in_flight.clear();
+                    }
+                    panels::ConsentPresentation::MainFallbackRequested => {
+                        if fallback_lease.is_none() {
+                            fallback_lease = Some(window_mgr::acquire_lease(
+                                window_mgr::LeaseKind::ConsentFallback,
+                            ));
+                        }
+                        if window_mgr::current_phase() == window_mgr::MainPhase::Visible {
+                            confirmed_presented = pending.clone();
+                            fallback_in_flight.clear();
+                        } else {
+                            fallback_in_flight = pending.clone();
+                        }
+                    }
+                    panels::ConsentPresentation::Failed => {
+                        // Leave unconfirmed so the next poll retries presentation!
+                    }
+                }
+            }
         }
-        seen = pending;
 
         // FR-27 — the "Being viewed by …" banner. Windows has a native,
         // capture-excluded overlay for this and keeps it; everywhere else this
@@ -785,25 +738,50 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
         let want_banner = wants_banner(&live) && panels::banner_enabled();
         if want_banner != banner_up {
             if want_banner {
-                panels::show_banner(&app);
+                panels::show_banner(&app).await;
             } else {
                 panels::hide(&app, panels::VIEWING);
             }
             banner_up = want_banner;
         }
 
-        let delay = if daemon_down {
-            std::time::Duration::from_secs(4)
-        } else if !seen.is_empty() || !live.is_empty() || !is_main_window_hidden() {
-            std::time::Duration::from_millis(750)
-        } else {
-            std::time::Duration::from_millis(1500)
-        };
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = commands::consent_watch_wake().notified() => {}
-        }
+        let active_session = !pending.is_empty() || !live.is_empty();
+        let delay = consent_poll_delay(
+            event_stream::state(),
+            is_main_window_hidden(),
+            active_session,
+            daemon_down,
+        );
+        event_stream::wait_for_next_tick(delay, commands::consent_watch_wake()).await;
     }
+}
+
+/// Bounded reconciliation delay for the safety-critical consent watcher (P0-4):
+/// stays at 2 s while a prompt or live remote session is active, and ALWAYS caps
+/// idle reconciliation within 5 s–8 s even when hidden, disconnected, unsupported,
+/// or after a transient IPC error (never 60 s, never parked indefinitely while
+/// signed in — 30 s `PromptThenEmail` opportunities must never be missed).
+fn consent_poll_delay(
+    stream_state: event_stream::EventStreamState,
+    window_hidden: bool,
+    active_session: bool,
+    daemon_down: bool,
+) -> Option<std::time::Duration> {
+    let effective_state = if daemon_down {
+        event_stream::EventStreamState::Disconnected
+    } else {
+        stream_state
+    };
+    event_stream::next_poll_delay(
+        effective_state,
+        window_hidden,
+        active_session && !daemon_down,
+        std::time::Duration::from_secs(2),
+        event_stream::CONSENT_FALLBACK_VISIBLE_INTERVAL,
+        event_stream::CONSENT_FALLBACK_HIDDEN_INTERVAL,
+        event_stream::CONSENT_RECONCILE_MAX_DELAY,
+        Some(event_stream::CONSENT_RECONCILE_MAX_DELAY),
+    )
 }
 
 /// FR-93 P6h — the banner is for a session that sees the screen. One whose
@@ -1064,6 +1042,30 @@ mod tests {
         assert!(
             wants_banner(&[session(true), session(false)]),
             "one session that sees the screen is enough"
+        );
+    }
+
+    #[test]
+    fn consent_poll_delay_always_bounded_within_5s_to_8s_even_hidden_or_error_p0_4() {
+        use event_stream::EventStreamState::*;
+        use std::time::Duration;
+
+        for state in [Connected, Disconnected, Unsupported] {
+            for hidden in [false, true] {
+                for daemon_down in [false, true] {
+                    let d = consent_poll_delay(state, hidden, false, daemon_down)
+                        .expect("consent watcher must never park indefinitely while signed in");
+                    assert!(
+                        d >= Duration::from_secs(5) && d <= Duration::from_secs(8),
+                        "idle consent delay out of 5s-8s bound for ({state:?}, hidden={hidden}, down={daemon_down}): {d:?}"
+                    );
+                }
+            }
+        }
+        // Active session stays responsive at 2s.
+        assert_eq!(
+            consent_poll_delay(Connected, true, true, false),
+            Some(Duration::from_secs(2))
         );
     }
 }

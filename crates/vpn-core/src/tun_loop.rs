@@ -39,20 +39,40 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Ad
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::dns::SplitDnsEngine;
+use crate::dns::{RoutingSnapshot, SplitDnsEngine};
 use crate::fake_ip::{FakeIpPinGuard, FakeIpPool, is_fake_ip_v4, is_virtual_dns_ip};
 use crate::outbounds::{Outbound, OutboundUdpSocket, TargetAddr, copy_vecdeque_to_readbuf};
 use crate::policy_group::{PolicyGroupManager, ResolvedDialPlan, ResolvedRoute};
-use crate::rules::{RuleAction, RuleEngine};
+#[cfg(test)]
+use crate::rules::RuleEngine;
+use crate::rules::RuleActionRef;
 use crate::sniffer;
-use crate::types::{BufferPool, Ipv6Policy, MemoryProfile, SharedOverlayBridge};
+use crate::types::{
+    AmortizedIdleState, BufferPool, CancelToken, Ipv6Policy, MemoryProfile, SharedOverlayBridge,
+};
 
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SNIFF_INITIAL_TIMEOUT: Duration = Duration::from_millis(60);
 const TCP_FLOW_TIMEOUT_SECS: u64 = 120;
+const TCP_CLOSE_LINGER: Duration = Duration::from_secs(15);
+const TCP_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PENDING_LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
 const ABORTED_TCP_REAP_GRACE: Duration = Duration::from_millis(50);
+const MAX_CONCURRENT_DNS_QUERIES: usize = 32;
 const TCP_WRITE_CHUNK_MAX: usize = 8192;
 const TCP_READ_CHUNK_MAX: usize = 4096;
+
+/// RAII guard that notifies `run_core_loop` AFTER `handle_tcp_flow` (and its `TunTcpStream`
+/// channel sender) has been completely dropped, preventing lost close/abort wakeups (P1-13).
+struct WakeOnDrop(Arc<Notify>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
 
 /// Atomic traffic & connection counters shared with [`crate::VpnEngine::status_snapshot`].
 #[derive(Default)]
@@ -81,15 +101,8 @@ impl TunStats {
     }
 }
 
-/// Hot-swappable routing configuration read on every new flow / packet.
-#[derive(Clone)]
-pub struct TunRuntimeConfig {
-    pub ipv6_policy: Ipv6Policy,
-    pub active_group: String,
-    pub active_outbound: Option<String>,
-    pub rules: Arc<RuleEngine>,
-    pub low_power: bool,
-}
+/// Hot-swappable immutable routing snapshot alias shared across TUN, local proxy, and DNS.
+pub type TunRuntimeConfig = RoutingSnapshot;
 
 /// Callback used by iOS `NEPacketTunnelFlow` (or tests) to write L3 packets back to the OS.
 pub type PacketWriteCallback = Arc<dyn Fn(&[u8], u8) + Send + Sync>;
@@ -195,7 +208,7 @@ impl TunLoopHandle {
     }
 }
 
-/// Compute the exact next smoltcp timer wakeup delay.
+/// Compute the exact next smoltcp timer wakeup delay (event-driven, unclamped!).
 ///
 /// Returns `None` when smoltcp has NO active socket timers pending, allowing the
 /// event loop to sleep purely on TUN/channel I/O with **0 CPU wakeups/sec** (P0-6).
@@ -206,7 +219,7 @@ pub fn compute_smoltcp_poll_delay(
 ) -> Option<Duration> {
     iface
         .poll_delay(now, sockets)
-        .map(|d| Duration::from_micros(d.total_micros().max(1000)).min(Duration::from_millis(250)))
+        .map(|d| Duration::from_micros(d.total_micros().max(1000)))
 }
 
 // ─────────────────────── smoltcp Virtual Device (Pooled Buffers) ───────────────────────
@@ -304,6 +317,13 @@ struct QueuedTcpChunk {
     _byte_permit: Option<OwnedSemaphorePermit>,
 }
 
+type PendingGlobalPermitFut = Pin<
+    Box<
+        dyn std::future::Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>>
+            + Send,
+    >,
+>;
+
 struct TunTcpStream {
     rx: mpsc::Receiver<QueuedTcpChunk>,
     tx: mpsc::Sender<QueuedTcpChunk>,
@@ -311,6 +331,9 @@ struct TunTcpStream {
     write_waker: Arc<AtomicWaker>,
     write_shutdown: Arc<AtomicBool>,
     global_byte_sem: Arc<Semaphore>,
+    /// FIFO pollable waiter on `global_byte_sem` used ONLY when the shared global byte
+    /// budget is saturated (P0.4: zero O(N) `write_waker` broadcast, zero writer stalls!).
+    pending_global_permit: Option<(usize, PendingGlobalPermitFut)>,
     buf_pool: Arc<BufferPool>,
     rx_buf: VecDeque<u8>,
 }
@@ -331,18 +354,34 @@ impl AsyncRead for TunTcpStream {
         match this.rx.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(Ok(())),
-            Poll::Ready(Some(chunk)) => {
-                // Freeing a slot in `to_relay` lets smoltcp pump more bytes promptly!
-                this.wake.notify_one();
-                let n = chunk.data.len().min(buf.remaining());
-                buf.put_slice(&chunk.data[..n]);
-                if n < chunk.data.len() {
-                    this.rx_buf.extend(&chunk.data[n..]);
+            Poll::Ready(Some(QueuedTcpChunk { data, _byte_permit })) => {
+                let n = data.len().min(buf.remaining());
+                buf.put_slice(&data[..n]);
+                if n < data.len() {
+                    this.rx_buf.extend(&data[n..]);
                 }
-                this.buf_pool.release(chunk.data);
+                this.buf_pool.release(data);
+                // P1-14: Release the owned global byte-budget permit BEFORE notifying
+                // `run_core_loop` so the RX pump immediately sees the freed credits!
+                drop(_byte_permit);
+                this.wake.notify_one();
                 Poll::Ready(Ok(()))
             }
         }
+    }
+}
+
+impl Drop for TunTcpStream {
+    fn drop(&mut self) {
+        // P1-14: Close & drain unread RX chunks (returning their global byte permits)
+        // BEFORE notifying `run_core_loop` so budget-blocked sockets never strand!
+        self.rx.close();
+        while let Ok(chunk) = self.rx.try_recv() {
+            self.buf_pool.release(chunk.data);
+            drop(chunk._byte_permit);
+        }
+        self.pending_global_permit = None;
+        self.wake.notify_one();
     }
 }
 
@@ -352,44 +391,156 @@ impl AsyncWrite for TunTcpStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.write_shutdown.load(Ordering::Acquire) {
+        if this.write_shutdown.load(Ordering::Acquire) {
+            this.pending_global_permit = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "TUN TCP stream write side shut down",
             )));
         }
+        if this.tx.is_closed() {
+            this.pending_global_permit = None;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TUN TCP stream closed",
+            )));
+        }
         let chunk_len = buf.len().min(TCP_WRITE_CHUNK_MAX);
 
-        // Race-free AtomicWaker loop (P0-3):
-        // Attempt reserve + global byte-permit; on saturation register `cx.waker()`
-        // and re-check ONCE before returning `Poll::Pending` so a concurrent drain
-        // can NEVER lose a wakeup!
+        // If previously parked waiting on the shared global byte semaphore, poll that
+        // FIFO waiter first so we never lose permits or stall behind other flows!
+        if let Some((requested, mut fut)) = this.pending_global_permit.take() {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    this.pending_global_permit = Some((requested, fut));
+                    // Also register `write_waker` so flow close/eviction wakes us promptly.
+                    this.write_waker.register(cx.waker());
+                    if this.tx.is_closed() {
+                        this.pending_global_permit = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TUN TCP stream closed",
+                        )));
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "global byte semaphore closed",
+                    )));
+                }
+                Poll::Ready(Ok(mut byte_permit)) => {
+                    let write_len = chunk_len.min(requested);
+                    if write_len < requested {
+                        if let Some(exact) = byte_permit.split(write_len) {
+                            byte_permit = exact;
+                        }
+                    }
+                    match this.tx.try_reserve() {
+                        Ok(slot_permit) => {
+                            let data = this.buf_pool.acquire_from_slice(&buf[..write_len]);
+                            slot_permit.send(QueuedTcpChunk {
+                                data,
+                                _byte_permit: Some(byte_permit),
+                            });
+                            this.wake.notify_one();
+                            return Poll::Ready(Ok(write_len));
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            drop(byte_permit);
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "TUN TCP stream closed",
+                            )));
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // Never hold global byte permits while waiting for a per-flow slot.
+                            drop(byte_permit);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fast path + race-free targeted wakeup loop (P0-3 + P0.4):
+        // - Per-flow channel backpressure wakes via targeted `this.write_waker`.
+        // - Global byte semaphore saturation queues onto `global_byte_sem`'s FIFO waiter.
         for attempt in 0..2 {
-            if self.tx.is_closed() {
+            if this.tx.is_closed() {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "TUN TCP stream closed",
                 )));
             }
 
-            if let Ok(slot_permit) = self.tx.try_reserve() {
+            if let Ok(slot_permit) = this.tx.try_reserve() {
                 if let Ok(byte_permit) =
-                    Arc::clone(&self.global_byte_sem).try_acquire_many_owned(chunk_len as u32)
+                    Arc::clone(&this.global_byte_sem).try_acquire_many_owned(chunk_len as u32)
                 {
-                    let data = self.buf_pool.acquire_from_slice(&buf[..chunk_len]);
+                    let data = this.buf_pool.acquire_from_slice(&buf[..chunk_len]);
                     slot_permit.send(QueuedTcpChunk {
                         data,
                         _byte_permit: Some(byte_permit),
                     });
-                    self.wake.notify_one();
+                    this.wake.notify_one();
                     return Poll::Ready(Ok(chunk_len));
                 }
-                // Drop `slot_permit` without consuming; fall through to register waker
+                // Release per-flow slot BEFORE queueing on the shared global byte semaphore.
                 drop(slot_permit);
-            } else if self.tx.is_closed() {
+
+                let mut fut: PendingGlobalPermitFut = Box::pin(
+                    Arc::clone(&this.global_byte_sem).acquire_many_owned(chunk_len as u32),
+                );
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(byte_permit)) => {
+                        match this.tx.try_reserve() {
+                            Ok(sp) => {
+                                let data = this.buf_pool.acquire_from_slice(&buf[..chunk_len]);
+                                sp.send(QueuedTcpChunk {
+                                    data,
+                                    _byte_permit: Some(byte_permit),
+                                });
+                                this.wake.notify_one();
+                                return Poll::Ready(Ok(chunk_len));
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                drop(byte_permit);
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "TUN TCP stream closed",
+                                )));
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                drop(byte_permit);
+                            }
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "global byte semaphore closed",
+                        )));
+                    }
+                    Poll::Pending => {
+                        this.pending_global_permit = Some((chunk_len, fut));
+                        this.write_waker.register(cx.waker());
+                        this.wake.notify_one();
+                        if this.tx.is_closed() {
+                            this.pending_global_permit = None;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "TUN TCP stream closed",
+                            )));
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            } else if this.tx.is_closed() {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "TUN TCP stream closed",
@@ -397,8 +548,8 @@ impl AsyncWrite for TunTcpStream {
             }
 
             if attempt == 0 {
-                self.write_waker.register(cx.waker());
-                self.wake.notify_one();
+                this.write_waker.register(cx.waker());
+                this.wake.notify_one();
             }
         }
 
@@ -435,8 +586,10 @@ struct ActiveTcpFlow {
     from_relay: mpsc::Receiver<QueuedTcpChunk>,
     write_waker: Arc<AtomicWaker>,
     write_shutdown: Arc<AtomicBool>,
+    abort_on_close: Arc<AtomicBool>,
     pending_tx: Option<QueuedTcpChunk>,
     pending_tx_off: usize,
+    created_at: Instant,
     relay_closed: bool,
     relay_closed_at: Option<Instant>,
     route_gen: Arc<AtomicU64>,
@@ -445,12 +598,28 @@ struct ActiveTcpFlow {
 }
 
 struct ActiveUdpFlow {
+    generation: u64,
     target: TargetAddr,
     tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
-    last_active: Instant,
+    cancel: CancelToken,
+    task: tokio::task::JoinHandle<()>,
     is_proxy_bound: bool,
     route_gen: u64,
-    task: tokio::task::JoinHandle<()>,
+}
+
+struct TunUdpFlowGuard {
+    tuple: Option<FlowTuple>,
+    generation: u64,
+    permit: Option<OwnedSemaphorePermit>,
+    done_tx: mpsc::UnboundedSender<(FlowTuple, u64, OwnedSemaphorePermit)>,
+}
+
+impl Drop for TunUdpFlowGuard {
+    fn drop(&mut self) {
+        if let (Some(tuple), Some(permit)) = (self.tuple.take(), self.permit.take()) {
+            let _ = self.done_tx.send((tuple, self.generation, permit));
+        }
+    }
 }
 
 // ─────────────────────── Start Entrypoints ───────────────────────
@@ -461,7 +630,7 @@ pub struct TunLoopDeps {
     pub fake_ip: Arc<FakeIpPool>,
     pub dns: Arc<SplitDnsEngine>,
     pub policy_groups: Arc<PolicyGroupManager>,
-    pub runtime_cfg: Arc<RwLock<TunRuntimeConfig>>,
+    pub runtime_cfg: Arc<RwLock<Arc<RoutingSnapshot>>>,
     pub route_generation: Arc<AtomicU64>,
     pub stats: Arc<TunStats>,
 }
@@ -759,6 +928,11 @@ async fn run_core_loop(
     let global_byte_sem = Arc::new(Semaphore::new(
         deps.memory_profile.global_queue_byte_limit(),
     ));
+    let dns_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_QUERIES));
+    let udp_sem = Arc::new(Semaphore::new(max_udp));
+    let (udp_done_tx, mut udp_done_rx) =
+        mpsc::unbounded_channel::<(FlowTuple, u64, OwnedSemaphorePermit)>();
+    let mut next_udp_gen: u64 = 0;
 
     let mut device = TunSmolDevice::new(mtu, Arc::clone(&buf_pool));
     let base = Instant::now();
@@ -791,19 +965,23 @@ async fn run_core_loop(
     let mut tcp_flows: HashMap<SocketHandle, ActiveTcpFlow> = HashMap::new();
     let mut tcp_tuples: HashMap<FlowTuple, SocketHandle> = HashMap::new();
     let mut reaping_tcp_handles: Vec<(SocketHandle, Instant)> = Vec::new();
+    let mut draining_tcp_tasks: Vec<(tokio::task::JoinHandle<()>, Instant)> = Vec::new();
     let mut udp_flows: HashMap<FlowTuple, ActiveUdpFlow> = HashMap::new();
+    let loop_cancel = CancelToken::new();
 
     deps.stats.connected.store(true, Ordering::SeqCst);
     deps.stats.set_phase("running");
 
-    let mut bps_tick = tokio::time::interval(Duration::from_secs(1));
-    bps_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prev_tx = deps.stats.tx_bytes.load(Ordering::Relaxed);
     let mut prev_rx = deps.stats.rx_bytes.load(Ordering::Relaxed);
     let mut last_nonzero_bps = false;
+    let mut bps_deadline: Option<Instant> = None;
     let mut last_route_gen = deps.route_generation.load(Ordering::Acquire);
 
     while !stop_flag.load(Ordering::Relaxed) {
+        // Drain completed UDP workers (generation-fenced so stale completions never evict replacements).
+        drain_completed_udp_flows(&mut udp_done_rx, &mut udp_flows);
+
         // 0. Selective hot-switch invalidation: when `route_generation` advances (e.g. via
         //    `select_group_member`), cancel/reset ONLY stale proxy-bound TCP/UDP flows while
         //    preserving `FakeIpPool`, direct flows, and control-plane flows!
@@ -831,13 +1009,21 @@ async fn run_core_loop(
                 &deps,
                 &egress_tx,
                 &wake,
+                &loop_cancel,
                 &buf_pool,
                 &global_byte_sem,
+                &dns_sem,
+                &udp_sem,
+                &udp_done_tx,
+                &mut udp_done_rx,
+                &mut next_udp_gen,
                 &mut iface,
                 &mut device,
                 &mut sockets,
                 &mut tcp_flows,
                 &mut tcp_tuples,
+                &mut reaping_tcp_handles,
+                &mut draining_tcp_tasks,
                 &mut udp_flows,
                 max_tcp,
                 max_udp,
@@ -853,8 +1039,11 @@ async fn run_core_loop(
             &mut sockets,
             &mut tcp_flows,
             &mut tcp_tuples,
+            &mut reaping_tcp_handles,
+            &mut draining_tcp_tasks,
             &buf_pool,
             &global_byte_sem,
+            &wake,
         );
         let _ = iface.poll(now_smol(base), &mut device, &mut sockets);
 
@@ -867,9 +1056,37 @@ async fn run_core_loop(
             }
         }
 
-        // Reap aborted hot-switch TCP sockets right after `iface.poll` emits their RSTs
+        // Reap aborted TCP sockets right after `iface.poll` emits their RSTs
         // so ZERO 16 KiB `smoltcp` socket buffers ever leak (critical for iOS 15 MiB Jetsam!).
         reap_aborted_tcp_handles(&mut sockets, &mut reaping_tcp_handles);
+        reap_draining_tcp_tasks(&mut draining_tcp_tasks);
+
+        // Update 1s bps counter ONLY when armed and due; disarm cleanly after emitting one trailing `0`.
+        let now_inst = Instant::now();
+        if let Some(due) = bps_deadline {
+            if now_inst >= due {
+                let cur_tx = deps.stats.tx_bytes.load(Ordering::Relaxed);
+                let cur_rx = deps.stats.rx_bytes.load(Ordering::Relaxed);
+                let tx_delta = cur_tx.saturating_sub(prev_tx);
+                let rx_delta = cur_rx.saturating_sub(prev_rx);
+                deps.stats.tx_bps.store(tx_delta, Ordering::Relaxed);
+                deps.stats.rx_bps.store(rx_delta, Ordering::Relaxed);
+                prev_tx = cur_tx;
+                prev_rx = cur_rx;
+                last_nonzero_bps = tx_delta > 0 || rx_delta > 0;
+                bps_deadline = if last_nonzero_bps {
+                    Some(now_inst + Duration::from_secs(1))
+                } else {
+                    None
+                };
+            }
+        } else {
+            let cur_tx_now = deps.stats.tx_bytes.load(Ordering::Relaxed);
+            let cur_rx_now = deps.stats.rx_bytes.load(Ordering::Relaxed);
+            if last_nonzero_bps || cur_tx_now != prev_tx || cur_rx_now != prev_rx {
+                bps_deadline = Some(now_inst + Duration::from_secs(1));
+            }
+        }
 
         deps.stats
             .active_tcp_flows
@@ -881,22 +1098,51 @@ async fn run_core_loop(
             .active_udp_flows
             .store(udp_flows.len(), Ordering::Relaxed);
 
-        // P0-6: True event-driven wakeup!
-        // When `poll_delay` is `None`, NO sleep timer is armed -> 0 wakeups/sec when idle.
-        // `bps_tick` is also gated on active flows or non-zero trailing bps.
-        let mut poll_wait = compute_smoltcp_poll_delay(&mut iface, now_smol(base), &sockets);
-        if !reaping_tcp_handles.is_empty() {
-            poll_wait = Some(poll_wait.map_or(ABORTED_TCP_REAP_GRACE, |d| {
-                d.min(ABORTED_TCP_REAP_GRACE)
-            }));
+        // Unified event-driven deadline selector (Phase 3.5):
+        // min(smoltcp_delay, pending_connect, drop_linger, aborted_reap, armed_bps_tick)
+        // When idle with no pending deadlines -> `None` -> ZERO timer wakeups/sec!
+        let smoltcp_delay = compute_smoltcp_poll_delay(&mut iface, now_smol(base), &sockets);
+        let mut pending_connect_delay: Option<Duration> = None;
+        let mut drop_linger_delay: Option<Duration> = None;
+        for (&handle, flow) in &tcp_flows {
+            let sock = sockets.get::<tcp::Socket>(handle);
+            if sock.state() == tcp::State::Listen {
+                let rem = (flow.created_at + PENDING_LISTEN_TIMEOUT)
+                    .saturating_duration_since(now_inst);
+                pending_connect_delay = Some(pending_connect_delay.map_or(rem, |d| d.min(rem)));
+            }
+            if flow.relay_closed && flow.to_relay.is_none() && sock.send_queue() == 0 {
+                if let Some(closed_at) = flow.relay_closed_at {
+                    let rem = (closed_at + TCP_CLOSE_LINGER).saturating_duration_since(now_inst);
+                    drop_linger_delay = Some(drop_linger_delay.map_or(rem, |d| d.min(rem)));
+                }
+            }
         }
-        let cur_tx_now = deps.stats.tx_bytes.load(Ordering::Relaxed);
-        let cur_rx_now = deps.stats.rx_bytes.load(Ordering::Relaxed);
-        let need_bps_tick = !tcp_flows.is_empty()
-            || !udp_flows.is_empty()
-            || last_nonzero_bps
-            || cur_tx_now != prev_tx
-            || cur_rx_now != prev_rx;
+        let aborted_reap_delay = reaping_tcp_handles
+            .iter()
+            .map(|&(_, aborted_at)| {
+                (aborted_at + ABORTED_TCP_REAP_GRACE).saturating_duration_since(now_inst)
+            })
+            .min();
+        let draining_task_delay = draining_tcp_tasks
+            .iter()
+            .map(|(_, started_at)| {
+                (*started_at + TCP_GRACEFUL_DRAIN_TIMEOUT).saturating_duration_since(now_inst)
+            })
+            .min();
+        let bps_delay = bps_deadline.map(|due| due.saturating_duration_since(now_inst));
+
+        let poll_wait = [
+            smoltcp_delay,
+            pending_connect_delay,
+            drop_linger_delay,
+            aborted_reap_delay,
+            draining_task_delay,
+            bps_delay,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         tokio::select! {
             maybe_pkt = ingress_rx.recv() => {
@@ -908,13 +1154,21 @@ async fn run_core_loop(
                             &deps,
                             &egress_tx,
                             &wake,
+                            &loop_cancel,
                             &buf_pool,
                             &global_byte_sem,
+                            &dns_sem,
+                            &udp_sem,
+                            &udp_done_tx,
+                            &mut udp_done_rx,
+                            &mut next_udp_gen,
                             &mut iface,
                             &mut device,
                             &mut sockets,
                             &mut tcp_flows,
                             &mut tcp_tuples,
+                            &mut reaping_tcp_handles,
+                            &mut draining_tcp_tasks,
                             &mut udp_flows,
                             max_tcp,
                             max_udp,
@@ -927,25 +1181,13 @@ async fn run_core_loop(
                 }
             }
             _ = wake.notified() => {}
-            _ = bps_tick.tick(), if need_bps_tick => {
-                let cur_tx = deps.stats.tx_bytes.load(Ordering::Relaxed);
-                let cur_rx = deps.stats.rx_bytes.load(Ordering::Relaxed);
-                let tx_delta = cur_tx.saturating_sub(prev_tx);
-                let rx_delta = cur_rx.saturating_sub(prev_rx);
-                deps.stats.tx_bps.store(tx_delta, Ordering::Relaxed);
-                deps.stats.rx_bps.store(rx_delta, Ordering::Relaxed);
-                prev_tx = cur_tx;
-                prev_rx = cur_rx;
-                last_nonzero_bps = tx_delta > 0 || rx_delta > 0;
-
-                // P0-4 / P0-6: Reap idle or closed UDP flows cleanly
-                udp_flows.retain(|_, f| {
-                    let alive = !f.tx.is_closed() && f.last_active.elapsed() < UDP_IDLE_TIMEOUT;
-                    if !alive {
-                        f.task.abort();
+            done = udp_done_rx.recv() => {
+                if let Some((tuple, exited_gen, _permit)) = done {
+                    if udp_flows.get(&tuple).is_some_and(|f| f.generation == exited_gen) {
+                        udp_flows.remove(&tuple);
                     }
-                    alive
-                });
+                    drain_completed_udp_flows(&mut udp_done_rx, &mut udp_flows);
+                }
             }
             _ = async {
                 match poll_wait {
@@ -957,6 +1199,7 @@ async fn run_core_loop(
     }
 
     // Cleanup on stop
+    loop_cancel.cancel();
     for (handle, flow) in tcp_flows.drain() {
         flow.task.abort();
         flow.write_waker.wake();
@@ -965,11 +1208,15 @@ async fn run_core_loop(
         }
         sockets.remove(handle);
     }
+    for (task, _) in draining_tcp_tasks.drain(..) {
+        task.abort();
+    }
     for (handle, _) in reaping_tcp_handles.drain(..) {
         sockets.remove(handle);
     }
     deps.stats.active_tcp_sockets.store(0, Ordering::Relaxed);
     for (_, u) in udp_flows.drain() {
+        u.cancel.cancel();
         u.task.abort();
     }
     deps.stats.active_tcp_flows.store(0, Ordering::Relaxed);
@@ -978,6 +1225,20 @@ async fn run_core_loop(
     deps.stats.rx_bps.store(0, Ordering::Relaxed);
     deps.stats.connected.store(false, Ordering::SeqCst);
     deps.stats.set_phase("stopped");
+}
+
+fn drain_completed_udp_flows(
+    udp_done_rx: &mut mpsc::UnboundedReceiver<(FlowTuple, u64, OwnedSemaphorePermit)>,
+    udp_flows: &mut HashMap<FlowTuple, ActiveUdpFlow>,
+) {
+    while let Ok((tuple, exited_gen, _permit)) = udp_done_rx.try_recv() {
+        if udp_flows
+            .get(&tuple)
+            .is_some_and(|f| f.generation == exited_gen)
+        {
+            udp_flows.remove(&tuple);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1038,13 +1299,21 @@ fn dispatch_inbound_packet(
     deps: &TunLoopDeps,
     egress_tx: &mpsc::Sender<Vec<u8>>,
     wake: &Arc<Notify>,
+    loop_cancel: &CancelToken,
     buf_pool: &Arc<BufferPool>,
     global_byte_sem: &Arc<Semaphore>,
+    dns_sem: &Arc<Semaphore>,
+    udp_sem: &Arc<Semaphore>,
+    udp_done_tx: &mpsc::UnboundedSender<(FlowTuple, u64, OwnedSemaphorePermit)>,
+    udp_done_rx: &mut mpsc::UnboundedReceiver<(FlowTuple, u64, OwnedSemaphorePermit)>,
+    next_udp_gen: &mut u64,
     iface: &mut Interface,
     device: &mut TunSmolDevice,
     sockets: &mut SocketSet<'static>,
     tcp_flows: &mut HashMap<SocketHandle, ActiveTcpFlow>,
     tcp_tuples: &mut HashMap<FlowTuple, SocketHandle>,
+    reaping_tcp_handles: &mut Vec<(SocketHandle, Instant)>,
+    draining_tcp_tasks: &mut Vec<(tokio::task::JoinHandle<()>, Instant)>,
     udp_flows: &mut HashMap<FlowTuple, ActiveUdpFlow>,
     max_tcp: usize,
     max_udp: usize,
@@ -1064,39 +1333,49 @@ fn dispatch_inbound_packet(
         return;
     }
 
-    // ── STEP 2: Split-DNS + Fake-IP interception (UDP :53 or virtual DNS IP) ──
+    // ── STEP 2: Split-DNS + Fake-IP interception (UDP :53 or virtual DNS IP), bounded by Semaphore(32) ──
     if hdr.proto == 17 && pkt.len() >= hdr.l4_offset + 8 {
         let src_port = u16::from_be_bytes([pkt[hdr.l4_offset], pkt[hdr.l4_offset + 1]]);
         let dst_port = u16::from_be_bytes([pkt[hdr.l4_offset + 2], pkt[hdr.l4_offset + 3]]);
         if dst_port == 53 || is_virtual_dns_ip(hdr.dst_ip) {
+            let Ok(dns_permit) = Arc::clone(dns_sem).try_acquire_owned() else {
+                tracing::debug!("dropping DNS query: max concurrent DNS cap (32) reached");
+                buf_pool.release(pkt);
+                return;
+            };
             let dns_payload = pkt[hdr.l4_offset + 8..].to_vec();
             buf_pool.release(pkt);
             let dns = Arc::clone(&deps.dns);
             let eg = egress_tx.clone();
+            let dns_cancel = loop_cancel.clone();
             let src_ip = hdr.src_ip;
             let dst_ip = hdr.dst_ip;
             tokio::spawn(async move {
-                let resp = dns.handle_query(&dns_payload).await;
-                if let Some(reply_pkt) =
-                    build_udp_ip_packet(dst_ip, dst_port, src_ip, src_port, &resp)
-                {
-                    let _ = eg.send(reply_pkt).await;
+                let _dns_permit = dns_permit;
+                tokio::select! {
+                    biased;
+                    _ = dns_cancel.cancelled() => {}
+                    resp = dns.handle_query(&dns_payload) => {
+                        if let Some(reply_pkt) =
+                            build_udp_ip_packet(dst_ip, dst_port, src_ip, src_port, &resp)
+                        {
+                            let _ = eg.send(reply_pkt).await;
+                        }
+                    }
                 }
             });
             return;
         }
     }
 
-    // ── STEP 3: Explicit IPv6 Policy Guard (prevent silent IPv6 leaks!) ──
-    let cfg = deps.runtime_cfg.read().clone();
-    if hdr.version == 6 {
-        let active_v6 = deps
-            .policy_groups
-            .active_supports_ipv6(&cfg.active_group, cfg.active_outbound.as_deref());
-        if cfg.ipv6_policy == Ipv6Policy::BlockOnV4Only && !active_v6 {
-            buf_pool.release(pkt);
-            return;
-        }
+    // ── STEP 3: Explicit IPv6 Policy Guard via zero-alloc RoutingSnapshot (prevent silent IPv6 leaks!) ──
+    let snap = Arc::clone(&*deps.runtime_cfg.read());
+    if hdr.version == 6
+        && snap.ipv6_policy == Ipv6Policy::BlockOnV4Only
+        && !snap.outbound_supports_ipv6
+    {
+        buf_pool.release(pkt);
+        return;
     }
 
     // ── STEP 4: Internet TCP/UDP -> smoltcp userspace NAT / MHVF1 / L3 fast-path ──
@@ -1122,8 +1401,8 @@ fn dispatch_inbound_packet(
             // Native L3 fast-path for non-Fake-IP TCP when MeshExit does not prefer MHVF1 flow mode (P0-7 O(1))
             let is_fake = matches!(hdr.dst_ip, IpAddr::V4(v4) if is_fake_ip_v4(v4));
             if !is_fake && !tcp_tuples.contains_key(&tuple) {
-                if let RuleAction::Target(ref target_name) =
-                    cfg.rules.evaluate(None, Some(hdr.dst_ip))
+                if let RuleActionRef::Target(target_name) =
+                    snap.rules.evaluate_ref(None, Some(hdr.dst_ip))
                 {
                     if let Ok(ResolvedRoute::MeshExit {
                         outbound,
@@ -1144,7 +1423,16 @@ fn dispatch_inbound_packet(
 
             if is_syn && !tcp_tuples.contains_key(&tuple) {
                 if tcp_flows.len() >= max_tcp {
-                    pump_tcp_flows(sockets, tcp_flows, tcp_tuples, buf_pool, global_byte_sem);
+                    pump_tcp_flows(
+                        sockets,
+                        tcp_flows,
+                        tcp_tuples,
+                        reaping_tcp_handles,
+                        draining_tcp_tasks,
+                        buf_pool,
+                        global_byte_sem,
+                        wake,
+                    );
                     if tcp_flows.len() >= max_tcp {
                         tracing::debug!(max_tcp, "dropping TCP SYN: flow table at MemoryProfile cap");
                         buf_pool.release(pkt);
@@ -1186,6 +1474,7 @@ fn dispatch_inbound_packet(
                 let (from_relay_tx, from_relay_rx) = mpsc::channel(tcp_chan_cap);
                 let write_waker = Arc::new(AtomicWaker::new());
                 let write_shutdown = Arc::new(AtomicBool::new(false));
+                let abort_on_close = Arc::new(AtomicBool::new(false));
                 let init_gen = deps.route_generation.load(Ordering::Acquire);
                 let flow_route_gen = Arc::new(AtomicU64::new(init_gen));
                 let flow_class = Arc::new(AtomicU8::new(FLOW_CLASS_PENDING));
@@ -1197,6 +1486,7 @@ fn dispatch_inbound_packet(
                     write_waker: Arc::clone(&write_waker),
                     write_shutdown: Arc::clone(&write_shutdown),
                     global_byte_sem: Arc::clone(global_byte_sem),
+                    pending_global_permit: None,
                     buf_pool: Arc::clone(buf_pool),
                     rx_buf: VecDeque::new(),
                 };
@@ -1207,8 +1497,13 @@ fn dispatch_inbound_packet(
                 let route_generation = Arc::clone(&deps.route_generation);
                 let flow_route_gen_task = Arc::clone(&flow_route_gen);
                 let flow_class_task = Arc::clone(&flow_class);
+                let abort_on_close_task = Arc::clone(&abort_on_close);
                 let wake_task = Arc::clone(wake);
+                let wake_on_drop = Arc::clone(wake);
                 let task = tokio::spawn(async move {
+                    // P1-13: Wake `run_core_loop` AFTER `handle_tcp_flow` and its
+                    // `TunTcpStream` channel sender have dropped!
+                    let _wake_guard = WakeOnDrop(wake_on_drop);
                     handle_tcp_flow(
                         stream,
                         hdr.dst_ip,
@@ -1221,6 +1516,7 @@ fn dispatch_inbound_packet(
                         route_generation,
                         flow_route_gen_task,
                         flow_class_task,
+                        abort_on_close_task,
                         wake_task,
                     )
                     .await;
@@ -1234,8 +1530,10 @@ fn dispatch_inbound_packet(
                         from_relay: from_relay_rx,
                         write_waker,
                         write_shutdown,
+                        abort_on_close,
                         pending_tx: None,
                         pending_tx_off: 0,
+                        created_at: Instant::now(),
                         relay_closed: false,
                         relay_closed_at: None,
                         route_gen: flow_route_gen,
@@ -1280,26 +1578,32 @@ fn dispatch_inbound_packet(
             // P0-4: Look up existing UDP flow BEFORE calling `fake_ip.pin_guard()` so repeated
             // datagrams on an existing flow NEVER push duplicate `lru` entries!
             // Also verify `route_gen` on proxy-bound flows so a hot-switch NEVER reuses a stale tuple!
+            drain_completed_udp_flows(udp_done_rx, udp_flows);
             let cur_route_gen = deps.route_generation.load(Ordering::Acquire);
-            if let Some(existing) = udp_flows.get_mut(&tuple) {
+            if let Some(existing) = udp_flows.get(&tuple) {
                 let gen_ok = !existing.is_proxy_bound || existing.route_gen == cur_route_gen;
-                if gen_ok && !existing.tx.is_closed() && existing.last_active.elapsed() < UDP_IDLE_TIMEOUT {
-                    existing.last_active = Instant::now();
+                if gen_ok && !existing.tx.is_closed() {
                     let target = existing.target.clone();
                     let _ = existing.tx.try_send((payload, target));
                     buf_pool.release(pkt);
                     return;
-                } else {
-                    if let Some(dead) = udp_flows.remove(&tuple) {
-                        dead.task.abort();
-                    }
+                } else if let Some(dead) = udp_flows.remove(&tuple) {
+                    dead.cancel.cancel();
                 }
             }
+
+            // Acquire bounded UDP flow permit BEFORE pinning Fake-IP or spawning a worker!
+            let Ok(udp_permit) = Arc::clone(udp_sem).try_acquire_owned() else {
+                tracing::debug!(max_udp, "dropping UDP flow: at MemoryProfile cap");
+                buf_pool.release(pkt);
+                return;
+            };
 
             let (domain_opt, pin_guard) = match hdr.dst_ip {
                 IpAddr::V4(v4) if is_fake_ip_v4(v4) => match deps.fake_ip.pin_guard(v4) {
                     Some((d, g)) => (Some(d), Some(g)),
                     None => {
+                        drop(udp_permit);
                         buf_pool.release(pkt);
                         return;
                     }
@@ -1312,21 +1616,6 @@ fn dispatch_inbound_packet(
                 None => TargetAddr::Socket(SocketAddr::new(hdr.dst_ip, dst_port)),
             };
 
-            if udp_flows.len() >= max_udp {
-                udp_flows.retain(|_, f| {
-                    let alive = !f.tx.is_closed() && f.last_active.elapsed() < UDP_IDLE_TIMEOUT;
-                    if !alive {
-                        f.task.abort();
-                    }
-                    alive
-                });
-                if udp_flows.len() >= max_udp {
-                    tracing::debug!(max_udp, "dropping UDP flow: at MemoryProfile cap");
-                    buf_pool.release(pkt);
-                    return;
-                }
-            }
-
             let real_ip = if pin_guard.is_some() {
                 None
             } else {
@@ -1336,17 +1625,18 @@ fn dispatch_inbound_packet(
             // flows so a concurrent group switch cannot stamp generation B onto group A's rule decision.
             let (udp_route_gen, plan) = loop {
                 let gen_before = deps.route_generation.load(Ordering::SeqCst);
-                let udp_rules = Arc::clone(&deps.runtime_cfg.read().rules);
-                let action = udp_rules.evaluate(domain_opt.as_deref(), real_ip);
+                let udp_snap = Arc::clone(&*deps.runtime_cfg.read());
+                let action = udp_snap.rules.evaluate_ref(domain_opt.as_deref(), real_ip);
                 let plan_res = match action {
-                    RuleAction::Reject => {
+                    RuleActionRef::Reject => {
+                        drop(udp_permit);
                         buf_pool.release(pkt);
                         return;
                     }
-                    RuleAction::Direct => {
+                    RuleActionRef::Direct => {
                         Ok(ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()))
                     }
-                    RuleAction::Target(ref t) => {
+                    RuleActionRef::Target(t) => {
                         deps.policy_groups
                             .resolve_dial_plan(t, true, hdr.dst_ip.is_ipv6())
                     }
@@ -1356,6 +1646,7 @@ fn dispatch_inbound_packet(
                 }
                 match plan_res {
                     Ok(ResolvedDialPlan::Reject) => {
+                        drop(udp_permit);
                         buf_pool.release(pkt);
                         return;
                     }
@@ -1368,6 +1659,7 @@ fn dispatch_inbound_packet(
                         && outbound.capabilities().native_l3 =>
                     {
                         let _ = outbound.forward_l3_packet_resolved(&pkt, exit_id);
+                        drop(udp_permit);
                         buf_pool.release(pkt);
                         return;
                     }
@@ -1377,6 +1669,7 @@ fn dispatch_inbound_packet(
                     }
                     Err(e) => {
                         deps.stats.set_error(Some(e.to_string()));
+                        drop(udp_permit);
                         buf_pool.release(pkt);
                         return;
                     }
@@ -1384,66 +1677,121 @@ fn dispatch_inbound_packet(
             };
 
             let is_proxy_bound = !matches!(plan, ResolvedDialPlan::Direct(_));
+            *next_udp_gen = next_udp_gen.wrapping_add(1).max(1);
+            let flow_gen = *next_udp_gen;
+            let flow_cancel = CancelToken::new();
+            let flow_guard = TunUdpFlowGuard {
+                tuple: Some(tuple),
+                generation: flow_gen,
+                permit: Some(udp_permit),
+                done_tx: udp_done_tx.clone(),
+            };
             let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(16);
             let _ = tx.try_send((payload, target.clone()));
             let eg = egress_tx.clone();
             let stats = Arc::clone(&deps.stats);
             let policy_groups = Arc::clone(&deps.policy_groups);
             let initial_target = target.clone();
-            let task = tokio::spawn(async move {
+            let cancel_task = flow_cancel.clone();
+            let udp_task = tokio::spawn(async move {
+                let _guard = flow_guard;
                 // Hold FakeIpPinGuard for entire UDP flow lifetime!
                 let _pin = pin_guard;
-                let sock: Box<dyn OutboundUdpSocket> =
-                    match policy_groups.dial_udp_plan(&plan, &initial_target).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            stats.set_error(Some(e.to_string()));
-                            return;
-                        }
-                    };
-                let mut rbuf = vec![0u8; 4096];
-                loop {
-                    tokio::select! {
-                        maybe_msg = rx.recv() => {
-                            let Some((data, dst)) = maybe_msg else { break };
-                            if sock.send_to(&data, &dst).await.is_err() {
-                                break;
+                // P1-6 + P1-7: Race `cancel_task` against the ENTIRE dial + relay lifecycle
+                // and bound outbound dial & send operations so cancellation ALWAYS releases
+                // permits, sockets, and Fake-IP pins promptly!
+                tokio::select! {
+                    biased;
+                    _ = cancel_task.cancelled() => {}
+                    _ = async {
+                        let sock: Box<dyn OutboundUdpSocket> = match tokio::time::timeout(
+                            UDP_DIAL_TIMEOUT,
+                            policy_groups.dial_udp_plan(&plan, &initial_target),
+                        )
+                        .await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => {
+                                stats.set_error(Some(e.to_string()));
+                                return;
                             }
-                        }
-                        res = sock.recv_from(&mut rbuf) => {
-                            match res {
-                                Ok((n, _src)) => {
-                                    if let Some(reply) = build_udp_ip_packet(
-                                        tuple.dst_ip,
-                                        tuple.dst_port,
-                                        tuple.src_ip,
-                                        tuple.src_port,
-                                        &rbuf[..n],
+                            Err(_) => {
+                                stats.set_error(Some("UDP outbound dial timed out".into()));
+                                return;
+                            }
+                        };
+                        let mut rbuf = vec![0u8; 4096];
+                        let (mut idle_state, deadline) = AmortizedIdleState::new(UDP_IDLE_TIMEOUT);
+                        let idle_sleep = tokio::time::sleep_until(deadline);
+                        tokio::pin!(idle_sleep);
+                        loop {
+                            tokio::select! {
+                                maybe_msg = rx.recv() => {
+                                    let Some((data, dst)) = maybe_msg else { break };
+                                    idle_state.record_activity(idle_sleep.as_mut());
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            UDP_SEND_TIMEOUT,
+                                            sock.send_to(&data, &dst),
+                                        )
+                                        .await,
+                                        Ok(Ok(_))
                                     ) {
-                                        if eg.send(reply).await.is_err() {
-                                            break;
-                                        }
+                                        break;
                                     }
                                 }
-                                Err(_) => break,
+                                res = sock.recv_from(&mut rbuf) => {
+                                    match res {
+                                        Ok((n, _src)) => {
+                                            idle_state.record_activity(idle_sleep.as_mut());
+                                            if let Some(reply) = build_udp_ip_packet(
+                                                tuple.dst_ip,
+                                                tuple.dst_port,
+                                                tuple.src_ip,
+                                                tuple.src_port,
+                                                &rbuf[..n],
+                                            ) {
+                                                if !matches!(
+                                                    tokio::time::timeout(
+                                                        UDP_SEND_TIMEOUT,
+                                                        eg.send(reply),
+                                                    )
+                                                    .await,
+                                                    Ok(Ok(()))
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                _ = &mut idle_sleep => {
+                                    if idle_state.check_expired(idle_sleep.as_mut()) {
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        _ = tokio::time::sleep(UDP_IDLE_TIMEOUT) => break,
-                    }
+                    } => {}
                 }
             });
 
-            udp_flows.insert(
+            if let Some(prev) = udp_flows.insert(
                 tuple,
                 ActiveUdpFlow {
+                    generation: flow_gen,
                     target,
                     tx,
-                    last_active: Instant::now(),
+                    cancel: flow_cancel,
+                    task: udp_task,
                     is_proxy_bound,
                     route_gen: udp_route_gen,
-                    task,
                 },
-            );
+            ) {
+                prev.cancel.cancel();
+                prev.task.abort();
+            }
         }
 
         _ => {
@@ -1452,21 +1800,37 @@ fn dispatch_inbound_packet(
     }
 }
 
-/// Pump smoltcp sockets <-> relay tasks with strict P0-3 backpressure:
+/// Pump smoltcp sockets <-> relay tasks with strict P0-3 backpressure and P0.4 targeted wakeups:
 /// - NEVER calls `sock.recv_slice()` before `to_relay.try_reserve()` AND byte-permit check.
-/// - ALWAYS wakes `flow.write_waker` whenever `from_relay` drains or global byte permits are released.
+/// - Wakes `flow.write_waker` per-flow when `from_relay` drains; global byte-budget releases
+///   directly wake FIFO waiters registered on `global_byte_sem` (ZERO O(N) broadcast!).
+/// - Always aborts relay tasks on eviction; uses `sock.abort()` + 50ms RST reap on dial failure
+///   or route invalidation while preserving graceful FIN on normal EOF.
+#[allow(clippy::too_many_arguments)]
 fn pump_tcp_flows(
     sockets: &mut SocketSet<'static>,
     tcp_flows: &mut HashMap<SocketHandle, ActiveTcpFlow>,
     tcp_tuples: &mut HashMap<FlowTuple, SocketHandle>,
+    reaping_tcp_handles: &mut Vec<(SocketHandle, Instant)>,
+    draining_tcp_tasks: &mut Vec<(tokio::task::JoinHandle<()>, Instant)>,
     buf_pool: &Arc<BufferPool>,
     global_byte_sem: &Arc<Semaphore>,
+    wake: &Arc<Notify>,
 ) {
-    let mut to_remove = Vec::new();
-    let mut freed_global_bytes = false;
+    let mut to_remove: Vec<(SocketHandle, bool)> = Vec::new();
+    let mut to_abort = Vec::new();
+    let mut budget_blocked_rx = false;
+    let mut released_global_credits = false;
 
     for (&handle, flow) in tcp_flows.iter_mut() {
         let sock = sockets.get_mut::<tcp::Socket>(handle);
+
+        // P1-13: Honor `abort_on_close` immediately without requiring `from_relay`
+        // `Disconnected` first so dial/reject errors never lose their final wakeup!
+        if flow.abort_on_close.load(Ordering::Acquire) {
+            to_abort.push(handle);
+            continue;
+        }
 
         // Stack -> Relay task (P0-3: reserve channel slot & byte budget BEFORE `sock.recv_slice`!)
         while sock.can_recv() {
@@ -1485,6 +1849,7 @@ fn pump_tcp_flows(
                 Arc::clone(global_byte_sem).try_acquire_many_owned(want as u32)
             else {
                 drop(slot_permit);
+                budget_blocked_rx = true;
                 break;
             };
 
@@ -1517,6 +1882,7 @@ fn pump_tcp_flows(
 
         // Relay task -> Stack
         let mut drained_this_flow = false;
+        let mut abort_now = false;
         while sock.can_send() {
             if let Some(ref chunk) = flow.pending_tx {
                 if flow.pending_tx_off < chunk.data.len() {
@@ -1526,8 +1892,10 @@ fn pump_tcp_flows(
                             if flow.pending_tx_off >= chunk.data.len() {
                                 if let Some(done) = flow.pending_tx.take() {
                                     buf_pool.release(done.data);
-                                    // Dropping `done._byte_permit` releases global byte budget!
-                                    freed_global_bytes = true;
+                                    if done._byte_permit.is_some() {
+                                        released_global_credits = true;
+                                    }
+                                    // Dropping `done._byte_permit` directly wakes FIFO semaphore waiters!
                                 }
                                 flow.pending_tx_off = 0;
                                 drained_this_flow = true;
@@ -1539,7 +1907,9 @@ fn pump_tcp_flows(
                 } else {
                     if let Some(done) = flow.pending_tx.take() {
                         buf_pool.release(done.data);
-                        freed_global_bytes = true;
+                        if done._byte_permit.is_some() {
+                            released_global_credits = true;
+                        }
                     }
                     flow.pending_tx_off = 0;
                     drained_this_flow = true;
@@ -1553,7 +1923,9 @@ fn pump_tcp_flows(
                     drained_this_flow = true;
                 }
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    if !flow.relay_closed {
+                    if flow.abort_on_close.load(Ordering::Acquire) {
+                        abort_now = true;
+                    } else if !flow.relay_closed {
                         flow.relay_closed = true;
                         flow.relay_closed_at = Some(Instant::now());
                         sock.close();
@@ -1572,6 +1944,15 @@ fn pump_tcp_flows(
             }
         }
 
+        if !abort_now && flow.abort_on_close.load(Ordering::Acquire) {
+            abort_now = true;
+        }
+
+        if abort_now {
+            to_abort.push(handle);
+            continue;
+        }
+
         if drained_this_flow {
             flow.write_waker.wake();
         }
@@ -1585,33 +1966,82 @@ fn pump_tcp_flows(
             && sock.send_queue() == 0
             && flow
                 .relay_closed_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(15));
+                .is_some_and(|t| t.elapsed() >= TCP_CLOSE_LINGER);
+        let listen_stuck =
+            state == tcp::State::Listen && flow.created_at.elapsed() >= PENDING_LISTEN_TIMEOUT;
         if state == tcp::State::Closed
             || (both_halves_closed && state == tcp::State::TimeWait && sock.send_queue() == 0)
             || linger_expired
+            || listen_stuck
         {
-            to_remove.push(handle);
+            // P1-12: On graceful teardown (remote half-closed + local final upload queued
+            // into `to_relay` and EOF sent -> TimeWait/Closed), allow the relay task a
+            // bounded drain window (`TCP_GRACEFUL_DRAIN_TIMEOUT`) to flush queued upload
+            // bytes upstream instead of aborting it immediately!
+            let allow_graceful_drain = both_halves_closed && !listen_stuck && !linger_expired;
+            to_remove.push((handle, allow_graceful_drain));
         }
     }
 
-    for h in to_remove {
+    let now = Instant::now();
+    for h in to_abort {
+        let sock = sockets.get_mut::<tcp::Socket>(h);
+        sock.abort();
+        reaping_tcp_handles.push((h, now));
         if let Some(f) = tcp_flows.remove(&h) {
+            f.task.abort();
             f.write_waker.wake();
             if let Some(chunk) = f.pending_tx {
                 buf_pool.release(chunk.data);
-                freed_global_bytes = true;
+                if chunk._byte_permit.is_some() {
+                    released_global_credits = true;
+                }
+            }
+            tcp_tuples.remove(&f.tuple);
+        }
+    }
+
+    for (h, allow_graceful_drain) in to_remove {
+        if let Some(f) = tcp_flows.remove(&h) {
+            if allow_graceful_drain && !f.task.is_finished() {
+                draining_tcp_tasks.push((f.task, now));
+            } else {
+                f.task.abort();
+            }
+            f.write_waker.wake();
+            if let Some(chunk) = f.pending_tx {
+                buf_pool.release(chunk.data);
+                if chunk._byte_permit.is_some() {
+                    released_global_credits = true;
+                }
             }
             tcp_tuples.remove(&f.tuple);
         }
         sockets.remove(h);
     }
 
-    // If global byte budget was freed, wake any other flow that may have been waiting on the semaphore
-    if freed_global_bytes {
-        for flow in tcp_flows.values() {
-            flow.write_waker.wake();
-        }
+    // P1-14: If an earlier flow was skipped due to global byte-budget exhaustion and a
+    // later flow (or cleanup) freed credits in this pass, immediately re-wake the pump!
+    if budget_blocked_rx && released_global_credits {
+        wake.notify_one();
     }
+}
+
+fn reap_draining_tcp_tasks(draining: &mut Vec<(tokio::task::JoinHandle<()>, Instant)>) {
+    if draining.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    draining.retain(|(task, started_at)| {
+        if task.is_finished() {
+            return false;
+        }
+        if now.saturating_duration_since(*started_at) >= TCP_GRACEFUL_DRAIN_TIMEOUT {
+            task.abort();
+            return false;
+        }
+        true
+    });
 }
 
 /// Cancel and reset ONLY stale proxy-bound TCP & UDP flows whose `route_gen != cur_route_gen`,
@@ -1630,10 +2060,11 @@ fn invalidate_stale_proxy_flows(
     udp_flows: &mut HashMap<FlowTuple, ActiveUdpFlow>,
     buf_pool: &Arc<BufferPool>,
 ) {
-    // 1. Abort & evict stale proxy-bound UDP flows (preserve direct UDP flows)
+    // 1. Cancel & evict stale proxy-bound UDP flows (preserve direct UDP flows)
     udp_flows.retain(|_, f| {
         let keep = !f.is_proxy_bound || f.route_gen == cur_route_gen;
         if !keep {
+            f.cancel.cancel();
             f.task.abort();
         }
         keep
@@ -1655,7 +2086,6 @@ fn invalidate_stale_proxy_flows(
         .collect();
 
     let now = Instant::now();
-    let mut freed_bytes = false;
     for h in stale_tcp {
         // Send immediate TCP RST to local app before detaching socket state
         let sock = sockets.get_mut::<tcp::Socket>(h);
@@ -1666,14 +2096,8 @@ fn invalidate_stale_proxy_flows(
             f.write_waker.wake();
             if let Some(chunk) = f.pending_tx {
                 buf_pool.release(chunk.data);
-                freed_bytes = true;
             }
             tcp_tuples.remove(&f.tuple);
-        }
-    }
-    if freed_bytes {
-        for flow in tcp_flows.values() {
-            flow.write_waker.wake();
         }
     }
 }
@@ -1710,12 +2134,13 @@ async fn handle_tcp_flow(
     dst_port: u16,
     fake_domain: Option<String>,
     pin_guard: Option<FakeIpPinGuard>,
-    runtime_cfg: Arc<RwLock<TunRuntimeConfig>>,
+    runtime_cfg: Arc<RwLock<Arc<RoutingSnapshot>>>,
     policy_groups: Arc<PolicyGroupManager>,
     stats: Arc<TunStats>,
     route_generation: Arc<AtomicU64>,
     flow_route_gen: Arc<AtomicU64>,
     flow_class: Arc<AtomicU8>,
+    abort_on_close: Arc<AtomicBool>,
     wake: Arc<Notify>,
 ) {
     // Hold `_pin` until the TCP flow terminates so Fake-IP LRU never evicts this IP!
@@ -1739,25 +2164,33 @@ async fn handle_tcp_flow(
     }
 
     // P1-18: Acquire a consistent `(route_gen, rules, plan)` snapshot AFTER initial
-    // sniffing! Because writers update `policy_groups` and `runtime_cfg.rules` BEFORE
+    // sniffing! Because writers update `policy_groups` and `runtime_cfg` BEFORE
     // incrementing `route_generation` with `SeqCst`, checking `route_generation` before
     // and after evaluation + plan resolution guarantees a pending flow can NEVER stamp
     // group B's generation onto group A's rule decision.
     let real_ip = if _pin.is_some() { None } else { Some(dst_ip) };
     let (my_gen, my_cls, plan) = loop {
         let gen_before = route_generation.load(Ordering::SeqCst);
-        let rules = Arc::clone(&runtime_cfg.read().rules);
-        let action = rules.evaluate(sniffed_domain.as_deref(), real_ip);
+        let snap = Arc::clone(&*runtime_cfg.read());
+        let action = snap.rules.evaluate_ref(sniffed_domain.as_deref(), real_ip);
 
         let (cls, plan) = match action {
-            RuleAction::Reject => return,
-            RuleAction::Direct => (
+            RuleActionRef::Reject => {
+                abort_on_close.store(true, Ordering::Release);
+                wake.notify_one();
+                return;
+            }
+            RuleActionRef::Direct => (
                 FLOW_CLASS_DIRECT,
                 ResolvedDialPlan::Direct(policy_groups.direct_outbound()),
             ),
-            RuleAction::Target(ref group_or_ob) => {
+            RuleActionRef::Target(group_or_ob) => {
                 match policy_groups.resolve_dial_plan(group_or_ob, false, dst_ip.is_ipv6()) {
-                    Ok(ResolvedDialPlan::Reject) => return,
+                    Ok(ResolvedDialPlan::Reject) => {
+                        abort_on_close.store(true, Ordering::Release);
+                        wake.notify_one();
+                        return;
+                    }
                     Ok(ResolvedDialPlan::Direct(ob)) => {
                         (FLOW_CLASS_DIRECT, ResolvedDialPlan::Direct(ob))
                     }
@@ -1767,6 +2200,8 @@ async fn handle_tcp_flow(
                             continue;
                         }
                         stats.set_error(Some(e.to_string()));
+                        abort_on_close.store(true, Ordering::Release);
+                        wake.notify_one();
                         return;
                     }
                 }
@@ -1779,6 +2214,7 @@ async fn handle_tcp_flow(
         flow_route_gen.store(gen_before, Ordering::Release);
         flow_class.store(cls, Ordering::SeqCst);
         if cls == FLOW_CLASS_PROXY && route_generation.load(Ordering::SeqCst) != gen_before {
+            abort_on_close.store(true, Ordering::Release);
             wake.notify_one();
             return;
         }
@@ -1799,22 +2235,29 @@ async fn handle_tcp_flow(
                 "outbound TCP dial failed"
             );
             stats.set_error(Some(e.to_string()));
+            abort_on_close.store(true, Ordering::Release);
+            wake.notify_one();
             return;
         }
     };
 
     if my_cls == FLOW_CLASS_PROXY && route_generation.load(Ordering::SeqCst) != my_gen {
+        abort_on_close.store(true, Ordering::Release);
         wake.notify_one();
         return;
     }
 
     if !first_buf.is_empty() {
         if remote.write_all(&first_buf).await.is_err() {
+            abort_on_close.store(true, Ordering::Release);
+            wake.notify_one();
             return;
         }
     }
 
     let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut remote).await;
+    // Normal EOF: leave `abort_on_close == false` so smoltcp sends graceful FIN!
+    wake.notify_one();
 }
 
 // ─────────────────────── Checksummed IPv4/IPv6 + UDP Packet Builder ───────────────────────
@@ -1998,6 +2441,7 @@ mod tests {
             write_waker: Arc::clone(&write_waker),
             write_shutdown: Arc::new(AtomicBool::new(false)),
             global_byte_sem: Arc::clone(&global_byte_sem),
+            pending_global_permit: None,
             buf_pool: Arc::clone(&buf_pool),
             rx_buf: VecDeque::new(),
         };
@@ -2071,13 +2515,14 @@ mod tests {
             vec![],
             vec![],
         );
-        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
-            ipv6_policy: Ipv6Policy::BlockOnV4Only,
-            active_group: "Proxy".into(),
-            active_outbound: None,
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            "Proxy",
+            None,
             rules,
-            low_power: false,
-        }));
+            false,
+        ))));
         let stats = Arc::new(TunStats::default());
 
         let (eg_tx, mut eg_rx) = mpsc::unbounded_channel::<(Vec<u8>, u8)>();
@@ -2247,19 +2692,40 @@ mod tests {
             vec![],
             vec![],
         );
-        let profile = crate::subscription::parse_and_compile(&format!(
-            "http://127.0.0.1:{proxy_port}#LocalProxy"
-        ))
-        .unwrap();
+        let profile = crate::subscription::CompiledProfile {
+            version: crate::subscription::COMPILED_PROFILE_VERSION,
+            outbounds: vec![crate::subscription::OutboundConfig {
+                name: "LocalProxy".into(),
+                protocol: crate::subscription::OutboundProtocol::Http {
+                    server: "127.0.0.1".into(),
+                    port: proxy_port,
+                    username: None,
+                    password: None,
+                    tls: false,
+                    sni: None,
+                    skip_cert_verify: false,
+                },
+            }],
+            groups: vec![crate::subscription::PolicyGroupConfig {
+                name: "Proxy".into(),
+                kind: crate::subscription::PolicyGroupKind::Select,
+                proxies: vec!["LocalProxy".into()],
+                url: None,
+                interval_secs: 0,
+                tolerance_ms: 0,
+            }],
+            rules: vec![],
+        };
         policy_groups.load_profile(&profile, Some("Proxy"), Some("LocalProxy"));
 
-        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
-            ipv6_policy: Ipv6Policy::BlockOnV4Only,
-            active_group: "Proxy".into(),
-            active_outbound: Some("LocalProxy".into()),
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            "Proxy",
+            Some("LocalProxy".into()),
             rules,
-            low_power: false,
-        }));
+            false,
+        ))));
         let stats = Arc::new(TunStats::default());
         let (eg_tx, mut eg_rx) = mpsc::unbounded_channel::<(Vec<u8>, u8)>();
         let write_cb: PacketWriteCallback = Arc::new(move |pkt, ver| {
@@ -2442,13 +2908,14 @@ mod tests {
             vec![],
         );
 
-        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
-            ipv6_policy: Ipv6Policy::BlockOnV4Only,
-            active_group: MESHHARBOR_EXIT_GROUP.into(),
-            active_outbound: None,
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            MESHHARBOR_EXIT_GROUP,
+            None,
             rules,
-            low_power: false,
-        }));
+            false,
+        ))));
         let stats = Arc::new(TunStats::default());
         let (eg_tx, mut eg_rx) = mpsc::unbounded_channel::<(Vec<u8>, u8)>();
         let write_cb: PacketWriteCallback = Arc::new(move |pkt, ver| {
@@ -2623,19 +3090,40 @@ mod tests {
             vec![],
             vec![],
         );
-        let profile = crate::subscription::parse_and_compile(&format!(
-            "http://127.0.0.1:{proxy_port}#LocalProxy"
-        ))
-        .unwrap();
+        let profile = crate::subscription::CompiledProfile {
+            version: crate::subscription::COMPILED_PROFILE_VERSION,
+            outbounds: vec![crate::subscription::OutboundConfig {
+                name: "LocalProxy".into(),
+                protocol: crate::subscription::OutboundProtocol::Http {
+                    server: "127.0.0.1".into(),
+                    port: proxy_port,
+                    username: None,
+                    password: None,
+                    tls: false,
+                    sni: None,
+                    skip_cert_verify: false,
+                },
+            }],
+            groups: vec![crate::subscription::PolicyGroupConfig {
+                name: "Proxy".into(),
+                kind: crate::subscription::PolicyGroupKind::Select,
+                proxies: vec!["LocalProxy".into()],
+                url: None,
+                interval_secs: 0,
+                tolerance_ms: 0,
+            }],
+            rules: vec![],
+        };
         policy_groups.load_profile(&profile, Some("Proxy"), Some("LocalProxy"));
 
-        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
-            ipv6_policy: Ipv6Policy::BlockOnV4Only,
-            active_group: "Proxy".into(),
-            active_outbound: Some("LocalProxy".into()),
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            "Proxy",
+            Some("LocalProxy".into()),
             rules,
-            low_power: false,
-        }));
+            false,
+        ))));
         let route_generation = Arc::new(AtomicU64::new(1));
         let stats = Arc::new(TunStats::default());
         let (eg_tx, mut eg_rx) = mpsc::unbounded_channel::<(Vec<u8>, u8)>();
@@ -2872,13 +3360,14 @@ mod tests {
             &[],
             &[],
         ));
-        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
-            ipv6_policy: Ipv6Policy::AllowDirect,
-            active_group: "REJECT".to_string(),
-            active_outbound: None,
-            rules: rules_a,
-            low_power: false,
-        }));
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::AllowDirect,
+            false,
+            "REJECT",
+            None,
+            rules_a,
+            false,
+        ))));
         let route_generation = Arc::new(AtomicU64::new(1));
         let flow_route_gen = Arc::new(AtomicU64::new(1));
         let flow_class = Arc::new(AtomicU8::new(FLOW_CLASS_PENDING));
@@ -2895,6 +3384,7 @@ mod tests {
             write_waker: Arc::new(AtomicWaker::new()),
             write_shutdown: Arc::new(AtomicBool::new(false)),
             global_byte_sem: Arc::clone(&global_byte_sem),
+            pending_global_permit: None,
             buf_pool: Arc::clone(&buf_pool),
             rx_buf: VecDeque::new(),
         };
@@ -2911,20 +3401,27 @@ mod tests {
             Arc::clone(&route_generation),
             Arc::clone(&flow_route_gen),
             Arc::clone(&flow_class),
+            Arc::new(AtomicBool::new(false)),
             Arc::clone(&wake),
         ));
 
         // While `handle_tcp_flow` is parked awaiting initial sniffing bytes, switch to Group B (`DIRECT`)!
         tokio::time::sleep(Duration::from_millis(20)).await;
         {
-            let mut rcfg = runtime_cfg.write();
-            rcfg.active_group = "DIRECT".to_string();
-            rcfg.rules = Arc::new(RuleEngine::build(
+            let next_rules = Arc::new(crate::rules::RuleEngine::build(
                 RouteMode::Direct,
                 "DIRECT".to_string(),
                 false,
                 &[],
                 &[],
+            ));
+            *runtime_cfg.write() = Arc::new(RoutingSnapshot::for_tun(
+                Ipv6Policy::AllowDirect,
+                false,
+                "DIRECT",
+                None,
+                next_rules,
+                false,
             ));
         }
         route_generation.fetch_add(1, Ordering::SeqCst);
@@ -2952,5 +3449,120 @@ mod tests {
         drop(to_relay_tx);
         drop(from_relay_rx);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_abort_honored_immediately_and_byte_permit_released_before_wake() {
+        // P1-14 part 1: `TunTcpStream::poll_read` MUST release its owned global byte permit
+        // BEFORE notifying `wake`, so a concurrently woken pump immediately sees freed credits!
+        let buf_pool = BufferPool::new(8, 256);
+        let global_byte_sem = Arc::new(Semaphore::new(64));
+        let wake = Arc::new(Notify::new());
+        let (to_relay_tx, to_relay_rx) = mpsc::channel(4);
+        let (from_relay_tx, _from_relay_rx) = mpsc::channel(4);
+
+        let full_permit = Arc::clone(&global_byte_sem)
+            .try_acquire_many_owned(64)
+            .unwrap();
+        assert_eq!(global_byte_sem.available_permits(), 0);
+        to_relay_tx
+            .send(QueuedTcpChunk {
+                data: buf_pool.acquire_from_slice(&[0xAB; 64]),
+                _byte_permit: Some(full_permit),
+            })
+            .await
+            .unwrap();
+
+        let mut stream = TunTcpStream {
+            rx: to_relay_rx,
+            tx: from_relay_tx,
+            wake: Arc::clone(&wake),
+            write_waker: Arc::new(AtomicWaker::new()),
+            write_shutdown: Arc::new(AtomicBool::new(false)),
+            global_byte_sem: Arc::clone(&global_byte_sem),
+            pending_global_permit: None,
+            buf_pool: Arc::clone(&buf_pool),
+            rx_buf: VecDeque::new(),
+        };
+
+        let sem_check = Arc::clone(&global_byte_sem);
+        let wake_check = Arc::clone(&wake);
+        let notified = wake_check.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let mut out = [0u8; 64];
+        let n = stream.read(&mut out).await.unwrap();
+        assert_eq!(n, 64);
+        // The wakeup is already pending, AND the 64-byte permit MUST already be released!
+        notified.await;
+        assert_eq!(
+            sem_check.available_permits(),
+            64,
+            "global_byte_sem permit must already be returned when wake.notified() fires"
+        );
+
+        // P1-13: `pump_tcp_flows` MUST honor `abort_on_close` immediately even while the
+        // `from_relay` sender is STILL alive (not yet Disconnected)!
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        sock.listen(IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(Ipv4Address::new(198, 18, 0, 10))),
+            port: 443,
+        })
+        .unwrap();
+        let handle = sockets.add(sock);
+        let tuple = FlowTuple {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            src_port: 55000,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10)),
+            dst_port: 443,
+        };
+        let (tr_tx, _tr_rx) = mpsc::channel(4);
+        let (_kept_alive_fr_tx, fr_rx) = mpsc::channel(4);
+        let abort_flag = Arc::new(AtomicBool::new(true));
+        let mut tcp_flows = HashMap::new();
+        let mut tcp_tuples = HashMap::new();
+        let mut reaping = Vec::new();
+        let mut draining = Vec::new();
+        tcp_tuples.insert(tuple, handle);
+        tcp_flows.insert(
+            handle,
+            ActiveTcpFlow {
+                tuple,
+                to_relay: Some(tr_tx),
+                from_relay: fr_rx,
+                write_waker: Arc::new(AtomicWaker::new()),
+                write_shutdown: Arc::new(AtomicBool::new(false)),
+                abort_on_close: abort_flag,
+                pending_tx: None,
+                pending_tx_off: 0,
+                created_at: Instant::now(),
+                relay_closed: false,
+                relay_closed_at: None,
+                route_gen: Arc::new(AtomicU64::new(1)),
+                flow_class: Arc::new(AtomicU8::new(FLOW_CLASS_PROXY)),
+                task: tokio::spawn(async {}),
+            },
+        );
+
+        pump_tcp_flows(
+            &mut sockets,
+            &mut tcp_flows,
+            &mut tcp_tuples,
+            &mut reaping,
+            &mut draining,
+            &buf_pool,
+            &global_byte_sem,
+            &wake,
+        );
+        assert!(
+            tcp_flows.is_empty(),
+            "pump_tcp_flows must abort flow immediately on abort_on_close even before channel Disconnected"
+        );
+        assert_eq!(reaping.len(), 1);
     }
 }

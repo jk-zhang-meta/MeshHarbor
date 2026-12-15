@@ -123,12 +123,11 @@ async fn an_invite_code_enrolls_one_temporary_device_once() {
         "legacy redemption remains without selection"
     );
     assert_eq!(e["personal_device"], false);
-    let legacy_id = bson::oid::ObjectId::parse_str(e["agent_id"].as_str().unwrap()).unwrap();
+    let legacy_id = meshharbor_id::ObjectId::parse_str(e["agent_id"].as_str().unwrap()).unwrap();
     let legacy = app
         .state
         .fleet()
         .agents
-        .base
         .find_by_id(legacy_id)
         .await
         .unwrap();
@@ -179,12 +178,11 @@ async fn an_invite_never_binds_a_machine_the_org_already_has() {
         "ordinary admin token is not browser-approved personal provenance"
     );
     let ordinary_id =
-        bson::oid::ObjectId::parse_str(ordinary_device["agent_id"].as_str().unwrap()).unwrap();
+        meshharbor_id::ObjectId::parse_str(ordinary_device["agent_id"].as_str().unwrap()).unwrap();
     let ordinary_agent = app
         .state
         .fleet()
         .agents
-        .base
         .find_by_id(ordinary_id)
         .await
         .unwrap();
@@ -298,7 +296,7 @@ async fn the_reaper_ends_access_on_time_and_history_stays() {
     let app = enabled_app().await;
     let s = app.seed_tenant_users("tinv-reap").await;
     let (_, inv) = create(&app, &s, &s.admin.access_token, 600).await;
-    let id = bson::oid::ObjectId::parse_str(inv["id"].as_str().unwrap()).unwrap();
+    let id = meshharbor_id::ObjectId::parse_str(inv["id"].as_str().unwrap()).unwrap();
     let (_, r) = redeem(&app, inv["code"].as_str().unwrap(), "pc").await;
     let (_, e) = enroll(&app, r["enrollment_token"].as_str().unwrap(), "tinv-reap-1").await;
     let agent_token = e["agent_token"].as_str().unwrap().to_string();
@@ -312,12 +310,10 @@ async fn the_reaper_ends_access_on_time_and_history_stays() {
         0
     );
     // Move the deadline into the past, as time would.
-    app.db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-        .update_one(
-            bson::doc! { "_id": id },
-            bson::doc! { "$set": { "access_until": bson::DateTime::from_millis(1) } },
-        )
+    sqlx::query("UPDATE device_invites SET access_until = $1 WHERE id = $2")
+        .bind(meshharbor_id::from_millis(1))
+        .bind(id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -707,7 +703,7 @@ async fn the_owner_sees_and_ends_what_its_device_accepted_by_proof_only() {
 
 #[tokio::test]
 async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, from_millis};
     let app = enabled_app().await;
     let s = app.seed_tenant_users("tinv-rc").await;
     let e = ordinary_device(&app, &s, "tinv-rc-1").await;
@@ -738,22 +734,16 @@ async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
     assert!(ok.is_ok(), "the inviter: {:?}", ok.err());
 
     // Someone else invited (and owns) it: even an ADMINISTRATOR is refused.
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": agent },
-            doc! { "$set": { "owner_user_id": member } },
-        )
+    sqlx::query("UPDATE agents SET owner_user_id = $1 WHERE id = $2")
+        .bind(member)
+        .bind(agent)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    let invites = app
-        .db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION);
-    invites
-        .update_one(
-            doc! { "agent_id": agent },
-            doc! { "$set": { "inviter_user_id": member } },
-        )
+    sqlx::query("UPDATE device_invites SET inviter_user_id = $1 WHERE agent_id = $2")
+        .bind(member)
+        .bind(agent)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let err = meshharbor_mod_remote::controller::resolve_session_authz(remote, admin, &req)
@@ -763,21 +753,18 @@ async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
     assert!(err.contains("temporary device"), "{err}");
 
     // A role named on the invitation admits its members.
-    let me = app
-        .db
-        .collection::<bson::Document>("tenant_members")
-        .find_one(
-            doc! { "tenant_id": ObjectId::parse_str(&s.tenant_id).unwrap(), "user_id": admin },
-        )
-        .await
-        .unwrap()
-        .expect("the admin's membership");
-    let roles = me.get_array("role_ids").unwrap().clone();
-    invites
-        .update_one(
-            doc! { "agent_id": agent },
-            doc! { "$set": { "allow_role_ids": roles } },
-        )
+    let roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role_ids FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(ObjectId::parse_str(&s.tenant_id).unwrap())
+    .bind(admin)
+    .fetch_one(app.db.pool())
+    .await
+    .expect("the admin's membership");
+    sqlx::query("UPDATE device_invites SET allow_role_ids = $1 WHERE agent_id = $2")
+        .bind(&roles)
+        .bind(agent)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let ok = meshharbor_mod_remote::controller::resolve_session_authz(remote, admin, &req).await;
@@ -788,7 +775,6 @@ async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
         "an assigned invitation is already approved when consent is unset"
     );
     use meshharbor_remote_control::models::{ConsentMode, DeviceAccessFeatures};
-    let agents = app.db.collection::<bson::Document>("agents");
     // Explicit policy is never overridden by an invitation's default.
     for (wire, mode) in [
         ("prompt", ConsentMode::Prompt),
@@ -796,28 +782,30 @@ async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
         ("push", ConsentMode::Push),
         ("prompt_then_email", ConsentMode::PromptThenEmail),
     ] {
-        agents
-            .update_one(
-                doc! { "_id": agent },
-                doc! { "$set": { "access_policy.consent_mode": wire } },
-            )
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE agents \
+             SET access_policy = jsonb_set(access_policy, '{consent_mode}', to_jsonb($1::text), true) \
+             WHERE id = $2",
+        )
+        .bind(wire)
+        .bind(agent)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
         let actual = meshharbor_mod_remote::controller::resolve_session_authz(remote, admin, &req)
             .await
             .unwrap();
         assert_eq!(actual.mode, mode);
     }
-    agents
-        .update_one(
-            doc! { "_id": agent },
-            doc! {
-                "$unset": { "access_policy.consent_mode": "" },
-                "$set": { "access_policy.prompt_owner": true }
-            },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET access_policy = (access_policy - 'consent_mode') || '{\"prompt_owner\":true}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(agent)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         meshharbor_mod_remote::controller::resolve_session_authz(remote, member, &req)
             .await
@@ -827,13 +815,10 @@ async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
         "explicit owner prompt survives"
     );
     // Default Auto never substitutes for the selected capability ceiling.
-    invites
-        .update_one(
-            doc! { "agent_id": agent },
-            doc! { "$set": {
-                "features": bson::to_bson(&DeviceAccessFeatures::none()).unwrap()
-            }},
-        )
+    sqlx::query("UPDATE device_invites SET features = $1 WHERE agent_id = $2")
+        .bind(serde_json::to_value(DeviceAccessFeatures::none()).unwrap())
+        .bind(agent)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert!(
@@ -841,28 +826,28 @@ async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
             .await
             .is_err()
     );
-    invites
-        .update_one(
-            doc! { "agent_id": agent },
-            doc! { "$unset": { "features": "" },
-            "$set": { "revocation_pending": true } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE device_invites SET features = NULL, revocation_pending = TRUE WHERE agent_id = $1",
+    )
+    .bind(agent)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert!(
         meshharbor_mod_remote::controller::resolve_session_authz(remote, admin, &req)
             .await
             .is_err()
     );
-    invites
-        .update_one(
-            doc! { "agent_id": agent },
-            doc! { "$set": {
-                "revocation_pending": false, "access_until": bson::DateTime::from_millis(1)
-            }},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE device_invites \
+         SET revocation_pending = FALSE, access_until = $1 \
+         WHERE agent_id = $2",
+    )
+    .bind(from_millis(1))
+    .bind(agent)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert!(
         meshharbor_mod_remote::controller::resolve_session_authz(remote, admin, &req)
             .await
@@ -892,9 +877,9 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
     .await;
     assert_eq!(status, 200, "{enrolled}");
     assert_eq!(enrolled["personal_device"], false);
-    let aid = bson::oid::ObjectId::parse_str(enrolled["agent_id"].as_str().unwrap()).unwrap();
-    let inviter = bson::oid::ObjectId::parse_str(&s.admin.id).unwrap();
-    let member = bson::oid::ObjectId::parse_str(&s.member.id).unwrap();
+    let aid = meshharbor_id::ObjectId::parse_str(enrolled["agent_id"].as_str().unwrap()).unwrap();
+    let inviter = meshharbor_id::ObjectId::parse_str(&s.admin.id).unwrap();
+    let member = meshharbor_id::ObjectId::parse_str(&s.member.id).unwrap();
     let chosen: meshharbor_remote_control::models::DeviceAccessFeatures =
         serde_json::from_value(selected.clone()).unwrap();
     assert_eq!(
@@ -909,7 +894,7 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
             .unwrap(),
         Some(meshharbor_remote_control::models::DeviceAccessFeatures::none())
     );
-    let target = app.state.fleet().agents.base.find_by_id(aid).await.unwrap();
+    let target = app.state.fleet().agents.find_by_id(aid).await.unwrap();
     let caller = meshharbor_mod_fleet::agent_exec::Caller {
         user_id: inviter,
         display: "inviter".into(),
@@ -952,8 +937,9 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
         meshharbor_mod_fleet::device_invite::authorization_epoch(app.state.fleet(), aid)
             .await
             .unwrap();
-    let authorized_before =
-        bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 1);
+    let authorized_before = meshharbor_id::from_millis(
+        meshharbor_id::now_ms_truncated().timestamp_millis() - 1,
+    );
     assert!(
         meshharbor_mod_fleet::device_invite::service_request_is_current(
             app.state.fleet(),
@@ -963,16 +949,56 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
         .await
         .unwrap()
     );
-    for collection in ["exec_pending", "ssh_pending"] {
-        app.db
-            .collection::<bson::Document>(collection)
-            .insert_one(bson::doc! {
-                "agent_id": aid, "tenant_id": bson::oid::ObjectId::parse_str(&s.tenant_id).unwrap(),
-                "state": "pending", "request_id": "obsolete-exec", "grant_id": "obsolete-ssh", "device_access_epoch": &old_epoch
-            })
-            .await
-            .unwrap();
-    }
+    let tid = meshharbor_id::ObjectId::parse_str(&s.tenant_id).unwrap();
+    let now_ts = meshharbor_id::now_ms_truncated();
+    let future_ts = meshharbor_id::from_millis(now_ts.timestamp_millis() + 60_000);
+    sqlx::query(
+        "INSERT INTO exec_pending \
+         (id, request_id, tenant_id, agent_id, shell, command, timeout_ms, max_output_bytes, \
+          caller, run_as, state, created_at, claim_by, expires_at) \
+         VALUES ($1, 'obsolete-exec', $2, $3, 'sh', 'true', 1000, 1024, 'test', 'system', 'pending', $4, $5, $5)",
+    )
+    .bind(meshharbor_id::ObjectId::new())
+    .bind(tid)
+    .bind(aid)
+    .bind(now_ts)
+    .bind(future_ts)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+    meshharbor_mod_fleet::device_invite::stamp_service_epoch(
+        app.state.fleet(),
+        "exec_pending",
+        "request_id",
+        "obsolete-exec",
+        &old_epoch,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ssh_pending \
+         (id, grant_id, tenant_id, agent_id, public_key, caller, account_mode, expires_at_ms, \
+          session_secs, state, created_at, claim_by, expires_at) \
+         VALUES ($1, 'obsolete-ssh', $2, $3, 'ssh-ed25519 AAAA', 'test', 'daemon', $4, 60, 'pending', $5, $6, $6)",
+    )
+    .bind(meshharbor_id::ObjectId::new())
+    .bind(tid)
+    .bind(aid)
+    .bind(future_ts.timestamp_millis())
+    .bind(now_ts)
+    .bind(future_ts)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+    meshharbor_mod_fleet::device_invite::stamp_service_epoch(
+        app.state.fleet(),
+        "ssh_pending",
+        "grant_id",
+        "obsolete-ssh",
+        &old_epoch,
+    )
+    .await
+    .unwrap();
     let updated = app
         .client
         .post(app.url(&path))
@@ -1002,10 +1028,16 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
     assert_eq!(view["grants"][0]["revocation_pending"], true);
     // The service doorbell can validate only its own exact pending revision.
     let anchor_id = "feature-close-test-anchor";
-    app.db.collection::<bson::Document>("agents").update_one(bson::doc! { "_id": aid }, bson::doc! { "$set": {
-        "exec_anchor": { "anchored_at": bson::DateTime::now(), "anchored_by": inviter, "anchor_id": anchor_id }
-    }}).await.unwrap();
-    let tid = bson::oid::ObjectId::parse_str(&s.tenant_id).unwrap();
+    sqlx::query("UPDATE agents SET exec_anchor = $1 WHERE id = $2")
+        .bind(json!({
+            "anchored_at": meshharbor_id::now_ms_truncated(),
+            "anchored_by": inviter.to_hex(),
+            "anchor_id": anchor_id,
+        }))
+        .bind(aid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
     let service = app
         .state
         .fleet()
@@ -1052,25 +1084,16 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
         404
     );
     let other_org = app.seed_tenant_users("tinv-linked-service").await;
-    let other_tid = bson::oid::ObjectId::parse_str(&other_org.tenant_id).unwrap();
-    let other_owner = bson::oid::ObjectId::parse_str(&other_org.admin.id).unwrap();
-    let other_aid = bson::oid::ObjectId::new();
-    let mut other = app
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(bson::doc! { "_id": aid })
-        .await
-        .unwrap()
-        .unwrap();
-    other.insert("_id", other_aid);
+    let other_tid = meshharbor_id::ObjectId::parse_str(&other_org.tenant_id).unwrap();
+    let other_owner = meshharbor_id::ObjectId::parse_str(&other_org.admin.id).unwrap();
+    let other_aid = meshharbor_id::ObjectId::new();
+    let mut other = app.state.fleet().agents.find_by_id(aid).await.unwrap();
+    other.id = Some(other_aid);
     // Deliberately SAME machine_id: a name must never prove host identity.
-    other.insert("tenant_id", other_tid);
-    other.insert("owner_user_id", other_owner);
-    app.db
-        .collection::<bson::Document>("agents")
-        .insert_one(other)
-        .await
-        .unwrap();
+    other.tenant_id = other_tid;
+    other.owner_user_id = other_owner;
+    other.connect_code = None;
+    app.state.fleet().agents.insert(&other).await.unwrap();
     let other_service = app
         .state
         .fleet()
@@ -1142,7 +1165,7 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
         !meshharbor_mod_fleet::device_invite::service_request_is_current(
             app.state.fleet(),
             other_aid,
-            bson::DateTime::now()
+            meshharbor_id::now_ms_truncated()
         )
         .await
         .unwrap()
@@ -1158,14 +1181,21 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
         Some(meshharbor_remote_control::models::DeviceAccessFeatures::none())
     );
 
-    app.db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-        .update_one(
-            bson::doc! { "agent_id": aid },
-            bson::doc! { "$pull": { "hosts": { "agent_id": other_aid, "tenant_id": other_tid } } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE device_invites \
+         SET hosts = COALESCE(\
+             (SELECT jsonb_agg(elem) FROM jsonb_array_elements(hosts) elem \
+              WHERE NOT (elem->>'agent_id' = $1 AND elem->>'tenant_id' = $2)), \
+             '[]'::jsonb\
+         ) \
+         WHERE agent_id = $3",
+    )
+    .bind(other_aid.to_hex())
+    .bind(other_tid.to_hex())
+    .bind(aid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         app.client
             .get(&pending_url)
@@ -1186,15 +1216,14 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
         .await
         .unwrap()
     );
-    for collection in ["exec_pending", "ssh_pending"] {
-        let old = app
-            .db
-            .collection::<bson::Document>(collection)
-            .find_one(bson::doc! { "agent_id": aid })
+    for table in ["exec_pending", "ssh_pending"] {
+        let sql = format!("SELECT state FROM {table} WHERE agent_id = $1");
+        let state: String = sqlx::query_scalar(&sql)
+            .bind(aid)
+            .fetch_one(app.db.pool())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(old.get_str("state").unwrap(), "cancelled");
+        assert_eq!(state, "cancelled");
     }
 
     // The inviter is the Agent owner, but the selected ceiling still wins.
@@ -1345,12 +1374,10 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
             .await
             .unwrap()
     );
-    app.db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-        .update_one(
-            bson::doc! { "agent_id": aid },
-            bson::doc! { "$set": { "access_until": bson::DateTime::from_millis(1) } },
-        )
+    sqlx::query("UPDATE device_invites SET access_until = $1 WHERE agent_id = $2")
+        .bind(meshharbor_id::from_millis(1))
+        .bind(aid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -1396,7 +1423,7 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
     assert_eq!(completed["enrollment_removed"], true);
     assert!(
         matches!(
-            app.state.fleet().agents.base.find_by_id(aid).await,
+            app.state.fleet().agents.find_by_id(aid).await,
             Err(meshharbor_services::dao::base::DaoError::NotFound)
         ),
         "pure invite-created temporary agent is hard-deleted on removal"
@@ -1421,7 +1448,7 @@ async fn organization_token_cannot_impersonate_an_invited_host_and_expiry_stays_
     )
     .await;
     assert_eq!(status, 200);
-    let aid = bson::oid::ObjectId::parse_str(enrolled["agent_id"].as_str().unwrap()).unwrap();
+    let aid = meshharbor_id::ObjectId::parse_str(enrolled["agent_id"].as_str().unwrap()).unwrap();
     let ordinary: Value = app
         .auth_post(
             &format!("/api/tenant/{}/agent/enroll-token", s.tenant_id),
@@ -1444,15 +1471,13 @@ async fn organization_token_cannot_impersonate_an_invited_host_and_expiry_stays_
         "known-machine replay must not mint host authority: {body}"
     );
     assert!(body["agent_token"].is_null());
-    app.db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-        .update_many(
-            bson::doc! { "agent_id": aid },
-            bson::doc! { "$set": { "access_until": bson::DateTime::from_millis(1) }},
-        )
+    sqlx::query("UPDATE device_invites SET access_until = $1 WHERE agent_id = $2")
+        .bind(meshharbor_id::from_millis(1))
+        .bind(aid)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    let user = bson::oid::ObjectId::parse_str(&s.admin.id).unwrap();
+    let user = meshharbor_id::ObjectId::parse_str(&s.admin.id).unwrap();
     assert!(
         meshharbor_mod_fleet::device_invite::live_for_agent(app.state.fleet(), aid)
             .await
@@ -1477,7 +1502,7 @@ async fn organization_token_cannot_impersonate_an_invited_host_and_expiry_stays_
 
 #[tokio::test]
 async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates_epochs() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, now_ms_truncated};
     use meshharbor_mod_fleet::device_invite as invites;
     let app = enabled_app().await;
     let seed = app.seed_tenant_users("tinv-component").await;
@@ -1491,36 +1516,60 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
     .await;
     let t = ObjectId::parse_str(enrollment["agent_id"].as_str().unwrap()).unwrap();
     let tid = ObjectId::parse_str(&seed.tenant_id).unwrap();
-    let agents = app.db.collection::<bson::Document>("agents");
-    let template = agents.find_one(doc! {"_id":t}).await.unwrap().unwrap();
+    let template = app.state.fleet().agents.find_by_id(t).await.unwrap();
     let (a, b, u) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
     for id in [a, b, u] {
         let mut row = template.clone();
-        row.insert("_id", id);
-        row.insert("machine_id", id.to_hex());
-        agents.insert_one(row).await.unwrap();
+        row.id = Some(id);
+        row.machine_id = id.to_hex();
+        row.connect_code = None;
+        app.state.fleet().agents.insert(&row).await.unwrap();
     }
-    let rows = app.db.collection::<bson::Document>(invites::COLLECTION);
-    rows.update_one(doc! {"agent_id":t}, doc! {"$set":{"hosts":[{"agent_id":a,"tenant_id":tid,"linked_at":bson::DateTime::now()},{"agent_id":b,"tenant_id":tid,"linked_at":bson::DateTime::now()}]}}).await.unwrap();
-    let mut second = rows.find_one(doc! {"agent_id":t}).await.unwrap().unwrap();
+    let now_ts = now_ms_truncated();
+    let hosts_t = json!([
+        {"agent_id": a.to_hex(), "tenant_id": tid.to_hex(), "linked_at": now_ts},
+        {"agent_id": b.to_hex(), "tenant_id": tid.to_hex(), "linked_at": now_ts},
+    ]);
+    sqlx::query("UPDATE device_invites SET hosts = $1 WHERE agent_id = $2")
+        .bind(&hosts_t)
+        .bind(t)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
     let second_id = ObjectId::new();
-    second.insert("_id", second_id);
-    second.insert("agent_id", u);
-    second.insert(
-        "hosts",
-        bson::bson!([{ "agent_id":b,"tenant_id":tid,"linked_at":bson::DateTime::now() }]),
-    );
-    // Independent invitation uniqueness keys.
-    second.insert("code_hash", second_id.to_hex());
-    second.insert("enrollment_jti", second_id.to_hex());
-    rows.insert_one(second).await.unwrap();
+    let hosts_second = json!([
+        {"agent_id": b.to_hex(), "tenant_id": tid.to_hex(), "linked_at": now_ts}
+    ]);
+    sqlx::query(
+        "INSERT INTO device_invites \
+         (id, tenant_id, inviter_user_id, label, allow_role_ids, features, features_revision, \
+          revocation_pending, activation_pending, code_hash, state, access_until, created_at, \
+          redeemed_at, token_jti, agent_id, device_name, device_os, ended_at, end_reason, \
+          ended_by, renewals, converted, attached, device_proof_hash, hosts, removal_pending, \
+          gpu_server, staged_agent_id, projection_sync_pending, projection_sync_gen) \
+         SELECT $1, tenant_id, inviter_user_id, label, allow_role_ids, features, features_revision, \
+                revocation_pending, activation_pending, $2, state, access_until, created_at, \
+                redeemed_at, $2, $3, device_name, device_os, ended_at, end_reason, \
+                ended_by, renewals, converted, attached, device_proof_hash, $4, removal_pending, \
+                gpu_server, staged_agent_id, projection_sync_pending, projection_sync_gen \
+         FROM device_invites WHERE agent_id = $5",
+    )
+    .bind(second_id)
+    .bind(second_id.to_hex())
+    .bind(u)
+    .bind(&hosts_second)
+    .bind(t)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let before = invites::authorization_epoch(app.state.fleet(), a)
         .await
         .unwrap();
-    rows.update_one(
-        doc! {"_id":second_id},
-        doc! {"$set":{"revocation_pending":true,"features_revision":1}},
+    sqlx::query(
+        "UPDATE device_invites SET revocation_pending = TRUE, features_revision = 1 WHERE id = $1",
     )
+    .bind(second_id)
+    .execute(app.db.pool())
     .await
     .unwrap();
     for id in [a, b, t, u] {
@@ -1537,12 +1586,11 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
             .await
             .unwrap()
     );
-    rows.update_one(
-        doc! {"_id":second_id},
-        doc! {"$set":{"revocation_pending":false}},
-    )
-    .await
-    .unwrap();
+    sqlx::query("UPDATE device_invites SET revocation_pending = FALSE WHERE id = $1")
+        .bind(second_id)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
     for id in [a, b, t, u] {
         assert!(
             !invites::host_revocation_pending(app.state.fleet(), id)
@@ -1550,17 +1598,16 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
                 .unwrap()
         );
     }
-    let oversized: Vec<bson::Document> = (0..101)
-        .map(|_| {
-            doc! {
-                "agent_id":ObjectId::new(),"tenant_id":tid,"linked_at":bson::DateTime::now()
-            }
-        })
+    let oversized: Vec<Value> = (0..101)
+        .map(|_| json!({"agent_id": ObjectId::new().to_hex(), "tenant_id": tid.to_hex(), "linked_at": now_ms_truncated()}))
         .chain(std::iter::once(
-            doc! {"agent_id":b,"tenant_id":tid,"linked_at":bson::DateTime::now()},
+            json!({"agent_id": b.to_hex(), "tenant_id": tid.to_hex(), "linked_at": now_ms_truncated()}),
         ))
         .collect();
-    rows.update_one(doc! {"_id":second_id}, doc! {"$set":{"hosts":oversized}})
+    sqlx::query("UPDATE device_invites SET hosts = $1 WHERE id = $2")
+        .bind(Value::Array(oversized))
+        .bind(second_id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert!(
@@ -1569,12 +1616,12 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
             .is_err(),
         "oversized proof components fail closed"
     );
-    rows.update_one(
-        doc! {"_id":second_id},
-        doc! {"$set":{"hosts":[{"agent_id":b,"tenant_id":tid,"linked_at":bson::DateTime::now()}]}},
-    )
-    .await
-    .unwrap();
+    sqlx::query("UPDATE device_invites SET hosts = $1 WHERE id = $2")
+        .bind(json!([{"agent_id": b.to_hex(), "tenant_id": tid.to_hex(), "linked_at": now_ms_truncated()}]))
+        .bind(second_id)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
     let owner = ObjectId::parse_str(&seed.admin.id).unwrap();
     let (account_token, _) = app
         .state
@@ -1619,10 +1666,11 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
     tokio::time::timeout(std::time::Duration::from_secs(2), ready.notified())
         .await
         .unwrap();
-    rows.update_one(
-        doc! {"_id":second_id},
-        doc! {"$set":{"revocation_pending":true,"features_revision":2}},
+    sqlx::query(
+        "UPDATE device_invites SET revocation_pending = TRUE, features_revision = 2 WHERE id = $1",
     )
+    .bind(second_id)
+    .execute(app.db.pool())
     .await
     .unwrap();
     meshharbor_mod_network::overlay::refresh_access_authority(network, tid, a)
@@ -1630,7 +1678,6 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
         .unwrap();
     let denied = network
         .overlay_nodes
-        .base
         .find_by_id(node.id.unwrap())
         .await
         .unwrap();
@@ -1642,37 +1689,33 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
         denied.personal_access_owner_id,
         Some(ObjectId::from_bytes([0; 12]))
     );
-    let raw_nodes = app.db.collection::<bson::Document>("overlay_nodes");
-    let before = raw_nodes
-        .find_one(doc! {"_id":node.id})
-        .await
-        .unwrap()
-        .unwrap();
+    let before_rev: Option<i64> =
+        sqlx::query_scalar("SELECT access_projection_revision FROM overlay_nodes WHERE id = $1")
+            .bind(node.id.unwrap())
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
     resume.notify_one();
     assert!(
         old.await.unwrap().is_err(),
         "stale pre-revocation projection must not commit or fan"
     );
-    let after = raw_nodes
-        .find_one(doc! {"_id":node.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        before.get_i64("access_projection_revision"),
-        after.get_i64("access_projection_revision")
-    );
-    assert_eq!(
-        after.get_object_id("personal_access_owner_id"),
-        Ok(ObjectId::from_bytes([0; 12]))
-    );
+    let (after_rev, after_owner): (Option<i64>, Option<ObjectId>) = sqlx::query_as(
+        "SELECT access_projection_revision, personal_access_owner_id FROM overlay_nodes WHERE id = $1",
+    )
+    .bind(node.id.unwrap())
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(before_rev, after_rev);
+    assert_eq!(after_owner, Some(ObjectId::from_bytes([0; 12])));
 }
 
 /// Faults are injected at the actual strict refresh operation boundaries, not
 /// by replacing the HTTP endpoint or acknowledging an unexecuted refresh.
 #[tokio::test]
 async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activation() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, from_millis};
     use meshharbor_mod_network::overlay::inject_access_refresh_fault;
     use meshharbor_remote_control::models::{DeviceAccessFeatures, NodeRef};
     use meshharbor_services::dao::overlay_node::NewOverlayNode;
@@ -1734,9 +1777,6 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
         )
         .await
         .unwrap();
-    let rows = app
-        .db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION);
     for (index, stage) in ["network", "nodes", "refan", "publish"]
         .into_iter()
         .enumerate()
@@ -1758,7 +1798,6 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
         );
         let marked = network
             .overlay_nodes
-            .base
             .find_by_id(node.id.unwrap())
             .await
             .unwrap();
@@ -1787,10 +1826,19 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
             503,
             "{stage}: partial activation is not ACK success"
         );
-        let pending = rows.find_one(doc! {"_id":oid}).await.unwrap().unwrap();
-        assert_eq!(pending.get_bool("revocation_pending"), Ok(false));
-        assert_eq!(pending.get_bool("activation_pending"), Ok(true));
-        assert!(!pending.contains_key("revocation_acked_revision"));
+        let (rev_pending, act_pending, acked_rev): (bool, bool, Option<i32>) = sqlx::query_as(
+            "SELECT di.revocation_pending, di.activation_pending, m.revocation_acked_revision \
+             FROM device_invites di \
+             LEFT JOIN device_invite_feature_meta m ON m.invite_id = di.id \
+             WHERE di.id = $1",
+        )
+        .bind(oid)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
+        assert!(!rev_pending);
+        assert!(act_pending);
+        assert!(acked_rev.is_none());
         assert!(
             meshharbor_mod_fleet::device_invite::host_revocation_pending(app.state.fleet(), aid)
                 .await
@@ -1831,7 +1879,6 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
         );
         let restored = network
             .overlay_nodes
-            .base
             .find_by_id(node.id.unwrap())
             .await
             .unwrap();
@@ -1872,12 +1919,12 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
             .as_u16(),
         503
     );
-    rows.update_one(
-        doc! {"_id":oid},
-        doc! {"$set":{"access_until":bson::DateTime::from_millis(1)}},
-    )
-    .await
-    .unwrap();
+    sqlx::query("UPDATE device_invites SET access_until = $1 WHERE id = $2")
+        .bind(from_millis(1))
+        .bind(oid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
     assert_eq!(
         meshharbor_mod_fleet::device_invite::reap_once(app.state.fleet())
             .await
@@ -1926,8 +1973,8 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
 
 async fn access_test_node(
     app: &TestApp,
-    tid: bson::oid::ObjectId,
-    aid: bson::oid::ObjectId,
+    tid: meshharbor_id::ObjectId,
+    aid: meshharbor_id::ObjectId,
     machine: &str,
 ) -> meshharbor_remote_control::models::OverlayNode {
     use base64::Engine;
@@ -1972,7 +2019,7 @@ async fn access_test_node(
 
 #[tokio::test]
 async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, now_ms_truncated};
     use meshharbor_mod_network::overlay::{self, NodeIdentity};
     use meshharbor_remote_control::{
         models::{DeviceAccessFeatures, OsKind},
@@ -2021,7 +2068,7 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
     redis
         .agent_presence_set(
             &aid.to_hex(),
-            &redis.agent_owner_token("old-connection", bson::DateTime::now().timestamp_millis()),
+            &redis.agent_owner_token("old-connection", now_ms_truncated().timestamp_millis()),
         )
         .await
         .unwrap();
@@ -2108,17 +2155,13 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 503);
-    let rows = app
-        .db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION);
-    assert_eq!(
-        rows.find_one(doc! {"_id":oid})
+    let act_pending: bool =
+        sqlx::query_scalar("SELECT activation_pending FROM device_invites WHERE id = $1")
+            .bind(oid)
+            .fetch_one(app.db.pool())
             .await
-            .unwrap()
-            .unwrap()
-            .get_bool("activation_pending"),
-        Ok(true)
-    );
+            .unwrap();
+    assert!(act_pending);
     let old = *latest.lock().await;
     overlay::relay_overlay_msg_from_node(
         target,
@@ -2176,7 +2219,7 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
     redis
         .agent_presence_set(
             &aid.to_hex(),
-            &redis.agent_owner_token("new-connection", bson::DateTime::now().timestamp_millis()),
+            &redis.agent_owner_token("new-connection", now_ms_truncated().timestamp_millis()),
         )
         .await
         .unwrap();
@@ -2195,35 +2238,30 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
         new_join,
     )
     .await;
-    let caps_after_new = app
-        .db
-        .collection::<bson::Document>("overlay_nodes")
-        .find_one(doc! {"_id":node.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        caps_after_new.get_bool("supports_invite_deadlines"),
-        Ok(false)
-    );
+    let (supports_after_new, rev_after_new): (bool, Option<i64>) = sqlx::query_as(
+        "SELECT supports_invite_deadlines, access_projection_revision \
+         FROM overlay_nodes WHERE id = $1",
+    )
+    .bind(node.id.unwrap())
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert!(!supports_after_new);
     resume_old.notify_one();
     stale_join.await.unwrap();
-    let caps_after_old = app
-        .db
-        .collection::<bson::Document>("overlay_nodes")
-        .find_one(doc! {"_id":node.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        caps_after_old.get_bool("supports_invite_deadlines"),
-        Ok(false),
+    let (supports_after_old, rev_after_old): (bool, Option<i64>) = sqlx::query_as(
+        "SELECT supports_invite_deadlines, access_projection_revision \
+         FROM overlay_nodes WHERE id = $1",
+    )
+    .bind(node.id.unwrap())
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert!(
+        !supports_after_old,
         "late true capability must not overwrite the newer false connection"
     );
-    assert_eq!(
-        caps_after_old.get_i64("access_projection_revision"),
-        caps_after_new.get_i64("access_projection_revision")
-    );
+    assert_eq!(rev_after_old, rev_after_new);
     let current = *latest.lock().await;
     overlay::relay_overlay_msg_from_node(
         target,
@@ -2240,16 +2278,17 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
         503,
         "reconnect invalidates the previous connection's barrier"
     );
-    let raw = app
-        .db
-        .collection::<bson::Document>("overlay_nodes")
-        .find_one(doc! {"_id":node.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(raw.get_str("access_connection_id"), Ok("new-connection"));
+    let (conn_id, applied_conn_id): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT access_connection_id, access_applied_connection_id \
+         FROM overlay_nodes WHERE id = $1",
+    )
+    .bind(node.id.unwrap())
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(conn_id.as_deref(), Some("new-connection"));
     assert!(
-        raw.get_str("access_applied_connection_id").is_err(),
+        applied_conn_id.is_none(),
         "old connection ACK cannot populate new receipt"
     );
     enabled.store(true, Ordering::SeqCst);
@@ -2266,17 +2305,14 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
         200,
         "new connection's actual matching full-map ACK completes activation"
     );
-    let raw = app
-        .db
-        .collection::<bson::Document>("overlay_nodes")
-        .find_one(doc! {"_id":node.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        raw.get_str("access_applied_connection_id"),
-        Ok("new-connection")
-    );
+    let applied_after: Option<String> = sqlx::query_scalar(
+        "SELECT access_applied_connection_id FROM overlay_nodes WHERE id = $1",
+    )
+    .bind(node.id.unwrap())
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(applied_after.as_deref(), Some("new-connection"));
     assert_eq!(
         self_view(&app, token).await["grants"][0]["revocation_pending"],
         false
@@ -2286,7 +2322,7 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
 
 #[tokio::test]
 async fn live_websocket_presence_token_uses_the_exact_overlay_connection_identity() {
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     let app = enabled_app().await;
     let seed = app.seed_tenant_users("access-conn-binding").await;
     let (id, token) = crate::agent_presence_tests::enroll(&app, &seed, "access-conn-binding").await;
@@ -2332,7 +2368,7 @@ async fn live_websocket_presence_token_uses_the_exact_overlay_connection_identit
 
 #[tokio::test]
 async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() {
-    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, from_millis};
     use meshharbor_services::dao::base::DaoError;
 
     let app = enabled_app().await;
@@ -2361,7 +2397,7 @@ async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() 
     assert_eq!(left["device_removed"], true);
     assert!(
         matches!(
-            app.state.fleet().agents.base.find_by_id(aid1).await,
+            app.state.fleet().agents.find_by_id(aid1).await,
             Err(DaoError::NotFound)
         ),
         "pure invite temporary agent must be hard-deleted on leave"
@@ -2391,7 +2427,7 @@ async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() 
     assert_eq!(rev_st, 200);
     assert!(
         matches!(
-            app.state.fleet().agents.base.find_by_id(aid2).await,
+            app.state.fleet().agents.find_by_id(aid2).await,
             Err(DaoError::NotFound)
         ),
         "pure invite temporary agent must be hard-deleted on revoke"
@@ -2407,12 +2443,10 @@ async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() 
     let aid3 = ObjectId::parse_str(e3["agent_id"].as_str().unwrap()).unwrap();
     assert_ne!(aid3, aid2);
 
-    app.db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-        .update_one(
-            doc! { "_id": id3 },
-            doc! { "$set": { "access_until": DateTime::from_millis(1) } },
-        )
+    sqlx::query("UPDATE device_invites SET access_until = $1 WHERE id = $2")
+        .bind(from_millis(1))
+        .bind(id3)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -2423,7 +2457,7 @@ async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() 
     );
     assert!(
         matches!(
-            app.state.fleet().agents.base.find_by_id(aid3).await,
+            app.state.fleet().agents.find_by_id(aid3).await,
             Err(DaoError::NotFound)
         ),
         "pure invite temporary agent must be hard-deleted on expiry"
@@ -2441,7 +2475,7 @@ async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() 
 #[tokio::test]
 async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_permanent_stay_soft_deleted()
  {
-    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, now_ms_truncated};
     use meshharbor_services::dao::base::DaoError;
 
     let app = enabled_app().await;
@@ -2468,19 +2502,18 @@ async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_p
         .soft_delete(tid, stale_aid)
         .await
         .unwrap();
-    app.db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-        .update_one(
-            doc! { "_id": inv1_oid },
-            doc! { "$set": {
-                "state": meshharbor_mod_fleet::device_invite::STATE_ENDED,
-                "ended_at": DateTime::now(),
-                "end_reason": meshharbor_mod_fleet::device_invite::REASON_REVOKED,
-                "removal_pending": false,
-            } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE device_invites \
+         SET state = $1, ended_at = $2, end_reason = $3, removal_pending = FALSE \
+         WHERE id = $4",
+    )
+    .bind(meshharbor_mod_fleet::device_invite::STATE_ENDED)
+    .bind(now_ms_truncated())
+    .bind(meshharbor_mod_fleet::device_invite::REASON_REVOKED)
+    .bind(inv1_oid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let (_, inv2) = create(&app, &s, &s.admin.access_token, 3600).await;
     let (_, r2) = redeem(&app, inv2["code"].as_str().unwrap(), "fresh-guest").await;
@@ -2494,7 +2527,7 @@ async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_p
     let fresh_aid = ObjectId::parse_str(e2["agent_id"].as_str().unwrap()).unwrap();
     assert_ne!(fresh_aid, stale_aid);
     assert!(matches!(
-        app.state.fleet().agents.base.find_by_id(stale_aid).await,
+        app.state.fleet().agents.find_by_id(stale_aid).await,
         Err(DaoError::NotFound)
     ));
 
@@ -2536,7 +2569,6 @@ async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_p
         .state
         .fleet()
         .agents
-        .base
         .find_by_id(conv_aid)
         .await
         .expect("converted device must be soft-deleted, not hard-deleted");
@@ -2573,7 +2605,6 @@ async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_p
         app.state
             .fleet()
             .agents
-            .base
             .find_by_id(perm2_aid)
             .await
             .unwrap()
@@ -2596,7 +2627,7 @@ async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_p
 
 #[tokio::test]
 async fn two_different_inviters_in_same_org_attach_cleanly() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::ObjectId;
     use meshharbor_services::dao::base::DaoError;
 
     let app = enabled_app().await;
@@ -2606,20 +2637,19 @@ async fn two_different_inviters_in_same_org_attach_cleanly() {
     let member_oid = ObjectId::parse_str(&s.member.id).unwrap();
 
     // Grant `s.member` the same admin role as `s.admin` so two distinct inviters exist in the org.
-    let admin_membership = app
-        .db
-        .collection::<bson::Document>("tenant_members")
-        .find_one(doc! { "tenant_id": tid, "user_id": admin_oid })
-        .await
-        .unwrap()
-        .expect("admin membership");
-    let admin_roles = admin_membership.get_array("role_ids").unwrap().clone();
-    app.db
-        .collection::<bson::Document>("tenant_members")
-        .update_one(
-            doc! { "tenant_id": tid, "user_id": member_oid },
-            doc! { "$set": { "role_ids": admin_roles } },
-        )
+    let admin_roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role_ids FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tid)
+    .bind(admin_oid)
+    .fetch_one(app.db.pool())
+    .await
+    .expect("admin membership");
+    sqlx::query("UPDATE tenant_members SET role_ids = $1 WHERE tenant_id = $2 AND user_id = $3")
+        .bind(&admin_roles)
+        .bind(tid)
+        .bind(member_oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -2695,7 +2725,7 @@ async fn two_different_inviters_in_same_org_attach_cleanly() {
         .as_u16();
     assert_eq!(st, 200);
     assert!(matches!(
-        app.state.fleet().agents.base.find_by_id(aid1).await,
+        app.state.fleet().agents.find_by_id(aid1).await,
         Err(DaoError::NotFound)
     ));
 
@@ -2717,7 +2747,7 @@ async fn two_different_inviters_in_same_org_attach_cleanly() {
 #[tokio::test]
 async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanent_enrollment() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, now_ms_truncated};
     use meshharbor_services::dao::base::DaoError;
     use sha2::{Digest, Sha256};
 
@@ -2736,20 +2766,19 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
 
     // Grant `s.member` admin roles so a DIFFERENT user can approve a personal
     // device login into the same tenant.
-    let admin_membership = app
-        .db
-        .collection::<bson::Document>("tenant_members")
-        .find_one(doc! { "tenant_id": tid, "user_id": admin_oid })
-        .await
-        .unwrap()
-        .expect("admin membership");
-    let admin_roles = admin_membership.get_array("role_ids").unwrap().clone();
-    app.db
-        .collection::<bson::Document>("tenant_members")
-        .update_one(
-            doc! { "tenant_id": tid, "user_id": member_oid },
-            doc! { "$set": { "role_ids": admin_roles } },
-        )
+    let admin_roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role_ids FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tid)
+    .bind(admin_oid)
+    .fetch_one(app.db.pool())
+    .await
+    .expect("admin membership");
+    sqlx::query("UPDATE tenant_members SET role_ids = $1 WHERE tenant_id = $2 AND user_id = $3")
+        .bind(&admin_roles)
+        .bind(tid)
+        .bind(member_oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -2773,19 +2802,18 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
             .soft_delete(tid, stale_aid)
             .await
             .unwrap();
-        app.db
-            .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-            .update_one(
-                doc! { "_id": inv_oid },
-                doc! { "$set": {
-                    "state": meshharbor_mod_fleet::device_invite::STATE_ENDED,
-                    "ended_at": DateTime::now(),
-                    "end_reason": meshharbor_mod_fleet::device_invite::REASON_REVOKED,
-                    "removal_pending": false,
-                } },
-            )
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE device_invites \
+             SET state = $1, ended_at = $2, end_reason = $3, removal_pending = FALSE \
+             WHERE id = $4",
+        )
+        .bind(meshharbor_mod_fleet::device_invite::STATE_ENDED)
+        .bind(now_ms_truncated())
+        .bind(meshharbor_mod_fleet::device_invite::REASON_REVOKED)
+        .bind(inv_oid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
         stale_aid
     }
 
@@ -2856,22 +2884,17 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         app.state
             .fleet()
             .agents
-            .base
             .find_by_id(stale_personal_aid)
             .await,
         Err(DaoError::NotFound)
     ));
-    let raw_personal = app
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(doc! { "_id": personal_aid })
-        .await
-        .unwrap()
-        .expect("fresh personal device row");
-    assert_eq!(
-        raw_personal.get_object_id("personal_access_owner_id").ok(),
-        Some(member_oid)
-    );
+    let personal_owner: Option<ObjectId> =
+        sqlx::query_scalar("SELECT personal_access_owner_id FROM agents WHERE id = $1")
+            .bind(personal_aid)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("fresh personal device row");
+    assert_eq!(personal_owner, Some(member_oid));
     let del_st = app
         .auth_delete(
             &format!("/api/tenant/{}/agent/{personal_aid}", s.tenant_id),
@@ -2887,7 +2910,6 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         .state
         .fleet()
         .agents
-        .base
         .find_by_id(personal_aid)
         .await
         .expect("personal device must soft-delete, not hard-delete");
@@ -2909,7 +2931,6 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         app.state
             .fleet()
             .agents
-            .base
             .find_by_id(stale_perm_aid)
             .await,
         Err(DaoError::NotFound)
@@ -2937,7 +2958,6 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         .state
         .fleet()
         .agents
-        .base
         .find_by_id(perm_aid)
         .await
         .expect("fresh permanent device must soft-delete cleanly, not hard-delete");
@@ -2960,7 +2980,6 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         app.state
             .fleet()
             .agents
-            .base
             .find_by_id(live_aid)
             .await
             .unwrap()
@@ -2983,7 +3002,7 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         "hard_delete_tombstone_by_id must delete a soft-deleted tombstone"
     );
     assert!(matches!(
-        app.state.fleet().agents.base.find_by_id(live_aid).await,
+        app.state.fleet().agents.find_by_id(live_aid).await,
         Err(DaoError::NotFound)
     ));
 }
@@ -3090,7 +3109,7 @@ async fn list_enriches_connection_phase_single_id_filter_and_can_make_permanent(
 
 #[tokio::test]
 async fn rollback_converted_invite_preserves_existing_ordinary_device() {
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     let app = enabled_app().await;
     let s = app.seed_tenant_users("tinv-rollback-safe").await;
     let ord = ordinary_device(&app, &s, "must-survive-rollback").await;
@@ -3100,7 +3119,7 @@ async fn rollback_converted_invite_preserves_existing_ordinary_device() {
 
     // Create a converted invite row via the service API, then roll it back as
     // `make_temporary` does when the subsequent overlay mark fails.
-    let agent = app.state.fleet().agents.base.find_by_id(aid).await.unwrap();
+    let agent = app.state.fleet().agents.find_by_id(aid).await.unwrap();
     let row = meshharbor_mod_fleet::device_invite::create_bound(
         app.state.fleet(),
         tid,
@@ -3120,7 +3139,6 @@ async fn rollback_converted_invite_preserves_existing_ordinary_device() {
         .state
         .fleet()
         .agents
-        .base
         .find_by_id(aid)
         .await
         .expect("ordinary device must survive failed temporary conversion rollback");
@@ -3136,7 +3154,7 @@ async fn rollback_converted_invite_preserves_existing_ordinary_device() {
 
 #[tokio::test]
 async fn expired_redeemed_invite_refused_by_bind_and_renew_beats_expiry_cas() {
-    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_id::{ObjectId, from_millis};
     let app = enabled_app().await;
     let s = app.seed_tenant_users("tinv-cas-edge").await;
 
@@ -3145,12 +3163,10 @@ async fn expired_redeemed_invite_refused_by_bind_and_renew_beats_expiry_cas() {
     let inv_oid = ObjectId::parse_str(inv["id"].as_str().unwrap()).unwrap();
     let (rst, red) = redeem(&app, inv["code"].as_str().unwrap(), "late-enroller").await;
     assert_eq!(rst, 200);
-    app.db
-        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
-        .update_one(
-            doc! { "_id": inv_oid },
-            doc! { "$set": { "access_until": DateTime::from_millis(1) } },
-        )
+    sqlx::query("UPDATE device_invites SET access_until = $1 WHERE id = $2")
+        .bind(from_millis(1))
+        .bind(inv_oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let (est, _) = enroll(
@@ -3180,14 +3196,11 @@ async fn expired_redeemed_invite_refused_by_bind_and_renew_beats_expiry_cas() {
     let aid2 = ObjectId::parse_str(enr2["agent_id"].as_str().unwrap()).unwrap();
 
     // Simulate reaper trying REASON_EXPIRED against a freshly renewed (future) row.
-    let row2 = app
-        .db
-        .collection::<meshharbor_mod_fleet::device_invite::DeviceInviteRow>(
-            meshharbor_mod_fleet::device_invite::COLLECTION,
-        )
-        .find_one(doc! { "_id": inv2_oid })
+    let row2 = meshharbor_mod_fleet::device_invite::live_for_agent(app.state.fleet(), aid2)
         .await
         .unwrap()
+        .into_iter()
+        .find(|r| r.id == inv2_oid)
         .expect("invite row2 exists");
     let ended = meshharbor_mod_fleet::device_invite::end_invite_by(
         app.state.fleet(),
@@ -3212,7 +3225,7 @@ async fn expired_redeemed_invite_refused_by_bind_and_renew_beats_expiry_cas() {
 
 #[tokio::test]
 async fn disabling_invite_feature_still_serves_existing_hosts_and_blocks_permanent_enroll() {
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     // Start with invites enabled, redeem one code and enroll one device.
     let app = enabled_app().await;
     let s = app.seed_tenant_users("tinv-disable-safe").await;
@@ -3232,11 +3245,13 @@ async fn disabling_invite_feature_still_serves_existing_hosts_and_blocks_permane
     let (_, red2) = redeem(&app, inv2["code"].as_str().unwrap(), "midflight-guest").await;
     let midflight_token = red2["enrollment_token"].as_str().unwrap().to_string();
 
-    // Spawn a second server instance on the SAME DB with native_device_invite_enabled = false.
+    // Spawn a second server instance on the SAME DB/schema with native_device_invite_enabled = false.
     let db_name = app.db.name().to_string();
+    let db_schema = app.db.schema().map(str::to_string);
     let app_off = TestApp::spawn_with_settings(move |cfg| {
         cfg.auth.native_device_invite_enabled = false;
         cfg.database.name = db_name.clone();
+        cfg.database.schema = db_schema.clone();
         if let Ok(url) = std::env::var("MESHHARBOR__REDIS__URL") {
             cfg.redis.url = url;
         }
@@ -3349,7 +3364,7 @@ async fn revoked_redeemed_invite_jwt_cannot_fall_through_to_ordinary_enrollment(
         est, 401,
         "revoked invite JWT must be rejected, never enrolled as ordinary: {body}"
     );
-    let tid = bson::oid::ObjectId::parse_str(&s.tenant_id).unwrap();
+    let tid = meshharbor_id::ObjectId::parse_str(&s.tenant_id).unwrap();
     assert!(
         app.state
             .fleet()

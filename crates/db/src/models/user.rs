@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{Bson, DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
-    /// Preserve raw BSON so corrupt counters cannot block account management or
-    /// change during a full-document round trip. Native authorization must use
-    /// `security_revision`, never coerce this raw value. New users start at one.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_security_rev",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub security_rev: Option<Bson>,
+    /// Nullable BIGINT security revision (`None` on legacy rows; NO default `1`).
+    /// Native authorization must use [`Self::security_revision`]. New users start at `Some(1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_rev: Option<i64>,
     /// The account's address, and a UNIQUE index — so whatever is here is
     /// *reserved*. Only an address the account has PROVEN belongs here (a
     /// password sign-up that completed activation, or an OAuth provider that
@@ -48,7 +44,7 @@ pub struct User {
     pub account_approval: AccountApproval,
     #[serde(default)]
     pub is_mfa_enabled: bool,
-    pub last_active_at: Option<DateTime>,
+    pub last_active_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub oauth_providers: Vec<OAuthProvider>,
     #[serde(default)]
@@ -67,9 +63,9 @@ pub struct User {
     /// seam that proves it). Never logged at `info`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signup_attribution: Option<SignupAttribution>,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
-    pub deleted_at: Option<DateTime>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 /// Account admission is independent of email verification and tenant roles.
@@ -89,7 +85,7 @@ pub struct AccountApproval {
     #[serde(default)]
     pub state: AccountApprovalState,
     pub reviewed_by: Option<ObjectId>,
-    pub reviewed_at: Option<DateTime>,
+    pub reviewed_at: Option<DateTime<Utc>>,
     /// CAS revision and user-token revocation generation.
     #[serde(default)]
     pub revision: u32,
@@ -140,7 +136,7 @@ pub struct SignupAttribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_reported: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub captured_at: Option<DateTime>,
+    pub captured_at: Option<DateTime<Utc>>,
 }
 
 /// The longest value any attribution field keeps. A UTM value is a slug the
@@ -184,7 +180,7 @@ pub struct TutorialState {
     /// the whole signal — it gates the auto-open, and it is never cleared by
     /// normal use, so nobody is ambushed twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seen_at: Option<DateTime>,
+    pub seen_at: Option<DateTime<Utc>>,
 }
 
 /// A tutorial has chapters in the single digits; 64 is room to grow with a
@@ -197,7 +193,7 @@ pub const MAX_TUTORIAL_CHAPTER_ID_LEN: usize = 64;
 pub struct UserStatusInfo {
     pub text: Option<String>,
     pub emoji: Option<String>,
-    pub expires_at: Option<DateTime>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -254,23 +250,13 @@ fn default_timezone() -> String {
     "UTC".to_string()
 }
 
-fn deserialize_security_rev<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Bson>, D::Error> {
-    // Missing fields take serde's default; explicit null must remain present.
-    Bson::deserialize(deserializer).map(Some)
-}
-
 impl User {
     pub const COLLECTION: &'static str = "users";
 
-    /// Missing, non-Int64, non-positive, and exhausted (`i64::MAX`) counters
+    /// Missing, non-positive, and exhausted (`i64::MAX`) counters
     /// return `None` and refuse native shared-SSH authority.
     pub fn security_revision(&self) -> Option<i64> {
-        match self.security_rev.as_ref() {
-            Some(Bson::Int64(revision)) if *revision > 0 && *revision < i64::MAX => Some(*revision),
-            _ => None,
-        }
+        self.security_rev.filter(|&rev| rev > 0 && rev < i64::MAX)
     }
 }
 
@@ -279,7 +265,7 @@ mod account_approval_tests {
     use super::*;
     #[test]
     fn account_approval_legacy_missing_fields_never_auto_approve() {
-        let old: AccountApproval = bson::from_document(bson::doc! {}).unwrap();
+        let old: AccountApproval = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(old.state, AccountApprovalState::LegacyUnreviewed);
         assert_eq!(old.revision, 0);
         assert_eq!(
@@ -287,15 +273,16 @@ mod account_approval_tests {
             AccountApprovalState::Pending
         );
         let round: AccountApproval =
-            bson::from_bson(bson::to_bson(&AccountApproval::pending()).unwrap()).unwrap();
+            serde_json::from_value(serde_json::to_value(&AccountApproval::pending()).unwrap())
+                .unwrap();
         assert_eq!(round.state, AccountApprovalState::Pending);
     }
 
     fn user_row() -> User {
-        let now = DateTime::now();
+        let now = meshharbor_id::now_ms_truncated();
         User {
             id: Some(ObjectId::new()),
-            security_rev: Some(1_i64.into()),
+            security_rev: Some(1),
             email: "u@example.test".into(),
             unverified_email: None,
             username: "u".into(),
@@ -323,44 +310,31 @@ mod account_approval_tests {
 
     #[test]
     fn legacy_security_revision_is_unknown_without_a_read_default() {
-        let mut document = bson::to_document(&user_row()).unwrap();
-        assert_eq!(document.get_i64("security_rev").unwrap(), 1);
-        document.remove("security_rev");
-        let legacy: User = bson::from_document(document).unwrap();
+        let mut val = serde_json::to_value(&user_row()).unwrap();
+        assert_eq!(val["security_rev"], 1);
+        val.as_object_mut().unwrap().remove("security_rev");
+        let legacy: User = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.security_rev, None);
         assert_eq!(legacy.security_revision(), None);
         assert!(
-            !bson::to_document(&legacy)
+            !serde_json::to_value(&legacy)
+                .unwrap()
+                .as_object()
                 .unwrap()
                 .contains_key("security_rev")
         );
     }
 
     #[test]
-    fn invalid_security_revisions_round_trip_losslessly_without_authority() {
-        for raw in [
-            Bson::Null,
-            Bson::Boolean(true),
-            Bson::String("invalid".into()),
-            Bson::Double(1.0),
-            Bson::Double(1.5),
-            Bson::Int32(1),
-            Bson::Int64(0),
-            Bson::Int64(-1),
-            Bson::Int64(i64::MAX),
-            Bson::Array(vec![Bson::Int64(1)]),
-            Bson::Document(bson::doc! {"value": 1_i64}),
-        ] {
-            let mut document = bson::to_document(&user_row()).unwrap();
-            document.insert("security_rev", raw.clone());
-            let parsed: User = bson::from_document(document.clone()).unwrap();
-            assert_eq!(parsed.security_rev.as_ref(), Some(&raw));
-            assert_eq!(parsed.security_revision(), None);
-            assert_eq!(bson::to_document(&parsed).unwrap(), document);
+    fn invalid_security_revisions_never_grant_authority() {
+        for invalid in [None, Some(0), Some(-1), Some(i64::MAX)] {
+            let mut u = user_row();
+            u.security_rev = invalid;
+            assert_eq!(u.security_revision(), None);
         }
         for valid in [1_i64, i64::MAX - 1] {
             let mut u = user_row();
-            u.security_rev = Some(Bson::Int64(valid));
+            u.security_rev = Some(valid);
             assert_eq!(u.security_revision(), Some(valid));
         }
     }

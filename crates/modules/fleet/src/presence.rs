@@ -14,7 +14,7 @@
 //!     transitions that have NO socket moment (half-open legs, dead pods)
 //!
 //! Exactly-once across pods comes from the `agents.last_presence` ledger:
-//! every producer runs a Mongo CAS (`set_presence_if_changed`) and only the
+//! every producer runs a PostgreSQL CAS (`set_presence_if_changed`) and only the
 //! writer that actually moved the field fans out. Per-tenant batching
 //! (`rc.presence_batch_ms`, default 2 s) turns a fleet-wide reconnect storm
 //! into one event per tenant. Recipients are the tenant's members — the
@@ -32,7 +32,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use dashmap::DashMap;
 
 use crate::FleetState;
@@ -69,7 +69,7 @@ pub struct PresenceFanout {
 /// queue it for the batched fan-out. Returns whether the transition was
 /// actually queued — the sweeper uses this to gate its status-heal write.
 ///
-/// Fail-soft: a Mongo error here loses one badge event, never a session.
+/// Fail-soft: a database error here loses one badge event, never a session.
 pub async fn note_transition(
     state: &FleetState,
     tenant_id: ObjectId,
@@ -82,7 +82,12 @@ pub async fn note_transition(
         .set_presence_if_changed(agent_id, presence)
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            state
+                .core
+                .control_cache
+                .invalidate_agent_row(tenant_id, agent_id);
+        }
         Ok(false) => return false, // someone (possibly on another pod) already announced this
         Err(e) => {
             tracing::debug!(%agent_id, %presence, %e, "presence ledger CAS failed; skipping event");
@@ -261,7 +266,7 @@ pub async fn run_presence_sweep(state: &FleetState) -> usize {
         }
     }
 
-    let now_ms = bson::DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let mut queued = 0usize;
     for row in rows {
         let Some(agent_id) = row.id else { continue };
@@ -289,15 +294,26 @@ pub async fn run_presence_sweep(state: &FleetState) -> usize {
                     row.status,
                     meshharbor_remote_control::models::AgentStatus::Online
                 )
-                && let Err(e) = state
+            {
+                match state
                     .agents
                     .mark_status(
                         agent_id,
                         meshharbor_remote_control::models::AgentStatus::Offline,
                     )
                     .await
-            {
-                tracing::debug!(%agent_id, %e, "presence sweep status heal failed");
+                {
+                    Ok(true) => {
+                        state
+                            .core
+                            .control_cache
+                            .invalidate_agent_row(row.tenant_id, agent_id);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::debug!(%agent_id, %e, "presence sweep status heal failed");
+                    }
+                }
             }
         }
     }

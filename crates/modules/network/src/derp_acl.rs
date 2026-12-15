@@ -56,7 +56,7 @@
 //! netmap, which withholds the cross-zone key from an honest client, is the
 //! first line; this table is the second.
 
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -464,7 +464,7 @@ async fn rebuild_locked(state: &NetworkState, tenant_id: ObjectId, network_id: O
     // presence of ANY `temporary` guest node forces table construction &
     // enforcement even when `OverlayAclMode::Off`, isolation, and zones are
     // all disabled.
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     let nodes: Vec<_> = match state
         .overlay_nodes
         .list_active_in_network(tenant_id, network_id)
@@ -887,7 +887,7 @@ mod tests {
         };
         use tunnel_core::policy::OverlaySource;
 
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let net_id = ObjectId::new();
         let mk_node = |name: &str, ip: &str, key: DerpPubKey| OverlayNode {
@@ -1134,7 +1134,7 @@ mod tests {
         };
         use tunnel_core::policy::OverlaySource;
 
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let tid = ObjectId::new();
         let net_id = ObjectId::new();
         let cache: DerpAclCache = Arc::new(DashMap::new());

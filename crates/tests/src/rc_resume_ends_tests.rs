@@ -27,9 +27,9 @@
 
 use std::time::Duration;
 
-use bson::{DateTime, Document, doc, oid::ObjectId};
 use meshharbor_core::cluster::session_slots::SlotScope;
 use meshharbor_core::{AgentCtx, AgentResume};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_mod_fleet::hub::ResumeHello;
 use meshharbor_mod_remote::RemoteState;
 use meshharbor_remote_control::models::{EndReason, OsKind, RemoteSession};
@@ -154,17 +154,14 @@ async fn first_of(ws: &mut Ws, sid: ObjectId, ts: &[&str]) -> Option<serde_json:
 /// The row as a claim that committed first leaves it: the next number, the
 /// detach cleared (`RemoteSessionDao::commit_resume`).
 async fn commit_elsewhere(app: &TestApp, sid: ObjectId, next: i64) {
-    app.db
-        .collection::<Document>("remote_sessions")
-        .update_one(
-            doc! { "_id": sid },
-            doc! {
-                "$set": { "attach_seq": next },
-                "$unset": { "detached_at": "", "resume_by": "" },
-            },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE remote_sessions SET attach_seq = $1, detached_at = NULL, resume_by = NULL WHERE id = $2",
+    )
+    .bind(i32::try_from(next).unwrap())
+    .bind(sid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 }
 
 /// Review 2, N3 — the device enters the scope while a session runs: its
@@ -221,7 +218,7 @@ async fn a_session_its_viewer_was_never_told_it_may_hold_ends_at_the_devices_soc
     let r = wait_row(&app, sid, "the row ends as today", ended).await;
     assert_eq!(end_reason(&r), Some("agent_disconnect"), "{r}");
     assert!(
-        !r.contains_key("detached_at") && !r.contains_key("end_source"),
+        r.detached_at.is_none() && r.end_source.is_none(),
         "never detached, and an end that was seen: {r}"
     );
     assert!(app.state.fleet().rc_hub.session_snapshot(sid).is_none());
@@ -251,15 +248,18 @@ async fn a_claim_whose_gate_cannot_be_run_ends_the_row_it_refuses() {
     wait_row(&app, sid, "the session goes live", open).await;
     drop_socket(agent).await;
     let before = wait_row(&app, sid, "the row records the detach", detached).await;
-    let detached_at = *before.get_datetime("detached_at").unwrap();
+    let detached_at = before.detached_at.unwrap();
 
     // The member's row in the org cannot be read: the gate decides nothing.
-    let members = app.db.collection::<Document>("tenant_members");
-    let filter = doc! { "tenant_id": tenant_of(&seeded), "user_id": oid(&seeded.member.id) };
-    members
-        .update_one(filter, doc! { "$set": { "role_ids": "unreadable" } })
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tenant_members SET role_ids = ARRAY['unreadable']::text[] \
+         WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant_of(&seeded))
+    .bind(oid(&seeded.member.id))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let mut agent2 = hello(&app, &token, &[RESUME], &[sid]).await;
     let answer = answer_for(&mut agent2, sid, WITHIN)
@@ -269,10 +269,10 @@ async fn a_claim_whose_gate_cannot_be_run_ends_the_row_it_refuses() {
     assert_eq!(answer["reason"], "agent_disconnect", "{answer}");
     let r = wait_row(&app, sid, "the refused claim ends the row", ended).await;
     assert_eq!(end_reason(&r), Some("agent_disconnect"), "{r}");
-    assert_eq!(r.get_str("end_source"), Ok("registration"), "{r}");
+    assert_eq!(r.end_source.as_deref(), Some("registration"), "{r}");
     assert_eq!(
-        r.get_datetime("ended_at").unwrap(),
-        &detached_at,
+        r.ended_at.unwrap(),
+        detached_at,
         "dated by the row's own last clock: {r}"
     );
 }
@@ -293,18 +293,16 @@ async fn a_claim_whose_window_closes_before_its_commit_ends_the_row() {
     wait_row(&app, sid, "the session goes live", open).await;
     drop_socket(agent).await;
     let before = wait_row(&app, sid, "the row records the detach", detached).await;
-    let detached_at = *before.get_datetime("detached_at").unwrap();
+    let detached_at = before.detached_at.unwrap();
 
     // The claim read the row while its window was open ...
     let read = as_read(&app, tenant, sid).await;
-    assert!(read.resume_by.is_some_and(|by| by > DateTime::now()));
+    assert!(read.resume_by.is_some_and(|by| by > now_ms_truncated()));
     // ... and the window closed before it committed.
-    app.db
-        .collection::<Document>("remote_sessions")
-        .update_one(
-            doc! { "_id": sid },
-            doc! { "$set": { "resume_by": DateTime::from_millis(now_ms() - 1000) } },
-        )
+    sqlx::query("UPDATE remote_sessions SET resume_by = $1 WHERE id = $2")
+        .bind(from_millis(now_ms() - 1000))
+        .bind(sid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -326,8 +324,8 @@ async fn a_claim_whose_window_closes_before_its_commit_ends_the_row() {
     );
     let r = wait_row(&app, sid, "the refused claim ends the row", ended).await;
     assert_eq!(end_reason(&r), Some("agent_disconnect"), "{r}");
-    assert_eq!(r.get_str("end_source"), Ok("registration"), "{r}");
-    assert_eq!(r.get_datetime("ended_at").unwrap(), &detached_at, "{r}");
+    assert_eq!(r.end_source.as_deref(), Some("registration"), "{r}");
+    assert_eq!(r.ended_at.unwrap(), detached_at, "{r}");
 }
 
 /// P1b-1's review, M4 — this connection's claim read the row at number 0,
@@ -463,16 +461,14 @@ async fn the_devices_own_end_replaces_an_end_inferred_before_this_connection() {
     let tenant = tenant_of(&seeded);
     let ctl = oid(&seeded.admin.id);
     let base = now_ms() - 3600 * 1000;
-    let at = DateTime::from_millis;
-    let inferred = |source: &str, ended_ms: i64| {
-        doc! {
-            "phase": "closed",
-            "ended_at": at(ended_ms),
-            "end_reason": "agent_disconnect",
-            "end_source": source,
-            "detached_at": at(ended_ms),
-            "resume_by": at(ended_ms + 60_000),
-        }
+    let at = from_millis;
+    let apply_inferred = |r: &mut crate::rc_resume_claim_tests::SessionRow, source: &str, ended_ms: i64| {
+        r.phase = "closed".into();
+        r.ended_at = Some(at(ended_ms));
+        r.end_reason = Some("agent_disconnect".into());
+        r.end_source = Some(source.into());
+        r.detached_at = Some(at(ended_ms));
+        r.resume_by = Some(at(ended_ms + 60_000));
     };
     let (swept, registered, seen, others, closed) = (
         ObjectId::new(),
@@ -485,72 +481,43 @@ async fn the_devices_own_end_replaces_an_end_inferred_before_this_connection() {
     // last clock, marked `backfill`.
     insert(
         &app,
-        leftover(
-            closed,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            doc! {
-                "phase": "closed",
-                "stats_at": at(base + 120_000),
-                "ended_at": at(base + 120_000),
-                "end_reason": "agent_disconnect",
-                "end_source": "backfill",
-            },
-        ),
+        leftover(closed, agent_id, tenant, ctl, base, |r| {
+            r.phase = "closed".into();
+            r.stats_at = Some(at(base + 120_000));
+            r.ended_at = Some(at(base + 120_000));
+            r.end_reason = Some("agent_disconnect".into());
+            r.end_source = Some("backfill".into());
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            swept,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            inferred("sweep", base + 600_000),
-        ),
+        leftover(swept, agent_id, tenant, ctl, base, |r| {
+            apply_inferred(r, "sweep", base + 600_000);
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            registered,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            inferred("registration", base + 900_000),
-        ),
+        leftover(registered, agent_id, tenant, ctl, base, |r| {
+            apply_inferred(r, "registration", base + 900_000);
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            seen,
-            agent_id,
-            tenant,
-            ctl,
-            base,
-            doc! {
-                "phase": "closed",
-                "ended_at": at(base + 300_000),
-                "end_reason": "agent_disconnect",
-            },
-        ),
+        leftover(seen, agent_id, tenant, ctl, base, |r| {
+            r.phase = "closed".into();
+            r.ended_at = Some(at(base + 300_000));
+            r.end_reason = Some("agent_disconnect".into());
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            others,
-            other_agent,
-            tenant,
-            ctl,
-            base,
-            inferred("sweep", base + 600_000),
-        ),
+        leftover(others, other_agent, tenant, ctl, base, |r| {
+            apply_inferred(r, "sweep", base + 600_000);
+        }),
     )
     .await;
     let untouched = [
@@ -582,13 +549,13 @@ async fn the_devices_own_end_replaces_an_end_inferred_before_this_connection() {
         (registered, "idle_timeout", base + 900_000),
     ] {
         let r = wait_row(&app, sid, reason, |r| end_reason(r) == Some(reason)).await;
-        assert_eq!(r.get_str("phase"), Ok("closed"), "{r}");
+        assert_eq!(r.phase.as_str(), "closed", "{r}");
         assert!(
-            !r.contains_key("end_source"),
+            r.end_source.is_none(),
             "the device saw the end, so it is no longer inferred: {r}"
         );
         assert_eq!(
-            r.get_datetime("ended_at").unwrap().timestamp_millis(),
+            r.ended_at.unwrap().timestamp_millis(),
             ended_ms,
             "the row's own last clock stands: {r}"
         );
@@ -637,13 +604,13 @@ async fn a_resume_its_viewer_never_rejoins_ends_marked_hold_expired() {
     let last = events
         .iter()
         .rev()
-        .find(|e| e.get_str("kind") == Ok("session_ended"))
+        .find(|e| e["kind"].as_str() == Some("session_ended"))
         .unwrap();
-    assert_eq!(last.get_str("limit"), Ok("hold_expired"), "{last}");
+    assert_eq!(last["limit"].as_str(), Some("hold_expired"), "{last}");
     let r = wait_row(&app, sid, "the row ends", ended).await;
     assert_eq!(end_reason(&r), Some("controller_hangup"), "{r}");
     assert!(
-        !r.contains_key("end_source"),
+        r.end_source.is_none(),
         "the session's time is real, not inferred: {r}"
     );
 }
@@ -706,7 +673,7 @@ async fn an_end_someone_asks_for_never_overwrites_an_inferred_one() {
         .await
         .expect("pod 2 announces the window");
     let inferred = wait_row(&app2, sid, "the registration read ends the row", |r| {
-        ended(r) && r.get_str("end_source") == Ok("registration")
+        ended(r) && r.end_source.as_deref() == Some("registration")
     })
     .await;
     assert!(
@@ -718,13 +685,19 @@ async fn an_end_someone_asks_for_never_overwrites_an_inferred_one() {
     assert_eq!(body["terminated"], true, "pod 1 ended its copy: {body}");
     tokio::time::sleep(Duration::from_millis(600)).await;
     let r = row(&app1, sid).await;
-    for field in ["phase", "ended_at", "end_reason", "end_source"] {
-        assert_eq!(
-            r.get(field),
-            inferred.get(field),
-            "{field}: the inferred end stands: {r}"
-        );
-    }
+    assert_eq!(r.phase, inferred.phase, "phase: the inferred end stands: {r}");
+    assert_eq!(
+        r.ended_at, inferred.ended_at,
+        "ended_at: the inferred end stands: {r}"
+    );
+    assert_eq!(
+        r.end_reason, inferred.end_reason,
+        "end_reason: the inferred end stands: {r}"
+    );
+    assert_eq!(
+        r.end_source, inferred.end_source,
+        "end_source: the inferred end stands: {r}"
+    );
     drop_socket(half_open).await;
 }
 

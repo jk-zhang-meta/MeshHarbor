@@ -27,7 +27,7 @@
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use meshharbor_remote_control::signaling::{ClientMsg, ServerMsg};
 use std::sync::Arc;

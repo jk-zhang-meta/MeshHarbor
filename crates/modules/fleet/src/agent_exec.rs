@@ -42,7 +42,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{DateTimeExt, DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::{
     error::Error as HubError,
@@ -155,9 +155,8 @@ pub struct ExecPolicyBody {
 }
 
 impl From<ExecPolicy> for ExecPolicyBody {
-    /// The stored policy as the dashboard reads it back — hex ids, because
-    /// bson's `ObjectId` serialises to `{"$oid": …}` and no client here parses
-    /// that.
+    /// The stored policy as the dashboard reads it back — explicit hex ids so
+    /// the wire contract stays stable across storage engines.
     ///
     /// The source is destructured EXHAUSTIVELY on purpose, the same rule
     /// `SshPolicy::split` follows: this projection is what a dialog re-saves,
@@ -188,10 +187,9 @@ impl From<ExecPolicy> for ExecPolicyBody {
 
 /// One audit row as the API renders it.
 ///
-/// Deliberately NOT `ExecAuditEvent` straight off the wire: bson's `ObjectId`
-/// and `DateTime` serialise to extended JSON (`{"$oid": …}` / `{"$date": …}`),
-/// which no client here parses. Every other route in this codebase projects
-/// through a DTO with hex ids + RFC3339 timestamps, and this one has to as
+/// Deliberately NOT `ExecAuditEvent` straight off the wire: every route in
+/// this codebase projects through a DTO with hex ids + RFC3339 timestamps,
+/// and this one has to as well.
 /// well or the audit table renders `[object Object]`.
 #[derive(Debug, Serialize)]
 pub struct ExecAuditRow {
@@ -234,7 +232,7 @@ impl From<ExecAuditEvent> for ExecAuditRow {
             source: e.source,
             shell: e.shell,
             command: e.command,
-            at: e.at.try_to_rfc3339_string().unwrap_or_default(),
+            at: e.at.to_rfc3339_utc(),
             exit_code: e.exit_code,
             duration_ms: e.duration_ms,
             denied: e.denied,
@@ -342,7 +340,7 @@ pub async fn authorize(
 
     // Gate 1 — active tenant + org kill-switch. Checked first because it is the
     // cheapest and the most likely reason a fleet says no.
-    let tenant = match state.tenants.base.find_by_id(tenant_id).await {
+    let tenant = match state.tenants.find_by_id(tenant_id).await {
         Ok(t) => t,
         Err(_) => return Err(ExecDenyReason::OrgDisabled),
     };
@@ -366,9 +364,16 @@ pub async fn authorize(
         Vec::new()
     } else {
         state
-            .tenants
-            .member_role_ids(tenant_id, caller.user_id)
+            .core
+            .control_cache
+            .tenant_members
+            .get_or_load(&(tenant_id, caller.user_id), || {
+                state.tenants.find_member(tenant_id, caller.user_id)
+            })
             .await
+            .ok()
+            .flatten()
+            .map(|m| m.role_ids)
             .unwrap_or_default()
     };
     authorize_policy_gates(
@@ -467,7 +472,7 @@ pub async fn dispatch(
         source: caller.source.to_string(),
         shell: shell.clone(),
         command: body.command.clone(),
-        at: DateTime::now(),
+        at: now_ms_truncated(),
         exit_code: None,
         duration_ms: None,
         denied: None,
@@ -696,7 +701,7 @@ async fn run_via_service(
     authorization_started: DateTime,
     access_epoch: &str,
 ) -> Result<ExecOutcome, HubError> {
-    let now_ms = DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 4);
     // `deadline` is `timeout + RESULT_GRACE`, plus `CONSENT_GRACE` when a
     // prompt comes first; take the command's own budget and the result
@@ -718,8 +723,8 @@ async fn run_via_service(
         run_as: run_as.wire().to_string(),
         state: ExecPending::PENDING.to_string(),
         created_at: authorization_started,
-        claim_by: DateTime::from_millis(claim_by_ms),
-        expires_at: DateTime::from_millis(now_ms + ms(deadline) + PENDING_RETAIN_MS),
+        claim_by: from_millis(claim_by_ms),
+        expires_at: from_millis(now_ms + ms(deadline) + PENDING_RETAIN_MS),
         claimed_at: None,
         outcome: None,
     };
@@ -889,7 +894,6 @@ async fn load_agent(
 async fn http_caller(state: &FleetState, auth: &AuthUser) -> Caller {
     let display = state
         .users
-        .base
         .find_by_id(auth.user_id)
         .await
         .map(|u| u.display_name)
@@ -1077,10 +1081,12 @@ pub async fn set_policy(
         shells: body.shells.clone(),
         run_as,
     };
+    let target_aid = agent.id.unwrap_or_default();
     state
         .agents
-        .update_exec_policy(tid, agent.id.unwrap_or_default(), &policy)
+        .update_exec_policy(tid, target_aid, &policy)
         .await?;
+    crate::invalidate_agent_row_cluster(&state, tid, target_aid).await;
     info!(
         agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode, run_as = run_as.wire(),
         "fleet-rpc: exec policy updated"
@@ -1118,7 +1124,7 @@ pub async fn get_org_settings(
         "MANAGE_AGENTS",
     )
     .await?;
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(OrgExecSettings {
         remote_exec_enabled: tenant.settings.remote_exec_enabled,
         exec_require_system: Some(tenant.settings.exec_require_system),
@@ -1161,6 +1167,7 @@ pub async fn set_org_settings(
             "fleet-rpc: org exec_require_system changed"
         );
     }
+    state.core.control_cache.invalidate_tenant(tid);
     Ok(Json(OrgExecSettings {
         remote_exec_enabled: tenant.settings.remote_exec_enabled,
         exec_require_system: Some(tenant.settings.exec_require_system),

@@ -61,9 +61,18 @@ fn relay_qualifier(p: &PeerInfo) -> Option<String> {
 }
 
 pub struct SysSampler {
+    #[cfg(not(target_os = "linux"))]
     sys: sysinfo::System,
+    #[cfg(not(target_os = "linux"))]
     networks: sysinfo::Networks,
+    #[cfg(not(target_os = "linux"))]
     pid: Option<sysinfo::Pid>,
+    #[cfg(target_os = "linux")]
+    page_size: u64,
+    #[cfg(target_os = "linux")]
+    clk_tck: f64,
+    #[cfg(target_os = "linux")]
+    prev_cpu: Option<(u64, std::time::Instant)>,
 }
 
 impl Default for SysSampler {
@@ -72,19 +81,123 @@ impl Default for SysSampler {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_statm_rss_mb(statm: &str, page_size: u64) -> u32 {
+    let rss_pages = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let bytes = rss_pages.saturating_mul(page_size);
+    (bytes / (1024 * 1024)).min(u64::from(u32::MAX)) as u32
+}
+
+/// Parse `(utime + stime)` clock ticks from `/proc/self/stat`, locating the
+/// last `')'` so process names containing spaces or parentheses parse safely.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_stat_cpu_ticks(stat: &str) -> Option<u64> {
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat[rparen + 1..].split_whitespace();
+    // After `)`, field 3 (state) is index 0; utime is field 14 (index 11) and
+    // stime is field 15 (index 12).
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+/// Sum cumulative `(rx_bytes, tx_bytes)` across all interfaces in `/proc/net/dev`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_net_dev(net_dev: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in net_dev.lines().skip(2) {
+        let Some((_iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut cols = rest.split_whitespace();
+        let rx = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        // Column 0 is rx_bytes; column 8 (7 further skips) is tx_bytes.
+        let tx = cols.nth(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        rx_total = rx_total.saturating_add(rx);
+        tx_total = tx_total.saturating_add(tx);
+    }
+    (rx_total, tx_total)
+}
+
 impl SysSampler {
     pub fn new() -> Self {
-        Self {
-            sys: sysinfo::System::new(),
-            networks: sysinfo::Networks::new_with_refreshed_list(),
-            pid: sysinfo::get_current_pid().ok(),
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` and `sysconf(_SC_CLK_TCK)` are
+            // standard POSIX read-only queries with no preconditions.
+            let page_size = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+                n if n > 0 => n as u64,
+                _ => 4096,
+            };
+            let clk_tck = match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
+                n if n > 0 => n as f64,
+                _ => 100.0,
+            };
+            Self {
+                page_size,
+                clk_tck,
+                prev_cpu: None,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                sys: sysinfo::System::new(),
+                networks: sysinfo::Networks::new_with_refreshed_list(),
+                pid: sysinfo::get_current_pid().ok(),
+            }
         }
     }
 
-    /// `tunnel_bytes` is `(rx, tx)` summed across this daemon's live tunnel
-    /// forwards — passed in rather than read here so telemetry stays free of
-    /// a dependency on the tunnel client hub.
-    pub fn sample(&mut self, view: &OverlayView, tunnel_bytes: (u64, u64)) -> AgentSysStats {
+    #[cfg(target_os = "linux")]
+    fn sample_proc_and_net(&mut self) -> (u32, f32, u64, u64) {
+        let rss_mb = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .map(|s| parse_linux_statm_rss_mb(&s, self.page_size))
+            .unwrap_or(0);
+
+        let now = std::time::Instant::now();
+        let cpu_pct = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|s| parse_linux_stat_cpu_ticks(&s))
+            .map(|ticks| {
+                let pct = match self.prev_cpu {
+                    Some((prev_ticks, prev_at)) => {
+                        let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                        if dt > 0.0 {
+                            let delta = ticks.saturating_sub(prev_ticks) as f64;
+                            let val = (delta / self.clk_tck / dt) * 100.0;
+                            if val.is_finite() && val >= 0.0 {
+                                val as f32
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => 0.0,
+                };
+                self.prev_cpu = Some((ticks, now));
+                pct
+            })
+            .unwrap_or(0.0);
+
+        let (net_rx_bytes, net_tx_bytes) = std::fs::read_to_string("/proc/net/dev")
+            .ok()
+            .map(|s| parse_linux_net_dev(&s))
+            .unwrap_or((0, 0));
+
+        (rss_mb, cpu_pct, net_rx_bytes, net_tx_bytes)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn sample_proc_and_net(&mut self) -> (u32, f32, u64, u64) {
         let (rss_mb, cpu_pct) = match self.pid {
             Some(pid) => {
                 self.sys
@@ -107,6 +220,14 @@ impl SysSampler {
             net_rx_bytes = net_rx_bytes.saturating_add(data.total_received());
             net_tx_bytes = net_tx_bytes.saturating_add(data.total_transmitted());
         }
+        (rss_mb, cpu_pct, net_rx_bytes, net_tx_bytes)
+    }
+
+    /// `tunnel_bytes` is `(rx, tx)` summed across this daemon's live tunnel
+    /// forwards — passed in rather than read here so telemetry stays free of
+    /// a dependency on the tunnel client hub.
+    pub fn sample(&mut self, view: &OverlayView, tunnel_bytes: (u64, u64)) -> AgentSysStats {
+        let (rss_mb, cpu_pct, net_rx_bytes, net_tx_bytes) = self.sample_proc_and_net();
 
         let (mut direct, mut relay, mut derp) = (0u32, 0u32, 0u32);
         let mut rtts: Vec<u32> = Vec::new();
@@ -409,5 +530,20 @@ mod tests {
             out.links[4].carrier, "derp",
             "debug fallback still splits derp"
         );
+    }
+
+    #[test]
+    fn linux_procfs_parsers_handle_parens_spaces_statm_and_net_dev() {
+        assert_eq!(parse_linux_statm_rss_mb("10000 8192 500 1 0 1 0\n", 4096), 32);
+        // Process name with spaces and nested parentheses before field 3 (`S`).
+        let stat = "12345 (my (weird) proc) S 1 2 3 4 5 6 7 8 9 10 150 75 0 0 20 0 1 0 999";
+        assert_eq!(parse_linux_stat_cpu_ticks(stat), Some(225));
+        let net_dev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 1000       10    0    0    0     0          0         0     2000       10    0    0    0     0       0          0
+  eth0: 50000     100    0    0    0     0          0         0    80000      200    0    0    0     0       0          0
+";
+        assert_eq!(parse_linux_net_dev(net_dev), (51_000, 82_000));
     }
 }

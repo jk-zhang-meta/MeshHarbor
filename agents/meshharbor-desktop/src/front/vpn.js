@@ -863,8 +863,11 @@
     return draft.dirty;
   }
 
-  function createTargetDraftStore() {
+  function createTargetDraftStore(onChange) {
     const map = Object.create(null);
+    const notify = () => {
+      if (typeof onChange === 'function') onChange();
+    };
     return {
       get(key) {
         const k = key || 'local';
@@ -899,6 +902,7 @@
         }
         recomputeDraftDirty(next);
         map[k] = next;
+        notify();
         return next;
       },
       patch(key, partial) {
@@ -925,6 +929,7 @@
         }
         recomputeDraftDirty(next);
         map[k] = next;
+        notify();
         return next;
       },
       hydrate(key, serverFields, force) {
@@ -957,6 +962,7 @@
         }
         recomputeDraftDirty(next);
         map[k] = next;
+        notify();
         return next;
       },
       setGroupSelection(key, group, member) {
@@ -974,6 +980,7 @@
         });
         recomputeDraftDirty(next);
         map[k] = next;
+        notify();
         return next;
       },
       confirmGroupSelection(key, group, confirmedMember, savedVersion) {
@@ -994,6 +1001,7 @@
         });
         recomputeDraftDirty(next);
         map[k] = next;
+        notify();
         return next;
       },
       rollbackGroupSelection(key, group, prevMember) {
@@ -1012,6 +1020,7 @@
         });
         recomputeDraftDirty(next);
         map[k] = next;
+        notify();
         return next;
       },
       markSaved(key, savedVersion, fieldSubset) {
@@ -1035,10 +1044,12 @@
         const next = Object.assign({}, cur, { dirtyFields, dirtyGroups });
         recomputeDraftDirty(next);
         map[k] = next;
+        notify();
         return next;
       },
       resetAll() {
         for (const k of Object.keys(map)) delete map[k];
+        notify();
       },
       keys() {
         return Object.keys(map);
@@ -1235,7 +1246,41 @@
   const R = root.MeshHarbor;
   const { $, invoke, show, hide, on, get, navigate, currentView, fmtBytes, formatGuiError } = R;
 
-  const drafts = createTargetDraftStore();
+  const drafts = createTargetDraftStore(() => syncVpnDraftLease());
+
+  function isTransitDraftDirty(tf) {
+    if (!tf) return false;
+    return (
+      Boolean(tf.target_exit_node_id) ||
+      Boolean(tf.target_user_id) ||
+      (tf.mode && tf.mode !== 'auto') ||
+      (Array.isArray(tf.pinned_entry_node_ids) && tf.pinned_entry_node_ids.length > 0) ||
+      (Array.isArray(tf.protocol_order) && tf.protocol_order.length > 0) ||
+      Boolean(tf.forbid_direct_udp)
+    );
+  }
+
+  function hasDirtyVpnDrafts() {
+    if (typeof st === 'undefined') return false;
+    if (st.saving) return true;
+    const local = drafts.get('local');
+    if (local && local.dirty) return true;
+    if (isTransitDraftDirty(st.transitFormDraft)) return true;
+    for (const nd of Object.values(st.adminNodeDrafts || {})) {
+      if (nd && nd.dirty) return true;
+    }
+    for (const gd of Object.values(st.adminGrantDrafts || {})) {
+      if (gd && gd.dirty) return true;
+    }
+    return false;
+  }
+
+  // P0-1: independently owned dirty-form eviction lease for VPN drafts.
+  function syncVpnDraftLease() {
+    if (R && typeof R.setLifecycleLease === 'function') {
+      R.setLifecycleLease('vpn_draft_dirty', hasDirtyVpnDrafts());
+    }
+  }
 
   const st = {
     tab: 'home',
@@ -2663,7 +2708,7 @@
         if (nd.vpn_role === rVal) o.selected = true;
         roleSel.appendChild(o);
       }
-      roleSel.addEventListener('change', () => { nd.vpn_role = roleSel.value; nd.dirty = true; });
+      roleSel.addEventListener('change', () => { nd.vpn_role = roleSel.value; nd.dirty = true; syncVpnDraftLease(); });
       roleWrap.append(roleLbl, roleSel);
 
       const regWrap = document.createElement('div');
@@ -2694,7 +2739,7 @@
       regLblInput.type = 'text';
       regLblInput.value = nd.vpn_region_label || '';
       regLblInput.placeholder = '🇯🇵 日本';
-      regLblInput.addEventListener('input', () => { nd.vpn_region_label = regLblInput.value; nd.dirty = true; });
+      regLblInput.addEventListener('input', () => { nd.vpn_region_label = regLblInput.value; nd.dirty = true; syncVpnDraftLease(); });
       regSel.addEventListener('change', () => {
         nd.vpn_region = regSel.value;
         nd.dirty = true;
@@ -2703,6 +2748,7 @@
           nd.vpn_region_label = found.label;
           regLblInput.value = found.label;
         }
+        syncVpnDraftLease();
       });
       regLblWrap.append(regLblTitle, regLblInput);
 
@@ -2715,7 +2761,7 @@
       hostInput.type = 'text';
       hostInput.value = nd.vpn_public_host || '';
       hostInput.placeholder = 'jp1.example.com';
-      hostInput.addEventListener('input', () => { nd.vpn_public_host = hostInput.value; nd.dirty = true; });
+      hostInput.addEventListener('input', () => { nd.vpn_public_host = hostInput.value; nd.dirty = true; syncVpnDraftLease(); });
       hostWrap.append(hostLbl, hostInput);
 
       const portWrap = document.createElement('div');
@@ -2729,7 +2775,7 @@
       portInput.max = '65535';
       portInput.value = nd.vpn_flow_port ? String(nd.vpn_flow_port) : '';
       portInput.placeholder = '18443';
-      portInput.addEventListener('input', () => { nd.vpn_flow_port = portInput.value; nd.dirty = true; });
+      portInput.addEventListener('input', () => { nd.vpn_flow_port = portInput.value; nd.dirty = true; syncVpnDraftLease(); });
       portWrap.append(portLbl, portInput);
 
       const multWrap = document.createElement('div');
@@ -2744,7 +2790,7 @@
       multInput.step = '0.1';
       multInput.value = String(nd.vpn_traffic_multiplier ?? 1.0);
       multInput.placeholder = '1.0';
-      multInput.addEventListener('input', () => { nd.vpn_traffic_multiplier = multInput.value; nd.dirty = true; });
+      multInput.addEventListener('input', () => { nd.vpn_traffic_multiplier = multInput.value; nd.dirty = true; syncVpnDraftLease(); });
       multWrap.append(multLbl, multInput);
 
       ctrl.append(roleWrap, regWrap, regLblWrap, hostWrap, portWrap, multWrap);
@@ -2773,6 +2819,7 @@
             nd.enabled_protocols = nd.enabled_protocols.filter((p) => p !== proto.id);
             nd.vpn_endpoints = nd.vpn_endpoints.filter((e) => e.protocol !== proto.id);
           }
+          syncVpnDraftLease();
         });
         const span = document.createElement('span');
         span.textContent = proto.label;
@@ -2847,6 +2894,7 @@
           } else {
             tf.pinned_entry_node_ids = tf.pinned_entry_node_ids.filter((id) => id !== n.node_id);
           }
+          syncVpnDraftLease();
         });
         const sp = document.createElement('span');
         sp.textContent = n.name;
@@ -2870,6 +2918,7 @@
           } else {
             tf.protocol_order = tf.protocol_order.filter((id) => id !== p.id);
           }
+          syncVpnDraftLease();
         });
         const sp = document.createElement('span');
         sp.textContent = p.label;
@@ -3021,6 +3070,7 @@
             } else {
               gd.allowed_exit_node_ids = gd.allowed_exit_node_ids.filter((x) => x !== n.node_id);
             }
+            syncVpnDraftLease();
           });
           const sp = document.createElement('span');
           sp.textContent = n.name;
@@ -3049,6 +3099,7 @@
             } else {
               gd.allowed_entry_node_ids = gd.allowed_entry_node_ids.filter((x) => x !== n.node_id);
             }
+            syncVpnDraftLease();
           });
           const sp = document.createElement('span');
           sp.textContent = n.name;
@@ -3062,7 +3113,7 @@
         const dirCb = document.createElement('input');
         dirCb.type = 'checkbox';
         dirCb.checked = Boolean(gd.allow_direct_exit);
-        dirCb.addEventListener('change', () => { gd.allow_direct_exit = dirCb.checked; gd.dirty = true; });
+        dirCb.addEventListener('change', () => { gd.allow_direct_exit = dirCb.checked; gd.dirty = true; syncVpnDraftLease(); });
         const dirSp = document.createElement('span');
         dirSp.textContent = t('vpn.grants.allowDirect', null, 'Allow Direct Exit');
         dirWrap.append(dirCb, dirSp);
@@ -3104,7 +3155,67 @@
     }
   }
 
-  function switchTab(next) {
+  const VPN_SUBTAB_STORAGE_KEY = 'meshharbor-desktop:vpn:active-tab';
+
+  function persistVpnSubtab() {
+    const route =
+      '/vpn' +
+      (st.tab !== 'home'
+        ? '?tab=' +
+          st.tab +
+          (st.tab === 'settings' && st.adminSubTab !== 'nodes' ? '&admin=' + st.adminSubTab : '')
+        : '');
+    if (R && typeof R.reportRoute === 'function' && currentView && currentView() === 'vpn') {
+      R.reportRoute(route);
+    }
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        localStorage.setItem(VPN_SUBTAB_STORAGE_KEY, JSON.stringify({ tab: st.tab, adminSubTab: st.adminSubTab }));
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function restoreVpnSubtabFromRouteOrStorage() {
+    const allowed = ['home', 'proxies', 'connections', 'rules', 'settings'];
+    const adminAllowed = ['nodes', 'transit', 'grants'];
+    let tab = null;
+    let adminSub = null;
+    try {
+      const q = R && typeof R.currentQuery === 'function' ? R.currentQuery() : null;
+      if (q) {
+        const qt = q.get('tab');
+        if (qt && allowed.includes(qt)) tab = qt;
+        const qa = q.get('admin');
+        if (qa && adminAllowed.includes(qa)) adminSub = qa;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    if (!tab) {
+      try {
+        if (typeof localStorage !== 'undefined' && localStorage) {
+          const raw = localStorage.getItem(VPN_SUBTAB_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && allowed.includes(parsed.tab)) tab = parsed.tab;
+            if (parsed && adminAllowed.includes(parsed.adminSubTab)) adminSub = parsed.adminSubTab;
+          }
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    if (adminSub && adminSub !== st.adminSubTab) {
+      switchAdminSubTab(adminSub, { skipPersist: true });
+    }
+    if (tab && tab !== st.tab) {
+      switchTab(tab, { skipPersist: true });
+    }
+  }
+
+  function switchTab(next, opts) {
     const allowed = ['home', 'proxies', 'connections', 'rules', 'settings'];
     const tab = allowed.includes(next) ? next : 'home';
     st.tab = tab;
@@ -3117,6 +3228,9 @@
       const panel = $('vpn-panel-' + id);
       if (panel) panel.hidden = id !== tab;
     }
+    if (!(opts && opts.skipPersist)) {
+      persistVpnSubtab();
+    }
     renderActiveTab(true);
     if (tab === 'rules' && (st.ruleTestQuery || '').trim()) {
       scheduleRuleTestEval(0);
@@ -3126,7 +3240,7 @@
     }
   }
 
-  function switchAdminSubTab(next) {
+  function switchAdminSubTab(next, opts) {
     const allowed = ['nodes', 'transit', 'grants'];
     const sub = allowed.includes(next) ? next : 'nodes';
     st.adminSubTab = sub;
@@ -3138,6 +3252,9 @@
     for (const id of allowed) {
       const panel = $('vpn-panel-admin-' + id);
       if (panel) panel.hidden = id !== sub;
+    }
+    if (!(opts && opts.skipPersist)) {
+      persistVpnSubtab();
     }
     if (isPersonalReady() && isAdminTopology(st.topology)) {
       renderActiveAdminSubTab();
@@ -3317,6 +3434,7 @@
           : makeAdminGrantDraftFromServer(m);
       }
       st.adminGrantDrafts = nextGrantDrafts;
+      syncVpnDraftLease();
 
       if (st.tab === 'settings') renderActiveAdminSubTab();
     } catch (err) {
@@ -3364,6 +3482,7 @@
           st.adminNodeDrafts = Object.create(null);
           st.adminGrantDrafts = Object.create(null);
           st.adminLoaded = false;
+          syncVpnDraftLease();
         }
       } else if (topoRes.status === 'rejected') {
         st.topologyLoadError = t('vpn.err.load', { err: parseErr(topoRes.reason) }, 'VPN load error: ' + parseErr(topoRes.reason));
@@ -3430,6 +3549,7 @@
     }
 
     st.saving = true;
+    syncVpnDraftLease();
     st.pollSeq += 1;
     clearPollTimer();
     setActionError(null);
@@ -3542,6 +3662,7 @@
       renderActiveTab(false);
     } finally {
       st.saving = false;
+      syncVpnDraftLease();
       renderSaveButtonState();
       if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
@@ -3608,6 +3729,7 @@
       await invoke('cmd_vpn_admin_node_update', { nodeId, update });
       if (!isSessionStillValid(epoch)) return;
       nd.dirty = false;
+      syncVpnDraftLease();
       setNotice(t('vpn.notice.nodeSaved', null, 'Node VPN configuration saved.'));
       await fetchAdminData();
       if (!isSessionStillValid(epoch)) return;
@@ -3639,6 +3761,7 @@
       if (!isSessionStillValid(epoch)) return;
       st.adminTransit = (res && res.policies) || [];
       st.transitFormDraft = defaultTransitFormDraft();
+      syncVpnDraftLease();
       setNotice(t('vpn.notice.transitSaved', null, 'Transit policy updated.'));
       renderAdminTransit();
     } catch (err) {
@@ -3727,6 +3850,7 @@
       });
       if (!isSessionStillValid(epoch)) return;
       gd.dirty = false;
+      syncVpnDraftLease();
       setNotice(t('vpn.notice.grantSaved', { rev: updated.credential_rev || 0 }, 'Account grant saved (rev ' + (updated.credential_rev || 0) + ').'));
       await fetchAdminData();
     } catch (err) {
@@ -3799,6 +3923,7 @@
     st.actionError = null;
     st.runtimeError = null;
     drafts.resetAll();
+    syncVpnDraftLease();
     setNotice(null);
     renderErrorBanner();
 
@@ -3837,8 +3962,15 @@
     }
 
     // Re-sync tab visibility & ARIA state back to Home + Admin Nodes.
-    switchTab('home');
-    switchAdminSubTab('nodes');
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        localStorage.removeItem(VPN_SUBTAB_STORAGE_KEY);
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    switchTab('home', { skipPersist: true });
+    switchAdminSubTab('nodes', { skipPersist: true });
     renderHeaderChrome();
   }
 
@@ -4087,24 +4219,28 @@
     if (transitExitEl) {
       transitExitEl.addEventListener('change', () => {
         st.transitFormDraft.target_exit_node_id = transitExitEl.value || '';
+        syncVpnDraftLease();
       });
     }
     const transitUserEl = $('vpn-transit-user');
     if (transitUserEl) {
       transitUserEl.addEventListener('change', () => {
         st.transitFormDraft.target_user_id = transitUserEl.value || '';
+        syncVpnDraftLease();
       });
     }
     const transitModeEl = $('vpn-transit-mode');
     if (transitModeEl) {
       transitModeEl.addEventListener('change', () => {
         st.transitFormDraft.mode = transitModeEl.value || 'auto';
+        syncVpnDraftLease();
       });
     }
     const transitNoUdpEl = $('vpn-transit-no-udp');
     if (transitNoUdpEl) {
       transitNoUdpEl.addEventListener('change', () => {
         st.transitFormDraft.forbid_direct_udp = Boolean(transitNoUdpEl.checked);
+        syncVpnDraftLease();
       });
     }
 
@@ -4122,10 +4258,14 @@
     }
 
     syncAccessGate(false);
+    if (currentView && currentView() === 'vpn') {
+      restoreVpnSubtabFromRouteOrStorage();
+    }
 
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'vpn') {
         if (!syncAccessGate(false) || document.hidden) return;
+        restoreVpnSubtabFromRouteOrStorage();
         renderActiveTab(false);
         void refreshLive(false);
       } else {
@@ -4133,6 +4273,14 @@
         st.ruleEvalSeq += 1;
         clearPollTimer();
         clearRuleEvalTimer();
+      }
+    });
+
+    document.addEventListener('meshharbor:daemon-events', (ev) => {
+      const detail = ev && ev.detail;
+      if (!detail || (!detail.vpn && !detail.config && !detail.reconnected)) return;
+      if (currentView() === 'vpn' && !document.hidden && isPersonalReady()) {
+        void refreshLive(false);
       }
     });
 
@@ -4163,6 +4311,7 @@
       runRuleTestEval,
       saveAdminGrant,
       renderActiveTab,
+      hasDirtyDrafts: hasDirtyVpnDrafts,
       hasActiveTimer: () => st.timer !== null || st.ruleEvalTimer !== null,
     };
   }

@@ -309,22 +309,16 @@ async fn a_quarantined_or_removed_device_cannot_renew() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("fr103refuse").await;
     let (agent_id, token) = enroll(&app, &seeded, "m-fr103-refuse").await;
-    let oid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            bson::doc! { "_id": oid },
-            bson::doc! { "$set": { "status": "quarantined" } },
-        )
+    let oid = meshharbor_id::ObjectId::parse_str(&agent_id).unwrap();
+    sqlx::query("UPDATE agents SET status = 'quarantined' WHERE id = $1")
+        .bind(oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(renew(&app, &token).await.status(), 401, "quarantined");
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            bson::doc! { "_id": oid },
-            bson::doc! { "$set": { "status": "offline" } },
-        )
+    sqlx::query("UPDATE agents SET status = 'offline' WHERE id = $1")
+        .bind(oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(renew(&app, &token).await.status(), 200, "released");
@@ -348,14 +342,13 @@ async fn a_device_with_no_row_is_refused_before_the_upgrade() {
         "a live device upgrades"
     );
     // The reaper's hard delete (`hard_delete_ephemeral`): no tombstone left.
-    let oid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
-    let gone = app
-        .db
-        .collection::<bson::Document>("agents")
-        .delete_one(bson::doc! { "_id": oid })
+    let oid = meshharbor_id::ObjectId::parse_str(&agent_id).unwrap();
+    let gone = sqlx::query("DELETE FROM agents WHERE id = $1")
+        .bind(oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    assert_eq!(gone.deleted_count, 1, "the row is gone");
+    assert_eq!(gone.rows_affected(), 1, "the row is gone");
     assert_eq!(
         upgrade_status(&app, "/ws", &token).await,
         401,

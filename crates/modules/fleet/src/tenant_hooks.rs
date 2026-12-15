@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::hooks::{TenantArchived, TenantLifecycle};
 
 use crate::FleetState;
@@ -48,8 +48,10 @@ impl TenantLifecycle for FleetTenantHooks {
                 // does. Before, its socket and even its hub entry outlived the
                 // revocation until something else dropped the socket.
                 crate::removal::kick(&self.state, id, self.state.settings.rc.removal_goodbye).await;
+                crate::invalidate_agent_cluster(&self.state, tenant_id, id).await;
             }
         }
+        self.state.core.control_cache.invalidate_tenant(tenant_id);
         self.state
             .gpu
             .revoke_ws_for_tenant(&self.state.rc_hub, tenant_id);

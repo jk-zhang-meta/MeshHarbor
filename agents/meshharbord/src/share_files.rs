@@ -32,7 +32,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::SharedSessionLease;
 
 use crate::files::FsAs;

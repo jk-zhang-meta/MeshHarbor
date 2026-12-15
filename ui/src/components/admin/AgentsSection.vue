@@ -680,7 +680,7 @@
               <span
                 v-if="companionSkew(item)"
                 class="companion-skew ml-1"
-                :title="$t('mh.dev.skewTitleLong', { desktop: companionSkew(item), daemon: item.version })"
+                :title="$t('mh.dev.skewTitleLong', { desktop: companionSkew(item), daemon: formatDisplayVersion(item.version) })"
               >
                 · {{ $t('mh.dev.desktopVersion', { v: companionSkew(item) }) }}
               </span>
@@ -1292,7 +1292,7 @@
                     size="x-small"
                     color="warning"
                     variant="tonal"
-                    :explain="$t('mh.dev.skewTitle', { desktop: companionSkew(item), daemon: item.version })"
+                    :explain="$t('mh.dev.skewTitle', { desktop: companionSkew(item), daemon: formatDisplayVersion(item.version) })"
                   >
                     {{ $t('mh.dev.desktopVersion', { v: companionSkew(item) }) }}
                   </FactChip>
@@ -2776,9 +2776,56 @@ const {
   scope: () => `${auth.user?.id ?? 'anon'}:${props.tenantId}`,
 })
 
-function fetchGrid() {
-  return deviceStore
-    .fetchDevices(props.tenantId, {
+// P1-23: Sticky reconciliation across tab hide, WS reconnect, presence
+// transitions, and concurrent in-flight fetches. Every event that may make
+// filtered membership, counts, or facets stale bumps `gridResyncWantedVersion`;
+// `gridResyncCompletedVersion` advances ONLY when a full `fetchGrid()` finishes
+// cleanly for the same tenant + query.
+let gridResyncWantedVersion = 0
+let gridResyncCompletedVersion = 0
+let activeGridFetches = 0
+let agentsSectionDisposed = false
+let gridPresenceDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+function currentGridQueryKey(): string {
+  return JSON.stringify([
+    props.tenantId,
+    gridPage.value,
+    gridPerPage.value,
+    gridSearch.value || '',
+    gridSort.value || '',
+    gridDir.value || '',
+    gridKind.value,
+    gridOwner.value || '',
+    isPlatformAdmin.value ? gridScope.value : '',
+    gridPresence.value || '',
+    gridAccess.value || '',
+    gridOs.value || '',
+    gridRole.value || '',
+    gridVersionState.value || '',
+    gridCountry.value || '',
+    gridZone.value || '',
+    gridTag.value || '',
+  ])
+}
+
+function clearGridPresenceDebounce() {
+  if (gridPresenceDebounceTimer !== null) {
+    clearTimeout(gridPresenceDebounceTimer)
+    gridPresenceDebounceTimer = null
+  }
+}
+
+async function fetchGrid(): Promise<boolean> {
+  if (agentsSectionDisposed) return false
+  const tenantAtStart = props.tenantId
+  if (!tenantAtStart) return false
+  clearGridPresenceDebounce()
+  const queryKeyAtStart = currentGridQueryKey()
+  const reconcileVersionAtStart = gridResyncWantedVersion
+  activeGridFetches += 1
+  try {
+    const committed = await deviceStore.fetchDevices(tenantAtStart, {
       page: gridPage.value,
       perPage: gridPerPage.value,
       q: gridSearch.value || undefined,
@@ -2796,20 +2843,109 @@ function fetchGrid() {
       zone: gridZone.value || undefined,
       tag: gridTag.value || undefined,
     })
-    .catch(() => {})
+    if (
+      committed &&
+      !agentsSectionDisposed &&
+      props.tenantId === tenantAtStart &&
+      currentGridQueryKey() === queryKeyAtStart
+    ) {
+      gridResyncCompletedVersion = Math.max(
+        gridResyncCompletedVersion,
+        reconcileVersionAtStart,
+      )
+    }
+    return committed
+  } catch {
+    return false
+  } finally {
+    activeGridFetches = Math.max(0, activeGridFetches - 1)
+    // If a reconnect, visibility change, or presence update arrived WHILE this
+    // fetch was in flight, drain one follow-up reconciliation now (unless hidden
+    // or unmounted, in which case the sticky flag flushes on return to visible).
+    if (
+      !agentsSectionDisposed &&
+      activeGridFetches === 0 &&
+      gridResyncWantedVersion > reconcileVersionAtStart &&
+      gridResyncWantedVersion > gridResyncCompletedVersion &&
+      !(typeof document !== 'undefined' && document.hidden) &&
+      props.tenantId === tenantAtStart
+    ) {
+      void fetchGrid()
+    }
+  }
 }
 
-// WebSocket is the live path; only pending rows need polling to recover a
-// dropped acknowledgement event. Hidden tabs and concurrent fetches are skipped.
-usePolling(() => {
-  if (!deviceStore.loading && deviceStore.items.some(row => row.name_sync?.state === 'pending')) return fetchGrid()
-}, 5000)
-function reconcileNameRows() {
-  if (!document.hidden) void fetchGrid()
+// WebSocket is the live path; polling recovers dropped name-sync ACKs and
+// retries any sticky reconciliation that failed transiently. Idle when clean.
+function hasPendingNameSync(): boolean {
+  return deviceStore.items.some((row) => row.name_sync?.state === 'pending')
 }
+function hasPendingGridReconcile(): boolean {
+  return gridResyncWantedVersion > gridResyncCompletedVersion
+}
+usePolling(async () => {
+  if (activeGridFetches === 0 && (hasPendingNameSync() || hasPendingGridReconcile())) {
+    await fetchGrid()
+  }
+}, 5000, { immediate: false })
+
+function onAgentsWsReconnected() {
+  if (agentsSectionDisposed) return
+  gridResyncWantedVersion += 1
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (activeGridFetches === 0) void fetchGrid()
+}
+
+function onAgentsVisibilityChange() {
+  if (agentsSectionDisposed || typeof document === 'undefined') return
+  if (document.hidden) {
+    // Hidden tabs can miss filtered membership/facet changes while WS patches
+    // rows in place — keep reconciliation sticky until a visible full refresh.
+    gridResyncWantedVersion += 1
+    clearGridPresenceDebounce()
+    return
+  }
+  if (hasPendingGridReconcile()) {
+    if (activeGridFetches === 0) {
+      void fetchGrid()
+    } else {
+      // Ensure the active in-flight fetch drains one follow-up reconcile.
+      gridResyncWantedVersion += 1
+    }
+    return
+  }
+  if (hasPendingNameSync() && activeGridFetches === 0) {
+    void fetchGrid()
+  }
+}
+
+watch(
+  () => deviceStore.presenceDirtySeq,
+  () => {
+    if (agentsSectionDisposed) return
+    gridResyncWantedVersion += 1
+    if (typeof document !== 'undefined' && document.hidden) return
+    if (activeGridFetches > 0) return
+    clearGridPresenceDebounce()
+    gridPresenceDebounceTimer = setTimeout(() => {
+      gridPresenceDebounceTimer = null
+      if (
+        !agentsSectionDisposed &&
+        activeGridFetches === 0 &&
+        hasPendingGridReconcile() &&
+        !(typeof document !== 'undefined' && document.hidden)
+      ) {
+        void fetchGrid()
+      }
+    }, 250)
+  },
+)
+
 onUnmounted(() => {
-  window.removeEventListener('ws:reconnected', reconcileNameRows)
-  document.removeEventListener('visibilitychange', reconcileNameRows)
+  agentsSectionDisposed = true
+  clearGridPresenceDebounce()
+  window.removeEventListener('ws:reconnected', onAgentsWsReconnected)
+  document.removeEventListener('visibilitychange', onAgentsVisibilityChange)
   if (copiedAgentIdTimer !== null) {
     clearTimeout(copiedAgentIdTimer)
     copiedAgentIdTimer = null
@@ -2904,7 +3040,7 @@ function stallChip(a: Agent) {
  *  in a table cell would be worse than saying nothing. */
 function companionSkew(row: DeviceRow): string {
   const cv = agentFor(row)?.companion_version
-  return cv && cv !== row.version ? cv : ''
+  return cv && cv !== row.version ? formatDisplayVersion(cv) : ''
 }
 const clientById = computed(() => {
   const m = new Map<string, TunnelClient>()
@@ -3883,6 +4019,7 @@ function confirmDelete(a: Agent) {
 async function performDelete() {
   if (!deleteTarget.value) return
   deleting.value = true
+  const tidAtStart = props.tenantId
   try {
     const deletedId = deleteTarget.value.id
     await agentStore.deleteAgent(rowTenantId(deleteTarget.value), deletedId)
@@ -3892,7 +4029,10 @@ async function performDelete() {
     }
     deleteDialogOpen.value = false
     deleteTarget.value = null
-    fetchGrid()
+    if (!agentsSectionDisposed && props.tenantId === tidAtStart) {
+      void fetchGrid()
+      void agentStore.fetchAgents(tidAtStart)
+    }
   } finally {
     deleting.value = false
   }
@@ -4061,8 +4201,8 @@ function loadNetworkStores(tid: string) {
 }
 
 onMounted(() => {
-  window.addEventListener('ws:reconnected', reconcileNameRows)
-  document.addEventListener('visibilitychange', reconcileNameRows)
+  window.addEventListener('ws:reconnected', onAgentsWsReconnected)
+  document.addEventListener('visibilitychange', onAgentsVisibilityChange)
   // The GRID's own fetch fires from @update:options on mount; the cards have
   // no such event, so below md the first page is fetched here.
   if (mobile.value) fetchGrid()

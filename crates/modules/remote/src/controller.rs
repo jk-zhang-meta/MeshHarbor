@@ -9,7 +9,7 @@
 //! to [`handle_controller_frame`] with that sender, and treats a `false` as
 //! "not ours".
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_mod_fleet::hub::{DispatchCtx, OrgPolicy};
 use meshharbor_mod_fleet::nudge::{note_agent_offline_evidence, spawn_agent_nudge};
 use meshharbor_remote_control::{
@@ -595,7 +595,6 @@ async fn dispatch_controller_rc(
                 Ok(aid) => state
                     .fleet
                     .agents
-                    .base
                     .find_by_id(aid)
                     .await
                     .map(|a| a.tenant_id.to_hex())
@@ -739,7 +738,6 @@ pub(crate) async fn refusal_message(
     let who = match ObjectId::parse_str(holder_user) {
         Ok(uid) => state
             .users
-            .base
             .find_by_id(uid)
             .await
             .ok()
@@ -751,7 +749,6 @@ pub(crate) async fn refusal_message(
         Ok(aid) => state
             .fleet
             .agents
-            .base
             .find_by_id(aid)
             .await
             .ok()
@@ -1020,7 +1017,7 @@ async fn resolve_session_authz_with_origin(
     // Unknown / soft-deleted agent → let the Hub answer with a clean
     // AgentNotFound rather than surfacing a permission error (the mode is moot —
     // create_session will fail on the agent lookup).
-    let agent = match state.fleet.agents.base.find_by_id(agent_id).await {
+    let agent = match state.fleet.agents.find_by_id(agent_id).await {
         Ok(a) if a.deleted_at.is_none() => a,
         _ => return Ok(SessionAuthz::allow(ConsentMode::Prompt)),
     };
@@ -1049,10 +1046,8 @@ async fn resolve_session_authz_with_origin(
     // can refuse.
     let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id);
 
-    let tenant = state.tenants.base.find_by_id(agent.tenant_id).await.ok();
-    if tenant.as_ref().is_some_and(|t| t.deleted_at.is_some())
-        || (is_padmin && tenant.is_none())
-    {
+    let tenant = state.tenants.find_by_id(agent.tenant_id).await.ok();
+    if tenant.as_ref().is_some_and(|t| t.deleted_at.is_some()) || (is_padmin && tenant.is_none()) {
         return Err("this organization is gone; new sessions are blocked".to_string());
     }
     if tenant.as_ref().is_some_and(|t| t.is_archived) {
@@ -1157,7 +1152,9 @@ async fn resolve_session_authz_with_origin(
                     permitted = role_ids.iter().any(|r| policy.allowed_role_ids.contains(r));
                 }
                 if !permitted {
-                    return Err("this device's access policy does not allow you to monitor it".to_string());
+                    return Err(
+                        "this device's access policy does not allow you to monitor it".to_string(),
+                    );
                 }
             }
         }
@@ -1375,14 +1372,14 @@ async fn resolve_file_child_policy_snapshot(
     use meshharbor_remote_control::models::AgentStatus;
 
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let agent = state.fleet.agents.base.find_by_id(agent_id).await.ok()?;
+        let agent = state.fleet.agents.find_by_id(agent_id).await.ok()?;
         if agent.deleted_at.is_some()
             || agent.status == AgentStatus::Quarantined
             || agent.tenant_id != tenant_id
         {
             return None;
         }
-        let tenant = state.tenants.base.find_by_id(tenant_id).await.ok()?;
+        let tenant = state.tenants.find_by_id(tenant_id).await.ok()?;
         if tenant.deleted_at.is_some()
             || tenant.is_archived
             || tenant.settings.rc_session.files == RcFeaturePolicy::Off
@@ -1447,7 +1444,7 @@ async fn resolve_file_child_policy_snapshot(
 }
 
 /// X14 — background watchdog for an active file-child-enabled parent session:
-/// polls MongoDB every 1 second while at least one `Reserved` or `Active` file
+/// polls PostgreSQL every 1 second while at least one `Reserved` or `Active` file
 /// child slot exists, exiting when idle (`file_children.is_empty()`) and
 /// restarting on the next `rc:file.child.reserve`. Immediately triggers
 /// irreversible child revocation (`rc:file.child.revoke` + 5 s fail-closed ACK
@@ -1536,8 +1533,7 @@ pub fn error_code(e: &meshharbor_remote_control::Error) -> &'static str {
         // "update the agent" vs "the device stopped answering".
         ExecUnsupported(_) => "exec_unsupported",
         ExecTimeout(_) => "exec_timeout",
-        Mongo(_) => "internal",
-        Bson(_) => "internal",
+        Sqlx(_) => "internal",
         Json(_) => "internal",
     }
 }
@@ -1545,11 +1541,11 @@ pub fn error_code(e: &meshharbor_remote_control::Error) -> &'static str {
 /// If the underlying error references a specific session, extract its id
 /// so the controller UI can route the error to the right spinner instead
 /// of assuming it's about the most recently attempted session.
-fn error_session_id(e: &meshharbor_remote_control::Error) -> Option<bson::oid::ObjectId> {
+fn error_session_id(e: &meshharbor_remote_control::Error) -> Option<ObjectId> {
     use meshharbor_remote_control::Error::*;
     match e {
-        SessionNotFound(hex) => bson::oid::ObjectId::parse_str(hex).ok(),
-        BadPhase(hex, _) => bson::oid::ObjectId::parse_str(hex).ok(),
+        SessionNotFound(hex) => ObjectId::parse_str(hex).ok(),
+        BadPhase(hex, _) => ObjectId::parse_str(hex).ok(),
         _ => None,
     }
 }
@@ -1669,7 +1665,7 @@ pub(crate) async fn resume_gate(
         return ResumeGate::Deny("the device is quarantined".to_string());
     }
     let tenant = match gate_read(
-        state.tenants.base.find_by_id(agent.tenant_id).await,
+        state.tenants.find_by_id(agent.tenant_id).await,
         "the organization is gone",
         "the organization could not be read",
     ) {
@@ -1788,7 +1784,10 @@ mod resume_gate_tests {
         for failed in [
             DaoError::Validation("x".into()),
             DaoError::Forbidden("x".into()),
-            DaoError::DuplicateKey("x".into()),
+            DaoError::DuplicateKey {
+                constraint: None,
+                detail: "x".into(),
+            },
         ] {
             assert!(matches!(
                 gate_read::<u8>(Err(failed), "gone", "read"),

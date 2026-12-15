@@ -5,7 +5,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 /// Transport protocol for a published overlay service.
@@ -85,7 +86,7 @@ fn default_revision() -> u64 {
 /// secondary index `(tenant_id, vip_v4)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayService {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub network_id: ObjectId,
@@ -97,8 +98,8 @@ pub struct OverlayService {
     pub backends: Vec<OverlayServiceBackend>,
     #[serde(default = "default_revision")]
     pub revision: u64,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl OverlayService {

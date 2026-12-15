@@ -16,7 +16,7 @@ use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::peer_relay_auto_tests::{US_A, US_B, approved_user, assert_observed, fixture_mmdb};
 use crate::peer_relay_mint_tests::{Ws, connect_from, join, node_id, put, recv_t, set_mode};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::SinkExt;
 use meshharbor_mod_network::org_relay::candidate_test_support::{
     eligibility_generation, record_member_probe_fixture,

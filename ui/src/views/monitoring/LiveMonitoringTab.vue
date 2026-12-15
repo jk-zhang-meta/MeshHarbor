@@ -321,6 +321,7 @@ import {
   type MonitoringCapabilities,
 } from '@/api/monitoring'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { useVisibleClock } from '@/composables/useVisibleClock'
 import PartyAttributionCell from './PartyAttributionCell.vue'
 
 const props = defineProps<{
@@ -344,16 +345,15 @@ const autoRefresh = ref(true)
 const kindFilter = ref<'all' | 'remote' | 'ssh'>('all')
 const searchQuery = ref('')
 
-// Anchored clock for smooth 1-second live duration ticking without drift.
+// Anchored clock for smooth 1-second live duration ticking without drift (paused when hidden or empty).
 const serverClockOffsetMs = ref(0)
-const nowTickMs = ref(Date.now())
+const nowTickMs = useVisibleClock(1000, () => items.value.length > 0)
 
 const disconnectDialog = ref(false)
 const pendingDisconnect = ref<LiveMonitoringItem | null>(null)
 const disconnecting = ref(false)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let tickTimer: ReturnType<typeof setInterval> | null = null
 let inFlight = false
 let pendingReload = false
 let requestSeq = 0
@@ -512,15 +512,11 @@ watch([() => props.tenantId, kindFilter], ([newTid], [oldTid]) => {
 onMounted(() => {
   void loadLive(true)
   startPolling()
-  tickTimer = setInterval(() => {
-    nowTickMs.value = Date.now()
-  }, 1000)
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
   stopPolling()
-  if (tickTimer) clearInterval(tickTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>

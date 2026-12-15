@@ -153,8 +153,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useVisibleClock } from '@/composables/useVisibleClock'
 import {
   KEEP_BUSY_AUTO_OFF_CHOICES,
   KEEP_BUSY_PATTERNS,
@@ -268,15 +269,8 @@ const autoOffItems = computed(() =>
   })),
 )
 
-// A ticking clock for the pause countdown.
-const now = ref(Date.now())
-let timer: ReturnType<typeof setInterval> | undefined
-onMounted(() => {
-  timer = setInterval(() => (now.value = Date.now()), 1000)
-})
-onBeforeUnmount(() => {
-  if (timer) clearInterval(timer)
-})
+// A ticking clock for the pause countdown — active only while keep-busy is ON and tab is visible.
+const now = useVisibleClock(1000, () => Boolean(props.state?.on))
 
 const canToggle = computed(() => props.canControl && props.state?.available !== false)
 // Settings can be chosen while off (they are what "on" will use) and changed

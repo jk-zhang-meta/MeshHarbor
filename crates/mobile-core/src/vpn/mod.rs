@@ -93,6 +93,14 @@ impl VpnEngine {
         self.inner.update_config(cfg).await.map_err(Into::into)
     }
 
+    /// Narrow in-place route-mode switch (`rule` / `global` / `direct`) preserving loaded
+    /// external subscriptions, policy groups, and Fake-IP mappings.
+    pub fn set_route_mode(&self, route_mode: crate::types::RouteMode) -> Result<bool> {
+        self.inner
+            .set_route_mode(route_mode)
+            .map_err(Into::into)
+    }
+
     /// Compile and apply a zero-subscription native template profile from a topology snapshot.
     pub async fn apply_topology_snapshot(
         &self,
@@ -162,6 +170,17 @@ impl VpnEngine {
     /// Return structured JSON listing all policy groups, outbounds, and approved MeshHarbor Exit Nodes.
     pub fn list_groups_and_outbounds(&self) -> Value {
         self.inner.list_groups_and_outbounds()
+    }
+
+    /// Lightweight side-effect-free lookup of the active selection leaf and smart paths
+    /// for 1s mobile `vpn.status` telemetry (zero write lock, zero JSON tree allocation).
+    pub fn active_leaf_and_paths_readonly(
+        &self,
+        root_group: &str,
+    ) -> (Option<String>, Vec<crate::types::SelectedPathSummary>) {
+        self.inner
+            .policy_groups()
+            .active_leaf_and_paths_readonly(root_group)
     }
 }
 

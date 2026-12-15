@@ -37,10 +37,10 @@
 //! a person signed in at the device" is the whole story there.
 
 use axum::{Json, extract::State};
-use bson::{DateTime, doc, oid::ObjectId};
 use meshharbor_core::ApiError;
 use meshharbor_db::models::role::permissions;
 use meshharbor_db::models::{NotificationSource, NotificationType};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::Agent;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -126,20 +126,25 @@ fn label_of(agent: &Agent) -> String {
 /// One audit row in the device's OWN tenant. Best-effort: a failed write is
 /// logged, never a reason to refuse or to undo a removal that happened.
 async fn audit(state: &FleetState, old: &Agent, decision: &str, reason: &str) {
-    let row = doc! {
-        "tenant_id": old.tenant_id,
-        "agent_id": old.id,
+    let payload = json!({
         "machine_name": &old.name,
         "decision": decision,
         "reason": reason,
-        "created_at": DateTime::now(),
-    };
-    if let Err(e) = state
-        .core
-        .db
-        .collection::<bson::Document>(AUDIT_COLLECTION)
-        .insert_one(row)
-        .await
+    });
+    if let Err(e) = sqlx::query(
+        "INSERT INTO device_move_audit \
+         (id, tenant_id, agent_id, created_at, outcome, reason, payload) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(ObjectId::new())
+    .bind(old.tenant_id)
+    .bind(old.id)
+    .bind(now_ms_truncated())
+    .bind(decision)
+    .bind(reason)
+    .bind(payload)
+    .execute(state.core.db.pool())
+    .await
     {
         tracing::warn!(tenant_id = %old.tenant_id, agent_id = ?old.id, %e,
             "fr-133: could not write the device-move audit row");
@@ -175,32 +180,33 @@ async fn device_admins(state: &FleetState, tenant: ObjectId) -> Vec<ObjectId> {
 }
 
 /// Claim the device-login decision behind the new row's enrollment, ONCE.
-/// The filter is the proof; the `$set` is what makes it single-use.
+/// The filter is the proof; setting `moved_agent_id` is what makes it single-use.
 async fn claim_proof(state: &FleetState, new: &Agent, old_id: ObjectId) -> Result<bool, ApiError> {
     let Some(jti) = new.enrolled_with_jti.as_deref().filter(|j| !j.is_empty()) else {
         return Ok(false);
     };
-    let now = DateTime::now();
-    let cutoff = DateTime::from_millis(now.timestamp_millis() - PROOF_WINDOW_SECS * 1000);
-    let claimed = state
-        .core
-        .db
-        .collection::<bson::Document>(crate::device_login::COLLECTION)
-        .update_one(
-            doc! {
-                "enrollment_jti": jti,
-                "state": "consumed",
-                "tenant_id": new.tenant_id,
-                "approved_by": new.owner_user_id,
-                "decided_at": { "$gt": cutoff },
-                "expires_at": { "$gt": now },
-                "moved_agent_id": { "$exists": false },
-            },
-            doc! { "$set": { "moved_agent_id": old_id, "moved_at": now } },
-        )
-        .await
-        .map_err(|_| ApiError::ServiceUnavailable("Could not verify the new enrollment".into()))?;
-    Ok(claimed.modified_count == 1)
+    let now = now_ms_truncated();
+    let cutoff = from_millis(now.timestamp_millis() - PROOF_WINDOW_SECS * 1000);
+    let claimed = sqlx::query(
+        "UPDATE device_login_requests \
+         SET moved_agent_id = $1 \
+         WHERE enrollment_jti = $2 \
+           AND state = 'consumed' \
+           AND tenant_id = $3 \
+           AND approved_by = $4 \
+           AND decided_at > $5 \
+           AND expires_at > NOW() \
+           AND moved_agent_id IS NULL",
+    )
+    .bind(old_id)
+    .bind(jti)
+    .bind(new.tenant_id)
+    .bind(new.owner_user_id)
+    .bind(cutoff)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(|_| ApiError::ServiceUnavailable("Could not verify the new enrollment".into()))?;
+    Ok(claimed.rows_affected() == 1)
 }
 
 /// `POST /api/agent/self/move` — FR-133: a personal device that moved to
@@ -252,17 +258,14 @@ pub async fn self_move(
         }
     };
 
-    let raw = state
-        .core
-        .db
-        .collection::<bson::Document>("agents")
-        .find_one(doc! { "_id": old_id })
-        .await
-        .map_err(|_| ApiError::ServiceUnavailable("Could not read the device".into()))?;
-    let old_personal = raw
-        .as_ref()
-        .and_then(|r| r.get_object_id("personal_access_owner_id").ok())
-        .is_some();
+    let personal_owner: Option<Option<ObjectId>> = sqlx::query_scalar(
+        "SELECT personal_access_owner_id FROM agents WHERE id = $1",
+    )
+    .bind(old_id)
+    .fetch_optional(state.core.db.pool())
+    .await
+    .map_err(|_| ApiError::ServiceUnavailable("Could not read the device".into()))?;
+    let old_personal = personal_owner.flatten().is_some();
     let old_temporary = crate::device_invite::grant_for_agent(&state, old_id)
         .await?
         .is_some();

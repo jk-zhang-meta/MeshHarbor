@@ -147,7 +147,7 @@ pub struct ConnectionOrigin {
     transport_peer: Option<IpAddr>,
     client_ip: Option<IpAddr>,
     source: ConnectionOriginSource,
-    captured_at: bson::DateTime,
+    captured_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl ConnectionOrigin {
@@ -167,7 +167,7 @@ impl ConnectionOrigin {
             transport_peer,
             client_ip: None,
             source: ConnectionOriginSource::MissingPeer,
-            captured_at: bson::DateTime::now(),
+            captured_at: meshharbor_id::now_ms_truncated(),
         };
         let Some(peer) = transport_peer else {
             return result;
@@ -265,7 +265,7 @@ impl ConnectionOrigin {
     pub fn source(&self) -> ConnectionOriginSource {
         self.source
     }
-    pub fn captured_at(&self) -> bson::DateTime {
+    pub fn captured_at(&self) -> chrono::DateTime<chrono::Utc> {
         self.captured_at
     }
 }

@@ -1,14 +1,16 @@
 //! Real RFC 1035 DNS wire codec + Split-DNS & Fake-IP engine.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::fake_ip::FakeIpPool;
-use crate::rules::{RuleAction, RuleEngine};
+use crate::rules::{RuleActionRef, RuleEngine};
 use crate::socket_protect::{bind_udp_protected, parse_dns_server_addr, unspecified_for};
 use crate::types::{Ipv6Policy, SharedOverlayBridge, SharedSocketBinder};
 
@@ -26,6 +28,10 @@ pub const RCODE_SERVFAIL: u8 = 2;
 pub const RCODE_NXDOMAIN: u8 = 3;
 
 const UPSTREAM_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const DNS_CACHE_DEFAULT_CAPACITY: usize = 256;
+const DNS_CACHE_MAX_TTL_SECS: u32 = 3600;
+const DNS_CACHE_NEGATIVE_MAX_TTL_SECS: u32 = 60;
+const QTYPE_OPT: u16 = 41;
 
 #[derive(Debug, Clone)]
 pub struct ParsedDnsQuery {
@@ -279,12 +285,33 @@ pub async fn forward_dns_wire_protected(
 ) -> Result<Vec<u8>> {
     let sock = bind_udp_protected(unspecified_for(server), binder)?;
     sock.send_to(query_wire, server).await?;
+    let expected_txid = if query_wire.len() >= 2 {
+        Some([query_wire[0], query_wire[1]])
+    } else {
+        None
+    };
+    let deadline = tokio::time::Instant::now() + UPSTREAM_DNS_TIMEOUT;
     let mut buf = vec![0u8; 4096];
-    let (n, _) = tokio::time::timeout(UPSTREAM_DNS_TIMEOUT, sock.recv_from(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("DNS query to {server} timed out"))??;
-    buf.truncate(n);
-    Ok(buf)
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            bail!("DNS query to {server} timed out");
+        }
+        let (n, from) = tokio::time::timeout(rem, sock.recv_from(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("DNS query to {server} timed out"))??;
+        // Validate upstream source IP + port and matching TXID to prevent off-path poisoning.
+        if from != server || n < 12 {
+            continue;
+        }
+        if let Some(txid) = expected_txid {
+            if buf[0] != txid[0] || buf[1] != txid[1] {
+                continue;
+            }
+        }
+        buf.truncate(n);
+        return Ok(buf);
+    }
 }
 
 pub async fn query_upstream_protected(
@@ -324,11 +351,274 @@ pub struct SplitDnsConfig {
     pub reject_target_names: Vec<String>,
 }
 
+/// Unified, immutable routing + DNS + IPv6 snapshot shared across `VpnEngine`,
+/// `tun_loop`, `local_proxy`, and `SplitDnsEngine` via `RwLock<Arc<RoutingSnapshot>>`.
+/// Reading on the packet or DNS hot path is a single `Arc::clone` (0 heap allocations!).
+#[derive(Clone)]
+pub struct RoutingSnapshot {
+    pub generation: u64,
+    pub enable_fake_ip: bool,
+    pub ipv6_policy: Ipv6Policy,
+    pub outbound_supports_ipv6: bool,
+    pub active_group: Arc<str>,
+    pub active_outbound: Option<Arc<str>>,
+    pub domestic_dns: Arc<[SocketAddr]>,
+    pub remote_dns: Arc<[SocketAddr]>,
+    pub rules: Arc<RuleEngine>,
+    pub direct_target_names: Arc<[Arc<str>]>,
+    pub reject_target_names: Arc<[Arc<str>]>,
+    pub low_power: bool,
+}
+
+impl RoutingSnapshot {
+    pub fn from_split_dns_config(cfg: SplitDnsConfig, generation: u64) -> Self {
+        Self {
+            generation,
+            enable_fake_ip: cfg.enable_fake_ip,
+            ipv6_policy: cfg.ipv6_policy,
+            outbound_supports_ipv6: cfg.outbound_supports_ipv6,
+            active_group: Arc::from(cfg.rules.active_group()),
+            active_outbound: None,
+            domestic_dns: Arc::from(cfg.domestic_dns.into_boxed_slice()),
+            remote_dns: Arc::from(cfg.remote_dns.into_boxed_slice()),
+            rules: cfg.rules,
+            direct_target_names: cfg
+                .direct_target_names
+                .into_iter()
+                .map(Arc::<str>::from)
+                .collect::<Vec<_>>()
+                .into(),
+            reject_target_names: cfg
+                .reject_target_names
+                .into_iter()
+                .map(Arc::<str>::from)
+                .collect::<Vec<_>>()
+                .into(),
+            low_power: false,
+        }
+    }
+
+    pub fn for_tun(
+        ipv6_policy: Ipv6Policy,
+        outbound_supports_ipv6: bool,
+        active_group: impl Into<Arc<str>>,
+        active_outbound: Option<String>,
+        rules: Arc<RuleEngine>,
+        low_power: bool,
+    ) -> Self {
+        Self {
+            generation: 1,
+            enable_fake_ip: true,
+            ipv6_policy,
+            outbound_supports_ipv6,
+            active_group: active_group.into(),
+            active_outbound: active_outbound.map(Arc::<str>::from),
+            domestic_dns: Arc::from([]),
+            remote_dns: Arc::from([]),
+            rules,
+            direct_target_names: Arc::from([]),
+            reject_target_names: Arc::from([]),
+            low_power,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DnsCacheScope {
+    Domestic,
+    Remote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DnsCacheKey {
+    qname: Arc<str>,
+    qtype: u16,
+    qclass: u16,
+    scope: DnsCacheScope,
+    net_gen: u64,
+    cache_epoch: u64,
+}
+
+struct DnsCacheEntry {
+    wire: Vec<u8>,
+    /// `(byte_offset_of_ttl, original_ttl_secs)` for every non-OPT RR in `wire`.
+    ttl_offsets: Vec<(usize, u32)>,
+    inserted_at: Instant,
+    expires_at: Instant,
+    last_used_seq: u64,
+}
+
+struct DnsLruCache {
+    entries: HashMap<DnsCacheKey, DnsCacheEntry>,
+    max_entries: usize,
+    access_seq: u64,
+}
+
+impl DnsLruCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(16),
+            access_seq: 0,
+        }
+    }
+
+    fn get(&mut self, key: &DnsCacheKey, req_txid: u16, now: Instant) -> Option<Vec<u8>> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| now >= e.expires_at);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        self.access_seq = self.access_seq.wrapping_add(1);
+        entry.last_used_seq = self.access_seq;
+
+        let elapsed_secs = now.saturating_duration_since(entry.inserted_at).as_secs() as u32;
+        let mut wire = entry.wire.clone();
+        wire[0..2].copy_from_slice(&req_txid.to_be_bytes());
+        for &(off, orig_ttl) in &entry.ttl_offsets {
+            if off + 4 <= wire.len() {
+                let remaining = orig_ttl.saturating_sub(elapsed_secs);
+                wire[off..off + 4].copy_from_slice(&remaining.to_be_bytes());
+            }
+        }
+        Some(wire)
+    }
+
+    fn insert(&mut self, key: DnsCacheKey, resp: &[u8], now: Instant) {
+        let Some((cache_ttl, ttl_offsets)) = parse_cacheable_dns_response(resp) else {
+            return;
+        };
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.entries.retain(|_, v| now < v.expires_at);
+            if self.entries.len() >= self.max_entries {
+                if let Some(lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&lru_key);
+                }
+            }
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            DnsCacheEntry {
+                wire: resp.to_vec(),
+                ttl_offsets,
+                inserted_at: now,
+                expires_at: now + Duration::from_secs(cache_ttl as u64),
+                last_used_seq: self.access_seq,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn purge_idle(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+}
+
+/// Inspect an upstream DNS response wire packet and extract `(effective_ttl_secs, ttl_offsets)`
+/// if and only if it is safe to cache:
+/// - `QR == 1`, `TC == 0` (never caches truncated responses!)
+/// - `RCODE == NOERROR` or `NXDOMAIN` (never caches `SERVFAIL` / `FORMERR` / `REFUSED`!)
+/// - Non-zero minimum TTL across cacheable RRs (never caches 0-TTL records!)
+fn parse_cacheable_dns_response(resp: &[u8]) -> Option<(u32, Vec<(usize, u32)>)> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    let is_response = (flags & 0x8000) != 0;
+    let is_truncated = (flags & 0x0200) != 0;
+    let rcode = (flags & 0x000F) as u8;
+    if !is_response || is_truncated || (rcode != RCODE_NOERROR && rcode != RCODE_NXDOMAIN) {
+        return None;
+    }
+
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let nscount = u16::from_be_bytes([resp[8], resp[9]]) as usize;
+    let arcount = u16::from_be_bytes([resp[10], resp[11]]) as usize;
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = decode_dns_name(resp, pos).ok()?;
+        pos = next + 4;
+        if pos > resp.len() {
+            return None;
+        }
+    }
+
+    let mut ttl_offsets = Vec::with_capacity(ancount + nscount);
+    let mut min_answer_ttl: Option<u32> = None;
+    let mut min_auth_ttl: Option<u32> = None;
+
+    let total_rrs = ancount.saturating_add(nscount).saturating_add(arcount);
+    for idx in 0..total_rrs {
+        let (_, next) = decode_dns_name(resp, pos).ok()?;
+        if next + 10 > resp.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let ttl_off = next + 4;
+        let ttl = u32::from_be_bytes([
+            resp[ttl_off],
+            resp[ttl_off + 1],
+            resp[ttl_off + 2],
+            resp[ttl_off + 3],
+        ]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_end = next + 10 + rdlen;
+        if rdata_end > resp.len() {
+            return None;
+        }
+        if rtype != QTYPE_OPT {
+            ttl_offsets.push((ttl_off, ttl));
+            if idx < ancount {
+                min_answer_ttl = Some(min_answer_ttl.map_or(ttl, |cur| cur.min(ttl)));
+            } else if idx < ancount + nscount {
+                min_auth_ttl = Some(min_auth_ttl.map_or(ttl, |cur| cur.min(ttl)));
+            }
+        }
+        pos = rdata_end;
+    }
+
+    let effective_ttl = if rcode == RCODE_NOERROR {
+        if let Some(ans_ttl) = min_answer_ttl {
+            ans_ttl.min(DNS_CACHE_MAX_TTL_SECS)
+        } else {
+            // NODATA positive response with SOA authority record
+            min_auth_ttl?.min(DNS_CACHE_NEGATIVE_MAX_TTL_SECS)
+        }
+    } else {
+        // NXDOMAIN negative caching only when Authority SOA provides a positive TTL
+        min_auth_ttl?.min(DNS_CACHE_NEGATIVE_MAX_TTL_SECS)
+    };
+
+    if effective_ttl == 0 || ttl_offsets.is_empty() {
+        return None;
+    }
+    Some((effective_ttl, ttl_offsets))
+}
+
 pub struct SplitDnsEngine {
     overlay: SharedOverlayBridge,
     binder: SharedSocketBinder,
     fake_ip: Arc<FakeIpPool>,
-    cfg: RwLock<SplitDnsConfig>,
+    snapshot: Arc<RwLock<Arc<RoutingSnapshot>>>,
+    network_gen: AtomicU64,
+    cache_epoch: AtomicU64,
+    cache: Mutex<DnsLruCache>,
 }
 
 impl SplitDnsEngine {
@@ -338,16 +628,64 @@ impl SplitDnsEngine {
         fake_ip: Arc<FakeIpPool>,
         cfg: SplitDnsConfig,
     ) -> Arc<Self> {
+        let snap = Arc::new(RwLock::new(Arc::new(
+            RoutingSnapshot::from_split_dns_config(cfg, 1),
+        )));
+        Self::new_with_snapshot(overlay, binder, fake_ip, snap, DNS_CACHE_DEFAULT_CAPACITY)
+    }
+
+    pub fn new_with_snapshot(
+        overlay: SharedOverlayBridge,
+        binder: SharedSocketBinder,
+        fake_ip: Arc<FakeIpPool>,
+        snapshot: Arc<RwLock<Arc<RoutingSnapshot>>>,
+        cache_capacity: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             overlay,
             binder,
             fake_ip,
-            cfg: RwLock::new(cfg),
+            snapshot,
+            network_gen: AtomicU64::new(1),
+            cache_epoch: AtomicU64::new(1),
+            cache: Mutex::new(DnsLruCache::new(cache_capacity)),
         })
     }
 
     pub fn update_config(&self, cfg: SplitDnsConfig) {
-        *self.cfg.write() = cfg;
+        let next_gen = self.snapshot.read().generation.wrapping_add(1).max(1);
+        *self.snapshot.write() = Arc::new(RoutingSnapshot::from_split_dns_config(cfg, next_gen));
+        self.flush_cache();
+    }
+
+    /// Flush all cached upstream DNS responses and advance `cache_epoch` atomically under
+    /// the cache lock so stale in-flight queries can never repopulate the cache (P1-9).
+    pub fn flush_cache(&self) {
+        let mut cache = self.cache.lock();
+        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        cache.clear();
+    }
+
+    /// Bump the network generation & cache epoch and flush cached DNS responses on
+    /// interface rebind (Wi-Fi <-> cellular handover).
+    pub fn bump_network_generation(&self) {
+        let mut cache = self.cache.lock();
+        self.network_gen.fetch_add(1, Ordering::SeqCst);
+        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        cache.clear();
+    }
+
+    /// Release retained DNS cache capacity and advance `cache_epoch` when the VPN engine
+    /// is stopped/OFF so in-flight workers can never repopulate the cache after stop (P1-9).
+    pub fn purge_idle_state(&self) {
+        let mut cache = self.cache.lock();
+        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        cache.purge_idle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.cache.lock().entries.len()
     }
 
     pub fn parse_dns_list(raw: &[String]) -> Vec<SocketAddr> {
@@ -357,6 +695,10 @@ impl SplitDnsEngine {
     }
 
     pub async fn handle_query(&self, query_wire: &[u8]) -> Vec<u8> {
+        self.handle_query_at(query_wire, Instant::now()).await
+    }
+
+    pub(crate) async fn handle_query_at(&self, query_wire: &[u8], now: Instant) -> Vec<u8> {
         let parsed = match parse_dns_query(query_wire) {
             Ok(q) => q,
             Err(_) => return build_empty_response(query_wire, None, RCODE_FORMERR),
@@ -371,36 +713,54 @@ impl SplitDnsEngine {
             };
         }
 
-        let cfg = self.cfg.read().clone();
-        let action = match cfg.rules.evaluate_dns_domain(&parsed.qname) {
-            RuleAction::Target(ref t) if cfg.reject_target_names.iter().any(|x| x == t) => {
-                RuleAction::Reject
+        // Capture cache_epoch & network_gen BEFORE reading the routing snapshot so any
+        // concurrent config update + flush_cache() invalidates this in-flight query (P1-9).
+        let cache_epoch = self.cache_epoch.load(Ordering::SeqCst);
+        let net_gen = self.network_gen.load(Ordering::SeqCst);
+
+        // Single atomic Arc::clone — ZERO Vec/String clones per DNS query!
+        let snap = Arc::clone(&*self.snapshot.read());
+        let action = match snap.rules.evaluate_dns_domain_ref(&parsed.qname) {
+            RuleActionRef::Target(t)
+                if snap.reject_target_names.iter().any(|x| x.as_ref() == t) =>
+            {
+                RuleActionRef::Reject
             }
-            RuleAction::Target(ref t) if cfg.direct_target_names.iter().any(|x| x == t) => {
-                RuleAction::Direct
+            RuleActionRef::Target(t)
+                if snap.direct_target_names.iter().any(|x| x.as_ref() == t) =>
+            {
+                RuleActionRef::Direct
             }
             other => other,
         };
 
         match action {
-            RuleAction::Reject => {
+            RuleActionRef::Reject => {
                 build_empty_response(query_wire, Some(&parsed), RCODE_NXDOMAIN)
             }
-            RuleAction::Direct => {
+            RuleActionRef::Direct => {
                 if parsed.qtype == QTYPE_AAAA
-                    && cfg.ipv6_policy == Ipv6Policy::BlockOnV4Only
-                    && !cfg.outbound_supports_ipv6
+                    && snap.ipv6_policy == Ipv6Policy::BlockOnV4Only
+                    && !snap.outbound_supports_ipv6
                 {
                     return build_empty_response(query_wire, Some(&parsed), RCODE_NOERROR);
                 }
-                self.forward_to_servers(query_wire, &parsed, &cfg.domestic_dns)
-                    .await
+                self.forward_cached(
+                    query_wire,
+                    &parsed,
+                    &snap.domestic_dns,
+                    DnsCacheScope::Domestic,
+                    net_gen,
+                    cache_epoch,
+                    now,
+                )
+                .await
             }
-            RuleAction::Target(_) => {
-                let block_v6 = cfg.ipv6_policy == Ipv6Policy::BlockOnV4Only
-                    && !cfg.outbound_supports_ipv6;
+            RuleActionRef::Target(_) => {
+                let block_v6 = snap.ipv6_policy == Ipv6Policy::BlockOnV4Only
+                    && !snap.outbound_supports_ipv6;
 
-                if cfg.enable_fake_ip {
+                if snap.enable_fake_ip {
                     match parsed.qtype {
                         QTYPE_A => match self.fake_ip.allocate(&parsed.qname) {
                             Ok(ip) => build_a_response(query_wire, &parsed, ip, 1),
@@ -413,19 +773,70 @@ impl SplitDnsEngine {
                             build_empty_response(query_wire, Some(&parsed), RCODE_NOERROR)
                         }
                         _ => {
-                            self.forward_to_servers(query_wire, &parsed, &cfg.remote_dns)
-                                .await
+                            self.forward_cached(
+                                query_wire,
+                                &parsed,
+                                &snap.remote_dns,
+                                DnsCacheScope::Remote,
+                                net_gen,
+                                cache_epoch,
+                                now,
+                            )
+                            .await
                         }
                     }
                 } else {
                     if parsed.qtype == QTYPE_AAAA && block_v6 {
                         return build_empty_response(query_wire, Some(&parsed), RCODE_NOERROR);
                     }
-                    self.forward_to_servers(query_wire, &parsed, &cfg.remote_dns)
-                        .await
+                    self.forward_cached(
+                        query_wire,
+                        &parsed,
+                        &snap.remote_dns,
+                        DnsCacheScope::Remote,
+                        net_gen,
+                        cache_epoch,
+                        now,
+                    )
+                    .await
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_cached(
+        &self,
+        query_wire: &[u8],
+        parsed: &ParsedDnsQuery,
+        servers: &[SocketAddr],
+        scope: DnsCacheScope,
+        net_gen: u64,
+        cache_epoch: u64,
+        now: Instant,
+    ) -> Vec<u8> {
+        let key = DnsCacheKey {
+            qname: Arc::from(parsed.qname.as_str()),
+            qtype: parsed.qtype,
+            qclass: parsed.qclass,
+            scope,
+            net_gen,
+            cache_epoch,
+        };
+        if let Some(hit) = self.cache.lock().get(&key, parsed.id, now) {
+            return hit;
+        }
+        let resp = self.forward_to_servers(query_wire, parsed, servers).await;
+        // Validate BOTH cache_epoch and network_gen WHILE holding the cache lock so a
+        // concurrent flush_cache / purge_idle_state / rebind can NEVER be undone by an
+        // in-flight response (P1-9).
+        let mut cache = self.cache.lock();
+        if self.cache_epoch.load(Ordering::Acquire) == cache_epoch
+            && self.network_gen.load(Ordering::Acquire) == net_gen
+        {
+            cache.insert(key, &resp, now);
+        }
+        resp
     }
 
     async fn forward_to_servers(
@@ -545,5 +956,220 @@ mod tests {
         );
 
         server_task.await.unwrap();
+    }
+
+    fn extract_first_answer_ttl(resp: &[u8]) -> Option<u32> {
+        if resp.len() < 12 {
+            return None;
+        }
+        let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+        let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+        if ancount == 0 {
+            return None;
+        }
+        let mut pos = 12usize;
+        for _ in 0..qdcount {
+            let (_, next) = decode_dns_name(resp, pos).ok()?;
+            pos = next + 4;
+        }
+        let (_, next) = decode_dns_name(resp, pos).ok()?;
+        if next + 8 > resp.len() {
+            return None;
+        }
+        Some(u32::from_be_bytes([
+            resp[next + 4],
+            resp[next + 5],
+            resp[next + 6],
+            resp[next + 7],
+        ]))
+    }
+
+    #[tokio::test]
+    async fn dns_cache_ttl_aging_txid_rewrite_excludes_errors_and_flushes_on_policy_and_rebind() {
+        use std::sync::atomic::AtomicUsize;
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&upstream_hits);
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, src)) = upstream.recv_from(&mut buf).await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let q = parse_dns_query(&buf[..n]).unwrap();
+                let resp = match q.qname.as_str() {
+                    "servfail.cn" => build_empty_response(&buf[..n], Some(&q), RCODE_SERVFAIL),
+                    "truncated.cn" => {
+                        let mut r = build_a_response(&buf[..n], &q, Ipv4Addr::new(1, 2, 3, 4), 60);
+                        r[2] |= 0x02; // set TC=1 truncated bit
+                        r
+                    }
+                    "zerottl.cn" => build_a_response(&buf[..n], &q, Ipv4Addr::new(1, 2, 3, 5), 0),
+                    _ => build_a_response(&buf[..n], &q, Ipv4Addr::new(223, 5, 5, 5), 60),
+                };
+                let _ = upstream.send_to(&resp, src).await;
+            }
+        });
+
+        let fake_ip = FakeIpPool::new(64);
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Direct,
+            "Proxy".to_string(),
+            false,
+            &[],
+            &[],
+        ));
+        let base_cfg = SplitDnsConfig {
+            enable_fake_ip: false,
+            ipv6_policy: Ipv6Policy::AllowDirect,
+            outbound_supports_ipv6: true,
+            domestic_dns: vec![upstream_addr],
+            remote_dns: vec![],
+            rules: Arc::clone(&rules),
+            direct_target_names: vec![],
+            reject_target_names: vec![],
+        };
+        let dns = SplitDnsEngine::new(
+            Arc::new(TestOverlay),
+            Arc::new(NoopSocketBinder),
+            fake_ip,
+            base_cfg.clone(),
+        );
+
+        let t0 = Instant::now();
+        // 1. First query populates cache (hits = 1, TTL = 60, TXID = 0x1111)
+        let q1 = build_dns_query(0x1111, "cached.cn", QTYPE_A).unwrap();
+        let r1 = dns.handle_query_at(&q1, t0).await;
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(u16::from_be_bytes([r1[0], r1[1]]), 0x1111);
+        assert_eq!(extract_first_answer_ttl(&r1), Some(60));
+        assert_eq!(dns.cache_len(), 1);
+
+        // 2. Second query at t0 + 25s with DIFFERENT TXID = 0x2222 hits cache,
+        //    rewrites TXID, and ages TTL to 60 - 25 = 35!
+        let q2 = build_dns_query(0x2222, "cached.cn", QTYPE_A).unwrap();
+        let r2 = dns.handle_query_at(&q2, t0 + Duration::from_secs(25)).await;
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "cached DNS hit must not touch upstream"
+        );
+        assert_eq!(u16::from_be_bytes([r2[0], r2[1]]), 0x2222);
+        assert_eq!(extract_first_answer_ttl(&r2), Some(35));
+
+        // 3. Query after TTL expiry (t0 + 61s) misses cache and re-queries upstream (hits = 2)
+        let q3 = build_dns_query(0x3333, "cached.cn", QTYPE_A).unwrap();
+        let r3 = dns.handle_query_at(&q3, t0 + Duration::from_secs(61)).await;
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(extract_first_answer_ttl(&r3), Some(60));
+
+        // 4. SERVFAIL, truncated (TC=1), and 0-TTL responses MUST NEVER be cached!
+        for domain in ["servfail.cn", "truncated.cn", "zerottl.cn"] {
+            let qa = build_dns_query(0x4001, domain, QTYPE_A).unwrap();
+            let qb = build_dns_query(0x4002, domain, QTYPE_A).unwrap();
+            let before = upstream_hits.load(Ordering::SeqCst);
+            let _ = dns.handle_query_at(&qa, t0 + Duration::from_secs(62)).await;
+            let _ = dns.handle_query_at(&qb, t0 + Duration::from_secs(62)).await;
+            assert_eq!(
+                upstream_hits.load(Ordering::SeqCst),
+                before + 2,
+                "{domain} must never be cached"
+            );
+        }
+
+        // 5. Policy config update (`update_config`) flushes cache immediately
+        assert_eq!(dns.cache_len(), 1);
+        dns.update_config(base_cfg);
+        assert_eq!(dns.cache_len(), 0);
+        let hits_before = upstream_hits.load(Ordering::SeqCst);
+        let _ = dns.handle_query_at(&q1, t0 + Duration::from_secs(63)).await;
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before + 1);
+
+        // 6. Network rebind (`bump_network_generation`) flushes cache immediately
+        assert_eq!(dns.cache_len(), 1);
+        dns.bump_network_generation();
+        assert_eq!(dns.cache_len(), 0);
+        let hits_before_rebind = upstream_hits.load(Ordering::SeqCst);
+        let _ = dns.handle_query_at(&q2, t0 + Duration::from_secs(64)).await;
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_rebind + 1);
+
+        // 7. Idle purge clears cache cleanly
+        dns.purge_idle_state();
+        assert_eq!(dns.cache_len(), 0);
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn inflight_dns_response_cannot_repopulate_cache_after_flush_or_purge() {
+        // P1-9 regression test: a slow upstream response that started BEFORE `flush_cache()`
+        // or `purge_idle_state()` MUST NOT be inserted into the cache once it finishes!
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, src)) = upstream.recv_from(&mut buf).await {
+                let _ = arrived_tx.send(());
+                let _ = release_rx.await;
+                if let Ok(parsed) = parse_dns_query(&buf[..n]) {
+                    let resp = build_a_response(&buf[..n], &parsed, Ipv4Addr::new(93, 184, 216, 34), 120);
+                    let _ = upstream.send_to(&resp, src).await;
+                }
+            }
+        });
+
+        let fake_ip = FakeIpPool::new(64);
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Direct,
+            "Proxy".to_string(),
+            false,
+            &[],
+            &[],
+        ));
+        let cfg = SplitDnsConfig {
+            enable_fake_ip: false,
+            ipv6_policy: Ipv6Policy::AllowDirect,
+            outbound_supports_ipv6: true,
+            domestic_dns: vec![upstream_addr],
+            remote_dns: vec![],
+            rules,
+            direct_target_names: vec![],
+            reject_target_names: vec![],
+        };
+        let dns = SplitDnsEngine::new(
+            Arc::new(TestOverlay),
+            Arc::new(NoopSocketBinder),
+            fake_ip,
+            cfg,
+        );
+
+        let q = build_dns_query(0x5555, "slow-inflight.cn", QTYPE_A).unwrap();
+        let dns_bg = Arc::clone(&dns);
+        let q_bg = q.clone();
+        let inflight = tokio::spawn(async move { dns_bg.handle_query(&q_bg).await });
+
+        // Wait until the upstream actually received the query, then flush + purge!
+        arrived_rx.await.unwrap();
+        dns.flush_cache();
+        dns.purge_idle_state();
+        assert_eq!(dns.cache_len(), 0);
+
+        // Release the delayed upstream response; it may be returned to caller,
+        // but cache_epoch mismatch MUST prevent repopulating the cache!
+        let _ = release_tx.send(());
+        let resp = inflight.await.unwrap();
+        assert_eq!(
+            parse_dns_response_ips(&resp).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        );
+        assert_eq!(
+            dns.cache_len(),
+            0,
+            "stale in-flight DNS response MUST NOT repopulate cache after flush/purge"
+        );
+        srv_task.abort();
     }
 }

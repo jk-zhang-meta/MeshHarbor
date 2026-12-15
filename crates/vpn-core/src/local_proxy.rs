@@ -4,34 +4,66 @@
 //! Designed for Desktop, Daemon, and OpenWrt Router `Mix` mode (`dnsmasq` coexistence
 //! on `127.0.0.1:1053`, single-port mixed proxy on `127.0.0.1:7890` or `0.0.0.0:7890`).
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc};
 
-use crate::dns::SplitDnsEngine;
+use crate::dns::{RoutingSnapshot, SplitDnsEngine};
 use crate::fake_ip::{FakeIpPinGuard, FakeIpPool, is_fake_ip_v4};
 use crate::outbounds::TargetAddr;
 use crate::policy_group::{PolicyGroupManager, ResolvedDialPlan};
-use crate::rules::RuleAction;
+use crate::rules::RuleActionRef;
 #[cfg(target_os = "linux")]
 use crate::sniffer;
-use crate::tun_loop::{TunRuntimeConfig, TunStats};
+use crate::tun_loop::TunStats;
+use crate::types::{AmortizedIdleState, CancelToken, SupervisedUdpFlowTable};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const PRE_AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_ASSOC_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_DNS_MAX_CONCURRENT_UDP: usize = 64;
+const LOCAL_DNS_MAX_CONCURRENT_TCP: usize = 64;
+const LOCAL_DNS_TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERR_BACKOFF_MIN: Duration = Duration::from_millis(25);
+const ACCEPT_ERR_BACKOFF_MAX: Duration = Duration::from_millis(250);
 #[cfg(target_os = "linux")]
 const REDIRECT_SNIFF_TIMEOUT: Duration = Duration::from_millis(60);
 
+/// Returns `true` for fatal socket errors indicating the listener FD itself is closed/invalid;
+/// transient errors (`EMFILE`, `ENFILE`, `ECONNABORTED`, `EAGAIN`, `ENOBUFS`, etc.) are retried
+/// with bounded backoff instead of permanently killing the accept loop (P0-4).
+fn is_fatal_listener_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if code == libc::EBADF || code == libc::EINVAL || code == libc::ENOTSOCK {
+            return true;
+        }
+    }
+    let _ = err;
+    false
+}
+
+async fn sleep_accept_backoff(cancel: &CancelToken, backoff: &mut Duration) -> bool {
+    let wait = *backoff;
+    *backoff = (*backoff * 2).min(ACCEPT_ERR_BACKOFF_MAX);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(wait) => true,
+    }
+}
+
 /// Configuration for [`MixedProxyServer`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalProxyConfig {
     pub listen_addr: SocketAddr,
     pub allow_lan: bool,
@@ -70,21 +102,47 @@ impl LocalProxyConfig {
 pub struct LocalProxyDeps {
     pub fake_ip: Arc<FakeIpPool>,
     pub policy_groups: Arc<PolicyGroupManager>,
-    pub runtime_cfg: Arc<RwLock<TunRuntimeConfig>>,
+    pub runtime_cfg: Arc<RwLock<Arc<RoutingSnapshot>>>,
     pub stats: Arc<TunStats>,
 }
 
 /// Handle to a running local server (`MixedProxyServer`, `LinuxRedirectTcpServer`, `LinuxTproxyUdpServer`).
+/// Cancels and aborts its listener automatically on `Drop` so partial startup never leaks bound sockets (P1-3).
 pub struct LocalServerHandle {
     pub local_addr: SocketAddr,
-    shutdown_tx: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
+    cancel: CancelToken,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LocalServerHandle {
-    pub fn stop(self) {
-        let _ = self.shutdown_tx.send(true);
-        self.task.abort();
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    pub fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+
+    /// Cancel, abort, and await listener task termination so the bound socket is guaranteed
+    /// released before rebinding the same port (P0-1 + P1-3).
+    pub async fn stop_and_wait(mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+}
+
+impl Drop for LocalServerHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
     }
 }
 
@@ -98,37 +156,94 @@ impl MixedProxyServer {
             .await
             .with_context(|| format!("bind mixed local proxy on {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let cancel = CancelToken::new();
         let auth = cfg.auth.map(Arc::new);
+        let profile = deps.policy_groups.memory_profile();
+        let conn_sem = Arc::new(Semaphore::new(profile.max_tcp_flows()));
+        let udp_sem = Arc::new(Semaphore::new(profile.max_udp_flows()));
+        let router_sem = deps.policy_groups.router_flow_semaphore();
 
+        let cancel_loop = cancel.clone();
         let task = tokio::spawn(async move {
+            let mut accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
             loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                let router_permit = if let Some(ref rsem) = router_sem {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_loop.cancelled() => break,
+                        res = Arc::clone(rsem).acquire_owned() => match res {
+                            Ok(p) => Some(p),
+                            Err(_) => break,
+                        },
                     }
-                    accepted = listener.accept() => {
-                        let Ok((stream, peer)) = accepted else { break };
-                        let _ = stream.set_nodelay(true);
-                        let deps_c = deps.clone();
-                        let auth_c = auth.clone();
-                        let bind_ip = local_addr.ip();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_mixed_connection(stream, peer, bind_ip, auth_c, deps_c).await {
+                } else {
+                    None
+                };
+                let (stream, peer) = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(pair) => {
+                            accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
+                            pair
+                        }
+                        Err(e) => {
+                            drop(router_permit);
+                            drop(permit);
+                            if is_fatal_listener_error(&e) {
+                                tracing::warn!(%e, "mixed proxy listener fatal error; exiting");
+                                break;
+                            }
+                            tracing::warn!(%e, backoff_ms = accept_backoff.as_millis() as u64, "mixed proxy transient accept error; retrying");
+                            if !sleep_accept_backoff(&cancel_loop, &mut accept_backoff).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                };
+                let _ = stream.set_nodelay(true);
+                let deps_c = deps.clone();
+                let auth_c = auth.clone();
+                let udp_sem_c = Arc::clone(&udp_sem);
+                let cancel_conn = cancel_loop.clone();
+                let bind_ip = local_addr.ip();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _router_permit = router_permit;
+                    tokio::select! {
+                        biased;
+                        _ = cancel_conn.cancelled() => {}
+                        res = handle_mixed_connection(
+                            stream,
+                            peer,
+                            bind_ip,
+                            auth_c,
+                            deps_c,
+                            udp_sem_c,
+                            cancel_conn.clone(),
+                        ) => {
+                            if let Err(e) = res {
                                 tracing::debug!(%peer, %e, "mixed proxy connection ended");
                             }
-                        });
+                        }
                     }
-                }
+                });
             }
         });
 
         Ok(LocalServerHandle {
             local_addr,
-            shutdown_tx,
-            task,
+            cancel,
+            task: Some(task),
         })
     }
 }
@@ -139,9 +254,12 @@ async fn handle_mixed_connection(
     bind_ip: IpAddr,
     auth: Option<Arc<(String, String)>>,
     deps: LocalProxyDeps,
+    udp_sem: Arc<Semaphore>,
+    cancel: CancelToken,
 ) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + PRE_AUTH_HANDSHAKE_TIMEOUT;
     let mut first = [0u8; 1];
-    let n = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first))
+    let n = tokio::time::timeout_at(deadline, stream.peek(&mut first))
         .await
         .map_err(|_| anyhow!("mixed proxy initial peek timeout"))??;
     if n == 0 {
@@ -149,9 +267,9 @@ async fn handle_mixed_connection(
     }
 
     if first[0] == 0x05 {
-        handle_socks5_connection(stream, peer, bind_ip, auth, deps).await
+        handle_socks5_connection(stream, peer, bind_ip, auth, deps, udp_sem, cancel, deadline).await
     } else if first[0].is_ascii_alphabetic() {
-        handle_http_proxy_connection(stream, auth, deps).await
+        handle_http_proxy_connection(stream, auth, deps, deadline).await
     } else {
         bail!("unsupported local proxy protocol byte 0x{:02x}", first[0])
     }
@@ -181,12 +299,12 @@ fn resolve_proxy_target(
         TargetAddr::Domain(dom, _) => (raw_target.clone(), Some(dom.clone()), None, None),
     };
 
-    let rules = deps.runtime_cfg.read().rules.clone();
-    let action = rules.evaluate(domain_opt.as_deref(), real_ip);
+    let snap = Arc::clone(&*deps.runtime_cfg.read());
+    let action = snap.rules.evaluate_ref(domain_opt.as_deref(), real_ip);
     let plan = match action {
-        RuleAction::Reject => bail!("blocked by rule (REJECT)"),
-        RuleAction::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
-        RuleAction::Target(ref name) => deps
+        RuleActionRef::Reject => bail!("blocked by rule (REJECT)"),
+        RuleActionRef::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
+        RuleActionRef::Target(name) => deps
             .policy_groups
             .resolve_dial_plan(name, is_udp, target.is_ipv6_literal())?,
     };
@@ -199,62 +317,72 @@ fn resolve_proxy_target(
 
 // ─────────────────────── SOCKS5 (CONNECT + UDP ASSOCIATE) ───────────────────────
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_socks5_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
     bind_ip: IpAddr,
     auth: Option<Arc<(String, String)>>,
     deps: LocalProxyDeps,
+    udp_sem: Arc<Semaphore>,
+    cancel: CancelToken,
+    handshake_deadline: tokio::time::Instant,
 ) -> Result<()> {
-    let mut hdr = [0u8; 2];
-    stream.read_exact(&mut hdr).await?;
-    if hdr[0] != 0x05 {
-        bail!("invalid SOCKS5 version {}", hdr[0]);
-    }
-    let nmethods = hdr[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    stream.read_exact(&mut methods).await?;
-
-    if let Some(ref creds) = auth {
-        if !methods.contains(&0x02) {
-            let _ = stream.write_all(&[0x05, 0xFF]).await;
-            bail!("SOCKS5 client missing username/password method");
+    // Bound the entire pre-auth + SOCKS5 request header phase by the 10s handshake deadline.
+    let (cmd, raw_target) = tokio::time::timeout_at(handshake_deadline, async {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 {
+            bail!("invalid SOCKS5 version {}", hdr[0]);
         }
-        stream.write_all(&[0x05, 0x02]).await?;
+        let nmethods = hdr[1] as usize;
+        let mut methods = vec![0u8; nmethods];
+        stream.read_exact(&mut methods).await?;
 
-        // RFC 1929 Username/Password subnegotiation
-        let mut ver_ulen = [0u8; 2];
-        stream.read_exact(&mut ver_ulen).await?;
-        let mut user = vec![0u8; ver_ulen[1] as usize];
-        stream.read_exact(&mut user).await?;
-        let mut plen = [0u8; 1];
-        stream.read_exact(&mut plen).await?;
-        let mut pass = vec![0u8; plen[0] as usize];
-        stream.read_exact(&mut pass).await?;
+        if let Some(ref creds) = auth {
+            if !methods.contains(&0x02) {
+                let _ = stream.write_all(&[0x05, 0xFF]).await;
+                bail!("SOCKS5 client missing username/password method");
+            }
+            stream.write_all(&[0x05, 0x02]).await?;
 
-        let u_ok = user.as_slice() == creds.0.as_bytes();
-        let p_ok = pass.as_slice() == creds.1.as_bytes();
-        if !(u_ok && p_ok) {
-            let _ = stream.write_all(&[0x01, 0x01]).await;
-            bail!("SOCKS5 authentication failed");
+            // RFC 1929 Username/Password subnegotiation
+            let mut ver_ulen = [0u8; 2];
+            stream.read_exact(&mut ver_ulen).await?;
+            let mut user = vec![0u8; ver_ulen[1] as usize];
+            stream.read_exact(&mut user).await?;
+            let mut plen = [0u8; 1];
+            stream.read_exact(&mut plen).await?;
+            let mut pass = vec![0u8; plen[0] as usize];
+            stream.read_exact(&mut pass).await?;
+
+            let u_ok = user.as_slice() == creds.0.as_bytes();
+            let p_ok = pass.as_slice() == creds.1.as_bytes();
+            if !(u_ok && p_ok) {
+                let _ = stream.write_all(&[0x01, 0x01]).await;
+                bail!("SOCKS5 authentication failed");
+            }
+            stream.write_all(&[0x01, 0x00]).await?;
+        } else {
+            if !methods.contains(&0x00) {
+                let _ = stream.write_all(&[0x05, 0xFF]).await;
+                bail!("SOCKS5 client missing no-auth method");
+            }
+            stream.write_all(&[0x05, 0x00]).await?;
         }
-        stream.write_all(&[0x01, 0x00]).await?;
-    } else {
-        if !methods.contains(&0x00) {
-            let _ = stream.write_all(&[0x05, 0xFF]).await;
-            bail!("SOCKS5 client missing no-auth method");
-        }
-        stream.write_all(&[0x05, 0x00]).await?;
-    }
 
-    // Request: VER CMD RSV ATYP DST.ADDR DST.PORT
-    let mut req_hdr = [0u8; 3];
-    stream.read_exact(&mut req_hdr).await?;
-    if req_hdr[0] != 0x05 {
-        bail!("invalid SOCKS5 request version {}", req_hdr[0]);
-    }
-    let cmd = req_hdr[1];
-    let raw_target = TargetAddr::read_socks5(&mut stream).await?;
+        // Request: VER CMD RSV ATYP DST.ADDR DST.PORT
+        let mut req_hdr = [0u8; 3];
+        stream.read_exact(&mut req_hdr).await?;
+        if req_hdr[0] != 0x05 {
+            bail!("invalid SOCKS5 request version {}", req_hdr[0]);
+        }
+        let cmd = req_hdr[1];
+        let raw_target = TargetAddr::read_socks5(&mut stream).await?;
+        Ok::<(u8, TargetAddr), anyhow::Error>((cmd, raw_target))
+    })
+    .await
+    .map_err(|_| anyhow!("SOCKS5 pre-auth/handshake timeout"))??;
 
     match cmd {
         // CONNECT
@@ -283,6 +411,8 @@ async fn handle_socks5_connection(
             )
             .await?;
 
+            // Established TCP relays intentionally stay alive without a blanket idle timeout
+            // (so quiet SSH/IM/DB sessions survive; server stop cancels cleanly via outer select!).
             if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
                 deps.stats.tx_bytes.fetch_add(up, std::sync::atomic::Ordering::Relaxed);
                 deps.stats.rx_bytes.fetch_add(down, std::sync::atomic::Ordering::Relaxed);
@@ -305,7 +435,7 @@ async fn handle_socks5_connection(
             send_socks5_reply(&mut stream, 0x00, SocketAddr::new(advert_ip, relay_addr.port()))
                 .await?;
 
-            run_socks5_udp_associate(stream, relay_sock, peer.ip(), deps).await
+            run_socks5_udp_associate(stream, relay_sock, peer.ip(), deps, udp_sem, cancel).await
         }
         other => {
             let _ = send_socks5_reply(
@@ -332,19 +462,18 @@ async fn run_socks5_udp_associate(
     relay_sock: Arc<UdpSocket>,
     expected_client_ip: IpAddr,
     deps: LocalProxyDeps,
+    udp_sem: Arc<Semaphore>,
+    cancel: CancelToken,
 ) -> Result<()> {
-    struct UdpSession {
-        tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
-        last_active: Instant,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    let mut sessions: HashMap<String, UdpSession> = HashMap::new();
+    let mut flows: SupervisedUdpFlowTable<String, (Vec<u8>, TargetAddr)> =
+        SupervisedUdpFlowTable::new(udp_sem);
     let mut buf = vec![0u8; 65536];
     let mut ctrl_buf = [0u8; 32];
 
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = flows.recv_completed() => {}
             // Control TCP connection close terminates the UDP ASSOCIATE session (RFC 1928)
             ctrl = ctrl_tcp.read(&mut ctrl_buf) => {
                 match ctrl {
@@ -367,85 +496,119 @@ async fn run_socks5_udp_associate(
                 let Ok((raw_dst, hdr_len)) = TargetAddr::decode_socks5(&buf[3..n]) else {
                     continue;
                 };
-                let payload = buf[3 + hdr_len..n].to_vec();
                 let key = raw_dst.host_port_string();
 
-                if let Some(sess) = sessions.get_mut(&key) {
-                    if !sess.tx.is_closed() && sess.last_active.elapsed() < UDP_ASSOC_IDLE_TIMEOUT {
-                        sess.last_active = Instant::now();
-                        let _ = sess.tx.try_send((payload, raw_dst));
-                        continue;
-                    } else if let Some(dead) = sessions.remove(&key) {
-                        dead.task.abort();
-                    }
+                if let Some(tx) = flows.get_live(&key) {
+                    let payload = buf[3 + hdr_len..n].to_vec();
+                    let _ = tx.try_send((payload, raw_dst));
+                    continue;
                 }
 
+                // Acquire flow permit BEFORE resolving, allocating buffers, or spawning.
+                let Some(permit) = flows.try_acquire_permit() else {
+                    tracing::debug!("dropping SOCKS5 UDP flow: at max_udp_flows cap");
+                    continue;
+                };
+                let router_permit = if let Some(rsem) = deps.policy_groups.router_flow_semaphore() {
+                    match rsem.try_acquire_owned() {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            drop(permit);
+                            tracing::debug!("dropping SOCKS5 UDP flow: at shared router FD cap");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 let Ok((target, plan, pin_guard)) = resolve_proxy_target(&deps, &raw_dst, true) else {
+                    drop(router_permit);
+                    drop(permit);
                     continue;
                 };
 
+                let payload = buf[3 + hdr_len..n].to_vec();
                 let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(16);
                 let _ = tx.try_send((payload, target.clone()));
+                let (_gen, flow_cancel, flow_guard) = flows.register(key, tx, permit);
                 let relay_clone = Arc::clone(&relay_sock);
                 let policy_groups = Arc::clone(&deps.policy_groups);
                 let cli_addr = src;
                 let init_target = target.clone();
-                let task = tokio::spawn(async move {
+                tokio::spawn(async move {
+                    let _guard = flow_guard;
+                    let _router_permit = router_permit;
                     let _pin = pin_guard;
-                    let Ok(out_sock) = policy_groups.dial_udp_plan(&plan, &init_target).await else {
-                        return;
-                    };
-                    let mut rbuf = vec![0u8; 4096];
-                    loop {
-                        tokio::select! {
-                            msg = rx.recv() => {
-                                let Some((data, _)) = msg else { break };
-                                if out_sock.send_to(&data, &init_target).await.is_err() {
-                                    break;
-                                }
-                            }
-                            resp = out_sock.recv_from(&mut rbuf) => {
-                                match resp {
-                                    Ok((rn, from_addr)) => {
-                                        let mut frame = Vec::with_capacity(3 + 32 + rn);
-                                        frame.extend_from_slice(&[0x00, 0x00, 0x00]);
-                                        if from_addr.encode_socks5(&mut frame).is_ok() {
-                                            frame.extend_from_slice(&rbuf[..rn]);
-                                            let _ = relay_clone.send_to(&frame, cli_addr).await;
+                    // P1-6 + P1-7: Race flow_cancel against the ENTIRE dial + relay lifecycle
+                    // and bound both outbound dial and send_to so cancellation always releases
+                    // permits, sockets, and Fake-IP pins promptly!
+                    tokio::select! {
+                        biased;
+                        _ = flow_cancel.cancelled() => {}
+                        _ = async {
+                            let Ok(Ok(out_sock)) = tokio::time::timeout(
+                                UDP_DIAL_TIMEOUT,
+                                policy_groups.dial_udp_plan(&plan, &init_target),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            let mut rbuf = vec![0u8; 4096];
+                            let (mut idle_state, deadline) =
+                                AmortizedIdleState::new(UDP_ASSOC_IDLE_TIMEOUT);
+                            let idle_sleep = tokio::time::sleep_until(deadline);
+                            tokio::pin!(idle_sleep);
+                            loop {
+                                tokio::select! {
+                                    msg = rx.recv() => {
+                                        let Some((data, _)) = msg else { break };
+                                        idle_state.record_activity(idle_sleep.as_mut());
+                                        if !matches!(
+                                            tokio::time::timeout(
+                                                UDP_SEND_TIMEOUT,
+                                                out_sock.send_to(&data, &init_target),
+                                            )
+                                            .await,
+                                            Ok(Ok(_))
+                                        ) {
+                                            break;
                                         }
                                     }
-                                    Err(_) => break,
+                                    resp = out_sock.recv_from(&mut rbuf) => {
+                                        match resp {
+                                            Ok((rn, from_addr)) => {
+                                                idle_state.record_activity(idle_sleep.as_mut());
+                                                let mut frame = Vec::with_capacity(3 + 32 + rn);
+                                                frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                                if from_addr.encode_socks5(&mut frame).is_ok() {
+                                                    frame.extend_from_slice(&rbuf[..rn]);
+                                                    let _ = tokio::time::timeout(
+                                                        UDP_SEND_TIMEOUT,
+                                                        relay_clone.send_to(&frame, cli_addr),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    _ = &mut idle_sleep => {
+                                        if idle_state.check_expired(idle_sleep.as_mut()) {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
-                            _ = tokio::time::sleep(UDP_ASSOC_IDLE_TIMEOUT) => break,
-                        }
+                        } => {}
                     }
-                });
-
-                sessions.insert(
-                    key,
-                    UdpSession {
-                        tx,
-                        last_active: Instant::now(),
-                        task,
-                    },
-                );
-            }
-            _ = tokio::time::sleep(UDP_ASSOC_IDLE_TIMEOUT) => {
-                sessions.retain(|_, s| {
-                    let alive = !s.tx.is_closed() && s.last_active.elapsed() < UDP_ASSOC_IDLE_TIMEOUT;
-                    if !alive {
-                        s.task.abort();
-                    }
-                    alive
                 });
             }
         }
     }
 
-    for (_, s) in sessions {
-        s.task.abort();
-    }
+    flows.cancel_all();
     Ok(())
 }
 
@@ -455,26 +618,32 @@ async fn handle_http_proxy_connection(
     mut stream: TcpStream,
     auth: Option<Arc<(String, String)>>,
     deps: LocalProxyDeps,
+    handshake_deadline: tokio::time::Instant,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
-    let header_end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
-            .await
-            .map_err(|_| anyhow!("HTTP proxy header read timeout"))??;
-        if n == 0 {
-            return Ok(());
+    let header_end = tokio::time::timeout_at(handshake_deadline, async {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<Option<usize>, anyhow::Error>(None);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(pos + 4));
+            }
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                    .await;
+                bail!("HTTP proxy headers exceed 16 KiB");
+            }
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if buf.len() > MAX_HTTP_HEADER_BYTES {
-            let _ = stream
-                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
-                .await;
-            bail!("HTTP proxy headers exceed 16 KiB");
-        }
+    })
+    .await
+    .map_err(|_| anyhow!("HTTP proxy header handshake timeout"))??;
+    let Some(header_end) = header_end else {
+        return Ok(());
     };
 
     let head_str = std::str::from_utf8(&buf[..header_end])
@@ -638,19 +807,53 @@ async fn handle_http_proxy_connection(
 // ─────────────────────── Local UDP + RFC 1035 TCP Fake-IP DNS Server ───────────────────────
 
 /// Handle to a running local UDP+TCP Fake-IP DNS server (e.g., `127.0.0.1:1053` for OpenWrt `dnsmasq`).
+/// Cancels and aborts both listeners automatically on `Drop` (P1-3).
 pub struct LocalDnsHandle {
     pub udp_addr: SocketAddr,
     pub tcp_addr: SocketAddr,
-    shutdown_tx: watch::Sender<bool>,
-    udp_task: tokio::task::JoinHandle<()>,
-    tcp_task: tokio::task::JoinHandle<()>,
+    cancel: CancelToken,
+    udp_task: Option<tokio::task::JoinHandle<()>>,
+    tcp_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LocalDnsHandle {
-    pub fn stop(self) {
-        let _ = self.shutdown_tx.send(true);
-        self.udp_task.abort();
-        self.tcp_task.abort();
+    pub fn is_finished(&self) -> bool {
+        self.udp_task.as_ref().is_none_or(|t| t.is_finished())
+            || self.tcp_task.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    pub fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.udp_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.tcp_task.take() {
+            t.abort();
+        }
+    }
+
+    pub async fn stop_and_wait(mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.udp_task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+        if let Some(t) = self.tcp_task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+}
+
+impl Drop for LocalDnsHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.udp_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.tcp_task.take() {
+            t.abort();
+        }
     }
 }
 
@@ -673,48 +876,101 @@ impl LocalDnsServer {
             .with_context(|| format!("bind local DNS TCP on {tcp_bind}"))?;
         let tcp_addr = tcp_listener.local_addr()?;
 
-        let (shutdown_tx, mut udp_shutdown) = watch::channel(false);
-        let mut tcp_shutdown = shutdown_tx.subscribe();
+        let cancel = CancelToken::new();
+        let udp_sem = Arc::new(Semaphore::new(LOCAL_DNS_MAX_CONCURRENT_UDP));
+        let tcp_sem = Arc::new(Semaphore::new(LOCAL_DNS_MAX_CONCURRENT_TCP));
 
         let dns_udp = Arc::clone(&dns);
+        let cancel_udp = cancel.clone();
         let udp_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
+            let mut backoff = ACCEPT_ERR_BACKOFF_MIN;
             loop {
                 tokio::select! {
-                    _ = udp_shutdown.changed() => {
-                        if *udp_shutdown.borrow() {
-                            break;
-                        }
-                    }
+                    biased;
+                    _ = cancel_udp.cancelled() => break,
                     res = udp_sock.recv_from(&mut buf) => {
-                        let Ok((n, peer)) = res else { break };
+                        let (n, peer) = match res {
+                            Ok(pair) => {
+                                backoff = ACCEPT_ERR_BACKOFF_MIN;
+                                pair
+                            }
+                            Err(e) => {
+                                if is_fatal_listener_error(&e) {
+                                    break;
+                                }
+                                if !sleep_accept_backoff(&cancel_udp, &mut backoff).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let Ok(permit) = Arc::clone(&udp_sem).try_acquire_owned() else {
+                            continue;
+                        };
                         let query = buf[..n].to_vec();
                         let dns_c = Arc::clone(&dns_udp);
                         let sock_c = Arc::clone(&udp_sock);
+                        let cancel_q = cancel_udp.clone();
                         tokio::spawn(async move {
-                            let resp = dns_c.handle_query(&query).await;
-                            let _ = sock_c.send_to(&resp, peer).await;
+                            let _permit = permit;
+                            tokio::select! {
+                                biased;
+                                _ = cancel_q.cancelled() => {}
+                                resp = dns_c.handle_query(&query) => {
+                                    let _ = sock_c.send_to(&resp, peer).await;
+                                }
+                            }
                         });
                     }
                 }
             }
         });
 
+        let cancel_tcp = cancel.clone();
         let tcp_task = tokio::spawn(async move {
+            let mut accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
             loop {
-                tokio::select! {
-                    _ = tcp_shutdown.changed() => {
-                        if *tcp_shutdown.borrow() {
-                            break;
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_tcp.cancelled() => break,
+                    res = Arc::clone(&tcp_sem).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                let (mut stream, _peer) = tokio::select! {
+                    biased;
+                    _ = cancel_tcp.cancelled() => break,
+                    res = tcp_listener.accept() => match res {
+                        Ok(pair) => {
+                            accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
+                            pair
                         }
-                    }
-                    res = tcp_listener.accept() => {
-                        let Ok((mut stream, _peer)) = res else { break };
-                        let dns_c = Arc::clone(&dns);
-                        tokio::spawn(async move {
+                        Err(e) => {
+                            drop(permit);
+                            if is_fatal_listener_error(&e) {
+                                tracing::warn!(%e, "local DNS TCP listener fatal error; exiting");
+                                break;
+                            }
+                            tracing::warn!(%e, backoff_ms = accept_backoff.as_millis() as u64, "local DNS TCP transient accept error; retrying");
+                            if !sleep_accept_backoff(&cancel_tcp, &mut accept_backoff).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                };
+                let dns_c = Arc::clone(&dns);
+                let cancel_conn = cancel_tcp.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    tokio::select! {
+                        _ = cancel_conn.cancelled() => {}
+                        _ = async {
                             let mut len_buf = [0u8; 2];
                             while tokio::time::timeout(
-                                Duration::from_secs(5),
+                                LOCAL_DNS_TCP_IO_TIMEOUT,
                                 stream.read_exact(&mut len_buf),
                             )
                             .await
@@ -727,7 +983,15 @@ impl LocalDnsServer {
                                     break;
                                 }
                                 let mut q = vec![0u8; qlen];
-                                if stream.read_exact(&mut q).await.is_err() {
+                                if tokio::time::timeout(
+                                    LOCAL_DNS_TCP_IO_TIMEOUT,
+                                    stream.read_exact(&mut q),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .is_none()
+                                {
                                     break;
                                 }
                                 let resp = dns_c.handle_query(&q).await;
@@ -735,24 +999,30 @@ impl LocalDnsServer {
                                     break;
                                 }
                                 let rlen = (resp.len() as u16).to_be_bytes();
-                                if stream.write_all(&rlen).await.is_err()
-                                    || stream.write_all(&resp).await.is_err()
+                                if tokio::time::timeout(LOCAL_DNS_TCP_IO_TIMEOUT, async {
+                                    stream.write_all(&rlen).await?;
+                                    stream.write_all(&resp).await
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .is_none()
                                 {
                                     break;
                                 }
                             }
-                        });
+                        } => {}
                     }
-                }
+                });
             }
         });
 
         Ok(LocalDnsHandle {
             udp_addr,
             tcp_addr,
-            shutdown_tx,
-            udp_task,
-            tcp_task,
+            cancel,
+            udp_task: Some(udp_task),
+            tcp_task: Some(tcp_task),
         })
     }
 }
@@ -834,34 +1104,82 @@ pub mod linux_transparent {
                 .await
                 .with_context(|| format!("bind Linux REDIRECT TCP on {bind_addr}"))?;
             let local_addr = listener.local_addr()?;
-            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let cancel = CancelToken::new();
+            let conn_sem = Arc::new(Semaphore::new(
+                deps.policy_groups.memory_profile().max_tcp_flows(),
+            ));
+            let router_sem = deps.policy_groups.router_flow_semaphore();
 
+            let cancel_loop = cancel.clone();
             let task = tokio::spawn(async move {
+                let mut accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
                 loop {
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                break;
-                            }
+                    let permit = tokio::select! {
+                        biased;
+                        _ = cancel_loop.cancelled() => break,
+                        res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        },
+                    };
+                    let router_permit = if let Some(ref rsem) = router_sem {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_loop.cancelled() => break,
+                            res = Arc::clone(rsem).acquire_owned() => match res {
+                                Ok(p) => Some(p),
+                                Err(_) => break,
+                            },
                         }
-                        accepted = listener.accept() => {
-                            let Ok((stream, peer)) = accepted else { break };
-                            let _ = stream.set_nodelay(true);
-                            let deps_c = deps.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_redirect_tcp(stream, deps_c).await {
+                    } else {
+                        None
+                    };
+                    let (stream, peer) = tokio::select! {
+                        biased;
+                        _ = cancel_loop.cancelled() => break,
+                        accepted = listener.accept() => match accepted {
+                            Ok(pair) => {
+                                accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
+                                pair
+                            }
+                            Err(e) => {
+                                drop(router_permit);
+                                drop(permit);
+                                if is_fatal_listener_error(&e) {
+                                    tracing::warn!(%e, "Linux REDIRECT TCP listener fatal error; exiting");
+                                    break;
+                                }
+                                tracing::warn!(%e, backoff_ms = accept_backoff.as_millis() as u64, "Linux REDIRECT TCP transient accept error; retrying");
+                                if !sleep_accept_backoff(&cancel_loop, &mut accept_backoff).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        },
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let deps_c = deps.clone();
+                    let cancel_conn = cancel_loop.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _router_permit = router_permit;
+                        tokio::select! {
+                            biased;
+                            _ = cancel_conn.cancelled() => {}
+                            res = handle_redirect_tcp(stream, deps_c) => {
+                                if let Err(e) = res {
                                     tracing::debug!(%peer, %e, "Linux REDIRECT TCP flow ended");
                                 }
-                            });
+                            }
                         }
-                    }
+                    });
                 }
             });
 
             Ok(LocalServerHandle {
                 local_addr,
-                shutdown_tx,
-                task,
+                cancel,
+                task: Some(task),
             })
         }
     }
@@ -902,7 +1220,7 @@ pub mod linux_transparent {
             None => TargetAddr::Socket(orig_dst),
         };
 
-        let rules = deps.runtime_cfg.read().rules.clone();
+        let snap = Arc::clone(&*deps.runtime_cfg.read());
         let real_ip = if pin_guard.is_some() {
             None
         } else {
@@ -912,11 +1230,11 @@ pub mod linux_transparent {
             TargetAddr::Domain(d, _) => Some(d.as_str()),
             TargetAddr::Socket(_) => None,
         };
-        let action = rules.evaluate(dom_ref, real_ip);
+        let action = snap.rules.evaluate_ref(dom_ref, real_ip);
         let plan = match action {
-            RuleAction::Reject => return Ok(()),
-            RuleAction::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
-            RuleAction::Target(ref name) => deps
+            RuleActionRef::Reject => return Ok(()),
+            RuleActionRef::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
+            RuleActionRef::Target(name) => deps
                 .policy_groups
                 .resolve_dial_plan(name, false, orig_dst.is_ipv6())?,
         };
@@ -1018,21 +1336,21 @@ pub mod linux_transparent {
             let std_sock: std::net::UdpSocket = sock.into();
             let local_addr = std_sock.local_addr()?;
             let async_fd = tokio::io::unix::AsyncFd::new(std_sock)?;
-            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let cancel = CancelToken::new();
+            let max_udp = deps.policy_groups.memory_profile().max_udp_flows();
+            let udp_sem = Arc::new(Semaphore::new(max_udp));
 
+            let cancel_loop = cancel.clone();
             let task = tokio::spawn(async move {
-                let mut flows: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>> =
-                    HashMap::new();
+                let mut flows: SupervisedUdpFlowTable<(SocketAddr, SocketAddr), Vec<u8>> =
+                    SupervisedUdpFlowTable::new(udp_sem);
                 let mut data_buf = vec![0u8; 65536];
                 let mut cmsg_buf = vec![0u8; 256];
 
                 loop {
                     tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
+                        _ = cancel_loop.cancelled() => break,
+                        _ = flows.recv_completed() => {}
                         guard_res = async_fd.readable() => {
                             let Ok(mut guard) = guard_res else { break };
                             let recv_res = guard.try_io(|inner| {
@@ -1041,66 +1359,125 @@ pub mod linux_transparent {
                             let Ok(Ok((n, src, orig_dst))) = recv_res else {
                                 continue;
                             };
-                            let payload = data_buf[..n].to_vec();
                             let key = (src, orig_dst);
 
-                            if let Some(tx) = flows.get(&key) {
-                                if !tx.is_closed() {
-                                    let _ = tx.try_send(payload);
-                                    continue;
-                                }
-                                flows.remove(&key);
+                            if let Some(tx) = flows.get_live(&key) {
+                                let payload = data_buf[..n].to_vec();
+                                let _ = tx.try_send(payload);
+                                continue;
                             }
+
+                            // Acquire bounded UDP flow permit BEFORE resolving, allocating, or spawning!
+                            let Some(permit) = flows.try_acquire_permit() else {
+                                tracing::debug!(max_udp, "dropping Linux TPROXY UDP flow: at max_udp_flows cap");
+                                continue;
+                            };
+                            let router_permit =
+                                if let Some(rsem) = deps.policy_groups.router_flow_semaphore() {
+                                    match rsem.try_acquire_owned() {
+                                        Ok(p) => Some(p),
+                                        Err(_) => {
+                                            drop(permit);
+                                            tracing::debug!(
+                                                "dropping Linux TPROXY UDP flow: at shared router FD cap"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
 
                             let Ok((target, plan, pin_guard)) =
                                 resolve_proxy_target(&deps, &TargetAddr::Socket(orig_dst), true)
                             else {
+                                drop(router_permit);
+                                drop(permit);
                                 continue;
                             };
 
+                            let payload = data_buf[..n].to_vec();
                             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
                             let _ = tx.try_send(payload);
-                            flows.insert(key, tx);
+                            let (_gen, flow_cancel, flow_guard) = flows.register(key, tx, permit);
                             let policy_groups = Arc::clone(&deps.policy_groups);
 
                             tokio::spawn(async move {
+                                let _guard = flow_guard;
+                                let _router_permit = router_permit;
                                 let _pin = pin_guard;
-                                let Ok(out_sock) = policy_groups.dial_udp_plan(&plan, &target).await else {
-                                    return;
-                                };
-                                let Ok(reply_sock) = bind_transparent_reply_socket(orig_dst) else {
-                                    return;
-                                };
-                                let mut rbuf = vec![0u8; 4096];
-                                loop {
-                                    tokio::select! {
-                                        msg = rx.recv() => {
-                                            let Some(p) = msg else { break };
-                                            if out_sock.send_to(&p, &target).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        resp = out_sock.recv_from(&mut rbuf) => {
-                                            match resp {
-                                                Ok((rn, _)) => {
-                                                    let _ = reply_sock.send_to(&rbuf[..rn], src).await;
+                                // P1-6 + P1-7: Race flow_cancel against the ENTIRE dial + relay lifecycle
+                                // and bound dial + send_to so cancellation immediately frees FDs & permits!
+                                tokio::select! {
+                                    biased;
+                                    _ = flow_cancel.cancelled() => {}
+                                    _ = async {
+                                        let Ok(Ok(out_sock)) = tokio::time::timeout(
+                                            UDP_DIAL_TIMEOUT,
+                                            policy_groups.dial_udp_plan(&plan, &target),
+                                        )
+                                        .await
+                                        else {
+                                            return;
+                                        };
+                                        let Ok(reply_sock) = bind_transparent_reply_socket(orig_dst)
+                                        else {
+                                            return;
+                                        };
+                                        let mut rbuf = vec![0u8; 4096];
+                                        let (mut idle_state, deadline) =
+                                            AmortizedIdleState::new(UDP_ASSOC_IDLE_TIMEOUT);
+                                        let idle_sleep = tokio::time::sleep_until(deadline);
+                                        tokio::pin!(idle_sleep);
+                                        loop {
+                                            tokio::select! {
+                                                msg = rx.recv() => {
+                                                    let Some(p) = msg else { break };
+                                                    idle_state.record_activity(idle_sleep.as_mut());
+                                                    if !matches!(
+                                                        tokio::time::timeout(
+                                                            UDP_SEND_TIMEOUT,
+                                                            out_sock.send_to(&p, &target),
+                                                        )
+                                                        .await,
+                                                        Ok(Ok(_))
+                                                    ) {
+                                                        break;
+                                                    }
                                                 }
-                                                Err(_) => break,
+                                                resp = out_sock.recv_from(&mut rbuf) => {
+                                                    match resp {
+                                                        Ok((rn, _)) => {
+                                                            idle_state.record_activity(idle_sleep.as_mut());
+                                                            let _ = tokio::time::timeout(
+                                                                UDP_SEND_TIMEOUT,
+                                                                reply_sock.send_to(&rbuf[..rn], src),
+                                                            )
+                                                            .await;
+                                                        }
+                                                        Err(_) => break,
+                                                    }
+                                                }
+                                                _ = &mut idle_sleep => {
+                                                    if idle_state.check_expired(idle_sleep.as_mut()) {
+                                                        break;
+                                                    }
+                                                }
                                             }
                                         }
-                                        _ = tokio::time::sleep(UDP_ASSOC_IDLE_TIMEOUT) => break,
-                                    }
+                                    } => {}
                                 }
                             });
                         }
                     }
                 }
+                flows.cancel_all();
             });
 
             Ok(LocalServerHandle {
                 local_addr,
-                shutdown_tx,
-                task,
+                cancel,
+                task: Some(task),
             })
         }
     }
@@ -1363,13 +1740,14 @@ mod tests {
             &[format!("DOMAIN,echo.fake.test,{MESHHARBOR_EXIT_GROUP}")],
             &[],
         ));
-        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
-            ipv6_policy: Ipv6Policy::BlockOnV4Only,
-            active_group: MESHHARBOR_EXIT_GROUP.into(),
-            active_outbound: None,
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            MESHHARBOR_EXIT_GROUP,
+            None,
             rules,
-            low_power: false,
-        }));
+            false,
+        ))));
         let deps = LocalProxyDeps {
             fake_ip,
             policy_groups,
@@ -1705,13 +2083,14 @@ mod tests {
         let deps = LocalProxyDeps {
             fake_ip: FakeIpPool::new(64),
             policy_groups,
-            runtime_cfg: Arc::new(RwLock::new(TunRuntimeConfig {
-                ipv6_policy: Ipv6Policy::BlockOnV4Only,
-                active_group: MESHHARBOR_EXIT_GROUP.into(),
-                active_outbound: None,
+            runtime_cfg: Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+                Ipv6Policy::BlockOnV4Only,
+                false,
+                MESHHARBOR_EXIT_GROUP,
+                None,
                 rules,
-                low_power: false,
-            })),
+                false,
+            )))),
             stats: Arc::new(TunStats::default()),
         };
         let mixed = MixedProxyServer::start(

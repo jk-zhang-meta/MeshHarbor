@@ -13,13 +13,12 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
-use futures::TryStreamExt;
 use meshharbor_core::{
     ApiError, extractors::auth::AuthUser, guards::require_permission,
     user_analytics::canonical_public_ip,
 };
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{
     CrossZoneMode, DeviceZoneResolution, NetworkZone, OsKind, first_zone_without_gateway,
     normalize_zone_slug, validate_and_normalize_network_zones,
@@ -174,6 +173,7 @@ pub async fn set_zones(
         .await?;
 
     state.org_relay.bump_eligibility_generation();
+    crate::network_zones::invalidate_tenant_cache(&state, tid);
     let snapshot = TenantZoneSnapshot::load_consistent(&state, tid).await;
     snapshot.sync_hub_policies_for_tenant(&state, tid).await;
     snapshot
@@ -255,6 +255,7 @@ pub async fn set_zone_assignment(
     let _ = state.overlay_networks.bump_zone_revision(tid).await?;
 
     state.org_relay.bump_eligibility_generation();
+    crate::network_zones::invalidate_tenant_cache(&state, tid);
     let snapshot = TenantZoneSnapshot::load_consistent(&state, tid).await;
     snapshot.sync_hub_policy_for_agent(&state, tid, aid).await;
     if agent.peer_relay_policy.serve {
@@ -406,12 +407,8 @@ struct RawMeshLink {
     stalled: bool,
 }
 
-fn bson_as_i64(v: Option<&Bson>) -> Option<i64> {
-    match v {
-        Some(Bson::Int64(n)) => Some(*n),
-        Some(Bson::Int32(n)) => Some(i64::from(*n)),
-        _ => None,
-    }
+fn json_as_i64(v: Option<&serde_json::Value>) -> Option<i64> {
+    v.and_then(|val| val.as_i64().or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok())))
 }
 
 fn gateways_are_cross_zone(zones_a: &[String], zones_b: &[String]) -> bool {
@@ -635,7 +632,7 @@ pub async fn get_backbone(
             a.physical_public_ip.as_deref(),
             a.physical_seen_at.map(|dt| dt.timestamp_millis()),
             egress_ip,
-            DateTime::now().timestamp_millis(),
+            now_ms_truncated().timestamp_millis(),
         );
 
         let display_name = a
@@ -683,81 +680,68 @@ pub async fn get_backbone(
         }));
     }
 
-    // Map gateway agent_id <-> live overlay_nodes._id.
+    // Map gateway agent_id <-> live overlay_nodes.id.
     let mut node_of_agent: HashMap<String, String> = HashMap::new();
     let mut agent_of_node: HashMap<String, String> = HashMap::new();
-    let node_cursor = state
-        .core
-        .db
-        .collection::<Document>("overlay_nodes")
-        .find(doc! {
-            "tenant_id": tid,
-            "deleted_at": Bson::Null,
-            "node_ref.kind": "agent",
-            "node_ref.id": { "$in": &gateway_oids },
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("backbone overlay_nodes query failed: {e}")))?;
-    let node_docs: Vec<Document> = node_cursor
-        .try_collect()
-        .await
-        .map_err(|e| ApiError::Internal(format!("backbone overlay_nodes read failed: {e}")))?;
-    for doc in node_docs {
-        let Ok(node_oid) = doc.get_object_id("_id") else {
-            continue;
-        };
-        let Ok(node_ref) = doc.get_document("node_ref") else {
-            continue;
-        };
-        let Ok(agent_oid) = node_ref.get_object_id("id") else {
-            continue;
-        };
+    let node_rows: Vec<(ObjectId, ObjectId)> = sqlx::query_as(
+        "SELECT id, node_ref_id \
+         FROM overlay_nodes \
+         WHERE tenant_id = $1 \
+           AND deleted_at IS NULL \
+           AND node_ref_kind = 'agent' \
+           AND node_ref_id = ANY($2::text[])",
+    )
+    .bind(tid)
+    .bind(&gateway_oids)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(|e| ApiError::Internal(format!("backbone overlay_nodes query failed: {e}")))?;
+    for (node_oid, agent_oid) in node_rows {
         let n_hex = node_oid.to_hex();
         let a_hex = agent_oid.to_hex();
         node_of_agent.insert(a_hex.clone(), n_hex.clone());
         agent_of_node.insert(n_hex, a_hex);
     }
 
-    let fresh_floor =
-        DateTime::from_millis(DateTime::now().timestamp_millis() - BACKBONE_MESH_FRESH_SECS * 1000);
-    let snap_cursor = state
-        .core
-        .db
-        .collection::<Document>(meshharbor_services::dao::stats::STATS_MESH)
-        .find(doc! {
-            "tenant_id": tid,
-            "ts": { "$gte": fresh_floor },
-            "agent_id": { "$in": &gateway_oids },
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("backbone stats_mesh query failed: {e}")))?;
-    let snap_docs: Vec<Document> = snap_cursor
-        .try_collect()
-        .await
-        .map_err(|e| ApiError::Internal(format!("backbone stats_mesh read failed: {e}")))?;
+    let fresh_floor = from_millis(
+        now_ms_truncated().timestamp_millis() - BACKBONE_MESH_FRESH_SECS * 1000,
+    );
+    let snap_rows: Vec<(ObjectId, serde_json::Value)> = sqlx::query_as(
+        "SELECT agent_id, links \
+         FROM stats_mesh \
+         WHERE tenant_id = $1 \
+           AND ts >= $2 \
+           AND agent_id = ANY($3::text[])",
+    )
+    .bind(tid)
+    .bind(fresh_floor)
+    .bind(&gateway_oids)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(|e| ApiError::Internal(format!("backbone stats_mesh query failed: {e}")))?;
 
-    let mut snapshots: Vec<(String, Vec<RawMeshLink>)> = Vec::with_capacity(snap_docs.len());
-    for doc in snap_docs {
-        let Ok(agent_oid) = doc.get_object_id("agent_id") else {
-            continue;
-        };
-        let Ok(raw_links) = doc.get_array("links") else {
+    let mut snapshots: Vec<(String, Vec<RawMeshLink>)> = Vec::with_capacity(snap_rows.len());
+    for (agent_oid, raw_links_val) in snap_rows {
+        let Some(raw_links) = raw_links_val.as_array() else {
             continue;
         };
         let mut parsed = Vec::with_capacity(raw_links.len());
         for item in raw_links {
-            let Some(ldoc) = item.as_document() else {
+            let Some(ldoc) = item.as_object() else {
                 continue;
             };
-            let (Ok(node), Ok(carrier)) = (ldoc.get_str("node"), ldoc.get_str("carrier")) else {
+            let (Some(node), Some(carrier)) = (
+                ldoc.get("node").and_then(|v| v.as_str()),
+                ldoc.get("carrier").and_then(|v| v.as_str()),
+            ) else {
                 continue;
             };
             parsed.push(RawMeshLink {
                 node: node.to_string(),
                 carrier: carrier.to_string(),
-                relay: ldoc.get_str("relay").ok().map(str::to_string),
-                rtt_ms: bson_as_i64(ldoc.get("rtt_ms")),
-                stalled: ldoc.get_bool("stalled").unwrap_or(false),
+                relay: ldoc.get("relay").and_then(|v| v.as_str()).map(str::to_string),
+                rtt_ms: json_as_i64(ldoc.get("rtt_ms")),
+                stalled: ldoc.get("stalled").and_then(|v| v.as_bool()).unwrap_or(false),
             });
         }
         snapshots.push((agent_oid.to_hex(), parsed));

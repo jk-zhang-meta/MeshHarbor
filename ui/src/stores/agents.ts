@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { api } from '@/api/client'
 import i18n from '@/plugins/i18n'
 import { useAuthStore } from '@/stores/auth'
@@ -12,7 +12,7 @@ import { canManageOrgSettings } from '@/utils/permissions'
 import { isKeepBusyPattern, type KeepBusyPattern } from '@/composables/keepBusy'
 import type { AgentReleaseBrief } from '@/utils/updateStall'
 import type { GeoLevel } from '@/utils/deviceLocation'
-import { mergeNameSync, type NameSync } from '@/utils/nameSync'
+import { mergeNameSync, replaceNameSyncSnapshot, type NameSync } from '@/utils/nameSync'
 import type { ZoneSource } from '@/utils/deviceLocation'
 
 /**
@@ -1016,17 +1016,55 @@ export const useAgentStore = defineStore('agents', () => {
   const total = ref(0)
   const loading = ref(false)
   const error = ref<string | null>(null)
+  // Monotonic guards:
+  // - `fetchSeq`: invalidates older in-flight `fetchAgents` responses/errors on
+  //   newer fetches, tenant switches, or agent mutations (P1-24 / P1-31).
+  // - `deleteSeq`: prevents an older single-agent `fetchAgent` from resurrecting
+  //   a deleted device into `agents` (P1-31).
+  let fetchSeq = 0
+  let deleteSeq = 0
+  let lastFetchedTenantId: string | null = null
+
+  function invalidateInFlightFetches() {
+    fetchSeq += 1
+    loading.value = false
+  }
+
+  // O(1) lookup map over the reactive agent rows (only rebuilds when the array or IDs change,
+  // never on presence/online field patches).
+  const agentById = computed(() => {
+    const map = new Map<string, Agent>()
+    for (const a of agents.value) {
+      if (!map.has(a.id)) map.set(a.id, a)
+    }
+    return map
+  })
 
   /** Resolve the owning tenant for per-agent calls so platform-admin
    *  cross-account actions always target the device's actual tenant. */
   function targetTenantId(fallbackTenantId: string, agentId: string): string {
-    return agents.value.find((a) => a.id === agentId)?.tenant_id || fallbackTenantId
+    return agentById.value.get(agentId)?.tenant_id || fallbackTenantId
   }
 
   async function fetchAgents(
     tenantId: string,
     opts: { scope?: 'all' | 'tenant'; ownerUserId?: string } = {},
   ) {
+    const tenantStore = useTenantStore()
+    const currentTidAtStart = tenantStore.current?.id ?? null
+    // P1-24: Validate tenant ownership BEFORE bumping `fetchSeq` or mutating
+    // `lastFetchedTenantId` / `loading`, so a detached Tenant A continuation
+    // can never supersede or overwrite Tenant B's active fetch.
+    if (currentTidAtStart !== null && currentTidAtStart !== tenantId) {
+      return
+    }
+    const seq = ++fetchSeq
+    lastFetchedTenantId = tenantId
+    const isStaleFetch = () => {
+      if (seq !== fetchSeq || lastFetchedTenantId !== tenantId) return true
+      const currentTid = tenantStore.current?.id ?? null
+      return currentTid !== null && currentTid !== tenantId
+    }
     loading.value = true
     error.value = null
     try {
@@ -1045,17 +1083,25 @@ export const useAgentStore = defineStore('agents', () => {
       const resp = await api.get<AgentListResponse>(
         `/tenant/${tenantId}/agent?${params.toString()}`,
       )
+      if (isStaleFetch()) return
+      const existingByKey = new Map<string, Agent>()
+      for (const a of agents.value) {
+        existingByKey.set(`${a.tenant_id}\0${a.id}`, a)
+      }
       agents.value = resp.items.map((incoming) => {
-        const current = agents.value.find((a) => a.id === incoming.id && a.tenant_id === incoming.tenant_id)
-        return current ? mergeNameSync(current, incoming) : incoming
+        const current = existingByKey.get(`${incoming.tenant_id}\0${incoming.id}`)
+        return current ? replaceNameSyncSnapshot(current, incoming) : incoming
       })
       total.value = resp.total
     } catch (e) {
+      if (isStaleFetch()) return
       error.value = (e as Error).message
       agents.value = []
       total.value = 0
     } finally {
-      loading.value = false
+      if (seq === fetchSeq) {
+        loading.value = false
+      }
     }
   }
 
@@ -1090,11 +1136,14 @@ export const useAgentStore = defineStore('agents', () => {
    *  `presence`/`is_online` are the reachability truth the list renders.
    *  Unknown agent ids are ignored — the next fetch converges. */
   function applyPresence(updates: Array<{ agent_id: string; presence: 'online' | 'stale' | 'offline' }>) {
+    if (!updates.length) return
+    const byId = agentById.value
     for (const u of updates) {
-      const a = agents.value.find((x) => x.id === u.agent_id)
+      const a = byId.get(u.agent_id)
       if (!a) continue
-      a.presence = u.presence
-      a.is_online = u.presence === 'online'
+      const isOnline = u.presence === 'online'
+      if (a.presence !== u.presence) a.presence = u.presence
+      if (a.is_online !== isOnline) a.is_online = isOnline
     }
   }
 
@@ -1110,13 +1159,25 @@ export const useAgentStore = defineStore('agents', () => {
    *  Throws on any error (transport, 404, not-a-member) — the caller decides
    *  whether to keep the snapshot it already has. */
   async function fetchAgent(tenantId: string, agentId: string): Promise<Agent> {
+    const delSeqAtStart = deleteSeq
     const fetched = await api.get<Agent>(`/tenant/${tenantId}/agent/${agentId}`)
+    if (delSeqAtStart !== deleteSeq) {
+      return fetched
+    }
+    const currentTid = useTenantStore().current?.id ?? null
+    if (
+      currentTid !== null &&
+      currentTid !== tenantId &&
+      useAuthStore().user?.is_platform_admin !== true
+    ) {
+      return fetched
+    }
     const idx = agents.value.findIndex((a) => a.id === fetched.id)
     if (idx === -1) {
       agents.value.push(fetched)
       return agents.value[agents.value.length - 1]!
     }
-    agents.value[idx] = mergeNameSync(agents.value[idx]!, fetched)
+    agents.value[idx] = replaceNameSyncSnapshot(agents.value[idx]!, fetched)
     return agents.value[idx]!
   }
 
@@ -1139,6 +1200,7 @@ export const useAgentStore = defineStore('agents', () => {
   async function setGpuServer(tenantId: string, agentId: string, gpuServer: boolean) {
     const tid = targetTenantId(tenantId, agentId)
     await api.put(`/tenant/${tid}/agent/${agentId}/gpu-server`, { gpu_server: gpuServer })
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) {
       agents.value[idx]!.gpu_server = gpuServer
@@ -1169,11 +1231,12 @@ export const useAgentStore = defineStore('agents', () => {
       dns_name?: string | null
       name_sync?: NameSync
     }>(`/tenant/${tid}/agent/${agentId}`, fields)
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     let nameSyncUnverified = fields.name !== undefined && !resp?.name_sync && !resp?.agent?.name_sync
     if (idx !== -1) {
       if (resp?.agent) {
-        agents.value[idx] = mergeNameSync(agents.value[idx]!, resp.agent)
+        agents.value[idx] = replaceNameSyncSnapshot(agents.value[idx]!, resp.agent)
       } else {
         agents.value[idx] = mergeNameSync(agents.value[idx]!, {
           ...fields,
@@ -1210,6 +1273,7 @@ export const useAgentStore = defineStore('agents', () => {
   ) {
     const tid = targetTenantId(tenantId, agentId)
     await api.put(`/tenant/${tid}/agent/${agentId}`, { access_policy: policy })
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.access_policy = policy
   }
@@ -1222,6 +1286,7 @@ export const useAgentStore = defineStore('agents', () => {
   async function updateRoutes(tenantId: string, agentId: string, routes: string[]) {
     const tid = targetTenantId(tenantId, agentId)
     await api.put(`/tenant/${tid}/agent/${agentId}`, { routes })
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.routes = routes
   }
@@ -1231,6 +1296,7 @@ export const useAgentStore = defineStore('agents', () => {
   async function updateOwner(tenantId: string, agentId: string, ownerUserId: string) {
     const tid = targetTenantId(tenantId, agentId)
     await api.put(`/tenant/${tid}/agent/${agentId}`, { owner_user_id: ownerUserId })
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.owner_user_id = ownerUserId
   }
@@ -1337,6 +1403,10 @@ export const useAgentStore = defineStore('agents', () => {
   async function deleteAgent(tenantId: string, agentId: string) {
     const tid = targetTenantId(tenantId, agentId)
     await api.delete(`/tenant/${tid}/agent/${agentId}`)
+    // P1-31: Invalidate any in-flight GET started before this deletion so an
+    // older pre-deletion snapshot can never resurrect the removed device.
+    invalidateInFlightFetches()
+    deleteSeq += 1
     agents.value = agents.value.filter((a) => a.id !== agentId)
     total.value = Math.max(0, total.value - 1)
   }
@@ -1440,6 +1510,7 @@ export const useAgentStore = defineStore('agents', () => {
   async function updateExecPolicy(tenantId: string, agentId: string, policy: ExecPolicy) {
     const tid = targetTenantId(tenantId, agentId)
     await api.put(`/tenant/${tid}/agent/${agentId}/exec-policy`, policy)
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.exec_policy = policy
   }
@@ -1450,6 +1521,7 @@ export const useAgentStore = defineStore('agents', () => {
   async function unanchorDevice(tenantId: string, agentId: string) {
     const tid = targetTenantId(tenantId, agentId)
     await api.delete(`/tenant/${tid}/agent/${agentId}/exec-anchor`)
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.exec_anchor = null
   }
@@ -1732,6 +1804,7 @@ export const useAgentStore = defineStore('agents', () => {
   ) {
     const tid = targetTenantId(tenantId, agentId)
     await api.put(`/tenant/${tid}/agent/${agentId}/external-access-policy`, policy)
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.external_access_policy = policy
   }
@@ -1876,6 +1949,7 @@ export const useAgentStore = defineStore('agents', () => {
   async function updateSshPolicy(tenantId: string, agentId: string, policy: SshPolicy) {
     const tid = targetTenantId(tenantId, agentId)
     await api.put(`/tenant/${tid}/agent/${agentId}/ssh-policy`, policy)
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.ssh_policy = policy
   }
@@ -1906,6 +1980,7 @@ export const useAgentStore = defineStore('agents', () => {
     }>(`/tenant/${tid}/agent/${agentId}/zone-assignment`, {
       pinned_zone_id: pinnedZoneId,
     })
+    invalidateInFlightFetches()
     const zonesStore = useNetworkZonesStore()
     const autoZoneForCountry = (rawCc?: string | null): string | null => {
       if (zonesStore.loadedTenantId !== tid || zonesStore.zones.length === 0) return null
@@ -1974,6 +2049,7 @@ export const useAgentStore = defineStore('agents', () => {
       `/tenant/${tid}/agent/${agentId}/desired-config`,
       desired,
     )
+    invalidateInFlightFetches()
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) {
       // Optimistic, and deliberately only the DESIRED half: the report is the
@@ -2024,6 +2100,7 @@ export const useAgentStore = defineStore('agents', () => {
       `/tenant/${tid}/agent/${agentId}/two-factor`,
       body,
     )
+    invalidateInFlightFetches()
     const caps = agents.value.find((a) => a.id === agentId)?.capabilities
     if (caps && typeof resp?.enabled === 'boolean') caps.two_factor = resp.enabled
     return resp

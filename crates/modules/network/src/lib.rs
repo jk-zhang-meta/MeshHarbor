@@ -27,16 +27,16 @@ use axum::{
     extract::FromRef,
     routing::{delete, get, post, put},
 };
-use bson::oid::ObjectId;
-use dashmap::DashMap;
 use meshharbor_config::Settings;
 use meshharbor_core::{
     Capabilities, Core, Hooks, Module, TenantCtx, WsRegistration, rate_limit::RateLimiter,
     ws::UpgradeSpec,
 };
 use meshharbor_db::indexes::{
-    IndexOp, IndexSet, index, index_ttl, index_unique, index_unique_partial,
+    IndexOp, IndexSet, RetentionRule, btree_index, partial_index, unique_index,
+    unique_nulls_not_distinct, unique_partial_index,
 };
+use meshharbor_id::ObjectId;
 use meshharbor_mod_fleet::FleetState;
 use meshharbor_remote_control::signaling::ServerMsg;
 use meshharbor_services::dao::{
@@ -47,6 +47,7 @@ use meshharbor_services::dao::{
     tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao, tunnel_policy::TunnelPolicyDao,
     vpn::VpnDao,
 };
+use dashmap::DashMap;
 use std::collections::HashSet;
 use tokio::sync::mpsc;
 
@@ -153,6 +154,12 @@ pub struct NetworkState {
     pub derp_acl: derp_acl::DerpAclCache,
     /// C-5 — per-connection rehome-close signals (cluster convergence).
     pub derp_cancels: derp_types::DerpCancelRegistry,
+    /// Live `/derp` session metadata swept every 5s by the single process-wide
+    /// batched reconciler ([`derp::spawn_derp_reconciler`]).
+    pub derp_sessions: Arc<DashMap<derp_types::DerpKey, derp::DerpSessionMeta>>,
+    /// WS-1..WS-5 — Instance-owned, per-key epoch-fenced overlay caches,
+    /// access-barrier waiters, watermark coalescer, and relay-request guards.
+    pub overlay_caches: Arc<overlay::OverlayCaches>,
     /// P7 — per-pair TURN-relay churn state for the forced-DERP escalation,
     /// keyed by the symmetric `pair_key`. Manual TTL (checked on access) +
     /// a size-capped retain sweep — see [`overlay::PairChurn`].
@@ -270,6 +277,26 @@ pub struct NetworkState {
     pub derp_rehome_cooldowns: Arc<derp_cluster::RehomeCooldowns>,
 }
 
+impl NetworkState {
+    /// Non-blocking enqueue into `overlay_ctrl_tx`. On `TrySendError::Full`,
+    /// logs a warning and bumps `core.control_cache.bump_resync_gen()` instead
+    /// of silently dropping control-plane invalidations.
+    pub fn try_send_overlay_ctrl(&self, msg: serde_json::Value) -> bool {
+        match self.overlay_ctrl_tx.try_send(msg) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let resync_gen = self.core.control_cache.bump_resync_gen();
+                tracing::warn!(
+                    resync_gen,
+                    "overlay_ctrl_tx full (cap 2048); bumped control_cache resync_gen"
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
 impl std::ops::Deref for NetworkState {
     type Target = Core;
 
@@ -292,8 +319,8 @@ impl Module for NetworkState {
 
     async fn init(core: Core, settings: &Settings, fleet: FleetState) -> anyhow::Result<Self> {
         let db = &core.db;
-        // #1186 — see `overlay_ctrl_tx`.
-        let (overlay_ctrl_tx, overlay_ctrl_rx) = mpsc::channel::<serde_json::Value>(256);
+        // #1186 — raised capacity 256 -> 2048 so policy/remove bursts never drop.
+        let (overlay_ctrl_tx, overlay_ctrl_rx) = mpsc::channel::<serde_json::Value>(2048);
         // Multi-region DERP tickets: load the signer when a key is configured;
         // log the derived public key so the operator can copy it to PoPs.
         // Regions carrying derp_urls without a key = loud warn, never fatal.
@@ -357,6 +384,8 @@ impl Module for NetworkState {
             derp_registry: Arc::new(DashMap::new()),
             derp_acl: Arc::new(DashMap::new()),
             derp_cancels: Arc::new(DashMap::new()),
+            derp_sessions: Arc::new(DashMap::new()),
+            overlay_caches: Arc::new(overlay::OverlayCaches::new(&settings.app.environment)),
             relay_pair_churn: Arc::new(DashMap::new()),
             node_instances: Arc::new(DashMap::new()),
             org_relay: Arc::new(org_relay::OrgRelayState::new()),
@@ -402,6 +431,12 @@ impl Module for NetworkState {
         // side never fires and this task just parks).
         overlay::spawn_removes_applier(state.clone(), overlay_ctrl_rx);
         overlay::spawn_key_expiry_reaper(state.clone());
+        // WS-5 — single 15s background pure-watermark flusher (0.067 QPS).
+        overlay::spawn_watermark_flusher(state.clone());
+        // 15s background flusher for best-effort `peer_relay_audit` denial rows.
+        org_relay::spawn_denial_audit_flusher(state.clone());
+        // Single process-wide 5s batched DERP reconciler (replaces per-socket watchdogs).
+        derp::spawn_derp_reconciler(state.clone());
 
         // Unified Smart Mesh VPN — wire cross-pod Redis `vpn_sync` applier into Hub.
         let (vpn_sync_tx, vpn_sync_rx) = mpsc::channel::<serde_json::Value>(256);
@@ -855,340 +890,406 @@ impl Module for NetworkState {
         self.indexes_for(self.settings.overlay.multi_block_enabled)
     }
 
-    /// The eleven collections this module owns, for an explicit `multi_block`
-    /// schema. The specs are the ones the db crate's plan held before P7a,
-    /// unchanged, in the plan's order.
+    /// The PostgreSQL 17 tables, indexes, and retention rules this module owns,
+    /// matching `crates/db/migrations/0001_initial.sql` (including the
+    /// `multi_block` toggle on `uq_overlay_blocks_single_assigned`).
     fn indexes_for(&self, multi_block: bool) -> Vec<IndexSet> {
-        // Multi-org P2b — the GLOBAL overlay block registry. Deliberately NOT
-        // tenant-scoped: its entire job is guaranteeing that two tenants can
-        // never hold overlapping slices of 100.64.0.0/10.
-        //
-        // `slot` unique is the structural half of that guarantee — the
-        // allocator computes aligned, monotonic starts, so two racers either
-        // collide on the same slot (this index arbitrates) or claim disjoint
-        // ranges. Without it the allocator would need a lock.
-        //
-        // `network_id` unique is scoped to ASSIGNED rows: a renumbered tenant
-        // keeps its quarantined predecessors forever (they hold their slots
-        // out of circulation), and only one of its blocks may be live at a
-        // time. FR-47 P5c — `slot` unique is what makes overlap
-        // unrepresentable and is ALWAYS present. The `network_id`
-        // partial-unique is the separate "one assigned block per network"
-        // rule, which multi-block removes.
         let mut overlay_block_indexes = vec![
-            index_unique(bson::doc! { "slot": 1 }),
-            // The allocator's "highest end" probe — one indexed sort+limit.
-            index(bson::doc! { "end_slot": -1 }),
-            index(bson::doc! { "tenant_id": 1 }),
-            // Multi-block reads a network's blocks in allocation order.
-            index(bson::doc! { "network_id": 1, "seq": 1 }),
+            unique_index("uq_overlay_blocks_slot", &["slot"]),
+            btree_index("idx_overlay_blocks_end_slot", &["end_slot DESC"]),
+            btree_index("idx_overlay_blocks_tenant_id", &["tenant_id"]),
+            unique_partial_index(
+                "uq_overlay_blocks_network_seq_assigned",
+                &["network_id", "seq"],
+                "state = 'assigned'",
+            ),
+            btree_index("idx_overlay_blocks_network_seq", &["network_id", "seq"]),
         ];
         let mut overlay_block_ops = Vec::new();
         if multi_block {
-            // Drop the guard rather than merely stop creating it: a
-            // deployment that ran single-block already HAS the index, and an
-            // existing index would refuse the second block with a duplicate
-            // key — which the allocator's retry loop would then misreport as
-            // "lost too many races" rather than as the schema problem it is.
-            // The drop runs in `apply_op`, which tolerates both "nothing to
-            // drop" outcomes (27 and 26) — see the comment there for why both
-            // are normal.
             overlay_block_ops.push(IndexOp::DropIndexIfPresent {
-                index: "network_id_1",
+                index: "uq_overlay_blocks_single_assigned",
                 why: "multi-block schema — one-block-per-network guard removed",
             });
         } else {
-            overlay_block_indexes.push(index_unique_partial(
-                bson::doc! { "network_id": 1 },
-                bson::doc! { "state": "assigned" },
+            overlay_block_ops.push(IndexOp::EnsureUniquePartialIndex {
+                name: "uq_overlay_blocks_single_assigned",
+                table: "overlay_blocks",
+                columns: "network_id",
+                predicate: "state = 'assigned'",
+                why: "single-block schema — one assigned block per network guard",
+            });
+            overlay_block_indexes.push(unique_partial_index(
+                "uq_overlay_blocks_single_assigned",
+                &["network_id"],
+                "state = 'assigned'",
             ));
         }
+
+        const RETENTION_90D_SECS: u64 = 90 * 24 * 60 * 60;
+        const RETENTION_14D_SECS: u64 = 14 * 24 * 60 * 60;
 
         vec![
             IndexSet {
                 collection: meshharbor_db::models::NativeSshAuthorization::COLLECTION,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! {"authorization_id":1}),
-                    index_unique(bson::doc! {"device_code_hash":1}),
-                    index_unique(bson::doc! {"client_hash":1,"client_slot":1}),
-                    index_unique_partial(
-                        bson::doc! {"share_hash":1,"share_slot":1},
-                        bson::doc! {"share_hash":{"$type":"string"}},
+                    unique_index("uq_native_ssh_auth_authorization_id", &["authorization_id"]),
+                    unique_index("uq_native_ssh_auth_device_code_hash", &["device_code_hash"]),
+                    unique_index(
+                        "uq_native_ssh_auth_client_slot",
+                        &["client_hash", "client_slot"],
                     ),
-                    index_unique_partial(
-                        bson::doc! {"grant_hash":1},
-                        bson::doc! {"grant_hash":{"$type":"string"}},
+                    unique_partial_index(
+                        "uq_native_ssh_auth_share_slot",
+                        &["share_hash", "share_slot"],
+                        "share_hash IS NOT NULL",
                     ),
-                    index_ttl(bson::doc! {"expires_at":1}, 0),
+                    unique_partial_index(
+                        "uq_native_ssh_auth_grant_hash",
+                        &["grant_hash"],
+                        "grant_hash IS NOT NULL",
+                    ),
+                    btree_index("idx_native_ssh_auth_expires_at", &["expires_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: meshharbor_db::models::NativeSshAuthorization::COLLECTION,
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
             IndexSet {
                 collection: meshharbor_db::models::NativeSshAuditEvent::COLLECTION,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! {"authorization_id":1,"at":-1}),
-                    index(bson::doc! {"share_grant_id":1,"at":-1}),
-                    index(bson::doc! {"tenant_id":1,"at":-1}),
-                    index(bson::doc! {"device_id":1,"at":-1}),
-                    index(bson::doc! {"recipient_user_id":1,"at":-1}),
-                    index_ttl(bson::doc! {"at":1}, 90 * 24 * 60 * 60),
+                    btree_index("idx_native_ssh_audit_auth_at", &["authorization_id", "at DESC"]),
+                    btree_index("idx_native_ssh_audit_share_at", &["share_grant_id", "at DESC"]),
+                    btree_index("idx_native_ssh_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_native_ssh_audit_device_at", &["device_id", "at DESC"]),
+                    btree_index(
+                        "idx_native_ssh_audit_recipient_at",
+                        &["recipient_user_id", "at DESC"],
+                    ),
+                    btree_index("idx_native_ssh_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: meshharbor_db::models::NativeSshAuditEvent::COLLECTION,
+                    timestamp_column: "at",
+                    ttl_secs: RETENTION_90D_SECS,
+                }),
             },
-            // Central-use approvals and observed source addresses are private
-            // security records, not ordinary Agent/TunnelClient JSON fields.
-            // Role approvals need no set here: their deterministic `_id` is the
-            // only key, and MongoDB rejects an empty createIndexes request.
             IndexSet {
                 collection: meshharbor_core::business_authority::OBSERVATIONS_COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index_ttl(bson::doc! { "expires_at": 1 }, 0)],
+                indexes: vec![
+                    btree_index("idx_business_conn_obs_expires_at", &["expires_at"]),
+                    btree_index(
+                        "idx_business_conn_obs_tenant_device",
+                        &["tenant_id", "device_id", "closed_at"],
+                    ),
+                ],
+                retention: Some(RetentionRule {
+                    table: meshharbor_core::business_authority::OBSERVATIONS_COLLECTION,
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
-            // MeshHarbor #19 — one reported inventory row per agent (`_id`),
-            // read per tenant; a node that stops reporting ages out.
             IndexSet {
                 collection: crate::managed_forward::COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index(bson::doc! { "tenant_id": 1, "deleted_at": 1 })],
+                indexes: vec![btree_index(
+                    "idx_managed_forwards_tenant_deleted",
+                    &["tenant_id", "deleted_at"],
+                )],
+                retention: None,
             },
             IndexSet {
                 collection: crate::managed_forward::AUDIT_COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index(
-                    bson::doc! { "tenant_id": 1, "forward_id": 1, "at": -1 },
+                indexes: vec![btree_index(
+                    "idx_managed_forward_audit_tenant_fwd_at",
+                    &["tenant_id", "forward_id", "at DESC"],
                 )],
+                retention: None,
             },
             IndexSet {
                 collection: crate::net_inventory::COLLECTION,
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "received_at": -1 }),
-                    index_ttl(bson::doc! { "expires_at": 1 }, 0),
+                    btree_index(
+                        "idx_node_net_inventory_tenant_received",
+                        &["tenant_id", "received_at DESC"],
+                    ),
+                    btree_index("idx_node_net_inventory_expires_at", &["expires_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: crate::net_inventory::COLLECTION,
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
-            // tunnel clients — same uniqueness contract as agents
-            // (re-enroll-on-same-machine rehydrates the soft-deleted row in
-            // place). `owner_user_id` index speeds the "my tunnel clients"
-            // view on the user-facing dashboard.
             IndexSet {
                 collection: "tunnel_clients",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "tenant_id": 1, "machine_id": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "status": 1 }),
-                    index(bson::doc! { "owner_user_id": 1 }),
+                    unique_index(
+                        "uq_tunnel_clients_tenant_machine",
+                        &["tenant_id", "machine_id"],
+                    ),
+                    btree_index("idx_tunnel_clients_tenant_status", &["tenant_id", "status"]),
+                    btree_index("idx_tunnel_clients_owner_user_id", &["owner_user_id"]),
                 ],
+                retention: None,
             },
-            // Overlay networks — one IPAM row per tenant. Unique on tenant_id
-            // so `get_or_create` races collapse to one network.
             IndexSet {
                 collection: "overlay_networks",
                 pre_ops: Vec::new(),
-                indexes: vec![index_unique(bson::doc! { "tenant_id": 1 })],
+                indexes: vec![unique_index("uq_overlay_networks_tenant_id", &["tenant_id"])],
+                retention: None,
             },
             IndexSet {
                 collection: "overlay_blocks",
                 pre_ops: overlay_block_ops,
                 indexes: overlay_block_indexes,
+                retention: None,
             },
-            // Overlay nodes — virtual-LAN membership above agents/tunnel_clients.
-            //
-            // All three unique indexes are scoped to LIVE rows, because
-            // removing a device from the fleet TOMBSTONES its node in place
-            // (keeping the address and name as the forensic record of who
-            // held them) and returns the host number to
-            // `overlay_networks.free_hosts` for reuse. A non-scoped unique
-            // index would let a tombstone go on holding its IP and its name
-            // forever, which is exactly the leak the release feature exists
-            // to close.
-            //
-            // The filter is `$type: "null"`, NOT `{deleted_at: null}`:
-            // equality-to-null in Mongo also matches ABSENT, whereas `$type`
-            // matches only an explicit BSON null. `OverlayNode.deleted_at` is
-            // declared without `skip_serializing_if`/`serde(default)`, so it
-            // is written on every insert and required on every read —
-            // "absent" is unreachable and `$type` is exact. Tradeoff: a
-            // `$type`-filtered partial index is NOT usable by the planner for
-            // a `{deleted_at: null}` query predicate. That is fine — these
-            // three enforce uniqueness; the plain (tenant_id, network_id,
-            // deleted_at) index below is what serves the netmap build query.
             IndexSet {
                 collection: "overlay_nodes",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    // Rehydrate key. Many tombstones per machine (a machine
-                    // can be removed and re-enrolled repeatedly, taking a
-                    // fresh lease each time) must coexist with AT MOST ONE
-                    // live row.
-                    index_unique_partial(
-                        bson::doc! { "tenant_id": 1, "machine_id": 1 },
-                        bson::doc! { "deleted_at": { "$type": "null" } },
+                    unique_partial_index(
+                        "uq_overlay_nodes_live_machine",
+                        &["tenant_id", "machine_id"],
+                        "deleted_at IS NULL",
                     ),
-                    // No two LIVE nodes share an overlay address.
-                    index_unique_partial(
-                        bson::doc! { "tenant_id": 1, "network_id": 1, "overlay_ip": 1 },
-                        bson::doc! { "deleted_at": { "$type": "null" } },
+                    unique_partial_index(
+                        "uq_overlay_nodes_live_ip",
+                        &["tenant_id", "network_id", "overlay_ip"],
+                        "deleted_at IS NULL",
                     ),
-                    index(bson::doc! { "tenant_id": 1, "network_id": 1, "deleted_at": 1 }),
-                    // Phase 0 — per-network-unique node name (MagicDNS). The
-                    // `name > ""` half keeps the empty names on pre-Phase-0
-                    // rows (backfilled on next rejoin) from colliding; the
-                    // `deleted_at` half releases the name on removal so the
-                    // next device can take it.
-                    index_unique_partial(
-                        bson::doc! { "tenant_id": 1, "network_id": 1, "name": 1 },
-                        bson::doc! { "$and": [
-                            { "name": { "$gt": "" } },
-                            { "deleted_at": { "$type": "null" } },
-                        ] },
+                    unique_partial_index(
+                        "uq_overlay_nodes_live_name",
+                        &["tenant_id", "network_id", "name"],
+                        "deleted_at IS NULL AND name <> ''",
                     ),
-                    // Backs the by-node_ref lookups on the removal paths.
-                    index(bson::doc! { "tenant_id": 1, "node_ref.id": 1 }),
-                    // Backs `find_by_machine_id` (`{ tenant_id, machine_id, deleted_at: null }`):
-                    // the `$type: "null"` partial unique index above cannot serve equality-to-null.
-                    index(bson::doc! { "tenant_id": 1, "machine_id": 1, "deleted_at": 1 }),
-                    // Backs `wg_key_retired_in_network` (`accepts_current_key`, called every 5 s per
-                    // DERP socket) and `wg_key_taken_by_other` `$or` branches without COLLSCAN.
-                    index(bson::doc! { "network_id": 1, "retired_wg_keys.public_key": 1 }),
-                    index(bson::doc! { "network_id": 1, "wg_public_key": 1 }),
-                    // Backs B4 key-expiry sweeps (`list_keys_expiring_soon`, `expire_keys_due`).
-                    index(bson::doc! { "network_id": 1, "deleted_at": 1, "key_expires_at": 1 }),
-                    // Backs heartbeat `set_warm_relay_for_agent` / `set_relay_home_for_agent` updates
-                    // that filter by `(node_ref.kind, node_ref.id, deleted_at)` without `tenant_id`.
-                    index(bson::doc! { "node_ref.id": 1, "node_ref.kind": 1, "deleted_at": 1 }),
+                    partial_index(
+                        "idx_overlay_nodes_tenant_net_live",
+                        &["tenant_id", "network_id"],
+                        "deleted_at IS NULL",
+                    ),
+                    btree_index("idx_overlay_nodes_tenant_noderef", &["tenant_id", "node_ref_id"]),
+                    partial_index(
+                        "idx_overlay_nodes_noderef_live",
+                        &["node_ref_id", "node_ref_kind"],
+                        "deleted_at IS NULL",
+                    ),
+                    btree_index("idx_overlay_nodes_net_wg_key", &["network_id", "wg_public_key"]),
+                    partial_index(
+                        "idx_overlay_nodes_net_key_exp_live",
+                        &["network_id", "key_expires_at"],
+                        "deleted_at IS NULL AND key_expires_at IS NOT NULL",
+                    ),
                 ],
+                retention: None,
+            },
+            IndexSet {
+                collection: "overlay_node_retired_keys",
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    btree_index(
+                        "idx_overlay_node_retired_keys_net_pk",
+                        &["network_id", "public_key"],
+                    ),
+                    btree_index(
+                        "idx_overlay_node_retired_keys_node_epoch",
+                        &["node_id", "key_epoch DESC"],
+                    ),
+                ],
+                retention: None,
             },
             IndexSet {
                 collection: "overlay_policies",
                 pre_ops: Vec::new(),
-                indexes: vec![index(bson::doc! { "tenant_id": 1, "deleted_at": 1 })],
+                indexes: vec![btree_index(
+                    "idx_overlay_policies_tenant_deleted",
+                    &["tenant_id", "deleted_at"],
+                )],
+                retention: None,
             },
-            // Tunnel policies — tenant-scoped allowlists. The server-side ACL
-            // gate fetches `list_active_for_tenant(tenant_id)` on every
-            // TcpForwardRequest; the (tenant_id, deleted_at) compound index
-            // covers that query precisely.
             IndexSet {
                 collection: "tunnel_policies",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "deleted_at": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "name": 1 }),
+                    btree_index("idx_tunnel_policies_tenant_deleted", &["tenant_id", "deleted_at"]),
+                    btree_index("idx_tunnel_policies_tenant_name", &["tenant_id", "name"]),
                 ],
+                retention: None,
             },
-            // Tunnel audit log — 90-day retention mirroring remote_audit.
-            // Compound index on (tenant_id, dst_host, at) backs the admin
-            // "who connected to X in the last 7 days?" query in T4. The
-            // standalone (session_id, at) entry mirrors the remote_audit
-            // pattern for per-session reconstruction.
             IndexSet {
                 collection: "tunnel_audit",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tunnel_session_id": 1, "at": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "dst_host": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index("idx_tunnel_audit_session_at", &["tunnel_session_id", "at ASC"]),
+                    btree_index(
+                        "idx_tunnel_audit_tenant_dst_at",
+                        &["tenant_id", "dst_host", "at DESC"],
+                    ),
+                    btree_index("idx_tunnel_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_tunnel_audit_user_at", &["user_id", "at DESC"]),
+                    btree_index("idx_tunnel_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "tunnel_audit",
+                    timestamp_column: "at",
+                    ttl_secs: RETENTION_90D_SECS,
+                }),
             },
-            // FR-40 overlay-key rotation orders — who ordered which device to
-            // retire its key, dispatched or refused. Same 90-day TTL as the
-            // other audit logs.
             IndexSet {
                 collection: "key_rotation_audit",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "agent_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index("idx_key_rotation_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_key_rotation_audit_agent_at", &["agent_id", "at DESC"]),
+                    btree_index("idx_key_rotation_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "key_rotation_audit",
+                    timestamp_column: "at",
+                    ttl_secs: RETENTION_90D_SECS,
+                }),
             },
-            // FR-19 peer-relay decisions — approvals (who made a device a
-            // relay) and mints (what was routed through it), granted or
-            // refused. `agent_id` answers both halves of the incident-review
-            // question in one query, `requester_node_id` is what a rate-limit
-            // forensics pass walks, and the 14-day TTL bounds collection
-            // growth while retaining two full weeks of relay decision forensics.
             IndexSet {
                 collection: "peer_relay_audit",
-                pre_ops: vec![IndexOp::UpdateTtlIfPresent {
-                    expected_name: "at_1",
-                    keys: bson::doc! { "at": 1 },
-                    expected_legacy_ttls_secs: &[90 * 24 * 60 * 60],
-                    expire_after_secs: 14 * 24 * 60 * 60,
-                    why: "shorten peer_relay_audit TTL from 90d to 14d via collMod",
-                }],
+                pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "requester_node_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 14 * 24 * 60 * 60),
+                    btree_index("idx_peer_relay_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index(
+                        "idx_peer_relay_audit_tenant_agent_at",
+                        &["tenant_id", "agent_id", "at DESC"],
+                    ),
+                    btree_index(
+                        "idx_peer_relay_audit_tenant_requester_at",
+                        &["tenant_id", "requester_node_id", "at DESC"],
+                    ),
+                    btree_index("idx_peer_relay_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "peer_relay_audit",
+                    timestamp_column: "at",
+                    ttl_secs: RETENTION_14D_SECS,
+                }),
             },
-            // MeshHarbor-SSH grant decisions. Same three questions as
-            // `exec_audit`, same 90-day TTL — an SSH session is the bigger
-            // power of the two, so its log must not be the shorter-lived one.
             IndexSet {
                 collection: "ssh_audit",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "user_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index("idx_ssh_audit_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_ssh_audit_agent_at", &["agent_id", "at DESC"]),
+                    btree_index(
+                        "idx_ssh_audit_tenant_user_at",
+                        &["tenant_id", "user_id", "at DESC"],
+                    ),
+                    btree_index("idx_ssh_audit_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "ssh_audit",
+                    timestamp_column: "at",
+                    ttl_secs: RETENTION_90D_SECS,
+                }),
             },
-            // MeshHarbor-SSH session activity (P8) — what devices REPORT doing
-            // inside a session, as opposed to `ssh_audit`'s record of what the
-            // server DECIDED. Separate collection on purpose (see
-            // `SshActivityEvent`): one is authoritative, the other is a claim
-            // by the host. Same 90-day TTL, and `grant_id` is indexed because
-            // correlating a reported action back to the authoritative
-            // decision row is the main thing a reader does here.
             IndexSet {
                 collection: "ssh_activity",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
-                    index(bson::doc! { "agent_id": 1, "at": -1 }),
-                    index(bson::doc! { "tenant_id": 1, "grant_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    btree_index("idx_ssh_activity_tenant_at", &["tenant_id", "at DESC"]),
+                    btree_index("idx_ssh_activity_agent_at", &["agent_id", "at DESC"]),
+                    btree_index(
+                        "idx_ssh_activity_tenant_grant_at",
+                        &["tenant_id", "grant_id", "at DESC"],
+                    ),
+                    btree_index("idx_ssh_activity_at", &["at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "ssh_activity",
+                    timestamp_column: "at",
+                    ttl_secs: RETENTION_90D_SECS,
+                }),
             },
-            // Wave 3 — per-user usage reads scan the tunnel audit by (user,
-            // time); its tenant-leading indexes could not serve a cross-org
-            // "what did this user do" query.
-            IndexSet {
-                collection: "tunnel_audit",
-                pre_ops: Vec::new(),
-                indexes: vec![index(bson::doc! { "user_id": 1, "at": -1 })],
-            },
-            // FR-105 — SSH grants waiting for a Windows device's SYSTEM
-            // service, as `exec_pending` holds its commands. `grant_id` is
-            // unique: the claim, the cancel and the waiter's poll each address
-            // ONE row by it. The TTL only keeps the collection small; a stale
-            // claim is refused by the claim's own `claim_by` filter.
             IndexSet {
                 collection: "ssh_pending",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "grant_id": 1 }),
-                    index_ttl(bson::doc! { "expires_at": 1 }, 0),
+                    unique_index("uq_ssh_pending_grant_id", &["grant_id"]),
+                    btree_index("idx_ssh_pending_expires_at", &["expires_at"]),
                 ],
+                retention: Some(RetentionRule {
+                    table: "ssh_pending",
+                    timestamp_column: "expires_at",
+                    ttl_secs: 0,
+                }),
             },
             IndexSet {
                 collection: "overlay_services",
                 pre_ops: Vec::new(),
                 indexes: vec![
-                    index_unique(bson::doc! { "tenant_id": 1, "name": 1 }),
-                    index(bson::doc! { "tenant_id": 1, "vip_v4": 1 }),
+                    unique_index("uq_overlay_services_tenant_name", &["tenant_id", "name"]),
+                    btree_index("idx_overlay_services_tenant_vip", &["tenant_id", "vip_v4"]),
                 ],
+                retention: None,
+            },
+            IndexSet {
+                collection: "vpn_user_grants",
+                pre_ops: Vec::new(),
+                indexes: vec![unique_index(
+                    "uq_vpn_user_grants_tenant_user",
+                    &["tenant_id", "user_id"],
+                )],
+                retention: None,
+            },
+            IndexSet {
+                collection: "vpn_transit_policies",
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    unique_nulls_not_distinct(
+                        "uq_vpn_transit_policies_target",
+                        &["tenant_id", "target_exit_node_id", "target_user_id"],
+                    ),
+                    btree_index("idx_vpn_transit_policies_tenant_id", &["tenant_id"]),
+                ],
+                retention: None,
+            },
+            IndexSet {
+                collection: "vpn_user_profiles",
+                pre_ops: Vec::new(),
+                indexes: vec![unique_index(
+                    "uq_vpn_user_profiles_tenant_user",
+                    &["tenant_id", "user_id"],
+                )],
+                retention: None,
+            },
+            IndexSet {
+                collection: "vpn_gateway_configs",
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    unique_index(
+                        "uq_vpn_gateway_configs_tenant_agent",
+                        &["tenant_id", "agent_id"],
+                    ),
+                    btree_index(
+                        "idx_vpn_gateway_configs_tenant_entitlement",
+                        &["tenant_id", "entitlement_user_id"],
+                    ),
+                ],
+                retention: None,
             },
             IndexSet {
                 collection: meshharbor_db::models::vpn::VpnTemplateDoc::COLLECTION,
                 pre_ops: Vec::new(),
-                indexes: vec![index_unique(
-                    bson::doc! { "tenant_id": 1, "template_id": 1 },
+                indexes: vec![unique_index(
+                    "uq_vpn_templates_tenant_template",
+                    &["tenant_id", "template_id"],
                 )],
+                retention: None,
             },
         ]
     }
@@ -1233,51 +1334,54 @@ impl Module for NetworkState {
     fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send {
         let state = self.clone();
         async move {
-            let Some(dir) = &state.cluster_directory else {
-                return;
-            };
-            // Tunnel session records (their sessions die with this pod; the
-            // CLI redials and re-opens on the survivor).
-            let held: Vec<(ObjectId, String)> = state
-                .tunnel_presence_tokens
-                .iter()
-                .map(|e| (*e.key(), e.value().clone()))
-                .collect();
-            for (sid, token) in held {
-                state.tunnel_presence_tokens.remove(&sid);
-                let _ = dir
-                    .release(
-                        &meshharbor_core::cluster::directory::tunnel_key(&sid.to_hex()),
-                        &token,
-                    )
-                    .await;
-            }
-            // Derp registrations (+ the per-network member index, so the
-            // survivor's convergence sweep sees a clean roster).
-            let held: Vec<(derp_types::DerpKey, String)> = state
-                .derp_presence_tokens
-                .iter()
-                .map(|e| (*e.key(), e.value().clone()))
-                .collect();
-            for ((net, pk), token) in held {
-                state.derp_presence_tokens.remove(&(net, pk));
-                let net_hex = net.to_hex();
-                let member = derp_cluster::pk_hex(&pk);
-                if let Ok(true) = dir
-                    .release(
-                        &meshharbor_core::cluster::directory::derp_key(&net_hex, &member),
-                        &token,
-                    )
-                    .await
-                {
+            if let Some(dir) = &state.cluster_directory {
+                // Tunnel session records (their sessions die with this pod; the
+                // CLI redials and re-opens on the survivor).
+                let held: Vec<(ObjectId, String)> = state
+                    .tunnel_presence_tokens
+                    .iter()
+                    .map(|e| (*e.key(), e.value().clone()))
+                    .collect();
+                for (sid, token) in held {
+                    state.tunnel_presence_tokens.remove(&sid);
                     let _ = dir
-                        .set_remove(
-                            &meshharbor_core::cluster::directory::derpnet_key(&net_hex),
-                            &member,
+                        .release(
+                            &meshharbor_core::cluster::directory::tunnel_key(&sid.to_hex()),
+                            &token,
                         )
                         .await;
                 }
+                // Derp registrations (+ the per-network member index, so the
+                // survivor's convergence sweep sees a clean roster).
+                let held: Vec<(derp_types::DerpKey, String)> = state
+                    .derp_presence_tokens
+                    .iter()
+                    .map(|e| (*e.key(), e.value().clone()))
+                    .collect();
+                for ((net, pk), token) in held {
+                    state.derp_presence_tokens.remove(&(net, pk));
+                    let net_hex = net.to_hex();
+                    let member = derp_cluster::pk_hex(&pk);
+                    if let Ok(true) = dir
+                        .release(
+                            &meshharbor_core::cluster::directory::derp_key(&net_hex, &member),
+                            &token,
+                        )
+                        .await
+                    {
+                        let _ = dir
+                            .set_remove(
+                                &meshharbor_core::cluster::directory::derpnet_key(&net_hex),
+                                &member,
+                            )
+                            .await;
+                    }
+                }
             }
+            // Final coordinated drain of network telemetry/watermark/audit buffers (`P1-11`).
+            overlay::flush_pending_watermarks(&state).await;
+            let _ = org_relay::flush_pending_denial_audits(&state).await;
+            derp::flush_derp_usage_once(&state).await;
         }
     }
 }
@@ -1311,24 +1415,24 @@ pub(crate) fn hot_cache_ttl(state: &NetworkState) -> std::time::Duration {
 }
 
 /// Snapshot `(key, token)` entries out of a `DashMap` BEFORE running an async
-/// refresh loop. Iterating `DashMap::iter()` directly across an `.await` holds
-/// a shard `RawRwLock` read guard while suspended; on a small worker pool
-/// (e.g. 2 vCPUs), concurrent `.remove()` calls on the same shard block every
-/// Tokio worker synchronously in `lock_exclusive_slow`, starving the suspended
-/// task that holds the read guard and permanently deadlocking the runtime.
+/// pipelined refresh pass (up to 32 concurrent Redis directory refreshes).
+/// Dropping DashMap shard read guards before any `.await` avoids deadlocking
+/// concurrent `.remove()` calls on small worker pools.
 async fn refresh_presence_tokens<K, F, Fut>(tokens: &DashMap<K, String>, mut refresh: F)
 where
     K: Copy + Eq + std::hash::Hash,
     F: FnMut(K, String) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    use futures::StreamExt;
     let snapshot: Vec<(K, String)> = tokens
         .iter()
         .map(|entry| (*entry.key(), entry.value().clone()))
         .collect();
-    for (key, token) in snapshot {
-        refresh(key, token).await;
-    }
+    futures::stream::iter(snapshot.into_iter().map(|(key, token)| refresh(key, token)))
+        .buffer_unordered(32)
+        .collect::<Vec<()>>()
+        .await;
 }
 
 #[cfg(test)]

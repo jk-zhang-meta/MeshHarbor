@@ -18,10 +18,12 @@
 //! - **The preview** is the asset protocol, allowed one file at a time (the
 //!   recording being edited), never the folder.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use meshharbor_localapi as localapi;
 use serde::Serialize;
@@ -181,9 +183,26 @@ fn load_edit_list(dir: &Path, name: &str) -> Result<Option<serde_json::Value>, S
     }
 }
 
-/// Save the page's edit list beside its recording.
+/// Per-recording async serialization locks so concurrent `cmd_edit_save` IPCs
+/// for the same recording execute strictly in order and never race on the
+/// sidecar or its sibling temporary file (P0-2).
+static EDIT_SAVE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn edit_save_lock_for(name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = lock(&EDIT_SAVE_LOCKS);
+    map.entry(name.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Save the page's edit list beside its recording, serialized per recording.
 #[tauri::command]
 pub async fn cmd_edit_save(name: String, list: serde_json::Value) -> Result<(), String> {
+    check_recording_name(&name)?;
+    let _lease = crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::EditorSaving);
+    let rec_lock = edit_save_lock_for(&name);
+    let _save_guard = rec_lock.lock().await;
     let dir = recordings_dir().await?;
     tokio::task::spawn_blocking(move || save_edit_list(&dir, &name, &list))
         .await
@@ -194,6 +213,7 @@ pub async fn cmd_edit_save(name: String, list: serde_json::Value) -> Result<(), 
 /// engine validates the rest and refuses by name), then replace the file
 /// whole: a crash mid-write leaves the previous list, never half of one.
 fn save_edit_list(dir: &Path, name: &str, list: &serde_json::Value) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     recording_path(dir, name)?;
     if list.get("source").and_then(|s| s.as_str()) != Some(name) {
         return Err(format!("the edit list must name {name:?}"));
@@ -203,8 +223,16 @@ fn save_edit_list(dir: &Path, name: &str, list: &serde_json::Value) -> Result<()
         return Err("the edit list is too large".to_string());
     }
     let path = dir.join(edit_list_name(name));
-    let tmp = dir.join(format!(".{}.tmp", edit_list_name(name)));
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.{}.{seq}.tmp",
+        edit_list_name(name),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", tmp.display())
+    })?;
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
@@ -329,9 +357,11 @@ fn start_export(dir: &Path, name: &str, encoder: &str) -> Result<ExportStatus, S
     };
     let stdin = child.stdin.take();
     let shared = status.clone();
+    let export_lease = crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::ExportActive);
     let watch = std::thread::Builder::new()
         .name("export-engine".to_string())
         .spawn(move || {
+            let _lease = export_lease;
             let stderr_tail = std::thread::spawn(move || drain_tail(stderr, STDERR_TAIL));
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -393,15 +423,16 @@ pub fn cmd_export_cancel() -> Result<(), String> {
 /// cancelled.
 #[tauri::command]
 pub async fn cmd_pick_music(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    use tauri::Manager as _;
     use tauri_plugin_dialog::DialogExt as _;
     tokio::task::spawn_blocking(move || {
+        let dialog_lease =
+            crate::window_mgr::acquire_lease(crate::window_mgr::LeaseKind::NativeDialog);
         let mut dialog = app
             .dialog()
             .file()
             .set_title("Background music")
             .add_filter("Music", MUSIC_EXTENSIONS);
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = crate::window_mgr::live_main_window_for_dialog(&app, &dialog_lease) {
             dialog = dialog.set_parent(&window);
         }
         Ok(dialog
@@ -548,5 +579,14 @@ mod tests {
         std::fs::create_dir(d.path().join("dir.mp4")).unwrap();
         assert!(recording_path(d.path(), "dir.mp4").is_err());
         assert!(recording_path(d.path(), "absent.mp4").is_err());
+    }
+
+    #[test]
+    fn edit_save_locks_serialize_same_recording_and_separate_distinct_ones() {
+        let l1 = edit_save_lock_for("clip-a.mp4");
+        let l2 = edit_save_lock_for("clip-a.mp4");
+        let l3 = edit_save_lock_for("clip-b.mp4");
+        assert!(Arc::ptr_eq(&l1, &l2));
+        assert!(!Arc::ptr_eq(&l1, &l3));
     }
 }

@@ -5805,7 +5805,7 @@ mod fr139_ssh_admit_tests {
         let pub_openssh = kp.public_key().to_openssh().unwrap();
 
         let mk = |via_service: bool, allow_via_service: bool| SshGrantAdmitInput {
-            grant_id: format!("g-{}", bson::oid::ObjectId::new().to_hex()),
+            grant_id: format!("g-{}", meshharbor_id::ObjectId::new().to_hex()),
             public_key: pub_openssh.clone(),
             caller: "operator (via peer)".into(),
             account_mode: "daemon".into(),

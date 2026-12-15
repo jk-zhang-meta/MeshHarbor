@@ -11,7 +11,8 @@
 //! prod fleet has live rows unseen for >30 days, and the reaper's predicate
 //! must be structurally unable to match them.
 
-use bson::oid::ObjectId;
+use chrono::{DateTime, Utc};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use serde_json::{Value, json};
 
 use crate::fixtures::test_app::TestApp;
@@ -56,32 +57,23 @@ async fn enroll_agent(
 
 /// Rewind a row's `last_seen_at` so the reaper sees `silence_secs` of quiet.
 async fn rewind_last_seen(app: &TestApp, agent_id: ObjectId, silence_secs: i64) {
-    let when =
-        bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - silence_secs * 1000);
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            bson::doc! { "_id": agent_id },
-            bson::doc! { "$set": { "last_seen_at": when } },
-        )
+    let when = from_millis(now_ms_truncated().timestamp_millis() - silence_secs * 1000);
+    sqlx::query("UPDATE agents SET last_seen_at = $1 WHERE id = $2")
+        .bind(when)
+        .bind(agent_id)
+        .execute(app.db.pool())
         .await
         .expect("rewind last_seen_at");
 }
 
-/// Raw row count for one agent id — including tombstones, which is what
+/// Raw row list for one agent id — including tombstones, which is what
 /// distinguishes a hard delete (0) from a soft delete (1 with `deleted_at`).
-async fn raw_rows(app: &TestApp, agent_id: ObjectId) -> Vec<bson::Document> {
-    let mut cur = app
-        .db
-        .collection::<bson::Document>("agents")
-        .find(bson::doc! { "_id": agent_id })
+async fn raw_rows(app: &TestApp, agent_id: ObjectId) -> Vec<Option<DateTime<Utc>>> {
+    sqlx::query_scalar("SELECT deleted_at FROM agents WHERE id = $1")
+        .bind(agent_id)
+        .fetch_all(app.db.pool())
         .await
-        .unwrap();
-    let mut out = Vec::new();
-    while cur.advance().await.unwrap() {
-        out.push(cur.deserialize_current().unwrap());
-    }
-    out
+        .unwrap()
 }
 
 #[tokio::test]
@@ -148,13 +140,7 @@ async fn reaper_never_touches_a_permanent_row() {
 
     let rows = raw_rows(&app, aid).await;
     assert_eq!(rows.len(), 1);
-    assert!(
-        rows[0]
-            .get("deleted_at")
-            .map(|d| d == &bson::Bson::Null)
-            .unwrap_or(false),
-        "still live, not even tombstoned"
-    );
+    assert!(rows[0].is_none(), "still live, not even tombstoned");
 }
 
 #[tokio::test]
@@ -235,12 +221,7 @@ async fn admin_delete_hard_deletes_ephemeral_and_tombstones_permanent() {
         1,
         "permanent row tombstones exactly as before"
     );
-    assert!(
-        perm_rows[0]
-            .get("deleted_at")
-            .map(|d| d != &bson::Bson::Null)
-            .unwrap_or(false)
-    );
+    assert!(perm_rows[0].is_some());
     assert!(
         raw_rows(&app, ephemeral).await.is_empty(),
         "ephemeral row is removed outright on the admin path too"

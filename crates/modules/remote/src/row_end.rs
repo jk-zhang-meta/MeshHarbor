@@ -36,8 +36,8 @@
 //! With the window at 0 none of this runs, and an end of a session this pod
 //! does not hold writes nothing, as before FR-130.
 
-use bson::{DateTime, oid::ObjectId};
 use meshharbor_core::cluster::session_slots::SlotScope;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::hub::RowEnd;
 use meshharbor_remote_control::models::{EndReason, EndSource, RemoteSession, SessionPhase};
 use meshharbor_services::dao::remote_session::EndScope;
@@ -74,7 +74,7 @@ async fn write(
 ) -> Written {
     match state
         .remote_sessions
-        .end_unheld(session_id, scope, reason, DateTime::now())
+        .end_unheld(session_id, scope, reason, now_ms_truncated())
         .await
     {
         Ok(Some(before)) => {
@@ -418,7 +418,7 @@ pub(crate) async fn revoked(state: &RemoteState, row: &RemoteSession) {
 pub const CONTINUES_FROM_WINDOW_MS: i64 = 120_000;
 
 /// FR-141 — validate a controller's `ClientMsg::SessionRequest::continues_from`
-/// claim against MongoDB before setting `DispatchCtx::continues`.
+/// claim against PostgreSQL before setting `DispatchCtx::continues`.
 ///
 /// The hub NEVER trusts the raw wire field directly. Returns `Some(prev_sid)`
 /// only when `prev_sid` belongs to `user_id` on `agent_id`, was a non-external
@@ -440,7 +440,7 @@ pub async fn validate_continues_from(
     if row.agent_id != agent_id || row.external || row.started_at.is_none() {
         return None;
     }
-    let now_ms = DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let eligible = match (row.end_reason, row.ended_at) {
         (Some(EndReason::AgentDisconnect), Some(ended_at)) => {
             now_ms.saturating_sub(ended_at.timestamp_millis()) <= CONTINUES_FROM_WINDOW_MS

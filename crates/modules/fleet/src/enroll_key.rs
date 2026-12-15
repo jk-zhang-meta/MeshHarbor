@@ -16,7 +16,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{DateTimeExt, DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_db::models::role::permissions;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -66,7 +66,7 @@ pub async fn get_org_settings(
         "MANAGE_TENANT",
     )
     .await?;
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(OrgEphemeralKeySettings {
         ephemeral_keys_enabled: tenant.settings.ephemeral_keys_enabled,
     }))
@@ -94,6 +94,7 @@ pub async fn set_org_settings(
         .tenants
         .set_ephemeral_keys_enabled(tid, body.ephemeral_keys_enabled)
         .await?;
+    state.core.control_cache.invalidate_tenant(tid);
     warn!(
         tenant = %tenant_id, admin = %auth.user_id,
         enabled = body.ephemeral_keys_enabled,
@@ -162,7 +163,7 @@ pub async fn mint_key(
 
     // Gate 1: the class switch. Checked at mint so an admin learns NOW
     // rather than when the first runner fails to come up.
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     if !tenant.settings.ephemeral_keys_enabled {
         return Err(ApiError::Forbidden(
             "Ephemeral enrollment keys are disabled for this organization \
@@ -183,7 +184,7 @@ pub async fn mint_key(
         .ephemeral_ttl_secs
         .map(|t| t.clamp(DEVICE_TTL_MIN_SECS, DEVICE_TTL_CAP_SECS));
     let label = body.label.unwrap_or_default();
-    let expires_at = DateTime::from_millis(DateTime::now().timestamp_millis() + expires_in * 1000);
+    let expires_at = from_millis(now_ms_truncated().timestamp_millis() + expires_in * 1000);
 
     // Row first, token second: a row whose token was never issued is inert
     // (nothing can claim it), whereas the reverse order could hand out a
@@ -226,10 +227,7 @@ pub async fn mint_key(
         jti: key_row.jti,
         label: key_row.label,
         max_uses: key_row.max_uses,
-        expires_at: key_row
-            .expires_at
-            .try_to_rfc3339_string()
-            .unwrap_or_default(),
+        expires_at: key_row.expires_at.to_rfc3339_utc(),
         ephemeral_ttl_secs: key_row.ephemeral_ttl_secs,
         gpu_server: key_row.gpu_server,
     }))
@@ -271,7 +269,7 @@ pub async fn list_keys(
     )
     .await?;
     let rows = state.enrollment_keys.list_for_tenant(tid).await?;
-    let fmt = |d: DateTime| d.try_to_rfc3339_string().unwrap_or_default();
+    let fmt = |d: DateTime| d.to_rfc3339_utc();
     let items: Vec<KeyRow> = rows
         .into_iter()
         .map(|k| KeyRow {
@@ -345,10 +343,10 @@ pub async fn list_key_uses(
                 "agent_id": u.agent_id.to_hex(),
                 "machine_id": u.machine_id,
                 "machine_name": u.machine_name,
-                "created_at": u.created_at.try_to_rfc3339_string().unwrap_or_default(),
+                "created_at": u.created_at.to_rfc3339_utc(),
                 // P4 — the whole lifecycle on one row: null = still alive
                 // (or removed before P4 shipped; the row cannot tell).
-                "removed_at": u.removed_at.map(|d| d.try_to_rfc3339_string().unwrap_or_default()),
+                "removed_at": u.removed_at.map(|d| d.to_rfc3339_utc()),
                 "removal": u.removal,
             })
         })

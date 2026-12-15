@@ -10,7 +10,8 @@
 //! machine-reported name, and a rename lands on the device's live overlay
 //! node (deduped within the network) so peers resolve the new label.
 
-use bson::oid::ObjectId;
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::NodeRef;
 use meshharbor_services::dao::overlay_network::OverlayNetworkDao;
 use meshharbor_services::dao::overlay_node::{NewOverlayNode, OverlayNodeDao};
@@ -340,7 +341,7 @@ async fn rename_propagates_to_live_overlay_node_with_dedup() {
     assert_eq!(resp["dns_renamed"].as_bool(), Some(true));
     assert_eq!(resp["dns_name"].as_str(), Some("shiny-new-name-2"));
 
-    let renamed = nodes.base.find_by_id(node.id.unwrap()).await.unwrap();
+    let renamed = nodes.find_by_id(node.id.unwrap()).await.unwrap();
     assert_eq!(renamed.name, "shiny-new-name-2");
     let self_dns = next_self_name(&mut ws, "1").await;
     assert_eq!(self_dns["agent_id"], aid);
@@ -403,14 +404,13 @@ async fn rename_propagates_to_live_overlay_node_with_dedup() {
     );
     assert_eq!(joined.wg_public_key, node.wg_public_key);
     assert_eq!(joined.key_epoch, node.key_epoch);
-    let doc = app
-        .db
-        .collection::<bson::Document>("overlay_nodes")
-        .find_one(bson::doc! {"_id":node.id.unwrap()})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(doc.get_i64("name_sync_revision").unwrap(), 2);
+    let name_sync_rev: Option<i64> =
+        sqlx::query_scalar("SELECT name_sync_revision FROM overlay_nodes WHERE id = $1")
+            .bind(node.id.unwrap())
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(name_sync_rev, Some(2));
     let mapped: Value = app
         .auth_get(
             &format!("/api/tenant/{}/device", t.tenant_id),
@@ -452,7 +452,7 @@ async fn rename_propagates_to_live_overlay_node_with_dedup() {
     ack_name(&mut ws, frame, "applied").await;
     name_state(&app, &t.tenant_id, &aid, &t.admin.access_token, "synced").await;
     assert_eq!(
-        nodes.base.find_by_id(node.id.unwrap()).await.unwrap().name,
+        nodes.find_by_id(node.id.unwrap()).await.unwrap().name,
         "shiny-new-name-2"
     );
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -464,27 +464,28 @@ async fn rename_propagates_to_live_overlay_node_with_dedup() {
     ))
     .await
     .unwrap();
-    let projected = app.db.collection::<bson::Document>("overlay_nodes");
-    let mut repaired = None;
+    let mut repaired: Option<(String, Option<i64>, DateTime<Utc>)> = None;
     for _ in 0..100 {
-        let d = projected
-            .find_one(bson::doc! {"_id":node.id.unwrap()})
-            .await
-            .unwrap()
-            .unwrap();
-        if d.get_i64("name_sync_revision").ok() == Some(3) {
+        let d: (String, Option<i64>, DateTime<Utc>) = sqlx::query_as(
+            "SELECT name, name_sync_revision, updated_at FROM overlay_nodes WHERE id = $1",
+        )
+        .bind(node.id.unwrap())
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
+        if d.1 == Some(3) {
             repaired = Some(d);
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let repaired = repaired.expect("heartbeat must repair committed, already ACKed DNS intent");
-    assert_eq!(repaired.get_str("name").unwrap(), "recover-name-2");
+    assert_eq!(repaired.0, "recover-name-2");
     assert_eq!(next_self_name(&mut ws, "3").await["name"], "recover-name-2");
 
     // Once committed, freeing the base label must not rename a stable suffix.
-    projected
-        .delete_one(bson::doc! {"machine_id":"recover-collision"})
+    sqlx::query("DELETE FROM overlay_nodes WHERE machine_id = 'recover-collision'")
+        .execute(app.db.pool())
         .await
         .unwrap();
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -515,12 +516,13 @@ async fn rename_propagates_to_live_overlay_node_with_dedup() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let stable = projected
-        .find_one(bson::doc! {"_id":node.id.unwrap()})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stable.get_str("name").unwrap(), "recover-name-2");
+    let stable: (String, DateTime<Utc>) =
+        sqlx::query_as("SELECT name, updated_at FROM overlay_nodes WHERE id = $1")
+            .bind(node.id.unwrap())
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(stable.0, "recover-name-2");
     // Heartbeats independently refresh overlay presence timestamps; the
     // projection oracle is the stable collision label and strict DAO CAS.
 
@@ -529,12 +531,13 @@ async fn rename_propagates_to_live_overlay_node_with_dedup() {
         .await
         .unwrap();
     assert_eq!(concurrent.name, "recover-name-2");
-    let after_cas = projected
-        .find_one(bson::doc! {"_id":node.id.unwrap()})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_cas.get("updated_at"), stable.get("updated_at"));
+    let after_cas_updated_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM overlay_nodes WHERE id = $1")
+            .bind(node.id.unwrap())
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(after_cas_updated_at, stable.1);
     // The canonical row can be newer than its DNS projection. A metadata
     // resend must bind the actual stored DNS label/revision, not that newer
     // intent. This is a real server→device WebSocket frame.
@@ -603,12 +606,9 @@ async fn rename_propagates_to_live_overlay_node_with_dedup() {
         ))
         .await
         .unwrap();
-    app.db
-        .collection::<bson::Document>("overlay_nodes")
-        .update_one(
-            bson::doc! {"_id":missing.id.unwrap()},
-            bson::doc! {"$unset":{"name":""}},
-        )
+    sqlx::query("UPDATE overlay_nodes SET name = '' WHERE id = $1")
+        .bind(missing.id.unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     let filled = nodes
@@ -834,17 +834,30 @@ async fn bulk_stale_pin_skips_per_agent() {
 /// never says hello. `None` = an agent from before P7, which says nothing.
 async fn set_update_mode(app: &TestApp, agent_id: &str, mode: Option<&str>) {
     let aid = ObjectId::parse_str(agent_id).unwrap();
-    let update = match mode {
-        Some(m) => bson::doc! { "$set": { "capabilities.update_mode": m } },
-        None => bson::doc! { "$unset": { "capabilities.update_mode": "" } },
+    let res = match mode {
+        Some(m) => {
+            sqlx::query(
+                "UPDATE agents \
+                 SET capabilities = jsonb_set(capabilities, '{update_mode}', to_jsonb($1::text), true) \
+                 WHERE id = $2",
+            )
+            .bind(m)
+            .bind(aid)
+            .execute(app.db.pool())
+            .await
+            .unwrap()
+        }
+        None => {
+            sqlx::query(
+                "UPDATE agents SET capabilities = capabilities - 'update_mode' WHERE id = $1",
+            )
+            .bind(aid)
+            .execute(app.db.pool())
+            .await
+            .unwrap()
+        }
     };
-    let res = app
-        .db
-        .collection::<bson::Document>("agents")
-        .update_one(bson::doc! { "_id": aid }, update)
-        .await
-        .unwrap();
-    assert_eq!(res.matched_count, 1, "no agent row {agent_id}");
+    assert_eq!(res.rows_affected(), 1, "no agent row {agent_id}");
 }
 
 /// The 2026-10-19 incident: "Update all" counted a device as pushed three
@@ -1214,7 +1227,6 @@ async fn local_name_proposal_cas_and_secondary_alias_cannot_write_global_name() 
 
 #[tokio::test]
 async fn name_ack_connection_cas_big_revision_and_explicit_retry() {
-    use bson::doc;
     use meshharbor_services::dao::agent::AgentDao;
     let app = TestApp::spawn().await;
     let t = app.seed_tenant("name-conn-fence").await;
@@ -1223,9 +1235,12 @@ async fn name_ack_connection_cas_big_revision_and_explicit_retry() {
     next_name(&mut ws, "0").await;
     let a = ObjectId::parse_str(&aid).unwrap();
     let tenant = ObjectId::parse_str(&t.tenant_id).unwrap();
-    let collection = app.db.collection::<bson::Document>("agents");
-    let before = collection.find_one(doc! {"_id":a}).await.unwrap().unwrap();
-    let old_conn = before.get_str("conn_id").unwrap().to_owned();
+    let old_conn: String =
+        sqlx::query_scalar("SELECT name_sync->>'conn_id' FROM agents WHERE id = $1")
+            .bind(a)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
     ws.close(None).await.unwrap();
     let mut current = name_ws(&app, &token, "device-name-sync").await;
     next_name(&mut current, "0").await;
@@ -1238,13 +1253,17 @@ async fn name_ack_connection_cas_big_revision_and_explicit_retry() {
     );
     let untouched = get_agent(&app, &t.tenant_id, &aid, &t.admin.access_token).await;
     assert_ne!(untouched["name_sync"]["state"], "synced");
-    collection
-        .update_one(
-            doc! {"_id":a},
-            doc! {"$set":{"name_sync.revision":9007199254740992_i64}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET name_sync_revision = $1, \
+             name_sync = COALESCE(name_sync, '{}'::jsonb) || jsonb_build_object('revision', $1::bigint) \
+         WHERE id = $2",
+    )
+    .bind(9007199254740992_i64)
+    .bind(a)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let url = format!("/api/tenant/{}/agent/{aid}", t.tenant_id);
     let response: Value = app
         .auth_put(&url, &t.admin.access_token)

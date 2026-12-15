@@ -260,6 +260,7 @@ import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useAgentStore, type Agent, type DesiredConfig } from '@/stores/agents'
 import { useTenantStore } from '@/stores/tenant'
 import { canGrantDeviceExec, canGrantDeviceSsh } from '@/utils/permissions'
+import { formatDisplayVersion } from '@/utils/format'
 import ManagedSwitch from './ManagedSwitch.vue'
 
 const props = defineProps<{
@@ -395,14 +396,14 @@ const status = computed<{ type: 'success' | 'info' | 'warning' | 'error'; icon: 
         type: 'info',
         icon: 'mdi-help-circle-outline',
         title: tr('mh.rcfg.st.noReport'),
-        detail: tr('mh.rcfg.st.noReportDetail', { v: agent.value?.agent_version ?? '?' }),
+        detail: tr('mh.rcfg.st.noReportDetail', { v: formatDisplayVersion(agent.value?.agent_version) || '?' }),
       }
     case 'push_unsupported':
       return {
         type: 'warning',
         icon: 'mdi-update',
         title: tr('mh.rcfg.st.tooOld'),
-        detail: tr('mh.rcfg.st.tooOldDetail', { v: agent.value?.agent_version ?? '?' }),
+        detail: tr('mh.rcfg.st.tooOldDetail', { v: formatDisplayVersion(agent.value?.agent_version) || '?' }),
       }
     default:
       return null

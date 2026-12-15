@@ -174,6 +174,9 @@
       if (hint) hint.textContent = msg
     } finally {
       busy = false
+      if (isDocHidden()) {
+        setConsentLease(false)
+      }
     }
   }
 
@@ -244,9 +247,18 @@
       previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
     }
     el.hidden = false
+    if (!isDocHidden()) {
+      setConsentLease(true)
+    }
     if (wasHidden) {
       const denyBtn = document.getElementById('consent-deny')
       if (denyBtn && typeof denyBtn.focus === 'function') denyBtn.focus()
+    }
+  }
+
+  function setConsentLease(active) {
+    if (window.MeshHarbor && typeof window.MeshHarbor.setLifecycleLease === 'function') {
+      window.MeshHarbor.setLifecycleLease('consent_fallback', Boolean(active))
     }
   }
 
@@ -255,6 +267,7 @@
     if (el) el.hidden = true
     activeSession = null
     currentPrompt = null
+    setConsentLease(false)
     const prev = previouslyFocused
     previouslyFocused = null
     if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
@@ -265,18 +278,21 @@
   }
 
   async function poll() {
+    if (isDocHidden()) return
     if (!canPollConsents()) {
       if (activeSession && !busy) hide()
       return
     }
     const epoch = authEpochNow()
+    const myVisGen = visGen
     let pending
     try {
       pending = await invoke('cmd_get_pending_consents')
     } catch (_) {
       return // backend not ready / dir absent — stay quiet
     }
-    if (!canPollConsents() || authEpochNow() !== epoch) return
+    // P1-5: reject late poll responses from superseded visibility generations or hidden state.
+    if (!canPollConsents() || authEpochNow() !== epoch || isDocHidden() || myVisGen !== visGen) return
     // FR-27 — skip anything the daemon already shows natively; see
     // panel-consent.js. Two Approve buttons for one decision is how someone
     // approves the wrong thing.
@@ -286,6 +302,8 @@
       // first outstanding request (an operator may have resolved one elsewhere).
       if (!activeSession || !pending.some((p) => p.session_id === activeSession)) {
         show(pending[0])
+      } else {
+        setConsentLease(true)
       }
     } else if (activeSession && !busy) {
       hide() // resolved (e.g. via CLI, or timed out) — dismiss the modal
@@ -296,20 +314,24 @@
     const mh = window.MeshHarbor
     if (!mh || typeof mh.on !== 'function') return
     mh.on('identityReset', () => {
+      visGen += 1
       busy = false
       hide()
     })
     mh.on('auth', () => {
       if (!canPollConsents()) {
         if (!busy) hide()
-      } else {
+      } else if (!isDocHidden()) {
         void poll()
       }
     })
   }
 
   document.addEventListener('meshharbor:lang', () => {
-    if (currentPrompt && canPollConsents()) show(currentPrompt)
+    if (currentPrompt && canPollConsents() && !isDocHidden()) show(currentPrompt)
+  })
+  document.addEventListener('meshharbor:consent-fallback', () => {
+    if (canPollConsents() && !isDocHidden()) void poll()
   })
 
   if (window.MeshHarbor && typeof window.MeshHarbor.on === 'function') {
@@ -321,6 +343,7 @@
   const isDocHidden = () =>
     typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')
 
+  let visGen = 0
   let consentPollTimer = null
   function stopConsentPoll() {
     if (consentPollTimer !== null) {
@@ -336,11 +359,18 @@
   }
 
   // Rust's consent_watch_loop monitors prompts while the window is hidden in the tray
-  // and surfaces the dedicated consent panel; disarm the in-window SPA timer completely
-  // while hidden so zero JS intervals tick in tray idle.
+  // and surfaces the dedicated consent panel (holding its own authoritative native
+  // ConsentFallback lease when falling back). Release the JS display lease on hide
+  // and reconcile active consent immediately on resume (P1-5).
   document.addEventListener('visibilitychange', () => {
+    visGen += 1
     if (isDocHidden()) {
       stopConsentPoll()
+      if (!busy) {
+        hide()
+      } else {
+        setConsentLease(false)
+      }
     } else {
       startConsentPoll()
       if (canPollConsents()) void poll()

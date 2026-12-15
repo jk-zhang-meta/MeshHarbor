@@ -28,7 +28,8 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::{
     models::OsKind,
     signaling::{ClientMsg, ServerMsg},
@@ -83,7 +84,7 @@ pub struct AgentResume {
     /// The Hub's clock when it registered this connection: a row created
     /// before it belongs to an earlier connection. `None` when no window was
     /// announced.
-    pub registered_at: Option<bson::DateTime>,
+    pub registered_at: Option<DateTime<Utc>>,
     /// The sessions the Hub held for an earlier connection of this device
     /// and ended at this registration (its in-memory reap). Their ends are
     /// real, so the registration read leaves them alone.

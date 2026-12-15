@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use tunnel_core::localapi::RcSessionInfo;
 
 /// FR-93 P6h — sessions whose capture is parked on the desktop's own dialog,

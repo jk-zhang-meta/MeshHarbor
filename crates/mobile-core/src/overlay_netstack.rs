@@ -38,29 +38,49 @@ use tokio::task::JoinHandle;
 use tracing::{debug, trace};
 
 use crate::overlay::derive_overlay_v6;
+use crate::types::MemoryProfile;
 
 /// MTU matching MeshHarbor mobile overlay join (`mtu: 1280`).
 const OVERLAY_NETSTACK_MTU: usize = 1280;
 
-/// Per-socket TCP receive/transmit ring buffer size (64 KiB — snappy SFTP & SSH, low RAM).
-const TCP_RX_BUF_BYTES: usize = 64 * 1024;
-const TCP_TX_BUF_BYTES: usize = 64 * 1024;
+/// Per-profile memory ceilings for the in-process overlay `smoltcp` stack
+/// (keeps iOS `NEPacketTunnelProvider` well inside its Jetsam budget).
+#[derive(Debug, Clone, Copy)]
+struct NetstackLimits {
+    tcp_rx_buf_bytes: usize,
+    tcp_tx_buf_bytes: usize,
+    max_concurrent_sockets: usize,
+    stream_chan_cap: usize,
+    inbound_pkt_cap: usize,
+    read_chunk_max: usize,
+}
 
-/// Maximum concurrent in-process overlay TCP sockets (SSH + SFTP + tests).
-const MAX_CONCURRENT_SOCKETS: usize = 32;
-
-/// Bounded per-stream channel capacity between the poll loop and async app tasks.
-const STREAM_CHAN_CAP: usize = 32;
-
-/// Bounded inbound L3 packet queue depth from `OverlayEngine`.
-const INBOUND_PKT_CAP: usize = 256;
+impl NetstackLimits {
+    const fn for_profile(profile: MemoryProfile) -> Self {
+        match profile {
+            MemoryProfile::IosExtension => Self {
+                tcp_rx_buf_bytes: 16 * 1024,
+                tcp_tx_buf_bytes: 16 * 1024,
+                max_concurrent_sockets: 12,
+                stream_chan_cap: 8,
+                inbound_pkt_cap: 64,
+                read_chunk_max: 4 * 1024,
+            },
+            MemoryProfile::Android => Self {
+                tcp_rx_buf_bytes: 64 * 1024,
+                tcp_tx_buf_bytes: 64 * 1024,
+                max_concurrent_sockets: 32,
+                stream_chan_cap: 32,
+                inbound_pkt_cap: 256,
+                read_chunk_max: 16 * 1024,
+            },
+        }
+    }
+}
 
 /// Disjoint ephemeral TCP port range above Android/Linux `ip_local_port_range` (`32768..=60999`).
 const EPHEMERAL_PORT_MIN: u16 = 61_000;
 const EPHEMERAL_PORT_MAX: u16 = 65_000;
-
-/// Maximum chunk read from smoltcp into a single `Vec<u8>` message.
-const READ_CHUNK_MAX: usize = 16 * 1024;
 
 /// TCP socket keepalive & idle timeout inside smoltcp.
 const TCP_KEEPALIVE_SECS: u64 = 15;
@@ -203,6 +223,7 @@ impl Drop for RunningLoop {
 /// In-process userspace TCP stack bound to an [`crate::overlay::OverlayEngine`].
 pub struct OverlayNetstack {
     send_outbound: OutboundIpSender,
+    limits: NetstackLimits,
     self_ip: RwLock<Option<Ipv4Addr>>,
     ports: Arc<PortRegistry>,
     running: Mutex<Option<RunningLoop>>,
@@ -211,8 +232,17 @@ pub struct OverlayNetstack {
 impl OverlayNetstack {
     /// Construct a dormant netstack (spawns no Tokio tasks until first use).
     pub fn new(send_outbound: OutboundIpSender) -> Arc<Self> {
+        Self::new_with_profile(send_outbound, MemoryProfile::Android)
+    }
+
+    /// Construct a dormant netstack sized for `memory_profile` (strict Jetsam ceilings on iOS).
+    pub fn new_with_profile(
+        send_outbound: OutboundIpSender,
+        memory_profile: MemoryProfile,
+    ) -> Arc<Self> {
         Arc::new(Self {
             send_outbound,
+            limits: NetstackLimits::for_profile(memory_profile),
             self_ip: RwLock::new(None),
             ports: Arc::new(PortRegistry::new()),
             running: Mutex::new(None),
@@ -272,12 +302,13 @@ impl OverlayNetstack {
         }
 
         let (ctl_tx, ctl_rx) = mpsc::channel(64);
-        let (in_tx, in_rx) = mpsc::channel(INBOUND_PKT_CAP);
+        let (in_tx, in_rx) = mpsc::channel(self.limits.inbound_pkt_cap);
         let wake = Arc::new(Notify::new());
         let initial_ip = *self.self_ip.read();
 
         let state = PollLoop::new(
             initial_ip,
+            self.limits,
             Arc::clone(&self.send_outbound),
             Arc::clone(&self.ports),
             in_rx,
@@ -359,6 +390,7 @@ pub struct OverlayTcpStream {
     write_waker: Arc<AtomicWaker>,
     wake: Arc<Notify>,
     peer: SocketAddr,
+    max_chunk_bytes: usize,
 }
 
 impl OverlayTcpStream {
@@ -427,7 +459,7 @@ impl AsyncWrite for OverlayTcpStream {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk_len = data.len().min(READ_CHUNK_MAX);
+        let chunk_len = data.len().min(this.max_chunk_bytes);
         match tx.try_reserve() {
             Ok(permit) => {
                 permit.send(data[..chunk_len].to_vec());
@@ -595,6 +627,7 @@ struct PollLoop {
     iface: Interface,
     device: OverlaySmolDevice,
     sockets: SocketSet<'static>,
+    limits: NetstackLimits,
     ports: Arc<PortRegistry>,
     in_rx: mpsc::Receiver<Vec<u8>>,
     ctl_rx: mpsc::Receiver<Control>,
@@ -611,6 +644,7 @@ struct PollLoop {
 impl PollLoop {
     fn new(
         initial_ip: Option<Ipv4Addr>,
+        limits: NetstackLimits,
         send_outbound: OutboundIpSender,
         ports: Arc<PortRegistry>,
         in_rx: mpsc::Receiver<Vec<u8>>,
@@ -618,7 +652,7 @@ impl PollLoop {
         wake: Arc<Notify>,
     ) -> Self {
         let mut device = OverlaySmolDevice {
-            rx: VecDeque::with_capacity(64),
+            rx: VecDeque::with_capacity(limits.inbound_pkt_cap.min(64)),
             send_outbound,
             mtu: OVERLAY_NETSTACK_MTU,
         };
@@ -636,6 +670,7 @@ impl PollLoop {
             iface,
             device,
             sockets: SocketSet::new(Vec::new()),
+            limits,
             ports,
             in_rx,
             ctl_rx,
@@ -675,10 +710,10 @@ impl PollLoop {
         EPHEMERAL_PORT_MIN
     }
 
-    fn make_tcp_socket() -> tcp::Socket<'static> {
+    fn make_tcp_socket(&self) -> tcp::Socket<'static> {
         let mut sock = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_BYTES]),
-            tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_BYTES]),
+            tcp::SocketBuffer::new(vec![0u8; self.limits.tcp_rx_buf_bytes]),
+            tcp::SocketBuffer::new(vec![0u8; self.limits.tcp_tx_buf_bytes]),
         );
         sock.set_nagle_enabled(false);
         sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(TCP_KEEPALIVE_SECS)));
@@ -703,7 +738,7 @@ impl PollLoop {
 
             // 2. Drain inbound L3 packets from OverlayEngine.
             while let Ok(pkt) = self.in_rx.try_recv() {
-                if self.device.rx.len() < INBOUND_PKT_CAP {
+                if self.device.rx.len() < self.limits.inbound_pkt_cap {
                     self.device.rx.push_back(pkt);
                 }
             }
@@ -722,25 +757,30 @@ impl PollLoop {
                 }
             }
 
-            // 4. Compute exact next smoltcp timer (0 Hz when no sockets/timers exist!).
+            // 4. Compute exact next event deadline (0 Hz when idle; zero 250ms busy clamp!).
             let has_sockets = self.total_sockets() > 0;
             let next_delay = if has_sockets {
                 let now = self.now_smol();
-                let smol_delay = self.iface.poll_delay(now, &self.sockets).map(|d| {
-                    Duration::from_micros(d.total_micros().max(1_000))
-                        .min(Duration::from_millis(250))
-                });
+                let now_inst = Instant::now();
+                let smol_delay = self
+                    .iface
+                    .poll_delay(now, &self.sockets)
+                    .map(|d| Duration::from_micros(d.total_micros().max(1_000)));
                 let pending_deadline_delay = self
                     .pending_connect
                     .values()
-                    .map(|p| p.deadline.saturating_duration_since(Instant::now()))
+                    .map(|p| p.deadline.saturating_duration_since(now_inst))
                     .min();
-                match (smol_delay, pending_deadline_delay) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                }
+                let drop_linger_delay = self
+                    .conns
+                    .values()
+                    .filter_map(|c| c.drop_linger_since)
+                    .map(|since| (since + DROP_LINGER_MAX).saturating_duration_since(now_inst))
+                    .min();
+                [smol_delay, pending_deadline_delay, drop_linger_delay]
+                    .into_iter()
+                    .flatten()
+                    .min()
             } else {
                 None
             };
@@ -845,7 +885,7 @@ impl PollLoop {
             )));
             return;
         }
-        if self.total_sockets() >= MAX_CONCURRENT_SOCKETS {
+        if self.total_sockets() >= self.limits.max_concurrent_sockets {
             let _ = resp.send(Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "overlay netstack socket limit reached",
@@ -862,7 +902,7 @@ impl PollLoop {
         // Register exact 3-tuple BEFORE emitting SYN so SYN-ACK is intercepted immediately.
         self.ports.insert_flow(flow_key);
 
-        let sock = Self::make_tcp_socket();
+        let sock = self.make_tcp_socket();
         let handle = self.sockets.add(sock);
         let local = IpListenEndpoint {
             addr: None,
@@ -905,7 +945,7 @@ impl PollLoop {
         ready: oneshot::Sender<io::Result<()>>,
     ) {
         self.ports.insert_listen_port(port);
-        let mut sock = Self::make_tcp_socket();
+        let mut sock = self.make_tcp_socket();
         if let Err(e) = sock.listen(port) {
             self.ports.remove_listen_port(port);
             let _ = ready.send(Err(io::Error::other(format!(
@@ -925,8 +965,8 @@ impl PollLoop {
         registration: FlowRegistration,
         peer: SocketAddr,
     ) -> (ActiveConn, OverlayTcpStream) {
-        let (to_app, from_stack) = mpsc::channel(STREAM_CHAN_CAP);
-        let (to_stack, from_app) = mpsc::channel(STREAM_CHAN_CAP);
+        let (to_app, from_stack) = mpsc::channel(self.limits.stream_chan_cap);
+        let (to_stack, from_app) = mpsc::channel(self.limits.stream_chan_cap);
         let write_waker = Arc::new(AtomicWaker::new());
         let conn = ActiveConn {
             local_port,
@@ -948,6 +988,7 @@ impl PollLoop {
             write_waker,
             wake: Arc::clone(&self.wake),
             peer,
+            max_chunk_bytes: self.limits.read_chunk_max,
         };
         (conn, stream)
     }
@@ -1061,7 +1102,7 @@ impl PollLoop {
                     // Re-arm a fresh listening socket on the same port if caller is still alive.
                     if !pl.accepted.is_closed() {
                         self.ports.insert_listen_port(pl.port);
-                        let mut next_sock = Self::make_tcp_socket();
+                        let mut next_sock = self.make_tcp_socket();
                         if next_sock.listen(pl.port).is_ok() {
                             let next_h = self.sockets.add(next_sock);
                             self.pending_listen.insert(next_h, pl);
@@ -1097,7 +1138,7 @@ impl PollLoop {
                         let Ok(permit) = to_app.try_reserve() else {
                             break;
                         };
-                        let mut chunk = vec![0u8; READ_CHUNK_MAX];
+                        let mut chunk = vec![0u8; self.limits.read_chunk_max];
                         match sock.recv_slice(&mut chunk) {
                             Ok(n) if n > 0 => {
                                 chunk.truncate(n);

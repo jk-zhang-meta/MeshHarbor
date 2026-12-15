@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! One browser-approved native SSH request. Never an account credential.
-use bson::{DateTime, Document, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeSshScope {
@@ -12,7 +14,7 @@ pub struct NativeSshScope {
     pub approval_revision: u32,
     pub share_revision: u32,
     pub ssh_account: String,
-    pub ssh_policy: Document,
+    pub ssh_policy: Value,
     // Legacy approvals have no displayed-scope binding and cannot be exchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<NativeSshBinding>,
@@ -30,17 +32,17 @@ pub struct NativeSshBinding {
     pub recipient_display_name: String,
     pub device_name: String,
     pub device_os: String,
-    pub request_expires_at: DateTime,
-    pub share_expires_at: DateTime,
+    pub request_expires_at: DateTime<Utc>,
+    pub share_expires_at: DateTime<Utc>,
     pub session_secs: u64,
-    pub security: Document,
+    pub security: Value,
 }
 
 /// The fixed `_id` is a capacity slot, not the public authorization ID.
 /// Only hashes of user/device codes and the resulting grant are persisted.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NativeSshAuthorization {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub authorization_id: ObjectId,
     pub client_hash: String,
@@ -64,13 +66,13 @@ pub struct NativeSshAuthorization {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_revision_hash: Option<String>,
     pub grant_hash: Option<String>,
-    pub grant_expires_at: Option<DateTime>,
+    pub grant_expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub used_at: Option<DateTime>,
+    pub used_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime>,
-    pub created_at: DateTime,
-    pub expires_at: DateTime,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 impl NativeSshAuthorization {
@@ -92,7 +94,7 @@ impl NativeSshAuthorization {
 /// content or raw secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeSshAuditEvent {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_id: Option<ObjectId>,
@@ -126,7 +128,7 @@ pub struct NativeSshAuditEvent {
     /// Refusal, denial, or live revocation termination reason (`None` on positive decisions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    pub at: DateTime,
+    pub at: DateTime<Utc>,
 }
 
 impl NativeSshAuditEvent {

@@ -16,12 +16,226 @@
 //! `#[cfg(target_os = "linux")]`.
 
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
+
+/// Default warm-idle grace period before tearing down an on-demand virtual
+/// desktop after the last session/recording lease drops (15 minutes).
+pub const DEFAULT_IDLE_GRACE_SECS: u64 = 900;
+
+/// Operating mode for the Linux virtual desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualDesktopMode {
+    /// Disabled (`MESHHARBORD_VIRTUAL_DESKTOP=0`/`false`,
+    /// `MESHHARBORD_VIRTUAL_DESKTOP_MODE=off`, or host has a real screen).
+    Off,
+    /// Armed at boot with zero processes/RAM; starts lazily on first remote
+    /// session or recording lease and tears down after the warm-idle grace.
+    OnDemand,
+    /// Started eagerly at boot and pinned running until daemon shutdown
+    /// (`MESHHARBORD_VIRTUAL_DESKTOP=1`/`true` or
+    /// `MESHHARBORD_VIRTUAL_DESKTOP_MODE=always-on`).
+    AlwaysOn,
+}
+
+/// Pure mode resolution from explicit env knobs and `auto_decision(&facts)`.
+pub fn resolve_mode(
+    explicit_vd: Option<bool>,
+    mode_env: Option<&str>,
+    auto_eligible: bool,
+) -> VirtualDesktopMode {
+    // Explicit kill switch `VIRTUAL_DESKTOP=0`/`false` always wins.
+    if explicit_vd == Some(false) {
+        return VirtualDesktopMode::Off;
+    }
+    if let Some(raw) = mode_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("disabled") {
+            return VirtualDesktopMode::Off;
+        }
+        if raw.eq_ignore_ascii_case("always-on")
+            || raw.eq_ignore_ascii_case("always_on")
+            || raw.eq_ignore_ascii_case("alwayson")
+        {
+            return VirtualDesktopMode::AlwaysOn;
+        }
+        if raw.eq_ignore_ascii_case("on-demand")
+            || raw.eq_ignore_ascii_case("on_demand")
+            || raw.eq_ignore_ascii_case("ondemand")
+        {
+            return if explicit_vd == Some(true) || auto_eligible {
+                VirtualDesktopMode::OnDemand
+            } else {
+                VirtualDesktopMode::Off
+            };
+        }
+    }
+    if explicit_vd == Some(true) {
+        return VirtualDesktopMode::AlwaysOn;
+    }
+    if auto_eligible {
+        VirtualDesktopMode::OnDemand
+    } else {
+        VirtualDesktopMode::Off
+    }
+}
+
+/// Configured mode from env/config (assuming auto-eligibility when unset).
+pub fn configured_mode() -> VirtualDesktopMode {
+    resolve_mode(
+        explicit_setting(),
+        tunnel_core::env::node_env("VIRTUAL_DESKTOP_MODE").as_deref(),
+        true,
+    )
+}
+
+/// Warm-idle grace duration (`MESHHARBORD_VIRTUAL_DESKTOP_IDLE_SECS`, default 900 s).
+pub fn idle_grace() -> Duration {
+    let secs = tunnel_core::env::node_env("VIRTUAL_DESKTOP_IDLE_SECS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_GRACE_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Explicit per-generation target for the currently running virtual desktop.
+/// Stored in [`CURRENT_TARGET`] instead of mutating process-wide `DISPLAY` /
+/// `XAUTHORITY` environment variables after Tokio starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VdTarget {
+    pub generation: u64,
+    pub display: String,
+    pub xauthority: Option<PathBuf>,
+    pub server: Server,
+}
+
+static CURRENT_TARGET: RwLock<Option<VdTarget>> = RwLock::new(None);
+
+/// Active virtual desktop target `(generation, display, xauthority, server)`.
+/// `None` when disarmed, stopped, starting, or stopping.
+pub fn current_target() -> Option<VdTarget> {
+    CURRENT_TARGET
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Active virtual desktop generation (`0` when stopped or disarmed).
+pub fn current_generation() -> u64 {
+    current_target().map_or(0, |t| t.generation)
+}
+
+/// Explicit `(display, xauthority)` pair for X11 consumers.
+pub fn x11_target() -> (Option<String>, Option<PathBuf>) {
+    match current_target() {
+        Some(t) => (Some(t.display), t.xauthority),
+        None => (None, None),
+    }
+}
+
+/// Read the matching `(auth_name, auth_data)` entry for `display_num` from an
+/// `.Xauthority` file without touching process environment variables.
+#[cfg(any(target_os = "linux", test))]
+fn read_xauth_from_file(path: &Path, display_num: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    parse_xauth_bytes(&bytes, display_num)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xauth_bytes(bytes: &[u8], display_num: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut i = 0usize;
+    let read_u16 = |idx: &mut usize| -> Option<u16> {
+        let slice = bytes.get(*idx..*idx + 2)?;
+        *idx += 2;
+        Some(u16::from_be_bytes([slice[0], slice[1]]))
+    };
+    let read_field = |idx: &mut usize| -> Option<&[u8]> {
+        let len = usize::from(read_u16(idx)?);
+        let slice = bytes.get(*idx..*idx + len)?;
+        *idx += len;
+        Some(slice)
+    };
+    while i < bytes.len() {
+        let _family = read_u16(&mut i)?;
+        let _addr = read_field(&mut i)?;
+        let num = read_field(&mut i)?;
+        let name = read_field(&mut i)?;
+        let data = read_field(&mut i)?;
+        if (num.is_empty() || num == display_num.as_bytes()) && name == b"MIT-MAGIC-COOKIE-1" {
+            return Some((name.to_vec(), data.to_vec()));
+        }
+    }
+    None
+}
+
+/// Connect to an explicit X11 display + optional Xauthority file over Unix
+/// sockets only (never falling back to TCP, never reading/mutating `DISPLAY`
+/// or `XAUTHORITY` env vars).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "scrap-capture",
+        feature = "enigo-input",
+        feature = "clipboard",
+        feature = "viewer-indicator-x11"
+    )
+))]
+pub fn connect_x11_target(
+    display: &str,
+    xauthority: Option<&Path>,
+) -> Option<(x11rb::rust_connection::RustConnection, usize)> {
+    use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+    let parsed = parse_display(Some(display)).ok()?;
+    let disp_num = parsed.display.to_string();
+    let (auth_name, auth_data) = match xauthority {
+        Some(path) => read_xauth_from_file(path, &disp_num).unwrap_or_default(),
+        None => (Vec::new(), Vec::new()),
+    };
+    for addr in parsed.connect_instruction() {
+        if !matches!(addr, ConnectAddress::Socket(_)) {
+            continue;
+        }
+        let Ok((stream, _)) = DefaultStream::connect(&addr) else {
+            continue;
+        };
+        if let Ok(conn) = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            parsed.screen.into(),
+            auth_name.clone(),
+            auth_data.clone(),
+        ) {
+            return Some((conn, usize::from(parsed.screen)));
+        }
+    }
+    None
+}
+
+/// Connect to the active virtual desktop explicitly via [`current_target`];
+/// when VD is armed but stopped returns `None` without probing host env; when
+/// VD is disarmed falls back to `x11rb::connect(None)`.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "scrap-capture",
+        feature = "enigo-input",
+        feature = "clipboard",
+        feature = "viewer-indicator-x11"
+    )
+))]
+pub fn connect_x11() -> Option<(x11rb::rust_connection::RustConnection, usize)> {
+    if let Some(target) = current_target() {
+        return connect_x11_target(&target.display, target.xauthority.as_deref());
+    }
+    if armed() {
+        return None;
+    }
+    x11rb::connect(None).ok()
+}
 
 /// Is this daemon configured to run its OWN virtual desktop
 /// (`VIRTUAL_DESKTOP=1` or `true`, through `node_env`: the env var under any
@@ -33,7 +247,9 @@ const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
 /// disagreed: one skipped `node_env`'s config fallback, so a knob set through
 /// `mh config` was seen by one and not the other.
 pub fn requested() -> bool {
-    explicit_setting() == Some(true) || AUTO_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+    explicit_setting() == Some(true)
+        || AUTO_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+        || armed()
 }
 
 /// FR-120 P2 — what the operator set, if anything: `Some(true)` for `1` /
@@ -449,6 +665,20 @@ impl Bundle {
     /// `MHVD_ORIG_<NAME>`, so a host program the desktop starts gets the host
     /// environment back. `host` reads the daemon's environment.
     pub fn desktop_vars(&self, host: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+        self.desktop_vars_isolated(host, None)
+    }
+
+    /// Same as [`Self::desktop_vars`], additionally isolating bundled Xfce's
+    /// `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` inside `private_dir` so Xfce and
+    /// `preseed_xfce` NEVER touch the user's `~/.config/xfce4` (which an
+    /// `xrdp` session may share). Both variables are registered in `MHVD_VARS`
+    /// so `mhvd-shim.so` restores the user's host XDG paths for every host
+    /// application launched from inside the desktop.
+    pub fn desktop_vars_isolated(
+        &self,
+        host: impl Fn(&str) -> Option<String>,
+        private_dir: Option<&Path>,
+    ) -> Vec<(String, String)> {
         let usr = self.root.join("root");
         let u = usr.to_string_lossy().into_owned();
         let trip = self
@@ -463,7 +693,7 @@ impl Bundle {
         } else {
             "C.UTF-8".to_string()
         };
-        let managed: Vec<(&str, String)> = vec![
+        let mut managed: Vec<(&str, String)> = vec![
             (
                 "XDG_DATA_DIRS",
                 format!("{u}/usr/share:/usr/local/share:/usr/share"),
@@ -483,6 +713,16 @@ impl Bundle {
             ("LANG", lang),
             ("XDG_CURRENT_DESKTOP", "XFCE".to_string()),
         ];
+        if let Some(dir) = private_dir {
+            managed.push((
+                "XDG_CONFIG_HOME",
+                dir.join("xdg-config").to_string_lossy().into_owned(),
+            ));
+            managed.push((
+                "XDG_CACHE_HOME",
+                dir.join("xdg-cache").to_string_lossy().into_owned(),
+            ));
+        }
         let mut out: Vec<(String, String)> = Vec::new();
         let mut names: Vec<&str> = Vec::new();
         for (k, v) in &managed {
@@ -704,6 +944,8 @@ fn pick_session(installed: impl Fn(&str) -> bool) -> Option<String> {
 struct DesktopEnv {
     display: String,
     auth: Option<std::path::PathBuf>,
+    /// Per-generation private 0700 directory (`/tmp/meshharbor-vd-<uid>-<pid>-g<gen>`).
+    private_dir: Option<std::path::PathBuf>,
     path: Option<std::ffi::OsString>,
     home: Option<std::path::PathBuf>,
     locale_dir: Option<std::path::PathBuf>,
@@ -712,6 +954,8 @@ struct DesktopEnv {
     pgid: Option<i32>,
     /// FR-120 P4 — the bundle the desktop came from, for its own session.
     bundle: Option<Bundle>,
+    /// Lifecycle generation owning this desktop environment.
+    vd_gen: u64,
 }
 
 impl DesktopEnv {
@@ -750,6 +994,65 @@ static DESKTOP_ENV: std::sync::Mutex<Option<DesktopEnv>> = std::sync::Mutex::new
 /// supervisor knows when it is no longer the desktop's.
 static SESSION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Woken on teardown so a session supervisor sleeping between crash restarts
+/// exits immediately instead of lingering or resurrecting mid-stop (P0.1).
+static SUPERVISOR_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn wake_supervisors() {
+    let (mu, cv) = &SUPERVISOR_WAKE;
+    let mut seq = mu.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    cv.notify_all();
+}
+
+/// Sleep up to `dur` unless [`wake_supervisors`] fires or `session_gen` /
+/// `vd_gen` becomes invalid. Returns `true` ONLY if still valid after the wait.
+fn supervisor_wait_if_valid(vd_gen: u64, session_gen: u64, dur: Duration) -> bool {
+    let (mu, cv) = &SUPERVISOR_WAKE;
+    let deadline = Instant::now() + dur;
+    let mut seq_guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if !supervisor_still_valid(vd_gen, session_gen) {
+            return false;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return supervisor_still_valid(vd_gen, session_gen);
+        };
+        if rem.is_zero() {
+            return supervisor_still_valid(vd_gen, session_gen);
+        }
+        let (g, res) = cv
+            .wait_timeout(seq_guard, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        seq_guard = g;
+        if res.timed_out() {
+            return supervisor_still_valid(vd_gen, session_gen);
+        }
+    }
+}
+
+/// P0.1 — is the supervisor for `(vd_gen, session_gen)` still authorized to
+/// spawn children into this desktop? Checks BOTH `SESSION_GEN` AND that the
+/// desktop generation is NOT stopping/replaced.
+fn supervisor_still_valid(vd_gen: u64, session_gen: u64) -> bool {
+    if SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst) != session_gen {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let guard = VD_TREE.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(t) => t.vd_gen == vd_gen && !t.stopping,
+            None => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = vd_gen;
+        true
+    }
+}
+
 /// The home of the daemon's account: `HOME`, else the password database (a
 /// root systemd service has no `HOME`).
 fn account_home() -> Option<std::path::PathBuf> {
@@ -781,7 +1084,19 @@ fn account_home() -> Option<std::path::PathBuf> {
 /// remote viewer is sent). Only files that do not exist yet are written, so
 /// a person's own settings always win.
 fn preseed_xfce(home: &Path, bundled_panel: Option<std::path::PathBuf>) {
-    let dir = home.join(".config/xfce4/xfconf/xfce-perchannel-xml");
+    preseed_xfce_at(&home.join(".config"), bundled_panel, false);
+}
+
+/// Seed Xfce xfconf XML files under an explicit `xdg_config_home` directory.
+/// When `bundled_isolated` is `true`, writes into the virtual desktop's own
+/// private `xdg-config` (never mutating an `xrdp` user's `~/.config/xfce4`)
+/// and seeds `xfce4-session.xml` without eager `Thunar --daemon`.
+fn preseed_xfce_at(
+    xdg_config_home: &Path,
+    bundled_panel: Option<std::path::PathBuf>,
+    bundled_isolated: bool,
+) {
+    let dir = xdg_config_home.join("xfce4/xfconf/xfce-perchannel-xml");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -798,10 +1113,14 @@ fn preseed_xfce(home: &Path, bundled_panel: Option<std::path::PathBuf>) {
             }
         }
     }
-    for (name, xml) in [
+    let mut files: Vec<(&str, &str)> = vec![
         ("xfwm4.xml", XFWM4_XML),
         ("xfce4-desktop.xml", XFCE4_DESKTOP_XML),
-    ] {
+    ];
+    if bundled_isolated {
+        files.push(("xfce4-session.xml", XFCE4_SESSION_XML));
+    }
+    for (name, xml) in files {
         let f = dir.join(name);
         if !f.exists() {
             let _ = std::fs::write(&f, xml);
@@ -817,13 +1136,94 @@ const XFWM4_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </channel>
 "#;
 
-/// The host's removable volumes (a VPS's virtual CD drives) are not shown on
-/// the desktop: a remote desktop has no udisks to mount them with.
+/// Trimmed virtual-desktop `xfdesktop` settings:
+/// - Solid color backdrop (no large PNG/SVG wallpaper decode per screen).
+/// - Disable thumbnail generation and trash/removable/filesystem icon scanning
+///   (a VPS/headless host has no udisks or removable drives to mount).
 const XFCE4_DESKTOP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-desktop" version="1.0">
+  <property name="backdrop" type="empty">
+    <property name="single-workspace-mode" type="bool" value="true"/>
+    <property name="screen0" type="empty">
+      <property name="monitor0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.11"/>
+            <value type="double" value="0.15"/>
+            <value type="double" value="0.21"/>
+            <value type="double" value="1.0"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitorscreen" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.11"/>
+            <value type="double" value="0.15"/>
+            <value type="double" value="0.21"/>
+            <value type="double" value="1.0"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitordefault" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.11"/>
+            <value type="double" value="0.15"/>
+            <value type="double" value="0.21"/>
+            <value type="double" value="1.0"/>
+          </property>
+        </property>
+      </property>
+    </property>
+  </property>
   <property name="desktop-icons" type="empty">
+    <property name="show-thumbnails" type="bool" value="false"/>
     <property name="file-icons" type="empty">
       <property name="show-removable" type="bool" value="false"/>
+      <property name="show-trash" type="bool" value="false"/>
+      <property name="show-filesystem" type="bool" value="false"/>
+    </property>
+  </property>
+</channel>
+"#;
+
+/// Bundled Xfce failsafe clients without eager `Thunar --daemon` (~21 MB saved;
+/// Thunar still launches on demand when opened from the menu). Preserves
+/// `xfwm4`, `xfsettingsd`, `xfce4-panel` (with `xfce4-whiskermenu-plugin`),
+/// `xfdesktop`, and D-Bus on-demand `xfce4-notifyd`.
+const XFCE4_SESSION_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-session" version="1.0">
+  <property name="general" type="empty">
+    <property name="FailsafeSessionName" type="string" value="Failsafe"/>
+    <property name="SaveOnExit" type="bool" value="false"/>
+  </property>
+  <property name="sessions" type="empty">
+    <property name="Failsafe" type="empty">
+      <property name="IsFailsafe" type="bool" value="true"/>
+      <property name="Count" type="int" value="4"/>
+      <property name="Client0_Command" type="array">
+        <value type="string" value="xfwm4"/>
+      </property>
+      <property name="Client0_PerScreen" type="bool" value="false"/>
+      <property name="Client1_Command" type="array">
+        <value type="string" value="xfsettingsd"/>
+      </property>
+      <property name="Client1_PerScreen" type="bool" value="false"/>
+      <property name="Client2_Command" type="array">
+        <value type="string" value="xfce4-panel"/>
+      </property>
+      <property name="Client2_PerScreen" type="bool" value="false"/>
+      <property name="Client3_Command" type="array">
+        <value type="string" value="xfdesktop"/>
+      </property>
+      <property name="Client3_PerScreen" type="bool" value="false"/>
     </property>
   </property>
 </channel>
@@ -845,7 +1245,7 @@ fn session_argv(session: &str, dbus_launch: bool) -> Vec<String> {
 /// Run `session` on the desktop and keep it running: a person who logs out
 /// of it, or a session that crashes, gets a fresh one (at most 5 within ten
 /// minutes, so a session that cannot start does not spin). Returns the first
-/// session's pid.
+/// session's `(pid, starttime)` root record.
 fn spawn_session(env: &DesktopEnv, session: &str) -> Result<i32> {
     // FR-120 P4 — the bundle's own desktop: its xfce4-session under its own
     // D-Bus (whose config names the bundle's service directory, so xfconfd
@@ -860,17 +1260,43 @@ fn spawn_session(env: &DesktopEnv, session: &str) -> Result<i32> {
     } else {
         None
     };
-    if session.contains("xfce")
+    if let Some(b) = &bundled {
+        // Isolate bundled Xfce XDG_CONFIG_HOME / XDG_CACHE_HOME inside VD's
+        // private dir so `preseed_xfce` NEVER mutates an `xrdp` user's
+        // `~/.config/xfce4`.
+        if let Some(pdir) = env.private_dir.as_deref() {
+            let xdg_cfg = pdir.join("xdg-config");
+            let xdg_cache = pdir.join("xdg-cache");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let _ = std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&xdg_cfg);
+                let _ = std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&xdg_cache);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::create_dir_all(&xdg_cfg);
+                let _ = std::fs::create_dir_all(&xdg_cache);
+            }
+            preseed_xfce_at(
+                &xdg_cfg,
+                Some(b.root.join("root/etc/xdg/xfce4/panel/default.xml")),
+                true,
+            );
+        }
+    } else if session.contains("xfce")
         && let Some(h) = &env.home
     {
-        preseed_xfce(
-            h,
-            bundled
-                .as_ref()
-                .map(|b| b.root.join("root/etc/xdg/xfce4/panel/default.xml")),
-        );
+        preseed_xfce(h, None);
     }
     let gen_ = SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let vd_gen = env.vd_gen;
     *SESSION_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let (argv, extra): (Vec<String>, Vec<(String, String)>) = match &bundled {
         Some(b) => (
@@ -883,7 +1309,7 @@ fn spawn_session(env: &DesktopEnv, session: &str) -> Result<i32> {
                 "--exit-with-session".into(),
                 b.bin("xfce4-session").to_string_lossy().into_owned(),
             ],
-            b.desktop_vars(|k| std::env::var(k).ok()),
+            b.desktop_vars_isolated(|k| std::env::var(k).ok(), env.private_dir.as_deref()),
         ),
         None => (
             session_argv(session, binary_on_path("dbus-launch").is_some()),
@@ -895,13 +1321,13 @@ fn spawn_session(env: &DesktopEnv, session: &str) -> Result<i32> {
     } else {
         &[]
     };
-    // What the session prints goes next to its Xauthority: a session that
-    // keeps dying says why (0.4.179's panel abort on a host without a MIME
-    // database printed its reason to /dev/null).
+    // What the session prints goes next to its Xauthority / private dir: a
+    // session that keeps dying says why (0.4.179's panel abort on a host
+    // without a MIME database printed its reason to /dev/null).
     let log = env
-        .auth
+        .private_dir
         .as_deref()
-        .and_then(Path::parent)
+        .or_else(|| env.auth.as_deref().and_then(Path::parent))
         .map(|d| d.join("session.log"));
     let log_for_launch = log.clone();
     // If the session cannot be kept up: a terminal on the same desktop (the
@@ -930,9 +1356,9 @@ fn spawn_session(env: &DesktopEnv, session: &str) -> Result<i32> {
         }
         cmd.envs(extra.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         if let Some(rt) = env
-            .auth
+            .private_dir
             .as_deref()
-            .and_then(Path::parent)
+            .or_else(|| env.auth.as_deref().and_then(Path::parent))
             .map(|d| d.join("runtime"))
         {
             #[cfg(unix)]
@@ -955,49 +1381,69 @@ fn spawn_session(env: &DesktopEnv, session: &str) -> Result<i32> {
         .spawn(move || {
             let mut restarts: Vec<Instant> = Vec::new();
             loop {
+                let current_pid = child.id() as i32;
                 let status = child.wait();
-                if SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen_ {
-                    return; // torn down, or replaced by another session
+                // P0.2 — the child has just been reaped; prune its root PID
+                // immediately so `kill_tree` can never target a recycled PID.
+                #[cfg(target_os = "linux")]
+                prune_root_pid(vd_gen, current_pid);
+
+                if !supervisor_still_valid(vd_gen, gen_) {
+                    return; // torn down, stopping, or replaced by another session/generation
                 }
                 restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
                 if restarts.len() >= 5 {
                     let tail = log.as_deref().map(|p| log_tail(p, 12)).unwrap_or_default();
                     warn!(%session, ?status, log = ?log, %tail, "virtual-desktop: the desktop session keeps ending — not restarting it again");
-                    let terminal = fallback_terminal.as_ref().is_some_and(|(t, vars)| {
-                        let mut cmd = env.command(t);
-                        if t.ends_with("xfce4-terminal") {
-                            cmd.arg("--disable-server");
-                        }
-                        for k in unset {
-                            cmd.env_remove(k);
-                        }
-                        cmd.envs(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-                        match cmd.spawn() {
-                            Ok(_c) => {
-                                // Torn down with the desktop, like the session.
-                                #[cfg(target_os = "linux")]
-                                if let Some(t) =
-                                    VD_TREE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-                                {
-                                    t.roots.push(_c.id() as i32);
-                                }
-                                true
+                    let terminal = if supervisor_still_valid(vd_gen, gen_) {
+                        fallback_terminal.as_ref().is_some_and(|(t, vars)| {
+                            let mut cmd = env.command(t);
+                            if t.ends_with("xfce4-terminal") {
+                                cmd.arg("--disable-server");
                             }
-                            Err(_) => false,
-                        }
-                    });
-                    *SESSION_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(failure_note(&tail, terminal, log.as_deref()));
+                            for k in unset {
+                                cmd.env_remove(k);
+                            }
+                            cmd.envs(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                            match cmd.spawn() {
+                                Ok(mut c) => {
+                                    #[cfg(target_os = "linux")]
+                                    if !register_root_if_valid(vd_gen, gen_, c.id() as i32) {
+                                        let _ = c.kill();
+                                        let _ = c.wait();
+                                        return false;
+                                    }
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        })
+                    } else {
+                        false
+                    };
+                    if supervisor_still_valid(vd_gen, gen_) {
+                        *SESSION_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(failure_note(&tail, terminal, log.as_deref()));
+                    }
                     return;
                 }
                 restarts.push(Instant::now());
                 info!(%session, ?status, "virtual-desktop: the desktop session ended — starting a fresh one");
-                std::thread::sleep(Duration::from_secs(2));
+                // P0.1 — interruptible 2 s wait that re-checks BOTH `SESSION_GEN`
+                // and `VD_TREE (vd_gen, !stopping)` AFTER sleeping so teardown
+                // can NEVER be resurrected mid-stop or register into a newer gen.
+                if !supervisor_wait_if_valid(vd_gen, gen_, Duration::from_secs(2)) {
+                    return;
+                }
                 match launch(&env) {
-                    Ok(c) => {
+                    Ok(mut c) => {
                         #[cfg(target_os = "linux")]
-                        if let Some(t) = VD_TREE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                            t.roots.push(c.id() as i32);
+                        if !register_root_if_valid(vd_gen, gen_, c.id() as i32) {
+                            // Teardown raced while `launch()` was spawning:
+                            // immediately kill & reap the orphan and exit.
+                            let _ = c.kill();
+                            let _ = c.wait();
+                            return;
                         }
                         child = c;
                     }
@@ -1096,26 +1542,36 @@ fn log_tail(path: &Path, n: usize) -> String {
     tail
 }
 
-/// A private `Xauthority` holding one MIT-MAGIC-COOKIE-1 for `display`, in a
-/// fresh 0700 directory of this daemon's own. Returns the file's path.
-///
-/// The entry is `FamilyWild`, so it matches the display over every local
-/// transport (the socket in `/tmp/.X11-unix` and Linux's abstract one).
+/// Create the per-generation private 0700 directory:
+/// `/tmp/meshharbor-vd-<uid>-<pid>-g<gen>`.
 #[cfg(unix)]
-fn write_xauthority(display: &str) -> Result<std::path::PathBuf> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    let number = display.trim_start_matches(':');
+fn create_private_dir(generation: u64) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
     // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
     let uid = unsafe { libc::geteuid() };
-    let dir = std::env::temp_dir().join(format!("meshharbor-vd-{uid}-{number}"));
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("meshharbor-vd-{uid}-{pid}-g{generation}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// A private `Xauthority` holding one MIT-MAGIC-COOKIE-1 for `display`, inside
+/// the per-generation 0700 directory `private_dir`. Returns the file's path.
+///
+/// The entry is `FamilyWild`, so it matches the display over every local
+/// transport (the socket in `/tmp/.X11-unix` and Linux's abstract one).
+#[cfg(unix)]
+fn write_xauthority_in(private_dir: &Path, display: &str) -> Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let number = display.trim_start_matches(':');
     let cookie: [u8; 16] = rand::random();
-    let path = dir.join("Xauthority");
+    let path = private_dir.join("Xauthority");
+    let _ = std::fs::remove_file(&path);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1143,6 +1599,9 @@ fn xauth_entry(number: &str, cookie: &[u8]) -> Vec<u8> {
 static XAUTHORITY: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 pub fn xauthority() -> Option<std::path::PathBuf> {
+    if let Some(t) = current_target() {
+        return t.xauthority;
+    }
     XAUTHORITY.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -1289,10 +1748,17 @@ fn access_args(auth: Option<&Path>) -> Vec<String> {
     }
 }
 
-/// Where the desktop's Xorg keeps its config and log: private to the daemon.
-fn xorg_dir(display: &str) -> std::path::PathBuf {
+/// Where the desktop's Xorg keeps its config and log: private to the daemon
+/// and isolated per `(uid, pid, generation)` so back-to-back generations never
+/// collide on stale config/log files.
+fn xorg_dir_for_gen(display: &str, generation: u64) -> std::path::PathBuf {
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
     std::env::temp_dir().join(format!(
-        "meshharbor-xorg-{}",
+        "meshharbor-xorg-{uid}-{}-g{generation}-{}",
+        std::process::id(),
         display.trim_start_matches(':')
     ))
 }
@@ -1304,45 +1770,98 @@ static SERVER: std::sync::Mutex<Option<(String, Server)>> = std::sync::Mutex::ne
 /// server can change mode (Xorg with the dummy driver); `None` otherwise,
 /// including on Xvfb and when no virtual desktop runs.
 pub fn switchable_display() -> Option<String> {
+    if let Some(t) = current_target() {
+        return (t.server == Server::XorgDummy).then_some(t.display);
+    }
     match &*SERVER.lock().unwrap_or_else(|e| e.into_inner()) {
         Some((d, Server::XorgDummy)) => Some(d.clone()),
         _ => None,
     }
 }
 
+/// Whether this host's virtual desktop can switch display modes — either it is
+/// currently running on `XorgDummy`, or it is armed on-demand and the host has
+/// `XorgDummy` + `xrandr` available so the display will be switchable once
+/// started. Lets `encode/caps.rs` report truthful capabilities while `Stopped`.
+pub fn can_switch_display() -> bool {
+    if switchable_display().is_some() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        armed() && xorg_dummy().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// FR-97 P3e-2 — this daemon runs its own virtual desktop, on any server: its
 /// `DISPLAY` is that desktop's, not a person's X11 display.
 pub fn active() -> bool {
-    SERVER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    current_target().is_some() || SERVER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-/// A running virtual desktop. Its `Drop` tears the whole process tree down
-/// (see [`teardown`]), so the caller keeps the handle alive for the agent's
-/// lifetime.
+/// Configured virtual-desktop resolution `(width, height)`, used by
+/// `displays::enumerate()` to synthesize the single virtual display while the
+/// on-demand desktop is `Stopped` without failing an X11 connect.
+pub fn configured_resolution() -> (u32, u32) {
+    if let Some(res) = LIFECYCLE.configured_resolution_str() {
+        return parse_resolution(&res);
+    }
+    let raw = tunnel_core::env::node_env("VIRTUAL_DESKTOP_RESOLUTION")
+        .unwrap_or_else(|| "1920x1080".to_string());
+    parse_resolution(&raw)
+}
+
+/// Monotonic generation counter shared between direct `start()` calls and the
+/// 6-state on-demand lifecycle.
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn allocate_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A running virtual desktop. Its `Drop` tears down ONLY its own `generation`
+/// (P0.3), so dropping an older handle can never tear down a newer generation.
 pub struct VirtualDesktop {
     display: String,
+    generation: u64,
+    /// When `false`, process-tree ownership has been transferred to
+    /// `LifecycleMachine` / `VD_TREE` so `Drop` releases Rust allocations
+    /// cleanly without triggering teardown (P2-2-01, replaces `mem::forget`).
+    teardown_on_drop: bool,
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     children: Vec<Child>,
 }
 
 impl VirtualDesktop {
-    /// The `:N` display the agent should capture (export as `DISPLAY`).
+    /// The `:N` display the agent should capture.
     pub fn display(&self) -> &str {
         &self.display
+    }
+
+    /// Lifecycle generation bound to this handle (P0.3).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Suppress teardown on drop without leaking `display`/`children` (P2-2-01).
+    pub(crate) fn disarm_drop(&mut self) {
+        self.teardown_on_drop = false;
     }
 }
 
 impl Drop for VirtualDesktop {
     fn drop(&mut self) {
-        // Linux: the desktop is a whole process tree that outlives its direct
-        // children (a setsid'd `at-spi-bus-launcher` grandchild, D-Bus), so
-        // `Child::kill` on our own children would leave the rest in the unit's
-        // cgroup for systemd's `TimeoutStopSec` (90 s) to reap. `teardown`
-        // reaches every descendant and is idempotent, so calling it here (as
-        // the RAII backstop) after `run_cmd` already called it explicitly is a
-        // no-op the second time.
+        if !self.teardown_on_drop {
+            return;
+        }
+        // P0.3 — generation-bound teardown: only tear down if this handle's
+        // generation still matches the active generation.
         #[cfg(target_os = "linux")]
-        teardown();
+        teardown_if_generation(self.generation);
         // Every other platform never enters `start` (the call site is
         // `#[cfg(target_os = "linux")]`); keep the simple child kill for the
         // struct's own invariants and for a hypothetical future caller.
@@ -1388,22 +1907,82 @@ impl Drop for VirtualDesktop {
 static VD_TREE: std::sync::Mutex<Option<TreeHandle>> = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootProc {
+    pid: i32,
+    /// Field 22 of `/proc/<pid>/stat` captured at spawn time (P0.2).
+    /// Prevents signaling an unrelated recycled PID (e.g. an `xrdp` session)
+    /// if a root child was already reaped before teardown.
+    starttime: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl RootProc {
+    fn from_pid(pid: i32) -> Self {
+        Self {
+            pid,
+            starttime: read_proc_stat(pid).map(|i| i.starttime),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct TreeHandle {
+    /// Lifecycle generation owning this process tree (P0.1 / P0.3).
+    vd_gen: u64,
+    /// Marked `true` as soon as teardown begins so `vd-session` never spawns
+    /// a replacement child during teardown (P0.1).
+    stopping: bool,
     /// The process group all our children were placed in (`None` if we could
     /// not create one — then only the parent-link closure is used).
     pgid: Option<i32>,
-    /// The pids of the processes the daemon spawned directly (Xvfb, the WM,
-    /// the startup apps).
-    roots: Vec<i32>,
+    /// The direct children we spawned, with `/proc` starttime identities (P0.2).
+    roots: Vec<RootProc>,
+    /// Per-generation private dir (`/tmp/meshharbor-vd-<uid>-<pid>-g<gen>`).
+    private_dir: Option<PathBuf>,
+    /// Per-generation Xorg config/log dir (when running `XorgDummy`).
+    xorg_dir: Option<PathBuf>,
+}
+
+/// P0.2 — remove a root PID from `VD_TREE` as soon as it has been reaped
+/// (`child.wait()` in `vd-session`), preventing stale root PID accumulation.
+#[cfg(target_os = "linux")]
+fn prune_root_pid(vd_gen: u64, pid: i32) {
+    let mut guard = VD_TREE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = guard.as_mut()
+        && t.vd_gen == vd_gen
+    {
+        t.roots.retain(|r| r.pid != pid);
+    }
+}
+
+/// P0.1 / P0.2 — register a newly spawned root child ONLY if `VD_TREE` still
+/// belongs to `vd_gen`, is NOT stopping, and `SESSION_GEN == session_gen`.
+/// Returns `false` if teardown raced so the caller immediately kills & reaps it.
+#[cfg(target_os = "linux")]
+fn register_root_if_valid(vd_gen: u64, session_gen: u64, pid: i32) -> bool {
+    let root = RootProc::from_pid(pid);
+    let mut guard = VD_TREE.lock().unwrap_or_else(|e| e.into_inner());
+    if SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst) != session_gen {
+        return false;
+    }
+    if let Some(t) = guard.as_mut()
+        && t.vd_gen == vd_gen
+        && !t.stopping
+    {
+        t.roots.push(root);
+        true
+    } else {
+        false
+    }
 }
 
 /// One process, as `/proc` reports it, for [`select_targets`] — and, through
 /// `starttime`, an IDENTITY. A pid is recycled by the kernel once the process
 /// that held it is reaped; a (pid, starttime) pair is not, within one boot. This
-/// code SIGKILLs as root, so before it signals any process that is not its own
-/// unreaped child it proves the pid still means what the snapshot saw
-/// ([`same_process`]).
+/// code SIGKILLs as root, so before it signals ANY process (including roots —
+/// P0.2) it proves the pid still means what was recorded ([`same_process`]).
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProcInfo {
@@ -1415,31 +1994,56 @@ struct ProcInfo {
     starttime: u64,
 }
 
+/// Whether `pgid` (whose leader is Xvfb/Xorg) is still valid and NOT known to
+/// have been recycled to a different process.
+#[cfg(target_os = "linux")]
+fn pgid_not_recycled(snapshot: &[ProcInfo], roots: &[RootProc], pgid: i32) -> bool {
+    let Some(leader_root) = roots.iter().find(|r| r.pid == pgid) else {
+        return true;
+    };
+    let Some(expected_st) = leader_root.starttime else {
+        return true;
+    };
+    match snapshot.iter().find(|p| p.pid == pgid) {
+        Some(p) => p.starttime == expected_st,
+        None => true,
+    }
+}
+
 /// The pids to signal: everything in our process group, plus the transitive
 /// parent-link closure of `roots` — the desktop's whole tree including
 /// grandchildren that `setsid`'d out of the group. Never `self_pid` (the
-/// daemon), pid 0, or pid 1, whatever the links say. Pure, so the selection is
-/// unit-tested against synthetic `/proc` snapshots.
+/// daemon), pid 0, or pid 1, whatever the links say, and never a root whose
+/// PID has been recycled to a different `starttime` (P0.2). Pure, so the
+/// selection is unit-tested against synthetic `/proc` snapshots.
 #[cfg(target_os = "linux")]
 fn select_targets(
     snapshot: &[ProcInfo],
-    roots: &[i32],
+    roots: &[RootProc],
     pgid: Option<i32>,
     self_pid: i32,
 ) -> std::collections::BTreeSet<i32> {
     use std::collections::BTreeSet;
     let mut targets: BTreeSet<i32> = BTreeSet::new();
-    // Group members.
-    if let Some(g) = pgid.filter(|g| *g > 1) {
+    // Group members (skip if the group leader's PID was recycled).
+    if let Some(g) = pgid.filter(|g| *g > 1 && pgid_not_recycled(snapshot, roots, *g)) {
         for p in snapshot.iter().filter(|p| p.pgid == g) {
             targets.insert(p.pid);
         }
     }
-    // The direct children we hold, even if `/proc` no longer lists them.
-    for &r in roots {
-        if r > 1 {
-            targets.insert(r);
+    // The direct children we hold, skipping any whose PID was recycled to a
+    // different starttime (P0.2).
+    for r in roots {
+        if r.pid <= 1 {
+            continue;
         }
+        if let Some(expected_st) = r.starttime
+            && let Some(live) = snapshot.iter().find(|p| p.pid == r.pid)
+            && live.starttime != expected_st
+        {
+            continue;
+        }
+        targets.insert(r.pid);
     }
     // Parent-link closure: repeatedly pull in any process whose parent is
     // already a target. Bounded by the snapshot size — each pass adds at least
@@ -1546,32 +2150,89 @@ fn is_running(pid: i32) -> bool {
 /// No-op on non-Linux (the desktop is Linux-only) and no-op when no desktop was
 /// started.
 pub fn teardown() {
+    LIFECYCLE.teardown_now(None);
+}
+
+/// P0.3 — generation-bound teardown: ONLY tear down if `expected_gen` still
+/// matches the active virtual desktop generation. Prevents an older
+/// `VirtualDesktop::drop()` handle from tearing down a newer generation.
+pub fn teardown_if_generation(expected_gen: u64) {
+    LIFECYCLE.teardown_now(Some(expected_gen));
+}
+
+/// Core process-tree teardown and consumer invalidation, optionally fenced to
+/// `expected_gen`. Runs synchronously (invoke from `spawn_blocking` when called
+/// from async lifecycle code).
+fn teardown_generation_inner(expected_gen: Option<u64>) {
     #[cfg(target_os = "linux")]
     {
         let handle = {
             let mut guard = VD_TREE.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = match (guard.as_ref(), expected_gen) {
+                (Some(t), Some(g)) => t.vd_gen == g,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !matches {
+                return;
+            }
+            if let Some(t) = guard.as_mut() {
+                t.stopping = true;
+            }
+            // Bump SESSION_GEN and take the tree handle under `VD_TREE`, then
+            // DROP `VD_TREE` BEFORE calling `wake_supervisors()` (P1-2-01) so
+            // our lock order never inverts `SUPERVISOR_WAKE -> VD_TREE`.
+            SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             guard.take()
         };
+        wake_supervisors();
         let Some(handle) = handle else { return };
-        SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *DESKTOP_ENV.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        kill_tree(&handle.roots, handle.pgid, TEARDOWN_GRACE);
-        // FR-120 P2 — and its cookie with it.
-        if let Some(dir) = XAUTHORITY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .and_then(|a| a.parent().map(Path::to_path_buf))
+
+        // Clear published target immediately so no new consumer connects to
+        // the dying display while teardown runs.
         {
+            let mut cur = CURRENT_TARGET.write().unwrap_or_else(|e| e.into_inner());
+            if expected_gen.is_none()
+                || cur
+                    .as_ref()
+                    .is_some_and(|t| t.generation == handle.vd_gen)
+            {
+                *cur = None;
+            }
+        }
+        *DESKTOP_ENV.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *XAUTHORITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SERVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        kill_tree(&handle.roots, handle.pgid, TEARDOWN_GRACE);
+
+        if let Some(dir) = handle.private_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
-        // FR-108 P2 — the desktop is gone, so nothing is left to switch.
-        if let Some((dpy, server)) = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take()
-            && server == Server::XorgDummy
-        {
-            let _ = std::fs::remove_dir_all(xorg_dir(&dpy));
+        if let Some(dir) = handle.xorg_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
+
+        // Run all subsystem invalidation hooks so cached X11 handles, gates,
+        // input injectors, display-match state, and layout snapshots reset
+        // cleanly for the next generation.
+        run_teardown_invalidation_hooks();
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_gen;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_teardown_invalidation_hooks() {
+    #[cfg(feature = "clipboard")]
+    crate::clipboard::reset_for_vd_teardown();
+    crate::input::arbiter::reset_injector_after_drain();
+    crate::display_match::reset_for_vd_teardown();
+    #[cfg(feature = "enigo-input")]
+    crate::input::layout_x11::reset_for_vd_teardown();
+    crate::mem_trim::after_session_ended();
 }
 
 /// The process operations [`kill_tree_with`] performs, behind a seam so that
@@ -1660,7 +2321,7 @@ impl Procs for RealProcs {
 /// The teardown itself, separated from the global so a test can drive it
 /// against a tree it built. Linux-only.
 #[cfg(target_os = "linux")]
-fn kill_tree(roots: &[i32], pgid: Option<i32>, grace: Duration) {
+fn kill_tree(roots: &[RootProc], pgid: Option<i32>, grace: Duration) {
     kill_tree_with(&mut RealProcs, roots, pgid, grace);
 }
 
@@ -1675,23 +2336,23 @@ fn kill_tree(roots: &[i32], pgid: Option<i32>, grace: Duration) {
 ///    loop (the first cut of this code) freed exactly those numbers
 ///    mid-teardown. [`is_running`] already reads a zombie as not running, so the
 ///    grace and settle checks need no reaping to terminate.
-/// 2. **A pid that is not one of our children is signalled only after its
-///    `/proc` starttime is re-read and matches the snapshot that selected it.**
-///    Grandchildren are reaped by their parent or init the moment they exit, so
-///    their numbers CAN be recycled during the grace; the (pid, starttime) pair
-///    cannot. Each pass checks against its own snapshot — never a fresher one,
-///    which might already describe the recycled process.
+/// 2. **EVERY pid — roots AND descendants (P0.2) — is signalled only after its
+///    `/proc` starttime is re-read and matches the recorded/snapshot identity.**
+///    A root child reaped by `vd-session` or a grandchild reaped by init can
+///    have its pid recycled to an unrelated process (such as an `xrdp` session);
+///    verifying `(pid, starttime)` before every signal guarantees we never touch
+///    a recycled PID.
 #[cfg(target_os = "linux")]
-fn kill_tree_with(p: &mut dyn Procs, roots: &[i32], pgid: Option<i32>, grace: Duration) {
+fn kill_tree_with(p: &mut dyn Procs, roots: &[RootProc], pgid: Option<i32>, grace: Duration) {
     use std::collections::{BTreeSet, HashMap};
     let self_pid = std::process::id() as i32;
-    let is_root = |pid: i32| roots.contains(&pid);
-    let group = pgid.filter(|g| *g > 1);
+    let root_map: HashMap<i32, Option<u64>> = roots.iter().map(|r| (r.pid, r.starttime)).collect();
 
     // Pass 1 — SIGTERM. Snapshot BEFORE any signal, so the parent links are
     // still intact (nothing has been reparented to init yet).
     let snap = p.snapshot();
-    let targets = select_targets(&snap, roots, pgid, self_pid);
+    let group = pgid.filter(|g| *g > 1 && pgid_not_recycled(&snap, roots, *g));
+    let targets = select_targets(&snap, roots, group, self_pid);
     if targets.is_empty() {
         return;
     }
@@ -1701,12 +2362,27 @@ fn kill_tree_with(p: &mut dyn Procs, roots: &[i32], pgid: Option<i32>, grace: Du
         ?pgid,
         "virtual-desktop: tearing down the desktop process tree (SIGTERM)"
     );
+    let verify_target = |p: &mut dyn Procs,
+                         pid: i32,
+                         snap_ident: &HashMap<i32, ProcInfo>|
+     -> bool {
+        if let Some(expected_st) = root_map.get(&pid).copied().flatten() {
+            let probe = ProcInfo {
+                pid,
+                ppid: 0,
+                pgid: 0,
+                starttime: expected_st,
+            };
+            p.same_process_now(&probe)
+        } else {
+            snap_ident
+                .get(&pid)
+                .is_some_and(|info| p.same_process_now(info))
+        }
+    };
+
     for &pid in &targets {
-        if is_root(pid) {
-            p.signal(pid, libc::SIGTERM);
-        } else if let Some(info) = ident.get(&pid)
-            && p.same_process_now(info)
-        {
+        if verify_target(p, pid, &ident) {
             p.signal(pid, libc::SIGTERM);
         }
     }
@@ -1730,10 +2406,11 @@ fn kill_tree_with(p: &mut dyn Procs, roots: &[i32], pgid: Option<i32>, grace: Du
     }
 
     // Pass 2 — SIGKILL whatever ignored SIGTERM (at-spi does). A fresh snapshot
-    // catches anything that forked during the grace; each pid's identity is
-    // checked against the snapshot that SELECTED it (rule 2).
+    // catches anything that forked during the grace; EVERY pid's identity
+    // (including roots, P0.2) is verified before signaling.
     let snap2 = p.snapshot();
-    let survivors = select_targets(&snap2, roots, pgid, self_pid);
+    let group2 = group.filter(|g| pgid_not_recycled(&snap2, roots, *g));
+    let survivors = select_targets(&snap2, roots, group2, self_pid);
     let ident2: HashMap<i32, ProcInfo> = snap2.iter().map(|i| (i.pid, *i)).collect();
     let kill_set: BTreeSet<i32> = targets.union(&survivors).copied().collect();
     let mut killed = 0usize;
@@ -1741,8 +2418,14 @@ fn kill_tree_with(p: &mut dyn Procs, roots: &[i32], pgid: Option<i32>, grace: Du
         if !p.is_running(pid) {
             continue;
         }
-        let ours = if is_root(pid) {
-            true
+        let ours = if let Some(expected_st) = root_map.get(&pid).copied().flatten() {
+            let probe = ProcInfo {
+                pid,
+                ppid: 0,
+                pgid: 0,
+                starttime: expected_st,
+            };
+            p.same_process_now(&probe)
         } else if survivors.contains(&pid) {
             ident2.get(&pid).is_some_and(|i| p.same_process_now(i))
         } else {
@@ -1753,7 +2436,7 @@ fn kill_tree_with(p: &mut dyn Procs, roots: &[i32], pgid: Option<i32>, grace: Du
             killed += 1;
         }
     }
-    if let Some(g) = group {
+    if let Some(g) = group2 {
         p.killpg(g, libc::SIGKILL);
     }
 
@@ -1777,21 +2460,82 @@ fn kill_tree_with(p: &mut dyn Procs, roots: &[i32], pgid: Option<i32>, grace: Du
 
     // Reap LAST — and only now (rule 1). Bounded, so the unit's cgroup does not
     // keep our zombies: they were SIGKILLed above and exit within milliseconds.
+    let root_pids: Vec<i32> = roots.iter().map(|r| r.pid).collect();
     let reap_by = Instant::now() + Duration::from_secs(1);
-    while !p.reap(roots) && Instant::now() < reap_by {
+    while !p.reap(&root_pids) && Instant::now() < reap_by {
         p.sleep(Duration::from_millis(20));
     }
 }
 
-/// Bring up Xvfb + WM + startup apps. Errors (with an actionable message)
-/// if the required binaries are missing or Xvfb doesn't come up.
+/// Bring up Xvfb/XorgDummy + WM/session + startup apps. Errors (with an
+/// actionable message) if the required binaries are missing or the X server
+/// doesn't come up.
 pub fn start(cfg: &Config) -> Result<VirtualDesktop> {
+    let generation = allocate_generation();
+    start_for_generation(cfg, generation, &|| false).map(|(vd, _target)| vd)
+}
+
+/// Internal per-generation startup used by both [`start`] and the 6-state
+/// [`LifecycleMachine`]. Never mutates process-wide `DISPLAY`/`XAUTHORITY` env
+/// vars; publishes the explicit `(gen, display, xauthority, server)` into
+/// [`CURRENT_TARGET`] once authenticated.
+fn start_for_generation(
+    cfg: &Config,
+    generation: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(VirtualDesktop, VdTarget)> {
+    if is_cancelled() {
+        bail!("virtual-desktop: aborted before startup due to daemon shutdown");
+    }
     let bundle = Bundle::find();
     preflight(cfg, bundle.as_ref())?;
     let (w, h) = parse_resolution(&cfg.resolution);
     let mut children = Vec::new();
 
-    let (x, server, dpy, auth) = spawn_x_server(w, h, cfg.cookie_auth, bundle.as_ref())?;
+    #[cfg(unix)]
+    let private_dir = Some(create_private_dir(generation)?);
+    #[cfg(not(unix))]
+    let private_dir: Option<PathBuf> = None;
+
+    let (mut x, server, dpy, auth, xorg_dir) = match spawn_x_server(
+        w,
+        h,
+        cfg.cookie_auth,
+        bundle.as_ref(),
+        generation,
+        private_dir.as_deref(),
+        is_cancelled,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(d) = &private_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return Err(e);
+        }
+    };
+    let pgid = group_of(&x);
+    let x_pid = x.id() as i32;
+    if is_cancelled() {
+        #[cfg(target_os = "linux")]
+        {
+            let roots = vec![RootProc::from_pid(x_pid)];
+            kill_tree(&roots, pgid, TEARDOWN_GRACE);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = x.kill();
+            let _ = x.wait();
+        }
+        let _ = x.try_wait();
+        if let Some(d) = &private_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        if let Some(d) = &xorg_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        bail!("virtual-desktop: aborted after X server startup due to daemon shutdown");
+    }
     *XAUTHORITY.lock().unwrap_or_else(|e| e.into_inner()) = auth.clone();
     // FR-120 P3 — the desktop's own programs find the bundled ones (the
     // twm menu's terminal) by name; the bundle is never put first.
@@ -1815,16 +2559,15 @@ pub fn start(cfg: &Config) -> Result<VirtualDesktop> {
         .as_ref()
         .and_then(|b| b.share("X11/locale"))
         .filter(|_| !Path::new("/usr/share/X11/locale").is_dir());
-    // FR-120 P2 — the automatic desktop's own files sit beside its cookie: a
-    // readable terminal (X resources), and a fontconfig configuration that
-    // adds the bundle's font to the host's (a server can have the config
-    // and no font at all, measured on the field host).
-    let private_dir = auth.as_deref().and_then(Path::parent);
-    let resources = private_dir.and_then(|d| {
+    // FR-120 P2 — the automatic desktop's own files sit inside its per-gen
+    // private dir: a readable terminal (X resources), and a fontconfig
+    // configuration that adds the bundle's font to the host's.
+    let pdir_ref = private_dir.as_deref();
+    let resources = pdir_ref.and_then(|d| {
         let p = d.join("Xresources");
         std::fs::write(&p, XRESOURCES).ok().map(|()| p)
     });
-    let fonts_conf = private_dir
+    let fonts_conf = pdir_ref
         .zip(
             bundle
                 .as_ref()
@@ -1838,11 +2581,11 @@ pub fn start(cfg: &Config) -> Result<VirtualDesktop> {
                 .map(|()| p)
         });
     // The desktop's group id is the X server's pid (a group leader's pgid ==
-    // its pid).
-    let pgid = group_of(&x);
+    // its pid); captured above right after `spawn_x_server`.
     let env = DesktopEnv {
         display: dpy.clone(),
         auth: auth.clone(),
+        private_dir: private_dir.clone(),
         path: path_env,
         home,
         locale_dir,
@@ -1850,16 +2593,87 @@ pub fn start(cfg: &Config) -> Result<VirtualDesktop> {
         resources,
         pgid,
         bundle: bundle.clone(),
+        vd_gen: generation,
     };
     *DESKTOP_ENV.lock().unwrap_or_else(|e| e.into_inner()) = Some(env.clone());
     children.push(x);
+
+    // Final cancellation fence right before publishing `VD_TREE` /
+    // `CURRENT_TARGET` (P1-2-02).
+    if is_cancelled() {
+        *DESKTOP_ENV.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *XAUTHORITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(target_os = "linux")]
+        {
+            let roots = vec![RootProc::from_pid(x_pid)];
+            kill_tree(&roots, pgid, TEARDOWN_GRACE);
+        }
+        #[cfg(not(target_os = "linux"))]
+        for c in &mut children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(d) = &private_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        if let Some(d) = &xorg_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        bail!("virtual-desktop: aborted before publishing target due to daemon shutdown");
+    }
+
+    // Publish VD_TREE BEFORE spawning `vd-session` so the supervisor's
+    // `supervisor_still_valid(vd_gen, session_gen)` sees this generation right
+    // away even if the session exits immediately.
+    #[cfg(target_os = "linux")]
+    {
+        let roots = vec![RootProc::from_pid(x_pid)];
+        *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TreeHandle {
+            vd_gen: generation,
+            stopping: false,
+            pgid,
+            roots,
+            private_dir: private_dir.clone(),
+            xorg_dir: xorg_dir.clone(),
+        });
+    }
+
+    let target = VdTarget {
+        generation: generation,
+        display: dpy.clone(),
+        xauthority: auth.clone(),
+        server,
+    };
     *SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((dpy.clone(), server));
-    info!(display = dpy.as_str(), resolution = %cfg.resolution, ?server, "virtual-desktop: X server up");
+    *CURRENT_TARGET.write().unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
+    #[cfg(target_os = "linux")]
+    crate::input::arbiter::notify_vd_target_activated(generation);
+    info!(
+        generation = generation,
+        display = dpy.as_str(),
+        resolution = %cfg.resolution,
+        ?server,
+        "virtual-desktop: X server up and authenticated"
+    );
+
+    if is_cancelled() {
+        teardown_generation_inner(Some(generation));
+        bail!("virtual-desktop: aborted before session launch due to daemon shutdown");
+    }
 
     let mut session_pid = None;
     if let Some(session) = &cfg.session {
         match spawn_session(&env, session) {
-            Ok(pid) => session_pid = Some(pid),
+            Ok(pid) => {
+                session_pid = Some(pid);
+                #[cfg(target_os = "linux")]
+                if let Some(t) = VD_TREE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    && t.vd_gen == generation
+                    && !t.stopping
+                {
+                    t.roots.push(RootProc::from_pid(pid));
+                }
+            }
             Err(e) => {
                 warn!(%session, error = %format!("{e:#}"), "virtual-desktop: the full desktop did not start — using the window manager")
             }
@@ -1871,43 +2685,95 @@ pub fn start(cfg: &Config) -> Result<VirtualDesktop> {
         // FR-120 P2 — twm with no config of its own asks the person to place
         // every new window by hand, the terminal included; give it one.
         if Path::new(&wm).file_name().is_some_and(|n| n == "twm")
-            && let Some(rc) = auth
-                .as_deref()
-                .and_then(Path::parent)
-                .and_then(|d| write_twmrc(d).ok())
+            && let Some(rc) = pdir_ref.and_then(|d| write_twmrc(d).ok())
         {
             wm_cmd.arg("-f").arg(rc);
         }
         match wm_cmd.spawn() {
-            Ok(c) => children.push(c),
+            Ok(mut c) => {
+                #[cfg(target_os = "linux")]
+                let registered = {
+                    let mut guard = VD_TREE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(t) = guard.as_mut()
+                        && t.vd_gen == generation
+                        && !t.stopping
+                    {
+                        t.roots.push(RootProc::from_pid(c.id() as i32));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let registered = true;
+                if !registered {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    bail!("virtual-desktop: torn down while spawning window manager");
+                }
+                children.push(c);
+            }
             Err(e) => {
                 warn!(wm = %cfg.wm, %e, "virtual-desktop: window manager failed to start (continuing bare)")
             }
         }
         for app in &cfg.startup {
+            if is_cancelled() {
+                teardown_generation_inner(Some(generation));
+                bail!("virtual-desktop: aborted during startup apps due to daemon shutdown");
+            }
             match env.command(app).spawn() {
-                Ok(c) => children.push(c),
+                Ok(mut c) => {
+                    #[cfg(target_os = "linux")]
+                    let registered = {
+                        let mut guard = VD_TREE.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = guard.as_mut()
+                            && t.vd_gen == generation
+                            && !t.stopping
+                        {
+                            t.roots.push(RootProc::from_pid(c.id() as i32));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let registered = true;
+                    if !registered {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        bail!("virtual-desktop: torn down while spawning startup app");
+                    }
+                    children.push(c);
+                }
                 Err(e) => warn!(%app, %e, "virtual-desktop: startup app failed to launch"),
             }
         }
     }
-    info!(display = dpy.as_str(), wm = %cfg.wm, session = ?cfg.session, apps = cfg.startup.len(), ?pgid, "virtual-desktop ready");
-    // Record the tree so `teardown` can reach it without the handle, on the
-    // graceful exit paths that run as free functions. One desktop per daemon,
-    // so a plain overwrite is right.
-    #[cfg(target_os = "linux")]
-    {
-        let mut roots: Vec<i32> = children.iter().map(|c| c.id() as i32).collect();
-        roots.extend(session_pid);
-        *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TreeHandle { pgid, roots });
-    }
-    Ok(VirtualDesktop {
-        display: dpy,
-        children,
-    })
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    crate::input::layout_x11::notify_vd_started();
+    info!(
+        generation = generation,
+        display = dpy.as_str(),
+        wm = %cfg.wm,
+        session = ?cfg.session,
+        apps = cfg.startup.len(),
+        ?pgid,
+        "virtual-desktop ready"
+    );
+    Ok((
+        VirtualDesktop {
+            display: dpy,
+            generation: generation,
+            teardown_on_drop: true,
+            children,
+        },
+        target,
+    ))
 }
 
-/// Spawn the desktop's X server on a free display and wait for its socket.
+/// Spawn the desktop's X server on a free display in `:100..=:199`, verify an
+/// authenticated X11 round-trip, and return `(child, server, display, auth, xorg_dir)`.
 /// FR-108 P2: Xorg with the dummy driver where it is installed, so display
 /// match can switch its mode; Xvfb otherwise, and also when Xorg does not come
 /// up, so a failing Xorg costs only the switch, never the desktop. The server
@@ -1919,34 +2785,62 @@ fn spawn_x_server(
     h: u32,
     cookie_auth: bool,
     bundle: Option<&Bundle>,
-) -> Result<(Child, Server, String, Option<std::path::PathBuf>)> {
+    generation: u64,
+    private_dir: Option<&Path>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(
+    Child,
+    Server,
+    String,
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+)> {
     let auth_for = |dpy: &str| -> Result<Option<std::path::PathBuf>> {
         if !cookie_auth {
             return Ok(None);
         }
         #[cfg(unix)]
-        return write_xauthority(dpy).map(Some);
+        {
+            let dir = private_dir
+                .context("virtual-desktop: missing private directory for Xauthority")?;
+            return write_xauthority_in(dir, dpy).map(Some);
+        }
         #[cfg(not(unix))]
         bail!("virtual-desktop: cookie auth is Unix-only");
     };
     if let Some(xorg) = xorg_dummy() {
         let dpy = pick_display(X11_UNIX_DIR);
         let auth = auth_for(&dpy)?;
-        match spawn_xorg(&xorg, &dpy, w, h, auth.as_deref()) {
+        let xdir = xorg_dir_for_gen(&dpy, generation);
+        match spawn_xorg(&xorg, &dpy, &xdir, w, h, auth.as_deref()) {
             Ok(mut child) => {
-                match wait_display_ready(&dpy, Some(&mut child), Duration::from_secs(15)) {
-                    Ok(()) => return Ok((child, Server::XorgDummy, dpy, auth)),
+                match wait_display_authenticated_cancelable(
+                    &dpy,
+                    auth.as_deref(),
+                    Some(&mut child),
+                    Duration::from_secs(15),
+                    is_cancelled,
+                ) {
+                    Ok(()) => return Ok((child, Server::XorgDummy, dpy, auth, Some(xdir))),
                     Err(e) => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        warn!(%e, log = %xorg_dir(&dpy).join("Xorg.log").display(), "virtual-desktop: Xorg with the dummy driver did not come up — using Xvfb, so display match answers unsupported");
+                        let _ = std::fs::remove_dir_all(&xdir);
+                        if is_cancelled() {
+                            return Err(e);
+                        }
+                        warn!(%e, log = %xdir.join("Xorg.log").display(), "virtual-desktop: Xorg with the dummy driver did not come up — using Xvfb, so display match answers unsupported");
                     }
                 }
             }
             Err(e) => {
-                warn!(%e, "virtual-desktop: could not start Xorg with the dummy driver — using Xvfb, so display match answers unsupported")
+                warn!(%e, "virtual-desktop: could not start Xorg with the dummy driver — using Xvfb, so display match answers unsupported");
+                let _ = std::fs::remove_dir_all(&xdir);
             }
         }
+    }
+    if is_cancelled() {
+        bail!("virtual-desktop: aborted before Xvfb spawn due to daemon shutdown");
     }
     // Picked afresh: a failed Xorg may have left its lock behind on the first.
     let dpy = pick_display(X11_UNIX_DIR);
@@ -1973,13 +2867,19 @@ fn spawn_x_server(
         .stderr(Stdio::null());
     lead_new_group(&mut cmd);
     let mut child = cmd.spawn().context("spawn Xvfb")?;
-    if let Err(e) = wait_display_ready(&dpy, Some(&mut child), Duration::from_secs(15)) {
+    if let Err(e) = wait_display_authenticated_cancelable(
+        &dpy,
+        auth.as_deref(),
+        Some(&mut child),
+        Duration::from_secs(15),
+        is_cancelled,
+    ) {
         // No `VirtualDesktop` yet, so Drop won't fire: kill what we spawned.
         let _ = child.kill();
         let _ = child.wait();
         return Err(e);
     }
-    Ok((child, Server::Xvfb, dpy, auth))
+    Ok((child, Server::Xvfb, dpy, auth, None))
 }
 
 /// FR-120 P3 — `name` as given when the host has it (or it is a path), else
@@ -2079,14 +2979,20 @@ Menu "desktop"
 
 /// FR-108 P2 — start Xorg with the dummy driver on `dpy`, its config and log
 /// in a directory of its own.
-fn spawn_xorg(xorg: &Path, dpy: &str, w: u32, h: u32, auth: Option<&Path>) -> Result<Child> {
-    let dir = xorg_dir(dpy);
-    let _ = std::fs::remove_dir_all(&dir);
+fn spawn_xorg(
+    xorg: &Path,
+    dpy: &str,
+    dir: &Path,
+    w: u32,
+    h: u32,
+    auth: Option<&Path>,
+) -> Result<Child> {
+    let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir.join("conf.d")).context("creating the Xorg directory")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     let conf = dir.join("xorg.conf");
     std::fs::write(&conf, xorg_conf(w, h)).context("writing xorg.conf")?;
@@ -2215,9 +3121,10 @@ fn binary_on_path(bin: &str) -> Option<std::path::PathBuf> {
     })
 }
 
-/// Pick a free `:N` (`:99..=:120`). Falls back to `:99`.
+/// Pick a free `:N` in `:100..=:199` (never colliding with `xrdp` `:10` or
+/// `:99`). Falls back to `:100`.
 fn pick_display(x11_dir: &str) -> String {
-    pick_display_in(x11_dir, 99..=120).unwrap_or_else(|| ":99".to_string())
+    pick_display_in(x11_dir, 100..=199).unwrap_or_else(|| ":100".to_string())
 }
 
 /// The first `:N` in `range` with no X socket (`<x11_dir>/X<N>`), no lock
@@ -2316,15 +3223,28 @@ fn parse_resolution(s: &str) -> (u32, u32) {
 /// Poll for the X server's socket to appear, then a short settle. `server` is
 /// the X server we spawned: once it has exited, a socket that answers is
 /// someone else's (another WSL distro's, say), never ours to wait for.
+#[cfg_attr(not(test), allow(dead_code))]
 fn wait_display_ready(
+    display: &str,
+    server: Option<&mut Child>,
+    timeout: Duration,
+) -> Result<()> {
+    wait_display_ready_cancelable(display, server, timeout, &|| false)
+}
+
+fn wait_display_ready_cancelable(
     display: &str,
     mut server: Option<&mut Child>,
     timeout: Duration,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let n = display.trim_start_matches(':');
     let sock = Path::new(X11_UNIX_DIR).join(format!("X{n}"));
     let start = Instant::now();
     while start.elapsed() < timeout {
+        if is_cancelled() {
+            bail!("virtual-desktop: X server readiness aborted due to daemon shutdown");
+        }
         if let Some(Ok(Some(status))) = server.as_deref_mut().map(Child::try_wait) {
             bail!(
                 "virtual-desktop: the X server for display {display} exited before it came up ({status})"
@@ -2334,9 +3254,1164 @@ fn wait_display_ready(
             std::thread::sleep(Duration::from_millis(300));
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(100));
     }
     bail!("virtual-desktop: X server display {display} did not become ready within {timeout:?}")
+}
+
+/// Poll for the X server's socket to appear AND verify an authenticated X11
+/// protocol round-trip using `(display, auth)` (never reading process env).
+fn wait_display_authenticated_cancelable(
+    display: &str,
+    auth: Option<&Path>,
+    mut server: Option<&mut Child>,
+    timeout: Duration,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let start = Instant::now();
+    wait_display_ready_cancelable(display, server.as_deref_mut(), timeout, is_cancelled)?;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            feature = "scrap-capture",
+            feature = "enigo-input",
+            feature = "clipboard",
+            feature = "viewer-indicator-x11"
+        )
+    ))]
+    {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        loop {
+            if is_cancelled() {
+                bail!("virtual-desktop: X server auth wait aborted due to daemon shutdown");
+            }
+            if let Some(Ok(Some(status))) = server.as_deref_mut().map(Child::try_wait) {
+                bail!(
+                    "virtual-desktop: the X server for display {display} exited during auth check ({status})"
+                );
+            }
+            if let Some((conn, _screen)) = connect_x11_target(display, auth)
+                && conn.get_input_focus().ok().and_then(|c| c.reply().ok()).is_some()
+            {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                bail!(
+                    "virtual-desktop: X server on {display} failed authenticated X11 round-trip within {timeout:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(
+            feature = "scrap-capture",
+            feature = "enigo-input",
+            feature = "clipboard",
+            feature = "viewer-indicator-x11"
+        )
+    )))]
+    {
+        let _ = (auth, start, is_cancelled);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6-state serialized on-demand + warm-idle lifecycle
+// ---------------------------------------------------------------------------
+
+/// Observable snapshot of the virtual desktop's 6-state lifecycle machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleStateKind {
+    Disarmed,
+    Stopped,
+    Starting(u64),
+    Active { generation: u64, leases: usize },
+    WarmIdle { generation: u64 },
+    Stopping(u64),
+}
+
+type StartOutcome = std::result::Result<VdTarget, String>;
+type StartFn = Arc<dyn Fn(&Config, u64) -> Result<VdTarget> + Send + Sync>;
+type TeardownFn = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[derive(Clone)]
+enum ConfigSource {
+    Explicit(Config),
+    Auto { resolution: String },
+}
+
+impl ConfigSource {
+    fn resolution(&self) -> &str {
+        match self {
+            Self::Explicit(c) => &c.resolution,
+            Self::Auto { resolution } => resolution,
+        }
+    }
+
+    fn resolve(&self) -> Config {
+        match self {
+            Self::Explicit(c) => c.clone(),
+            Self::Auto { .. } => {
+                let bundle = Bundle::find();
+                auto_config(bundle.as_ref())
+            }
+        }
+    }
+}
+
+enum LifecycleState {
+    Disarmed,
+    Stopped,
+    Starting {
+        generation: u64,
+        waiters: usize,
+        done_rx: tokio::sync::watch::Receiver<Option<StartOutcome>>,
+    },
+    Active {
+        generation: u64,
+        target: VdTarget,
+        leases: usize,
+        pending_claims: usize,
+        pinned: bool,
+    },
+    WarmIdle {
+        generation: u64,
+        target: VdTarget,
+        cancel_timer: tokio_util::sync::CancellationToken,
+        timer_token: u64,
+    },
+    Stopping {
+        generation: u64,
+        done_rx: tokio::sync::watch::Receiver<bool>,
+    },
+}
+
+/// Maximum time `teardown_now(None)` waits for an in-flight blocking startup
+/// to settle before final cleanup (P1-2-02).
+const SHUTDOWN_INFLIGHT_START_WAIT: Duration = Duration::from_secs(2);
+
+struct LifecycleInner {
+    mode: VirtualDesktopMode,
+    config: Option<ConfigSource>,
+    idle_grace: Duration,
+    rt_handle: Option<tokio::runtime::Handle>,
+    /// Terminal daemon shutdown latch set by `teardown_now(None)` (P1-2-02).
+    shutting_down: bool,
+    /// Number of currently executing blocking `start_fn` calls (0 or 1).
+    in_flight_starts: usize,
+    /// Monotonic token identifying each warm-idle grace timer (P2-2-02).
+    next_idle_timer_token: u64,
+    state: LifecycleState,
+}
+
+impl LifecycleInner {
+    fn disarmed() -> Self {
+        Self {
+            mode: VirtualDesktopMode::Off,
+            config: None,
+            idle_grace: Duration::from_secs(DEFAULT_IDLE_GRACE_SECS),
+            rt_handle: None,
+            shutting_down: false,
+            in_flight_starts: 0,
+            next_idle_timer_token: 0,
+            state: LifecycleState::Disarmed,
+        }
+    }
+
+    fn alloc_idle_timer_token(&mut self) -> u64 {
+        self.next_idle_timer_token = self.next_idle_timer_token.wrapping_add(1);
+        self.next_idle_timer_token
+    }
+
+    fn state_kind(&self) -> LifecycleStateKind {
+        match &self.state {
+            LifecycleState::Disarmed => LifecycleStateKind::Disarmed,
+            LifecycleState::Stopped => LifecycleStateKind::Stopped,
+            LifecycleState::Starting { generation, .. } => LifecycleStateKind::Starting(*generation),
+            LifecycleState::Active { generation, leases, .. } => LifecycleStateKind::Active {
+                generation: *generation,
+                leases: *leases,
+            },
+            LifecycleState::WarmIdle { generation, .. } => LifecycleStateKind::WarmIdle { generation: *generation },
+            LifecycleState::Stopping { generation, .. } => LifecycleStateKind::Stopping(*generation),
+        }
+    }
+}
+
+/// Serialized 6-state lifecycle coordinator (`Disarmed | Stopped | Starting |
+/// Active | WarmIdle | Stopping`), with injectable start/teardown seams for
+/// deterministic concurrency and race unit tests.
+struct LifecycleMachine {
+    inner: Mutex<LifecycleInner>,
+    /// Lock-free mirror of `LifecycleInner::shutting_down` so blocking X11
+    /// startup loops can poll cancellation without taking `inner`.
+    shutting_down_flag: std::sync::atomic::AtomicBool,
+    /// Signalled whenever `in_flight_starts` drops to `0`.
+    start_settled: Condvar,
+    start_fn: StartFn,
+    teardown_fn: TeardownFn,
+}
+
+static LIFECYCLE: LazyLock<Arc<LifecycleMachine>> = LazyLock::new(|| {
+    LifecycleMachine::new(
+        Arc::new(|cfg, generation| {
+            let (mut vd, target) =
+                start_for_generation(cfg, generation, &|| LIFECYCLE.is_shutting_down())?;
+            // Process-tree ownership is transferred to `VD_TREE` /
+            // `LifecycleMachine`; suppress only the drop teardown so Rust
+            // frees `vd.display` and `vd.children` without leaking (P2-2-01).
+            vd.disarm_drop();
+            Ok(target)
+        }),
+        Arc::new(|generation| teardown_generation_inner(Some(generation))),
+    )
+});
+
+impl LifecycleMachine {
+    fn new(start_fn: StartFn, teardown_fn: TeardownFn) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(LifecycleInner::disarmed()),
+            shutting_down_flag: std::sync::atomic::AtomicBool::new(false),
+            start_settled: Condvar::new(),
+            start_fn,
+            teardown_fn,
+        })
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down_flag
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn armed(&self) -> bool {
+        !matches!(
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).state,
+            LifecycleState::Disarmed
+        )
+    }
+
+    fn state_kind(&self) -> LifecycleStateKind {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state_kind()
+    }
+
+    fn configured_resolution_str(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .as_ref()
+            .map(|c| c.resolution().to_string())
+    }
+
+    fn arm_stopped(&self, mode: VirtualDesktopMode, config: ConfigSource, idle_grace: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutting_down = false;
+        self.shutting_down_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        guard.mode = mode;
+        guard.config = Some(config);
+        guard.idle_grace = idle_grace;
+        guard.rt_handle = tokio::runtime::Handle::try_current().ok();
+        guard.state = LifecycleState::Stopped;
+    }
+
+    fn mark_always_on_active(
+        &self,
+        config: ConfigSource,
+        idle_grace: Duration,
+        target: VdTarget,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutting_down = false;
+        self.shutting_down_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        guard.mode = VirtualDesktopMode::AlwaysOn;
+        guard.config = Some(config);
+        guard.idle_grace = idle_grace;
+        guard.rt_handle = tokio::runtime::Handle::try_current().ok();
+        guard.state = LifecycleState::Active {
+            generation: target.generation,
+            target,
+            leases: 0,
+            pending_claims: 0,
+            pinned: true,
+        };
+    }
+
+    fn disarm(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let LifecycleState::WarmIdle { cancel_timer, .. } = &guard.state {
+            cancel_timer.cancel();
+        }
+        guard.mode = VirtualDesktopMode::Off;
+        guard.config = None;
+        guard.state = LifecycleState::Disarmed;
+    }
+
+    async fn acquire_lease(self: &Arc<Self>) -> Result<Option<VdLease>> {
+        enum Step {
+            Return(Option<VdLease>),
+            WaitStart {
+                generation: u64,
+                rx: tokio::sync::watch::Receiver<Option<StartOutcome>>,
+                spawn_starter: Option<(
+                    ConfigSource,
+                    u64,
+                    tokio::sync::watch::Sender<Option<StartOutcome>>,
+                )>,
+            },
+            WaitStop(tokio::sync::watch::Receiver<bool>),
+        }
+
+        loop {
+            let step = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    bail!("virtual-desktop: daemon is shutting down");
+                }
+                if guard.rt_handle.is_none() {
+                    guard.rt_handle = tokio::runtime::Handle::try_current().ok();
+                }
+                match &mut guard.state {
+                    LifecycleState::Disarmed => Step::Return(None),
+                    LifecycleState::Active {
+                        generation,
+                        target,
+                        leases,
+                        ..
+                    } => {
+                        *leases += 1;
+                        Step::Return(Some(VdLease::new(
+                            Arc::clone(self),
+                            *generation,
+                            target.clone(),
+                        )))
+                    }
+                    LifecycleState::WarmIdle { .. } => {
+                        let prev = std::mem::replace(&mut guard.state, LifecycleState::Stopped);
+                        if let LifecycleState::WarmIdle {
+                            generation,
+                            target,
+                            cancel_timer,
+                            ..
+                        } = prev
+                        {
+                            cancel_timer.cancel();
+                            let pinned = guard.mode == VirtualDesktopMode::AlwaysOn;
+                            let lease = VdLease::new(Arc::clone(self), generation, target.clone());
+                            guard.state = LifecycleState::Active {
+                                generation,
+                                target,
+                                leases: 1,
+                                pending_claims: 0,
+                                pinned,
+                            };
+                            info!(
+                                generation = generation,
+                                "virtual-desktop: warm-idle grace cancelled — resumed Active"
+                            );
+                            Step::Return(Some(lease))
+                        } else {
+                            unreachable!()
+                        }
+                    }
+                    LifecycleState::Starting {
+                        generation,
+                        waiters,
+                        done_rx,
+                    } => {
+                        *waiters += 1;
+                        Step::WaitStart {
+                            generation: *generation,
+                            rx: done_rx.clone(),
+                            spawn_starter: None,
+                        }
+                    }
+                    LifecycleState::Stopping { done_rx, .. } => Step::WaitStop(done_rx.clone()),
+                    LifecycleState::Stopped => {
+                        let Some(cfg_src) = guard.config.clone() else {
+                            return Ok(None);
+                        };
+                        let generation = allocate_generation();
+                        let (done_tx, done_rx) = tokio::sync::watch::channel(None);
+                        guard.state = LifecycleState::Starting {
+                            generation,
+                            waiters: 1,
+                            done_rx: done_rx.clone(),
+                        };
+                        Step::WaitStart {
+                            generation,
+                            rx: done_rx,
+                            spawn_starter: Some((cfg_src, generation, done_tx)),
+                        }
+                    }
+                }
+            };
+
+            match step {
+                Step::Return(lease) => return Ok(lease),
+                Step::WaitStop(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                    continue;
+                }
+                Step::WaitStart {
+                    generation,
+                    mut rx,
+                    spawn_starter,
+                } => {
+                    let mut waiter_guard = StartWaiterGuard {
+                        machine: Arc::clone(self),
+                        generation,
+                        active: true,
+                    };
+                    if let Some((cfg_src, start_gen, done_tx)) = spawn_starter {
+                        let machine = Arc::clone(self);
+                        tokio::spawn(async move {
+                            machine.drive_startup(cfg_src, start_gen, done_tx).await;
+                        });
+                    }
+                    let outcome = rx
+                        .wait_for(|v| v.is_some())
+                        .await
+                        .ok()
+                        .and_then(|v| v.clone());
+                    match outcome {
+                        Some(Ok(_target)) => {
+                            let maybe_lease = {
+                                let mut guard =
+                                    self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                waiter_guard.active = false;
+                                if guard.shutting_down {
+                                    bail!("virtual-desktop: daemon is shutting down");
+                                }
+                                match &mut guard.state {
+                                    LifecycleState::Active {
+                                        generation: g,
+                                        target,
+                                        leases,
+                                        pending_claims,
+                                        ..
+                                    } if *g == generation => {
+                                        *pending_claims = pending_claims.saturating_sub(1);
+                                        *leases += 1;
+                                        Some(VdLease::new(
+                                            Arc::clone(self),
+                                            generation,
+                                            target.clone(),
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(lease) = maybe_lease {
+                                return Ok(Some(lease));
+                            }
+                            continue;
+                        }
+                        Some(Err(msg)) => {
+                            waiter_guard.active = false;
+                            bail!("{msg}");
+                        }
+                        None => {
+                            waiter_guard.active = false;
+                            bail!("virtual-desktop: startup task ended without reporting status");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn drive_startup(
+        self: Arc<Self>,
+        cfg_src: ConfigSource,
+        generation: u64,
+        done_tx: tokio::sync::watch::Sender<Option<StartOutcome>>,
+    ) {
+        if self.is_shutting_down() {
+            let _ = done_tx.send(Some(Err(
+                "virtual-desktop: torn down during startup".into(),
+            )));
+            return;
+        }
+        enum StartupCommit {
+            Committed {
+                target: VdTarget,
+                spawn_idle: Option<(
+                    u64,
+                    u64,
+                    Duration,
+                    tokio_util::sync::CancellationToken,
+                    Option<tokio::runtime::Handle>,
+                )>,
+            },
+            TornDownMidStart,
+            Failed(String),
+        }
+
+        struct InFlightStartGuard {
+            machine: Arc<LifecycleMachine>,
+        }
+        impl Drop for InFlightStartGuard {
+            fn drop(&mut self) {
+                let mut guard = self.machine.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_flight_starts = guard.in_flight_starts.saturating_sub(1);
+                if guard.in_flight_starts == 0 {
+                    self.machine.start_settled.notify_all();
+                }
+            }
+        }
+
+        let machine = Arc::clone(&self);
+        let committed = tokio::task::spawn_blocking(move || {
+            // Fence against shutdown BEFORE spawning any desktop child, and
+            // track `in_flight_starts` while `start_fn` + commit/teardown run
+            // on the blocking thread so runtime drop can never cancel cleanup
+            // and orphan children (P1-2-02).
+            {
+                let mut guard = machine.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down
+                    || !matches!(
+                        guard.state,
+                        LifecycleState::Starting { generation: g, .. } if g == generation
+                    )
+                {
+                    return StartupCommit::TornDownMidStart;
+                }
+                guard.in_flight_starts += 1;
+            }
+            let _in_flight = InFlightStartGuard {
+                machine: Arc::clone(&machine),
+            };
+
+            let cfg = cfg_src.resolve();
+            match (machine.start_fn)(&cfg, generation) {
+                Ok(target) => {
+                    let mut torn_down_mid_start = false;
+                    let mut spawn_idle = None;
+                    {
+                        let mut guard = machine.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.shutting_down {
+                            torn_down_mid_start = true;
+                        } else {
+                            match &guard.state {
+                                LifecycleState::Starting {
+                                    generation: g,
+                                    waiters,
+                                    ..
+                                } if *g == generation => {
+                                    let waiters = *waiters;
+                                    let pinned = guard.mode == VirtualDesktopMode::AlwaysOn;
+                                    if pinned || waiters > 0 {
+                                        guard.state = LifecycleState::Active {
+                                            generation,
+                                            target: target.clone(),
+                                            leases: 0,
+                                            pending_claims: waiters,
+                                            pinned,
+                                        };
+                                    } else {
+                                        let cancel_timer =
+                                            tokio_util::sync::CancellationToken::new();
+                                        let timer_token = guard.alloc_idle_timer_token();
+                                        let grace = guard.idle_grace;
+                                        let rt = guard.rt_handle.clone();
+                                        guard.state = LifecycleState::WarmIdle {
+                                            generation,
+                                            target: target.clone(),
+                                            cancel_timer: cancel_timer.clone(),
+                                            timer_token,
+                                        };
+                                        spawn_idle = Some((
+                                            generation,
+                                            timer_token,
+                                            grace,
+                                            cancel_timer,
+                                            rt,
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    torn_down_mid_start = true;
+                                }
+                            }
+                        }
+                    }
+                    if torn_down_mid_start {
+                        // Synchronously tear down on this blocking thread BEFORE
+                        // `_in_flight` drops so `teardown_now()` never exits
+                        // with orphaned children even if the async runtime drops.
+                        (machine.teardown_fn)(generation);
+                        StartupCommit::TornDownMidStart
+                    } else {
+                        StartupCommit::Committed { target, spawn_idle }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    {
+                        let mut guard = machine.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(
+                            guard.state,
+                            LifecycleState::Starting { generation: g, .. } if g == generation
+                        ) {
+                            guard.state = LifecycleState::Stopped;
+                        }
+                    }
+                    StartupCommit::Failed(msg)
+                }
+            }
+        })
+        .await;
+
+        match committed {
+            Ok(StartupCommit::Committed { target, spawn_idle }) => {
+                if let Some((g, timer_token, grace, cancel_timer, rt)) = spawn_idle {
+                    let rt = rt.or_else(|| tokio::runtime::Handle::try_current().ok());
+                    self.spawn_warm_idle_timer(g, timer_token, grace, cancel_timer, rt);
+                }
+                let _ = done_tx.send(Some(Ok(target)));
+            }
+            Ok(StartupCommit::TornDownMidStart) => {
+                let _ = done_tx.send(Some(Err(
+                    "virtual-desktop: torn down during startup".into(),
+                )));
+            }
+            Ok(StartupCommit::Failed(msg)) => {
+                let _ = done_tx.send(Some(Err(msg)));
+            }
+            Err(e) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    guard.state,
+                    LifecycleState::Starting { generation: g, .. } if g == generation
+                ) {
+                    guard.state = LifecycleState::Stopped;
+                }
+                drop(guard);
+                let _ = done_tx.send(Some(Err(format!(
+                    "virtual-desktop startup task failed: {e}"
+                ))));
+            }
+        }
+    }
+
+    fn cancel_waiter(self: &Arc<Self>, generation: u64) {
+        let spawn_idle = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down {
+                return;
+            }
+            match &mut guard.state {
+                LifecycleState::Starting {
+                    generation: g, waiters, ..
+                } if *g == generation => {
+                    *waiters = waiters.saturating_sub(1);
+                    None
+                }
+                LifecycleState::Active {
+                    generation: g,
+                    leases,
+                    pending_claims,
+                    pinned,
+                    ..
+                } if *g == generation => {
+                    *pending_claims = pending_claims.saturating_sub(1);
+                    if !*pinned && *leases == 0 && *pending_claims == 0 {
+                        let prev = std::mem::replace(&mut guard.state, LifecycleState::Stopped);
+                        if let LifecycleState::Active { generation, target, .. } = prev {
+                            let cancel_timer = tokio_util::sync::CancellationToken::new();
+                            let timer_token = guard.alloc_idle_timer_token();
+                            let grace = guard.idle_grace;
+                            let rt = guard
+                                .rt_handle
+                                .clone()
+                                .or_else(|| tokio::runtime::Handle::try_current().ok());
+                            guard.state = LifecycleState::WarmIdle {
+                                generation,
+                                target,
+                                cancel_timer: cancel_timer.clone(),
+                                timer_token,
+                            };
+                            Some((generation, timer_token, grace, cancel_timer, rt))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((g, timer_token, grace, cancel_timer, rt)) = spawn_idle {
+            self.spawn_warm_idle_timer(g, timer_token, grace, cancel_timer, rt);
+        }
+    }
+
+    fn release_lease(self: &Arc<Self>, generation: u64) {
+        let spawn_idle = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down {
+                return;
+            }
+            match &mut guard.state {
+                LifecycleState::Active {
+                    generation: g,
+                    leases,
+                    pending_claims,
+                    pinned,
+                    ..
+                } if *g == generation => {
+                    *leases = leases.saturating_sub(1);
+                    if !*pinned && *leases == 0 && *pending_claims == 0 {
+                        let prev = std::mem::replace(&mut guard.state, LifecycleState::Stopped);
+                        if let LifecycleState::Active { generation, target, .. } = prev {
+                            let cancel_timer = tokio_util::sync::CancellationToken::new();
+                            let timer_token = guard.alloc_idle_timer_token();
+                            let grace = guard.idle_grace;
+                            let rt = guard
+                                .rt_handle
+                                .clone()
+                                .or_else(|| tokio::runtime::Handle::try_current().ok());
+                            guard.state = LifecycleState::WarmIdle {
+                                generation,
+                                target,
+                                cancel_timer: cancel_timer.clone(),
+                                timer_token,
+                            };
+                            info!(
+                                generation = generation,
+                                grace_secs = grace.as_secs(),
+                                "virtual-desktop: last lease dropped — entering WarmIdle"
+                            );
+                            Some((generation, timer_token, grace, cancel_timer, rt))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((g, timer_token, grace, cancel_timer, rt)) = spawn_idle {
+            self.spawn_warm_idle_timer(g, timer_token, grace, cancel_timer, rt);
+        }
+    }
+
+    fn spawn_warm_idle_timer(
+        self: &Arc<Self>,
+        generation: u64,
+        timer_token: u64,
+        grace: Duration,
+        cancel_timer: tokio_util::sync::CancellationToken,
+        rt: Option<tokio::runtime::Handle>,
+    ) {
+        let machine = Arc::clone(self);
+        let fut = async move {
+            tokio::select! {
+                biased;
+                _ = cancel_timer.cancelled() => return,
+                _ = tokio::time::sleep(grace) => {}
+            }
+            let stop_tx = {
+                let mut guard = machine.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    return;
+                }
+                match &guard.state {
+                    LifecycleState::WarmIdle {
+                        generation: g,
+                        cancel_timer: ct,
+                        timer_token: current_token,
+                        ..
+                    } if *g == generation
+                        && *current_token == timer_token
+                        && !cancel_timer.is_cancelled()
+                        && !ct.is_cancelled() =>
+                    {
+                        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                        guard.state = LifecycleState::Stopping { generation, done_rx };
+                        Some(done_tx)
+                    }
+                    _ => None,
+                }
+            };
+            let Some(stop_tx) = stop_tx else { return };
+            info!(
+                generation = generation,
+                "virtual-desktop: warm-idle grace elapsed — stopping virtual desktop"
+            );
+            let td = Arc::clone(&machine.teardown_fn);
+            let _ = tokio::task::spawn_blocking(move || (td)(generation)).await;
+            {
+                let mut guard = machine.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(guard.state, LifecycleState::Stopping { generation: g, .. } if g == generation) {
+                    guard.state = LifecycleState::Stopped;
+                }
+            }
+            let _ = stop_tx.send(true);
+        };
+        if let Some(handle) = rt {
+            handle.spawn(fut);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        }
+    }
+
+    /// Synchronous teardown for daemon exit or generation-fenced `VirtualDesktop::drop`.
+    fn teardown_now(&self, expected_gen: Option<u64>) {
+        let is_daemon_shutdown = expected_gen.is_none();
+        let (target_gen, was_disarmed) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if is_daemon_shutdown {
+                guard.shutting_down = true;
+                self.shutting_down_flag
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let (target_gen, was_disarmed) = match &guard.state {
+                LifecycleState::Active { generation, .. }
+                    if expected_gen.is_none_or(|g| g == *generation) =>
+                {
+                    let g = *generation;
+                    guard.state = LifecycleState::Stopped;
+                    (Some(g), false)
+                }
+                LifecycleState::WarmIdle {
+                    generation,
+                    cancel_timer,
+                    ..
+                } if expected_gen.is_none_or(|g| g == *generation) => {
+                    let g = *generation;
+                    cancel_timer.cancel();
+                    guard.state = LifecycleState::Stopped;
+                    (Some(g), false)
+                }
+                LifecycleState::Starting { generation, .. }
+                    if expected_gen.is_none_or(|g| g == *generation) =>
+                {
+                    guard.state = LifecycleState::Stopped;
+                    (None, false)
+                }
+                LifecycleState::Disarmed => (None, true),
+                _ => (None, false),
+            };
+            // Wait boundedly for any in-flight blocking startup to notice
+            // `shutting_down` and clean up its children before we return (P1-2-02).
+            if is_daemon_shutdown && guard.in_flight_starts > 0 {
+                let deadline = Instant::now() + SHUTDOWN_INFLIGHT_START_WAIT;
+                while guard.in_flight_starts > 0 {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, res) = self
+                        .start_settled
+                        .wait_timeout(guard, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            (target_gen, was_disarmed)
+        };
+        if was_disarmed {
+            // Direct `start()` without `init_at_boot()` (legacy path / tests):
+            // fall through to `teardown_generation_inner(expected_gen)`.
+            teardown_generation_inner(expected_gen);
+            return;
+        }
+        if let Some(g) = target_gen {
+            (self.teardown_fn)(g);
+        } else if is_daemon_shutdown {
+            teardown_generation_inner(None);
+        }
+    }
+}
+
+struct StartWaiterGuard {
+    machine: Arc<LifecycleMachine>,
+    generation: u64,
+    active: bool,
+}
+
+impl Drop for StartWaiterGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.machine.cancel_waiter(self.generation);
+        }
+    }
+}
+
+/// RAII lease keeping an on-demand Linux virtual desktop alive while a remote
+/// session or screen recording is active. Dropping the last lease transitions
+/// `Active -> WarmIdle(idle_grace)` (15 minutes by default).
+pub struct VdLease {
+    machine: Arc<LifecycleMachine>,
+    target: VdTarget,
+}
+
+impl VdLease {
+    fn new(machine: Arc<LifecycleMachine>, generation: u64, mut target: VdTarget) -> Self {
+        target.generation = generation;
+        Self { machine, target }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.target.generation
+    }
+
+    pub fn display(&self) -> &str {
+        &self.target.display
+    }
+
+    pub fn xauthority(&self) -> Option<&Path> {
+        self.target.xauthority.as_deref()
+    }
+
+    pub fn server(&self) -> Server {
+        self.target.server
+    }
+}
+
+impl Drop for VdLease {
+    fn drop(&mut self) {
+        self.machine.release_lease(self.target.generation);
+    }
+}
+
+/// Whether the daemon has armed a virtual desktop (either `OnDemand` or
+/// `AlwaysOn`, in any state other than `Disarmed`).
+pub fn armed() -> bool {
+    LIFECYCLE.armed()
+}
+
+/// Current observable 6-state lifecycle snapshot.
+pub fn lifecycle_state() -> LifecycleStateKind {
+    LIFECYCLE.state_kind()
+}
+
+/// Single-flight lease acquisition for remote desktop sessions and screen
+/// recordings.
+///
+/// - `Disarmed` / `Off` → returns `Ok(None)` immediately.
+/// - `AlwaysOn` → returns a pinned lease immediately (starting if needed).
+/// - `OnDemand`:
+///   - `Active` → increments lease count (0 ms).
+///   - `WarmIdle` → cancels the 15-minute grace timer, preserving open windows (0 ms).
+///   - `Stopped` → single-flight startup allocating a free display in `:100..=:199`
+///     and isolated `/tmp/meshharbor-vd-<uid>-<pid>-g<gen>/Xauthority`.
+///   - `Stopping` → awaits clean teardown before starting a fresh generation.
+pub async fn acquire_lease() -> Result<Option<VdLease>> {
+    LIFECYCLE.acquire_lease().await
+}
+
+/// Build an explicit configured `Config` from `MESHHARBORD_VIRTUAL_DESKTOP_*` env.
+fn explicit_config_from_env() -> Config {
+    let startup = tunnel_core::env::node_env("VIRTUAL_DESKTOP_STARTUP")
+        .map(|s| {
+            s.split(',')
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Config {
+        resolution: tunnel_core::env::node_env("VIRTUAL_DESKTOP_RESOLUTION")
+            .unwrap_or_else(|| "1920x1080".to_string()),
+        wm: tunnel_core::env::node_env("VIRTUAL_DESKTOP_WM")
+            .unwrap_or_else(|| "openbox".to_string()),
+        startup,
+        cookie_auth: false,
+        session: None,
+    }
+}
+
+/// Boot-time automatic TURNS/TCP relay preference for explicit virtual desktops
+/// on hosts without a public IPv4 address (P1-1-03). Computed once at boot in
+/// [`init_at_boot`] without mutating process environment variables; always
+/// overridden by an explicit `MESHHARBORD_ICE_RELAY_TCP` / `MESHHARBOR_ICE_RELAY_TCP`
+/// environment or config setting.
+static AUTO_ICE_RELAY_TCP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn parse_ice_relay_tcp_env(val: Option<&str>) -> Option<bool> {
+    val.map(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    })
+}
+
+fn resolve_ice_relay_tcp(env_override: Option<&str>, auto_vd_prefer_tcp: bool) -> bool {
+    parse_ice_relay_tcp_env(env_override).unwrap_or(auto_vd_prefer_tcp)
+}
+
+/// Whether media/file ICE sessions and encoder bitrate pacing should prefer
+/// TURNS/TCP relay (`MESHHARBORD_ICE_RELAY_TCP` override, else the boot-time
+/// automatic preference for explicit virtual desktops on non-public-IPv4 hosts).
+pub fn prefer_ice_relay_tcp() -> bool {
+    resolve_ice_relay_tcp(
+        tunnel_core::env::node_env("ICE_RELAY_TCP").as_deref(),
+        AUTO_ICE_RELAY_TCP.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+/// Boot-time initialization hook for `main.rs` (Linux):
+///
+/// Evaluates `host_facts()` and `auto_decision()` BEFORE any virtual desktop
+/// starts (preserving 100% `xrdp` coexistence and never mutating daemon
+/// `DISPLAY`/`XAUTHORITY` env):
+/// - `Off` / physical desktop → stays `Disarmed`, returns `Ok(None)`.
+/// - `OnDemand` (default on headless hosts) → arms `Disarmed -> Stopped` with
+///   zero Xvfb/Xfce processes or threads spawned at boot, returns `Ok(None)`.
+/// - `AlwaysOn` (`VIRTUAL_DESKTOP=1` or `VIRTUAL_DESKTOP_MODE=always-on`) →
+///   starts immediately, pins `Active`, returns `Ok(Some(VirtualDesktop))`.
+#[cfg(target_os = "linux")]
+pub fn init_at_boot() -> Result<Option<VirtualDesktop>> {
+    open_package_dir();
+    let facts = host_facts();
+    let auto_ok = auto_decision(&facts);
+    let auto_eligible = auto_ok.is_ok();
+    let mode = resolve_mode(
+        facts.explicit,
+        tunnel_core::env::node_env("VIRTUAL_DESKTOP_MODE").as_deref(),
+        auto_eligible,
+    );
+    let grace = idle_grace();
+    let explicit_vd_active = mode != VirtualDesktopMode::Off && facts.explicit == Some(true);
+    let host_public_ipv4 = if explicit_vd_active {
+        let hp = crate::subnet_detect::host_has_public_ipv4();
+        AUTO_ICE_RELAY_TCP.store(!hp, std::sync::atomic::Ordering::Release);
+        Some(hp)
+    } else {
+        AUTO_ICE_RELAY_TCP.store(false, std::sync::atomic::Ordering::Release);
+        None
+    };
+    match mode {
+        VirtualDesktopMode::Off => {
+            LIFECYCLE.disarm();
+            if let Err(why) = auto_ok {
+                info!(why, "virtual-desktop: disarmed at boot");
+            } else {
+                info!("virtual-desktop: disabled by mode=off");
+            }
+            Ok(None)
+        }
+        VirtualDesktopMode::OnDemand => {
+            let cfg_src = if facts.explicit == Some(true) {
+                ConfigSource::Explicit(explicit_config_from_env())
+            } else {
+                let resolution = tunnel_core::env::node_env("VIRTUAL_DESKTOP_RESOLUTION")
+                    .unwrap_or_else(|| "1920x1080".to_string());
+                ConfigSource::Auto { resolution }
+            };
+            LIFECYCLE.arm_stopped(VirtualDesktopMode::OnDemand, cfg_src, grace);
+            info!(
+                idle_grace_secs = grace.as_secs(),
+                relay_over_tcp = prefer_ice_relay_tcp(),
+                ?host_public_ipv4,
+                "virtual-desktop: armed on-demand (zero processes until first session)"
+            );
+            Ok(None)
+        }
+        VirtualDesktopMode::AlwaysOn => {
+            let (cfg_src, cfg, is_auto) = if facts.explicit == Some(true) {
+                let c = explicit_config_from_env();
+                (ConfigSource::Explicit(c.clone()), c, false)
+            } else {
+                let resolution = tunnel_core::env::node_env("VIRTUAL_DESKTOP_RESOLUTION")
+                    .unwrap_or_else(|| "1920x1080".to_string());
+                let bundle = Bundle::find();
+                let c = auto_config(bundle.as_ref());
+                (ConfigSource::Auto { resolution }, c, true)
+            };
+            let generation = allocate_generation();
+            let (vd, target) =
+                match start_for_generation(&cfg, generation, &|| LIFECYCLE.is_shutting_down()) {
+                    Ok(v) => v,
+                    Err(e) if is_auto => {
+                        info!(
+                            error = %format!("{e:#}"),
+                            "virtual-desktop: always-on automatic desktop could not start — staying disarmed"
+                        );
+                        LIFECYCLE.disarm();
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.context("starting virtual desktop")),
+                };
+            if is_auto {
+                mark_auto_started();
+            }
+            LIFECYCLE.mark_always_on_active(cfg_src, grace, target);
+            info!(
+                display = vd.display(),
+                relay_over_tcp = prefer_ice_relay_tcp(),
+                ?host_public_ipv4,
+                "virtual-desktop active — capturing it"
+            );
+            Ok(Some(vd))
+        }
+    }
+}
+
+/// Non-Linux stub for [`init_at_boot`].
+#[cfg(not(target_os = "linux"))]
+pub fn init_at_boot() -> Result<Option<VirtualDesktop>> {
+    AUTO_ICE_RELAY_TCP.store(false, std::sync::atomic::Ordering::Release);
+    Ok(None)
+}
+
+/// Alias for [`init_at_boot`] for callers expecting `arm_from_boot()`.
+pub fn arm_from_boot() -> Result<Option<VirtualDesktop>> {
+    init_at_boot()
+}
+
+/// Start eagerly in `AlwaysOn` mode, arm lazily (`Ok(None)`, zero processes)
+/// in `OnDemand` mode, or no-op in `Off` mode with an explicit [`Config`].
+pub fn start_at_boot_or_arm(cfg: &Config) -> Result<Option<VirtualDesktop>> {
+    let mode = configured_mode();
+    let grace = idle_grace();
+    match mode {
+        VirtualDesktopMode::Off => {
+            LIFECYCLE.disarm();
+            Ok(None)
+        }
+        VirtualDesktopMode::OnDemand => {
+            LIFECYCLE.arm_stopped(
+                VirtualDesktopMode::OnDemand,
+                ConfigSource::Explicit(cfg.clone()),
+                grace,
+            );
+            info!(
+                idle_grace_secs = grace.as_secs(),
+                "virtual-desktop: armed on-demand with explicit config"
+            );
+            Ok(None)
+        }
+        VirtualDesktopMode::AlwaysOn => {
+            let generation = allocate_generation();
+            let (vd, target) =
+                start_for_generation(cfg, generation, &|| LIFECYCLE.is_shutting_down())?;
+            LIFECYCLE.mark_always_on_active(
+                ConfigSource::Explicit(cfg.clone()),
+                grace,
+                target,
+            );
+            Ok(Some(vd))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3093,7 +5168,15 @@ mod tests {
             // desktop teardown must never touch.
             pi(600, 100, 600),
         ];
-        let targets = select_targets(&snap, &[200], Some(200), 100);
+        let targets = select_targets(
+            &snap,
+            &[RootProc {
+                pid: 200,
+                starttime: Some(1),
+            }],
+            Some(200),
+            100,
+        );
         assert!(targets.contains(&200), "Xvfb");
         assert!(targets.contains(&300), "the WM/app");
         assert!(
@@ -3114,7 +5197,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn select_targets_keeps_roots_absent_from_the_snapshot() {
-        let targets = select_targets(&[], &[7, 8], None, 999);
+        let targets = select_targets(
+            &[],
+            &[
+                RootProc {
+                    pid: 7,
+                    starttime: Some(1),
+                },
+                RootProc {
+                    pid: 8,
+                    starttime: Some(1),
+                },
+            ],
+            None,
+            999,
+        );
         assert!(targets.contains(&7) && targets.contains(&8));
     }
 
@@ -3129,7 +5226,15 @@ mod tests {
             pi(200, 1, 200), // a root, ppid reparented to init
             pi(300, 200, 200),
         ];
-        let targets = select_targets(&snap, &[200], Some(200), 100);
+        let targets = select_targets(
+            &snap,
+            &[RootProc {
+                pid: 200,
+                starttime: Some(1),
+            }],
+            Some(200),
+            100,
+        );
         assert!(!targets.contains(&1), "never pid 1");
         assert!(!targets.contains(&0), "never pid 0");
         assert!(!targets.contains(&100), "never the daemon");
@@ -3230,7 +5335,13 @@ mod tests {
         }
         fn same_process_now(&mut self, info: &ProcInfo) -> bool {
             self.events.push(Ev::Identity(info.pid));
-            self.running.contains(&info.pid) && !self.recycled.contains(&info.pid)
+            self.running.contains(&info.pid)
+                && !self.recycled.contains(&info.pid)
+                && self
+                    .table
+                    .iter()
+                    .find(|p| p.pid == info.pid)
+                    .is_none_or(|p| p.starttime == info.starttime)
         }
         fn signal(&mut self, pid: i32, sig: i32) {
             self.events.push(Ev::Signal(pid, sig));
@@ -3272,7 +5383,15 @@ mod tests {
     #[test]
     fn kill_tree_signals_everything_before_it_reaps_anything() {
         let mut m = MockProcs::new(&desktop_tree(), &[400], &[]);
-        kill_tree_with(&mut m, &[200], Some(200), Duration::from_millis(30));
+        kill_tree_with(
+            &mut m,
+            &[RootProc {
+                pid: 200,
+                starttime: Some(1),
+            }],
+            Some(200),
+            Duration::from_millis(30),
+        );
         let ev = &m.events;
         let first_reap = ev
             .iter()
@@ -3320,7 +5439,15 @@ mod tests {
     #[test]
     fn kill_tree_never_signals_a_recycled_pid() {
         let mut m = MockProcs::new(&desktop_tree(), &[400], &[400]);
-        kill_tree_with(&mut m, &[200], Some(200), Duration::from_millis(30));
+        kill_tree_with(
+            &mut m,
+            &[RootProc {
+                pid: 200,
+                starttime: Some(1),
+            }],
+            Some(200),
+            Duration::from_millis(30),
+        );
         let ev = &m.events;
         assert!(
             ev.contains(&Ev::Identity(400)),
@@ -3424,7 +5551,7 @@ mod tests {
         );
 
         // The fix under test.
-        kill_tree(&[root_pid], pgid, Duration::from_secs(3));
+        kill_tree(&[RootProc::from_pid(root_pid)], pgid, Duration::from_secs(3));
 
         let (root_alive, child_alive, gc_alive) =
             (is_running(root_pid), is_running(child), is_running(gc));
@@ -3445,5 +5572,769 @@ mod tests {
             !gc_alive,
             "the SIGTERM-deaf, setsid'd grandchild must be SIGKILLed within the bound"
         );
+    }
+
+    // ---- P0.1 / P0.2 / P0.3 + 6-state lifecycle + xrdp coexistence ---------
+
+    /// P0.2 — a stale root PID whose original child was reaped and recycled
+    /// to an unrelated process (such as an `xrdp` session with a newer
+    /// `starttime`) MUST NEVER receive SIGTERM or SIGKILL.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_tree_never_signals_a_recycled_root_pid() {
+        let mut snap = desktop_tree().to_vec();
+        // Simulate recycled root PID 250 now owned by an unrelated xrdp process
+        // with a newer starttime (9999 vs recorded 42).
+        snap.push(ProcInfo {
+            pid: 250,
+            ppid: 1,
+            pgid: 250,
+            starttime: 9999,
+        });
+        let mut m = MockProcs::new(&snap, &[250], &[]);
+        kill_tree_with(
+            &mut m,
+            &[
+                RootProc {
+                    pid: 200,
+                    starttime: Some(1),
+                },
+                RootProc {
+                    pid: 250,
+                    starttime: Some(42),
+                },
+            ],
+            Some(200),
+            Duration::from_millis(30),
+        );
+        assert!(
+            !m.events.iter().any(|e| matches!(e, Ev::Signal(250, _))),
+            "recycled root pid 250 (xrdp) must never be signalled: {:?}",
+            m.events
+        );
+        assert!(
+            m.running.contains(&250),
+            "unrelated recycled process on pid 250 must survive"
+        );
+        assert!(
+            !m.running.contains(&200) && !m.running.contains(&300) && !m.running.contains(&400),
+            "our actual VD tree must be cleaned up: {:?}",
+            m.running
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    static VD_TREE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// P0.1 — supervisor validity checks BOTH `SESSION_GEN` and `VD_TREE`
+    /// `(vd_gen, !stopping)` so teardown cannot be resurrected after the 2 s
+    /// restart sleep or register a child into a newer generation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p0_1_supervisor_validity_rejects_stopping_and_newer_generation() {
+        let _guard = VD_TREE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vd_gen = allocate_generation();
+        let sgen = SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        {
+            *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TreeHandle {
+                vd_gen,
+                stopping: false,
+                pgid: None,
+                roots: Vec::new(),
+                private_dir: None,
+                xorg_dir: None,
+            });
+        }
+        assert!(supervisor_still_valid(vd_gen, sgen));
+        // Mark stopping (mid-teardown): supervisor must immediately stop.
+        if let Some(t) = VD_TREE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            t.stopping = true;
+        }
+        assert!(
+            !supervisor_still_valid(vd_gen, sgen),
+            "stopping state must block supervisor respawn"
+        );
+        assert!(
+            !register_root_if_valid(vd_gen, sgen, 12345),
+            "register_root_if_valid must refuse stopping tree"
+        );
+        // Simulate generation rollover: old supervisor must never register into gen+1.
+        let newer_gen = allocate_generation();
+        {
+            *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TreeHandle {
+                vd_gen: newer_gen,
+                stopping: false,
+                pgid: None,
+                roots: Vec::new(),
+                private_dir: None,
+                xorg_dir: None,
+            });
+        }
+        assert!(!supervisor_still_valid(vd_gen, sgen));
+        assert!(!register_root_if_valid(vd_gen, sgen, 12345));
+        assert!(
+            VD_TREE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .unwrap()
+                .roots
+                .is_empty(),
+            "newer generation roots must stay untouched"
+        );
+        *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// P0.3 — dropping an older `VirtualDesktop` handle whose generation no
+    /// longer matches the active generation is a no-op and never tears down a
+    /// newer generation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p0_3_stale_virtual_desktop_drop_never_tears_down_newer_generation() {
+        let _guard = VD_TREE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gen1 = allocate_generation();
+        let gen2 = allocate_generation();
+        {
+            *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TreeHandle {
+                vd_gen: gen2,
+                stopping: false,
+                pgid: None,
+                roots: Vec::new(),
+                private_dir: None,
+                xorg_dir: None,
+            });
+        }
+        let stale_handle = VirtualDesktop {
+            display: ":101".into(),
+            generation: gen1,
+            teardown_on_drop: true,
+            children: Vec::new(),
+        };
+        drop(stale_handle);
+        assert_eq!(
+            VD_TREE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|t| t.vd_gen),
+            Some(gen2),
+            "dropping gen1 handle must not disturb gen2"
+        );
+        *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Isolated bundled Xfce config: `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`
+    /// live inside VD's private dir, are listed in `MHVD_VARS` (so host apps
+    /// restore host XDG dirs via `mhvd-shim.so`), preseed writes solid-color
+    /// `xfce4-desktop.xml` + `Thunar --daemon`-free `xfce4-session.xml`, and
+    /// `~/.config/xfce4` is never touched.
+    #[cfg(unix)]
+    #[test]
+    fn bundled_xfce_is_isolated_and_trimmed() {
+        let base = std::env::temp_dir().join(format!("mh-vd-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let vd_root = base.join("bundle");
+        std::fs::create_dir_all(vd_root.join("bin")).unwrap();
+        let b = Bundle { root: vd_root };
+        let private_dir = base.join("private-g1");
+        let vars: std::collections::HashMap<String, String> = b
+            .desktop_vars_isolated(
+                |k| match k {
+                    "XDG_CONFIG_HOME" => Some("/home/alice/.config".into()),
+                    _ => None,
+                },
+                Some(&private_dir),
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(
+            vars["XDG_CONFIG_HOME"],
+            private_dir.join("xdg-config").to_string_lossy()
+        );
+        assert_eq!(
+            vars["XDG_CACHE_HOME"],
+            private_dir.join("xdg-cache").to_string_lossy()
+        );
+        assert_eq!(vars["MHVD_ORIG_XDG_CONFIG_HOME"], "/home/alice/.config");
+        let mhvd_vars: Vec<&str> = vars["MHVD_VARS"].split(':').collect();
+        assert!(mhvd_vars.contains(&"XDG_CONFIG_HOME"));
+        assert!(mhvd_vars.contains(&"XDG_CACHE_HOME"));
+
+        let xdg_cfg = private_dir.join("xdg-config");
+        preseed_xfce_at(&xdg_cfg, None, true);
+        let xml_dir = xdg_cfg.join("xfce4/xfconf/xfce-perchannel-xml");
+        let desk = std::fs::read_to_string(xml_dir.join("xfce4-desktop.xml")).unwrap();
+        assert!(desk.contains(r#"name="image-style" type="int" value="0""#));
+        assert!(desk.contains(r#"name="color-style" type="int" value="0""#));
+        assert!(desk.contains(r#"name="show-thumbnails" type="bool" value="false""#));
+        assert!(desk.contains(r#"name="show-trash" type="bool" value="false""#));
+        assert!(desk.contains(r#"name="show-filesystem" type="bool" value="false""#));
+        assert!(desk.contains(r#"name="show-removable" type="bool" value="false""#));
+
+        let sess = std::fs::read_to_string(xml_dir.join("xfce4-session.xml")).unwrap();
+        assert!(
+            !sess.to_ascii_lowercase().contains("thunar"),
+            "Thunar --daemon must not be eagerly started in bundled failsafe session"
+        );
+        for kept in ["xfwm4", "xfsettingsd", "xfce4-panel", "xfdesktop"] {
+            assert!(sess.contains(kept), "must preserve {kept}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `xauth_entry` round-trips cleanly through `parse_xauth_bytes` (used by
+    /// explicit `connect_x11_target` without mutating daemon `XAUTHORITY` env).
+    #[test]
+    fn xauth_roundtrip_without_env() {
+        let cookie = [0x42u8; 16];
+        let raw = xauth_entry("105", &cookie);
+        let parsed = parse_xauth_bytes(&raw, "105").expect("must parse matching display");
+        assert_eq!(parsed.0, b"MIT-MAGIC-COOKIE-1");
+        assert_eq!(parsed.1, cookie);
+        assert_eq!(parse_xauth_bytes(&raw, "106"), None);
+    }
+
+    /// Mode resolution matrix + `xrdp` coexistence:
+    /// - Headless host (including with seatless `xrdp` on `:10`) + unset envs -> `OnDemand`
+    /// - Physical desktop / local seat0 session / display manager -> `Off`
+    /// - `VIRTUAL_DESKTOP=1` -> `AlwaysOn` (backward compat)
+    /// - `VIRTUAL_DESKTOP=0` -> `Off` (always wins)
+    /// - `VIRTUAL_DESKTOP_MODE=always-on|on-demand|off` respected
+    #[test]
+    fn mode_resolution_and_xrdp_coexistence_matrix() {
+        // Headless host with ONLY a remote seatless xrdp session on :10 -> auto-eligible.
+        let xrdp_show =
+            "Type=x11\nActive=yes\nRemote=yes\nSeat=\nDisplay=:10\nService=xrdp-sesman\n";
+        let gs = graphical_session_of(xrdp_show).unwrap();
+        assert!(gs.remote_seatless);
+        assert_eq!(gs.display, Some(10));
+        let facts_with_xrdp = HostFacts {
+            explicit: None,
+            display_manager: false,
+            graphical_session: !gs.remote_seatless,
+            display_env: false,
+            live_x_server: false, // :10 ignored via remote_seatless filter
+        };
+        assert!(auto_decision(&facts_with_xrdp).is_ok());
+        assert_eq!(
+            resolve_mode(None, None, true),
+            VirtualDesktopMode::OnDemand,
+            "auto-eligible headless host (even with xrdp) defaults to OnDemand"
+        );
+        assert_eq!(
+            resolve_mode(None, None, false),
+            VirtualDesktopMode::Off,
+            "physical desktop stays Off/Disarmed"
+        );
+        assert_eq!(
+            resolve_mode(Some(true), None, false),
+            VirtualDesktopMode::AlwaysOn,
+            "VIRTUAL_DESKTOP=1 keeps AlwaysOn backward compat"
+        );
+        assert_eq!(
+            resolve_mode(Some(true), Some("on-demand"), false),
+            VirtualDesktopMode::OnDemand
+        );
+        assert_eq!(
+            resolve_mode(Some(false), Some("always-on"), true),
+            VirtualDesktopMode::Off,
+            "VIRTUAL_DESKTOP=0 kill switch always wins"
+        );
+        assert_eq!(
+            resolve_mode(None, Some("always-on"), true),
+            VirtualDesktopMode::AlwaysOn
+        );
+        assert_eq!(resolve_mode(None, Some("off"), true), VirtualDesktopMode::Off);
+        // Display allocation range `:100..=:199` never collides with xrdp `:10`.
+        let picked = pick_display_in("/nonexistent/vd/dir/matrix", 100..=199).unwrap();
+        let num: u32 = picked.trim_start_matches(':').parse().unwrap();
+        assert!((100..=199).contains(&num), "got {picked}");
+        assert_ne!(num, 10, "must never collide with xrdp :10");
+    }
+
+    fn test_vd_config() -> Config {
+        Config {
+            resolution: "1280x720".into(),
+            wm: "twm".into(),
+            startup: vec![],
+            cookie_auth: true,
+            session: None,
+        }
+    }
+
+    /// Full 6-state lifecycle transitions:
+    /// `Disarmed -> Stopped -> Starting(g1) -> Active(g1, 1) -> WarmIdle(g1)
+    ///  -> Active(g1, 1) [timer cancelled!] -> WarmIdle(g1) -> Stopping(g1) -> Stopped
+    ///  -> Starting(g2) -> Active(g2, 1)`.
+    #[tokio::test]
+    async fn six_state_lifecycle_transitions_and_warm_idle_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let stop_gate = Arc::new(tokio::sync::Notify::new());
+        let starts_c = starts.clone();
+        let stops_c = stops.clone();
+        let stop_gate_c = stop_gate.clone();
+
+        let machine = LifecycleMachine::new(
+            Arc::new(move |_cfg, generation| {
+                starts_c.fetch_add(1, Ordering::SeqCst);
+                Ok(VdTarget {
+                    generation: generation,
+                    display: format!(":{}", 100 + (generation % 50)),
+                    xauthority: None,
+                    server: Server::Xvfb,
+                })
+            }),
+            Arc::new(move |_gen| {
+                stops_c.fetch_add(1, Ordering::SeqCst);
+                stop_gate_c.notify_waiters();
+            }),
+        );
+
+        // 1. Disarmed -> acquire_lease returns Ok(None) immediately.
+        assert_eq!(machine.state_kind(), LifecycleStateKind::Disarmed);
+        assert!(machine.acquire_lease().await.unwrap().is_none());
+
+        // 2. Arm OnDemand -> Stopped (0 starts!).
+        machine.arm_stopped(
+            VirtualDesktopMode::OnDemand,
+            ConfigSource::Explicit(test_vd_config()),
+            Duration::from_millis(80),
+        );
+        assert_eq!(machine.state_kind(), LifecycleStateKind::Stopped);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+        // 3. First lease -> Starting -> Active { gen1, leases: 1 }.
+        let lease1 = machine.acquire_lease().await.unwrap().expect("lease1");
+        let gen1 = lease1.generation();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::Active {
+                generation: gen1,
+                leases: 1
+            }
+        );
+
+        // 4. Drop last lease -> WarmIdle { gen1 }.
+        drop(lease1);
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::WarmIdle { generation: gen1 }
+        );
+
+        // 5. Re-acquire BEFORE grace expires -> cancels timer, returns SAME gen1 (0 ms, no restart!).
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let lease2 = machine.acquire_lease().await.unwrap().expect("lease2");
+        assert_eq!(
+            lease2.generation(),
+            gen1,
+            "warm-idle resume must preserve generation and open windows"
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::Active {
+                generation: gen1,
+                leases: 1
+            }
+        );
+
+        // Confirm the cancelled first timer does NOT tear down active lease2.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::Active {
+                generation: gen1,
+                leases: 1
+            }
+        );
+
+        // 6. Drop lease2 and let grace expire -> WarmIdle -> Stopping -> Stopped.
+        drop(lease2);
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::WarmIdle { generation: gen1 }
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while machine.state_kind() != LifecycleStateKind::Stopped {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("should reach Stopped after warm-idle grace");
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+        // 7. Acquire again -> fresh generation gen2!
+        let lease3 = machine.acquire_lease().await.unwrap().expect("lease3");
+        assert_ne!(lease3.generation(), gen1);
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        drop(lease3);
+    }
+
+    /// Single-flight concurrent `acquire_lease()`: 10 concurrent tasks calling
+    /// `acquire_lease()` while `Stopped` trigger `start_fn` EXACTLY ONCE and
+    /// all receive leases on the same generation.
+    #[tokio::test]
+    async fn single_flight_concurrent_acquire_lease_starts_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let starts_c = starts.clone();
+
+        let machine = LifecycleMachine::new(
+            Arc::new(move |_cfg, generation| {
+                starts_c.fetch_add(1, Ordering::SeqCst);
+                // Hold startup briefly so all concurrent callers join Starting(gen).
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(VdTarget {
+                    generation: generation,
+                    display: ":111".into(),
+                    xauthority: None,
+                    server: Server::Xvfb,
+                })
+            }),
+            Arc::new(|_gen| {}),
+        );
+        machine.arm_stopped(
+            VirtualDesktopMode::OnDemand,
+            ConfigSource::Explicit(test_vd_config()),
+            Duration::from_secs(60),
+        );
+
+        let mut futs = Vec::new();
+        for _ in 0..10 {
+            let m = Arc::clone(&machine);
+            futs.push(tokio::spawn(async move { m.acquire_lease().await }));
+        }
+        let mut leases = Vec::new();
+        for f in futs {
+            leases.push(f.await.unwrap().unwrap().expect("lease"));
+        }
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "single-flight must invoke start_fn exactly once"
+        );
+        let generation = leases[0].generation();
+        assert!(leases.iter().all(|l| l.generation() == generation));
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::Active { generation, leases: 10 }
+        );
+        drop(leases);
+        assert_eq!(machine.state_kind(), LifecycleStateKind::WarmIdle { generation });
+        machine.teardown_now(None);
+    }
+
+    /// `acquire_lease()` arriving while `Stopping(gen1)` is in progress awaits
+    /// teardown completion cleanly before starting `gen2` (zero overlap!).
+    #[tokio::test]
+    async fn acquire_lease_waits_for_stopping_before_starting_next_generation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let running = Arc::new(AtomicBool::new(false));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stopping_entered = Arc::new(tokio::sync::Notify::new());
+
+        let r1 = running.clone();
+        let o1 = overlap.clone();
+        let s1 = starts.clone();
+        let r2 = running.clone();
+        let se = stopping_entered.clone();
+
+        let machine = LifecycleMachine::new(
+            Arc::new(move |_cfg, generation| {
+                if r1.swap(true, Ordering::SeqCst) {
+                    o1.store(true, Ordering::SeqCst);
+                }
+                s1.fetch_add(1, Ordering::SeqCst);
+                Ok(VdTarget {
+                    generation: generation,
+                    display: format!(":{}", 120 + (generation % 20)),
+                    xauthority: None,
+                    server: Server::Xvfb,
+                })
+            }),
+            Arc::new(move |_gen| {
+                se.notify_waiters();
+                std::thread::sleep(Duration::from_millis(80));
+                r2.store(false, Ordering::SeqCst);
+            }),
+        );
+        machine.arm_stopped(
+            VirtualDesktopMode::OnDemand,
+            ConfigSource::Explicit(test_vd_config()),
+            Duration::from_millis(20),
+        );
+
+        let l1 = machine.acquire_lease().await.unwrap().unwrap();
+        let g1 = l1.generation();
+        drop(l1);
+        // Wait until teardown actually enters Stopping(g1).
+        stopping_entered.notified().await;
+        // Now immediately request a new lease while Stopping(g1) is sleeping 80ms.
+        let l2 = machine.acquire_lease().await.unwrap().unwrap();
+        assert_ne!(l2.generation(), g1);
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert!(
+            !overlap.load(Ordering::SeqCst),
+            "gen2 must never start before gen1 finished stopping"
+        );
+        drop(l2);
+        machine.teardown_now(None);
+    }
+
+    /// `AlwaysOn` mode pins the virtual desktop so dropping leases never
+    /// transitions to `WarmIdle` or triggers teardown.
+    #[tokio::test]
+    async fn always_on_pinned_lease_never_triggers_warm_idle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stops = Arc::new(AtomicUsize::new(0));
+        let stops_c = stops.clone();
+        let machine = LifecycleMachine::new(
+            Arc::new(|_cfg, generation| {
+                Ok(VdTarget {
+                    generation: generation,
+                    display: ":105".into(),
+                    xauthority: None,
+                    server: Server::Xvfb,
+                })
+            }),
+            Arc::new(move |_gen| {
+                stops_c.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let generation = allocate_generation();
+        machine.mark_always_on_active(
+            ConfigSource::Explicit(test_vd_config()),
+            Duration::from_millis(20),
+            VdTarget {
+                generation: generation,
+                display: ":105".into(),
+                xauthority: None,
+                server: Server::Xvfb,
+            },
+        );
+        let lease = machine.acquire_lease().await.unwrap().expect("pinned lease");
+        assert_eq!(lease.generation(), generation);
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::Active { generation, leases: 0 }
+        );
+    }
+
+    /// P1-2-01 — Stress-test concurrent `supervisor_wait_if_valid` and
+    /// `teardown_generation_inner` to verify zero ABBA lock inversion between
+    /// `SUPERVISOR_WAKE` and `VD_TREE`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p1_2_01_teardown_and_supervisor_wait_have_zero_abba_deadlock() {
+        let _guard = VD_TREE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..40 {
+            let vd_gen = allocate_generation();
+            let sgen = SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            {
+                *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TreeHandle {
+                    vd_gen,
+                    stopping: false,
+                    pgid: None,
+                    roots: Vec::new(),
+                    private_dir: None,
+                    xorg_dir: None,
+                });
+            }
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let b1 = barrier.clone();
+            let t_sup = std::thread::spawn(move || {
+                b1.wait();
+                supervisor_wait_if_valid(vd_gen, sgen, Duration::from_millis(50))
+            });
+            let b2 = barrier.clone();
+            let t_td = std::thread::spawn(move || {
+                b2.wait();
+                teardown_generation_inner(Some(vd_gen));
+            });
+            barrier.wait();
+            let still_valid = t_sup.join().expect("supervisor thread must not panic");
+            t_td.join().expect("teardown thread must not panic");
+            assert!(
+                !still_valid,
+                "supervisor must exit invalid once teardown ran"
+            );
+        }
+        *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// P1-2-02 — Daemon `teardown_now(None)` arriving while a blocking startup
+    /// is in flight sets terminal `shutting_down`, waits for the starter to
+    /// settle and clean up its just-spawned generation (zero orphans), and
+    /// refuses any subsequent `acquire_lease()`.
+    #[tokio::test]
+    async fn p1_2_02_shutdown_during_inflight_startup_tears_down_cleanly_and_blocks_new_leases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let started_tx = Arc::new(std::sync::Barrier::new(2));
+        let teardowns = Arc::new(AtomicUsize::new(0));
+        let started_c = started_tx.clone();
+        let td_c = teardowns.clone();
+
+        let machine = LifecycleMachine::new(
+            Arc::new(move |_cfg, generation| {
+                started_c.wait();
+                // Simulate Xorg/Xvfb readiness taking a short time after
+                // teardown_now(None) begins.
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(VdTarget {
+                    generation,
+                    display: ":119".into(),
+                    xauthority: None,
+                    server: Server::Xvfb,
+                })
+            }),
+            Arc::new(move |_gen| {
+                td_c.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        machine.arm_stopped(
+            VirtualDesktopMode::OnDemand,
+            ConfigSource::Explicit(test_vd_config()),
+            Duration::from_secs(60),
+        );
+
+        let m_acq = Arc::clone(&machine);
+        let acq = tokio::spawn(async move { m_acq.acquire_lease().await });
+
+        // Wait until the blocking thread is actively inside `start_fn`.
+        let started_wait = started_tx.clone();
+        tokio::task::spawn_blocking(move || started_wait.wait())
+            .await
+            .unwrap();
+
+        // Invoke daemon shutdown concurrently while startup is mid-flight.
+        let m_td = Arc::clone(&machine);
+        tokio::task::spawn_blocking(move || m_td.teardown_now(None))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            teardowns.load(Ordering::SeqCst),
+            1,
+            "in-flight startup must have torn down its children before teardown_now returned"
+        );
+        assert!(
+            acq.await.unwrap().is_err(),
+            "in-flight acquire_lease must fail on shutdown"
+        );
+        assert!(
+            machine.acquire_lease().await.is_err(),
+            "subsequent acquire_lease must be rejected once shutting_down is set"
+        );
+    }
+
+    /// P2-2-01 — `disarm_drop()` suppresses teardown on `VirtualDesktop::drop`
+    /// without `std::mem::forget` leaking allocations.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p2_2_01_disarm_drop_skips_teardown_without_forget() {
+        let _guard = VD_TREE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g = allocate_generation();
+        *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TreeHandle {
+            vd_gen: g,
+            stopping: false,
+            pgid: None,
+            roots: Vec::new(),
+            private_dir: None,
+            xorg_dir: None,
+        });
+        let mut vd = VirtualDesktop {
+            display: ":125".into(),
+            generation: g,
+            teardown_on_drop: true,
+            children: Vec::new(),
+        };
+        vd.disarm_drop();
+        drop(vd);
+        assert_eq!(
+            VD_TREE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|t| t.vd_gen),
+            Some(g),
+            "disarmed VirtualDesktop drop must leave active VD_TREE intact"
+        );
+        *VD_TREE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// P2-2-02 — A stale warm-idle timer from an earlier grace period of the
+    /// same generation cannot terminate a newer grace period even if its sleep
+    /// elapsed before checking state.
+    #[tokio::test]
+    async fn p2_2_02_stale_warm_idle_timer_token_cannot_truncate_newer_grace() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stops = Arc::new(AtomicUsize::new(0));
+        let stops_c = stops.clone();
+        let machine = LifecycleMachine::new(
+            Arc::new(|_cfg, generation| {
+                Ok(VdTarget {
+                    generation,
+                    display: ":126".into(),
+                    xauthority: None,
+                    server: Server::Xvfb,
+                })
+            }),
+            Arc::new(move |_gen| {
+                stops_c.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        machine.arm_stopped(
+            VirtualDesktopMode::OnDemand,
+            ConfigSource::Explicit(test_vd_config()),
+            Duration::from_millis(250),
+        );
+
+        let l1 = machine.acquire_lease().await.unwrap().unwrap();
+        let g1 = l1.generation();
+        drop(l1);
+
+        // Simulate a stale timer from an earlier grace period (wrong token,
+        // uncancelled token so only the monotonic timer_token check stops it!)
+        // firing 20 ms from now while the real grace period is 250 ms.
+        let fake_uncancelled = tokio_util::sync::CancellationToken::new();
+        machine.spawn_warm_idle_timer(
+            g1,
+            999_999, // stale/mismatched timer_token
+            Duration::from_millis(20),
+            fake_uncancelled,
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            0,
+            "stale timer with mismatched timer_token must never stop newer WarmIdle"
+        );
+        assert_eq!(
+            machine.state_kind(),
+            LifecycleStateKind::WarmIdle { generation: g1 }
+        );
+        machine.teardown_now(None);
+    }
+
+    /// P1-1-03 — `resolve_ice_relay_tcp` honors explicit env overrides (`1`/`true`/`0`/`false`)
+    /// and otherwise falls back to the boot-time explicit-VD non-public-IPv4 preference.
+    #[test]
+    fn p1_1_03_ice_relay_tcp_preference_and_override() {
+        assert!(resolve_ice_relay_tcp(None, true));
+        assert!(!resolve_ice_relay_tcp(None, false));
+        assert!(!resolve_ice_relay_tcp(Some("0"), true));
+        assert!(!resolve_ice_relay_tcp(Some("false"), true));
+        assert!(resolve_ice_relay_tcp(Some("1"), false));
+        assert!(resolve_ice_relay_tcp(Some("TRUE"), false));
     }
 }

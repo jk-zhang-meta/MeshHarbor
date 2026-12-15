@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use webrtc::data_channel::RTCDataChannel;
 
 /// A session's control channel, as the session keeps it: empty until the
@@ -45,6 +45,15 @@ fn registry() -> &'static Mutex<HashMap<u64, (ObjectId, ControlDc)>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "portal-capture")),
+    allow(dead_code)
+)]
+fn changed_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
 /// A live session's place in the registry. Dropped with the session.
 pub struct Registration(u64);
 
@@ -54,6 +63,10 @@ impl Drop for Registration {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&self.0);
+        changed_notify().notify_one();
+        crate::power::notify_change();
+        #[cfg(unix)]
+        crate::delegate_worker::notify_sessions_changed();
     }
 }
 
@@ -66,6 +79,10 @@ pub fn register(session: ObjectId, control_dc: ControlDc) -> Registration {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(id, (session, control_dc));
+    changed_notify().notify_one();
+    crate::power::notify_change();
+    #[cfg(unix)]
+    crate::delegate_worker::notify_sessions_changed();
     Registration(id)
 }
 
@@ -154,11 +171,13 @@ fn lock_step(live_sessions: usize, held: bool, sleeping: bool) -> Lock {
     }
 }
 
-/// Start the watcher, once per process. `runtime` sends the notices: the
-/// watcher is a plain thread, because zbus's blocking API panics on a runtime
-/// thread.
+/// Start the watcher, once per process. Runs asynchronously on `runtime` using
+/// `zbus::Connection::system().await` so `zbus::blocking`'s 32-thread internal
+/// pool is never started. Skips permanently when systemd/logind is absent.
 #[cfg(all(target_os = "linux", feature = "portal-capture"))]
 pub fn start(runtime: tokio::runtime::Handle) {
+    #[cfg(feature = "drm-capture")]
+    crate::capture::seat_guard::set_runtime(runtime.clone());
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.set(()).is_err() {
         return;
@@ -167,81 +186,74 @@ pub fn start(runtime: tokio::runtime::Handle) {
         tracing::info!("sleep notice off (MESHHARBORD_SLEEP_NOTICE=0, FR-93 P5h)");
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("sleep-notice".into())
-        .spawn(move || linux::watch(runtime));
-    if let Err(e) = spawned {
-        tracing::warn!(%e, "sleep notice: no thread to watch logind (FR-93 P5h)");
+    if !std::path::Path::new("/run/systemd/system").exists() {
+        tracing::debug!("sleep notice: systemd absent (/run/systemd/system missing); skipping");
+        return;
     }
+    runtime.spawn(linux::watch());
 }
 
 /// Nothing to watch where there is no logind.
 #[cfg(not(all(target_os = "linux", feature = "portal-capture")))]
-pub fn start(_runtime: tokio::runtime::Handle) {}
+pub fn start(runtime: tokio::runtime::Handle) {
+    #[cfg(all(target_os = "linux", feature = "drm-capture"))]
+    crate::capture::seat_guard::set_runtime(runtime);
+    #[cfg(not(all(target_os = "linux", feature = "drm-capture")))]
+    let _ = runtime;
+}
 
 #[cfg(all(target_os = "linux", feature = "portal-capture"))]
 mod linux {
-    use super::{Lock, live, lock_step, tell_all};
-    use std::sync::mpsc::RecvTimeoutError;
+    use super::{Lock, changed_notify, live, lock_step, tell_all};
+    use futures::StreamExt;
     use std::time::Duration;
 
     const LOGIND: &str = "org.freedesktop.login1";
     const LOGIND_PATH: &str = "/org/freedesktop/login1";
     const MANAGER: &str = "org.freedesktop.login1.Manager";
 
-    /// How often the inhibitor is matched to the live sessions.
-    const TICK: Duration = Duration::from_secs(2);
+    /// Wake fallback while `sleeping == true` in case `PrepareForSleep(false)`
+    /// was missed across a suspend/resume.
+    const SLEEPING_POLL: Duration = Duration::from_secs(2);
 
     /// Forever: a watcher that lost logind (a restarted logind, no system bus
     /// yet at boot) tries again a minute later.
-    pub(super) fn watch(runtime: tokio::runtime::Handle) {
+    pub(super) async fn watch() {
         loop {
-            if let Err(e) = watch_once(&runtime) {
+            if let Err(e) = watch_once().await {
                 tracing::warn!(%e, "sleep notice: logind unavailable; trying again in 60 s (FR-93 P5h)");
             }
-            std::thread::sleep(Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     }
 
-    fn watch_once(runtime: &tokio::runtime::Handle) -> anyhow::Result<()> {
-        let conn = zbus::blocking::Connection::system()?;
-        let manager = zbus::blocking::Proxy::new(&conn, LOGIND, LOGIND_PATH, MANAGER)?;
-        // zbus's blocking signal iterator has no timed `next`, so the signals
-        // are read on their own thread and handed over a channel the tick can
-        // wait on with a bound.
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let signals = manager.clone();
-        std::thread::Builder::new()
-            .name("sleep-notice-signals".into())
-            .spawn(move || {
-                let Ok(mut stream) = signals.receive_signal("PrepareForSleep") else {
-                    return;
-                };
-                for msg in &mut stream {
-                    let Ok(start) = msg.body().deserialize::<bool>() else {
-                        continue;
-                    };
-                    if tx.send(start).is_err() {
-                        return;
-                    }
-                }
-            })?;
+    async fn watch_once() -> anyhow::Result<()> {
+        let conn = zbus::Connection::system().await?;
+        let manager = zbus::Proxy::new(&conn, LOGIND, LOGIND_PATH, MANAGER).await?;
+        let mut stream = manager.receive_signal("PrepareForSleep").await?;
         tracing::info!("sleep notice: watching logind for sleep (FR-93 P5h)");
         let mut lock: Option<zbus::zvariant::OwnedFd> = None;
         // From `PrepareForSleep(true)` to `(false)`: the sleep is under way.
         let mut sleeping = false;
+        let notify = changed_notify();
         loop {
+            // Register notification BEFORE inspecting `live()` so a concurrent
+            // `register()` / `Drop` cannot slip through between read and await.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             // A wake whose signal never arrived still ends the sleep: logind's
             // own property says whether one is under way.
             if sleeping
                 && manager
                     .get_property::<bool>("PreparingForSleep")
+                    .await
                     .is_ok_and(|p| !p)
             {
                 sleeping = false;
             }
             match lock_step(live(), lock.is_some(), sleeping) {
-                Lock::Take => match take(&manager) {
+                Lock::Take => match take(&manager).await {
                     Ok(fd) => lock = Some(fd),
                     Err(e) => {
                         tracing::warn!(%e, "sleep notice: logind refused a delay inhibitor (FR-93 P5h)")
@@ -250,34 +262,41 @@ mod linux {
                 Lock::Release => lock = None,
                 Lock::Keep => {}
             }
-            match rx.recv_timeout(TICK) {
-                Ok(true) => {
-                    let sessions = live();
-                    let told = runtime.block_on(tell_all());
-                    tracing::info!(
-                        sessions,
-                        told,
-                        "the computer is going to sleep: viewers told (FR-93 P5h)"
-                    );
-                    // Let it sleep. The next tick after the wake takes the
-                    // inhibitor again if a session is still live.
-                    lock = None;
-                    sleeping = true;
+            tokio::select! {
+                _ = notified => {}
+                msg = stream.next() => {
+                    match msg {
+                        Some(sig) => {
+                            let Ok(start) = sig.body().deserialize::<bool>() else {
+                                continue;
+                            };
+                            if start {
+                                let sessions = live();
+                                let told = tell_all().await;
+                                tracing::info!(
+                                    sessions,
+                                    told,
+                                    "the computer is going to sleep: viewers told (FR-93 P5h)"
+                                );
+                                // Let it sleep. After wake, take the inhibitor
+                                // again if a session is still live.
+                                lock = None;
+                                sleeping = true;
+                            } else {
+                                sleeping = false;
+                                tracing::info!("the computer woke up (FR-93 P5h)");
+                            }
+                        }
+                        None => anyhow::bail!("logind's PrepareForSleep stream ended"),
+                    }
                 }
-                Ok(false) => {
-                    sleeping = false;
-                    tracing::info!("the computer woke up (FR-93 P5h)");
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    anyhow::bail!("logind's PrepareForSleep stream ended")
-                }
+                _ = tokio::time::sleep(SLEEPING_POLL), if sleeping => {}
             }
         }
     }
 
     /// A logind delay inhibitor on sleep, held for as long as its fd is.
-    fn take(manager: &zbus::blocking::Proxy<'_>) -> zbus::Result<zbus::zvariant::OwnedFd> {
+    async fn take(manager: &zbus::Proxy<'_>) -> zbus::Result<zbus::zvariant::OwnedFd> {
         manager
             .call_method(
                 "Inhibit",
@@ -287,7 +306,8 @@ mod linux {
                     "tell remote viewers that this computer is going to sleep",
                     "delay",
                 ),
-            )?
+            )
+            .await?
             .body()
             .deserialize::<zbus::zvariant::OwnedFd>()
     }

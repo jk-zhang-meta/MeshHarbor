@@ -39,7 +39,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::{ClientMsg, IceServer};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};

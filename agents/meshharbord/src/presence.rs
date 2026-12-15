@@ -241,9 +241,10 @@ mod x11_idle {
 
     impl Idle {
         fn open() -> Option<Self> {
-            let (conn, screen) = x11rb::connect(None)
-                .map_err(|e| tracing::info!(%e, "presence: no X connection for the idle clock"))
-                .ok()?;
+            let Some((conn, screen)) = crate::virtual_desktop::connect_x11() else {
+                tracing::info!("presence: no X connection for the idle clock");
+                return None;
+            };
             let root = conn.setup().roots.get(screen)?.root;
             Some(Self {
                 conn,

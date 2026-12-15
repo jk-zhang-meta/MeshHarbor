@@ -12,7 +12,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{DateTime, doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::models::DesiredConfig;
 use serde::{Deserialize, Serialize};
@@ -243,7 +243,7 @@ pub async fn set_desired_config(
         gpu_backends_deny: body.gpu_backends_deny,
         revision: agent.desired_config.revision + 1,
         updated_by: Some(auth.user_id),
-        updated_at: Some(DateTime::now()),
+        updated_at: Some(now_ms_truncated()),
     };
 
     // ONE call site records both arms. `decide` returning a Result rather than
@@ -283,13 +283,19 @@ pub async fn set_desired_config(
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
 
-    let bson = bson::to_bson(&requested)
+    let desired_json = serde_json::to_value(&requested)
         .map_err(|e| ApiError::Internal(format!("serialising desired_config: {e}")))?;
-    state
-        .agents
-        .base
-        .update_by_id(aid, doc! { "$set": { "desired_config": bson } })
-        .await?;
+    sqlx::query(
+        "UPDATE agents SET desired_config = $2, updated_at = $3 \
+         WHERE id = $1 AND tenant_id = $4 AND deleted_at IS NULL",
+    )
+    .bind(aid)
+    .bind(desired_json)
+    .bind(now_ms_truncated())
+    .bind(tid)
+    .execute(state.core.db.pool())
+    .await
+    .map_err(|e| ApiError::Internal(format!("updating desired_config: {e}")))?;
 
     Ok(Json(DesiredConfigResponse {
         revision: requested.revision,
@@ -464,8 +470,8 @@ mod tests {
         let requested = DesiredConfig {
             exec_enabled: Some(true),
             revision: 1,
-            updated_by: Some(bson::oid::ObjectId::new()),
-            updated_at: Some(DateTime::now()),
+            updated_by: Some(ObjectId::new()),
+            updated_at: Some(now_ms_truncated()),
             ..Default::default()
         };
         let body = DesiredConfigResponse {

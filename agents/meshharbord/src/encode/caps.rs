@@ -643,11 +643,14 @@ const PROBE_HEIGHT: u32 = 270;
 /// <10ms on boxes with no HW encoder); subsequent calls return the
 /// cached result.
 pub fn detect() -> AgentCaps {
-    let caps = CACHED_CAPS
-        .get_or_init(|| {
-            with_honest_words(with_config_lists(cached_or_probed()), &HostFacts::here())
-        })
+    // Cache only the expensive encoder/config probe in `CACHED_CAPS`; apply
+    // host-fact capability truthfulness (`with_honest_words`) dynamically so
+    // an on-demand virtual desktop that is `Stopped` at boot never poisons the
+    // process-wide cache.
+    let base = CACHED_CAPS
+        .get_or_init(|| with_config_lists(cached_or_probed()))
         .clone();
+    let caps = with_honest_words(base, &HostFacts::here());
     // Listener lifetime is not part of the expensive encoder probe cache.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     let caps = with_relay_server_readiness(
@@ -782,13 +785,13 @@ fn watches_clipboard_images() -> bool {
     }
 }
 
-/// FR-97 P3e-2 — see [`HostFacts::display_switchable`]. A virtual desktop is
-/// up before the hello (`main.rs` starts it before connecting).
+/// FR-97 P3e-2 — see [`HostFacts::display_switchable`]. On an armed on-demand
+/// virtual desktop, `can_switch_display()` truthfully reflects XorgDummy
+/// availability even while the desktop is `Stopped`.
 fn display_switchable() -> bool {
     #[cfg(target_os = "linux")]
     {
-        crate::display_match::x11_offered()
-            || crate::virtual_desktop::switchable_display().is_some()
+        crate::display_match::x11_offered() || crate::virtual_desktop::can_switch_display()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -856,6 +859,9 @@ fn linux_audio_word(
 fn clipboard_reachable() -> bool {
     #[cfg(target_os = "linux")]
     {
+        if crate::virtual_desktop::armed() {
+            return true;
+        }
         // SAFETY: geteuid has no preconditions and cannot fail.
         let root = unsafe { libc::geteuid() } == 0;
         let display =

@@ -31,8 +31,9 @@ meshharbor-mod-remote = { path = "../modules/remote" }
 meshharbord = { path = "../../agents/meshharbord", features = ["external-access"] }
 webrtc.workspace = true
 tokio.workspace = true
-mongodb.workspace = true
-bson.workspace = true
+meshharbor-id = { workspace = true, features = ["sqlx"] }
+sqlx = { workspace = true }
+url = "2"
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

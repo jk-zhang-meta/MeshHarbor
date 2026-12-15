@@ -15,8 +15,8 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{doc, oid::ObjectId};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{DateTimeExt, ObjectId};
 use meshharbor_remote_control::models::{
     AgentStatus, DEFAULT_ROUTE_V4, NodeRef, OsKind, OverlayNode,
 };
@@ -107,7 +107,7 @@ impl OverlayNodeResponse {
                 .collect(),
             is_exit_node: n.is_exit_node,
             can_be_exit_node,
-            last_seen_at: n.last_seen_at.try_to_rfc3339_string().unwrap_or_default(),
+            last_seen_at: n.last_seen_at.to_rfc3339_utc(),
             os,
             route_offer_withheld,
         }
@@ -135,15 +135,24 @@ async fn single_node_response(state: &NetworkState, n: OverlayNode) -> OverlayNo
         NodeRef::Agent { agent_id } => state
             .fleet
             .agents
-            .base
-            .find_one(doc! { "_id": agent_id, "tenant_id": n.tenant_id })
+            .find_any_in_tenant(n.tenant_id, agent_id)
             .await
             .ok()
-            .flatten()
             .map(|a| a.os),
         NodeRef::TunnelClient { .. } => None,
     };
     OverlayNodeResponse::from_node(n, true, os)
+}
+
+fn parse_os_kind(raw: &str) -> Option<OsKind> {
+    match raw {
+        "linux" => Some(OsKind::Linux),
+        "macos" => Some(OsKind::Macos),
+        "windows" => Some(OsKind::Windows),
+        "android" => Some(OsKind::Android),
+        "ios" => Some(OsKind::Ios),
+        _ => None,
+    }
 }
 
 /// Resolve `will_rejoin` for a batch of nodes in two queries: a node rejoins iff
@@ -165,34 +174,33 @@ async fn resolve_will_rejoin(
     // FR-97 P0b — each live agent's OS, from the same query.
     let mut os = HashMap::new();
     if !agent_ids.is_empty()
-        && let Ok(rows) = state
-            .fleet
-            .agents
-            .base
-            .find_many(
-                doc! { "_id": { "$in": &agent_ids }, "tenant_id": tenant_id, "deleted_at": null },
-                None,
-            )
-            .await
+        && let Ok(rows) = sqlx::query_as::<_, (ObjectId, String)>(
+            "SELECT id, os FROM agents \
+             WHERE id = ANY($1::text[]) AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(&agent_ids)
+        .bind(tenant_id)
+        .fetch_all(state.core.db.pool())
+        .await
     {
-        for a in rows {
-            if let Some(id) = a.id {
-                live.insert(id);
-                os.insert(id, a.os);
+        for (id, os_str) in rows {
+            live.insert(id);
+            if let Some(kind) = parse_os_kind(&os_str) {
+                os.insert(id, kind);
             }
         }
     }
     if !client_ids.is_empty()
-        && let Ok(rows) = state
-            .tunnel_clients
-            .base
-            .find_many(
-                doc! { "_id": { "$in": &client_ids }, "tenant_id": tenant_id, "deleted_at": null },
-                None,
-            )
-            .await
+        && let Ok(rows) = sqlx::query_scalar::<_, ObjectId>(
+            "SELECT id FROM tunnel_clients \
+             WHERE id = ANY($1::text[]) AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(&client_ids)
+        .bind(tenant_id)
+        .fetch_all(state.core.db.pool())
+        .await
     {
-        live.extend(rows.into_iter().filter_map(|c| c.id));
+        live.extend(rows);
     }
     (live, os)
 }
@@ -491,7 +499,7 @@ pub async fn set_exit_node(
     // allowed: a plan downgrade would otherwise trap the tenant with an exit
     // they cannot withdraw, which is worse than the feature being free.
     if body.enabled {
-        let tenant = state.tenants.base.find_by_id(tid).await?;
+        let tenant = state.tenants.find_by_id(tid).await?;
         // FR-102 P4 — through core, which also counts the collision per org.
         if let Err(d) =
             meshharbor_core::quota::require_feature(&state, &tenant, quota::Limit::ExitNodes)
@@ -628,7 +636,7 @@ pub async fn get_magic_dns(
     if !state.tenants.is_member(tid, auth.user_id).await? {
         return Err(ApiError::NotAMember);
     }
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(MagicDnsResponse {
         magic_dns_domain: tenant.settings.magic_dns_domain,
         magic_dns_nameservers: tenant.settings.magic_dns_nameservers,
@@ -670,7 +678,7 @@ pub async fn set_magic_dns(
     // be allowed, for the same reason as the exit-node gate above — a downgrade
     // must never leave a tenant unable to switch the feature off.
     if domain.is_some() {
-        let tenant = state.tenants.base.find_by_id(tid).await?;
+        let tenant = state.tenants.find_by_id(tid).await?;
         // FR-102 P4 — through core, which also counts the collision per org.
         if let Err(d) =
             meshharbor_core::quota::require_feature(&state, &tenant, quota::Limit::MagicDns)
@@ -725,6 +733,7 @@ pub async fn set_magic_dns(
         .tenants
         .set_magic_dns(tid, domain, nameservers)
         .await?;
+    state.core.control_cache.invalidate_tenant(tid);
     Ok(Json(MagicDnsResponse {
         magic_dns_domain: tenant.settings.magic_dns_domain,
         magic_dns_nameservers: tenant.settings.magic_dns_nameservers,

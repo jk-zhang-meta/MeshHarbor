@@ -87,9 +87,10 @@ impl X11Cursor {
             );
             return None;
         }
-        let (conn, screen) = x11rb::connect(None)
-            .map_err(|e| tracing::info!(%e, "capture: no X connection for the cursor channel"))
-            .ok()?;
+        let Some((conn, screen)) = crate::virtual_desktop::connect_x11() else {
+            tracing::info!("capture: no X connection for the cursor channel");
+            return None;
+        };
         let root = conn.setup().roots.get(screen)?.root;
         // The extension must be negotiated before any XFixes request is legal.
         // GetCursorImage and cursor notification are XFixes 1.0; the name is 2.0.

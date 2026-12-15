@@ -31,27 +31,14 @@ bitflags::bitflags! {
     }
 }
 
-/// Hand-written so a `Permissions` stored in Mongo can be read back.
+/// Hand-written so a `Permissions` stored in the database (PostgreSQL JSONB or
+/// legacy integer bitmasks migrated from prior storage) can be read back.
 ///
-/// **What is actually on disk — measured per entry point, not assumed
-/// (#1166, #1630).** bitflags 2.x's serde impl branches on
-/// `is_human_readable()`: pipe-separated names when true, raw bits when false.
-/// bson 2.15 answers that question differently for each of its entry points,
-/// and the mongodb driver's typed API sits on the *raw* ones:
-///
-/// | entry point (bson 2.15.0 / mongodb 3.7.0) | `is_human_readable()` | a `Permissions` is |
-/// |---|---|---|
-/// | `to_bson` / `to_document` — `$set` values, the `remote_sessions` projection in `audit.rs` | `true` | `"VIEW \| INPUT"` |
-/// | `to_vec` / `to_raw_document_buf` — the driver's typed `insert_one` / `insert_many` | **`false`** | `Int32(3)` |
-/// | `from_bson` / `from_document` | `true` | — |
-/// | `from_slice` — the driver's typed cursor, a plain struct field | **`false`** | — |
-/// | `from_slice` — a field under `#[serde(tag)]` / `untagged` / `flatten` | **`true`** (see below) | — |
-///
-/// So `remote_sessions.permissions` (written with `bson::to_document`) holds
-/// NAMES, while `remote_audit.event.permissions` (written by the driver's
-/// `insert_many` in the same file) has held BITS since the field appeared in
-/// multi-user P3. Both shapes are in production and both stay: an older binary
-/// keeps writing whatever it writes, so every reader must accept either,
+/// **What may exist in storage (#1166, #1630).** bitflags 2.x's serde impl
+/// branches on `is_human_readable()`: pipe-separated names (`"VIEW | INPUT"`)
+/// when true, raw bits (`3`) when false. PostgreSQL JSONB writes the human-
+/// readable name form, while historical rows migrated from binary storage may
+/// still carry raw integer bitmasks. Every reader must accept either,
 /// permanently.
 ///
 /// **Why the numeric form is gated on `!is_human_readable()` here.** The
@@ -65,10 +52,9 @@ bitflags::bitflags! {
 /// internally-tagged enum such as `AuditKind` by buffering the whole value into
 /// its private `Content` and re-deserialising each variant field from a
 /// `ContentDeserializer`, which does not forward the outer format's flag and
-/// answers the trait default, `true`. The `Int32` the driver had written under
+/// answers the trait default, `true`. An integer bitmask stored under
 /// `RemoteAuditEvent.event` therefore reached this visitor as "human-readable"
-/// and was refused, and `GET …/session/{id}/audit` 500'd on every session
-/// (0.4.101). The same buffering happens under `#[serde(untagged)]`,
+/// and was refused. The same buffering happens under `#[serde(untagged)]`,
 /// `#[serde(tag, content)]` and `#[serde(flatten)]`. Where a field sits in the
 /// document is not something this impl can see, so every PERSISTED field opts
 /// in explicitly with [`deserialize_stored`] — do that for any new stored
@@ -84,10 +70,10 @@ bitflags::bitflags! {
 /// landed in the release that added the first new name, ahead of any writer.
 ///
 /// **Why only the read side changed, both times.** Every reader in the field
-/// expects the name form on the wire, and both shapes already exist on disk.
+/// expects the name form on the wire, and both shapes may exist on disk.
 /// "Symmetrising" the writer to `u16` would strand every name-shaped row and
-/// break the wire for older agents; switching the driver path to names would
-/// not remove the bits already stored. Do neither.
+/// break the wire for older agents; switching storage to names alone would
+/// not remove legacy integer bitmasks already stored. Do neither.
 impl<'de> Deserialize<'de> for Permissions {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         // Mirrors the deserializer's own flag; see the type docs.
@@ -112,7 +98,7 @@ impl<'de> Deserialize<'de> for Permissions {
 ///
 /// ⚠️ Only for types that never arrive over the `rc:*` JSON wire: a struct
 /// carrying this attribute accepts `"permissions": 3` from JSON too.
-/// `RemoteSession` and `RemoteAuditEvent` are read from Mongo and only ever
+/// `RemoteSession` and `RemoteAuditEvent` are read from storage and only ever
 /// serialised towards the browser, so nothing loosens there.
 pub fn deserialize_stored<'de, D>(d: D) -> Result<Permissions, D::Error>
 where
@@ -153,8 +139,7 @@ impl serde::de::Visitor<'_> for NamesOrBits {
         Ok(Permissions::from_bits_truncate(v as u16))
     }
     fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Permissions, E> {
-        // bson stores integers as i32/i64, so this arm is the one a
-        // bits-shaped stored row actually lands on.
+        // Signed integer storage formats (legacy rows / SQL integers) land here.
         self.visit_u64(v.max(0) as u64)
     }
 }
@@ -292,36 +277,86 @@ mod tests {
         assert!(r.is_err(), "numeric form must not be accepted");
     }
 
-    // ── #1166 / #1630: the bson paths ───────────────────────────────────────
+    // ── #1166 / #1630: storage & non-human-readable paths ───────────────────
     //
-    // These are deliberately bson, not JSON. The JSON tests above pass even
-    // when storage is completely broken, because serde_json is human-readable
-    // in BOTH directions — so bitflags takes the same branch on the way in and
-    // out. bson does not, and it is not even one answer: the VALUE API
-    // (`to_bson`/`to_document`/`from_bson`/`from_document`) says true, the RAW
-    // API the mongodb driver uses (`to_vec`/`to_raw_document_buf`/`from_slice`)
-    // says false — except under serde's `Content` buffering, where the flag is
-    // lost and reads as true again. A JSON-only suite cannot catch any of that
-    // by construction, which is exactly why both bugs shipped.
+    // `serde_json` is human-readable in BOTH directions, so testing only
+    // `serde_json` does not exercise the `!is_human_readable()` branch or
+    // serde's `Content` buffering loss of that flag. `NonHumanReadable` wraps
+    // a `serde_json::Value` with `is_human_readable() == false` so all of those
+    // invariants stay locked without pulling in a binary codec crate.
+
+    struct NonHumanReadable(serde_json::Value);
+
+    struct NhMapAccess {
+        iter: serde_json::map::IntoIter,
+        next_val: Option<serde_json::Value>,
+    }
+
+    impl<'de> serde::de::MapAccess<'de> for NhMapAccess {
+        type Error = serde_json::Error;
+
+        fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            match self.iter.next() {
+                Some((k, v)) => {
+                    self.next_val = Some(v);
+                    seed.deserialize(NonHumanReadable(serde_json::Value::String(k)))
+                        .map(Some)
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            let v = self
+                .next_val
+                .take()
+                .expect("next_value_seed called before next_key_seed");
+            seed.deserialize(NonHumanReadable(v))
+        }
+    }
+
+    impl<'de> serde::Deserializer<'de> for NonHumanReadable {
+        type Error = serde_json::Error;
+
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self.0 {
+                serde_json::Value::Object(map) => visitor.visit_map(NhMapAccess {
+                    iter: map.into_iter(),
+                    next_val: None,
+                }),
+                other => other.deserialize_any(visitor),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
 
     #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
     struct StoredPerms {
         permissions: Permissions,
     }
 
-    /// The regression, exercised through **raw BSON bytes** — the only path
-    /// that reproduces it.
-    ///
-    /// ⚠️ Measured, because it is not obvious and it decides whether this test
-    /// is worth anything: `bson::from_bson` and `bson::from_document` both
-    /// report `is_human_readable() == true`, while **`bson::from_slice` (raw)
-    /// reports `false`**. The mongodb driver reads raw bytes, so it takes the
-    /// `false` branch — which is exactly where bitflags demanded a `u16` and
-    /// every stored-session read 500'd. A round trip written with
-    /// `to_bson`/`from_bson` passes even on the BROKEN code, so it would have
-    /// been a test that proves nothing. Go through `to_vec`/`from_slice`.
+    /// A name-shaped stored row reads back through a non-human-readable
+    /// deserializer (`is_human_readable() == false`).
     #[test]
-    fn a_stored_permissions_reads_back_through_raw_bson() {
+    fn a_stored_permissions_reads_back_through_non_human_readable_deserializer() {
         for p in [
             Permissions::VIEW | Permissions::INPUT,
             Permissions::VIEW,
@@ -329,57 +364,48 @@ mod tests {
             Permissions::all(),
             Permissions::empty(),
         ] {
-            let doc = bson::to_document(&StoredPerms { permissions: p }).expect("serialize");
-            let bytes = bson::to_vec(&doc).expect("to_vec");
-            let back: StoredPerms = bson::from_slice(&bytes).expect("raw deserialize");
-            assert_eq!(back.permissions, p, "raw-bson round trip for {p:?}");
+            let val = serde_json::to_value(&StoredPerms { permissions: p }).expect("serialize");
+            let back =
+                StoredPerms::deserialize(NonHumanReadable(val)).expect("non-hr deserialize");
+            assert_eq!(back.permissions, p, "non-hr round trip for {p:?}");
         }
     }
 
-    /// Pin the shape the VALUE API stores (`to_bson` / `to_document` — every
-    /// `remote_sessions` row): the name form. If this ever flips to bits it
-    /// fails loudly, because readers in the field still expect names on the
-    /// wire. ⚠️ It is one of TWO writers: the driver's typed insert goes
-    /// through the raw serializer and stores bits — see
-    /// `the_raw_serializer_the_driver_uses_stores_bits`. #1166's version of
-    /// this comment said "every row in prod holds the name form"; measured on
-    /// 2026-09-25, every `remote_audit` row held an `Int32`.
+    /// Pin the shape PostgreSQL JSONB stores: the human-readable name form.
     #[test]
-    fn bson_stores_the_name_form() {
+    fn jsonb_stores_the_name_form() {
         let p = Permissions::VIEW | Permissions::INPUT;
         assert_eq!(
-            bson::to_bson(&p).unwrap(),
-            bson::Bson::String("VIEW | INPUT".into()),
-            "the stored representation must stay the name form"
+            serde_json::to_value(p).unwrap(),
+            serde_json::Value::String("VIEW | INPUT".into()),
+            "the stored JSONB representation must stay the name form"
         );
     }
 
     /// The compatibility half: a **bits**-shaped stored row must also read, so
     /// a document written by anything that serialised non-human-readably still
-    /// loads. Raw path again, for the reason documented above.
+    /// loads.
     #[test]
     fn a_bits_shaped_stored_row_also_reads_back() {
         let want = Permissions::VIEW | Permissions::INPUT;
-        let bytes =
-            bson::to_vec(&bson::doc! { "permissions": bson::Bson::Int32(want.bits() as i32) })
-                .unwrap();
-        let got: StoredPerms = bson::from_slice(&bytes).expect("bits-shaped row must read");
+        let val = serde_json::json!({ "permissions": want.bits() as i32 });
+        let got = StoredPerms::deserialize(NonHumanReadable(val))
+            .expect("bits-shaped row must read");
         assert_eq!(got.permissions, want);
     }
 
-    /// The gate: tolerating bits in storage must NOT loosen the `rc:*` JSON
-    /// wire. Companion to `deserialise_numeric_is_rejected` — together they
-    /// assert the tolerance is scoped to the non-human-readable path only.
+    /// The gate: tolerating bits in non-human-readable storage must NOT loosen
+    /// the `rc:*` JSON wire. Companion to `deserialise_numeric_is_rejected`.
     #[test]
     fn the_json_wire_stays_name_only_even_though_storage_accepts_bits() {
         assert!(
             serde_json::from_str::<Permissions>("3").is_err(),
             "the rc:* JSON wire must stay name-only"
         );
-        let bytes = bson::to_vec(&bson::doc! { "permissions": bson::Bson::Int32(3) }).unwrap();
+        let val = serde_json::json!({ "permissions": 3 });
         assert!(
-            bson::from_slice::<StoredPerms>(&bytes).is_ok(),
-            "raw bson must tolerate the bits form"
+            StoredPerms::deserialize(NonHumanReadable(val)).is_ok(),
+            "non-human-readable storage must tolerate the bits form"
         );
     }
 
@@ -389,8 +415,9 @@ mod tests {
     #[test]
     fn an_unknown_permission_name_is_refused_on_the_wire_and_dropped_in_storage() {
         assert!(serde_json::from_str::<Permissions>("\"VIEW | NOPE\"").is_err());
-        let bytes = bson::to_vec(&bson::doc! { "permissions": "VIEW | NOPE" }).unwrap();
-        let back: StoredPerms = bson::from_slice(&bytes).expect("storage drops the unknown name");
+        let val = serde_json::json!({ "permissions": "VIEW | NOPE" });
+        let back = StoredPerms::deserialize(NonHumanReadable(val))
+            .expect("storage drops the unknown name");
         assert_eq!(back.permissions, Permissions::VIEW);
     }
 
@@ -411,32 +438,31 @@ mod tests {
         assert!(!Permissions::default().contains(Permissions::PRIVACY));
     }
 
-    /// FR-99 — the rollback case, through the driver's real raw pair: a row a
-    /// newer server wrote with a name this build does not know (here a
-    /// stand-in, since PRIVACY is known to this build) reads back with the
-    /// rest of its grant, under the tagged-enum opt-in and on a plain field.
+    /// FR-99 — the rollback case: a row a newer server wrote with a name this
+    /// build does not know reads back with the rest of its grant, under the
+    /// tagged-enum opt-in and on a plain field.
     #[test]
     fn a_name_from_a_newer_server_does_not_break_reading_its_row() {
         let row: Row<TaggedStored> =
-            bson::from_slice(&tagged_row("VIEW | PRIVACY | FROM_THE_FUTURE".into()))
+            serde_json::from_value(tagged_row(serde_json::json!("VIEW | PRIVACY | FROM_THE_FUTURE")))
                 .expect("a newer writer's row reads");
         let TaggedStored::Requested { permissions } = row.event;
         assert_eq!(permissions, Permissions::VIEW | Permissions::PRIVACY);
-        let bytes = bson::to_vec(&bson::doc! { "permissions": "FROM_THE_FUTURE | INPUT" }).unwrap();
-        let back: StoredPerms = bson::from_slice(&bytes).unwrap();
+        let val = serde_json::json!({ "permissions": "FROM_THE_FUTURE | INPUT" });
+        let back = StoredPerms::deserialize(NonHumanReadable(val)).unwrap();
         assert_eq!(back.permissions, Permissions::INPUT);
-        let empty = bson::to_vec(&bson::doc! { "permissions": "" }).unwrap();
-        let back: StoredPerms = bson::from_slice(&empty).unwrap();
+        let empty = serde_json::json!({ "permissions": "" });
+        let back = StoredPerms::deserialize(NonHumanReadable(empty)).unwrap();
         assert_eq!(back.permissions, Permissions::empty());
     }
 
     // ── #1630: the gate is blind under serde's Content buffering ───────────
     //
-    // `AuditKind` is `#[serde(tag = "kind")]`. Under `from_slice` the OUTER
-    // deserializer says `false`, but serde re-reads the variant fields from a
-    // buffered `Content` whose deserializer says `true` — so the raw driver
-    // cursor refused the `Int32` the raw driver insert had written. Nothing
-    // here touches a database; the pair below is byte-for-byte the driver's.
+    // `AuditKind` is `#[serde(tag = "kind")]`. Under a non-human-readable
+    // deserializer the OUTER deserializer says `false`, but serde re-reads
+    // the variant fields from a buffered `Content` whose deserializer says
+    // `true` — so only `deserialize_stored` reads integer bitmasks reliably
+    // inside tagged enums (and inside JSONB).
 
     /// The stored shape, read by the blanket impl (the wire rule).
     #[derive(serde::Deserialize, Debug)]
@@ -460,36 +486,16 @@ mod tests {
         event: E,
     }
 
-    fn tagged_row(permissions: bson::Bson) -> Vec<u8> {
-        bson::to_vec(&bson::doc! { "event": { "kind": "requested", "permissions": permissions } })
-            .unwrap()
-    }
-
-    /// The driver's typed insert writes BITS — pin it. #1166's comment said
-    /// every stored row held names because "the Serializer has always
-    /// defaulted human-readable"; the RAW serializer never has, and every
-    /// `remote_audit` row in prod held an `Int32` when measured (2026-09-25).
-    #[test]
-    fn the_raw_serializer_the_driver_uses_stores_bits() {
-        let p = Permissions::VIEW | Permissions::INPUT;
-        let raw = bson::to_raw_document_buf(&StoredPerms { permissions: p }).unwrap();
-        let elem = raw.get("permissions").unwrap().expect("present");
-        assert_eq!(
-            elem.element_type(),
-            bson::spec::ElementType::Int32,
-            "{elem:?}"
-        );
-        assert_eq!(elem.as_i32(), Some(3));
+    fn tagged_row(permissions: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "event": { "kind": "requested", "permissions": permissions } })
     }
 
     /// The canary behind the type docs: serde's `ContentDeserializer` reports
     /// human-readable whatever the format, so the blanket impl refuses bits
-    /// under a tagged enum EVEN on the raw path. If this ever starts passing,
-    /// serde began forwarding the flag — the opt-ins stay (both shapes are on
-    /// disk), but the docs can be simplified.
+    /// under a tagged enum EVEN on a non-human-readable deserializer.
     #[test]
     fn under_a_tagged_enum_the_raw_path_reads_as_human_readable() {
-        let err = bson::from_slice::<Row<TaggedWire>>(&tagged_row(bson::Bson::Int32(3)))
+        let err = Row::<TaggedWire>::deserialize(NonHumanReadable(tagged_row(serde_json::json!(3))))
             .expect_err("the flag does not survive Content buffering");
         assert!(
             err.to_string()
@@ -499,28 +505,26 @@ mod tests {
     }
 
     /// The fix: the opt-in reads bits regardless of what the deserializer
-    /// claims — through the driver's raw path AND the value API.
+    /// claims — through a non-human-readable deserializer AND JSONB.
     #[test]
     fn deserialize_stored_reads_bits_under_a_tagged_enum() {
-        let row: Row<TaggedStored> =
-            bson::from_slice(&tagged_row(bson::Bson::Int32(3))).expect("raw path");
+        let row = Row::<TaggedStored>::deserialize(NonHumanReadable(tagged_row(serde_json::json!(3))))
+            .expect("non-hr path");
         let TaggedStored::Requested { permissions } = row.event;
         assert_eq!(permissions, Permissions::VIEW | Permissions::INPUT);
 
-        let row: Row<TaggedStored> = bson::from_document(
-            bson::doc! { "event": { "kind": "requested", "permissions": bson::Bson::Int64(1) } },
-        )
-        .expect("value API");
+        let row: Row<TaggedStored> =
+            serde_json::from_value(tagged_row(serde_json::json!(1_i64))).expect("JSONB path");
         let TaggedStored::Requested { permissions } = row.event;
         assert_eq!(permissions, Permissions::VIEW);
     }
 
-    /// The other shape keeps reading: names are what `to_bson` writes and what
+    /// The other shape keeps reading: names are what JSONB writes and what
     /// an operator would hand-edit.
     #[test]
     fn deserialize_stored_reads_names_too() {
         let row: Row<TaggedStored> =
-            bson::from_slice(&tagged_row("VIEW | INPUT".into())).expect("names");
+            serde_json::from_value(tagged_row(serde_json::json!("VIEW | INPUT"))).expect("names");
         let TaggedStored::Requested { permissions } = row.event;
         assert_eq!(permissions, Permissions::VIEW | Permissions::INPUT);
     }
@@ -530,14 +534,15 @@ mod tests {
     #[test]
     fn deserialize_stored_drops_unknown_bits_and_unknown_names() {
         let row: Row<TaggedStored> =
-            bson::from_slice(&tagged_row(bson::Bson::Int32(0x4001))).unwrap();
+            serde_json::from_value(tagged_row(serde_json::json!(0x4001))).unwrap();
         let TaggedStored::Requested { permissions } = row.event;
         assert_eq!(
             permissions,
             Permissions::VIEW,
             "an unknown bit is dropped, never granted"
         );
-        let row: Row<TaggedStored> = bson::from_slice(&tagged_row("VIEW | NOPE".into())).unwrap();
+        let row: Row<TaggedStored> =
+            serde_json::from_value(tagged_row(serde_json::json!("VIEW | NOPE"))).unwrap();
         let TaggedStored::Requested { permissions } = row.event;
         assert_eq!(
             permissions,

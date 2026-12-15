@@ -1519,8 +1519,8 @@ mod tests {
 
     #[tokio::test]
     async fn host_rejects_silent_monitor_and_gates_explicit_consent() {
-        use bson::oid::ObjectId;
         use futures::{SinkExt, StreamExt};
+        use meshharbor_id::ObjectId;
         use tokio::net::TcpListener;
         use tokio_tungstenite::accept_async;
         use tokio_tungstenite::tungstenite::Message;

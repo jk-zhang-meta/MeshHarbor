@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use tokio::sync::{Mutex, oneshot};
 use tracing::{debug, info, warn};
 use tunnel_core::transport::quic::{self, QuicPeer, RecvStream, SendStream};

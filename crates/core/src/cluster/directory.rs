@@ -90,7 +90,7 @@ impl OwnershipDirectory {
             "{}/{}/{}",
             self.origin,
             extra,
-            bson::DateTime::now().timestamp_millis()
+            chrono::Utc::now().timestamp_millis()
         )
     }
 

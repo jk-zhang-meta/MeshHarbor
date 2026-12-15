@@ -247,7 +247,10 @@ pub fn init() {
         // (S1b: `meshharbord-service.log` for the SCM host — see
         // [`ServiceLogRole`]).
         let appender = tracing_appender::rolling::daily(d, log_basename());
-        let (nb, guard) = tracing_appender::non_blocking(appender);
+        let (nb, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(2048)
+            .lossy(true)
+            .finish(appender);
         let _ = GUARD.set(guard);
         let file = fmt::layer()
             .with_writer(nb)

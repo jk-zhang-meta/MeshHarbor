@@ -478,14 +478,13 @@ async fn a_refused_upgrade_marks_the_token_refused_for_every_loop() {
     let cfg = enrol_via_agent_lib(&app, &t, "mach-2512", "Gone box").await;
     // The reaper's hard delete: no row at all, so the upgrade answers 401
     // (a tombstone would upgrade and say goodbye instead).
-    let aid = bson::oid::ObjectId::parse_str(&cfg.agent_id).unwrap();
-    let res = app
-        .db
-        .collection::<bson::Document>("agents")
-        .delete_one(bson::doc! { "_id": aid })
+    let aid = meshharbor_id::ObjectId::parse_str(&cfg.agent_id).unwrap();
+    let res = sqlx::query("DELETE FROM agents WHERE id = $1")
+        .bind(aid)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    assert_eq!(res.deleted_count, 1);
+    assert_eq!(res.rows_affected(), 1);
 
     let slot = meshharbord::token_slot::TokenSlot::new(cfg.agent_token.clone());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -713,8 +712,8 @@ fn urlencode(s: &str) -> String {
 
 /// Extract a hex ObjectId. The wire format is raw hex on both REST and WS
 /// paths — see `signaling::tests::object_ids_serialise_as_raw_hex_on_wire`.
-/// If a regression ever reverts to bson-extended JSON we want this helper
-/// to fail loudly, not paper over it.
+/// If a regression ever reverts to extended JSON objects (`{"$oid": ...}`),
+/// we want this helper to fail loudly, not paper over it.
 fn extract_oid(v: &Value) -> Option<String> {
     v.as_str().map(str::to_owned)
 }

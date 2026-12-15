@@ -2,17 +2,112 @@
 // Copyright (C) 2026 G ROX EOOD
 use std::collections::HashMap;
 
-use bson::{DateTime, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_db::{
+    Database,
+    sqlx::{self, Row},
+};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{AgentStatus, OsKind, TunnelClient};
-use mongodb::Database;
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{
+    DaoError, DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err,
+};
+
+const SELECT_COLS: &str = "id, tenant_id, owner_user_id, name, display_name, tags, \
+                           name_admin_set, machine_id, os, client_version, status, \
+                           last_seen_at, created_at, updated_at, deleted_at, token_gen";
+
+fn os_to_str(os: OsKind) -> &'static str {
+    match os {
+        OsKind::Linux => "linux",
+        OsKind::Macos => "macos",
+        OsKind::Windows => "windows",
+        OsKind::Android => "android",
+        OsKind::Ios => "ios",
+    }
+}
+
+fn str_to_os(raw: &str) -> DaoResult<OsKind> {
+    match raw {
+        "linux" => Ok(OsKind::Linux),
+        "macos" => Ok(OsKind::Macos),
+        "windows" => Ok(OsKind::Windows),
+        "android" => Ok(OsKind::Android),
+        "ios" => Ok(OsKind::Ios),
+        other => Err(DaoError::Other(format!(
+            "unknown tunnel_clients.os value: {other:?}"
+        ))),
+    }
+}
+
+fn status_to_str(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Online => "online",
+        AgentStatus::Offline => "offline",
+        AgentStatus::Unenrolled => "unenrolled",
+        AgentStatus::Quarantined => "quarantined",
+    }
+}
+
+fn str_to_status(raw: &str) -> DaoResult<AgentStatus> {
+    match raw {
+        "online" => Ok(AgentStatus::Online),
+        "offline" => Ok(AgentStatus::Offline),
+        "unenrolled" => Ok(AgentStatus::Unenrolled),
+        "quarantined" => Ok(AgentStatus::Quarantined),
+        other => Err(DaoError::Other(format!(
+            "unknown tunnel_clients.status value: {other:?}"
+        ))),
+    }
+}
+
+fn row_to_client(row: &sqlx::postgres::PgRow) -> DaoResult<TunnelClient> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+    let owner_user_id: ObjectId = row.try_get("owner_user_id").map_err(map_pg_err)?;
+    let name: String = row.try_get("name").map_err(map_pg_err)?;
+    let display_name: Option<String> = row.try_get("display_name").map_err(map_pg_err)?;
+    let tags: Vec<String> = row.try_get("tags").map_err(map_pg_err)?;
+    let name_admin_set: bool = row.try_get("name_admin_set").map_err(map_pg_err)?;
+    let machine_id: String = row.try_get("machine_id").map_err(map_pg_err)?;
+    let os_raw: String = row.try_get("os").map_err(map_pg_err)?;
+    let os = str_to_os(&os_raw)?;
+    let client_version: String = row.try_get("client_version").map_err(map_pg_err)?;
+    let status_raw: String = row.try_get("status").map_err(map_pg_err)?;
+    let status = str_to_status(&status_raw)?;
+    let last_seen_at: DateTime<Utc> = row.try_get("last_seen_at").map_err(map_pg_err)?;
+    let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_pg_err)?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_pg_err)?;
+    let deleted_at: Option<DateTime<Utc>> = row.try_get("deleted_at").map_err(map_pg_err)?;
+    let token_gen_i64: i64 = row.try_get("token_gen").map_err(map_pg_err)?;
+    let token_gen = u32::try_from(token_gen_i64).unwrap_or(u32::MAX);
+
+    Ok(TunnelClient {
+        id: Some(id),
+        tenant_id,
+        owner_user_id,
+        name,
+        display_name,
+        tags,
+        name_admin_set,
+        machine_id,
+        os,
+        client_version,
+        status,
+        last_seen_at,
+        created_at,
+        updated_at,
+        deleted_at,
+        token_gen,
+    })
+}
 
 /// Lightweight projected slice of a live tunnel client row for batched
 /// business-zone resolution during netmap fan-out.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct TunnelClientZoneFacts {
-    #[serde(rename = "_id")]
+    #[serde(rename = "_id", alias = "id")]
     pub id: ObjectId,
     pub tenant_id: ObjectId,
     pub machine_id: String,
@@ -20,15 +115,25 @@ pub struct TunnelClientZoneFacts {
     pub token_gen: u32,
 }
 
+#[derive(Clone)]
 pub struct TunnelClientDao {
-    pub base: BaseDao<TunnelClient>,
+    db: Database,
 }
 
 impl TunnelClientDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, TunnelClient::COLLECTION),
-        }
+        Self { db: db.clone() }
+    }
+
+    pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<TunnelClient> {
+        let sql = format!("SELECT {SELECT_COLS} FROM tunnel_clients WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_client(&row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -41,45 +146,55 @@ impl TunnelClientDao {
         os: OsKind,
         client_version: String,
     ) -> DaoResult<TunnelClient> {
-        let now = DateTime::now();
-        let client = TunnelClient {
-            id: None,
-            tenant_id,
-            owner_user_id,
-            name,
-            display_name: None,
-            tags: Vec::new(),
-            name_admin_set: false,
-            machine_id,
-            os,
-            client_version,
-            status: AgentStatus::Offline,
-            last_seen_at: now,
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-            // FR-103 — only a removal advances it.
-            token_gen: 0,
-        };
-        let id = self.base.insert_one(&client).await?;
-        self.base.find_by_id(id).await
+        let id = ObjectId::new();
+        let now = now_ms_truncated();
+        let empty_tags: Vec<String> = Vec::new();
+
+        let sql = format!(
+            "INSERT INTO tunnel_clients \
+                 (id, tenant_id, owner_user_id, name, display_name, tags, \
+                  name_admin_set, machine_id, os, client_version, status, \
+                  last_seen_at, created_at, updated_at, deleted_at, token_gen) \
+             VALUES ($1, $2, $3, $4, NULL, $5, FALSE, $6, $7, $8, $9, $10, $10, $10, NULL, 0) \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(tenant_id)
+            .bind(owner_user_id)
+            .bind(&name)
+            .bind(&empty_tags)
+            .bind(&machine_id)
+            .bind(os_to_str(os))
+            .bind(&client_version)
+            .bind(status_to_str(AgentStatus::Offline))
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_client(&row)
     }
 
     /// Locate a tunnel client by `(tenant_id, machine_id)` regardless
     /// of soft-delete state. Mirrors `AgentDao::find_by_tenant_and_machine`
     /// — the unique index covers soft-deleted rows, so the enroll path
-    /// calls this first and rehydrates instead of failing with E11000.
+    /// calls this first and rehydrates instead of failing with `23505`.
     pub async fn find_by_tenant_and_machine(
         &self,
         tenant_id: ObjectId,
         machine_id: &str,
     ) -> DaoResult<Option<TunnelClient>> {
-        self.base
-            .find_one(doc! {
-                "tenant_id": tenant_id,
-                "machine_id": machine_id,
-            })
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM tunnel_clients \
+             WHERE tenant_id = $1 AND machine_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(machine_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_client).transpose()
     }
 
     /// Refresh at re-enrollment: clear `deleted_at`, refresh
@@ -95,27 +210,28 @@ impl TunnelClientDao {
         os: OsKind,
         client_version: &str,
     ) -> DaoResult<TunnelClient> {
-        let os_bson = bson::to_bson(&os).unwrap_or(bson::Bson::Null);
-        self.base
-            .update_by_id(
-                client_id,
-                doc! {
-                    "$set": {
-                        "os": os_bson,
-                        "client_version": client_version,
-                        "updated_at": DateTime::now(),
-                        "deleted_at": bson::Bson::Null,
-                    }
-                },
-            )
-            .await?;
-        self.base
-            .update_one(
-                doc! { "_id": client_id, "name_admin_set": { "$ne": true } },
-                doc! { "$set": { "name": name } },
-            )
-            .await?;
-        self.base.find_by_id(client_id).await
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE tunnel_clients \
+             SET os = $2, \
+                 client_version = $3, \
+                 updated_at = $4, \
+                 deleted_at = NULL, \
+                 name = CASE WHEN name_admin_set THEN name ELSE $5 END \
+             WHERE id = $1 \
+             RETURNING {SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(client_id)
+            .bind(os_to_str(os))
+            .bind(client_version)
+            .bind(now)
+            .bind(name)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_client(&row)
     }
 
     pub async fn list_for_tenant(
@@ -123,13 +239,42 @@ impl TunnelClientDao {
         tenant_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<TunnelClient>> {
-        self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
-                params,
-            )
+        let per_page = params.clamped_per_page();
+        let total_i64: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tunnel_clients \
+             WHERE tenant_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(tenant_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let total = u64::try_from(total_i64).unwrap_or(0);
+
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM tunnel_clients \
+             WHERE tenant_id = $1 AND deleted_at IS NULL \
+             ORDER BY created_at DESC \
+             LIMIT $2 OFFSET $3"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(params.limit())
+            .bind(params.offset())
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        let items = rows
+            .iter()
+            .map(row_to_client)
+            .collect::<DaoResult<Vec<_>>>()?;
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: params.page.max(1),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total, per_page),
+        })
     }
 
     /// Every non-tombstoned tunnel client in the tenant, unpaginated —
@@ -139,82 +284,83 @@ impl TunnelClientDao {
         &self,
         tenant_id: ObjectId,
     ) -> DaoResult<Vec<TunnelClient>> {
-        self.base
-            .find_many(doc! { "tenant_id": tenant_id, "deleted_at": null }, None)
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM tunnel_clients \
+             WHERE tenant_id = $1 AND deleted_at IS NULL"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_client).collect()
     }
 
     /// S5 — active (non-tombstoned) tunnel clients in the tenant, for
     /// the plan cap check at enrollment.
     pub async fn count_active_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<u64> {
-        self.base
-            .count(doc! { "tenant_id": tenant_id, "deleted_at": null })
-            .await
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tunnel_clients \
+             WHERE tenant_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(tenant_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     /// The per-client lookup every admin route wants: this id, this tenant,
-    /// and LIVE. A removed client is `NotFound` here exactly as it is absent
-    /// from [`Self::list_for_tenant`] — the two disagreeing was #1829 (the
-    /// #1821 hole, on this DAO): `PUT …/tunnel-client/{id}` renamed and
-    /// re-tagged a tombstone, and a repeat `DELETE` re-ran the whole removal
-    /// on it and re-stamped the removal time.
-    ///
-    /// There is deliberately no un-suffixed `find_in_tenant` any more: a
-    /// caller chooses LIVE or [`Self::find_any_in_tenant`] by name, and the
-    /// compiler asks the question of every future call site too.
-    ///
-    /// The predicate is `deleted_at: null` (null OR absent) — the one every
-    /// live listing on this collection uses, so the two views agree by
-    /// construction. The `tunnel_clients` unique index is unconditional (same
-    /// re-enroll-rehydrates contract as `agents`), so no `$type: "null"`
-    /// partial-index rule binds here; see `BaseDao::find_live_by_id_in_tenant`.
+    /// and LIVE (#1829).
     pub async fn find_live_in_tenant(
         &self,
         tenant_id: ObjectId,
         client_id: ObjectId,
     ) -> DaoResult<TunnelClient> {
-        self.base
-            .find_live_by_id_in_tenant(tenant_id, client_id)
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM tunnel_clients \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL"
+        );
+        let row = sqlx::query(&sql)
+            .bind(client_id)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_client(&row)
     }
 
-    /// The per-client lookup that also returns a TOMBSTONE — for the two
-    /// readers whose job is the tombstone, and nothing else: the tunnel WS
-    /// connect-time check and the 60 s revocation poll (`ws::tunnel`). Both
-    /// read `deleted_at` to send the typed `rc:tunnel.revoked` the CLI logs
-    /// and stops reconnecting on. With a LIVE lookup a removal would reach
-    /// them as `Err(NotFound)` — the poll keeps the socket OPEN on an error
-    /// (a Mongo blip must not revoke a healthy fleet), so a deleted client
-    /// would never be kicked, and the connect path would drop the socket
-    /// with no frame, leaving the CLI reconnecting forever against what
-    /// reads as a network fault.
-    ///
-    /// Never for a write, never for an admin route — those are
-    /// [`Self::find_live_in_tenant`].
+    /// The per-client lookup that also returns a TOMBSTONE — for the tunnel WS
+    /// connect-time check and 60 s revocation poll (`ws::tunnel`).
     pub async fn find_any_in_tenant(
         &self,
         tenant_id: ObjectId,
         client_id: ObjectId,
     ) -> DaoResult<TunnelClient> {
-        self.base.find_by_id_in_tenant(tenant_id, client_id).await
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM tunnel_clients \
+             WHERE id = $1 AND tenant_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(client_id)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_client(&row)
     }
 
     /// Lightweight projected lookup for `owner_user_id` used by hot overlay
     /// ACL/source resolution.
     pub async fn find_owner_user_id(&self, id: ObjectId) -> DaoResult<ObjectId> {
-        #[derive(serde::Deserialize)]
-        struct OwnerProjection {
-            owner_user_id: ObjectId,
-        }
-
-        self.base
-            .collection()
-            .clone_with_type::<OwnerProjection>()
-            .find_one(doc! { "_id": id })
-            .projection(doc! { "_id": 0, "owner_user_id": 1 })
-            .await?
-            .map(|row| row.owner_user_id)
-            .ok_or(super::base::DaoError::NotFound)
+        sqlx::query_scalar("SELECT owner_user_id FROM tunnel_clients WHERE id = $1")
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)
     }
 
     /// Batched projected lookup for `owner_user_id` across a set of tunnel clients.
@@ -222,32 +368,27 @@ impl TunnelClientDao {
         &self,
         ids: &[ObjectId],
     ) -> DaoResult<HashMap<ObjectId, ObjectId>> {
-        #[derive(serde::Deserialize)]
-        struct OwnerRow {
-            #[serde(rename = "_id")]
-            id: ObjectId,
-            owner_user_id: ObjectId,
-        }
-
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut cursor = self
-            .base
-            .collection()
-            .clone_with_type::<OwnerRow>()
-            .find(doc! { "_id": { "$in": ids } })
-            .projection(doc! { "_id": 1, "owner_user_id": 1 })
-            .await?;
-        use futures::TryStreamExt;
-        let mut out = HashMap::with_capacity(ids.len());
-        while let Some(row) = cursor.try_next().await? {
-            out.insert(row.id, row.owner_user_id);
+        let rows = sqlx::query(
+            "SELECT id, owner_user_id FROM tunnel_clients WHERE id = ANY($1::text[])",
+        )
+        .bind(ids)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+            let owner_user_id: ObjectId = row.try_get("owner_user_id").map_err(map_pg_err)?;
+            out.insert(id, owner_user_id);
         }
         Ok(out)
     }
 
-    /// Batched projected lookup of live (`deleted_at: null`) tunnel-client
+    /// Batched projected lookup of live (`deleted_at IS NULL`) tunnel-client
     /// identity facts for business-zone resolution during a single netmap fan-out.
     pub async fn find_live_zone_facts_in_tenant(
         &self,
@@ -257,73 +398,71 @@ impl TunnelClientDao {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut cursor = self
-            .base
-            .collection()
-            .clone_with_type::<TunnelClientZoneFacts>()
-            .find(doc! {
-                "_id": { "$in": ids },
-                "tenant_id": tenant_id,
-                "deleted_at": null,
-            })
-            .projection(doc! {
-                "_id": 1,
-                "tenant_id": 1,
-                "machine_id": 1,
-                "token_gen": 1,
-            })
-            .await?;
-        use futures::TryStreamExt;
-        let mut out = HashMap::with_capacity(ids.len());
-        while let Some(row) = cursor.try_next().await? {
-            out.insert(row.id, row);
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, machine_id, token_gen \
+             FROM tunnel_clients \
+             WHERE id = ANY($1::text[]) \
+               AND tenant_id = $2 \
+               AND deleted_at IS NULL",
+        )
+        .bind(ids)
+        .bind(tenant_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+            let row_tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+            let machine_id: String = row.try_get("machine_id").map_err(map_pg_err)?;
+            let token_gen_i64: i64 = row.try_get("token_gen").map_err(map_pg_err)?;
+            let token_gen = u32::try_from(token_gen_i64).unwrap_or(u32::MAX);
+            out.insert(
+                id,
+                TunnelClientZoneFacts {
+                    id,
+                    tenant_id: row_tenant_id,
+                    machine_id,
+                    token_gen,
+                },
+            );
         }
         Ok(out)
     }
 
-    /// The filter every ADMIN-driven setter below writes through: this row,
-    /// in this tenant, and LIVE (#1829). The routes look the client up live
-    /// first; this closes the window between that read and the write, and
-    /// holds for a caller that never did the read ("a gate applies at every
-    /// entry point, or it is a courtesy"). A tombstone matches nothing, so the
-    /// setter reports `false` and the removal time it carries stays as it was.
-    ///
-    /// The DEVICE-written fields (`mark_status`, `touch_heartbeat`) keep the
-    /// plain by-id filter: their writer is the tunnel WS handler, which only
-    /// runs after the connect-time check admitted a live row and whose poll
-    /// re-reads the row before every heartbeat. `rehydrate` is the one write
-    /// whose JOB is the tombstone (re-enrolment revives it) and keeps its own
-    /// filter too.
-    fn live_row(tenant_id: ObjectId, client_id: ObjectId) -> bson::Document {
-        doc! { "_id": client_id, "tenant_id": tenant_id, "deleted_at": null }
-    }
-
     pub async fn mark_status(&self, client_id: ObjectId, status: AgentStatus) -> DaoResult<bool> {
-        self.base
-            .update_by_id(
-                client_id,
-                doc! {
-                    "$set": {
-                        "status": bson::to_bson(&status).unwrap(),
-                        "last_seen_at": DateTime::now(),
-                    }
-                },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE tunnel_clients \
+             SET status = $2, last_seen_at = $3, updated_at = $3 \
+             WHERE id = $1",
+        )
+        .bind(client_id)
+        .bind(status_to_str(status))
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Per plan §"What changed from v1" #4 — the WS handler polls
     /// this row every 60 s and closes the connection if `status`
     /// leaves `{Online, Offline}` (e.g. an admin sets `Quarantined`).
-    /// The 60 s lag is acceptable for v1; a Redis pub/sub fast-path
-    /// is a 3-day add later if it bites in practice.
     pub async fn touch_heartbeat(&self, client_id: ObjectId) -> DaoResult<bool> {
-        self.base
-            .update_by_id(
-                client_id,
-                doc! { "$set": { "last_seen_at": DateTime::now() } },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE tunnel_clients \
+             SET last_seen_at = $2, updated_at = $2 \
+             WHERE id = $1",
+        )
+        .bind(client_id)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn rename(
@@ -332,12 +471,20 @@ impl TunnelClientDao {
         client_id: ObjectId,
         name: &str,
     ) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                Self::live_row(tenant_id, client_id),
-                doc! { "$set": { "name": name, "name_admin_set": true } },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE tunnel_clients \
+             SET name = $3, name_admin_set = TRUE, updated_at = $4 \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(client_id)
+        .bind(tenant_id)
+        .bind(name)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Set/clear the friendly display label (display-only, like the agent's).
@@ -347,13 +494,20 @@ impl TunnelClientDao {
         client_id: ObjectId,
         display_name: Option<&str>,
     ) -> DaoResult<bool> {
-        let update = match display_name {
-            Some(v) => doc! { "$set": { "display_name": v } },
-            None => doc! { "$unset": { "display_name": "" } },
-        };
-        self.base
-            .update_one(Self::live_row(tenant_id, client_id), update)
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE tunnel_clients \
+             SET display_name = $3, updated_at = $4 \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(client_id)
+        .bind(tenant_id)
+        .bind(display_name)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Replace the client's whole tag list.
@@ -363,42 +517,60 @@ impl TunnelClientDao {
         client_id: ObjectId,
         tags: &[String],
     ) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                Self::live_row(tenant_id, client_id),
-                doc! { "$set": { "tags": tags.to_vec() } },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE tunnel_clients \
+             SET tags = $3, updated_at = $4 \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(client_id)
+        .bind(tenant_id)
+        .bind(tags)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn quarantine(&self, tenant_id: ObjectId, client_id: ObjectId) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                Self::live_row(tenant_id, client_id),
-                doc! { "$set": {
-                    "status": bson::to_bson(&AgentStatus::Quarantined).unwrap(),
-                    "updated_at": DateTime::now(),
-                } },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE tunnel_clients \
+             SET status = $3, updated_at = $4 \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(client_id)
+        .bind(tenant_id)
+        .bind(status_to_str(AgentStatus::Quarantined))
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Tombstone a LIVE row. `deleted_at` is the removal time and is written
     /// once: a repeat on a tombstone matches nothing and reports `false`
-    /// rather than re-stamping it. The route 404s a repeat `DELETE` before
-    /// reaching here (#1829).
-    /// FR-103: the same update advances `token_gen`, so every tunnel-client
-    /// token minted before the removal is refused, including after the same
-    /// laptop re-enrolls and revives the row (as `AgentDao::soft_delete`).
+    /// rather than re-stamping it (#1829).
+    /// FR-103: the same update atomically advances `token_gen`, so every
+    /// tunnel-client token minted before the removal is refused, including
+    /// after the same laptop re-enrolls and revives the row.
     pub async fn soft_delete(&self, tenant_id: ObjectId, client_id: ObjectId) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                Self::live_row(tenant_id, client_id),
-                doc! {
-                    "$set": { "deleted_at": DateTime::now() },
-                    "$inc": { "token_gen": 1 },
-                },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE tunnel_clients \
+             SET deleted_at = $3, \
+                 updated_at = $3, \
+                 token_gen = token_gen + 1 \
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(client_id)
+        .bind(tenant_id)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 }

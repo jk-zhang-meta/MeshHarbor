@@ -23,7 +23,7 @@ pub mod wireguard;
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result, anyhow};
@@ -86,6 +86,15 @@ pub trait Outbound: Send + Sync + 'static {
     async fn shutdown(&self) {}
 
     async fn dial_tcp(&self, target: &TargetAddr) -> Result<OutboundStream>;
+
+    /// Open a short-lived TCP stream exclusively for latency probing.
+    /// Pooled transports (e.g., Hysteria2) override this with an isolated ephemeral
+    /// connection closed immediately when the probe stream drops so probes never leave
+    /// idle keepalive sessions running.
+    async fn dial_tcp_probe(&self, target: &TargetAddr) -> Result<OutboundStream> {
+        self.dial_tcp(target).await
+    }
+
     async fn dial_udp(&self, target: &TargetAddr) -> Result<Box<dyn OutboundUdpSocket>>;
 }
 
@@ -396,6 +405,15 @@ impl ServerCertVerifier for InsecureSkipVerify {
     }
 }
 
+fn shared_webpki_root_store() -> Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    Arc::clone(ROOTS.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(root_store)
+    }))
+}
+
 pub fn build_rustls_client_config(
     alpn: &[Vec<u8>],
     skip_cert_verify: bool,
@@ -418,13 +436,13 @@ pub fn build_rustls_client_config(
             .with_custom_certificate_verifier(Arc::new(InsecureSkipVerify { provider }))
             .with_no_client_auth()
     } else {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         builder
-            .with_root_certificates(root_store)
+            .with_root_certificates(shared_webpki_root_store())
             .with_no_client_auth()
     };
 
+    // Explicitly forbid 0-RTT early data to prevent replay across outbounds.
+    cfg.enable_early_data = false;
     if !alpn.is_empty() {
         cfg.alpn_protocols = alpn.to_vec();
     }

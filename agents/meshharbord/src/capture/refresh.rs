@@ -125,7 +125,7 @@ pub fn of_mode_timings(
 pub fn of_x11_primary() -> Option<u16> {
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::{ConnectionExt as _, ModeFlag};
-    let (conn, screen) = x11rb::connect(None).ok()?;
+    let (conn, screen) = crate::virtual_desktop::connect_x11()?;
     let root = conn.setup().roots.get(screen)?.root;
     let output = conn
         .randr_get_output_primary(root)

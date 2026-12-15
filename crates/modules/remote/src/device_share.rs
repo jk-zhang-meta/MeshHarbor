@@ -5,7 +5,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use meshharbor_core::{
     ApiError,
     device_share::{
@@ -14,6 +14,7 @@ use meshharbor_core::{
     extractors::auth::AuthUser,
 };
 use meshharbor_db::models::{DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::{
     models::{ConsentMode, DeviceAccessFeature, DeviceAccessFeatures, EndReason},
     permissions::Permissions,
@@ -186,7 +187,7 @@ pub(crate) async fn scope_for_request(
     if access.grant.device_id != *agent_id || !within_grant(&access.grant, *permissions) {
         return Err("Share does not permit this device and requested services".into());
     }
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     if access
         .effective_expires_at_for_operations(requested_operations(*permissions))
         .is_none_or(|until| until <= now)
@@ -252,15 +253,14 @@ pub(crate) async fn session_authz(
     };
     let tenant = state
         .tenants
-        .base
         .find_by_id(access.agent.tenant_id)
         .await
         .map_err(|e| e.to_string())?;
     let effective_expires_at = access
         .effective_expires_at_for_operations(requested_operations(scope.asked))
         .ok_or_else(|| "Device holder did not allow these shared capabilities".to_string())?;
-    let secs = (effective_expires_at.timestamp_millis() - DateTime::now().timestamp_millis()).max(0)
-        as u64
+    let secs = (effective_expires_at.timestamp_millis() - now_ms_truncated().timestamp_millis())
+        .max(0) as u64
         / 1000;
     if secs == 0 {
         return Err("Share expires too soon to start a session".into());
@@ -306,7 +306,7 @@ pub(crate) async fn live_scope_valid(
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         let op = requested_operation(scope.asked).map_err(ApiError::Forbidden)?;
         let a = authorize_grant(&state.core, scope.recipient, scope.grant_id, op).await?;
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         if a.effective_expires_at_for_operations(requested_operations(scope.asked))
             .is_none_or(|until| until <= now)
         {
@@ -340,7 +340,7 @@ pub(crate) async fn live_scope_valid(
         {
             return Err(ApiError::Forbidden("Shared device policy changed".into()));
         }
-        let tenant = state.tenants.base.find_by_id(a.agent.tenant_id).await?;
+        let tenant = state.tenants.find_by_id(a.agent.tenant_id).await?;
         use meshharbor_db::models::RcFeaturePolicy;
         if effective.contains(Permissions::FILES)
             && (tenant.settings.rc_session.files == RcFeaturePolicy::Off
@@ -424,13 +424,13 @@ fn narrow_remote_device_permissions(
     grant: &DeviceShareGrant,
     invite_ceiling: Option<&InviteShareCeiling>,
     host_features: Option<DeviceAccessFeatures>,
-    now: DateTime,
-) -> Result<(DeviceSharePermissions, DateTime), ApiError> {
+    now: DateTime<Utc>,
+) -> Result<(DeviceSharePermissions, DateTime<Utc>), ApiError> {
     if !grant.live_at(now) {
         return Err(ApiError::Forbidden("Device share has expired".into()));
     }
     let op_deadline =
-        |op: DeviceShareOperation, feature: DeviceAccessFeature| -> Option<DateTime> {
+        |op: DeviceShareOperation, feature: DeviceAccessFeature| -> Option<DateTime<Utc>> {
             if !grant.allows(op) {
                 return None;
             }
@@ -481,8 +481,8 @@ fn narrow_remote_device_permissions(
     // Compute `effective_expires_at` strictly over the permitted remote ops so
     // revoked capabilities or SSH-only invitation rows never distort remote UI
     // expiry or overstate combined session lifetime.
-    let mut effective_until: Option<DateTime> = None;
-    let mut tighten = |until: DateTime| {
+    let mut effective_until: Option<DateTime<Utc>> = None;
+    let mut tighten = |until: DateTime<Utc>| {
         effective_until = Some(match effective_until {
             Some(cur) => cur.min(until),
             None => until,
@@ -514,7 +514,7 @@ pub async fn device(
 ) -> Result<Json<SharedRemoteDevice>, ApiError> {
     let id =
         ObjectId::parse_str(id).map_err(|_| ApiError::BadRequest("Invalid share ID".into()))?;
-    let g = DeviceShareDao::new(&state.db).base.find_by_id(id).await?;
+    let g = DeviceShareDao::new(&state.db).find_by_id(id).await?;
     if g.recipient_user_id != auth.user_id {
         return Err(ApiError::NotFound("Share not found".into()));
     }
@@ -525,7 +525,7 @@ pub async fn device(
         a.grant.owner_user_id,
     )
     .await?;
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let (permissions, effective_expires_at) =
         narrow_remote_device_permissions(&a.grant, a.invite_ceiling.as_ref(), host_features, now)?;
     Ok(Json(SharedRemoteDevice {
@@ -655,7 +655,7 @@ mod tests {
         ] {
             assert!(requested_operation(p).is_err())
         }
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let mut g = DeviceShareGrant {
             id: None,
             device_id: ObjectId::new(),
@@ -700,12 +700,12 @@ mod tests {
     #[test]
     fn narrow_remote_device_permissions_preserves_files_when_desktop_revoked_and_strips_revoked_ops()
      {
-        let now = DateTime::from_millis(1_000_000);
-        let grant_until = DateTime::from_millis(9_000_000);
-        let files_until = DateTime::from_millis(3_000_000);
-        let ssh_until = DateTime::from_millis(8_000_000);
-        let view_until = DateTime::from_millis(4_000_000);
-        let ctrl_until = DateTime::from_millis(2_500_000);
+        let now = meshharbor_id::from_millis(1_000_000);
+        let grant_until = meshharbor_id::from_millis(9_000_000);
+        let files_until = meshharbor_id::from_millis(3_000_000);
+        let ssh_until = meshharbor_id::from_millis(8_000_000);
+        let view_until = meshharbor_id::from_millis(4_000_000);
+        let ctrl_until = meshharbor_id::from_millis(2_500_000);
 
         let full_grant = DeviceShareGrant {
             id: Some(ObjectId::new()),

@@ -50,6 +50,12 @@ function syncFullscreenTarget() {
   fullscreenEl.value = (document.fullscreenElement as HTMLElement | null) ?? undefined
 }
 
+function syncDocumentHiddenClass() {
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.toggle('mh-doc-hidden', document.hidden)
+  }
+}
+
 function handlePageHide() {
   onDeviceLoginPageHide(route?.fullPath)
 }
@@ -73,12 +79,15 @@ watch([() => route?.fullPath, () => locale.value], updateDocumentTitle, { immedi
 
 onMounted(() => {
   updateDocumentTitle()
+  syncDocumentHiddenClass()
   document.addEventListener('fullscreenchange', syncFullscreenTarget)
+  document.addEventListener('visibilitychange', syncDocumentHiddenClass)
   window.addEventListener('pagehide', handlePageHide)
   syncFullscreenTarget()
 })
 onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', syncFullscreenTarget)
+  document.removeEventListener('visibilitychange', syncDocumentHiddenClass)
   window.removeEventListener('pagehide', handlePageHide)
 })
 </script>

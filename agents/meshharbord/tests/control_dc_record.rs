@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::RecordingActivityKind;
 use meshharbor_remote_control::signaling::ClientMsg;
 use meshharbord::consent::{ConsentBroker, Mode};

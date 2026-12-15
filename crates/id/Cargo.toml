@@ -1,0 +1,20 @@
+[package]
+name = "meshharbor-id"
+license = "AGPL-3.0-only"
+publish = false
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+sqlx = ["dep:sqlx"]
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+sqlx = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

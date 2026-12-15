@@ -6,9 +6,10 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use bson::{doc, oid::ObjectId};
-use meshharbor_db::models::{AccountApprovalState, NativeSshAuthorization, User};
-use meshharbor_remote_control::models::{Agent, OsKind};
+use meshharbor_db::models::{AccountApprovalState, NativeSshAuditEvent, NativeSshAuthorization};
+use meshharbor_db::sqlx::{self, Row, postgres::PgRow};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
+use meshharbor_remote_control::models::OsKind;
 use meshharbor_services::dao::agent::AgentDao;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,13 +46,16 @@ async fn actor(app: &TestApp, name: &str, fixed: Option<ObjectId>) -> Actor {
     user.id = Some(id);
     user.is_verified = true;
     user.account_approval.state = AccountApprovalState::Approved;
-    let users = app.db.collection::<User>("users");
-    if id != original {
-        users.delete_one(doc! {"_id": original}).await.unwrap();
-        users.insert_one(&user).await.unwrap();
-    } else {
-        users.replace_one(doc! {"_id": id}, &user).await.unwrap();
-    }
+    let approval_json = serde_json::to_value(&user.account_approval).unwrap();
+    sqlx::query(
+        "UPDATE users SET id = $1, is_verified = TRUE, account_approval = $2 WHERE id = $3",
+    )
+    .bind(id)
+    .bind(approval_json)
+    .bind(original)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let token = app
         .state
         .auth
@@ -96,6 +100,101 @@ async fn set_tenant_ssh(app: &TestApp, tenant: ObjectId, owner: &Actor, enabled:
     .await;
     assert_eq!(body["remote_ssh_enabled"].as_bool(), Some(enabled));
 }
+
+async fn enable_synthetic_ssh_device(app: &TestApp, device: ObjectId) {
+    sqlx::query(
+        "UPDATE agents \
+         SET ssh_host_pubkey = $1, \
+             ssh_policy = ssh_policy || '{\"mode\":\"on\",\"consent_mode\":\"auto\"}'::jsonb, \
+             capabilities = jsonb_set(\
+                 capabilities, \
+                 '{rpc}', \
+                 '[\"ssh\",\"ssh-consent\",\"shared-session-lease-v1\",\"shared-ssh-stream-v1\"]'::jsonb, \
+                 true\
+             ) \
+         WHERE id = $2",
+    )
+    .bind(public_key())
+    .bind(device)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+}
+
+async fn find_authorization(
+    app: &TestApp,
+    authorization_id: ObjectId,
+) -> Option<NativeSshAuthorization> {
+    let row = sqlx::query(
+        "SELECT id, authorization_id, client_hash, client_slot, share_hash, share_slot, \
+                share_grant_id, public_key, code_challenge, user_code_hash, device_code_hash, \
+                session_secs, state, polls, scope, preview_scope, preview_revision_hash, \
+                grant_hash, grant_expires_at, used_at, updated_at, created_at, expires_at \
+         FROM native_ssh_authorizations \
+         WHERE authorization_id = $1",
+    )
+    .bind(authorization_id)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()?;
+    let client_slot: i32 = row.try_get("client_slot").unwrap();
+    let share_slot: Option<i32> = row.try_get("share_slot").unwrap();
+    let session_secs: i64 = row.try_get("session_secs").unwrap();
+    let polls: i32 = row.try_get("polls").unwrap();
+    let scope_val: Option<Value> = row.try_get("scope").unwrap();
+    let preview_scope_val: Option<Value> = row.try_get("preview_scope").unwrap();
+    Some(NativeSshAuthorization {
+        id: Some(row.try_get("id").unwrap()),
+        authorization_id: row.try_get("authorization_id").unwrap(),
+        client_hash: row.try_get("client_hash").unwrap(),
+        client_slot: u32::try_from(client_slot).unwrap_or(0),
+        share_hash: row.try_get("share_hash").unwrap(),
+        share_slot: share_slot.map(|v| u32::try_from(v).unwrap_or(0)),
+        share_grant_id: row.try_get("share_grant_id").unwrap(),
+        public_key: row.try_get("public_key").unwrap(),
+        code_challenge: row.try_get("code_challenge").unwrap(),
+        user_code_hash: row.try_get("user_code_hash").unwrap(),
+        device_code_hash: row.try_get("device_code_hash").unwrap(),
+        session_secs: u64::try_from(session_secs).unwrap_or(0),
+        state: row.try_get("state").unwrap(),
+        polls: u32::try_from(polls).unwrap_or(0),
+        scope: scope_val.map(|v| serde_json::from_value(v).unwrap()),
+        preview_scope: preview_scope_val.map(|v| serde_json::from_value(v).unwrap()),
+        preview_revision_hash: row.try_get("preview_revision_hash").unwrap(),
+        grant_hash: row.try_get("grant_hash").unwrap(),
+        grant_expires_at: row.try_get("grant_expires_at").unwrap(),
+        used_at: row.try_get("used_at").unwrap(),
+        updated_at: row.try_get("updated_at").unwrap(),
+        created_at: row.try_get("created_at").unwrap(),
+        expires_at: row.try_get("expires_at").unwrap(),
+    })
+}
+
+fn row_to_audit_event(row: &PgRow) -> NativeSshAuditEvent {
+    let session_secs: Option<i64> = row.try_get("session_secs").unwrap();
+    NativeSshAuditEvent {
+        id: Some(row.try_get("id").unwrap()),
+        authorization_id: row.try_get("authorization_id").unwrap(),
+        share_grant_id: row.try_get("share_grant_id").unwrap(),
+        tenant_id: row.try_get("tenant_id").unwrap(),
+        device_id: row.try_get("device_id").unwrap(),
+        owner_user_id: row.try_get("owner_user_id").unwrap(),
+        recipient_user_id: row.try_get("recipient_user_id").unwrap(),
+        grant_id: row.try_get("grant_id").unwrap(),
+        public_key_fingerprint: row.try_get("public_key_fingerprint").unwrap(),
+        session_id: row.try_get("session_id").unwrap(),
+        ssh_account: row.try_get("ssh_account").unwrap(),
+        session_secs: session_secs.map(|v| u64::try_from(v).unwrap_or(0)),
+        stage: row.try_get("stage").unwrap(),
+        outcome: row.try_get("outcome").unwrap(),
+        reason: row.try_get("reason").unwrap(),
+        at: row.try_get("at").unwrap(),
+    }
+}
+
+const AUDIT_COLS: &str = "id, authorization_id, share_grant_id, tenant_id, device_id, \
+    owner_user_id, recipient_user_id, grant_id, public_key_fingerprint, session_id, \
+    ssh_account, session_secs, stage, outcome, reason, at";
 
 async fn approve_request(app: &TestApp, recipient: &Actor, share: &Value) -> Value {
     let started = json_response(
@@ -219,10 +318,7 @@ async fn tenant_policy_aba() {
         .unwrap()
         .id
         .unwrap();
-    app.db.collection::<Agent>("agents").update_one(doc! {"_id": device}, doc! {"$set": {
-        "ssh_host_pubkey": public_key(), "ssh_policy.mode": "on", "ssh_policy.consent_mode": "auto",
-        "capabilities.rpc": ["ssh", "ssh-consent", "shared-session-lease-v1", "shared-ssh-stream-v1"],
-    }}).await.unwrap();
+    enable_synthetic_ssh_device(&app, device).await;
     let share = json_response(
         app.auth_post("/api/device-shares", &owner.token)
             .json(
@@ -243,19 +339,14 @@ async fn tenant_policy_aba() {
     let started = approve_request(&app, &recipient, &share).await;
     let authorization_id =
         ObjectId::parse_str(started["authorization_id"].as_str().unwrap()).unwrap();
-    let authorizations = app
-        .db
-        .collection::<NativeSshAuthorization>(NativeSshAuthorization::COLLECTION);
-    let before = authorizations
-        .find_one(doc! {"authorization_id": authorization_id})
+    let before = find_authorization(&app, authorization_id)
         .await
-        .unwrap()
         .expect("approved authorization exists");
     assert_eq!(before.state, "approved");
     assert!(before.grant_hash.is_none() && before.grant_expires_at.is_none());
     eprintln!("X17_REVISION stage=approval complete");
 
-    // Exercise the production management handler/DAO, not a fixture-only $set.
+    // Exercise the production management handler/DAO, not a fixture-only raw write.
     eprintln!("X17_REVISION stage=policy_off begin");
     set_tenant_ssh(&app, tenant, &owner, false).await;
     eprintln!("X17_REVISION stage=policy_off complete");
@@ -268,10 +359,8 @@ async fn tenant_policy_aba() {
     let status = response.status().as_u16();
     let body: Value = response.json().await.expect("exchange response JSON");
     let no_grant = body.get("grant").is_none();
-    let after = authorizations
-        .find_one(doc! {"authorization_id": authorization_id})
+    let after = find_authorization(&app, authorization_id)
         .await
-        .unwrap()
         .expect("authorization still exists after rejected exchange");
     let not_exchanged = after.state != "exchanged";
     let no_stored_grant = after.grant_hash.is_none() && after.grant_expires_at.is_none();
@@ -294,18 +383,21 @@ async fn tenant_policy_aba() {
             .as_str()
             .is_some_and(|grant| !grant.is_empty())
     );
-    let fresh_row = authorizations
-        .find_one(doc! {"authorization_id": ObjectId::parse_str(fresh["authorization_id"].as_str().unwrap()).unwrap()})
-        .await.unwrap().unwrap();
+    let fresh_row = find_authorization(
+        &app,
+        ObjectId::parse_str(fresh["authorization_id"].as_str().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(fresh_row.state == "exchanged" && fresh_row.grant_hash.is_some());
     eprintln!("X17_REVISION stage=fresh_approval complete");
 
     eprintln!("X17_REVISION stage=legacy_revision begin");
     let legacy = approve_request(&app, &recipient, &share).await;
     let legacy_id = ObjectId::parse_str(legacy["authorization_id"].as_str().unwrap()).unwrap();
-    app.db
-        .collection::<bson::Document>("tenants")
-        .update_one(doc! {"_id": tenant}, doc! {"$unset": {"security_rev": ""}})
+    sqlx::query("UPDATE tenants SET security_rev = NULL WHERE id = $1")
+        .bind(tenant)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let missing_tenant = json_response(
@@ -318,14 +410,15 @@ async fn tenant_policy_aba() {
 
     // A genuine management write can initialize the legacy tenant, but must
     // not make an approval without a revision binding exchangeable again.
-    app.db
-        .collection::<bson::Document>(NativeSshAuthorization::COLLECTION)
-        .update_one(
-            doc! {"authorization_id": legacy_id},
-            doc! {"$unset": {"scope.binding.security.tenant_security_rev": ""}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE native_ssh_authorizations \
+         SET scope = scope #- '{binding,security,tenant_security_rev}' \
+         WHERE authorization_id = $1",
+    )
+    .bind(legacy_id)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     set_tenant_ssh(&app, tenant, &owner, true).await;
     let missing_binding = json_response(
         exchange(&app, &legacy).await,
@@ -334,11 +427,7 @@ async fn tenant_policy_aba() {
     )
     .await;
     assert!(missing_binding.get("grant").is_none());
-    let legacy_row = authorizations
-        .find_one(doc! {"authorization_id": legacy_id})
-        .await
-        .unwrap()
-        .unwrap();
+    let legacy_row = find_authorization(&app, legacy_id).await.unwrap();
     assert!(
         legacy_row.state == "approved"
             && legacy_row.grant_hash.is_none()
@@ -346,40 +435,45 @@ async fn tenant_policy_aba() {
     );
     eprintln!("X17_REVISION stage=legacy_revision complete");
 
-    // Same numeric value, wrong BSON width: it must not match an Int64
-    // approval or become usable through the administrative fallback.
+    // Non-positive BIGINT revision must not match an approval or become usable
+    // through the administrative fallback (PostgreSQL rejects non-integer types
+    // at the column level).
     eprintln!("X17_REVISION stage=integer_width begin");
     let narrow = approve_request(&app, &recipient, &share).await;
-    app.db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            doc! {"_id": tenant},
-            doc! {"$set": {"security_rev": bson::Bson::Int32(1)}},
-        )
+    assert!(
+        sqlx::query("UPDATE tenants SET security_rev = 'invalid' WHERE id = $1")
+            .bind(tenant)
+            .execute(app.db.pool())
+            .await
+            .is_err(),
+        "PostgreSQL BIGINT column must reject non-integer security_rev"
+    );
+    sqlx::query("UPDATE tenants SET security_rev = 0 WHERE id = $1")
+        .bind(tenant)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let refused = json_response(
         exchange(&app, &narrow).await,
         403,
-        "Int32 is not a valid revision",
+        "non-positive BIGINT is not a valid revision",
     )
     .await;
     assert!(refused.get("grant").is_none());
     set_tenant_ssh(&app, tenant, &owner, false).await;
-    let stored = app
-        .db
-        .collection::<bson::Document>("tenants")
-        .find_one(doc! {"_id": tenant})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.get("security_rev"), Some(&bson::Bson::Int32(1)));
-    let row = authorizations
-        .find_one(doc! {"authorization_id":
-        ObjectId::parse_str(narrow["authorization_id"].as_str().unwrap()).unwrap()})
-        .await
-        .unwrap()
-        .unwrap();
+    let stored_rev: Option<i64> =
+        sqlx::query_scalar("SELECT security_rev FROM tenants WHERE id = $1")
+            .bind(tenant)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored_rev, Some(0_i64));
+    let row = find_authorization(
+        &app,
+        ObjectId::parse_str(narrow["authorization_id"].as_str().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(row.state == "approved" && row.grant_hash.is_none());
     eprintln!("X17_REVISION stage=integer_width complete");
 }
@@ -429,27 +523,20 @@ async fn tenant_revision_writes() {
     let restored = app.state.tenants.set_archived(id, false).await.unwrap();
     assert!(restored.security_revision() == Some(5) && !restored.is_archived);
 
-    let documents = app.db.collection::<bson::Document>("tenants");
-    for (case, invalid) in [
-        bson::Bson::Null,
-        bson::Bson::Boolean(true),
-        bson::Bson::String("1".into()),
-        bson::Bson::Double(1.0),
-        bson::Bson::Int32(1),
-        bson::Bson::Int64(0),
-        bson::Bson::Int64(-1),
-        bson::Bson::Int64(i64::MAX),
-        bson::Bson::Array(vec![bson::Bson::Int64(1)]),
-        bson::Bson::Document(doc! {"value": 1_i64}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        documents
-            .update_one(
-                doc! {"_id": id},
-                doc! {"$set": {"security_rev": invalid.clone()}},
-            )
+    // PostgreSQL BIGINT enforces type safety at the database boundary; test the
+    // invalid BIGINT sentinels that must preserve management and deny native authority.
+    assert!(
+        sqlx::query("UPDATE tenants SET security_rev = 'invalid' WHERE id = $1")
+            .bind(id)
+            .execute(app.db.pool())
+            .await
+            .is_err()
+    );
+    for (case, invalid) in [0_i64, -1_i64, i64::MAX].into_iter().enumerate() {
+        sqlx::query("UPDATE tenants SET security_rev = $1 WHERE id = $2")
+            .bind(invalid)
+            .bind(id)
+            .execute(app.db.pool())
             .await
             .unwrap();
         let closed = app
@@ -466,7 +553,12 @@ async fn tenant_revision_writes() {
             .await
             .unwrap();
         let restored = app.state.tenants.set_archived(id, false).await.unwrap();
-        let after = documents.find_one(doc! {"_id": id}).await.unwrap().unwrap();
+        let after: Option<i64> =
+            sqlx::query_scalar("SELECT security_rev FROM tenants WHERE id = $1")
+                .bind(id)
+                .fetch_one(app.db.pool())
+                .await
+                .unwrap();
         assert!(
             !closed.settings.remote_ssh_enabled
                 && archived.is_archived
@@ -475,16 +567,18 @@ async fn tenant_revision_writes() {
                 && closed.security_revision().is_none()
                 && [&closed, &archived, &reopened, &restored]
                     .iter()
-                    .all(|row| row.security_rev.as_ref() == Some(&invalid))
-                && after.get("security_rev") == Some(&invalid),
+                    .all(|row| row.security_rev == Some(invalid))
+                && after == Some(invalid),
             "invalid revision case {case} must preserve management and deny native authority"
         );
     }
 
-    // A recovered valid Int64 uses the incrementing path, not the invalid
+    // A recovered valid BIGINT uses the incrementing path, not the invalid
     // fallback. This sequential check does not claim to exercise the CAS race.
-    documents
-        .update_one(doc! {"_id": id}, doc! {"$set": {"security_rev": 7_i64}})
+    sqlx::query("UPDATE tenants SET security_rev = $1 WHERE id = $2")
+        .bind(7_i64)
+        .bind(id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let recovered = app
@@ -495,8 +589,9 @@ async fn tenant_revision_writes() {
         .unwrap();
     assert!(recovered.security_revision() == Some(8) && !recovered.settings.remote_ssh_enabled);
 
-    documents
-        .update_one(doc! {"_id": id}, doc! {"$unset": {"security_rev": ""}})
+    sqlx::query("UPDATE tenants SET security_rev = NULL WHERE id = $1")
+        .bind(id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let initialized = app
@@ -506,8 +601,9 @@ async fn tenant_revision_writes() {
         .await
         .unwrap();
     assert!(initialized.security_revision() == Some(1) && !initialized.settings.remote_ssh_enabled);
-    documents
-        .update_one(doc! {"_id": id}, doc! {"$unset": {"security_rev": ""}})
+    sqlx::query("UPDATE tenants SET security_rev = NULL WHERE id = $1")
+        .bind(id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let initialized = app.state.tenants.set_archived(id, true).await.unwrap();
@@ -515,11 +611,10 @@ async fn tenant_revision_writes() {
 
     // The last representable increment exhausts native authority. Later
     // management still works without wrapping or changing the raw counter.
-    documents
-        .update_one(
-            doc! {"_id": id},
-            doc! {"$set": {"security_rev": i64::MAX - 1}},
-        )
+    sqlx::query("UPDATE tenants SET security_rev = $1 WHERE id = $2")
+        .bind(i64::MAX - 1)
+        .bind(id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let last = app
@@ -529,17 +624,18 @@ async fn tenant_revision_writes() {
         .await
         .unwrap();
     assert!(
-        last.security_rev == Some(bson::Bson::Int64(i64::MAX))
+        last.security_rev == Some(i64::MAX)
             && last.security_revision().is_none()
             && last.settings.remote_ssh_enabled
     );
     let restored = app.state.tenants.set_archived(id, false).await.unwrap();
-    assert!(!restored.is_archived && restored.security_rev == Some(bson::Bson::Int64(i64::MAX)));
-    let after = documents.find_one(doc! {"_id": id}).await.unwrap().unwrap();
-    assert_eq!(
-        after.get("security_rev"),
-        Some(&bson::Bson::Int64(i64::MAX))
-    );
+    assert!(!restored.is_archived && restored.security_rev == Some(i64::MAX));
+    let after: Option<i64> = sqlx::query_scalar("SELECT security_rev FROM tenants WHERE id = $1")
+        .bind(id)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(after, Some(i64::MAX));
 }
 
 /// Invalid counters must close native authorization without preventing the
@@ -585,10 +681,7 @@ async fn restriction_fixture(
         .unwrap()
         .id
         .unwrap();
-    app.db.collection::<Agent>("agents").update_one(doc! {"_id": device}, doc! {"$set": {
-        "ssh_host_pubkey": public_key(), "ssh_policy.mode": "on", "ssh_policy.consent_mode": "auto",
-        "capabilities.rpc": ["ssh", "ssh-consent", "shared-session-lease-v1", "shared-ssh-stream-v1"],
-    }}).await.unwrap();
+    enable_synthetic_ssh_device(app, device).await;
     let share = json_response(app.auth_post("/api/device-shares", &owner.token)
         .json(&json!({"device_id":device.to_hex(), "recipient_user_id":recipient.id.to_hex(),
             "permissions":{"ssh":true}, "tcp_ports":[22], "expires_in_secs":300, "ssh_account":"alice"}))
@@ -616,36 +709,25 @@ async fn invalid_revision_restrictions() {
     let owner = actor(&app, "native_restriction_owner", Some(owner_id)).await;
     let recipient = actor(&app, "native_restriction_recipient", None).await;
     eprintln!("X17_RESTRICT stage=app complete");
-    let documents = app.db.collection::<bson::Document>("tenants");
-    let authorizations = app
-        .db
-        .collection::<NativeSshAuthorization>(NativeSshAuthorization::COLLECTION);
     let mut observations = vec![];
     let mut all_passed = true;
-    for (index, (case, invalid)) in [
-        ("null", bson::Bson::Null),
-        ("string", bson::Bson::String("invalid-revision".into())),
-        ("fractional", bson::Bson::Double(1.5)),
-        ("zero", bson::Bson::Int64(0)),
-        ("negative", bson::Bson::Int64(-1)),
-        ("max", bson::Bson::Int64(i64::MAX)),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, (case, invalid)) in [("zero", 0_i64), ("negative", -1_i64), ("max", i64::MAX)]
+        .into_iter()
+        .enumerate()
     {
         eprintln!("X17_RESTRICT stage=case_{case} begin");
         let (tenant, started) = restriction_fixture(&app, &owner, &recipient, index).await;
         let authorization_id =
             ObjectId::parse_str(started["authorization_id"].as_str().unwrap()).unwrap();
-        let changed = documents
-            .update_one(
-                doc! {"_id": tenant},
-                doc! {"$set": {"security_rev": invalid.clone()}},
-            )
+        let changed = sqlx::query("UPDATE tenants SET security_rev = $1 WHERE id = $2")
+            .bind(invalid)
+            .bind(tenant)
+            .execute(app.db.pool())
             .await
             .unwrap();
         assert_eq!(
-            changed.matched_count, 1,
+            changed.rows_affected(),
+            1,
             "synthetic revision corruption fixture exists"
         );
 
@@ -664,14 +746,21 @@ async fn invalid_revision_restrictions() {
             .unwrap();
         let close_status = close.status().as_u16();
         let close_body: Value = close.json().await.expect("SSH management JSON");
-        let after_close = documents.find_one(doc! {"_id": tenant}).await.unwrap();
+        let after_close =
+            sqlx::query("SELECT settings, security_rev FROM tenants WHERE id = $1")
+                .bind(tenant)
+                .fetch_optional(app.db.pool())
+                .await
+                .unwrap();
         let ssh_disabled = after_close
             .as_ref()
-            .and_then(|row| row.get_document("settings").ok())
-            .and_then(|settings| settings.get_bool("remote_ssh_enabled").ok())
+            .and_then(|row| row.try_get::<Value, _>("settings").ok())
+            .and_then(|settings| settings.get("remote_ssh_enabled").and_then(Value::as_bool))
             == Some(false);
-        let close_revision_kept =
-            after_close.as_ref().and_then(|row| row.get("security_rev")) == Some(&invalid);
+        let close_revision_kept = after_close
+            .as_ref()
+            .and_then(|row| row.try_get::<Option<i64>, _>("security_rev").ok())
+            == Some(Some(invalid));
         let archive = app
             .auth_post(&format!("/api/tenant/{tenant}/archive"), &owner.token)
             .timeout(Duration::from_secs(10))
@@ -680,15 +769,20 @@ async fn invalid_revision_restrictions() {
             .unwrap();
         let archive_status = archive.status().as_u16();
         let archive_body: Value = archive.json().await.expect("archive management JSON");
-        let after_archive = documents.find_one(doc! {"_id": tenant}).await.unwrap();
+        let after_archive =
+            sqlx::query("SELECT is_archived, security_rev FROM tenants WHERE id = $1")
+                .bind(tenant)
+                .fetch_optional(app.db.pool())
+                .await
+                .unwrap();
         let archived = after_archive
             .as_ref()
-            .and_then(|row| row.get_bool("is_archived").ok())
+            .and_then(|row| row.try_get::<bool, _>("is_archived").ok())
             == Some(true);
         let archive_revision_kept = after_archive
             .as_ref()
-            .and_then(|row| row.get("security_rev"))
-            == Some(&invalid);
+            .and_then(|row| row.try_get::<Option<i64>, _>("security_rev").ok())
+            == Some(Some(invalid));
         let denied_after = exchange(&app, &started).await;
         let denied_after_status = denied_after.status().as_u16();
         let denied_after_body: Value = denied_after
@@ -696,10 +790,7 @@ async fn invalid_revision_restrictions() {
             .await
             .expect("post-restriction native refusal JSON");
         let no_grant_after = denied_after_body.get("grant").is_none();
-        let stored = authorizations
-            .find_one(doc! {"authorization_id": authorization_id})
-            .await
-            .unwrap();
+        let stored = find_authorization(&app, authorization_id).await;
         let no_stored_grant = stored.as_ref().is_none_or(|row| {
             row.state != "exchanged" && row.grant_hash.is_none() && row.grant_expires_at.is_none()
         });
@@ -742,11 +833,12 @@ async fn invalid_revision_restrictions() {
     // Retain this synthetic owner's membership/roles so the SSH management
     // request reaches the missing-tenant lookup instead of an unrelated 403.
     assert_eq!(
-        documents
-            .delete_one(doc! {"_id": missing})
+        sqlx::query("DELETE FROM tenants WHERE id = $1")
+            .bind(missing)
+            .execute(app.db.pool())
             .await
             .unwrap()
-            .deleted_count,
+            .rows_affected(),
         1
     );
     let missing_close_status = app
@@ -777,11 +869,10 @@ async fn invalid_revision_restrictions() {
 }
 
 // This is runtime coverage of known writers, not an enumeration gate for
-// arbitrary future Mongo writes, aliases, operators or collection names.
+// arbitrary future SQL writes, aliases, operators or table names.
 async fn stored_writer_revision(app: &TestApp, tenant: ObjectId) -> Option<i64> {
     app.state
         .tenants
-        .base
         .find_by_id(tenant)
         .await
         .unwrap()
@@ -796,7 +887,7 @@ async fn observe_known_writer(
     succeeded: bool,
     policy_matches: impl FnOnce(&meshharbor_db::models::Tenant) -> bool,
 ) -> Value {
-    let stored = app.state.tenants.base.find_by_id(tenant).await.unwrap();
+    let stored = app.state.tenants.find_by_id(tenant).await.unwrap();
     let after = stored.security_revision();
     let advanced = before.and_then(|revision| revision.checked_add(1)) == after && after.is_some();
     // Counter metadata and static labels only; no identities or credentials.
@@ -1059,12 +1150,10 @@ async fn membership_device_and_account_revisions() {
         .unwrap();
 
     // 1. Membership (`TenantMember`) monotonic revision + invalid fallback.
-    let member_coll = app.db.collection::<bson::Document>("tenant_members");
     let member = app
         .state
         .tenants
-        .members
-        .find_one(doc! { "tenant_id": tenant, "user_id": owner.id })
+        .find_member(tenant, owner.id)
         .await
         .unwrap()
         .unwrap();
@@ -1081,9 +1170,9 @@ async fn membership_device_and_account_revisions() {
     let after_assign = app
         .state
         .tenants
-        .members
-        .find_by_id(original_member_id)
+        .find_member(tenant, owner.id)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(after_assign.security_revision(), Some(2));
     assert!(after_assign.role_ids.contains(&extra_role));
@@ -1097,9 +1186,9 @@ async fn membership_device_and_account_revisions() {
     let after_repeat_assign = app
         .state
         .tenants
-        .members
-        .find_by_id(original_member_id)
+        .find_member(tenant, owner.id)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(after_repeat_assign.security_revision(), Some(3));
     assert!(
@@ -1112,26 +1201,18 @@ async fn membership_device_and_account_revisions() {
     let after_remove = app
         .state
         .tenants
-        .members
-        .find_by_id(original_member_id)
+        .find_member(tenant, owner.id)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(after_remove.security_revision(), Some(4));
     assert_eq!(after_remove.role_ids, member.role_ids);
 
-    for invalid in [
-        bson::Bson::Null,
-        bson::Bson::String("invalid".into()),
-        bson::Bson::Int32(1),
-        bson::Bson::Int64(0),
-        bson::Bson::Int64(-1),
-        bson::Bson::Int64(i64::MAX),
-    ] {
-        member_coll
-            .update_one(
-                doc! { "_id": original_member_id },
-                doc! { "$set": { "security_rev": invalid.clone() } },
-            )
+    for invalid in [0_i64, -1_i64, i64::MAX] {
+        sqlx::query("UPDATE tenant_members SET security_rev = $1 WHERE id = $2")
+            .bind(invalid)
+            .bind(original_member_id)
+            .execute(app.db.pool())
             .await
             .unwrap();
         assert!(
@@ -1151,18 +1232,16 @@ async fn membership_device_and_account_revisions() {
         let row = app
             .state
             .tenants
-            .members
-            .find_by_id(original_member_id)
+            .find_member(tenant, owner.id)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(row.security_revision(), None);
-        assert_eq!(row.security_rev.as_ref(), Some(&invalid));
+        assert_eq!(row.security_rev, Some(invalid));
     }
-    member_coll
-        .update_one(
-            doc! { "_id": original_member_id },
-            doc! { "$unset": { "security_rev": "" } },
-        )
+    sqlx::query("UPDATE tenant_members SET security_rev = NULL WHERE id = $1")
+        .bind(original_member_id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert!(
@@ -1182,15 +1261,14 @@ async fn membership_device_and_account_revisions() {
     let reinitialized_member = app
         .state
         .tenants
-        .members
-        .find_by_id(original_member_id)
+        .find_member(tenant, owner.id)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(reinitialized_member.security_revision(), Some(2));
 
     // 2. Device (`Agent`) monotonic revision + invalid fallback.
     let agents = AgentDao::new(&app.db);
-    let agent_coll = app.db.collection::<bson::Document>("agents");
     let created_agent = agents
         .create(
             tenant,
@@ -1222,7 +1300,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1237,7 +1314,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1250,13 +1326,12 @@ async fn membership_device_and_account_revisions() {
             .await
             .unwrap()
     );
-    let renamed_agent = agents.base.find_by_id(device).await.unwrap();
+    let renamed_agent = agents.find_by_id(device).await.unwrap();
     assert_eq!(renamed_agent.name, "Upstream renamed");
     assert_eq!(renamed_agent.access_policy_revision(), Some(3));
     assert!(agents.update_owner(tenant, device, owner.id).await.unwrap());
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1264,21 +1339,20 @@ async fn membership_device_and_account_revisions() {
         Some(4)
     );
     let anchor = ExecAnchor {
-        anchored_at: bson::DateTime::now(),
+        anchored_at: now_ms_truncated(),
         anchored_by: owner.id,
         anchor_id: "anchor-rev-1".into(),
     };
     assert!(agents.set_exec_anchor(device, &anchor).await.unwrap());
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
             .access_policy_revision(),
         Some(5)
     );
-    let first_published_at = bson::DateTime::from_millis(1_700_000_000_000);
+    let first_published_at = from_millis(1_700_000_000_000);
     let mut endpoint = SshServiceEndpoint {
         host_pubkey: public_key(),
         ceiling: SshServiceCeiling::System,
@@ -1294,7 +1368,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1302,7 +1375,7 @@ async fn membership_device_and_account_revisions() {
         Some(6)
     );
     // Same-content republish (6h timer or service restart) updates published_at without advancing rev.
-    let republished_at = bson::DateTime::from_millis(1_700_021_600_000);
+    let republished_at = from_millis(1_700_021_600_000);
     endpoint.published_at = republished_at;
     assert!(
         agents
@@ -1310,7 +1383,7 @@ async fn membership_device_and_account_revisions() {
             .await
             .unwrap()
     );
-    let republished_agent = agents.base.find_by_id(device).await.unwrap();
+    let republished_agent = agents.find_by_id(device).await.unwrap();
     assert_eq!(republished_agent.access_policy_revision(), Some(6));
     assert_eq!(
         republished_agent.ssh_service.as_ref().unwrap().published_at,
@@ -1326,7 +1399,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1343,7 +1415,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1360,7 +1431,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1370,7 +1440,6 @@ async fn membership_device_and_account_revisions() {
     assert!(agents.clear_exec_anchor(device).await.unwrap());
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1385,7 +1454,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1400,7 +1468,6 @@ async fn membership_device_and_account_revisions() {
     );
     assert_eq!(
         agents
-            .base
             .find_by_id(device)
             .await
             .unwrap()
@@ -1408,7 +1475,7 @@ async fn membership_device_and_account_revisions() {
         Some(11)
     );
     assert!(agents.soft_delete(tenant, device).await.unwrap());
-    let deleted_agent = agents.base.find_by_id(device).await.unwrap();
+    let deleted_agent = agents.find_by_id(device).await.unwrap();
     assert!(deleted_agent.deleted_at.is_some());
     assert_eq!(deleted_agent.token_gen, 1);
     assert_eq!(deleted_agent.access_policy_revision(), Some(12));
@@ -1426,19 +1493,11 @@ async fn membership_device_and_account_revisions() {
     assert_eq!(revived_agent.token_gen, 1);
     assert_eq!(revived_agent.access_policy_revision(), Some(13));
 
-    for invalid in [
-        bson::Bson::Null,
-        bson::Bson::String("invalid".into()),
-        bson::Bson::Int32(1),
-        bson::Bson::Int64(0),
-        bson::Bson::Int64(-1),
-        bson::Bson::Int64(i64::MAX),
-    ] {
-        agent_coll
-            .update_one(
-                doc! { "_id": device },
-                doc! { "$set": { "access_policy_rev": invalid.clone() } },
-            )
+    for invalid in [0_i64, -1_i64, i64::MAX] {
+        sqlx::query("UPDATE agents SET access_policy_rev = $1 WHERE id = $2")
+            .bind(invalid)
+            .bind(device)
+            .execute(app.db.pool())
             .await
             .unwrap();
         assert!(
@@ -1459,11 +1518,10 @@ async fn membership_device_and_account_revisions() {
             .await
             .unwrap();
         assert_eq!(revived.access_policy_revision(), None);
-        assert_eq!(revived.access_policy_rev.as_ref(), Some(&invalid));
+        assert_eq!(revived.access_policy_rev, Some(invalid));
     }
 
     // 3. Account (`User`) monotonic revision + invalid fallback.
-    let user_coll = app.db.collection::<bson::Document>("users");
     let fresh_user = app
         .state
         .users
@@ -1485,7 +1543,6 @@ async fn membership_device_and_account_revisions() {
     assert_eq!(
         app.state
             .users
-            .base
             .find_by_id(uid)
             .await
             .unwrap()
@@ -1499,14 +1556,13 @@ async fn membership_device_and_account_revisions() {
             .await
             .unwrap()
     );
-    let reviewed_user = app.state.users.base.find_by_id(uid).await.unwrap();
+    let reviewed_user = app.state.users.find_by_id(uid).await.unwrap();
     assert_eq!(reviewed_user.account_approval.revision, 1);
     assert_eq!(reviewed_user.security_revision(), Some(3));
     assert!(app.state.users.set_mfa_enabled(uid, true).await.unwrap());
     assert_eq!(
         app.state
             .users
-            .base
             .find_by_id(uid)
             .await
             .unwrap()
@@ -1517,7 +1573,6 @@ async fn membership_device_and_account_revisions() {
     assert_eq!(
         app.state
             .users
-            .base
             .find_by_id(uid)
             .await
             .unwrap()
@@ -1531,24 +1586,16 @@ async fn membership_device_and_account_revisions() {
             .await
             .unwrap()
     );
-    let profile_updated_user = app.state.users.base.find_by_id(uid).await.unwrap();
+    let profile_updated_user = app.state.users.find_by_id(uid).await.unwrap();
     assert_eq!(profile_updated_user.display_name, "Updated Display");
     assert_eq!(profile_updated_user.security_revision(), Some(5));
 
     let mut expected_approval_rev = 1_u32;
-    for invalid in [
-        bson::Bson::Null,
-        bson::Bson::String("invalid".into()),
-        bson::Bson::Int32(1),
-        bson::Bson::Int64(0),
-        bson::Bson::Int64(-1),
-        bson::Bson::Int64(i64::MAX),
-    ] {
-        user_coll
-            .update_one(
-                doc! { "_id": uid },
-                doc! { "$set": { "security_rev": invalid.clone() } },
-            )
+    for invalid in [0_i64, -1_i64, i64::MAX] {
+        sqlx::query("UPDATE users SET security_rev = $1 WHERE id = $2")
+            .bind(invalid)
+            .bind(uid)
+            .execute(app.db.pool())
             .await
             .unwrap();
         assert!(
@@ -1577,9 +1624,9 @@ async fn membership_device_and_account_revisions() {
                 .unwrap()
         );
         expected_approval_rev += 1;
-        let row = app.state.users.base.find_by_id(uid).await.unwrap();
+        let row = app.state.users.find_by_id(uid).await.unwrap();
         assert_eq!(row.security_revision(), None);
-        assert_eq!(row.security_rev.as_ref(), Some(&invalid));
+        assert_eq!(row.security_rev, Some(invalid));
     }
     let _ = recipient;
 }
@@ -1620,16 +1667,9 @@ async fn upstream_membership_device_and_account_aba() {
     let owner = actor(&app, "native_upstream_owner", Some(owner_id)).await;
     let recipient = actor(&app, "native_upstream_recipient", None).await;
     let (tenant, started_member) = restriction_fixture(&app, &owner, &recipient, 100).await;
-    let authorizations = app
-        .db
-        .collection::<NativeSshAuthorization>(NativeSshAuthorization::COLLECTION);
     let member_auth_id =
         ObjectId::parse_str(started_member["authorization_id"].as_str().unwrap()).unwrap();
-    let member_row = authorizations
-        .find_one(doc! { "authorization_id": member_auth_id })
-        .await
-        .unwrap()
-        .unwrap();
+    let member_row = find_authorization(&app, member_auth_id).await.unwrap();
     let share = json!({ "id": member_row.share_grant_id.to_hex() });
     let device = member_row.scope.as_ref().unwrap().device_id;
 
@@ -1710,7 +1750,7 @@ async fn upstream_membership_device_and_account_aba() {
     // 4. Same-content publish_ssh_service republish (6h timer / service restart) preserves
     //    approved authorization, while a host_pubkey or ceiling change refuses exchange.
     let anchor = ExecAnchor {
-        anchored_at: bson::DateTime::now(),
+        anchored_at: now_ms_truncated(),
         anchored_by: owner.id,
         anchor_id: "anchor-aba-1".into(),
     };
@@ -1719,7 +1759,7 @@ async fn upstream_membership_device_and_account_aba() {
         host_pubkey: public_key(),
         ceiling: SshServiceCeiling::System,
         anchor_id: "anchor-aba-1".into(),
-        published_at: bson::DateTime::from_millis(1_700_000_000_000),
+        published_at: from_millis(1_700_000_000_000),
         one_command: false,
     };
     assert!(
@@ -1729,7 +1769,7 @@ async fn upstream_membership_device_and_account_aba() {
             .unwrap()
     );
     let started_republish_ok = approve_request(&app, &recipient, &share).await;
-    service_endpoint.published_at = bson::DateTime::from_millis(1_700_021_600_000);
+    service_endpoint.published_at = from_millis(1_700_021_600_000);
     assert!(
         agents
             .publish_ssh_service(tenant, device, &service_endpoint)
@@ -1862,8 +1902,6 @@ async fn native_ssh_share_delete_and_recreate_refuses_previously_approved_exchan
 }
 
 async fn share_delete_and_recreate() {
-    use meshharbor_db::models::DeviceShareGrant;
-
     let owner_id = ObjectId::new();
     let app = TestApp::spawn_with_settings(move |settings| {
         settings.auth.account_approval.enabled = true;
@@ -1903,24 +1941,7 @@ async fn share_delete_and_recreate() {
         .unwrap()
         .id
         .unwrap();
-    app.db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id": device},
-            doc! {"$set": {
-                "ssh_host_pubkey": public_key(),
-                "ssh_policy.mode": "on",
-                "ssh_policy.consent_mode": "auto",
-                "capabilities.rpc": [
-                    "ssh",
-                    "ssh-consent",
-                    "shared-session-lease-v1",
-                    "shared-ssh-stream-v1"
-                ],
-            }},
-        )
-        .await
-        .unwrap();
+    enable_synthetic_ssh_device(&app, device).await;
 
     // 1. Revoke old share and create a new share for the same device/recipient/account.
     let share_one = create_share(&app, &owner, device, recipient.id).await;
@@ -1945,12 +1966,12 @@ async fn share_delete_and_recreate() {
     let body_one: Value = response_one.json().await.unwrap();
     assert!(body_one.get("grant").is_none());
 
-    // 2. Delete the share document outright and recreate a fresh share; old approval is refused.
+    // 2. Delete the share row outright and recreate a fresh share; old approval is refused.
     let started_two = approve_request(&app, &recipient, &share_two).await;
     let share_two_oid = ObjectId::parse_str(share_two["id"].as_str().unwrap()).unwrap();
-    app.db
-        .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-        .delete_one(doc! {"_id": share_two_oid})
+    sqlx::query("DELETE FROM device_share_grants WHERE id = $1")
+        .bind(share_two_oid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let share_three = create_share(&app, &owner, device, recipient.id).await;
@@ -1972,7 +1993,6 @@ async fn native_ssh_post_exchange_revocation_and_upstream_aba_refuse_dispatch() 
 }
 
 async fn post_exchange_revocation_and_aba() {
-    use meshharbor_db::models::DeviceShareGrant;
     use meshharbor_remote_control::models::{ConsentMode, SshMode, SshPolicy};
 
     let owner_id = ObjectId::new();
@@ -2015,24 +2035,7 @@ async fn post_exchange_revocation_and_aba() {
         .unwrap()
         .id
         .unwrap();
-    app.db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id": device},
-            doc! {"$set": {
-                "ssh_host_pubkey": public_key(),
-                "ssh_policy.mode": "on",
-                "ssh_policy.consent_mode": "auto",
-                "capabilities.rpc": [
-                    "ssh",
-                    "ssh-consent",
-                    "shared-session-lease-v1",
-                    "shared-ssh-stream-v1"
-                ],
-            }},
-        )
-        .await
-        .unwrap();
+    enable_synthetic_ssh_device(&app, device).await;
     let (_tx, _, mut agent_rx) = app
         .state
         .modules
@@ -2041,9 +2044,6 @@ async fn post_exchange_revocation_and_aba() {
         .unwrap()
         .rc_hub
         .register_agent(device, tenant, owner.id, OsKind::Linux, 4, false, false);
-    let authorizations = app
-        .db
-        .collection::<NativeSshAuthorization>(NativeSshAuthorization::COLLECTION);
 
     // 1. Share revoked after exchange -> metadata and WS dispatch both refused (403).
     let share_revoke = create_share(&app, &owner, device, recipient.id).await;
@@ -2080,22 +2080,21 @@ async fn post_exchange_revocation_and_aba() {
             .unwrap_err(),
         403
     );
-    let row_revoke = authorizations
-        .find_one(doc! {
-            "authorization_id": ObjectId::parse_str(started_revoke["authorization_id"].as_str().unwrap()).unwrap()
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let row_revoke = find_authorization(
+        &app,
+        ObjectId::parse_str(started_revoke["authorization_id"].as_str().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(row_revoke.state, "exchanged");
 
     // 2. Share deleted + recreated after exchange -> dispatch refused (403).
     let share_recreate = create_share(&app, &owner, device, recipient.id).await;
     let share_recreate_id = share_recreate["id"].as_str().unwrap().to_owned();
     let (_, grant_recreate) = approve_and_exchange(&app, &recipient, &share_recreate).await;
-    app.db
-        .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-        .delete_one(doc! {"_id": ObjectId::parse_str(&share_recreate_id).unwrap()})
+    sqlx::query("DELETE FROM device_share_grants WHERE id = $1")
+        .bind(ObjectId::parse_str(&share_recreate_id).unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     let share = create_share(&app, &owner, device, recipient.id).await;
@@ -2160,8 +2159,7 @@ async fn post_exchange_revocation_and_aba() {
     let orig_member = app
         .state
         .tenants
-        .members
-        .find_one(doc! {"tenant_id": tenant, "user_id": owner.id})
+        .find_member(tenant, owner.id)
         .await
         .unwrap()
         .unwrap();
@@ -2182,14 +2180,11 @@ async fn post_exchange_revocation_and_aba() {
         )
         .await
         .unwrap();
-    app.state
-        .tenants
-        .members
-        .collection()
-        .update_one(
-            doc! {"tenant_id": tenant, "user_id": owner.id},
-            doc! {"$set": {"joined_at": orig_member.joined_at}},
-        )
+    sqlx::query("UPDATE tenant_members SET joined_at = $1 WHERE tenant_id = $2 AND user_id = $3")
+        .bind(orig_member.joined_at)
+        .bind(tenant)
+        .bind(owner.id)
+        .execute(app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -2292,24 +2287,7 @@ async fn single_use_and_fail_closed() {
         .unwrap()
         .id
         .unwrap();
-    app.db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id": device},
-            doc! {"$set": {
-                "ssh_host_pubkey": public_key(),
-                "ssh_policy.mode": "on",
-                "ssh_policy.consent_mode": "auto",
-                "capabilities.rpc": [
-                    "ssh",
-                    "ssh-consent",
-                    "shared-session-lease-v1",
-                    "shared-ssh-stream-v1"
-                ],
-            }},
-        )
-        .await
-        .unwrap();
+    enable_synthetic_ssh_device(&app, device).await;
     let (tx, _, mut agent_rx) = app
         .state
         .modules
@@ -2322,9 +2300,6 @@ async fn single_use_and_fail_closed() {
     let other_share = create_share(&app, &owner, device, other_recipient.id).await;
     let share_id = share["id"].as_str().unwrap().to_owned();
     let other_share_id = other_share["id"].as_str().unwrap().to_owned();
-    let authorizations = app
-        .db
-        .collection::<NativeSshAuthorization>(NativeSshAuthorization::COLLECTION);
 
     let (started, grant) = approve_and_exchange(&app, &recipient, &share).await;
     let auth_id = ObjectId::parse_str(started["authorization_id"].as_str().unwrap()).unwrap();
@@ -2369,11 +2344,7 @@ async fn single_use_and_fail_closed() {
             .unwrap_err(),
         403
     );
-    let still_exchanged = authorizations
-        .find_one(doc! {"authorization_id": auth_id})
-        .await
-        .unwrap()
-        .unwrap();
+    let still_exchanged = find_authorization(&app, auth_id).await.unwrap();
     assert_eq!(still_exchanged.state, "exchanged");
     assert!(still_exchanged.used_at.is_none());
     assert!(still_exchanged.updated_at.is_none());
@@ -2449,11 +2420,7 @@ async fn single_use_and_fail_closed() {
     assert_eq!(setup.public_key, public_key());
 
     // Stored state is now "used"; subsequent WS dispatch and metadata calls are refused (403).
-    let used_row = authorizations
-        .find_one(doc! {"authorization_id": auth_id})
-        .await
-        .unwrap()
-        .unwrap();
+    let used_row = find_authorization(&app, auth_id).await.unwrap();
     assert_eq!(used_row.state, "used");
     assert!(used_row.used_at.is_some());
     assert!(used_row.updated_at.is_some());
@@ -2520,11 +2487,7 @@ async fn single_use_and_fail_closed() {
         )
         .await;
     let _ = ws2.close(None).await;
-    let used_row2 = authorizations
-        .find_one(doc! {"authorization_id": auth_id2})
-        .await
-        .unwrap()
-        .unwrap();
+    let used_row2 = find_authorization(&app, auth_id2).await.unwrap();
     assert_eq!(used_row2.state, "used");
     assert!(used_row2.used_at.is_some());
     assert!(used_row2.updated_at.is_some());
@@ -2590,24 +2553,7 @@ async fn established_grant_session_live_revoke() {
         .unwrap()
         .id
         .unwrap();
-    app.db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id": device},
-            doc! {"$set": {
-                "ssh_host_pubkey": public_key(),
-                "ssh_policy.mode": "on",
-                "ssh_policy.consent_mode": "auto",
-                "capabilities.rpc": [
-                    "ssh",
-                    "ssh-consent",
-                    "shared-session-lease-v1",
-                    "shared-ssh-stream-v1"
-                ],
-            }},
-        )
-        .await
-        .unwrap();
+    enable_synthetic_ssh_device(&app, device).await;
     let (tx, _, mut target) = app
         .state
         .modules
@@ -2861,7 +2807,6 @@ async fn native_ssh_persistent_decision_audit_records_all_gates_and_reasons() {
 async fn persistent_decision_audit() {
     use futures::{SinkExt, StreamExt};
     use meshharbor_core::{AgentMsgHandler, AgentSocketLifecycle, Module};
-    use meshharbor_db::models::{NativeSshAuditEvent, NativeSshAuthorization};
     use meshharbor_remote_control::signaling::{ClientMsg, ServerMsg};
 
     let owner_id = ObjectId::new();
@@ -2874,7 +2819,8 @@ async fn persistent_decision_audit() {
     })
     .await;
 
-    // 0. Verify index plan for `native_ssh_audit` has a 90-day TTL on `at` (and not the 300s slot TTL).
+    // 0. Verify index/retention plan for `native_ssh_audit` has a 90-day TTL on `at`
+    //    (and not the 300s authorization slot TTL).
     let indexes = app
         .state
         .modules
@@ -2884,16 +2830,23 @@ async fn persistent_decision_audit() {
         .indexes_for(false);
     let audit_index_set = indexes
         .iter()
-        .find(|s| s.collection == NativeSshAuditEvent::COLLECTION)
-        .expect("native_ssh_audit collection must declare persistent indexes");
-    let ttl_secs = audit_index_set
-        .indexes
-        .iter()
-        .find(|idx| idx.keys == doc! {"at": 1})
-        .and_then(|idx| idx.options.as_ref())
-        .and_then(|opts| opts.expire_after)
-        .map(|d| d.as_secs());
-    assert_eq!(ttl_secs, Some(90 * 24 * 60 * 60));
+        .find(|meshharbor_db::indexes::IndexSet { collection, .. }| {
+            *collection == NativeSshAuditEvent::COLLECTION
+        })
+        .expect("native_ssh_audit table must declare persistent indexes");
+    assert!(
+        audit_index_set
+            .indexes
+            .iter()
+            .any(|idx| idx.columns == ["at"]),
+        "native_ssh_audit must declare an index on `at`"
+    );
+    let retention = audit_index_set
+        .retention
+        .as_ref()
+        .expect("native_ssh_audit must declare a retention rule");
+    assert_eq!(retention.timestamp_column, "at");
+    assert_eq!(retention.ttl_secs, 90 * 24 * 60 * 60);
 
     // Also verify disabled default instance returns 503 without writing audit rows.
     let mut disabled_settings = app.settings.clone();
@@ -2922,14 +2875,13 @@ async fn persistent_decision_audit() {
             .as_u16(),
         503
     );
-    assert_eq!(
-        disabled_app
-            .db
-            .collection::<NativeSshAuditEvent>(NativeSshAuditEvent::COLLECTION)
-            .count_documents(doc! {})
+    let disabled_audit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM native_ssh_audit")
+            .fetch_one(disabled_app.db.pool())
             .await
-            .unwrap(),
-        0,
+            .unwrap();
+    assert_eq!(
+        disabled_audit_count, 0,
         "disabled feature switch 503 must not write audit records"
     );
 
@@ -2959,24 +2911,7 @@ async fn persistent_decision_audit() {
         .unwrap()
         .id
         .unwrap();
-    app.db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id": device},
-            doc! {"$set": {
-                "ssh_host_pubkey": public_key(),
-                "ssh_policy.mode": "on",
-                "ssh_policy.consent_mode": "auto",
-                "capabilities.rpc": [
-                    "ssh",
-                    "ssh-consent",
-                    "shared-session-lease-v1",
-                    "shared-ssh-stream-v1"
-                ],
-            }},
-        )
-        .await
-        .unwrap();
+    enable_synthetic_ssh_device(&app, device).await;
     let (tx, _, mut target) = app
         .state
         .modules
@@ -2988,9 +2923,6 @@ async fn persistent_decision_audit() {
     let share_doc = create_share(&app, &owner, device, recipient.id).await;
     let share = share_doc["id"].as_str().unwrap().to_owned();
     let share_id = ObjectId::parse_str(&share).unwrap();
-    let audit_coll = app
-        .db
-        .collection::<NativeSshAuditEvent>(NativeSshAuditEvent::COLLECTION);
 
     // 1. start refused (invalid_start_parameters)
     assert_eq!(
@@ -3010,16 +2942,17 @@ async fn persistent_decision_audit() {
             .as_u16(),
         400
     );
-    let bad_start_audit = audit_coll
-        .find_one(doc! {
-            "share_grant_id": share_id,
-            "stage": "start",
-            "outcome": "refused",
-            "reason": "invalid_start_parameters",
-        })
-        .await
-        .unwrap()
-        .expect("start refusal must be audited");
+    let bad_start_audit = sqlx::query(&format!(
+        "SELECT {AUDIT_COLS} FROM native_ssh_audit \
+         WHERE share_grant_id = $1 AND stage = 'start' AND outcome = 'refused' \
+           AND reason = 'invalid_start_parameters' LIMIT 1"
+    ))
+    .bind(share_id)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .map(|r| row_to_audit_event(&r))
+    .expect("start refusal must be audited");
     assert!(
         bad_start_audit
             .public_key_fingerprint
@@ -3055,28 +2988,26 @@ async fn persistent_decision_audit() {
     let (s, _) = audit_exchange(&app, denied_device_code, verifier_denied).await;
     assert_eq!(s, 403);
     assert!(
-        audit_coll
-            .find_one(doc! {
-                "authorization_id": denied_auth_id,
-                "stage": "decision",
-                "outcome": "denied",
-                "reason": "recipient_denied",
-            })
-            .await
-            .unwrap()
-            .is_some()
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM native_ssh_audit \
+             WHERE authorization_id = $1 AND stage = 'decision' AND outcome = 'denied' \
+               AND reason = 'recipient_denied')"
+        )
+        .bind(denied_auth_id)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap()
     );
     assert!(
-        audit_coll
-            .find_one(doc! {
-                "authorization_id": denied_auth_id,
-                "stage": "exchange",
-                "outcome": "refused",
-                "reason": "authorization_denied",
-            })
-            .await
-            .unwrap()
-            .is_some()
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM native_ssh_audit \
+             WHERE authorization_id = $1 AND stage = 'exchange' AND outcome = 'refused' \
+               AND reason = 'authorization_denied')"
+        )
+        .bind(denied_auth_id)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap()
     );
 
     // 3. decision refused when upstream revision changes between preview and decide
@@ -3106,16 +3037,15 @@ async fn persistent_decision_audit() {
     assert_eq!(s, 403);
     set_tenant_ssh(&app, tenant, &owner, true).await;
     assert!(
-        audit_coll
-            .find_one(doc! {
-                "authorization_id": rev_auth_id,
-                "stage": "decision",
-                "outcome": "refused",
-                "reason": "tenant_revision_or_policy_changed",
-            })
-            .await
-            .unwrap()
-            .is_some()
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM native_ssh_audit \
+             WHERE authorization_id = $1 AND stage = 'decision' AND outcome = 'refused' \
+               AND reason = 'tenant_revision_or_policy_changed')"
+        )
+        .bind(rev_auth_id)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap()
     );
 
     // 4. Full positive chain: start -> decision(approved) -> exchange(exchanged) ->
@@ -3152,16 +3082,15 @@ async fn persistent_decision_audit() {
     let (s, _) = audit_exchange(&app, ok_device_code, verifier_ok).await;
     assert_eq!(s, 403);
     assert!(
-        audit_coll
-            .find_one(doc! {
-                "authorization_id": ok_auth_id,
-                "stage": "exchange",
-                "outcome": "refused",
-                "reason": "already_exchanged",
-            })
-            .await
-            .unwrap()
-            .is_some()
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM native_ssh_audit \
+             WHERE authorization_id = $1 AND stage = 'exchange' AND outcome = 'refused' \
+               AND reason = 'already_exchanged')"
+        )
+        .bind(ok_auth_id)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap()
     );
 
     // Dispatch with mismatched public_key -> refused (public_key_mismatch) without consuming grant
@@ -3171,16 +3100,17 @@ async fn persistent_decision_audit() {
             .unwrap_err(),
         403
     );
-    let mismatch_audit = audit_coll
-        .find_one(doc! {
-            "authorization_id": ok_auth_id,
-            "stage": "dispatch",
-            "outcome": "refused",
-            "reason": "public_key_mismatch",
-        })
-        .await
-        .unwrap()
-        .expect("public_key_mismatch must be audited and correlated to authorization_id");
+    let mismatch_audit = sqlx::query(&format!(
+        "SELECT {AUDIT_COLS} FROM native_ssh_audit \
+         WHERE authorization_id = $1 AND stage = 'dispatch' AND outcome = 'refused' \
+           AND reason = 'public_key_mismatch' LIMIT 1"
+    ))
+    .bind(ok_auth_id)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .map(|r| row_to_audit_event(&r))
+    .expect("public_key_mismatch must be audited and correlated to authorization_id");
     assert!(mismatch_audit.grant_id.is_some());
 
     // Valid dispatch consumes the grant
@@ -3246,39 +3176,42 @@ async fn persistent_decision_audit() {
             .unwrap_err(),
         403
     );
-    let consumed_audit = audit_coll
-        .find_one(doc! {
-            "authorization_id": ok_auth_id,
-            "stage": "dispatch",
-            "outcome": "consumed",
-        })
-        .await
-        .unwrap()
-        .expect("consumed dispatch must be audited");
+    let consumed_audit = sqlx::query(&format!(
+        "SELECT {AUDIT_COLS} FROM native_ssh_audit \
+         WHERE authorization_id = $1 AND stage = 'dispatch' AND outcome = 'consumed' LIMIT 1"
+    ))
+    .bind(ok_auth_id)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .map(|r| row_to_audit_event(&r))
+    .expect("consumed dispatch must be audited");
     assert_eq!(consumed_audit.session_id, Some(sid));
-    let replay_audit = audit_coll
-        .find_one(doc! {
-            "authorization_id": ok_auth_id,
-            "stage": "dispatch",
-            "outcome": "refused",
-            "reason": "already_used",
-        })
-        .await
-        .unwrap()
-        .expect("replayed grant must be audited as already_used");
+    let replay_audit = sqlx::query(&format!(
+        "SELECT {AUDIT_COLS} FROM native_ssh_audit \
+         WHERE authorization_id = $1 AND stage = 'dispatch' AND outcome = 'refused' \
+           AND reason = 'already_used' LIMIT 1"
+    ))
+    .bind(ok_auth_id)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .map(|r| row_to_audit_event(&r))
+    .expect("replayed grant must be audited as already_used");
     assert_eq!(replay_audit.grant_id, consumed_audit.grant_id);
 
     // Check `ssh_audit` also recorded the session with `auth <authorization_id>` in caller
-    let ssh_audit_doc = app
-        .db
-        .collection::<bson::Document>("ssh_audit")
-        .find_one(doc! {"session_id": sid})
-        .await
-        .unwrap()
-        .expect("ssh_audit must record the established shared session");
+    let ssh_audit_payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM ssh_audit WHERE payload->>'session_id' = $1 LIMIT 1",
+    )
+    .bind(sid.to_hex())
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .expect("ssh_audit must record the established shared session");
     assert!(
-        ssh_audit_doc
-            .get_str("caller")
+        ssh_audit_payload["caller"]
+            .as_str()
             .unwrap()
             .contains(&ok_auth_id.to_hex())
     );
@@ -3309,16 +3242,17 @@ async fn persistent_decision_audit() {
         .await;
     let rev_term_audit = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
-            if let Some(ev) = audit_coll
-                .find_one(doc! {
-                    "authorization_id": ok_auth_id,
-                    "stage": "revocation_terminate",
-                    "outcome": "terminated",
-                })
-                .await
-                .unwrap()
+            if let Some(row) = sqlx::query(&format!(
+                "SELECT {AUDIT_COLS} FROM native_ssh_audit \
+                 WHERE authorization_id = $1 AND stage = 'revocation_terminate' \
+                   AND outcome = 'terminated' LIMIT 1"
+            ))
+            .bind(ok_auth_id)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
             {
-                break ev;
+                break row_to_audit_event(&row);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -3335,19 +3269,20 @@ async fn persistent_decision_audit() {
     // 5. Simulate `native_ssh_authorizations` 300s TTL expiration by deleting all rows in
     //    `native_ssh_authorizations` and verify `native_ssh_audit` rows remain intact and
     //    contain zero plaintext secrets or full public keys.
-    app.db
-        .collection::<NativeSshAuthorization>(NativeSshAuthorization::COLLECTION)
-        .delete_many(doc! {})
+    sqlx::query("DELETE FROM native_ssh_authorizations")
+        .execute(app.db.pool())
         .await
         .unwrap();
-    let persisted_events: Vec<NativeSshAuditEvent> = futures::TryStreamExt::try_collect(
-        audit_coll
-            .find(doc! {"authorization_id": ok_auth_id})
-            .await
-            .unwrap(),
-    )
+    let persisted_events: Vec<NativeSshAuditEvent> = sqlx::query(&format!(
+        "SELECT {AUDIT_COLS} FROM native_ssh_audit WHERE authorization_id = $1"
+    ))
+    .bind(ok_auth_id)
+    .fetch_all(app.db.pool())
     .await
-    .unwrap();
+    .unwrap()
+    .iter()
+    .map(row_to_audit_event)
+    .collect();
     assert!(
         persisted_events.len() >= 6,
         "all lifecycle audit events for authorization must survive authorization slot TTL deletion"
@@ -3532,18 +3467,15 @@ async fn native_ssh_real_agent_and_cli_browser_approved_ssh_session_and_live_rev
     cfg.overlay_enabled = false;
     let expected_host = meshharbord::ssh::host_public_key(&cfg);
     let device = ObjectId::parse_str(&cfg.agent_id).unwrap();
-    app.db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id": device},
-            doc! {"$set": {
-                "ssh_policy.mode": "on",
-                "ssh_policy.account_mode": "daemon",
-                "ssh_policy.consent_mode": "auto",
-            }},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET ssh_policy = ssh_policy || '{\"mode\":\"on\",\"account_mode\":\"daemon\",\"consent_mode\":\"auto\"}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(device)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let config_path = root_path.join("agent.toml");
     meshharbord::config::save(&config_path, &cfg).unwrap();
@@ -3584,13 +3516,7 @@ async fn native_ssh_real_agent_and_cli_browser_approved_ssh_session_and_live_rev
                 agent.try_wait().unwrap().is_none(),
                 "real agent child exited before coming online"
             );
-            let row = app
-                .db
-                .collection::<Agent>("agents")
-                .find_one(doc! {"_id": device})
-                .await
-                .unwrap()
-                .unwrap();
+            let row = AgentDao::new(&app.db).find_by_id(device).await.unwrap();
             if app
                 .state
                 .modules
@@ -3815,9 +3741,6 @@ async fn native_ssh_real_agent_and_cli_browser_approved_ssh_session_and_live_rev
         assert!(revoke_started.elapsed() < Duration::from_secs(8));
 
         // Stage 3: Verify persistent decision audit rows for both real SSH sessions
-        let audit_coll = app
-            .db
-            .collection::<NativeSshAuditEvent>(NativeSshAuditEvent::COLLECTION);
         let nonce_auth_oid = ObjectId::parse_str(&nonce_auth_id).unwrap();
         let live_auth_oid = ObjectId::parse_str(&live_auth_id).unwrap();
         for (oid, expect_revocation) in [(nonce_auth_oid, false), (live_auth_oid, true)] {
@@ -3828,28 +3751,31 @@ async fn native_ssh_real_agent_and_cli_browser_approved_ssh_session_and_live_rev
                 ("dispatch", "consumed"),
             ] {
                 assert!(
-                    audit_coll
-                        .find_one(doc! {
-                            "authorization_id": oid,
-                            "stage": stage,
-                            "outcome": outcome,
-                        })
-                        .await
-                        .unwrap()
-                        .is_some(),
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM native_ssh_audit \
+                         WHERE authorization_id = $1 AND stage = $2 AND outcome = $3)"
+                    )
+                    .bind(oid)
+                    .bind(stage)
+                    .bind(outcome)
+                    .fetch_one(app.db.pool())
+                    .await
+                    .unwrap(),
                     "missing audit stage={stage} outcome={outcome} for {oid}"
                 );
             }
             if expect_revocation {
-                let term = audit_coll
-                    .find_one(doc! {
-                        "authorization_id": oid,
-                        "stage": "revocation_terminate",
-                        "outcome": "terminated",
-                    })
-                    .await
-                    .unwrap()
-                    .expect("live revoked session must record revocation_terminate");
+                let term = sqlx::query(&format!(
+                    "SELECT {AUDIT_COLS} FROM native_ssh_audit \
+                     WHERE authorization_id = $1 AND stage = 'revocation_terminate' \
+                       AND outcome = 'terminated' LIMIT 1"
+                ))
+                .bind(oid)
+                .fetch_optional(app.db.pool())
+                .await
+                .unwrap()
+                .map(|r| row_to_audit_event(&r))
+                .expect("live revoked session must record revocation_terminate");
                 assert_eq!(term.reason.as_deref(), Some("share_missing_or_revoked"));
             }
         }

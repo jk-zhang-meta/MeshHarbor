@@ -1177,14 +1177,36 @@ struct Person {
     lock_reported: bool,
 }
 
-/// FR-95 P2 — [`system_plan`] now, for a root daemon. Records whether the
-/// hint must name the missing surface.
+/// FR-95 P2 — [`system_plan`] now, for background capability queries
+/// (`arm_facts` / desktop brief). Uses `seat_guard::on_screen()` so idle
+/// negative readings stay cached for 5 s.
 #[cfg(all(
     target_os = "linux",
     feature = "drm-capture",
     feature = "portal-capture"
 ))]
 fn system_plan_now() -> SystemPlan {
+    system_plan_with_person(person_on_screen)
+}
+
+/// FR-95 P2 + P1-2-03 — [`system_plan`] when opening a real capture: bypasses
+/// cached negative seat readings with one coalesced fresh lookup so a user who
+/// logged in within the 5 s capability window gets live DRM capture.
+#[cfg(all(
+    target_os = "linux",
+    feature = "drm-capture",
+    feature = "portal-capture"
+))]
+fn system_plan_for_capture() -> SystemPlan {
+    system_plan_with_person(person_on_screen_for_capture)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "drm-capture",
+    feature = "portal-capture"
+))]
+fn system_plan_with_person(person: fn() -> Option<Person>) -> SystemPlan {
     let plan = system_plan(
         wayland_aware(),
         wayland_auto(),
@@ -1194,7 +1216,7 @@ fn system_plan_now() -> SystemPlan {
         },
         capture_keys_set(),
         crate::virtual_desktop::requested(),
-        person_on_screen,
+        person,
         |p| crate::indicator::notify::can_tell(p.uid),
     );
     NO_SURFACE.store(
@@ -1225,7 +1247,25 @@ fn system_plan_now() -> SystemPlan {
     feature = "portal-capture"
 ))]
 fn person_on_screen() -> Option<Person> {
-    let id = seat_guard::on_screen()?.id;
+    person_from_on_screen(seat_guard::on_screen())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "drm-capture",
+    feature = "portal-capture"
+))]
+fn person_on_screen_for_capture() -> Option<Person> {
+    person_from_on_screen(seat_guard::on_screen_for_capture())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "drm-capture",
+    feature = "portal-capture"
+))]
+fn person_from_on_screen(on_screen: Option<seat_guard::OnScreen>) -> Option<Person> {
+    let id = on_screen?.id;
     crate::keep_busy::logind::show(&id)
         .filter(|s| s.is_user() && (s.kind == "wayland" || s.kind == "x11"))
         .map(|s| {
@@ -2532,6 +2572,60 @@ impl NoopCapture {
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         Ok(None)
     }
+
+    /// P1-2-03 — Wait for a Linux seat change that makes automatic system
+    /// capture viable and bail so the media pump reopens capture instead of
+    /// sleeping 1 hour with a black screen.
+    #[cfg(any(
+        test,
+        all(
+            target_os = "linux",
+            feature = "drm-capture",
+            feature = "portal-capture"
+        )
+    ))]
+    async fn next_frame_with_seat_recovery<F, Fut>(
+        interval: std::time::Duration,
+        mut seat_ready: F,
+    ) -> Result<Option<Frame>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        loop {
+            tokio::time::sleep(interval).await;
+            if seat_ready().await {
+                anyhow::bail!("active Linux graphical seat appeared — reopen capture");
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "drm-capture",
+        feature = "portal-capture"
+    ))]
+    async fn next_frame_linux_seat_recovery(&self) -> Result<Option<Frame>> {
+        let can_auto_recover = running_as_root()
+            && wayland_aware()
+            && wayland_auto()
+            && (wayland_auto_system() || x11_auto_system())
+            && !capture_keys_set()
+            && !crate::virtual_desktop::requested()
+            && std::path::Path::new("/run/systemd/system").exists();
+        if !can_auto_recover {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            return Ok(None);
+        }
+        Self::next_frame_with_seat_recovery(std::time::Duration::from_secs(2), || async {
+            tokio::task::spawn_blocking(|| {
+                matches!(system_plan_for_capture(), SystemPlan::Auto { .. })
+            })
+            .await
+            .unwrap_or(false)
+        })
+        .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -2542,9 +2636,24 @@ impl ScreenCapture for NoopCapture {
             self.next_frame_with_permission(crate::tcc_recovery::screen_ready)
                 .await
         }
+        #[cfg(all(
+            target_os = "linux",
+            feature = "drm-capture",
+            feature = "portal-capture"
+        ))]
+        {
+            self.next_frame_linux_seat_recovery().await
+        }
         // Park the task — real backends would block on a GPU fence or a
         // PipeWire readable.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                feature = "drm-capture",
+                feature = "portal-capture"
+            )
+        )))]
         {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             Ok(None)
@@ -2603,8 +2712,14 @@ pub(crate) fn classify_capture_failure(
     let (code, detail) = {
         let aware = wayland_aware();
         let wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let has_display = if crate::virtual_desktop::armed() {
+            crate::virtual_desktop::current_target().is_some()
+        } else {
+            crate::virtual_desktop::current_target().is_some()
+                || std::env::var_os("DISPLAY").is_some()
+        };
         let code = linux_no_pixels_code(
-            std::env::var_os("DISPLAY").is_some(),
+            has_display,
             wayland_display,
             aware,
             x11_auto_system(),
@@ -3160,7 +3275,7 @@ fn open_with(
         feature = "portal-capture"
     ))]
     let auto_system = if running_as_root() {
-        match system_plan_now() {
+        match system_plan_for_capture() {
             SystemPlan::Auto { session } => Some(session),
             SystemPlan::AsConfigured | SystemPlan::NoSurface | SystemPlan::LockUnreported => None,
         }
@@ -3309,10 +3424,13 @@ fn open_with(
                     );
                     let portal =
                         format!("portal_capture is on, but the portal could not open: {e:#}");
-                    wayland_arm_error = Some(match wayland_arm_error.take() {
-                        Some(drm) => format!("{drm}; {portal}"),
-                        None => portal,
-                    });
+                    #[allow(unused_assignments)]
+                    {
+                        wayland_arm_error = Some(match wayland_arm_error.take() {
+                            Some(drm) => format!("{drm}; {portal}"),
+                            None => portal,
+                        });
+                    }
                 }
             }
         }
@@ -3329,7 +3447,10 @@ fn open_with(
     // GNOME 50 install, and the controller was told nothing. Ask the X server
     // whether it is Xwayland; if so, refuse it and say why.
     #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
-    if let Some(display) = std::env::var_os("DISPLAY") {
+    if crate::virtual_desktop::current_target().is_none()
+        && !crate::virtual_desktop::armed()
+        && let Some(display) = std::env::var_os("DISPLAY")
+    {
         let display = display.to_string_lossy().into_owned();
         let aware = wayland_aware();
         let is_xwayland = aware && x_server_is_xwayland(&display);
@@ -4913,5 +5034,28 @@ mod move_rect_and_surface_tests {
         fallback.gpu_surface = Some(GpuSurfaceHandle::None);
         assert_eq!(fallback.active_gpu_surface(), None);
         assert_eq!(fallback.payload(), FramePayload::Cpu(&[]));
+    }
+
+    /// P1-2-03 — `NoopCapture` seat-recovery loop returns an error once a
+    /// graphical seat appears so the media pump reopens live capture instead
+    /// of parking for an hour.
+    #[tokio::test]
+    async fn noop_capture_bails_for_reopen_when_linux_seat_becomes_active() {
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_c = ticks.clone();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::NoopCapture::next_frame_with_seat_recovery(
+                std::time::Duration::from_millis(10),
+                move || {
+                    let t = ticks_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    async move { t >= 3 }
+                },
+            ),
+        )
+        .await
+        .expect("must not sleep 1h once seat becomes active");
+        assert!(res.is_err(), "reopen signal must return Err to trigger pump reopen");
+        assert_eq!(ticks.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }

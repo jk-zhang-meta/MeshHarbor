@@ -20,7 +20,9 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::{DateTimeExt, ObjectId};
+#[cfg(test)]
+use meshharbor_id::now_ms_truncated;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::vpn::{
     DEFAULT_GATEWAY_DNS_PORT, DEFAULT_TEMPLATE_PRESET, DEFAULT_TRAFFIC_RESET_DAY,
@@ -778,7 +780,7 @@ fn build_admin_member_grant_view(
         expires_at_ms: grant.and_then(|x| x.expires_at_ms),
         suspended: grant.is_some_and(|x| x.suspended),
         quota_exceeded,
-        updated_at: grant.and_then(|x| x.updated_at.try_to_rfc3339_string().ok()),
+        updated_at: grant.map(|x| x.updated_at.to_rfc3339_utc()),
     }
 }
 
@@ -798,7 +800,7 @@ pub async fn list_admin_grants(
     member_ids.sort();
     member_ids.dedup();
 
-    let users = state.users.base.find_by_ids(&member_ids).await?;
+    let users = state.users.find_by_ids(&member_ids).await?;
     let user_by_id: HashMap<ObjectId, _> = users
         .into_iter()
         .filter_map(|u| u.id.map(|id| (id, u)))
@@ -918,7 +920,7 @@ pub async fn update_admin_grant(
         .await
         .unwrap_or(0);
     let target_is_admin = is_vpn_admin(tenant.owner_id, target_uid, perms);
-    let user = state.users.base.find_by_id(target_uid).await.ok();
+    let user = state.users.find_by_id(target_uid).await.ok();
     let now_ms = now_unix_ms() as i64;
 
     Ok(Json(build_admin_member_grant_view(
@@ -969,7 +971,7 @@ pub async fn reset_admin_grant_traffic(
         .await
         .unwrap_or(0);
     let target_is_admin = is_vpn_admin(tenant.owner_id, target_uid, perms);
-    let user = state.users.base.find_by_id(target_uid).await.ok();
+    let user = state.users.find_by_id(target_uid).await.ok();
 
     Ok(Json(build_admin_member_grant_view(
         tid,
@@ -1043,7 +1045,7 @@ fn transit_policy_to_admin_view(p: &VpnTransitPolicy) -> VpnAdminTransitPolicyVi
         transit_chains: p.transit_chains.iter().map(transit_chain_to_wire).collect(),
         fallback_to_auto: p.fallback_to_auto,
         revision: p.revision,
-        updated_at: p.updated_at.try_to_rfc3339_string().unwrap_or_default(),
+        updated_at: p.updated_at.to_rfc3339_utc(),
     }
 }
 
@@ -1505,7 +1507,7 @@ fn gateway_status_response(
             applied_rev: c.applied_rev,
             apply_state: apply_state_to_wire(c.apply_state),
             apply_error: c.apply_error,
-            applied_at: c.applied_at.and_then(|t| t.try_to_rfc3339_string().ok()),
+            applied_at: c.applied_at.map(|t| t.to_rfc3339_utc()),
             active_paths: c.active_paths.into_iter().map(active_path_to_wire).collect(),
             live_caps: c.live_caps.map(vpn_caps_to_wire).or(live_hub_caps),
         },
@@ -1911,7 +1913,7 @@ mod tests {
     };
 
     fn mk_node(tid: ObjectId, name: &str, role: VpnNodeRole, temporary: bool) -> OverlayNode {
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         OverlayNode {
             supports_invite_deadlines: true,
             personal_access_owner_id: None,

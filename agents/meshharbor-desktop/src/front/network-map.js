@@ -2629,6 +2629,9 @@
 
     let map = null;
     let mapLoaded = false;
+    let mapGen = 0;
+    let webglCanvasEl = null;
+    let webglContextLostHandler = null;
     let fresnel = null;
     let resizeObs = null;
     let themeObs = null;
@@ -2640,6 +2643,10 @@
     let spiderfyEaseTimer = null;
     let docKeydownHandler = null;
     let visChangeHandler = null;
+    let canvasKeydownHandler = null;
+    let zoomInHandler = null;
+    let zoomOutHandler = null;
+    let resetHandler = null;
 
     function isDocHidden() {
       return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
@@ -3004,9 +3011,25 @@
       showDeviceTooltip(item, cluster, findFootInLayout(spiderfyLayout, item.id));
     }
 
+    function detachWebglContextLost() {
+      if (
+        webglCanvasEl &&
+        webglContextLostHandler &&
+        typeof webglCanvasEl.removeEventListener === 'function'
+      ) {
+        webglCanvasEl.removeEventListener('webglcontextlost', webglContextLostHandler, false);
+      }
+      webglCanvasEl = null;
+      webglContextLostHandler = null;
+    }
+
     function enterFallback() {
+      // P1-8: destroyed generations must never mutate shared stage/fallback DOM.
+      if (state.destroyed) return;
       collapseSpiderfy({ skipSourceSync: true });
       state.fallback = true;
+      mapGen += 1;
+      detachWebglContextLost();
       if (map) {
         try {
           map.remove();
@@ -3176,6 +3199,10 @@
 
     function initMap() {
       if (map || state.fallback || state.destroyed || !canvasEl || !stageEl) return;
+      // P1-8: explicitly initialize shared stage/fallback visibility for each new
+      // map generation so a prior generation's fallback state can never hide us.
+      if (stageEl) stageEl.hidden = false;
+      if (fallbackEl) fallbackEl.hidden = true;
       updateStageThemeClass();
       if (!isWebGL2Available()) {
         enterFallback();
@@ -3240,19 +3267,23 @@
         fresnel.applyTheme(state.theme);
       }
 
+      const myMapGen = ++mapGen;
+      const myMap = map;
+      detachWebglContextLost();
       const webglCanvas = map.getCanvas && map.getCanvas();
-      if (webglCanvas) {
-        webglCanvas.addEventListener(
-          'webglcontextlost',
-          (ev) => {
-            if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-            enterFallback();
-          },
-          false,
-        );
+      if (webglCanvas && typeof webglCanvas.addEventListener === 'function') {
+        webglCanvasEl = webglCanvas;
+        webglContextLostHandler = (ev) => {
+          if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+          // P1-8: reject late context-loss delivery from destroyed/superseded generations.
+          if (state.destroyed || mapGen !== myMapGen || map !== myMap) return;
+          enterFallback();
+        };
+        webglCanvas.addEventListener('webglcontextlost', webglContextLostHandler, false);
       }
 
       map.on('load', () => {
+        if (state.destroyed || mapGen !== myMapGen || map !== myMap) return;
         mapLoaded = true;
         state.lastMarkersSig = '';
         state.lastLinksSig = '';
@@ -3265,6 +3296,7 @@
       });
 
       map.on('sourcedata', (ev) => {
+        if (state.destroyed || mapGen !== myMapGen || map !== myMap) return;
         if (ev && ev.sourceId === BOUNDARY_SOURCE_ID && ev.isSourceLoaded && state.tilesError) {
           state.tilesError = false;
           updateChrome();
@@ -3272,6 +3304,7 @@
       });
 
       map.on('error', (ev) => {
+        if (state.destroyed || mapGen !== myMapGen || map !== myMap) return;
         const msg = String((ev && ev.error && ev.error.message) || '');
         if (/webgl/i.test(msg)) {
           enterFallback();
@@ -3352,8 +3385,8 @@
         }
       });
 
-      if (canvasEl) {
-        canvasEl.addEventListener('keydown', (ev) => {
+      if (canvasEl && !canvasKeydownHandler) {
+        canvasKeydownHandler = (ev) => {
           if (ev && ev.key === 'Escape') {
             if (state.spiderfyClusterId) {
               collapseSpiderfy();
@@ -3362,7 +3395,8 @@
               hideTooltip();
             }
           }
-        });
+        };
+        canvasEl.addEventListener('keydown', canvasKeydownHandler);
       }
     }
 
@@ -3379,24 +3413,27 @@
       document.addEventListener('keydown', docKeydownHandler);
     }
 
-    // Wire toolbar buttons
+    // Wire toolbar buttons (stored so destroy() removes them cleanly before reconstruction)
     if (zoomInBtn) {
-      zoomInBtn.addEventListener('click', () => {
+      zoomInHandler = () => {
         if (map) map.zoomTo(Math.min(MAX_GLOBE_ZOOM, map.getZoom() + 1), { duration: 240 });
-      });
+      };
+      zoomInBtn.addEventListener('click', zoomInHandler);
     }
     if (zoomOutBtn) {
-      zoomOutBtn.addEventListener('click', () => {
+      zoomOutHandler = () => {
         if (map) map.zoomTo(Math.max(MIN_GLOBE_ZOOM, map.getZoom() - 1), { duration: 240 });
-      });
+      };
+      zoomOutBtn.addEventListener('click', zoomOutHandler);
     }
     if (resetBtn) {
-      resetBtn.addEventListener('click', () => {
+      resetHandler = () => {
         collapseSpiderfy();
         state.pinnedClusterId = null;
         hideTooltip();
         frameInitialView(true);
-      });
+      };
+      resetBtn.addEventListener('click', resetHandler);
     }
 
     // Observe container resize
@@ -3562,7 +3599,29 @@
       },
       destroy() {
         state.destroyed = true;
+        state.active = false;
+        mapGen += 1;
+        // P1-8: detach named webglcontextlost listener BEFORE map.remove() so
+        // MapLibre's synthetic loseContext() never invokes enterFallback().
+        detachWebglContextLost();
         collapseSpiderfy({ skipSourceSync: true });
+        hideTooltip();
+        if (canvasEl && canvasKeydownHandler && typeof canvasEl.removeEventListener === 'function') {
+          canvasEl.removeEventListener('keydown', canvasKeydownHandler);
+          canvasKeydownHandler = null;
+        }
+        if (zoomInBtn && zoomInHandler && typeof zoomInBtn.removeEventListener === 'function') {
+          zoomInBtn.removeEventListener('click', zoomInHandler);
+          zoomInHandler = null;
+        }
+        if (zoomOutBtn && zoomOutHandler && typeof zoomOutBtn.removeEventListener === 'function') {
+          zoomOutBtn.removeEventListener('click', zoomOutHandler);
+          zoomOutHandler = null;
+        }
+        if (resetBtn && resetHandler && typeof resetBtn.removeEventListener === 'function') {
+          resetBtn.removeEventListener('click', resetHandler);
+          resetHandler = null;
+        }
         if (
           docKeydownHandler &&
           typeof document !== 'undefined' &&
@@ -3584,6 +3643,10 @@
         if (mediaQuery && typeof mediaQuery.removeEventListener === 'function') {
           mediaQuery.removeEventListener('change', handleThemeMaybeChanged);
         }
+        if (fresnelEl && typeof fresnelEl.replaceChildren === 'function') {
+          fresnelEl.replaceChildren();
+        }
+        fresnel = null;
         if (map) {
           try {
             map.remove();

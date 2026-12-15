@@ -7,7 +7,7 @@
 //! Everything drives the REAL routes; the only raw-collection write is the
 //! expiry rewind (there is deliberately no API for aging a key).
 
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use serde_json::{Value, json};
 
 use crate::fixtures::test_app::TestApp;
@@ -68,12 +68,25 @@ async fn enroll_raw(
         .unwrap()
 }
 
-async fn agent_row(app: &TestApp, agent_id: &str) -> Option<bson::Document> {
-    app.db
-        .collection::<bson::Document>("agents")
-        .find_one(bson::doc! { "_id": ObjectId::parse_str(agent_id).unwrap() })
-        .await
-        .unwrap()
+struct AgentRow {
+    ephemeral: bool,
+    ephemeral_ttl_secs: Option<i64>,
+    enroll_key_id: Option<ObjectId>,
+}
+
+async fn agent_row(app: &TestApp, agent_id: &str) -> Option<AgentRow> {
+    let row: Option<(bool, Option<i64>, Option<ObjectId>)> = sqlx::query_as(
+        "SELECT ephemeral, ephemeral_ttl_secs, enroll_key_id FROM agents WHERE id = $1",
+    )
+    .bind(ObjectId::parse_str(agent_id).unwrap())
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap();
+    row.map(|(ephemeral, ephemeral_ttl_secs, enroll_key_id)| AgentRow {
+        ephemeral,
+        ephemeral_ttl_secs,
+        enroll_key_id,
+    })
 }
 
 #[tokio::test]
@@ -188,12 +201,9 @@ async fn one_key_mints_n_distinct_ephemeral_devices_with_audit_trail() {
     }
     for aid in &agent_ids {
         let row = agent_row(&app, aid).await.expect("row exists");
-        assert!(row.get_bool("ephemeral").unwrap_or(false));
-        assert_eq!(row.get_i64("ephemeral_ttl_secs").ok(), Some(120));
-        assert!(
-            row.get_object_id("enroll_key_id").is_ok(),
-            "device → key chain"
-        );
+        assert!(row.ephemeral);
+        assert_eq!(row.ephemeral_ttl_secs, Some(120));
+        assert!(row.enroll_key_id.is_some(), "device → key chain");
     }
 
     // Control 4 — the per-use trail carries every mint, by the API.
@@ -246,14 +256,11 @@ async fn ceiling_expiry_and_revocation_each_refuse() {
     // belt to its braces, and stays formally valid here).
     let minted = mint_key(&app, &t.tenant_id, &t.admin.access_token, json!({})).await;
     let key = minted["key"].as_str().unwrap();
-    app.db
-        .collection::<bson::Document>("enrollment_keys")
-        .update_one(
-            bson::doc! { "_id": ObjectId::parse_str(minted["id"].as_str().unwrap()).unwrap() },
-            bson::doc! { "$set": { "expires_at": bson::DateTime::from_millis(
-                bson::DateTime::now().timestamp_millis() - 1000
-            ) } },
-        )
+    let expired_at = from_millis(now_ms_truncated().timestamp_millis() - 1000);
+    sqlx::query("UPDATE enrollment_keys SET expires_at = $1 WHERE id = $2")
+        .bind(expired_at)
+        .bind(ObjectId::parse_str(minted["id"].as_str().unwrap()).unwrap())
+        .execute(app.db.pool())
         .await
         .unwrap();
     let resp = enroll_raw(&app, key, "ekey3-d", json!({})).await;
@@ -309,7 +316,7 @@ async fn body_cannot_pick_the_path_and_keys_cannot_take_over_rows() {
     assert_eq!(v["ephemeral"], json!(false));
     let perm_id = v["agent_id"].as_str().unwrap().to_string();
     let row = agent_row(&app, &perm_id).await.unwrap();
-    assert!(!row.get_bool("ephemeral").unwrap_or(true));
+    assert!(!row.ephemeral);
 
     // AC9 half 2: an ephemeral KEY with `"ephemeral": false` in the body
     // still mints an ephemeral device.
@@ -329,7 +336,7 @@ async fn body_cannot_pick_the_path_and_keys_cannot_take_over_rows() {
         "an ephemeral enrollment never revives or replaces"
     );
     let row = agent_row(&app, &perm_id).await.unwrap();
-    assert!(!row.get_bool("ephemeral").unwrap_or(true), "row untouched");
+    assert!(!row.ephemeral, "row untouched");
 }
 
 #[tokio::test]

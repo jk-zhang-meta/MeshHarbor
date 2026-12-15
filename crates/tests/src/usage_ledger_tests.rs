@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! FR-20 — the cost ledger, against a real MongoDB.
+//! FR-20 — the cost ledger, against a real PostgreSQL database.
 //!
 //! These close acceptance criteria the phase work did not: the ledger's
 //! concurrency property, and the rule that only *carried* bytes are billed.
@@ -8,13 +8,13 @@
 //! ⚠ The concurrency test is the one the spec names explicitly ("two pods
 //! writing the same bucket yield exactly one row"). It is not hypothetical: the
 //! deployment runs two API pods, both flushing DERP bytes on their own 60 s
-//! timer, and if the `_id` were not deterministic they would write two rows and
+//! timer, and if the `id` were not deterministic they would write two rows and
 //! every bill would be split — silently, and in the *under*-reporting direction
 //! that is hardest to notice.
 
 use crate::fixtures::test_app::TestApp;
-use bson::{doc, oid::ObjectId};
-use meshharbor_services::dao::stats::{Meter, STATS_USAGE, USAGE_BUCKET_SECS, bucket_start};
+use meshharbor_id::ObjectId;
+use meshharbor_services::dao::stats::{Meter, USAGE_BUCKET_SECS, bucket_start};
 
 #[tokio::test]
 async fn concurrent_writers_produce_exactly_one_summed_bucket() {
@@ -33,20 +33,16 @@ async fn concurrent_writers_produce_exactly_one_summed_bucket() {
     ra.expect("writer a");
     rb.expect("writer b");
 
-    let rows: Vec<bson::Document> = app
-        .state
-        .stats
-        .coll(STATS_USAGE)
-        .find(doc! { "tenant_id": tenant })
-        .await
-        .unwrap()
-        .try_collect_all()
-        .await;
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT id, value FROM stats_usage WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_all(app.db.pool())
+            .await
+            .unwrap();
 
     assert_eq!(rows.len(), 1, "two pods must produce ONE row, got {rows:?}");
     assert_eq!(
-        rows[0].get_i64("value").unwrap(),
-        3_345,
+        rows[0].1, 3_345,
         "the row must carry the SUM of both pods' contributions"
     );
     let expected_id = format!(
@@ -55,12 +51,12 @@ async fn concurrent_writers_produce_exactly_one_summed_bucket() {
         Meter::DerpBytes.as_str(),
         bucket_start(unix, USAGE_BUCKET_SECS)
     );
-    assert_eq!(rows[0].get_str("_id").unwrap(), expected_id);
+    assert_eq!(rows[0].0, expected_id);
 }
 
 /// Two meters for one tenant in one minute are two ledger lines. Without this
-/// the `$merge`d derived meter and the `$inc`ed observed one could share a
-/// document, and the SFU rollup would silently replace a bytes bucket.
+/// the derived meter and the additive observed one could share a row, and the
+/// SFU rollup would silently replace a bytes bucket.
 #[tokio::test]
 async fn different_meters_never_share_a_bucket() {
     let app = TestApp::spawn().await;
@@ -78,15 +74,11 @@ async fn different_meters_never_share_a_bucket() {
         .await
         .unwrap();
 
-    let rows: Vec<bson::Document> = app
-        .state
-        .stats
-        .coll(STATS_USAGE)
-        .find(doc! { "tenant_id": tenant })
+    let rows: Vec<String> = sqlx::query_scalar("SELECT id FROM stats_usage WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_all(app.db.pool())
         .await
-        .unwrap()
-        .try_collect_all()
-        .await;
+        .unwrap();
     assert_eq!(rows.len(), 2, "one row per meter");
 }
 
@@ -105,27 +97,10 @@ async fn a_tenant_with_no_traffic_has_no_rows() {
         .await
         .unwrap();
 
-    let n = app
-        .state
-        .stats
-        .coll(STATS_USAGE)
-        .count_documents(doc! { "tenant_id": tenant })
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_usage WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(app.db.pool())
         .await
         .unwrap();
     assert_eq!(n, 0, "no traffic must mean no row, never a zero row");
-}
-
-/// Helper: collect a cursor without pulling in extra deps at the call sites.
-trait CollectAll {
-    async fn try_collect_all(self) -> Vec<bson::Document>;
-}
-impl CollectAll for mongodb::Cursor<bson::Document> {
-    async fn try_collect_all(mut self) -> Vec<bson::Document> {
-        use futures::TryStreamExt;
-        let mut out = Vec::new();
-        while let Some(d) = self.try_next().await.unwrap() {
-            out.push(d);
-        }
-        out
-    }
 }

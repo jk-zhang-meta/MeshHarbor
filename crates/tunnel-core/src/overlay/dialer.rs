@@ -53,7 +53,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use tracing::info;
 
 /// Distinct dialer-role convictions required to latch. Two, not one: a

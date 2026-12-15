@@ -55,7 +55,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{DbDateTime, ObjectId, now_ms_truncated, parse_rfc3339_str};
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::{
     connect_code,
@@ -155,7 +155,7 @@ pub struct ExternalDeviceView {
     /// reachable, and that is the most common "why can they not connect?"
     /// answer, so it is on screen rather than inferred.
     pub connect_code: Option<String>,
-    /// RFC3339, never a raw `bson::DateTime` — see [`crate::routes::remote_control::fmt_dt`].
+    /// RFC3339 string — see [`crate::agent::fmt_dt`].
     pub connect_code_rotated_at: Option<String>,
     /// The effective ceiling, always resolved — never the raw `Option`. A UI
     /// that rendered "unset" would be showing the admin nothing about what an
@@ -206,15 +206,11 @@ pub struct ExternalAccessEnabledBody {
 /// * `max_permissions` crosses as the pipe-separated name form the rest of the
 ///   `rc:*` surface uses, so a client cannot post a numeric bitfield whose
 ///   meaning drifts with the flag order; and
-/// * ⚠️ `expires_at` crosses as an **RFC3339 string**, not a `bson::DateTime`.
-///   A `bson::DateTime` accepts only the extended-JSON `{"$date": …}` shape, so
-///   a body carrying what `Date.toISOString()` produces — which is exactly what
-///   the dialog's `datetime-local` picker yields — fails to deserialize. The
-///   symptom is a 4xx on an optional field with nothing on screen to explain
-///   it. Caught by a unit test before it shipped; the outbound half of the same
-///   trap (`{"$date": …}` is TRUTHY, so a client presence check passes and the
-///   display renders `[object Object]`) is why every view here uses
-///   [`fmt_dt`] too.
+/// * ⚠️ `expires_at` crosses as an **RFC3339 string**, not a raw extended-JSON
+///   date object, so a body carrying what `Date.toISOString()` produces — which
+///   is exactly what the dialog's `datetime-local` picker yields — always
+///   deserializes cleanly. Caught by a unit test before it shipped; every view
+///   here uses [`fmt_dt`] on the way out too.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ExternalAccessPolicyBody {
     pub approved: bool,
@@ -235,7 +231,7 @@ impl ExternalAccessPolicyBody {
     fn to_policy(&self) -> Result<ExternalAccessPolicy, ApiError> {
         let expires_at = match &self.expires_at {
             None => None,
-            Some(s) => Some(DateTime::parse_rfc3339_str(s).map_err(|_| {
+            Some(s) => Some(parse_rfc3339_str(s).map_err(|_| {
                 ApiError::BadRequest(format!(
                     "expires_at must be an RFC3339 instant (e.g. 2026-09-05T10:00:00Z), got {s:?}"
                 ))
@@ -271,11 +267,9 @@ impl From<ExternalAccessPolicy> for ExternalAccessPolicyBody {
 
 /// One audit row as the API returns it.
 ///
-/// Exists for one reason: [`ExternalRcAuditEvent`] is a `models::*` struct that
-/// owns two `bson::DateTime`s, and returning it straight from a handler
-/// serialises them as `{"$date":{"$numberLong":…}}`. That object is TRUTHY, so
-/// a client presence check passes and the value renders as `[object Object]`
-/// — a failure that can survive several releases before anyone formats it.
+/// Exists for one reason: [`ExternalRcAuditEvent`] is a `models::*` struct
+/// with raw timestamps and ids; projecting through an explicit DTO keeps the
+/// wire contract stable as hex strings + RFC3339 timestamps.
 #[derive(Debug, Serialize)]
 pub struct ExternalRcAuditView {
     pub id: Option<String>,
@@ -347,7 +341,7 @@ impl From<ExternalRcAuditEvent> for ExternalRcAuditView {
 pub struct ConnectCodeResponse {
     /// Display form, `XXXX-XXXX-XXXX`.
     pub connect_code: String,
-    pub rotated_at: DateTime,
+    pub rotated_at: DbDateTime,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -371,7 +365,6 @@ pub async fn get_settings(
     .await?;
     let enabled = state
         .tenants
-        .base
         .find_by_id(tid)
         .await?
         .settings
@@ -409,6 +402,7 @@ pub async fn set_enabled(
         .tenants
         .set_external_rc_enabled(tid, body.enabled)
         .await?;
+    state.core.control_cache.invalidate_tenant(tid);
     // WARN rather than INFO: this is the switch that decides whether strangers
     // can reach this org's machines, and it should be visible in a log an
     // operator skims.
@@ -442,7 +436,7 @@ pub async fn set_policy(
 
     // Tenant-scoped, so an agent id from another org is a 404 rather than a
     // cross-tenant read.
-    let agent = state.agents.base.find_by_id_in_tenant(tid, aid).await?;
+    let agent = state.agents.find_any_in_tenant(tid, aid).await?;
 
     // Parsed BEFORE the decision, so a malformed instant is a 400 about the
     // field rather than a policy refusal — and so it never leaves a
@@ -452,7 +446,7 @@ pub async fn set_policy(
     // an approval that is closed the instant it is written, which reads on the
     // grid as "approved" and behaves as "denied".
     if let Some(exp) = requested.expires_at
-        && exp <= DateTime::now()
+        && exp <= now_ms_truncated()
     {
         return Err(ApiError::BadRequest(
             "the approval expiry is already in the past".to_string(),
@@ -474,7 +468,7 @@ pub async fn set_policy(
         // what an outsider could do is a row nobody can review.
         max_permissions: Some(spec.ceiling().wire_names()),
         expires_at: requested.expires_at,
-        at: DateTime::now(),
+        at: now_ms_truncated(),
         denied: verdict.err(),
         attempt_id: None,
         login_refused: None,
@@ -494,6 +488,7 @@ pub async fn set_policy(
         .agents
         .update_external_access_policy(tid, aid, &requested)
         .await?;
+    crate::invalidate_agent_row_cluster(&state, tid, aid).await;
     warn!(
         tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
         approved = requested.approved, ceiling = %spec.ceiling().wire_names(),
@@ -534,7 +529,7 @@ pub async fn rotate_connect_code(
     )
     .await?;
     // Tenant-scoped: a foreign agent id 404s rather than getting a code.
-    state.agents.base.find_by_id_in_tenant(tid, aid).await?;
+    state.agents.find_any_in_tenant(tid, aid).await?;
 
     let mut last_err = None;
     for _ in 0..CODE_MINT_ATTEMPTS {
@@ -545,6 +540,7 @@ pub async fn rotate_connect_code(
         })?;
         match state.agents.set_connect_code(tid, aid, &code).await {
             Ok(_) => {
+                crate::invalidate_agent_row_cluster(&state, tid, aid).await;
                 warn!(
                     tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
                     "external access: connect code rotated"
@@ -561,7 +557,7 @@ pub async fn rotate_connect_code(
                     approved: None,
                     max_permissions: None,
                     expires_at: None,
-                    at: DateTime::now(),
+                    at: now_ms_truncated(),
                     denied: None,
                     attempt_id: None,
                     login_refused: None,
@@ -577,7 +573,7 @@ pub async fn rotate_connect_code(
                 // list, which needs only tenant membership.
                 return Ok(Json(ConnectCodeResponse {
                     connect_code: connect_code::format_grouped(&code),
-                    rotated_at: DateTime::now(),
+                    rotated_at: now_ms_truncated(),
                 }));
             }
             Err(e) => last_err = Some(e),
@@ -782,10 +778,10 @@ mod tests {
     /// ⚠️ The body must accept exactly what the dialog sends.
     ///
     /// `<input type="datetime-local">` → `new Date(v).toISOString()` → a plain
-    /// `"2026-09-05T10:00:00.000Z"`. Typing this field as `bson::DateTime`
-    /// (the obvious move, since that is what gets stored) rejects that string
-    /// and answers 4xx on an OPTIONAL field, with nothing on screen to explain
-    /// it. This test is why the body carries a `String`.
+    /// `"2026-09-05T10:00:00.000Z"`. Typing this field as a raw extended-JSON
+    /// date object would reject that string and answer 4xx on an OPTIONAL
+    /// field, with nothing on screen to explain it. This test is why the body
+    /// carries a `String`.
     #[test]
     fn the_body_accepts_the_iso_instant_a_browser_actually_sends() {
         let body: ExternalAccessPolicyBody =
@@ -835,7 +831,7 @@ mod tests {
         let stored = ExternalAccessPolicy {
             approved: true,
             max_permissions: Some(Permissions::VIEW),
-            expires_at: Some(bson::DateTime::from_millis(1_788_602_400_000)),
+            expires_at: Some(meshharbor_id::from_millis(1_788_602_400_000)),
         };
         let body = ExternalAccessPolicyBody::from(stored.clone());
         assert!(

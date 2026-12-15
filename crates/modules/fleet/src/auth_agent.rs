@@ -27,16 +27,18 @@
 //! *decision* instead, via [`refusal_reason`]. That function is the single
 //! definition of "this agent may still act"; nothing should re-spell it.
 
+use std::sync::Arc;
+
 use axum::{
     extract::FromRequestParts,
     http::{header, request::Parts},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{Agent, AgentStatus};
 
 use axum::extract::FromRef;
 
-use meshharbor_core::ApiError;
+use meshharbor_core::{ApiError, extractors::auth::VerifiedClaims};
 
 use crate::FleetState;
 
@@ -67,7 +69,7 @@ pub fn refusal_reason(agent: &Agent) -> Option<&'static str> {
 /// struct literal in a test breaks every time the model gains a field — the
 /// failure mode this repo has already been bitten by. Do not "simplify" this
 /// back into one function; the seam is what keeps the rule tested.
-fn refusal_reason_parts(deleted: bool, status: AgentStatus) -> Option<&'static str> {
+pub(crate) fn refusal_reason_parts(deleted: bool, status: AgentStatus) -> Option<&'static str> {
     if deleted {
         // Deletion wins over status: the cascade tombstones the row without
         // necessarily rewriting `status`, so an Online-looking tombstone must
@@ -251,6 +253,66 @@ fn anchor_matches(current: Option<&str>, presented: &str) -> bool {
     current.is_some_and(|c| !c.is_empty() && c == presented)
 }
 
+/// Load an agent row for [`accepted_agent`], backed by the instance-owned,
+/// epoch-fenced `core.control_cache.agent_by_id` (30 s in production, 0 ms in
+/// dev/test) and opportunistically reusing an unexpired
+/// `core.control_cache.tenant_active_agents` snapshot on miss.
+///
+/// Never caches `DaoError::NotFound` or transient DB errors, and never treats
+/// absence from `tenant_active_agents` (live-only) as `NotFound` so soft-deleted
+/// tombstones continue to take the `refusal_reason` ("agent has been deleted")
+/// branch rather than `"no such device"`.
+async fn load_agent_for_auth(
+    fleet: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> Result<Agent, ApiError> {
+    let map_lookup_err = |e: meshharbor_services::dao::base::DaoError| match e {
+        meshharbor_services::dao::base::DaoError::NotFound => {
+            tracing::info!(%agent_id, %tenant_id, "refusing agent-authed request: row gone");
+            ApiError::Unauthorized("no such device".to_string())
+        }
+        other => ApiError::Internal(format!("agent lookup: {other}")),
+    };
+
+    if fleet.core.control_cache.agent_by_id.ttl().is_zero() {
+        return fleet
+            .agents
+            .find_any_in_tenant(tenant_id, agent_id)
+            .await
+            .map_err(map_lookup_err);
+    }
+
+    let key = (tenant_id, agent_id);
+    if let Some(cached) = fleet.core.control_cache.agent_by_id.get_cached(&key) {
+        return Ok((*cached).clone());
+    }
+    if let Some(active) = fleet
+        .core
+        .control_cache
+        .tenant_active_agents
+        .get_cached(&tenant_id)
+        && let Some(found) = active.iter().find(|a| a.id == Some(agent_id))
+    {
+        return Ok(found.clone());
+    }
+
+    fleet
+        .core
+        .control_cache
+        .agent_by_id
+        .get_or_load(&key, || async {
+            fleet
+                .agents
+                .find_any_in_tenant(tenant_id, agent_id)
+                .await
+                .map(Arc::new)
+        })
+        .await
+        .map(|arc| (*arc).clone())
+        .map_err(map_lookup_err)
+}
+
 /// The row check both credentials share: the ids in the claims, the row
 /// they name, [`refusal_reason`], and for an agent token (`gen` is `Some`)
 /// [`generation_refusal`]. One definition of "this device may still act",
@@ -283,17 +345,7 @@ pub async fn accepted_agent(
     // device must take the `refusal_reason` branch below and hear "deleted",
     // and the `NotFound` arm must keep meaning what the paragraph above says
     // — a REAPED row — so the log can tell the two apart.
-    let agent = fleet
-        .agents
-        .find_any_in_tenant(tenant_id, agent_id)
-        .await
-        .map_err(|e| match e {
-            meshharbor_services::dao::base::DaoError::NotFound => {
-                tracing::info!(%agent_id, %tenant_id, "refusing agent-authed request: row gone");
-                ApiError::Unauthorized("no such device".to_string())
-            }
-            other => ApiError::Internal(format!("agent lookup: {other}")),
-        })?;
+    let agent = load_agent_for_auth(fleet, tenant_id, agent_id).await?;
 
     if let Some(reason) = refusal_reason(&agent) {
         tracing::info!(%agent_id, %tenant_id, reason, "refusing agent-authed request");
@@ -351,6 +403,65 @@ pub async fn accepted_agent_watchdog(
     Ok(())
 }
 
+/// Authenticate an agent from request [`Parts`], reusing [`VerifiedClaims::Agent`]
+/// injected by `api_rate_limit` middleware when available so valid bearer JWTs
+/// are cryptographically decoded once per request, with a fail-closed fallback
+/// when the middleware is not mounted.
+pub async fn authenticate_from_parts(
+    fleet: &FleetState,
+    parts: &Parts,
+) -> Result<AuthAgent, ApiError> {
+    if let Some(claims) = parts
+        .extensions
+        .get::<VerifiedClaims>()
+        .and_then(VerifiedClaims::agent_claims)
+    {
+        let (agent_id, tenant_id, agent) = accepted_agent(
+            fleet,
+            &claims.sub,
+            &claims.tenant_id,
+            Some(claims.generation),
+        )
+        .await?;
+        return Ok(AuthAgent {
+            agent_id,
+            tenant_id,
+            agent,
+        });
+    }
+    authenticate(fleet, &parts.headers).await
+}
+
+/// Authenticate an agent SYSTEM service from request [`Parts`], reusing
+/// [`VerifiedClaims::AgentService`] injected by `api_rate_limit` when available,
+/// with a fail-closed fallback when the middleware is not mounted.
+pub async fn authenticate_service_from_parts(
+    fleet: &FleetState,
+    parts: &Parts,
+) -> Result<AuthAgentService, ApiError> {
+    if let Some(claims) = parts
+        .extensions
+        .get::<VerifiedClaims>()
+        .and_then(VerifiedClaims::agent_service_claims)
+    {
+        let (agent_id, tenant_id, agent) =
+            accepted_agent(fleet, &claims.sub, &claims.tenant_id, None).await?;
+        if !anchor_is_current(&agent, &claims.anchor_id) {
+            tracing::info!(%agent_id, %tenant_id, "refusing service-authed request: anchor superseded");
+            return Err(ApiError::Unauthorized(
+                "this device's SYSTEM service was re-anchored or un-anchored; anchor it again"
+                    .into(),
+            ));
+        }
+        return Ok(AuthAgentService {
+            agent_id,
+            tenant_id,
+            agent,
+        });
+    }
+    authenticate_service(fleet, &parts.headers).await
+}
+
 impl<S> FromRequestParts<S> for AuthAgentService
 where
     FleetState: FromRef<S>,
@@ -360,7 +471,7 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let fleet = FleetState::from_ref(state);
-        authenticate_service(&fleet, &parts.headers).await
+        authenticate_service_from_parts(&fleet, parts).await
     }
 }
 
@@ -373,7 +484,7 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let app_state = FleetState::from_ref(state);
-        authenticate(&app_state, &parts.headers).await
+        authenticate_from_parts(&app_state, parts).await
     }
 }
 

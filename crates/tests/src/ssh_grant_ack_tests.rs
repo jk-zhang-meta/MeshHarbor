@@ -16,7 +16,7 @@
 
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use meshharbor_remote_control::models::NodeRef;
 use meshharbor_services::dao::overlay_network::OverlayNetworkDao;
@@ -387,7 +387,7 @@ async fn invitation_consent_default_is_auto_on_the_actual_ssh_wire() {
         if temporary && explicit.is_none() {
             let fleet = app.state.fleet();
             let aid = ObjectId::parse_str(&dev.agent_id).unwrap();
-            let agent = fleet.agents.base.find_by_id(aid).await.unwrap();
+            let agent = fleet.agents.find_by_id(aid).await.unwrap();
             meshharbor_mod_fleet::device_invite::create_bound(
                 fleet,
                 agent.tenant_id,

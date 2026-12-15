@@ -6,6 +6,7 @@
 //! notification. FR-69 P5a — moved from the host's `state.rs` unchanged.
 
 use std::sync::Arc;
+use meshharbor_id::{DateTimeExt, ObjectId};
 
 use meshharbor_core::ws::{redis_pubsub::RedisPubSub, storage::WsStorage};
 use meshharbor_remote_control::models::ConsentMode;
@@ -45,7 +46,7 @@ pub struct ConsentConsumerDeps {
 async fn consent_in_app_notification(
     deps: &ConsentConsumerDeps,
     ev: &ConsentEvent,
-    owner_id: bson::oid::ObjectId,
+    owner_id: ObjectId,
     title: String,
     body: String,
     link: String,
@@ -77,7 +78,7 @@ async fn consent_in_app_notification(
                     "body": n.body,
                     "link": n.link,
                     "notification_type": "consent_request",
-                    "created_at": n.created_at.try_to_rfc3339_string().unwrap_or_default(),
+                    "created_at": n.created_at.to_rfc3339_utc(),
                 }
             });
             meshharbor_core::ws::dispatcher::send_to_user_with_redis(
@@ -114,7 +115,7 @@ pub async fn handle_consent_event(
 ) -> anyhow::Result<()> {
     // Resolve the device owner + display name (the Hub is DB-agnostic, so it
     // only knows the agent_id).
-    let agent = deps.agents.base.find_by_id(ev.agent_id).await?;
+    let agent = deps.agents.find_by_id(ev.agent_id).await?;
     let owner_id = agent.owner_user_id;
     let device_name = agent.name.clone();
 
@@ -135,7 +136,7 @@ pub async fn handle_consent_event(
         )
         .await;
         if let Some(email) = &deps.email {
-            let owner = deps.users.base.find_by_id(owner_id).await?;
+            let owner = deps.users.find_by_id(owner_id).await?;
             let _ = email
                 .send_override_notice(&owner.email, &ev.controller_name, &device_name, reason)
                 .await;
@@ -205,7 +206,7 @@ pub async fn handle_consent_event(
         // the person at the console or the owner via the link can approve, first
         // wins (both resolve the same slot within the shared timeout).
         ConsentMode::Email | ConsentMode::PromptThenEmail => {
-            let owner = deps.users.base.find_by_id(owner_id).await?;
+            let owner = deps.users.find_by_id(owner_id).await?;
             match &deps.email {
                 Some(email) => {
                     email

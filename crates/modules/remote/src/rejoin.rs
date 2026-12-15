@@ -38,8 +38,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated, try_from_millis};
 use meshharbor_mod_fleet::hub::OrgPolicy;
 use meshharbor_remote_control::models::{ConsentMode, EndReason, RemoteSession, SessionPhase};
 use meshharbor_remote_control::session::ClientTx;
@@ -170,7 +171,7 @@ fn end(session_id: ObjectId, reason: EndReason) -> ServerMsg {
     }
 }
 
-fn detached(session_id: ObjectId, resume_by: DateTime) -> ServerMsg {
+fn detached(session_id: ObjectId, resume_by: DateTime<Utc>) -> ServerMsg {
     ServerMsg::SessionDetached {
         session_id,
         resume_by: u64::try_from(resume_by.timestamp_millis()).unwrap_or(0),
@@ -178,11 +179,11 @@ fn detached(session_id: ObjectId, resume_by: DateTime) -> ServerMsg {
 }
 
 /// `window_secs` after `from`.
-fn after(from: DateTime, window_secs: u32) -> DateTime {
-    DateTime::from_millis(
-        from.timestamp_millis()
-            .saturating_add(i64::from(window_secs).saturating_mul(1000)),
-    )
+fn after(from: DateTime<Utc>, window_secs: u32) -> DateTime<Utc> {
+    let ms = from
+        .timestamp_millis()
+        .saturating_add(i64::from(window_secs).saturating_mul(1000));
+    try_from_millis(ms).unwrap_or_else(|| from_millis(DateTime::<Utc>::MAX_UTC.timestamp_millis()))
 }
 
 /// Review 2, N9 — the reason a rejoin is told when it finds the row ended.
@@ -202,7 +203,7 @@ fn rejoin_end_reason(row_reason: Option<EndReason>) -> EndReason {
 
 /// The answer while the session waits for its claim: ask again until `by`,
 /// and once `by` has passed, it is over.
-fn until(session_id: ObjectId, by: DateTime, now: DateTime) -> ServerMsg {
+fn until(session_id: ObjectId, by: DateTime<Utc>, now: DateTime<Utc>) -> ServerMsg {
     if by > now {
         detached(session_id, by)
     } else {
@@ -250,7 +251,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
                 warn!(session = %session_id.to_hex(), %why, "rc:session.rejoin: the gate could not be run; ask again");
                 let by = p
                     .held_until
-                    .unwrap_or_else(|| after(DateTime::now(), window));
+                    .unwrap_or_else(|| after(now_ms_truncated(), window));
                 answer(detached(session_id, by));
                 return;
             }
@@ -270,7 +271,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
         }
         Err(e) => {
             warn!(session = %session_id.to_hex(), %e, "rc:session.rejoin: the row could not be read; ask again");
-            answer(detached(session_id, after(DateTime::now(), window)));
+            answer(detached(session_id, after(now_ms_truncated(), window)));
             return;
         }
     };
@@ -290,7 +291,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
         {
             return;
         }
-        answer(until(session_id, by, DateTime::now()));
+        answer(until(session_id, by, now_ms_truncated()));
         return;
     }
     // Live in the hub of the pod that holds the device's socket: bound there,
@@ -319,7 +320,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
     // In no hub yet: the device's claim is not answered, or the pod that held
     // it died without a word. The viewer may ask again until it would end.
     let by = wait_until(state, &row, window).await;
-    answer(until(session_id, by, DateTime::now()));
+    answer(until(session_id, by, now_ms_truncated()));
 }
 
 /// The gate a request runs, for the viewer of a session no hub on this pod
@@ -410,7 +411,7 @@ async fn relay(state: &RemoteState, v: &Viewer<'_>, owner: &str, session_id: Obj
 /// clock, whichever is later, plus the window. The pod that held it wrote no
 /// `resume_by`, so this is the server's best reading of the device's own
 /// deadline, at most a heartbeat early.
-async fn wait_until(state: &RemoteState, row: &RemoteSession, window: u32) -> DateTime {
+async fn wait_until(state: &RemoteState, row: &RemoteSession, window: u32) -> DateTime<Utc> {
     let row_clock = crate::resume::inferred_end(row);
     let from = match state
         .fleet
@@ -428,8 +429,8 @@ async fn wait_until(state: &RemoteState, row: &RemoteSession, window: u32) -> Da
 mod tests {
     use super::*;
 
-    fn at(ms: i64) -> DateTime {
-        DateTime::from_millis(ms)
+    fn at(ms: i64) -> DateTime<Utc> {
+        from_millis(ms)
     }
 
     /// While the deadline is ahead the viewer is told it and asks again; at
@@ -458,7 +459,8 @@ mod tests {
             ));
         }
         assert_eq!(after(at(1_000), 60), at(61_000));
-        assert_eq!(after(at(i64::MAX - 1), 60), at(i64::MAX), "saturates");
+        let max_ms = DateTime::<Utc>::MAX_UTC.timestamp_millis();
+        assert_eq!(after(at(max_ms - 1), 60), at(max_ms), "saturates");
     }
 
     /// Review 2, N14 — one gate per pair every 5 s: the first ask runs it,

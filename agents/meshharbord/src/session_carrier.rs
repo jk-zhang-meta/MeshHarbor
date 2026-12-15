@@ -276,7 +276,7 @@ pub fn classify_ip_category(addr: &str) -> &'static str {
 /// remote is one of its addresses, and record what the rule says. Logged at
 /// `info` with the pair, so a field read can check the recorded value
 /// against the addresses.
-pub async fn observe(pc: &RTCPeerConnection, session_id: bson::oid::ObjectId) -> SessionCarrier {
+pub async fn observe(pc: &RTCPeerConnection, session_id: meshharbor_id::ObjectId) -> SessionCarrier {
     let Some(first) = nominated_pair(pc, NOMINATION_WAIT).await else {
         debug!(%session_id, "session carrier: no nominated pair within the wait — unknown");
         return SessionCarrier::Unknown;

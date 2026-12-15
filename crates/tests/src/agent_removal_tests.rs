@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;

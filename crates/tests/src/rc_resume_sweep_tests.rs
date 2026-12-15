@@ -26,15 +26,15 @@
 
 use std::time::{Duration, Instant};
 
-use bson::{DateTime, Document, doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_services::dao::rc_resume_scope::ResumeScopeKind;
 use serde_json::{Value, json};
 
 use crate::fixtures::test_app::TestApp;
 use crate::rc_resume_claim_tests::operator_token;
 use crate::rc_resume_claim_tests::{
-    QUIET, RESUME, WINDOW, WITHIN, ended, enroll, go_live, hello, hello_with, insert, leftover,
-    next_of, now_ms, oid, one, open, row, scope, scope_all, tenant_of, wait_row,
+    QUIET, RESUME, SessionRow, WINDOW, WITHIN, ended, enroll, go_live, hello, hello_with, insert,
+    leftover, next_of, now_ms, oid, one, open, row, scope, scope_all, tenant_of, wait_row,
 };
 
 /// The presence sweep's cadence, the shortest it takes: the resume sweep runs
@@ -54,18 +54,14 @@ async fn sweeping(window: u64) -> TestApp {
 
 /// A device the presence sweep found offline `hours` ago.
 async fn offline_since(app: &TestApp, agent: ObjectId, hours: i64) {
-    app.db
-        .collection::<Document>("agents")
-        .update_one(
-            doc! { "_id": agent },
-            doc! { "$set": {
-                "status": "offline",
-                "last_presence": "offline",
-                "last_seen_at": DateTime::from_millis(now_ms() - hours * 3_600_000),
-            }},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents SET status = 'offline', last_presence = 'offline', last_seen_at = $1 WHERE id = $2",
+    )
+    .bind(from_millis(now_ms() - hours * 3_600_000))
+    .bind(agent)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 }
 
 /// The row once `pred` holds, within `within`; panics with `what` otherwise.
@@ -74,8 +70,8 @@ async fn wait_for(
     sid: ObjectId,
     within: Duration,
     what: &str,
-    pred: impl Fn(&Document) -> bool,
-) -> Document {
+    pred: impl Fn(&SessionRow) -> bool,
+) -> SessionRow {
     let deadline = Instant::now() + within;
     loop {
         let r = row(app, sid).await;
@@ -87,8 +83,8 @@ async fn wait_for(
     }
 }
 
-fn swept(r: &Document) -> bool {
-    ended(r) && r.get_str("end_source") == Ok("sweep")
+fn swept(r: &SessionRow) -> bool {
+    ended(r) && r.end_source.as_deref() == Some("sweep")
 }
 
 /// AC4, AC9 — the sweep, window on. The device the scope covers has been
@@ -109,70 +105,48 @@ async fn the_sweep_ends_what_nobody_will_claim_and_leaves_the_rest() {
     offline_since(&app, outside, 2).await;
     let (tenant, ctl) = (tenant_of(&seeded), oid(&seeded.admin.id));
     let base = now_ms() - 3 * 3_600_000;
-    let at = DateTime::from_millis;
+    let at = from_millis;
     let ids: Vec<ObjectId> = (0..5).map(|_| ObjectId::new()).collect();
     let (expired, inside, abandoned, foreign, resumed) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
 
     let detached_at = now_ms() - 120_000;
     insert(
         &app,
-        leftover(
-            expired,
-            covered,
-            tenant,
-            ctl,
-            base,
-            doc! { "detached_at": at(detached_at), "resume_by": at(detached_at + 60_000) },
-        ),
+        leftover(expired, covered, tenant, ctl, base, |r| {
+            r.detached_at = Some(at(detached_at));
+            r.resume_by = Some(at(detached_at + 60_000));
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            inside,
-            covered,
-            tenant,
-            ctl,
-            base,
-            doc! { "detached_at": at(now_ms()), "resume_by": at(now_ms() + 600_000) },
-        ),
+        leftover(inside, covered, tenant, ctl, base, |r| {
+            r.detached_at = Some(at(now_ms()));
+            r.resume_by = Some(at(now_ms() + 600_000));
+        }),
     )
     .await;
     let stats_at = now_ms() - 3_600_000;
     insert(
         &app,
-        leftover(
-            abandoned,
-            covered,
-            tenant,
-            ctl,
-            base,
-            doc! { "stats_at": at(stats_at) },
-        ),
+        leftover(abandoned, covered, tenant, ctl, base, |r| {
+            r.stats_at = Some(at(stats_at));
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            foreign,
-            outside,
-            tenant,
-            ctl,
-            base,
-            doc! { "stats_at": at(stats_at) },
-        ),
+        leftover(foreign, outside, tenant, ctl, base, |r| {
+            r.stats_at = Some(at(stats_at));
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            resumed,
-            covered,
-            tenant,
-            ctl,
-            base,
-            doc! { "attach_seq": 1_i64, "stats_at": at(now_ms() + 600_000) },
-        ),
+        leftover(resumed, covered, tenant, ctl, base, |r| {
+            r.attach_seq = 1;
+            r.stats_at = Some(at(now_ms() + 600_000));
+        }),
     )
     .await;
     let untouched = [
@@ -191,14 +165,14 @@ async fn the_sweep_ends_what_nobody_will_claim_and_leaves_the_rest() {
     ] {
         let r = wait_for(&app, sid, SWEPT_WITHIN, what, swept).await;
         assert_eq!(
-            r.get_str("end_reason"),
-            Ok("agent_disconnect"),
+            r.end_reason.as_deref(),
+            Some("agent_disconnect"),
             "{what}: {r}"
         );
-        assert_eq!(r.get_str("phase"), Ok("closed"), "{what}: {r}");
+        assert_eq!(r.phase.as_str(), "closed", "{what}: {r}");
         assert_eq!(
-            r.get_datetime("ended_at").unwrap(),
-            &last_clock,
+            r.ended_at.unwrap(),
+            last_clock,
             "{what}: dated by its own last clock: {r}"
         );
     }
@@ -220,37 +194,28 @@ async fn at_window_zero_the_sweep_ends_only_what_a_detach_marked() {
     offline_since(&app, device, 2).await;
     let (tenant, ctl) = (tenant_of(&seeded), oid(&seeded.admin.id));
     let base = now_ms() - 3 * 3_600_000;
-    let at = DateTime::from_millis;
+    let at = from_millis;
     let (marked, dead) = (ObjectId::new(), ObjectId::new());
     let detached_at = now_ms() - 120_000;
     insert(
         &app,
-        leftover(
-            marked,
-            device,
-            tenant,
-            ctl,
-            base,
-            doc! { "detached_at": at(detached_at), "resume_by": at(detached_at + 60_000) },
-        ),
+        leftover(marked, device, tenant, ctl, base, |r| {
+            r.detached_at = Some(at(detached_at));
+            r.resume_by = Some(at(detached_at + 60_000));
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            dead,
-            device,
-            tenant,
-            ctl,
-            base,
-            doc! { "stats_at": at(now_ms() - 3_600_000) },
-        ),
+        leftover(dead, device, tenant, ctl, base, |r| {
+            r.stats_at = Some(at(now_ms() - 3_600_000));
+        }),
     )
     .await;
     let before = row(&app, dead).await;
 
     let r = wait_for(&app, marked, SWEPT_WITHIN, "the marked row", swept).await;
-    assert_eq!(r.get_datetime("ended_at").unwrap(), &at(detached_at), "{r}");
+    assert_eq!(r.ended_at.unwrap(), at(detached_at), "{r}");
     assert_eq!(
         row(&app, dead).await,
         before,
@@ -392,7 +357,7 @@ async fn the_dead_row_close_lists_in_its_dry_run_and_closes_on_a_real_one() {
     let (idle, _) = enroll(&app, &seeded, "fr130-dead-idle").await;
     let (tenant, ctl) = (tenant_of(&seeded), oid(&seeded.admin.id));
     let day = 24 * 3_600_000;
-    let at = DateTime::from_millis;
+    let at = from_millis;
     let (dead, later, lonely, young) = (
         ObjectId::new(),
         ObjectId::new(),
@@ -400,26 +365,23 @@ async fn the_dead_row_close_lists_in_its_dry_run_and_closes_on_a_real_one() {
         ObjectId::new(),
     );
     let started = now_ms() - 5 * day;
-    insert(&app, leftover(dead, used, tenant, ctl, started, doc! {})).await;
+    insert(&app, leftover(dead, used, tenant, ctl, started, |_| {})).await;
     insert(
         &app,
-        leftover(
-            later,
-            used,
-            tenant,
-            ctl,
-            now_ms() - day,
-            doc! { "phase": "closed", "ended_at": at(now_ms() - day + 60_000), "end_reason": "controller_hangup" },
-        ),
+        leftover(later, used, tenant, ctl, now_ms() - day, |r| {
+            r.phase = "closed".into();
+            r.ended_at = Some(at(now_ms() - day + 60_000));
+            r.end_reason = Some("controller_hangup".into());
+        }),
     )
     .await;
-    insert(&app, leftover(lonely, idle, tenant, ctl, started, doc! {})).await;
+    insert(&app, leftover(lonely, idle, tenant, ctl, started, |_| {})).await;
     insert(
         &app,
-        leftover(young, used, tenant, ctl, now_ms() - 3_600_000, doc! {}),
+        leftover(young, used, tenant, ctl, now_ms() - 3_600_000, |_| {}),
     )
     .await;
-    let before: Vec<(ObjectId, Document)> = {
+    let before: Vec<(ObjectId, SessionRow)> = {
         let mut v = Vec::new();
         for sid in [dead, lonely, young] {
             v.push((sid, row(&app, sid).await));
@@ -445,11 +407,11 @@ async fn the_dead_row_close_lists_in_its_dry_run_and_closes_on_a_real_one() {
     assert_eq!(body["closed"], 1, "{body}");
     let r = row(&app, dead).await;
     assert!(ended(&r), "{r}");
-    assert_eq!(r.get_str("end_reason"), Ok("agent_disconnect"), "{r}");
-    assert_eq!(r.get_str("end_source"), Ok("backfill"), "{r}");
+    assert_eq!(r.end_reason.as_deref(), Some("agent_disconnect"), "{r}");
+    assert_eq!(r.end_source.as_deref(), Some("backfill"), "{r}");
     assert_eq!(
-        r.get_datetime("ended_at").unwrap(),
-        &at(started),
+        r.ended_at.unwrap(),
+        at(started),
         "at its own last clock, never the operator's: {r}"
     );
     for sid in [lonely, young] {
@@ -556,18 +518,15 @@ async fn the_dead_row_close_keeps_a_session_another_pod_holds() {
     for sid in [s1, s2] {
         wait_row(&app1, sid, "the session's row is live", open).await;
     }
-    let two_hours_ago = DateTime::from_millis(now_ms() - 2 * 3_600_000);
-    app1.db
-        .collection::<Document>("remote_sessions")
-        .update_one(
-            doc! { "_id": s1 },
-            doc! {
-                "$set": { "created_at": two_hours_ago, "started_at": two_hours_ago },
-                "$unset": { "stats_at": "" },
-            },
-        )
-        .await
-        .unwrap();
+    let two_hours_ago = from_millis(now_ms() - 2 * 3_600_000);
+    sqlx::query(
+        "UPDATE remote_sessions SET created_at = $1, started_at = $1, stats_at = NULL WHERE id = $2",
+    )
+    .bind(two_hours_ago)
+    .bind(s1)
+    .execute(app1.db.pool())
+    .await
+    .unwrap();
     let (tenant, ctl) = (tenant_of(&seeded), oid(&seeded.admin.id));
     let s0 = ObjectId::new();
     insert(
@@ -578,7 +537,7 @@ async fn the_dead_row_close_keeps_a_session_another_pod_holds() {
             tenant,
             ctl,
             now_ms() - 3 * 24 * 3_600_000,
-            doc! {},
+            |_| {},
         ),
     )
     .await;
@@ -622,19 +581,16 @@ async fn a_real_close_is_refused_while_stats_are_off() {
     let (dead, later) = (ObjectId::new(), ObjectId::new());
     insert(
         &app,
-        leftover(dead, used, tenant, ctl, now_ms() - 5 * day, doc! {}),
+        leftover(dead, used, tenant, ctl, now_ms() - 5 * day, |_| {}),
     )
     .await;
     insert(
         &app,
-        leftover(
-            later,
-            used,
-            tenant,
-            ctl,
-            now_ms() - day,
-            doc! { "phase": "closed", "ended_at": DateTime::from_millis(now_ms() - day + 60_000), "end_reason": "controller_hangup" },
-        ),
+        leftover(later, used, tenant, ctl, now_ms() - day, |r| {
+            r.phase = "closed".into();
+            r.ended_at = Some(from_millis(now_ms() - day + 60_000));
+            r.end_reason = Some("controller_hangup".into());
+        }),
     )
     .await;
     let before = row(&app, dead).await;
@@ -660,35 +616,27 @@ async fn the_dry_run_shows_each_rows_evidence() {
     let (idle, _) = enroll(&app, &seeded, "fr130-dead-ev-idle").await;
     let (tenant, ctl) = (tenant_of(&seeded), oid(&seeded.admin.id));
     let day = 24 * 3_600_000;
-    let at = DateTime::from_millis;
+    let at = from_millis;
     let (dead, later, lonely) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
     insert(
         &app,
-        leftover(
-            dead,
-            used,
-            tenant,
-            ctl,
-            now_ms() - 5 * day,
-            doc! { "stats_at": at(now_ms() - 4 * day) },
-        ),
+        leftover(dead, used, tenant, ctl, now_ms() - 5 * day, |r| {
+            r.stats_at = Some(at(now_ms() - 4 * day));
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(
-            later,
-            used,
-            tenant,
-            ctl,
-            now_ms() - day,
-            doc! { "phase": "closed", "ended_at": at(now_ms() - day + 60_000), "end_reason": "controller_hangup" },
-        ),
+        leftover(later, used, tenant, ctl, now_ms() - day, |r| {
+            r.phase = "closed".into();
+            r.ended_at = Some(at(now_ms() - day + 60_000));
+            r.end_reason = Some("controller_hangup".into());
+        }),
     )
     .await;
     insert(
         &app,
-        leftover(lonely, idle, tenant, ctl, now_ms() - 5 * day, doc! {}),
+        leftover(lonely, idle, tenant, ctl, now_ms() - 5 * day, |_| {}),
     )
     .await;
 
@@ -736,29 +684,26 @@ async fn the_dead_row_close_pages_past_the_rows_it_keeps() {
     );
     insert(
         &app,
-        leftover(lonely1, idle1, tenant, ctl, now_ms() - 5 * day, doc! {}),
+        leftover(lonely1, idle1, tenant, ctl, now_ms() - 5 * day, |_| {}),
     )
     .await;
     insert(
         &app,
-        leftover(lonely2, idle2, tenant, ctl, now_ms() - 4 * day, doc! {}),
+        leftover(lonely2, idle2, tenant, ctl, now_ms() - 4 * day, |_| {}),
     )
     .await;
     insert(
         &app,
-        leftover(dead, used, tenant, ctl, now_ms() - 3 * day, doc! {}),
+        leftover(dead, used, tenant, ctl, now_ms() - 3 * day, |_| {}),
     )
     .await;
     insert(
         &app,
-        leftover(
-            later,
-            used,
-            tenant,
-            ctl,
-            now_ms() - day,
-            doc! { "phase": "closed", "ended_at": DateTime::from_millis(now_ms() - day + 60_000), "end_reason": "controller_hangup" },
-        ),
+        leftover(later, used, tenant, ctl, now_ms() - day, |r| {
+            r.phase = "closed".into();
+            r.ended_at = Some(from_millis(now_ms() - day + 60_000));
+            r.end_reason = Some("controller_hangup".into());
+        }),
     )
     .await;
 
@@ -886,32 +831,27 @@ async fn the_sweep_ends_a_row_whose_device_was_removed() {
     scope_all(&app).await;
     let (device, _) = enroll(&app, &seeded, "fr130-sweep-gone").await;
     let (tenant, ctl) = (tenant_of(&seeded), oid(&seeded.admin.id));
-    let at = DateTime::from_millis;
+    let at = from_millis;
     let stats_at = now_ms() - 3_600_000;
     let sid = ObjectId::new();
     insert(
         &app,
-        leftover(
-            sid,
-            device,
-            tenant,
-            ctl,
-            now_ms() - 3 * 3_600_000,
-            doc! { "stats_at": at(stats_at) },
-        ),
+        leftover(sid, device, tenant, ctl, now_ms() - 3 * 3_600_000, |r| {
+            r.stats_at = Some(at(stats_at));
+        }),
     )
     .await;
-    app.db
-        .collection::<Document>("agents")
-        .update_one(
-            doc! { "_id": device },
-            doc! { "$set": { "deleted_at": DateTime::now(), "last_presence": "offline", "status": "offline" } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents SET deleted_at = $1, last_presence = 'offline', status = 'offline' WHERE id = $2",
+    )
+    .bind(now_ms_truncated())
+    .bind(device)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let r = wait_for(&app, sid, SWEPT_WITHIN, "the removed device's row", swept).await;
-    assert_eq!(r.get_datetime("ended_at").unwrap(), &at(stats_at), "{r}");
+    assert_eq!(r.ended_at.unwrap(), at(stats_at), "{r}");
 }
 
 /// N7 — rows the sweep will never end (200 on a device outside the scope, all
@@ -926,37 +866,24 @@ async fn the_sweep_is_not_starved_by_rows_it_will_never_end() {
     offline_since(&app, outside, 2).await;
     offline_since(&app, covered, 2).await;
     let (tenant, ctl) = (tenant_of(&seeded), oid(&seeded.admin.id));
-    let at = DateTime::from_millis;
+    let at = from_millis;
     let stats_at = now_ms() - 3_600_000;
     let base = now_ms() - 4 * 3_600_000;
-    let crowd: Vec<Document> = (0..200)
-        .map(|i| {
-            leftover(
-                ObjectId::new(),
-                outside,
-                tenant,
-                ctl,
-                base + i,
-                doc! { "stats_at": at(stats_at) },
-            )
-        })
-        .collect();
-    app.db
-        .collection::<Document>("remote_sessions")
-        .insert_many(crowd)
-        .await
-        .unwrap();
+    for i in 0..200 {
+        insert(
+            &app,
+            leftover(ObjectId::new(), outside, tenant, ctl, base + i, |r| {
+                r.stats_at = Some(at(stats_at));
+            }),
+        )
+        .await;
+    }
     let sid = ObjectId::new();
     insert(
         &app,
-        leftover(
-            sid,
-            covered,
-            tenant,
-            ctl,
-            now_ms() - 3 * 3_600_000,
-            doc! { "stats_at": at(stats_at) },
-        ),
+        leftover(sid, covered, tenant, ctl, now_ms() - 3 * 3_600_000, |r| {
+            r.stats_at = Some(at(stats_at));
+        }),
     )
     .await;
 

@@ -1,25 +1,95 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, doc, oid::ObjectId};
-use meshharbor_db::models::{
-    MAX_TUTORIAL_CHAPTER_ID_LEN, MAX_TUTORIAL_CHAPTERS, NotificationPrefs, OAuthProvider, Presence,
-    SignupAttribution, TutorialState, User, UserStatusInfo,
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use meshharbor_db::{
+    Database,
+    indexes::email_identity_canonical,
+    models::{
+        AccountApproval, AccountApprovalState, MAX_TUTORIAL_CHAPTER_ID_LEN, MAX_TUTORIAL_CHAPTERS,
+        NotificationPrefs, OAuthProvider, Presence, SignupAttribution, TutorialState, User,
+        UserStatusInfo,
+    },
+    sqlx::{self, Row, postgres::PgRow},
 };
-use mongodb::Database;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde::Deserialize;
 
-use super::base::{BaseDao, DaoError, DaoResult};
+use super::base::{DaoError, DaoResult, PgDaoHelpers, map_pg_err};
 
-/// Lightweight projected slice of a `User` document for admission checks
+pub(crate) const USER_COLUMNS: &str = "id, security_rev, email, unverified_email, username, \
+    display_name, avatar, bio, password_hash, status, presence, locale, timezone, is_verified, \
+    account_approval, is_mfa_enabled, last_active_at, oauth_providers, notification_preferences, \
+    tutorial, signup_attribution, created_at, updated_at, deleted_at";
+
+const SECURITY_REV_BUMP_EXPR: &str = "CASE \
+    WHEN security_rev IS NULL THEN 1 \
+    WHEN security_rev <= 0 OR security_rev >= 9223372036854775807 THEN security_rev \
+    ELSE security_rev + 1 \
+END";
+
+fn presence_to_str(presence: &Presence) -> &'static str {
+    match presence {
+        Presence::Online => "online",
+        Presence::Idle => "idle",
+        Presence::Dnd => "dnd",
+        Presence::Offline => "offline",
+        Presence::Invisible => "invisible",
+    }
+}
+
+pub(crate) fn row_to_user(row: &PgRow) -> DaoResult<User> {
+    let status_val: serde_json::Value = row.try_get("status").map_err(map_pg_err)?;
+    let raw_presence: String = row.try_get("presence").map_err(map_pg_err)?;
+    let presence: Presence = serde_json::from_value(serde_json::Value::String(raw_presence))?;
+    let approval_val: serde_json::Value = row.try_get("account_approval").map_err(map_pg_err)?;
+    let oauth_val: serde_json::Value = row.try_get("oauth_providers").map_err(map_pg_err)?;
+    let notif_val: serde_json::Value = row
+        .try_get("notification_preferences")
+        .map_err(map_pg_err)?;
+    let tutorial_val: serde_json::Value = row.try_get("tutorial").map_err(map_pg_err)?;
+    let attribution_val: Option<serde_json::Value> =
+        row.try_get("signup_attribution").map_err(map_pg_err)?;
+
+    Ok(User {
+        id: Some(row.try_get("id").map_err(map_pg_err)?),
+        security_rev: row.try_get("security_rev").map_err(map_pg_err)?,
+        email: row.try_get("email").map_err(map_pg_err)?,
+        unverified_email: row.try_get("unverified_email").map_err(map_pg_err)?,
+        username: row.try_get("username").map_err(map_pg_err)?,
+        display_name: row.try_get("display_name").map_err(map_pg_err)?,
+        avatar: row.try_get("avatar").map_err(map_pg_err)?,
+        bio: row.try_get("bio").map_err(map_pg_err)?,
+        password_hash: row.try_get("password_hash").map_err(map_pg_err)?,
+        status: PgDaoHelpers::from_jsonb(status_val)?,
+        presence,
+        locale: row.try_get("locale").map_err(map_pg_err)?,
+        timezone: row.try_get("timezone").map_err(map_pg_err)?,
+        is_verified: row.try_get("is_verified").map_err(map_pg_err)?,
+        account_approval: PgDaoHelpers::from_jsonb(approval_val)?,
+        is_mfa_enabled: row.try_get("is_mfa_enabled").map_err(map_pg_err)?,
+        last_active_at: row.try_get("last_active_at").map_err(map_pg_err)?,
+        oauth_providers: PgDaoHelpers::from_jsonb(oauth_val)?,
+        notification_preferences: PgDaoHelpers::from_jsonb(notif_val)?,
+        tutorial: PgDaoHelpers::from_jsonb(tutorial_val)?,
+        signup_attribution: PgDaoHelpers::from_opt_jsonb(attribution_val)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+        deleted_at: row.try_get("deleted_at").map_err(map_pg_err)?,
+    })
+}
+
+/// Lightweight projected slice of a `User` row for admission checks
 /// (avoids decoding full profile, OAuth providers, and preferences).
 #[derive(Debug, Clone, Deserialize)]
 pub struct UserAdmissionFacts {
-    #[serde(rename = "_id")]
+    #[serde(rename = "_id", alias = "id")]
     pub id: ObjectId,
     #[serde(default)]
-    pub account_approval: meshharbor_db::models::AccountApproval,
+    pub account_approval: AccountApproval,
     #[serde(default)]
-    pub deleted_at: Option<DateTime>,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 /// Domain for addresses that are recorded but **not owned**.
@@ -56,8 +126,9 @@ fn evicted_placeholder_email(user_id: &ObjectId) -> String {
     format!("unclaimed-{}@{UNPROVEN_EMAIL_DOMAIN}", user_id.to_hex())
 }
 
+#[derive(Clone)]
 pub struct UserDao {
-    pub base: BaseDao<User>,
+    db: Database,
 }
 
 /// Six hex characters that differ from one call to the next, for the
@@ -91,9 +162,9 @@ pub struct OAuthSignIn {
 /// and the attribution, nothing that identifies the person.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SignupRow {
-    #[serde(rename = "_id")]
+    #[serde(rename = "_id", alias = "id")]
     pub id: ObjectId,
-    pub created_at: DateTime,
+    pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub signup_attribution: Option<SignupAttribution>,
 }
@@ -112,17 +183,97 @@ pub struct MemberFacts {
 
 impl UserDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, User::COLLECTION),
+        Self { db: db.clone() }
+    }
+
+    pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<User> {
+        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_user(&row)
+    }
+
+    pub async fn find_by_ids(&self, ids: &[ObjectId]) -> DaoResult<Vec<User>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
+        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ANY($1)");
+        let rows = sqlx::query(&sql)
+            .bind(ids)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_user).collect()
+    }
+
+    async fn insert_user(&self, user: &User) -> DaoResult<User> {
+        let id = user.id.unwrap_or_else(ObjectId::new);
+        let email_identity = email_identity_canonical(&user.email);
+        let status_json = PgDaoHelpers::to_jsonb(&user.status)?;
+        let approval_json = PgDaoHelpers::to_jsonb(&user.account_approval)?;
+        let oauth_json = PgDaoHelpers::to_jsonb(&user.oauth_providers)?;
+        let notif_json = PgDaoHelpers::to_jsonb(&user.notification_preferences)?;
+        let tutorial_json = PgDaoHelpers::to_jsonb(&user.tutorial)?;
+        let attribution_json = user
+            .signup_attribution
+            .as_ref()
+            .map(PgDaoHelpers::to_jsonb)
+            .transpose()?;
+
+        let sql = format!(
+            "INSERT INTO users (\
+                id, security_rev, email, email_identity, unverified_email, username, \
+                display_name, avatar, bio, password_hash, status, presence, locale, timezone, \
+                is_verified, account_approval, is_mfa_enabled, last_active_at, oauth_providers, \
+                notification_preferences, tutorial, signup_attribution, created_at, updated_at, \
+                deleted_at\
+             ) VALUES (\
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                $17, $18, $19, $20, $21, $22, $23, $24, $25\
+             ) RETURNING {USER_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(user.security_rev)
+            .bind(&user.email)
+            .bind(&email_identity)
+            .bind(user.unverified_email.as_deref())
+            .bind(&user.username)
+            .bind(&user.display_name)
+            .bind(user.avatar.as_deref())
+            .bind(user.bio.as_deref())
+            .bind(user.password_hash.as_deref())
+            .bind(status_json)
+            .bind(presence_to_str(&user.presence))
+            .bind(&user.locale)
+            .bind(&user.timezone)
+            .bind(user.is_verified)
+            .bind(approval_json)
+            .bind(user.is_mfa_enabled)
+            .bind(user.last_active_at)
+            .bind(oauth_json)
+            .bind(notif_json)
+            .bind(tutorial_json)
+            .bind(attribution_json)
+            .bind(user.created_at)
+            .bind(user.updated_at)
+            .bind(user.deleted_at)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+
+        row_to_user(&row)
     }
 
     /// Create a password account.
     ///
     /// FR-88 — `attribution` is the sanitised campaign the sign-up arrived
     /// with (`meshharbor_core::attribution::sanitize`'s output, or `None`). It is
-    /// written HERE, with the row, and by nothing else afterwards: the insert
-    /// serialises the struct, so the field travels with every other one.
+    /// written HERE, with the row, and by nothing else afterwards.
     pub async fn create(
         &self,
         email: String,
@@ -131,10 +282,10 @@ impl UserDao {
         password_hash: String,
         attribution: Option<SignupAttribution>,
     ) -> DaoResult<User> {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let user = User {
-            id: None,
-            security_rev: Some(1_i64.into()),
+            id: Some(ObjectId::new()),
+            security_rev: Some(1_i64),
             email,
             unverified_email: None,
             username,
@@ -147,7 +298,7 @@ impl UserDao {
             locale: "en-US".to_string(),
             timezone: "UTC".to_string(),
             is_verified: false,
-            account_approval: meshharbor_db::models::AccountApproval::pending(),
+            account_approval: AccountApproval::pending(),
             is_mfa_enabled: false,
             last_active_at: None,
             oauth_providers: Vec::new(),
@@ -159,101 +310,62 @@ impl UserDao {
             deleted_at: None,
         };
 
-        let id = self.base.insert_one(&user).await?;
-        self.base.find_by_id(id).await
-    }
-
-    /// Account security/scope mutations and the monotonic `security_rev`
-    /// counter share one Mongo update. Invalid/exhausted counters remain
-    /// invalid and refuse native shared-SSH authority without blocking
-    /// account management or review.
-    async fn update_security(
-        &self,
-        user_id: ObjectId,
-        filter_extra: bson::Document,
-        mut set: bson::Document,
-        push: Option<bson::Document>,
-    ) -> DaoResult<bool> {
-        set.insert("updated_at", DateTime::now());
-        let valid = doc! { "$and": [
-            { "$eq": [{ "$type": "$security_rev" }, "long"] },
-            { "$gt": ["$security_rev", 0_i64] },
-            { "$lt": ["$security_rev", i64::MAX] },
-        ] };
-        let collection = self.base.collection();
-        let mut base_filter = doc! { "_id": user_id };
-        for (k, v) in filter_extra {
-            base_filter.insert(k, v);
-        }
-        let mut base_update = doc! { "$set": set };
-        if let Some(push_doc) = push {
-            base_update.insert("$push", push_doc);
-        }
-        for _ in 0..3 {
-            let incrementing_clauses = bson::bson!([
-                { "security_rev": { "$exists": false } },
-                { "$expr": valid.clone() },
-            ]);
-            let mut incrementing = base_filter.clone();
-            if let Some(existing_or) = incrementing.remove("$or") {
-                incrementing.insert(
-                    "$and",
-                    bson::bson!([
-                        { "$or": existing_or },
-                        { "$or": incrementing_clauses },
-                    ]),
-                );
-            } else {
-                incrementing.insert("$or", incrementing_clauses);
-            }
-            let mut incrementing_update = base_update.clone();
-            incrementing_update.insert("$inc", doc! { "security_rev": 1_i64 });
-            if collection
-                .update_one(incrementing, incrementing_update)
-                .await?
-                .matched_count
-                > 0
-            {
-                return Ok(true);
-            }
-            let mut invalid = base_filter.clone();
-            invalid.insert("security_rev", doc! { "$exists": true });
-            invalid.insert("$expr", doc! { "$not": [valid.clone()] });
-            if collection
-                .update_one(invalid, base_update.clone())
-                .await?
-                .matched_count
-                > 0
-            {
-                return Ok(true);
-            }
-            if collection.find_one(base_filter.clone()).await?.is_none() {
-                return Ok(false);
-            }
-        }
-        Err(DaoError::Validation(
-            "User security revision changed; retry".into(),
-        ))
+        self.insert_user(&user).await
     }
 
     pub async fn mark_verified(&self, user_id: ObjectId) -> DaoResult<bool> {
-        self.update_security(user_id, doc! {}, doc! { "is_verified": true }, None)
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE users \
+             SET is_verified = TRUE, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $1 \
+             WHERE id = $2"
+        );
+        let res = sqlx::query(&sql)
+            .bind(now)
+            .bind(user_id)
+            .execute(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn set_mfa_enabled(&self, user_id: ObjectId, enabled: bool) -> DaoResult<bool> {
-        self.update_security(user_id, doc! {}, doc! { "is_mfa_enabled": enabled }, None)
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE users \
+             SET is_mfa_enabled = $1, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $2 \
+             WHERE id = $3"
+        );
+        let res = sqlx::query(&sql)
+            .bind(enabled)
+            .bind(now)
+            .bind(user_id)
+            .execute(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn soft_delete(&self, user_id: ObjectId) -> DaoResult<bool> {
-        self.update_security(
-            user_id,
-            doc! { "deleted_at": null },
-            doc! { "deleted_at": DateTime::now() },
-            None,
-        )
-        .await
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE users \
+             SET deleted_at = $1, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $1 \
+             WHERE id = $2 AND deleted_at IS NULL"
+        );
+        let res = sqlx::query(&sql)
+            .bind(now)
+            .bind(user_id)
+            .execute(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Compare-and-set an explicit owner's review; legacy missing revisions are zero.
@@ -261,81 +373,99 @@ impl UserDao {
         &self,
         user_id: ObjectId,
         expected_revision: u32,
-        state: meshharbor_db::models::AccountApprovalState,
+        state: AccountApprovalState,
         reviewer: ObjectId,
     ) -> DaoResult<bool> {
         let next = expected_revision
             .checked_add(1)
             .ok_or_else(|| DaoError::Validation("Approval revision exhausted".into()))?;
-        let mut filter = doc! { "deleted_at": null };
-        if expected_revision == 0 {
-            filter.insert(
-                "$or",
-                vec![
-                    doc! { "account_approval.revision": 0_i64 },
-                    doc! { "account_approval.revision": { "$exists": false } },
-                ],
-            );
-        } else {
-            filter.insert("account_approval.revision", i64::from(expected_revision));
-        }
-        self.update_security(
-            user_id,
-            filter,
-            doc! {
-                "account_approval.state": bson::to_bson(&state)?,
-                "account_approval.reviewed_by": reviewer,
-                "account_approval.reviewed_at": DateTime::now(),
-                "account_approval.revision": i64::from(next),
-            },
-            None,
-        )
-        .await
+        let now = now_ms_truncated();
+        let approval_json = PgDaoHelpers::to_jsonb(&AccountApproval {
+            state,
+            reviewed_by: Some(reviewer),
+            reviewed_at: Some(now),
+            revision: next,
+        })?;
+
+        let sql = format!(
+            "UPDATE users \
+             SET account_approval = $1, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 updated_at = $2 \
+             WHERE id = $3 \
+               AND deleted_at IS NULL \
+               AND COALESCE((account_approval->>'revision')::bigint, 0) = $4"
+        );
+        let res = sqlx::query(&sql)
+            .bind(approval_json)
+            .bind(now)
+            .bind(user_id)
+            .bind(i64::from(expected_revision))
+            .execute(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Projected admission slice for delegated-credential and watchdog checks
     /// (avoids decoding full `User` profile, OAuth providers, and preferences).
-    pub async fn find_admission_facts(
-        &self,
-        user_id: ObjectId,
-    ) -> DaoResult<UserAdmissionFacts> {
-        self.base
-            .collection()
-            .clone_with_type::<UserAdmissionFacts>()
-            .find_one(doc! { "_id": user_id })
-            .projection(doc! { "_id": 1, "account_approval": 1, "deleted_at": 1 })
-            .await?
-            .ok_or(DaoError::NotFound)
+    pub async fn find_admission_facts(&self, user_id: ObjectId) -> DaoResult<UserAdmissionFacts> {
+        let row = sqlx::query("SELECT id, account_approval, deleted_at FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+
+        let approval_val: serde_json::Value =
+            row.try_get("account_approval").map_err(map_pg_err)?;
+        Ok(UserAdmissionFacts {
+            id: row.try_get("id").map_err(map_pg_err)?,
+            account_approval: PgDaoHelpers::from_jsonb(approval_val)?,
+            deleted_at: row.try_get("deleted_at").map_err(map_pg_err)?,
+        })
     }
 
     pub async fn find_by_email(&self, email: &str) -> DaoResult<User> {
-        self.base
-            .collection()
-            .find_one(doc! { "email": email.trim().to_lowercase(), "deleted_at": null })
-            .collation(meshharbor_db::indexes::email_identity_collation())
-            .await?
-            .ok_or(DaoError::NotFound)
+        let canonical = email_identity_canonical(email);
+        let sql = format!(
+            "SELECT {USER_COLUMNS} FROM users WHERE email_identity = $1 AND deleted_at IS NULL"
+        );
+        let row = sqlx::query(&sql)
+            .bind(&canonical)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_user(&row)
     }
 
     pub async fn find_by_username(&self, username: &str) -> DaoResult<User> {
-        self.base
-            .find_one(doc! { "username": username, "deleted_at": null })
-            .await?
-            .ok_or(DaoError::NotFound)
+        let sql =
+            format!("SELECT {USER_COLUMNS} FROM users WHERE username = $1 AND deleted_at IS NULL");
+        let row = sqlx::query(&sql)
+            .bind(username)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_user(&row)
     }
 
     pub async fn update_presence(&self, user_id: ObjectId, presence: Presence) -> DaoResult<bool> {
-        self.base
-            .update_by_id(
-                user_id,
-                doc! {
-                    "$set": {
-                        "presence": bson::to_bson(&presence)?,
-                        "last_active_at": DateTime::now(),
-                    }
-                },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE users \
+             SET presence = $1, last_active_at = $2, updated_at = $2 \
+             WHERE id = $3",
+        )
+        .bind(presence_to_str(&presence))
+        .bind(now)
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Resolve an OAuth sign-in to a user: by provider identity first,
@@ -384,7 +514,7 @@ impl UserDao {
     /// here, where the branch is — and reported back as
     /// [`OAuthSignIn::created`], which is also what the redirect's
     /// `#signup=1` means.
-    #[allow(clippy::too_many_arguments)] // the identity's six facts plus the one FR-88 adds
+    #[allow(clippy::too_many_arguments)]
     pub async fn find_or_create_by_oauth(
         &self,
         provider: &str,
@@ -399,24 +529,33 @@ impl UserDao {
             user,
             created: false,
         };
-        // 1. Try to find user by OAuth provider + provider_id
-        if let Some(user) = self
-            .base
-            .find_one(doc! {
-                "oauth_providers.provider": provider,
-                "oauth_providers.provider_id": provider_id,
-                "deleted_at": null,
-            })
-            .await?
+
+        // 1. Try to find user by OAuth provider + provider_id (hits GIN jsonb_path_ops index).
+        let probe = serde_json::json!([{
+            "provider": provider,
+            "provider_id": provider_id,
+        }]);
+        let find_oauth_sql = format!(
+            "SELECT {USER_COLUMNS} \
+             FROM users \
+             WHERE oauth_providers @> $1::jsonb \
+               AND deleted_at IS NULL \
+             LIMIT 1"
+        );
+        if let Some(row) = sqlx::query(&find_oauth_sql)
+            .bind(probe)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
         {
-            return Ok(found(user));
+            return Ok(found(row_to_user(&row)?));
         }
 
         // 2. Resolve by address — ONLY for one the provider proved.
         if email_verified {
             match self.find_by_email(email).await {
                 // 2a. Held by an account that proved it: link and sign in.
-                Ok(mut user) if user.is_verified => {
+                Ok(user) if user.is_verified => {
                     let already_linked = user
                         .oauth_providers
                         .iter()
@@ -428,37 +567,51 @@ impl UserDao {
                             access_token: None,
                             refresh_token: None,
                         };
-                        let oauth_bson = bson::to_bson(&oauth)?;
-                        self.update_security(
-                            user.id.unwrap(),
-                            doc! {},
-                            doc! {},
-                            Some(doc! { "oauth_providers": oauth_bson }),
-                        )
-                        .await?;
-                        user.oauth_providers.push(oauth);
+                        let oauth_arr = PgDaoHelpers::to_jsonb(&[&oauth])?;
+                        let now = now_ms_truncated();
+                        let link_sql = format!(
+                            "UPDATE users \
+                             SET oauth_providers = COALESCE(oauth_providers, '[]'::jsonb) || $1::jsonb, \
+                                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                                 updated_at = $2 \
+                             WHERE id = $3 \
+                             RETURNING {USER_COLUMNS}"
+                        );
+                        let row = sqlx::query(&link_sql)
+                            .bind(oauth_arr)
+                            .bind(now)
+                            .bind(user.id.unwrap())
+                            .fetch_one(self.db.pool())
+                            .await
+                            .map_err(map_pg_err)?;
+                        return Ok(found(row_to_user(&row)?));
                     }
                     return Ok(found(user));
                 }
-                // 2b. Held WITHOUT proof. The arriving identity has proof and
-                //     this one does not, so the claim is evicted rather than
-                //     inherited, and we fall through to create a clean
-                //     account. Nothing is destroyed: an unverified account
-                //     cannot have been signed into (password login refuses it,
-                //     and any verified provider identity would have made it
-                //     verified), so there is no session or content to lose.
+                // 2b. Held WITHOUT proof. Evict the unproven claim and fall through to create.
                 Ok(squatter) => {
                     let holder = squatter.id.unwrap();
-                    self.update_security(
-                        holder,
-                        doc! {},
-                        doc! {
-                            "email": evicted_placeholder_email(&holder),
-                            "unverified_email": &squatter.email,
-                        },
-                        None,
-                    )
-                    .await?;
+                    let evicted_email = evicted_placeholder_email(&holder);
+                    let evicted_identity = email_identity_canonical(&evicted_email);
+                    let now = now_ms_truncated();
+                    let evict_sql = format!(
+                        "UPDATE users \
+                         SET email = $1, \
+                             email_identity = $2, \
+                             unverified_email = $3, \
+                             security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                             updated_at = $4 \
+                         WHERE id = $5"
+                    );
+                    sqlx::query(&evict_sql)
+                        .bind(&evicted_email)
+                        .bind(&evicted_identity)
+                        .bind(&squatter.email)
+                        .bind(now)
+                        .bind(holder)
+                        .execute(self.db.pool())
+                        .await
+                        .map_err(map_pg_err)?;
                     tracing::warn!(
                         evicted_user = %holder,
                         provider,
@@ -468,49 +621,23 @@ impl UserDao {
                     );
                 }
                 Err(DaoError::NotFound) => {}
-                // A real read failure must NOT be read as "nobody has this
-                // address" — that would create a duplicate account for
-                // someone who already has one.
                 Err(e) => return Err(e),
             }
         }
 
-        // 2c. The address is taken and nothing above claimed the sign-in, so
-        //     the provider did not verify it — a verified one would have linked
-        //     at 2a or evicted at 2b.
-        //
-        //     ⚠️ Refusing here is a UX POLICY, not the security control, and the
-        //     distinction matters if you ever edit this. It ARRIVED as a
-        //     mechanical necessity (#610): the create below used to write the
-        //     asserted address, so a second row for one address collided on
-        //     EMAIL, and the retry loop — which assumes every duplicate key is a
-        //     username clash — burned five attempts and blamed a username the
-        //     user never chose. The placeholder at step 3 removed that
-        //     collision, so this branch COULD now mint a parallel account and
-        //     succeed.
-        //
-        //     It still refuses, because that account would be invisible to the
-        //     person who owns the address: they would sign in, land somewhere
-        //     that is not their account, and have no way to tell. An error
-        //     naming the reason is the more useful answer.
-        //
-        //     What stops the takeover is 2a/2b plus the placeholder — NOT this.
-        //     Deleting this guard costs UX; deleting either of those costs
-        //     security.
-        //
-        //     (The message confirms an address is registered. That oracle
-        //     already exists at /api/auth/register, which 409s on the same
-        //     unique index, so this adds no new exposure — but don't extend the
-        //     pattern to a surface where it would.)
+        // 2c. Unverified identity asserting an already-taken address: refuse for UX clarity.
         if self.find_by_email(email).await.is_ok() {
-            return Err(DaoError::DuplicateKey(format!(
-                "an account already exists for {email} and {provider} did not \
-                 verify the address — sign in with your existing credentials"
-            )));
+            return Err(DaoError::DuplicateKey {
+                constraint: Some("uq_users_email_identity".into()),
+                detail: format!(
+                    "an account already exists for {email} and {provider} did not \
+                     verify the address — sign in with your existing credentials"
+                ),
+            });
         }
 
         // 3. Create new user — generate unique username with retry on collision
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let base_username: String = display_name
             .to_lowercase()
             .replace(' ', "_")
@@ -518,11 +645,6 @@ impl UserDao {
             .filter(|c| c.is_alphanumeric() || *c == '_')
             .collect();
 
-        // The unproven address never reaches the unique index. Note this also
-        // makes the doc comment's promise true when the address is already
-        // taken: before, the retry loop below re-rolled only the *username*,
-        // so an unverified identity whose asserted address collided burned
-        // five inserts and then failed to sign in at all.
         let (stored_email, unverified_email) = if email_verified {
             (email.to_string(), None)
         } else {
@@ -533,8 +655,8 @@ impl UserDao {
         };
 
         let user_template = |uname: String| User {
-            id: None,
-            security_rev: Some(1_i64.into()),
+            id: Some(ObjectId::new()),
+            security_rev: Some(1_i64),
             email: stored_email.clone(),
             unverified_email: unverified_email.clone(),
             username: uname,
@@ -546,11 +668,8 @@ impl UserDao {
             presence: Presence::Offline,
             locale: "en-US".to_string(),
             timezone: "UTC".to_string(),
-            // "This account's address is proven", the same meaning the
-            // password path gives it — not "this account may sign in".
-            // OAuth sign-in never consulted it and still doesn't.
             is_verified: email_verified,
-            account_approval: meshharbor_db::models::AccountApproval::pending(),
+            account_approval: AccountApproval::pending(),
             is_mfa_enabled: false,
             last_active_at: None,
             oauth_providers: vec![OAuthProvider {
@@ -567,44 +686,37 @@ impl UserDao {
             deleted_at: None,
         };
 
-        // Retry up to 5 times with different suffixes on username collision.
-        //
-        // ⚠️ The retry is only legitimate for a USERNAME collision, because the
-        // username is the only thing this loop changes between attempts. Any
-        // other duplicate is unresolvable by repetition, and swallowing it here
-        // is how a real defect hid: the loop used to accept every
-        // `DuplicateKey`, burn all five attempts on an EMAIL collision, and
-        // then report "Failed to generate unique username after retries" — an
-        // error naming a field that was never the problem. That message made
-        // `unverified_oauth_email_never_links_into_an_existing_account` look
-        // like fixture noise for two sessions (#613).
+        // Retry up to 5 times with different suffixes on username collision only.
         let mut last_duplicate: Option<String> = None;
         for _ in 0..5 {
             let username = format!("{}_{}", base_username, username_suffix());
             let user = user_template(username);
-            match self.base.insert_one(&user).await {
-                Ok(id) => {
+            match self.insert_user(&user).await {
+                Ok(created_user) => {
                     return Ok(OAuthSignIn {
-                        user: self.base.find_by_id(id).await?,
+                        user: created_user,
                         created: true,
                     });
                 }
-                Err(DaoError::DuplicateKey(msg)) => {
-                    if !super::base::duplicate_key_is_on(&msg, "username") {
-                        // Not ours to fix by re-rolling — surface Mongo's own
-                        // message, which names the colliding field.
-                        return Err(DaoError::DuplicateKey(msg));
+                Err(err) if err.is_duplicate_key() => {
+                    if !err.is_duplicate_key_on("uq_users_username")
+                        && !err.is_duplicate_key_on("username")
+                    {
+                        return Err(err);
                     }
-                    last_duplicate = Some(msg);
+                    last_duplicate = Some(err.to_string());
                 }
                 Err(e) => return Err(e),
             }
         }
 
-        Err(DaoError::DuplicateKey(format!(
-            "could not generate a unique username after 5 attempts; last collision: {}",
-            last_duplicate.as_deref().unwrap_or("<no detail>")
-        )))
+        Err(DaoError::DuplicateKey {
+            constraint: Some("uq_users_username".into()),
+            detail: format!(
+                "could not generate a unique username after 5 attempts; last collision: {}",
+                last_duplicate.as_deref().unwrap_or("<no detail>")
+            ),
+        })
     }
 
     /// FR-88 P1a — every live account created in `[since, until)`, with the
@@ -613,28 +725,37 @@ impl UserDao {
     /// name, address or anything else leaves this projection.
     ///
     /// Bounded by [`MAX_SIGNUP_ROWS`] so a careless window cannot pull the
-    /// whole collection into memory; the caller reports the truncation.
+    /// whole table into memory; the caller reports the truncation.
     pub async fn signups_between(
         &self,
-        since: DateTime,
-        until: DateTime,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
     ) -> DaoResult<Vec<SignupRow>> {
-        use futures::TryStreamExt;
-        let coll = self.base.collection().clone_with_type::<SignupRow>();
-        let mut cursor = coll
-            .find(doc! {
-                "created_at": { "$gte": since, "$lt": until },
-                "deleted_at": null,
-            })
-            .projection(doc! { "_id": 1, "created_at": 1, "signup_attribution": 1 })
-            .sort(doc! { "created_at": 1 })
-            .limit(MAX_SIGNUP_ROWS)
-            .await?;
-        let mut rows = Vec::new();
-        while let Some(row) = cursor.try_next().await? {
-            rows.push(row);
+        let rows = sqlx::query(
+            "SELECT id, created_at, signup_attribution \
+             FROM users \
+             WHERE created_at >= $1 AND created_at < $2 AND deleted_at IS NULL \
+             ORDER BY created_at ASC \
+             LIMIT $3",
+        )
+        .bind(since)
+        .bind(until)
+        .bind(MAX_SIGNUP_ROWS)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let attr_val: Option<serde_json::Value> =
+                row.try_get("signup_attribution").map_err(map_pg_err)?;
+            out.push(SignupRow {
+                id: row.try_get("id").map_err(map_pg_err)?,
+                created_at: row.try_get("created_at").map_err(map_pg_err)?,
+                signup_attribution: PgDaoHelpers::from_opt_jsonb(attr_val)?,
+            });
         }
-        Ok(rows)
+        Ok(out)
     }
 
     /// Batch-fetch display names for a list of user IDs.
@@ -642,39 +763,33 @@ impl UserDao {
     pub async fn find_display_names(
         &self,
         user_ids: &[ObjectId],
-    ) -> DaoResult<std::collections::HashMap<ObjectId, String>> {
-        use futures::TryStreamExt;
-        let mut result = std::collections::HashMap::new();
+    ) -> DaoResult<HashMap<ObjectId, String>> {
+        let mut result = HashMap::new();
         if user_ids.is_empty() {
             return Ok(result);
         }
 
-        let ids_bson: Vec<bson::Bson> = user_ids
-            .iter()
-            .map(|id| bson::Bson::ObjectId(*id))
-            .collect();
-        let filter = doc! {
-            "_id": { "$in": ids_bson },
-            "deleted_at": null,
-        };
+        let rows = sqlx::query(
+            "SELECT id, display_name, username \
+             FROM users \
+             WHERE id = ANY($1) AND deleted_at IS NULL",
+        )
+        .bind(user_ids)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
 
-        // Use raw Document to avoid deserialization issues with projection
-        let projection = doc! { "_id": 1, "display_name": 1, "username": 1 };
-        let coll = self.base.collection().clone_with_type::<bson::Document>();
-        let mut cursor = coll.find(filter).projection(projection).await?;
-
-        while let Some(doc) = cursor.try_next().await? {
-            if let Ok(id) = doc.get_object_id("_id") {
-                let display_name = doc.get_str("display_name").unwrap_or("").to_string();
-                let username = doc.get_str("username").unwrap_or("").to_string();
-                let name = if display_name.is_empty() {
-                    username
-                } else {
-                    display_name
-                };
-                if !name.is_empty() {
-                    result.insert(id, name);
-                }
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+            let display_name: String = row.try_get("display_name").map_err(map_pg_err)?;
+            let username: String = row.try_get("username").map_err(map_pg_err)?;
+            let name = if display_name.is_empty() {
+                username
+            } else {
+                display_name
+            };
+            if !name.is_empty() {
+                result.insert(id, name);
             }
         }
         Ok(result)
@@ -687,39 +802,40 @@ impl UserDao {
     pub async fn find_member_facts(
         &self,
         user_ids: &[ObjectId],
-    ) -> DaoResult<std::collections::HashMap<ObjectId, MemberFacts>> {
-        use futures::TryStreamExt;
-        let mut result = std::collections::HashMap::new();
+    ) -> DaoResult<HashMap<ObjectId, MemberFacts>> {
+        let mut result = HashMap::new();
         if user_ids.is_empty() {
             return Ok(result);
         }
-        let ids_bson: Vec<bson::Bson> = user_ids
-            .iter()
-            .map(|id| bson::Bson::ObjectId(*id))
-            .collect();
-        let filter = doc! { "_id": { "$in": ids_bson }, "deleted_at": null };
-        let projection = doc! { "_id": 1, "display_name": 1, "username": 1, "email": 1 };
-        let coll = self.base.collection().clone_with_type::<bson::Document>();
-        let mut cursor = coll.find(filter).projection(projection).await?;
-        while let Some(doc) = cursor.try_next().await? {
-            if let Ok(id) = doc.get_object_id("_id") {
-                let display_name = doc.get_str("display_name").unwrap_or("").to_string();
-                let username = doc.get_str("username").unwrap_or("").to_string();
-                let email = doc.get_str("email").unwrap_or("").to_string();
-                let name = if display_name.is_empty() {
-                    username.clone()
-                } else {
-                    display_name
-                };
-                result.insert(
-                    id,
-                    MemberFacts {
-                        display_name: name,
-                        username,
-                        email,
-                    },
-                );
-            }
+
+        let rows = sqlx::query(
+            "SELECT id, display_name, username, email \
+             FROM users \
+             WHERE id = ANY($1) AND deleted_at IS NULL",
+        )
+        .bind(user_ids)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+            let display_name: String = row.try_get("display_name").map_err(map_pg_err)?;
+            let username: String = row.try_get("username").map_err(map_pg_err)?;
+            let email: String = row.try_get("email").map_err(map_pg_err)?;
+            let name = if display_name.is_empty() {
+                username.clone()
+            } else {
+                display_name
+            };
+            result.insert(
+                id,
+                MemberFacts {
+                    display_name: name,
+                    username,
+                    email,
+                },
+            );
         }
         Ok(result)
     }
@@ -733,82 +849,89 @@ impl UserDao {
         locale: Option<String>,
         timezone: Option<String>,
     ) -> DaoResult<bool> {
-        let mut update = bson::Document::new();
-        if let Some(name) = display_name {
-            update.insert("display_name", name);
-        }
-        if let Some(b) = bio {
-            update.insert("bio", b);
-        }
-        if let Some(av) = avatar {
-            update.insert("avatar", av);
-        }
-        if let Some(loc) = locale {
-            update.insert("locale", loc);
-        }
-        if let Some(tz) = timezone {
-            update.insert("timezone", tz);
-        }
-
-        if update.is_empty() {
+        if display_name.is_none()
+            && bio.is_none()
+            && avatar.is_none()
+            && locale.is_none()
+            && timezone.is_none()
+        {
             return Ok(false);
         }
 
-        update.insert("updated_at", DateTime::now());
-        self.base
-            .update_by_id(user_id, doc! { "$set": update })
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE users \
+             SET display_name = COALESCE($1, display_name), \
+                 bio = COALESCE($2, bio), \
+                 avatar = COALESCE($3, avatar), \
+                 locale = COALESCE($4, locale), \
+                 timezone = COALESCE($5, timezone), \
+                 updated_at = $6 \
+             WHERE id = $7",
+        )
+        .bind(display_name.as_deref())
+        .bind(bio.as_deref())
+        .bind(avatar.as_deref())
+        .bind(locale.as_deref())
+        .bind(timezone.as_deref())
+        .bind(now)
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// FR-12 P3 — write the caller's tutorial state.
     ///
     /// Deliberately NOT folded into `update_profile`: that route is the
     /// user-editable profile (name, bio, avatar, locale), and this is app
-    /// state the tutorial owns. Keeping them apart also keeps
-    /// `update_profile`'s already-long positional signature from growing.
+    /// state the tutorial owns.
     ///
     /// `done` REPLACES rather than unions, because the checkboxes can be
     /// un-ticked and a union would make un-ticking impossible to express.
-    /// The client seeds itself with the union on first load, so a device
-    /// that ticked a chapter offline does not lose it.
     ///
-    /// `seen` only ever SETS the timestamp — it is the "do not ambush this
-    /// person again" flag, and nothing in normal use should be able to clear
-    /// it. Passing `Some(false)` is therefore a no-op, not a reset.
+    /// `seen` only ever SETS the timestamp — passing `Some(false)` is a no-op.
     pub async fn set_tutorial_state(
         &self,
         user_id: ObjectId,
         done: Option<Vec<String>>,
         seen: Option<bool>,
     ) -> DaoResult<bool> {
-        let mut update = bson::Document::new();
+        let mut patch = serde_json::Map::new();
+        let now = now_ms_truncated();
 
         if let Some(list) = done {
-            // Bound what a client can write onto its own document. Truncating
-            // rather than rejecting: this is a checklist, and a request that
-            // is merely too long should not fail a user's tutorial.
             let mut clean: Vec<String> = list
                 .into_iter()
                 .filter(|c| !c.is_empty() && c.len() <= MAX_TUTORIAL_CHAPTER_ID_LEN)
                 .collect();
             clean.dedup();
             clean.truncate(MAX_TUTORIAL_CHAPTERS);
-            update.insert("tutorial.done", clean);
+            patch.insert("done".to_string(), serde_json::to_value(&clean)?);
         }
 
         if seen == Some(true) {
-            update.insert("tutorial.seen_at", DateTime::now());
+            patch.insert("seen_at".to_string(), serde_json::to_value(now)?);
         }
 
-        if update.is_empty() {
+        if patch.is_empty() {
             return Ok(false);
         }
 
-        update.insert("updated_at", DateTime::now());
-
-        self.base
-            .update_by_id(user_id, doc! { "$set": update })
-            .await
+        let res = sqlx::query(
+            "UPDATE users \
+             SET tutorial = COALESCE(tutorial, '{}'::jsonb) || $1::jsonb, \
+                 updated_at = $2 \
+             WHERE id = $3",
+        )
+        .bind(serde_json::Value::Object(patch))
+        .bind(now)
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

@@ -18,10 +18,10 @@
 //! LB pinning are untouched.
 
 use axum::extract::ws::{Message, WebSocket};
-use bson::oid::ObjectId;
 use futures::{SinkExt, StreamExt, stream::SplitSink};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::{
-    models::{ConsentMode, RpcCap},
+    models::{Agent, AgentStatus, ConsentMode, RpcCap},
     signaling::{AgentSysStats, ClientMsg, Owner, RelayRegionRtt, Role, ServerMsg},
     turn_creds::relay_regions_wire,
 };
@@ -37,6 +37,370 @@ use meshharbor_core::ws::upgrade::{
 };
 use meshharbor_core::{business_authority::AuthenticatedDevice, client_ip::ConnectionOrigin};
 
+/// 3-state before-connect snapshot for roam zone diffing so a transient DB
+/// read failure is never mistaken for "zones changed".
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BeforeZoneSnapshot {
+    NoZones,
+    Resolved(EffectiveAgentZonePolicy),
+    Unknown,
+}
+
+/// 3-state outcome for comparing effective zone/ICE policy across an IP roam
+/// or VPN flag transition. [`Self::Unknown`] NEVER triggers a revision bump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZonePolicyDiff {
+    ConfirmedUnchanged,
+    ConfirmedChanged,
+    Unknown,
+}
+
+fn classify_roam_policy_diff(
+    before: &BeforeZoneSnapshot,
+    after_has_zones: bool,
+    after: Option<&EffectiveAgentZonePolicy>,
+) -> ZonePolicyDiff {
+    match (before, after_has_zones, after) {
+        (BeforeZoneSnapshot::NoZones, false, _) => ZonePolicyDiff::ConfirmedUnchanged,
+        (BeforeZoneSnapshot::NoZones, true, Some(_)) => ZonePolicyDiff::ConfirmedChanged,
+        (BeforeZoneSnapshot::Resolved(_), false, _) => ZonePolicyDiff::ConfirmedChanged,
+        (BeforeZoneSnapshot::Resolved(b), true, Some(a)) => {
+            if b == a {
+                ZonePolicyDiff::ConfirmedUnchanged
+            } else {
+                ZonePolicyDiff::ConfirmedChanged
+            }
+        }
+        (BeforeZoneSnapshot::Unknown, _, _) | (_, true, None) => ZonePolicyDiff::Unknown,
+    }
+}
+
+fn classify_vpn_policy_diff(
+    before: Option<&EffectiveAgentZonePolicy>,
+    after: Option<&EffectiveAgentZonePolicy>,
+) -> ZonePolicyDiff {
+    match (before, after) {
+        (Some(b), Some(a)) if b == a => ZonePolicyDiff::ConfirmedUnchanged,
+        (Some(_), Some(_)) => ZonePolicyDiff::ConfirmedChanged,
+        _ => ZonePolicyDiff::Unknown,
+    }
+}
+
+/// Inline O(1) monotonic token bucket used per agent WebSocket connection.
+#[derive(Clone, Debug)]
+struct InlineTokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: std::time::Instant,
+}
+
+impl InlineTokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64, now: std::time::Instant) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: now,
+        }
+    }
+
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Per-agent WS frame token buckets (O(1), stack-resident, zero allocation)
+/// protecting high-fanout/write frames against noisy or buggy clients.
+#[derive(Clone, Debug)]
+struct AgentWsFrameRateLimiter {
+    heartbeat: InlineTokenBucket,
+    gpu_report: InlineTokenBucket,
+    overlay_relay_request: InlineTokenBucket,
+    overlay_join: InlineTokenBucket,
+    overlay_endpoints: InlineTokenBucket,
+    dropped_total: u64,
+}
+
+impl AgentWsFrameRateLimiter {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            heartbeat: InlineTokenBucket::new(12.0, 2.0, now),
+            gpu_report: InlineTokenBucket::new(10.0, 2.0, now),
+            overlay_relay_request: InlineTokenBucket::new(20.0, 4.0, now),
+            overlay_join: InlineTokenBucket::new(10.0, 1.0, now),
+            overlay_endpoints: InlineTokenBucket::new(30.0, 5.0, now),
+            dropped_total: 0,
+        }
+    }
+
+    /// Returns `Ok(())` if allowed, or `Err((msg_kind, total_drops))` if rate-limited.
+    fn check(&mut self, msg: &ClientMsg, now: std::time::Instant) -> Result<(), (&'static str, u64)> {
+        let (kind, allowed) = match msg {
+            ClientMsg::AgentHeartbeat { .. } => ("AgentHeartbeat", self.heartbeat.take(now)),
+            ClientMsg::AgentGpuReport { .. } => ("AgentGpuReport", self.gpu_report.take(now)),
+            ClientMsg::OverlayRelayRequest { .. } => (
+                "OverlayRelayRequest",
+                self.overlay_relay_request.take(now),
+            ),
+            ClientMsg::OverlayJoin { .. } => ("OverlayJoin", self.overlay_join.take(now)),
+            ClientMsg::OverlayEndpoints { .. } => {
+                ("OverlayEndpoints", self.overlay_endpoints.take(now))
+            }
+            _ => return Ok(()),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            self.dropped_total = self.dropped_total.saturating_add(1);
+            Err((kind, self.dropped_total))
+        }
+    }
+}
+
+/// Per-connection coalescing slot offloading GPU inventory/report ingestion
+/// off the WS read loop so slow DB or alert evaluation never stalls heartbeats,
+/// SDP signaling, or exec RPCs.
+struct GpuOffloadSlot {
+    pending_inventory:
+        std::sync::Mutex<Option<meshharbor_remote_control::gpu::GpuInventory>>,
+    pending_report: std::sync::Mutex<Option<meshharbor_remote_control::gpu::GpuReport>>,
+    notify: tokio::sync::Notify,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl GpuOffloadSlot {
+    fn new() -> Self {
+        Self {
+            pending_inventory: std::sync::Mutex::new(None),
+            pending_report: std::sync::Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn stage_inventory(&self, inventory: meshharbor_remote_control::gpu::GpuInventory) {
+        *self
+            .pending_inventory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(inventory);
+        self.notify.notify_one();
+    }
+
+    fn stage_report(&self, report: meshharbor_remote_control::gpu::GpuReport) {
+        *self.pending_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        self.notify.notify_one();
+    }
+
+    fn take_inventory(&self) -> Option<meshharbor_remote_control::gpu::GpuInventory> {
+        self.pending_inventory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn take_report(&self) -> Option<meshharbor_remote_control::gpu::GpuReport> {
+        self.pending_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+struct GpuOffloadHandle {
+    slot: Arc<GpuOffloadSlot>,
+    worker_spawned: bool,
+}
+
+impl GpuOffloadHandle {
+    fn new() -> Self {
+        Self {
+            slot: Arc::new(GpuOffloadSlot::new()),
+            worker_spawned: false,
+        }
+    }
+
+    fn ensure_worker(&mut self, state: &FleetState, tenant_id: ObjectId, agent_id: ObjectId) {
+        if self.worker_spawned {
+            return;
+        }
+        self.worker_spawned = true;
+        let slot = Arc::clone(&self.slot);
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(inv) = slot.take_inventory() {
+                    st.gpu.handle_inventory(&st, agent_id, inv).await;
+                }
+                if let Some(rep) = slot.take_report() {
+                    st.gpu.handle_report(&st, tenant_id, agent_id, rep).await;
+                }
+                let has_more = slot
+                    .pending_inventory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                    || slot
+                        .pending_report
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some();
+                if has_more {
+                    continue;
+                }
+                if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                slot.notify.notified().await;
+            }
+        });
+    }
+
+    fn enqueue_inventory(
+        &mut self,
+        state: &FleetState,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        inventory: meshharbor_remote_control::gpu::GpuInventory,
+    ) {
+        self.slot.stage_inventory(inventory);
+        self.ensure_worker(state, tenant_id, agent_id);
+    }
+
+    fn enqueue_report(
+        &mut self,
+        state: &FleetState,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        report: meshharbor_remote_control::gpu::GpuReport,
+    ) {
+        self.slot.stage_report(report);
+        self.ensure_worker(state, tenant_id, agent_id);
+    }
+
+    fn close(&self) {
+        self.slot.close();
+    }
+}
+
+/// Snapshot of the non-timestamp fields persisted by `touch_heartbeat`.
+/// When unchanged across consecutive heartbeats with settled `name_sync`, the
+/// heartbeat is a pure monotonic `last_seen_at` tick and is coalesced into the
+/// 15 s `batch_touch_last_seen` `UNNEST` buffer.
+#[derive(Clone, PartialEq, Eq)]
+struct LastPersistedHeartbeatFields {
+    warm_relay: Option<String>,
+    companion_version: Option<String>,
+    keep_busy: Option<meshharbor_remote_control::models::KeepBusyBrief>,
+}
+
+/// Validate an already-loaded `Agent` row against the same revocation,
+/// generation, and owner-admission rules as `auth_agent::accepted_agent`
+/// without issuing a redundant DB read.
+async fn validate_loaded_agent_admission(
+    state: &FleetState,
+    row: &Agent,
+    presented_generation: u32,
+) -> Result<(), meshharbor_core::ApiError> {
+    if let Some(reason) = crate::auth_agent::refusal_reason(row) {
+        return Err(meshharbor_core::ApiError::Unauthorized(reason.to_string()));
+    }
+    if let Some(reason) = crate::auth_agent::generation_refusal(
+        presented_generation,
+        row.token_gen,
+        state.settings.rc.token_generation_check,
+    ) {
+        return Err(meshharbor_core::ApiError::Unauthorized(reason.to_string()));
+    }
+    meshharbor_core::admission::authorize_user_id(&state.core, row.owner_user_id, None).await
+}
+
+/// Probe authoritative admission on an instant `revocation_tx` event.
+/// Returns `true` ONLY on an authoritative revocation (`Unauthorized`,
+/// `Forbidden`, `NotFound`, or invalid approval policy); transient DB errors
+/// or timeouts fail open and return `false`.
+async fn probe_agent_revocation_on_event(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    conn_id: &str,
+    presented_generation: u32,
+) -> bool {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let facts = state
+            .agents
+            .find_admission_facts_in_tenant(tenant_id, agent_id)
+            .await
+            .map_err(|e| match e {
+                meshharbor_services::dao::base::DaoError::NotFound => {
+                    meshharbor_core::ApiError::Unauthorized("no such device".into())
+                }
+                other => meshharbor_core::ApiError::Internal(format!("agent lookup: {other}")),
+            })?;
+        if let Some(reason) =
+            crate::auth_agent::refusal_reason_parts(facts.deleted_at.is_some(), facts.status)
+        {
+            return Err(meshharbor_core::ApiError::Unauthorized(reason.to_string()));
+        }
+        if let Some(reason) = crate::auth_agent::generation_refusal(
+            presented_generation,
+            facts.token_gen,
+            state.settings.rc.token_generation_check,
+        ) {
+            return Err(meshharbor_core::ApiError::Unauthorized(reason.to_string()));
+        }
+        // Keep tracked owner current if reassigned.
+        if let Some(mut slot) = state.live_agent_admissions.get_mut(&agent_id)
+            && slot.conn_id == conn_id
+        {
+            slot.owner_user_id = facts.owner_user_id;
+        }
+        if state.settings.auth.account_approval.enabled {
+            meshharbor_core::admission::authorize_user_id_watchdog(
+                &state.core,
+                facts.owner_user_id,
+                None,
+            )
+            .await?;
+        }
+        Ok::<(), meshharbor_core::ApiError>(())
+    })
+    .await;
+
+    if meshharbor_core::admission::is_authoritative_revocation(
+        &state.settings.auth.account_approval,
+        &result,
+    ) {
+        return true;
+    }
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            warn!(%agent_id, %e, "agent revocation event probe hit transient error; retaining active socket");
+        }
+        Err(_) => {
+            warn!(%agent_id, "agent revocation event probe timed out; retaining active socket");
+        }
+    }
+    false
+}
+
 /// Authority is stricter than the legacy management token-generation switch:
 /// a signed old credential must never be stamped as the current generation.
 fn authority_identity_current(
@@ -48,25 +412,37 @@ fn authority_identity_current(
     presented_generation == row_generation && expected_owner == current_owner
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn observe_business_connection(
     state: &FleetState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
     owner_user_id: ObjectId,
     presented_generation: u32,
+    loaded_agent: Option<Agent>,
     origin: &ConnectionOrigin,
     connection_id: &str,
 ) -> Option<AuthenticatedDevice> {
-    // Re-read after hello, not the upgrade's cached pre-read. The same shared
-    // authentication helper checks current device status and account admission.
+    // Reuse the connect handshake's already-loaded `Agent` row when available
+    // (0 redundant `agents` SELECTs), falling back to `accepted_agent` only
+    // when invoked without a pre-loaded row.
     let current = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let (_, _, row) = crate::auth_agent::accepted_agent(
-            state,
-            &agent_id.to_hex(),
-            &tenant_id.to_hex(),
-            Some(presented_generation),
-        )
-        .await?;
+        let row = match loaded_agent {
+            Some(row) => {
+                validate_loaded_agent_admission(state, &row, presented_generation).await?;
+                row
+            }
+            None => {
+                let (_, _, row) = crate::auth_agent::accepted_agent(
+                    state,
+                    &agent_id.to_hex(),
+                    &tenant_id.to_hex(),
+                    Some(presented_generation),
+                )
+                .await?;
+                row
+            }
+        };
         if !authority_identity_current(
             presented_generation,
             row.token_gen,
@@ -127,8 +503,39 @@ pub async fn handle_agent_socket(
     via_management_entry: Option<ObjectId>,
     presented_generation: u32,
 ) {
+    handle_agent_socket_with_agent(
+        state,
+        socket,
+        agent_id,
+        tenant_id,
+        owner_user_id,
+        dialed_tid,
+        connection_origin,
+        via_management_entry,
+        presented_generation,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_agent_socket_with_agent(
+    state: FleetState,
+    socket: WebSocket,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    owner_user_id: ObjectId,
+    dialed_tid: Option<String>,
+    connection_origin: ConnectionOrigin,
+    via_management_entry: Option<ObjectId>,
+    presented_generation: u32,
+    initial_agent: Option<Agent>,
+) {
     info!(%agent_id, %tenant_id, "remote-control agent WS connected");
-    let conn_established_ms = bson::DateTime::now().timestamp_millis();
+    // Subscribe to the control-plane revocation bus BEFORE reading hello so
+    // any revocation racing with handshake is never missed.
+    let mut rev_rx = state.core.control_cache.revocation_tx.subscribe();
+    let conn_established_ms = meshharbor_id::now_ms_truncated().timestamp_millis();
 
     let (socket_tx, mut socket_rx) = socket.split();
     let socket_tx = Arc::new(Mutex::new(socket_tx));
@@ -199,8 +606,25 @@ pub async fn handle_agent_socket(
     // as the connection that wrote its hello, so this connection's teardown
     // writes `Offline` only while no newer hello has replaced it.
     let conn_id = uuid::Uuid::new_v4().to_string();
+    // Load the live agent row ONCE per connect (reusing the pre-upgrade row
+    // passed from `ws_upgrade_agent`) and pass `&Agent` through every connect
+    // helper instead of issuing 9+ redundant SELECTs.
+    let prev_agent = match initial_agent {
+        Some(row) if row.deleted_at.is_none() => Some(row),
+        Some(_) => None,
+        None => state
+            .agents
+            .find_live_in_tenant(tenant_id, agent_id)
+            .await
+            .ok(),
+    };
     let business_observation = meshharbor_core::business_authority::ObservationTask::spawn({
-        let (state, origin, conn_id) = (state.clone(), connection_origin.clone(), conn_id.clone());
+        let (state, origin, conn_id, obs_agent) = (
+            state.clone(),
+            connection_origin.clone(),
+            conn_id.clone(),
+            prev_agent.clone(),
+        );
         async move {
             let device = observe_business_connection(
                 &state,
@@ -208,6 +632,7 @@ pub async fn handle_agent_socket(
                 agent_id,
                 owner_user_id,
                 presented_generation,
+                obs_agent,
                 &origin,
                 &conn_id,
             )
@@ -226,11 +651,6 @@ pub async fn handle_agent_socket(
     });
 
     let net_dao = meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db);
-    let prev_agent = state
-        .agents
-        .find_live_in_tenant(tenant_id, agent_id)
-        .await
-        .ok();
     let prev_persisted_ip = prev_agent.as_ref().and_then(|r| r.public_ip.clone());
     let prev_default_route_vpn = prev_agent
         .as_ref()
@@ -244,18 +664,18 @@ pub async fn handle_agent_socket(
                 prev_agent.as_ref(),
                 state.agents.list_relay_approved(tenant_id).await.ok(),
             ) {
-                (Some(agent), Some(relays)) => Some(Some(effective_agent_zone_policy(
-                    &state, &net, agent, &relays,
-                ))),
-                _ => Some(None),
+                (Some(agent), Some(relays)) => BeforeZoneSnapshot::Resolved(
+                    effective_agent_zone_policy(&state, &net, agent, &relays),
+                ),
+                _ => BeforeZoneSnapshot::Unknown,
             }
         }
-        Ok(_) => None,
-        Err(_) => Some(None),
+        Ok(_) => BeforeZoneSnapshot::NoZones,
+        Err(_) => BeforeZoneSnapshot::Unknown,
     };
 
-    // Persist: mark online, update hello fields on the Mongo row. Best-effort —
-    // signaling still works if Mongo lags.
+    // Persist: mark online, update hello fields on the PostgreSQL row. Best-effort —
+    // signaling still works if the database lags.
     if let Err(e) = state
         .agents
         .update_hello(
@@ -279,30 +699,47 @@ pub async fn handle_agent_socket(
         &conn_id,
         connection_origin.observed_public_ip(),
     );
+    let mut current_agent = prev_agent;
+    if let Some(ref mut a) = current_agent {
+        a.agent_version = agent_version.clone();
+        a.displays = displays.clone();
+        a.capabilities = (*caps).clone();
+        a.advertised_routes = advertised_routes.clone();
+        a.ssh_host_pubkey = ssh_host_pubkey.clone();
+        a.peer_auth_key = peer_auth_key.clone();
+        a.status = AgentStatus::Online;
+        if !arch.is_empty() {
+            a.arch = Some(arch.clone());
+            a.arch_emulated = arch_emulated;
+        }
+    }
     let mut roamed_public_ip = prev_default_route_vpn != caps.default_route_vpn;
     if let Some(pub_ip) = connection_origin.observed_public_ip() {
         let next_ip_str = pub_ip.to_string();
         if let Err(e) = state.agents.update_public_ip(agent_id, &next_ip_str).await {
             warn!(%agent_id, %e, "agent update_public_ip failed");
         }
+        if let Some(ref mut a) = current_agent {
+            a.public_ip = Some(next_ip_str.clone());
+        }
         if prev_persisted_ip.as_deref() != Some(next_ip_str.as_str()) {
             roamed_public_ip = true;
         }
     }
+    state
+        .core
+        .control_cache
+        .invalidate_agent_row(tenant_id, agent_id);
     // FR-138 — record clean non-VPN zone history before evaluating connect policies so a
     // subsequent VPN toggle (step d) immediately has the verified zone to hold.
-    maybe_record_clean_zone_for_tenant(&state, tenant_id, agent_id).await;
+    maybe_record_clean_zone_for_tenant(&state, tenant_id, agent_id, current_agent.as_mut()).await;
     if roamed_public_ip {
-        let mut should_bump = false;
+        let mut diff = ZonePolicyDiff::ConfirmedUnchanged;
         for _ in 0..5 {
             let Ok(net1) = net_dao.find_for_tenant(tenant_id).await else {
-                // Conservative on read failure if zones were previously present/uncertain.
-                if before_zone_snapshot.is_some() {
-                    should_bump = true;
-                }
+                diff = ZonePolicyDiff::Unknown;
                 break;
             };
-            let fresh_agent = state.agents.find_live_in_tenant(tenant_id, agent_id).await.ok();
             let has_zones = net1.as_ref().is_some_and(|n| !n.zones.is_empty());
             let relays = if has_zones {
                 state.agents.list_relay_approved(tenant_id).await.ok()
@@ -310,9 +747,7 @@ pub async fn handle_agent_socket(
                 Some(Vec::new())
             };
             let Ok(net2) = net_dao.find_for_tenant(tenant_id).await else {
-                if has_zones || before_zone_snapshot.is_some() {
-                    should_bump = true;
-                }
+                diff = ZonePolicyDiff::Unknown;
                 break;
             };
             let consistent = net1.as_ref().map(|n| n.zone_revision)
@@ -321,23 +756,30 @@ pub async fn handle_agent_socket(
             if !consistent {
                 continue;
             }
-            if let Some(net) = net1.as_ref().filter(|n| !n.zones.is_empty()) {
-                let after_policy = match (fresh_agent.as_ref(), relays.as_ref()) {
-                    (Some(agent), Some(relays)) => {
-                        Some(effective_agent_zone_policy(&state, net, agent, relays))
-                    }
-                    _ => None,
-                };
-                should_bump = match (&before_zone_snapshot, &after_policy) {
-                    (Some(Some(before)), Some(after)) => before != after,
-                    // Uncertain before/after policy or newly configured zones: stay conservative.
-                    _ => true,
-                };
-            }
+            let after_policy = match (net1.as_ref().filter(|n| !n.zones.is_empty()), current_agent.as_ref(), relays.as_ref()) {
+                (Some(net), Some(agent), Some(relays)) => {
+                    Some(effective_agent_zone_policy(&state, net, agent, relays))
+                }
+                _ => None,
+            };
+            diff = classify_roam_policy_diff(
+                &before_zone_snapshot,
+                has_zones,
+                after_policy.as_ref(),
+            );
             break;
         }
-        if should_bump {
-            let _ = net_dao.bump_zone_revision(tenant_id).await;
+        match diff {
+            ZonePolicyDiff::ConfirmedChanged => {
+                let _ = net_dao.bump_zone_revision(tenant_id).await;
+            }
+            ZonePolicyDiff::ConfirmedUnchanged => {}
+            ZonePolicyDiff::Unknown => {
+                warn!(
+                    %tenant_id, %agent_id,
+                    "roamed_public_ip: transient DB error reading zone policy; skipping zone_revision bump"
+                );
+            }
         }
     }
 
@@ -419,6 +861,17 @@ pub async fn handle_agent_socket(
     }
     state.rc_hub.set_agent_ssh_support(agent_id, supports_ssh);
     state.local_agent_conns.insert(agent_id, conn_id.clone());
+    let revoke_notify = Arc::new(tokio::sync::Notify::new());
+    state.live_agent_admissions.insert(
+        agent_id,
+        crate::LiveAgentAdmission {
+            conn_id: conn_id.clone(),
+            tenant_id,
+            owner_user_id,
+            presented_generation,
+            revoke: Arc::clone(&revoke_notify),
+        },
+    );
     // FR-94 — equality-matched: `exec` is its prefix (see the word's doc).
     state
         .rc_hub
@@ -523,10 +976,9 @@ pub async fn handle_agent_socket(
     // another key is the proof (P1d, third cycle — a lost report plus two
     // reconnects turned one click into three rotations).
     let mut pending_key_rotation: Option<String> = None;
-    // LIVE: the upgrade already refused a tombstone with the typed goodbye,
-    // so this only differs if the device was removed in the meantime — and
-    // then there is nothing to seed; the removal's kick is on its way.
-    if let Ok(row) = state.agents.find_live_in_tenant(tenant_id, agent_id).await {
+    // Reuse the connect handshake's already-loaded `Agent` row (`current_agent`)
+    // instead of re-reading from PostgreSQL.
+    if let Some(row) = current_agent.as_ref() {
         if let Some(req) = row.key_rotation.as_ref()
             && !meshharbor_remote_control::models::order_is_satisfied(
                 req,
@@ -535,7 +987,7 @@ pub async fn handle_agent_socket(
             && meshharbor_remote_control::models::should_redeliver(
                 req,
                 row.key_rotation_report.as_ref(),
-                bson::DateTime::now(),
+                meshharbor_id::now_ms_truncated(),
             )
         {
             pending_key_rotation = Some(req.request_id.clone());
@@ -561,6 +1013,7 @@ pub async fn handle_agent_socket(
     {
         crate::name_sync::reconcile(&state, tenant_id, agent_id).await;
         crate::name_sync::broadcast(&state, &row).await;
+        current_agent = Some(row);
     }
     // P4 — announce the online transition (`agents.last_presence` ledger
     // CAS: a reconnect that was already broadcast as online stays silent).
@@ -577,7 +1030,10 @@ pub async fn handle_agent_socket(
     // publishing so stale agent facts can never acquire a newer `zone_revision`
     // and cold-starting routers receive composite-revisioned `backbone_endpoints`.
     let peer_relay_serve = match load_consistent_connect_zone_and_relay_state(
-        &state, tenant_id, agent_id,
+        &state,
+        tenant_id,
+        agent_id,
+        current_agent.as_ref(),
     )
     .await
     {
@@ -723,29 +1179,53 @@ pub async fn handle_agent_socket(
         }
     }
 
+    // Load tenant settings ONCE when either keep-busy or FR-141 SSH revoke
+    // needs them on connect.
+    let connect_tenant = if supports_keep_busy || supports_ssh_resume {
+        match state.tenants.find_by_id(tenant_id).await {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!(%agent_id, %e, "connect policy: tenant read failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // FR-92 — the org's keep-busy policy, on EVERY connect and BOTH ways: a
     // re-allow made while the device was offline must clear the deny it
     // persisted. Cap-gated (equality) — a pre-FR-92 agent cannot parse it.
     if supports_keep_busy {
-        push_keep_busy_policy_on_connect(&state, tenant_id, agent_id, &registered_tx).await;
+        push_keep_busy_policy_on_connect(
+            &state,
+            tenant_id,
+            agent_id,
+            connect_tenant.as_ref(),
+            &registered_tx,
+        )
+        .await;
     }
 
     // FR-141 — reconcile-on-connect for persistent SSH PTY revocation: if the
     // org kill-switch or this device's SSH policy was turned off while the
     // agent was offline, revoke any surviving persistent SSH sessions now.
     if supports_ssh_resume {
-        push_ssh_revoke_on_connect_if_disabled(&state, tenant_id, agent_id, &registered_tx).await;
+        push_ssh_revoke_on_connect_if_disabled(
+            &state,
+            tenant_id,
+            agent_id,
+            connect_tenant.as_ref(),
+            current_agent.as_ref(),
+            &registered_tx,
+        )
+        .await;
     }
 
     // FR-139 — grant a standing 30 s GPU telemetry lease on connect when this
     // agent is marked as a GPU server and advertises `RpcCap::Gpu`.
     if caps.has_rpc(RpcCap::Gpu) {
-        let is_gpu_server = state
-            .agents
-            .find_live_in_tenant(tenant_id, agent_id)
-            .await
-            .map(|a| a.gpu_server)
-            .unwrap_or(false);
+        let is_gpu_server = current_agent.as_ref().is_some_and(|a| a.gpu_server);
         state
             .gpu
             .on_agent_connected(&state.rc_hub, agent_id, is_gpu_server, true);
@@ -786,10 +1266,9 @@ pub async fn handle_agent_socket(
     // same-pod reconnect's late teardown can't release the new socket's
     // claim. Best-effort: Redis down ⇒ pod-local behavior only.
     let agent_hex = agent_id.to_hex();
-    let presence_token = state
-        .redis_pubsub
-        .as_ref()
-        .map(|r| r.agent_owner_token(&conn_id, bson::DateTime::now().timestamp_millis()));
+    let presence_token = state.redis_pubsub.as_ref().map(|r| {
+        r.agent_owner_token(&conn_id, meshharbor_id::now_ms_truncated().timestamp_millis())
+    });
     if let (Some(redis), Some(token)) = (&state.redis_pubsub, &presence_token) {
         if let Err(e) = redis.agent_presence_set(&agent_hex, token).await {
             warn!(%agent_id, %e, "agent presence SET failed (register)");
@@ -880,56 +1359,76 @@ pub async fn handle_agent_socket(
     liveness.tick().await; // arm; first tick fires immediately
     let mut last_rx = std::time::Instant::now();
 
-    // This future wraps the whole dispatch loop: an inline handler stalled
-    // on IO must not starve account revocation. Fresh row reads honor owner
-    // reassignment rather than trusting the owner captured on connection.
+    // Instant (<10 ms) revocation listener over `core.control_cache.revocation_tx`
+    // backed by the single process-wide 5 s batched reconciler (`revoke_notify`).
+    // Zero per-socket periodic DB polling; fail-open on transient DB errors
+    // while authoritative revocations disconnect immediately.
     let admission_watchdog = async {
-        if !state.settings.auth.account_approval.enabled {
-            std::future::pending::<()>().await;
-        }
-        let watchdog_interval = meshharbor_core::admission::admission_watchdog_interval(
-            &state.settings.app.environment,
-        );
-        // Deterministically stagger the first probe so a fleet reconnecting
-        // together does not synchronize its periodic Mongo reads.
-        let initial_stagger =
-            meshharbor_core::admission::watchdog_stagger(agent_id, watchdog_interval);
-        if !initial_stagger.is_zero() {
-            tokio::time::sleep(initial_stagger).await;
-        }
+        use meshharbor_core::control_cache::RevocationEvent;
         loop {
-            tokio::time::sleep(watchdog_interval).await;
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                crate::auth_agent::accepted_agent_watchdog(&state, agent_id, tenant_id),
-            )
-            .await;
-            if meshharbor_core::admission::is_authoritative_revocation(
-                &state.settings.auth.account_approval,
-                &result,
-            ) {
-                break;
-            }
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    warn!(%agent_id, %e, "agent admission watchdog transient lookup error; retaining active socket");
+            tokio::select! {
+                _ = revoke_notify.notified() => {
+                    break;
                 }
-                Err(_) => {
-                    warn!(%agent_id, "agent admission watchdog timed out; retaining active socket");
+                rev = rev_rx.recv() => {
+                    let relevant = match rev {
+                        Ok(RevocationEvent::AgentRevoked { agent_id: aid, .. }) => aid == agent_id,
+                        Ok(RevocationEvent::UserRevoked { user_id: uid }) => {
+                            if !state.settings.auth.account_approval.enabled {
+                                false
+                            } else {
+                                let tracked_owner = state
+                                    .live_agent_admissions
+                                    .get(&agent_id)
+                                    .map(|e| e.owner_user_id)
+                                    .unwrap_or(owner_user_id);
+                                uid == tracked_owner
+                            }
+                        }
+                        Ok(RevocationEvent::TenantSecurityBumped { tenant_id: tid }) => {
+                            tid == tenant_id
+                        }
+                        Ok(
+                            RevocationEvent::NativeSessionRevoked { .. }
+                            | RevocationEvent::OverlayKeyRevoked { .. },
+                        ) => false,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            // Fall back to waiting solely on the 5 s reconciler notifier.
+                            revoke_notify.notified().await;
+                            break;
+                        }
+                    };
+                    if relevant
+                        && probe_agent_revocation_on_event(
+                            &state,
+                            tenant_id,
+                            agent_id,
+                            &conn_id,
+                            presented_generation,
+                        )
+                        .await
+                    {
+                        break;
+                    }
                 }
             }
         }
     };
+    let gpu_offload = Arc::new(std::sync::Mutex::new(GpuOffloadHandle::new()));
+    let gpu_offload_loop = Arc::clone(&gpu_offload);
     let dispatch_loop = async {
+        let mut frame_limiter = AgentWsFrameRateLimiter::new(std::time::Instant::now());
+        let mut last_hb_fields: Option<LastPersistedHeartbeatFields> = None;
         // Memoize the last `(name, revision)` for which DNS propagation
         // succeeded and `name_sync` is settled, so steady-state heartbeats do
-        // not re-run 5-6 redundant Mongo reads when nothing changed.
+        // not re-run 5-6 redundant reads when nothing changed.
         // Stored behind `Arc<std::sync::Mutex<_>>` with a generation fence so
         // an in-flight reconciliation can survive a receive-loop wait timeout
         // and finish peer DNS propagation cleanly without memoizing stale caps.
         let reconciled_name_sync: std::sync::Arc<std::sync::Mutex<(u64, Option<(String, i64)>)>> =
             std::sync::Arc::new(std::sync::Mutex::new((0, None)));
+        let mut observed_name_sync_gen: u64 = state.rc_hub.name_sync_generation(agent_id);
         let reconcile_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Read loop. rc.53: wrapped in `tokio::select!` so the Hub's
         // displacement-cancel notify exits this loop within milliseconds
@@ -954,6 +1453,20 @@ pub async fn handle_agent_socket(
                     match msg {
                         Ok(Message::Text(text)) => match serde_json::from_str::<ClientMsg>(&text) {
                             Ok(parsed) => {
+                                // Inline O(1) per-agent WS frame token bucket:
+                                // drop abusive bursts before any module handler
+                                // or DB write runs.
+                                if let Err((kind, drops)) = frame_limiter.check(&parsed, last_rx) {
+                                    if drops == 1 || drops % 100 == 0 {
+                                        warn!(
+                                            %agent_id,
+                                            frame = kind,
+                                            dropped = drops,
+                                            "agent WS frame rate-limited (dropping excess frame)"
+                                        );
+                                    }
+                                    continue;
+                                }
                                 // FR-69 P5c — every message has ONE owner
                                 // (`ClientMsg::namespace()`). Fleet's own arms run
                                 // below; `remote`'s and `network`'s run through the
@@ -1063,18 +1576,30 @@ pub async fn handle_agent_socket(
                                         continue;
                                     }
                                     // FR-139 — static GPU hardware inventory & periodic telemetry reports.
+                                    // Offloaded via per-agent coalescing slot so slow DB/alert work
+                                    // never stalls heartbeats, SDP signaling, or exec RPCs.
                                     ClientMsg::AgentGpuInventory { inventory } => {
-                                        state
-                                            .gpu
-                                            .handle_inventory(&state, agent_id, *inventory)
-                                            .await;
+                                        gpu_offload_loop
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .enqueue_inventory(
+                                                &state,
+                                                tenant_id,
+                                                agent_id,
+                                                *inventory,
+                                            );
                                         continue;
                                     }
                                     ClientMsg::AgentGpuReport { report } => {
-                                        state
-                                            .gpu
-                                            .handle_report(&state, tenant_id, agent_id, *report)
-                                            .await;
+                                        gpu_offload_loop
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .enqueue_report(
+                                                &state,
+                                                tenant_id,
+                                                agent_id,
+                                                *report,
+                                            );
                                         continue;
                                     }
                                     // A device asking to run something on ANOTHER
@@ -1118,6 +1643,7 @@ pub async fn handle_agent_socket(
                                             && caps.has_rpc(RpcCap::DeviceNameSync)
                                             && !caps.has_rpc(RpcCap::OrganizationNameAlias)
                                             && matches!(outcome.as_str(), "applied" | "failed") {
+                                            invalidate_reconcile_memo(&reconciled_name_sync);
                                             crate::name_sync::acknowledge(&state,tenant_id,agent_id,&conn_id,&revision,&name,
                                                 outcome == "applied",detail).await;
                                         }
@@ -1211,7 +1737,12 @@ pub async fn handle_agent_socket(
                                         )
                                         .await
                                         {
-                                            Ok(Ok(_)) => {}
+                                            Ok(Ok(_)) => {
+                                                state
+                                                    .core
+                                                    .control_cache
+                                                    .invalidate_agent_row(tenant_id, agent_id);
+                                            }
                                             Ok(Err(e)) => {
                                                 warn!(%agent_id, %e, "agent update_capabilities failed");
                                             }
@@ -1366,6 +1897,7 @@ pub async fn handle_agent_socket(
                                                 &state,
                                                 tenant_id,
                                                 agent_id,
+                                                None,
                                                 &registered_tx,
                                             )
                                             .await;
@@ -1382,105 +1914,141 @@ pub async fn handle_agent_socket(
                                                 &state,
                                                 tenant_id,
                                                 agent_id,
+                                                None,
+                                                None,
                                                 &registered_tx,
                                             )
                                             .await;
                                         }
                                     }
-                                    // Enqueue `touch_heartbeat` + `record_device_edge` onto a
-                                    // per-agent FIFO worker that ALWAYS runs to completion
-                                    // (never cancelling `touch_heartbeat` mid-write and never
-                                    // dropping a committed keep-busy transition), while
-                                    // bounding only the receive-loop wait to 5 s.
-                                    let heartbeat_done = enqueue_agent_heartbeat_write(
-                                        state.clone(),
-                                        tenant_id,
-                                        agent_id,
-                                        warm_relay.clone(),
-                                        companion_version.clone(),
-                                        keep_busy.clone(),
-                                    );
-                                    match tokio::time::timeout(
-                                        std::time::Duration::from_secs(5),
-                                        heartbeat_done,
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(Ok(Some(before)))) => {
-                                            let (skip_reconcile, start_gen) = {
-                                                let state_guard = reconciled_name_sync
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                let skip = crate::name_sync::can_skip_heartbeat_reconcile(
-                                                    state_guard.1.as_ref(),
-                                                    &before.name,
-                                                    before.name_sync.as_ref(),
-                                                    &before.rpc_caps,
-                                                );
-                                                (skip, state_guard.0)
-                                            };
-                                            if !skip_reconcile
-                                                && reconcile_in_flight
-                                                    .compare_exchange(
-                                                        false,
-                                                        true,
-                                                        std::sync::atomic::Ordering::AcqRel,
-                                                        std::sync::atomic::Ordering::Acquire,
-                                                    )
-                                                    .is_ok()
-                                            {
-                                                // Detach the actual reconcile task so a 5 s
-                                                // receive-loop wait never cancels rename
-                                                // propagation mid-refan; hold the memo mutex
-                                                // across generation check + store so an
-                                                // intervening invalidation can never race it.
-                                                let st = state.clone();
-                                                let memo_slot = reconciled_name_sync.clone();
-                                                let in_flight = reconcile_in_flight.clone();
-                                                let (done_tx, done_rx) =
-                                                    tokio::sync::oneshot::channel();
-                                                tokio::spawn(async move {
-                                                    let memo =
-                                                        crate::name_sync::reconcile_for_heartbeat(
-                                                            &st, tenant_id, agent_id,
+                                    // Keep state edges (first heartbeat on connect, warm-relay
+                                    // attach/withdrawal, companion_version change, keep-busy edge,
+                                    // capability update, or unsettled name_sync) immediate & FIFO.
+                                    // Coalesce pure monotonic `last_seen_at` ticks into the 15 s
+                                    // `batch_touch_last_seen` `UNNEST` buffer (`CodexDesign-1` P0.18).
+                                    let current_hb_fields = LastPersistedHeartbeatFields {
+                                        warm_relay: warm_relay.clone(),
+                                        companion_version: companion_version.clone(),
+                                        keep_busy: keep_busy.clone(),
+                                    };
+                                    let current_name_sync_gen =
+                                        state.rc_hub.name_sync_generation(agent_id);
+                                    if current_name_sync_gen != observed_name_sync_gen {
+                                        invalidate_reconcile_memo(&reconciled_name_sync);
+                                        observed_name_sync_gen = current_name_sync_gen;
+                                    }
+                                    let name_sync_settled = reconciled_name_sync
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .1
+                                        .is_some();
+                                    let is_pure_monotonic_tick = caps.is_none()
+                                        && name_sync_settled
+                                        && last_hb_fields.as_ref() == Some(&current_hb_fields);
+
+                                    let observed_at = meshharbor_id::now_ms_truncated();
+                                    if is_pure_monotonic_tick {
+                                        state
+                                            .heartbeat_buffer
+                                            .insert(agent_id, (conn_id.clone(), observed_at));
+                                    } else {
+                                        // Enqueue conditional `touch_heartbeat` + `record_device_edge`
+                                        // onto a per-agent FIFO worker carrying `(conn_id, observed_at)`
+                                        // so delayed writes can never resurrect an offline agent or
+                                        // overwrite a newer connection's state (`P1-12`).
+                                        let heartbeat_done = enqueue_agent_heartbeat_write(
+                                            state.clone(),
+                                            tenant_id,
+                                            agent_id,
+                                            conn_id.clone(),
+                                            observed_at,
+                                            warm_relay.clone(),
+                                            companion_version.clone(),
+                                            keep_busy.clone(),
+                                        );
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_secs(5),
+                                            heartbeat_done,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(Ok(Some(before)))) => {
+                                                last_hb_fields = Some(current_hb_fields);
+                                                let (skip_reconcile, start_gen) = {
+                                                    let state_guard = reconciled_name_sync
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    let skip = crate::name_sync::can_skip_heartbeat_reconcile(
+                                                        state_guard.1.as_ref(),
+                                                        &before.name,
+                                                        before.name_sync.as_ref(),
+                                                        &before.rpc_caps,
+                                                    );
+                                                    (skip, state_guard.0)
+                                                };
+                                                if !skip_reconcile
+                                                    && reconcile_in_flight
+                                                        .compare_exchange(
+                                                            false,
+                                                            true,
+                                                            std::sync::atomic::Ordering::AcqRel,
+                                                            std::sync::atomic::Ordering::Acquire,
                                                         )
-                                                        .await;
-                                                    store_reconcile_memo_if_current(
-                                                        &memo_slot,
-                                                        start_gen,
-                                                        memo,
-                                                    );
-                                                    in_flight.store(
-                                                        false,
-                                                        std::sync::atomic::Ordering::Release,
-                                                    );
-                                                    let _ = done_tx.send(());
-                                                });
-                                                if tokio::time::timeout(
-                                                    std::time::Duration::from_secs(5),
-                                                    done_rx,
-                                                )
-                                                .await
-                                                .is_err()
+                                                        .is_ok()
                                                 {
-                                                    warn!(%agent_id, "heartbeat name_sync reconcile slow; continuing propagation in background");
+                                                    // Detach the actual reconcile task so a 5 s
+                                                    // receive-loop wait never cancels rename
+                                                    // propagation mid-refan; hold the memo mutex
+                                                    // across generation check + store so an
+                                                    // intervening invalidation can never race it.
+                                                    let st = state.clone();
+                                                    let memo_slot = reconciled_name_sync.clone();
+                                                    let in_flight = reconcile_in_flight.clone();
+                                                    let (done_tx, done_rx) =
+                                                        tokio::sync::oneshot::channel();
+                                                    tokio::spawn(async move {
+                                                        let memo =
+                                                            crate::name_sync::reconcile_for_heartbeat(
+                                                                &st, tenant_id, agent_id,
+                                                            )
+                                                            .await;
+                                                        store_reconcile_memo_if_current(
+                                                            &memo_slot,
+                                                            start_gen,
+                                                            memo,
+                                                        );
+                                                        in_flight.store(
+                                                            false,
+                                                            std::sync::atomic::Ordering::Release,
+                                                        );
+                                                        let _ = done_tx.send(());
+                                                    });
+                                                    if tokio::time::timeout(
+                                                        std::time::Duration::from_secs(5),
+                                                        done_rx,
+                                                    )
+                                                    .await
+                                                    .is_err()
+                                                    {
+                                                        warn!(%agent_id, "heartbeat name_sync reconcile slow; continuing propagation in background");
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Ok(Ok(Ok(None))) => {
-                                            debug!(%agent_id, "heartbeat for a device row that is gone");
-                                        }
-                                        Ok(Ok(Err(e))) => {
-                                            invalidate_reconcile_memo(&reconciled_name_sync);
-                                            warn!(%agent_id, %e, "agent touch_heartbeat failed");
-                                        }
-                                        Ok(Err(_)) => {
-                                            invalidate_reconcile_memo(&reconciled_name_sync);
-                                            warn!(%agent_id, "agent heartbeat worker dropped result");
-                                        }
-                                        Err(_) => {
-                                            invalidate_reconcile_memo(&reconciled_name_sync);
-                                            warn!(%agent_id, "agent touch_heartbeat slow; continuing in ordered background worker");
+                                            Ok(Ok(Ok(None))) => {
+                                                debug!(%agent_id, "heartbeat for a device row that is gone");
+                                            }
+                                            Ok(Ok(Err(e))) => {
+                                                invalidate_reconcile_memo(&reconciled_name_sync);
+                                                warn!(%agent_id, %e, "agent touch_heartbeat failed");
+                                            }
+                                            Ok(Err(_)) => {
+                                                invalidate_reconcile_memo(&reconciled_name_sync);
+                                                warn!(%agent_id, "agent heartbeat worker dropped result");
+                                            }
+                                            Err(_) => {
+                                                invalidate_reconcile_memo(&reconciled_name_sync);
+                                                warn!(%agent_id, "agent touch_heartbeat slow; continuing in ordered background worker");
+                                            }
                                         }
                                     }
                                     // C4 stage 2 (PR-B) — the warm leg mirrored onto
@@ -1506,13 +2074,13 @@ pub async fn handle_agent_socket(
                                         // Wave 2 — the per-peer edges ride the
                                         // same block; pulled out before `sys`
                                         // is consumed below.
-                                        let mesh_links: Vec<bson::Document> = sys
+                                        let mesh_links: Vec<serde_json::Value> = sys
                                             .as_ref()
                                             .map(|s| s.links.iter().map(mesh_link_doc).collect())
                                             .unwrap_or_default();
                                         let sys_doc = sys.map(|s| machine_sys_doc(&s, srflx_count));
                                         enqueue_agent_stats_sample(
-                                            state.stats.clone(),
+                                            &state,
                                             PendingStatsSample {
                                                 tenant_id,
                                                 agent_id,
@@ -1577,16 +2145,32 @@ pub async fn handle_agent_socket(
             warn!(%agent_id, "device account admission revoked; closing active sessions");
             // Fence delivery synchronously before any cleanup IO can block.
             admission_removal = Some(state.rc_hub.unregister_agent(agent_id, Some(&registered_tx)));
-            pump.abort();
             if admission_removal == Some(true) {
+                pump.abort();
                 for (_, lc) in &lifecycles { lc.revoked(&actx); }
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                    socket_tx.lock().await.send(Message::Close(None)).await
+                }).await;
+            } else {
+                // Already removed (e.g. by `removal::kick(..., goodbye=true)`):
+                // give `pump` a brief beat to flush any queued `ServerMsg::Goodbye`
+                // frame to TCP before teardown aborts `pump`.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                socket_tx.lock().await.send(Message::Close(None)).await
-            }).await;
         }
         _ = dispatch_loop => {}
     }
+
+    gpu_offload
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .close();
+    state
+        .live_agent_admissions
+        .remove_if(&agent_id, |_, v| v.conn_id == conn_id);
+    state
+        .heartbeat_buffer
+        .remove_if(&agent_id, |_, (c, _)| c == &conn_id);
 
     // Teardown: unregister + mark offline. rc.53: thread `registered_tx`
     // into unregister_agent so a displaced-handler late unregister
@@ -1627,13 +2211,19 @@ pub async fn handle_agent_socket(
         lc.closed(&actx, removal_was_ours).await;
     }
     if removal_was_ours {
+        state.gpu.invalidate_agent(agent_id);
         // #2552 — and only while the row still names THIS connection. The
         // hub hears of a displacing connection only after its hello's
         // `Online` write, so the gate above can answer "ours" between that
         // write and the new registration; a newer hello's `conn_id` makes
         // this write match nothing, in whichever order the two land.
         match state.agents.mark_offline_if_conn(agent_id, &conn_id).await {
-            Ok(true) => {}
+            Ok(true) => {
+                state
+                    .core
+                    .control_cache
+                    .invalidate_agent_row(tenant_id, agent_id);
+            }
             Ok(false) => {
                 debug!(%agent_id, "agent offline write skipped: a newer hello holds the row")
             }
@@ -1700,8 +2290,8 @@ pub async fn handle_agent_socket(
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_exec_request(
     state: &FleetState,
-    tenant_id: bson::oid::ObjectId,
-    origin_agent_id: bson::oid::ObjectId,
+    tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
     request_id: String,
     target: String,
     shell: String,
@@ -1761,7 +2351,6 @@ async fn handle_agent_exec_request(
     // the human accountable for the command and the box it came from.
     let who = state
         .users
-        .base
         .find_by_id(origin.owner_user_id)
         .await
         .map(|u| u.display_name)
@@ -1794,8 +2383,8 @@ async fn handle_agent_exec_request(
 
 async fn maybe_mint_exec_offline_cap(
     state: &FleetState,
-    tenant_id: bson::oid::ObjectId,
-    origin_agent_id: bson::oid::ObjectId,
+    tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
     target_agent: &meshharbor_remote_control::models::Agent,
     caller_display: &str,
 ) -> Option<String> {
@@ -1804,7 +2393,7 @@ async fn maybe_mint_exec_offline_cap(
         DEFAULT_OFFLINE_CAP_TTL_SECS, OFFLINE_CAP_AUDIENCE, OfflineCapClaims, VERB_EXEC,
     };
     let target_id = target_agent.id?;
-    let tenant = state.core.tenants.base.find_by_id(tenant_id).await.ok()?;
+    let tenant = state.core.tenants.find_by_id(tenant_id).await.ok()?;
     if !tenant.settings.offline_access {
         return None;
     }
@@ -1865,7 +2454,7 @@ async fn maybe_mint_exec_offline_cap(
         org: origin_agent_id.to_hex(),
         opk: origin_node.wg_public_key,
         caller: caller_display.to_string(),
-        jti: bson::oid::ObjectId::new().to_hex(),
+        jti: ObjectId::new().to_hex(),
         iat: now_secs,
         exp: cap_exp,
         ssh_account_mode: None,
@@ -1923,7 +2512,7 @@ async fn record_config_report(
         live,
         needs_restart,
         detail,
-        reported_at: bson::DateTime::now(),
+        reported_at: meshharbor_id::now_ms_truncated(),
     };
     if let Err(e) = state
         .agents
@@ -1938,12 +2527,12 @@ async fn record_config_report(
 /// exact-then-case-insensitive device name.
 pub async fn resolve_exec_target(
     state: &FleetState,
-    tenant_id: bson::oid::ObjectId,
+    tenant_id: ObjectId,
     target: &str,
 ) -> Option<meshharbor_remote_control::models::Agent> {
     // LIVE, like the by-name arm below, which searches the live listing: an
     // id must not reach a device a name cannot (#1821).
-    if let Ok(oid) = bson::oid::ObjectId::parse_str(target)
+    if let Ok(oid) = ObjectId::parse_str(target)
         && let Ok(a) = state.agents.find_live_in_tenant(tenant_id, oid).await
     {
         return Some(a);
@@ -2083,7 +2672,7 @@ pub fn agent_effective_country(
 
 pub fn effective_country_from_sources(
     state: &FleetState,
-    agent_id: Option<bson::oid::ObjectId>,
+    agent_id: Option<ObjectId>,
     persisted_public_ip: Option<&str>,
     static_endpoints: &[String],
 ) -> Option<String> {
@@ -2189,7 +2778,7 @@ pub fn resolve_agent_zone_with_source<'a>(
         fallback_egress_country,
         agent.capabilities.default_route_vpn,
         agent.last_clean_zone_id.as_deref(),
-        bson::DateTime::now().timestamp_millis(),
+        meshharbor_id::now_ms_truncated().timestamp_millis(),
     )
 }
 
@@ -2198,7 +2787,7 @@ pub fn resolve_agent_zone_with_source<'a>(
 pub fn resolve_zone_from_fields_with_source<'a>(
     state: &FleetState,
     zones: &'a [meshharbor_remote_control::models::NetworkZone],
-    agent_id: Option<bson::oid::ObjectId>,
+    agent_id: Option<ObjectId>,
     pinned_zone_id: Option<&str>,
     physical_public_ip: Option<&str>,
     physical_seen_at_ms: Option<i64>,
@@ -2254,7 +2843,7 @@ pub async fn maybe_record_clean_zone(
         None,
         agent.capabilities.default_route_vpn,
         agent.last_clean_zone_id.as_deref(),
-        bson::DateTime::now().timestamp_millis(),
+        meshharbor_id::now_ms_truncated().timestamp_millis(),
     );
     if let (
         DeviceZoneResolution::Resolved(z),
@@ -2264,7 +2853,7 @@ pub async fn maybe_record_clean_zone(
         && agent.last_clean_zone_id.as_deref() != Some(z.id.as_str())
         && let Err(e) = state
             .agents
-            .update_last_clean_zone(agent_id, &z.id, bson::DateTime::now())
+            .update_last_clean_zone(agent_id, &z.id, meshharbor_id::now_ms_truncated())
             .await
     {
         warn!(%agent_id, %e, "agent update_last_clean_zone failed");
@@ -2275,7 +2864,9 @@ async fn maybe_record_clean_zone_for_tenant(
     state: &FleetState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
+    known_agent: Option<&mut Agent>,
 ) {
+    use meshharbor_remote_control::models::{DeviceZoneResolution, ZoneSource};
     let net_dao = meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db);
     let Ok(Some(net)) = net_dao.find_for_tenant(tenant_id).await else {
         return;
@@ -2283,7 +2874,44 @@ async fn maybe_record_clean_zone_for_tenant(
     if net.zones.is_empty() {
         return;
     }
-    if let Ok(agent) = state.agents.find_live_in_tenant(tenant_id, agent_id).await {
+    if let Some(agent) = known_agent {
+        let now = meshharbor_id::now_ms_truncated();
+        let (res, src) = resolve_zone_from_fields_with_source(
+            state,
+            &net.zones,
+            agent.id,
+            None,
+            agent.physical_public_ip.as_deref(),
+            agent.physical_seen_at.map(|dt| dt.timestamp_millis()),
+            agent.public_ip.as_deref(),
+            &agent.peer_relay_policy.static_endpoints,
+            None,
+            agent.capabilities.default_route_vpn,
+            agent.last_clean_zone_id.as_deref(),
+            now.timestamp_millis(),
+        );
+        if let (
+            DeviceZoneResolution::Resolved(z),
+            Some(ZoneSource::AutoPhysical | ZoneSource::AutoEgressIp),
+        ) = (res, src)
+            && !z.is_centre
+            && agent.last_clean_zone_id.as_deref() != Some(z.id.as_str())
+        {
+            match state
+                .agents
+                .update_last_clean_zone(agent_id, &z.id, now)
+                .await
+            {
+                Ok(_) => {
+                    agent.last_clean_zone_id = Some(z.id.clone());
+                    agent.last_clean_zone_at = Some(now);
+                }
+                Err(e) => {
+                    warn!(%agent_id, %e, "agent update_last_clean_zone failed");
+                }
+            }
+        }
+    } else if let Ok(agent) = state.agents.find_live_in_tenant(tenant_id, agent_id).await {
         maybe_record_clean_zone(state, agent_id, &agent, &net.zones).await;
     }
 }
@@ -2442,15 +3070,21 @@ async fn on_agent_vpn_flag_changed(
         }
         _ => None,
     };
-    // Always keep address-dependent management paths refreshed independently.
-    let policy_changed = match (&before_policy, &after_policy) {
-        (Some(before), Some(after)) => before != after,
-        // Uncertain reads retain conservative reconciliation.
-        _ => true,
-    };
-    if !policy_changed {
-        crate::management_path::sync_tenant_management_paths(state, tenant_id).await;
-        return;
+    // 3-state outcome: NEVER treat a transient DB read error (`Unknown`) as
+    // `ConfirmedChanged` and bump `zone_revision`/`auth_revision` in a loop.
+    match classify_vpn_policy_diff(before_policy.as_ref(), after_policy.as_ref()) {
+        ZonePolicyDiff::ConfirmedUnchanged => {
+            crate::management_path::sync_tenant_management_paths(state, tenant_id).await;
+            return;
+        }
+        ZonePolicyDiff::Unknown => {
+            warn!(
+                %tenant_id, %agent_id,
+                "on_agent_vpn_flag_changed: transient DB error reading zone policy; skipping revision bump"
+            );
+            return;
+        }
+        ZonePolicyDiff::ConfirmedChanged => {}
     }
     let committed_auth_revision = match net_dao.bump_zone_revision(tenant_id).await {
         Ok(updated) => updated.auth_revision.max(1),
@@ -2460,7 +3094,8 @@ async fn on_agent_vpn_flag_changed(
         }
     };
     if let ConnectZoneSnapshot::Consistent { ice_policy, .. } =
-        load_consistent_connect_zone_and_relay_state(state, tenant_id, agent_id).await
+        load_consistent_connect_zone_and_relay_state(state, tenant_id, agent_id, after_agent.as_ref())
+            .await
     {
         if state
             .rc_hub
@@ -2762,17 +3397,21 @@ async fn load_consistent_connect_zone_and_relay_state(
     state: &FleetState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
+    known_agent: Option<&Agent>,
 ) -> ConnectZoneSnapshot {
     let net_dao = meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db);
     let node_dao = meshharbor_services::dao::overlay_node::OverlayNodeDao::new(&state.core.db);
-    for _ in 0..5 {
+    for attempt in 0..5 {
         let net1 = match net_dao.find_for_tenant(tenant_id).await {
             Ok(n) => n,
             Err(_) => return ConnectZoneSnapshot::Failed,
         };
-        let fresh_agent = match state.agents.find_live_in_tenant(tenant_id, agent_id).await {
-            Ok(a) => a,
-            Err(_) => return ConnectZoneSnapshot::Failed,
+        let fresh_agent = match (attempt, known_agent) {
+            (0, Some(a)) => a.clone(),
+            _ => match state.agents.find_live_in_tenant(tenant_id, agent_id).await {
+                Ok(a) => a,
+                Err(_) => return ConnectZoneSnapshot::Failed,
+            },
         };
         let has_zones = net1.as_ref().is_some_and(|n| !n.zones.is_empty());
         let approved_relays = if has_zones {
@@ -2901,18 +3540,26 @@ async fn push_keep_busy_policy_on_connect(
     state: &FleetState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
+    known_tenant: Option<&meshharbor_db::models::Tenant>,
     tx: &mpsc::Sender<ServerMsg>,
 ) {
-    match state.tenants.base.find_by_id(tenant_id).await {
-        Ok(t) => {
-            let denied = t.settings.keep_busy_denied;
-            if tx.try_send(ServerMsg::KeepBusyPolicy { denied }).is_err() {
-                debug!(%agent_id, "keep-busy: policy not queued (connection closing)");
+    let owned_tenant;
+    let tenant = match known_tenant {
+        Some(t) => t,
+        None => match state.tenants.find_by_id(tenant_id).await {
+            Ok(t) => {
+                owned_tenant = t;
+                &owned_tenant
             }
-        }
-        Err(e) => {
-            warn!(%agent_id, %e, "keep-busy: tenant read failed — org policy not pushed");
-        }
+            Err(e) => {
+                warn!(%agent_id, %e, "keep-busy: tenant read failed — org policy not pushed");
+                return;
+            }
+        },
+    };
+    let denied = tenant.settings.keep_busy_denied;
+    if tx.try_send(ServerMsg::KeepBusyPolicy { denied }).is_err() {
+        debug!(%agent_id, "keep-busy: policy not queued (connection closing)");
     }
 }
 
@@ -2924,17 +3571,25 @@ async fn push_ssh_revoke_on_connect_if_disabled(
     state: &FleetState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
+    known_tenant: Option<&meshharbor_db::models::Tenant>,
+    known_agent: Option<&Agent>,
     tx: &mpsc::Sender<ServerMsg>,
 ) {
-    let org_disabled = match state.tenants.base.find_by_id(tenant_id).await {
-        Ok(t) => !t.settings.remote_ssh_enabled,
-        Err(e) => {
-            warn!(%agent_id, %e, "fr141: tenant read failed — skipping ssh revoke check");
-            return;
-        }
+    let org_disabled = match known_tenant {
+        Some(t) => !t.settings.remote_ssh_enabled,
+        None => match state.tenants.find_by_id(tenant_id).await {
+            Ok(t) => !t.settings.remote_ssh_enabled,
+            Err(e) => {
+                warn!(%agent_id, %e, "fr141: tenant read failed — skipping ssh revoke check");
+                return;
+            }
+        },
     };
     let reason = if org_disabled {
         Some("org_ssh_disabled")
+    } else if let Some(a) = known_agent {
+        (a.ssh_policy.mode == meshharbor_remote_control::models::SshMode::Off)
+            .then_some("ssh_policy_disabled")
     } else {
         match state.agents.find_live_in_tenant(tenant_id, agent_id).await {
             Ok(a) if a.ssh_policy.mode == meshharbor_remote_control::models::SshMode::Off => {
@@ -2964,22 +3619,19 @@ async fn push_ssh_revoke_on_connect_if_disabled(
     }
 }
 
-/// The persisted `sys` sub-document of a machine sample.
+/// The persisted `sys` JSONB payload of a machine sample.
 ///
-/// Hand-built rather than `bson::to_document(&s)` because the shape is NOT
+/// Hand-built rather than direct struct serialization because the shape is NOT
 /// the wire shape: the carrier tallies nest under `transports` to match the
-/// rollup pipelines' `$sys.transports.*` paths, and `srflx_count` comes from
+/// rollup queries' `sys->'transports'` paths, and `srflx_count` comes from
 /// outside the struct.
 ///
 /// The cost of that choice is real and was paid once: a new `AgentSysStats`
 /// field is parsed off the wire and then **silently dropped** unless it is
-/// also listed here. Wave 3's four volume counters shipped in rc.324, every
-/// agent reported them, and every value went in the bin — the traffic chart
-/// read "no telemetry" fleet-wide for days, which is indistinguishable from
-/// a fleet that simply hasn't updated. `sys_doc_carries_every_counter` below
-/// is the guard; extend it when you extend the struct.
-fn machine_sys_doc(s: &AgentSysStats, srflx_count: Option<u8>) -> bson::Document {
-    bson::doc! {
+/// also listed here. `sys_doc_carries_every_counter` below is the guard;
+/// extend it when you extend the struct.
+fn machine_sys_doc(s: &AgentSysStats, srflx_count: Option<u8>) -> serde_json::Value {
+    serde_json::json!({
         "rss_mb": s.rss_mb as i32,
         "cpu_pct": f64::from(s.cpu_pct),
         "net_rx_bytes": s.net_rx_bytes as i64,
@@ -2995,22 +3647,18 @@ fn machine_sys_doc(s: &AgentSysStats, srflx_count: Option<u8>) -> bson::Document
         "overlay_tx_bytes": s.overlay_tx_bytes as i64,
         "tunnel_rx_bytes": s.tunnel_rx_bytes as i64,
         "tunnel_tx_bytes": s.tunnel_tx_bytes as i64,
-        // NAT-traversal coverage. A node reporting 0 cannot hole-punch and
-        // reads as UDP-blocked to every peer, so all its pairs degrade to
-        // relay/DERP. Counting these across the fleet is the one number that
-        // would have surfaced the 2026-08-06 coturn TTL=1 outage on day one
-        // instead of after the whole mesh had silently fallen to DERP.
-        // `null` = a pre-feature agent, which must stay distinct from a real 0.
+        // NAT-traversal coverage. `null` = a pre-feature agent, which must stay
+        // distinct from a real 0.
         "srflx_count": srflx_count.map(i64::from),
-    }
+    })
 }
 
-/// One mesh edge as persisted into `stats_mesh`. Same hand-built-doc
-/// contract as [`machine_sys_doc`] and the same trap: a new `PeerLink`
-/// field vanishes silently unless it is listed here.
-/// `mesh_link_doc_carries_every_field` below is the guard.
-fn mesh_link_doc(l: &meshharbor_remote_control::signaling::PeerLink) -> bson::Document {
-    bson::doc! {
+/// One mesh edge as persisted into `stats_mesh`. Same hand-built JSON contract
+/// as [`machine_sys_doc`] and the same trap: a new `PeerLink` field vanishes
+/// silently unless it is listed here. `mesh_link_doc_carries_every_field` below
+/// is the guard.
+fn mesh_link_doc(l: &meshharbor_remote_control::signaling::PeerLink) -> serde_json::Value {
+    serde_json::json!({
         "node": &l.node,
         "carrier": &l.carrier,
         "rtt_ms": l.rtt_ms.map(i64::from),
@@ -3021,7 +3669,7 @@ fn mesh_link_doc(l: &meshharbor_remote_control::signaling::PeerLink) -> bson::Do
         // Wave 4 relay flavour ("turn/udp" / "derp/tcp"); Null on a
         // direct edge or a pre-wave-4 agent.
         "relay": l.relay.clone(),
-    }
+    })
 }
 
 /// The `/ws?role=agent` upgrade (FR-69 P7b, from the host): verify the agent
@@ -3131,17 +3779,29 @@ pub async fn ws_upgrade_agent(
             .unwrap();
     }
     if state.settings.auth.account_approval.enabled {
-        let admission = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            crate::auth_agent::accepted_agent(
-                &state,
-                &claims.sub,
-                &claims.tenant_id,
-                Some(claims.generation),
-            ),
-        )
-        .await;
-        if !matches!(admission, Ok(Ok(_))) {
+        // Reuse the already-loaded `pre_read` row (0 redundant `agents` SELECTs)
+        // when available, falling back to `accepted_agent` only if `pre_lookup`
+        // suffered a transient error.
+        let admission = match pre_read.as_ref() {
+            Some(row) => tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                validate_loaded_agent_admission(&state, row, claims.generation),
+            )
+            .await
+            .map(|r| r.map(|()| ())),
+            None => tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                crate::auth_agent::accepted_agent(
+                    &state,
+                    &claims.sub,
+                    &claims.tenant_id,
+                    Some(claims.generation),
+                ),
+            )
+            .await
+            .map(|r| r.map(|_| ())),
+        };
+        if !matches!(admission, Ok(Ok(()))) {
             return Response::builder()
                 .status(403)
                 .body("Device owner admission required".into())
@@ -3229,16 +3889,19 @@ pub async fn ws_upgrade_agent(
             }
             // FR-69 P5c — the socket is the fleet module's; the host keeps
             // the upgrade and the role gate (D7), the module runs the loop.
-            handle_agent_socket(
+            // Pass the already-loaded `agent` down to eliminate redundant reads.
+            let owner_user_id = agent.owner_user_id;
+            handle_agent_socket_with_agent(
                 state.clone(),
                 socket,
                 agent_id,
                 tenant_id,
-                agent.owner_user_id,
+                owner_user_id,
                 tid,
                 connection_origin,
                 via_management_entry,
                 presented_generation,
+                Some(agent),
             )
             .await;
         })
@@ -3292,25 +3955,19 @@ mod tests {
         let d = machine_sys_doc(&s, Some(0));
 
         // The four that were silently dropped.
-        assert_eq!(d.get_i64("overlay_rx_bytes").unwrap(), 4_096);
-        assert_eq!(d.get_i64("overlay_tx_bytes").unwrap(), 8_192);
-        assert_eq!(d.get_i64("tunnel_rx_bytes").unwrap(), 65_536);
-        assert_eq!(d.get_i64("tunnel_tx_bytes").unwrap(), 1_024);
+        assert_eq!(d["overlay_rx_bytes"].as_i64().unwrap(), 4_096);
+        assert_eq!(d["overlay_tx_bytes"].as_i64().unwrap(), 8_192);
+        assert_eq!(d["tunnel_rx_bytes"].as_i64().unwrap(), 65_536);
+        assert_eq!(d["tunnel_tx_bytes"].as_i64().unwrap(), 1_024);
 
         // …and the ones that already worked, so a refactor can't trade one
         // for another.
-        assert_eq!(d.get_i64("net_rx_bytes").unwrap(), 1_000);
-        assert_eq!(d.get_i32("rss_mb").unwrap(), 87);
-        assert_eq!(
-            d.get_document("transports")
-                .unwrap()
-                .get_i32("direct")
-                .unwrap(),
-            3
-        );
+        assert_eq!(d["net_rx_bytes"].as_i64().unwrap(), 1_000);
+        assert_eq!(d["rss_mb"].as_i64().unwrap(), 87);
+        assert_eq!(d["transports"]["direct"].as_i64().unwrap(), 3);
         // A measured zero must persist as 0, never as absent — "can't
         // hole-punch" and "didn't report" are different facts.
-        assert_eq!(d.get_i64("srflx_count").unwrap(), 0);
+        assert_eq!(d["srflx_count"].as_i64().unwrap(), 0);
     }
 
     /// Every `PeerLink` field must survive into the persisted edge — same
@@ -3327,13 +3984,13 @@ mod tests {
             relay: Some("turn/udp".into()),
         };
         let d = mesh_link_doc(&l);
-        assert_eq!(d.get_str("node").unwrap(), "6a1f00000000000000000001");
-        assert_eq!(d.get_str("carrier").unwrap(), "relay");
-        assert_eq!(d.get_i64("rtt_ms").unwrap(), 87);
-        assert!(d.get_bool("stalled").unwrap());
-        assert_eq!(d.get_i64("tx").unwrap(), 512);
-        assert_eq!(d.get_i64("rx").unwrap(), 0);
-        assert_eq!(d.get_str("relay").unwrap(), "turn/udp");
+        assert_eq!(d["node"].as_str().unwrap(), "6a1f00000000000000000001");
+        assert_eq!(d["carrier"].as_str().unwrap(), "relay");
+        assert_eq!(d["rtt_ms"].as_i64().unwrap(), 87);
+        assert!(d["stalled"].as_bool().unwrap());
+        assert_eq!(d["tx"].as_i64().unwrap(), 512);
+        assert_eq!(d["rx"].as_i64().unwrap(), 0);
+        assert_eq!(d["relay"].as_str().unwrap(), "turn/udp");
     }
 
     #[test]
@@ -3418,38 +4075,107 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn agent_stats_slot_coalesces_and_serializes_newest_sample_last() {
-        let agent_id = ObjectId::new();
-        let tenant_id = ObjectId::new();
-        let slot = stats_slot_for_agent(agent_id);
-        let mk = |unix: i64| PendingStatsSample {
-            tenant_id,
-            agent_id,
-            unix,
+    #[test]
+    fn ws_frame_token_bucket_allows_burst_drops_flood_and_refills_in_o1() {
+        let start = std::time::Instant::now();
+        let mut limiter = AgentWsFrameRateLimiter::new(start);
+        let hb = ClientMsg::AgentHeartbeat {
             active_sessions: 0,
-            sys_doc: None,
-            mesh_links: Vec::new(),
+            rss_mb: 0,
+            cpu_pct: 0.0,
+            sys: None,
+            srflx_count: None,
+            warm_relay: None,
+            companion_version: None,
+            caps: None,
+            keep_busy: None,
         };
-        // Hold run_lock to simulate an in-flight write while two newer samples arrive.
-        let guard = slot.run_lock.lock().await;
-        slot.stage(mk(100));
-        slot.stage(mk(200));
-        // Latest-wins coalescing replaces 100 with 200 before the next write starts.
-        assert_eq!(slot.take_pending().map(|s| s.unix), Some(200));
-        assert!(slot.take_pending().is_none());
-        drop(guard);
+        // Burst capacity (12) passes immediately at `start`.
+        for _ in 0..12 {
+            assert!(limiter.check(&hb, start).is_ok());
+        }
+        // 13th immediate frame is dropped.
+        assert_eq!(limiter.check(&hb, start), Err(("AgentHeartbeat", 1)));
+        // After 1 second (refill 2.0/s), 2 more pass and the 3rd drops.
+        let t1 = start + std::time::Duration::from_secs(1);
+        assert!(limiter.check(&hb, t1).is_ok());
+        assert!(limiter.check(&hb, t1).is_ok());
+        assert_eq!(limiter.check(&hb, t1), Err(("AgentHeartbeat", 2)));
+    }
+
+    #[test]
+    fn gpu_offload_slot_coalesces_reports_latest_wins() {
+        let slot = GpuOffloadSlot::new();
+        let mk = |seq: u64| meshharbor_remote_control::gpu::GpuReport {
+            seq,
+            interval_ms: 2000,
+            status: meshharbor_remote_control::gpu::GpuHostStatus::Ok,
+            status_detail: None,
+            backend: Some("nvml".into()),
+            driver_version: None,
+            gpus: Vec::new(),
+            host: meshharbor_remote_control::gpu::HostLoad::default(),
+        };
+        slot.stage_report(mk(100));
+        slot.stage_report(mk(200));
+        slot.stage_report(mk(300));
+        assert_eq!(slot.take_report().map(|r| r.seq), Some(300));
+        assert!(slot.take_report().is_none());
+    }
+
+    #[test]
+    fn zone_policy_diff_never_treats_db_errors_as_changed() {
+        let policy = EffectiveAgentZonePolicy {
+            resolved_zone_id: Some("cn".into()),
+            unresolved_strict: false,
+            ice_strict: true,
+            ice_allowed_countries: ["CN".to_string()].into_iter().collect(),
+            relay_country: None,
+        };
+        assert_eq!(
+            classify_roam_policy_diff(&BeforeZoneSnapshot::Unknown, true, Some(&policy)),
+            ZonePolicyDiff::Unknown
+        );
+        assert_eq!(
+            classify_roam_policy_diff(&BeforeZoneSnapshot::Resolved(policy.clone()), true, None),
+            ZonePolicyDiff::Unknown
+        );
+        assert_eq!(
+            classify_roam_policy_diff(
+                &BeforeZoneSnapshot::Resolved(policy.clone()),
+                true,
+                Some(&policy)
+            ),
+            ZonePolicyDiff::ConfirmedUnchanged
+        );
+        assert_eq!(
+            classify_vpn_policy_diff(Some(&policy), None),
+            ZonePolicyDiff::Unknown
+        );
+        assert_eq!(
+            classify_vpn_policy_diff(None, Some(&policy)),
+            ZonePolicyDiff::Unknown
+        );
+        assert_eq!(
+            classify_vpn_policy_diff(Some(&policy), Some(&policy)),
+            ZonePolicyDiff::ConfirmedUnchanged
+        );
     }
 
     #[tokio::test]
     async fn heartbeat_write_slot_preserves_strict_fifo_order() {
+        let slots: dashmap::DashMap<ObjectId, std::sync::Weak<AgentHeartbeatSlot>> =
+            dashmap::DashMap::new();
         let agent_id = ObjectId::new();
-        let slot = heartbeat_slot_for_agent(agent_id);
+        let slot = heartbeat_slot_for_agent(&slots, agent_id);
         let (tx1, _rx1) = tokio::sync::oneshot::channel();
         let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let now = meshharbor_id::now_ms_truncated();
         slot.push(PendingHeartbeatWrite {
             tenant_id: ObjectId::new(),
             agent_id,
+            conn_id: "conn-1".to_string(),
+            observed_at: now,
             warm_relay: Some("first".to_string()),
             companion_version: None,
             keep_busy: None,
@@ -3458,6 +4184,8 @@ mod tests {
         slot.push(PendingHeartbeatWrite {
             tenant_id: ObjectId::new(),
             agent_id,
+            conn_id: "conn-1".to_string(),
+            observed_at: now,
             warm_relay: Some("second".to_string()),
             companion_version: None,
             keep_busy: None,
@@ -3504,95 +4232,49 @@ fn store_reconcile_memo_if_current(
     }
 }
 
+const MAX_BUFFERED_STATS_SAMPLES: usize = 10_000;
+
 struct PendingStatsSample {
     tenant_id: ObjectId,
     agent_id: ObjectId,
     unix: i64,
     active_sessions: u8,
-    sys_doc: Option<bson::Document>,
-    mesh_links: Vec<bson::Document>,
+    sys_doc: Option<serde_json::Value>,
+    mesh_links: Vec<serde_json::Value>,
 }
 
-struct AgentStatsSlot {
-    pending: std::sync::Mutex<Option<PendingStatsSample>>,
-    run_lock: tokio::sync::Mutex<()>,
-}
-
-impl AgentStatsSlot {
-    fn stage(&self, sample: PendingStatsSample) {
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
-    }
-
-    fn take_pending(&self) -> Option<PendingStatsSample> {
-        self.pending
+/// Stage a per-agent telemetry sample and optional mesh snapshot into the
+/// instance-owned 15 s PostgreSQL `UNNEST` batch buffers (`FleetState::flush_stats_buffers`).
+/// Bounded in memory so an extended DB outage never causes unbounded RAM growth.
+fn enqueue_agent_stats_sample(state: &FleetState, sample: PendingStatsSample) {
+    {
+        let mut buf = state
+            .machine_stats_buffer
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-}
-
-fn stats_slot_for_agent(agent_id: ObjectId) -> std::sync::Arc<AgentStatsSlot> {
-    static SLOTS: std::sync::LazyLock<dashmap::DashMap<ObjectId, std::sync::Weak<AgentStatsSlot>>> =
-        std::sync::LazyLock::new(dashmap::DashMap::new);
-    if SLOTS.len() > 512 {
-        SLOTS.retain(|_, w| w.strong_count() > 0);
-    }
-    let mut entry = SLOTS.entry(agent_id).or_default();
-    if let Some(existing) = entry.value().upgrade() {
-        return existing;
-    }
-    let fresh = std::sync::Arc::new(AgentStatsSlot {
-        pending: std::sync::Mutex::new(None),
-        run_lock: tokio::sync::Mutex::new(()),
-    });
-    *entry.value_mut() = std::sync::Arc::downgrade(&fresh);
-    fresh
-}
-
-/// Coalesce and serialize per-agent stats/mesh-snapshot persistence off the WS
-/// receive loop. Keyed by `agent_id` (not connection) and retaining both
-/// `run_lock` and the global 32-slot semaphore permit until each MongoDB write
-/// actually completes or errors (never cancelling an in-flight write early),
-/// so neither buffered heartbeats nor rapid reconnects can ever let an older
-/// snapshot overwrite a newer one.
-fn enqueue_agent_stats_sample(
-    stats: std::sync::Arc<meshharbor_services::dao::stats::StatsDao>,
-    sample: PendingStatsSample,
-) {
-    static STATS_WRITE_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(32)));
-
-    let agent_id = sample.agent_id;
-    let slot = stats_slot_for_agent(agent_id);
-    slot.stage(sample);
-    tokio::spawn(async move {
-        let _run_guard = slot.run_lock.lock().await;
-        while let Some(sample) = slot.take_pending() {
-            let Ok(_permit) = STATS_WRITE_SLOTS.clone().try_acquire_owned() else {
-                debug!(%agent_id, "dropping optional heartbeat stats sample under DB write backpressure");
-                break;
-            };
-            if let Err(e) = stats
-                .upsert_machine_sample(
-                    sample.tenant_id,
-                    sample.agent_id,
-                    sample.unix,
-                    sample.active_sessions,
-                    sample.sys_doc,
-                )
-                .await
-            {
-                debug!(%agent_id, %e, "machine sample persist failed");
-            }
-            if !sample.mesh_links.is_empty()
-                && let Err(e) = stats
-                    .upsert_mesh_snapshot(sample.tenant_id, sample.agent_id, &sample.mesh_links)
-                    .await
-            {
-                debug!(%agent_id, %e, "mesh snapshot persist failed");
-            }
+            .unwrap_or_else(|e| e.into_inner());
+        if buf.len() < MAX_BUFFERED_STATS_SAMPLES {
+            buf.push(meshharbor_services::dao::stats::MachineSampleInput {
+                tenant_id: sample.tenant_id,
+                agent_id: sample.agent_id,
+                unix: sample.unix,
+                active_sessions: sample.active_sessions,
+                sys: sample.sys_doc,
+            });
         }
-    });
+    }
+    if !sample.mesh_links.is_empty() {
+        let mut buf = state
+            .mesh_stats_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if buf.len() < MAX_BUFFERED_STATS_SAMPLES {
+            buf.push(meshharbor_services::dao::stats::MeshSnapshotInput {
+                tenant_id: sample.tenant_id,
+                agent_id: sample.agent_id,
+                links: sample.mesh_links,
+            });
+        }
+    }
 }
 
 type HeartbeatWriteResult =
@@ -3601,13 +4283,15 @@ type HeartbeatWriteResult =
 struct PendingHeartbeatWrite {
     tenant_id: ObjectId,
     agent_id: ObjectId,
+    conn_id: String,
+    observed_at: meshharbor_id::DbDateTime,
     warm_relay: Option<String>,
     companion_version: Option<String>,
     keep_busy: Option<meshharbor_remote_control::models::KeepBusyBrief>,
     done_tx: tokio::sync::oneshot::Sender<HeartbeatWriteResult>,
 }
 
-struct AgentHeartbeatSlot {
+pub(crate) struct AgentHeartbeatSlot {
     queue: std::sync::Mutex<std::collections::VecDeque<PendingHeartbeatWrite>>,
     run_lock: tokio::sync::Mutex<()>,
 }
@@ -3628,14 +4312,14 @@ impl AgentHeartbeatSlot {
     }
 }
 
-fn heartbeat_slot_for_agent(agent_id: ObjectId) -> std::sync::Arc<AgentHeartbeatSlot> {
-    static SLOTS: std::sync::LazyLock<
-        dashmap::DashMap<ObjectId, std::sync::Weak<AgentHeartbeatSlot>>,
-    > = std::sync::LazyLock::new(dashmap::DashMap::new);
-    if SLOTS.len() > 512 {
-        SLOTS.retain(|_, w| w.strong_count() > 0);
+fn heartbeat_slot_for_agent(
+    slots: &dashmap::DashMap<ObjectId, std::sync::Weak<AgentHeartbeatSlot>>,
+    agent_id: ObjectId,
+) -> std::sync::Arc<AgentHeartbeatSlot> {
+    if slots.len() > 512 {
+        slots.retain(|_, w| w.strong_count() > 0);
     }
-    let mut entry = SLOTS.entry(agent_id).or_default();
+    let mut entry = slots.entry(agent_id).or_default();
     if let Some(existing) = entry.value().upgrade() {
         return existing;
     }
@@ -3647,22 +4331,105 @@ fn heartbeat_slot_for_agent(agent_id: ObjectId) -> std::sync::Arc<AgentHeartbeat
     fresh
 }
 
-/// Persist `touch_heartbeat` and any resulting keep-busy transition edge
-/// sequentially in strict per-agent FIFO order without cancelling the Mongo
-/// write or dropping committed transitions when the receive loop stops waiting.
+/// Connection-fenced `touch_heartbeat` (`P1-12`): updates `last_seen_at`
+/// monotonically (`GREATEST`) and replaces state-bearing heartbeat fields ONLY
+/// while the row is still live, online, and owned by `conn_id`. A delayed
+/// background write after disconnect or reconnect on another connection is a
+/// safe no-op returning `Ok(None)`.
+async fn touch_heartbeat_if_conn(
+    pool: &meshharbor_db::sqlx::PgPool,
+    agent_id: ObjectId,
+    conn_id: &str,
+    observed_at: meshharbor_id::DbDateTime,
+    warm_relay: Option<&str>,
+    companion_version: Option<&str>,
+    keep_busy: Option<&meshharbor_remote_control::models::KeepBusyBrief>,
+) -> HeartbeatWriteResult {
+    use meshharbor_db::sqlx::{self, Row};
+    let keep_busy_json = keep_busy
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let row = sqlx::query(
+        "WITH before AS ( \
+             SELECT id, keep_busy, name, display_name, name_sync, \
+                    COALESCE(capabilities->'rpc', '[]'::jsonb) AS rpc_caps \
+             FROM agents \
+             WHERE id = $1 \
+               AND deleted_at IS NULL \
+               AND status = 'online' \
+               AND name_sync->>'conn_id' = $6 \
+             FOR UPDATE \
+         ), \
+         updated AS ( \
+             UPDATE agents \
+             SET last_seen_at = GREATEST(agents.last_seen_at, $2), \
+                 warm_relay_endpoint = $3, \
+                 companion_version = $4, \
+                 keep_busy = $5, \
+                 updated_at = GREATEST(agents.updated_at, $2) \
+             FROM before \
+             WHERE agents.id = before.id \
+             RETURNING agents.id \
+         ) \
+         SELECT before.keep_busy, before.name, before.display_name, \
+                before.name_sync, before.rpc_caps \
+         FROM before \
+         INNER JOIN updated ON updated.id = before.id",
+    )
+    .bind(agent_id)
+    .bind(observed_at)
+    .bind(warm_relay)
+    .bind(companion_version)
+    .bind(keep_busy_json)
+    .bind(conn_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let before_keep_busy: Option<serde_json::Value> =
+        row.try_get("keep_busy").map_err(|e| e.to_string())?;
+    let before_name: String = row.try_get("name").map_err(|e| e.to_string())?;
+    let before_display_name: Option<String> =
+        row.try_get("display_name").map_err(|e| e.to_string())?;
+    let before_name_sync: Option<serde_json::Value> =
+        row.try_get("name_sync").map_err(|e| e.to_string())?;
+    let before_rpc_val: serde_json::Value = row.try_get("rpc_caps").map_err(|e| e.to_string())?;
+
+    Ok(Some(meshharbor_services::dao::agent::HeartbeatBefore {
+        keep_busy: before_keep_busy.and_then(|v| serde_json::from_value(v).ok()),
+        name: before_name,
+        display_name: before_display_name,
+        name_sync: before_name_sync.and_then(|v| serde_json::from_value(v).ok()),
+        rpc_caps: serde_json::from_value::<Vec<String>>(before_rpc_val).unwrap_or_default(),
+    }))
+}
+
+/// Persist connection-fenced `touch_heartbeat` and any resulting keep-busy
+/// transition edge sequentially in strict per-agent FIFO order without
+/// cancelling the DB write or dropping committed transitions when the receive
+/// loop stops waiting.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_agent_heartbeat_write(
     state: FleetState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
+    conn_id: String,
+    observed_at: meshharbor_id::DbDateTime,
     warm_relay: Option<String>,
     companion_version: Option<String>,
     keep_busy: Option<meshharbor_remote_control::models::KeepBusyBrief>,
 ) -> tokio::sync::oneshot::Receiver<HeartbeatWriteResult> {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let slot = heartbeat_slot_for_agent(agent_id);
+    let slot = heartbeat_slot_for_agent(&state.heartbeat_slots, agent_id);
     slot.push(PendingHeartbeatWrite {
         tenant_id,
         agent_id,
+        conn_id,
+        observed_at,
         warm_relay,
         companion_version,
         keep_busy,
@@ -3671,16 +4438,16 @@ fn enqueue_agent_heartbeat_write(
     tokio::spawn(async move {
         let _run_guard = slot.run_lock.lock().await;
         while let Some(item) = slot.pop() {
-            let res = state
-                .agents
-                .touch_heartbeat(
-                    item.agent_id,
-                    item.warm_relay.as_deref(),
-                    item.companion_version.as_deref(),
-                    item.keep_busy.as_ref(),
-                )
-                .await
-                .map_err(|e| e.to_string());
+            let res = touch_heartbeat_if_conn(
+                state.core.db.pool(),
+                item.agent_id,
+                &item.conn_id,
+                item.observed_at,
+                item.warm_relay.as_deref(),
+                item.companion_version.as_deref(),
+                item.keep_busy.as_ref(),
+            )
+            .await;
             if let Ok(Some(ref before)) = res {
                 let needs_edge = crate::keep_busy::device_edge(
                     before.keep_busy.as_ref(),
@@ -3717,7 +4484,7 @@ mod relay_endpoint_unification_tests {
         lan: &[&str],
         endpoints: &[&str],
     ) -> OverlayNode {
-        let now = bson::DateTime::now();
+        let now = meshharbor_id::now_ms_truncated();
         OverlayNode {
             supports_invite_deadlines: true,
             personal_access_owner_id: None,

@@ -61,10 +61,11 @@ pub fn enabled() -> bool {
 /// neither variable, a Wayland session has both.
 pub fn offered() -> bool {
     enabled()
-        && x11_session(
-            std::env::var_os("DISPLAY"),
-            std::env::var_os("WAYLAND_DISPLAY"),
-        )
+        && (crate::virtual_desktop::armed()
+            || x11_session(
+                std::env::var_os("DISPLAY"),
+                std::env::var_os("WAYLAND_DISPLAY"),
+            ))
 }
 
 fn x11_session(display: Option<std::ffi::OsString>, wayland: Option<std::ffi::OsString>) -> bool {
@@ -77,6 +78,9 @@ fn x11_session(display: Option<std::ffi::OsString>, wayland: Option<std::ffi::Os
 /// sources. Under GNOME the chip reports and the picker is not offered.
 /// Budgie names itself `Budgie:GNOME`, and is taken at its word.
 pub fn switchable() -> bool {
+    if crate::virtual_desktop::armed() {
+        return true;
+    }
     !keeps_its_own_layout(std::env::var_os("XDG_CURRENT_DESKTOP"))
 }
 
@@ -153,36 +157,96 @@ fn wait_for_wake(timeout: Duration) -> bool {
     std::mem::take(&mut *woken)
 }
 
+/// Waits indefinitely on the Condvar until [`wake`] is called (zero idle poll!).
+fn wait_for_wake_indefinitely() {
+    let (lock, cvar) = &WAKE;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*guard {
+        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    *guard = false;
+}
+
+/// Clear any cached layout snapshot so a reconnecting session or fresh VD
+/// generation never sees stale tokens from an ended X server.
+fn clear_snapshot() {
+    LAYOUT_WATCH.0.send_if_modified(|cur| {
+        if cur.is_none() {
+            return false;
+        }
+        *cur = None;
+        true
+    });
+}
+
+/// Invoked when a Linux virtual desktop generation tears down: drops any stale
+/// snapshot and wakes the reader so it immediately closes its X11 connection
+/// and parks indefinitely on the Condvar.
+pub fn reset_for_vd_teardown() {
+    clear_snapshot();
+    wake();
+}
+
+/// Invoked when a Linux virtual desktop generation finishes starting: wakes
+/// the reader immediately if any session is already watching.
+pub fn notify_vd_started() {
+    if watched() {
+        wake();
+    }
+}
+
 /// A session is watching: a receiver beyond the channel's own.
 fn watched() -> bool {
     LAYOUT_WATCH.0.receiver_count() > 1
 }
 
-/// The reader thread: while a session watches, read every [`POLL`] (or at
-/// once when woken) and publish what changed. Without a session it closes its
-/// connection and sleeps until one subscribes.
+/// The reader thread: while a session watches (and any armed VD is active),
+/// read every [`POLL`] (or at once when woken) and publish what changed.
+/// Without a session (or while VD is `Stopped`), it clears any stale snapshot,
+/// closes its connection, and blocks indefinitely on the Condvar (zero idle
+/// wakeups).
 fn reader() {
     let mut retry = Duration::from_secs(1);
     loop {
-        if !watched() {
-            wait_for_wake(Duration::from_secs(60));
+        if !watched() || (crate::virtual_desktop::armed() && !crate::virtual_desktop::active()) {
+            clear_snapshot();
+            retry = Duration::from_secs(1);
+            wait_for_wake_indefinitely();
             continue;
         }
+        let vd_gen = crate::virtual_desktop::current_generation();
         let Some(x) = Xkb::open() else {
-            wait_for_wake(retry);
-            retry = (retry * 2).min(RETRY_MAX);
+            clear_snapshot();
+            if !watched() || (crate::virtual_desktop::armed() && !crate::virtual_desktop::active())
+            {
+                wait_for_wake_indefinitely();
+            } else {
+                wait_for_wake(retry);
+                retry = (retry * 2).min(RETRY_MAX);
+            }
             continue;
         };
         retry = Duration::from_secs(1);
         while watched() {
+            if crate::virtual_desktop::armed()
+                && (!crate::virtual_desktop::active()
+                    || crate::virtual_desktop::current_generation() != vd_gen)
+            {
+                clear_snapshot();
+                break;
+            }
             match x.read() {
                 Ok(layouts) => publish(layouts.snapshot()),
                 Err(e) => {
                     tracing::info!(%e, "layout: the X11 layout read failed — reconnecting");
+                    clear_snapshot();
                     break;
                 }
             }
             wait_for_wake(POLL);
+        }
+        if !watched() {
+            clear_snapshot();
         }
     }
 }
@@ -262,9 +326,13 @@ struct Xkb {
 impl Xkb {
     /// `None` without an X server, or one without XKB.
     fn open() -> Option<Self> {
-        let (conn, screen) = x11rb::connect(None)
-            .map_err(|e| tracing::info!(%e, "layout: no X connection for the layout"))
-            .ok()?;
+        let (conn, screen) = if crate::virtual_desktop::armed() {
+            crate::virtual_desktop::connect_x11()?
+        } else {
+            x11rb::connect(None)
+                .map_err(|e| tracing::info!(%e, "layout: no X connection for the layout"))
+                .ok()?
+        };
         let root = conn.setup().roots.get(screen)?.root;
         // XKB answers nothing else before UseExtension.
         let used = conn
@@ -864,6 +932,23 @@ mod tests {
         eprintln!(
             "x11-real: the layouts {:?} read back, and the switch to de-DE and back took",
             s.installed
+        );
+    }
+
+    #[test]
+    fn reset_for_vd_teardown_clears_stale_snapshot() {
+        let snap = LayoutSnapshot {
+            active_hkl: "123456780".into(),
+            active_tag: "en-US".into(),
+            installed: vec![("123456780".into(), "en-US".into())],
+        };
+        publish(Some(snap.clone()));
+        assert_eq!(current(), Some(snap));
+        reset_for_vd_teardown();
+        assert_eq!(
+            current(),
+            None,
+            "teardown must clear stale layout snapshot"
         );
     }
 }

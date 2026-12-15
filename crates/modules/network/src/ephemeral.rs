@@ -32,7 +32,7 @@
 //! queries, zero deletes. Even enabled, the predicate (`ephemeral: true`)
 //! cannot match any pre-FR-51 row: they all deserialise permanent.
 
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::Agent;
 use meshharbor_services::dao::base::DaoResult;
 use std::time::Duration;
@@ -113,7 +113,7 @@ pub async fn run_ephemeral_reap(state: &NetworkState) -> usize {
         }
     }
 
-    let now_ms = bson::DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let mut reaped = 0usize;
     for row in rows {
         let Some(agent_id) = row.id else { continue };

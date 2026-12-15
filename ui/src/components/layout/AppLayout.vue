@@ -653,25 +653,56 @@ function onSearchShortcut(e: KeyboardEvent) {
   }
 }
 
-async function onWsReconnected() {
+let disposed = false
+let wsResyncPending = false
+
+function runWsResync() {
+  if (disposed) return
+  wsResyncPending = false
   orgBadges.fetchSummary()
   if (!tenantId.value) return
   if (showFleetNav.value) void agentStore.fetchAgents(tenantId.value).catch(() => {})
 }
 
+function onWsReconnected() {
+  if (disposed) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    wsResyncPending = true
+    return
+  }
+  runWsResync()
+}
+
+function onAppVisibilityChange() {
+  if (disposed) return
+  if (wsResyncPending && typeof document !== 'undefined' && !document.hidden) {
+    runWsResync()
+  }
+}
+
 onMounted(async () => {
+  // P1-26: Register lifecycle-owned listeners synchronously before any `await`
+  // and guard post-await initialization with `disposed` so rapid unmounts
+  // during `fetchTenants()` can never leak global listeners or stale callbacks.
+  window.addEventListener('keydown', onSearchShortcut)
+  window.addEventListener('ws:reconnected', onWsReconnected)
+  document.addEventListener('visibilitychange', onAppVisibilityChange)
   await tenantStore.fetchTenants()
+  if (disposed) return
   if (!embedChromeHidden.value) {
     notificationStore.fetchUnreadCount()
     orgBadges.fetchSummary()
   }
-  window.addEventListener('keydown', onSearchShortcut)
-  window.addEventListener('ws:reconnected', onWsReconnected)
 })
 
 onUnmounted(() => {
+  disposed = true
+  wsResyncPending = false
   window.removeEventListener('keydown', onSearchShortcut)
   window.removeEventListener('ws:reconnected', onWsReconnected)
+  document.removeEventListener('visibilitychange', onAppVisibilityChange)
+  document.removeEventListener('mousemove', onNavResizeMove)
+  document.removeEventListener('mouseup', stopNavResize)
 })
 </script>
 

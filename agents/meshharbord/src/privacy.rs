@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{PrivacyActivityKind, RpcCap};
 use meshharbor_remote_control::permissions::Permissions;
 use meshharbor_remote_control::signaling::ClientMsg;

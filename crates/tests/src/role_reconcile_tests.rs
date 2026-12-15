@@ -12,7 +12,7 @@
 //! mounted enrollment-keys card fetched a `MANAGE_TENANT` route, and the api
 //! client turned the 403 into a logout.
 
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde_json::Value;
 
 use crate::fixtures::test_app::TestApp;
@@ -125,30 +125,28 @@ async fn a_membership_gated_read_tells_a_non_member_apart_from_a_member() {
     assert_eq!(body["error"].as_str(), Some("not_a_member"));
 }
 
-/// Read one managed role's stored mask straight from the collection.
+/// Read one managed role's stored mask straight from the table.
 async fn stored_mask(app: &TestApp, tenant_id: &str, name: &str) -> u64 {
     let tid = ObjectId::parse_str(tenant_id).unwrap();
-    let doc = app
-        .db
-        .collection::<bson::Document>("roles")
-        .find_one(doc! { "tenant_id": tid, "name": name })
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("no `{name}` role"));
-    doc.get_i64("permissions")
-        .ok()
-        .or_else(|| doc.get_i32("permissions").ok().map(i64::from))
-        .unwrap() as u64
+    let perms: i64 = sqlx::query_scalar(
+        "SELECT permissions FROM roles WHERE tenant_id = $1 AND name = $2",
+    )
+    .bind(tid)
+    .bind(name)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .unwrap_or_else(|| panic!("no `{name}` role"));
+    perms as u64
 }
 
 async fn set_mask(app: &TestApp, tenant_id: &str, name: &str, mask: u64) {
     let tid = ObjectId::parse_str(tenant_id).unwrap();
-    app.db
-        .collection::<bson::Document>("roles")
-        .update_one(
-            doc! { "tenant_id": tid, "name": name },
-            doc! { "$set": { "permissions": mask as i64 } },
-        )
+    sqlx::query("UPDATE roles SET permissions = $1 WHERE tenant_id = $2 AND name = $3")
+        .bind(mask as i64)
+        .bind(tid)
+        .bind(name)
+        .execute(app.db.pool())
         .await
         .unwrap();
 }
@@ -246,28 +244,26 @@ async fn the_reconcile_leaves_a_role_it_does_not_define_alone() {
     let app = TestApp::spawn().await;
     let tenant = app.seed_tenant("fr81custom").await;
     let tid = ObjectId::parse_str(&tenant.tenant_id).unwrap();
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
 
-    app.db
-        .collection::<bson::Document>("roles")
-        .insert_one(doc! {
-            "tenant_id": tid,
-            "name": "Remote Operator",
-            "description": bson::Bson::Null,
-            "color": bson::Bson::Null,
-            "position": 5_i64,
-            "permissions": 0x3000000_i64,
-            "is_default": false,
-            // Managed, so the reconcile SEES it — and still must not guess a
-            // definition for a name the table does not own.
-            "is_managed": true,
-            "is_mentionable": false,
-            "is_hoisted": false,
-            "created_at": now,
-            "updated_at": now,
-        })
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO roles ( \
+            id, tenant_id, name, description, color, position, permissions, \
+            is_default, is_managed, is_mentionable, is_hoisted, created_at, updated_at \
+         ) VALUES ( \
+            $1, $2, $3, NULL, NULL, 5, $4, \
+            FALSE, TRUE, FALSE, FALSE, $5, $6 \
+         )",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind("Remote Operator")
+    .bind(0x3000000_i64)
+    .bind(now)
+    .bind(now)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let groups = app.state.tenants.reconcile_managed_roles().await.unwrap();
 
@@ -291,7 +287,7 @@ async fn the_grant_leaves_a_record_that_outlives_the_pod_that_made_it() {
     // only the current container and the emitting pod had been replaced, so
     // the sole record of a one-way grant across 63 organisations survived
     // purely because somebody was watching live. This is the durable half.
-    use meshharbor_db::models::role::{ManagedRole, RoleReconcileEvent, permissions};
+    use meshharbor_db::models::role::{ManagedRole, permissions};
 
     let app = TestApp::spawn().await;
     let tenant = app.seed_tenant("fr82audit").await;
@@ -299,47 +295,45 @@ async fn the_grant_leaves_a_record_that_outlives_the_pod_that_made_it() {
     const STALE_ADMIN: u64 = 0x7ffff7;
     set_mask(&app, &tenant.tenant_id, "admin", STALE_ADMIN).await;
 
-    let audit = app
-        .db
-        .collection::<bson::Document>(RoleReconcileEvent::COLLECTION);
+    let initial_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_reconcile_audit")
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
     assert_eq!(
-        audit.count_documents(doc! {}).await.unwrap(),
-        0,
+        initial_count, 0,
         "precondition: nothing has been reconciled yet"
     );
 
     app.state.tenants.reconcile_managed_roles().await.unwrap();
 
-    let row = audit
-        .find_one(doc! { "role": "admin", "stored": STALE_ADMIN as i64 })
-        .await
-        .unwrap()
-        .expect("the admin grant left no record");
+    let (rows_count, granted, gained, names): (i64, i64, i64, Vec<String>) = sqlx::query_as(
+        "SELECT rows, granted, gained, gained_names FROM role_reconcile_audit \
+         WHERE role = 'admin' AND stored = $1 LIMIT 1",
+    )
+    .bind(STALE_ADMIN as i64)
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .expect("the admin grant left no record");
 
     let admin_def = ManagedRole::by_name("admin").unwrap().permissions;
     assert_eq!(
-        row.get_i64("granted").unwrap() as u64,
+        granted as u64,
         STALE_ADMIN | admin_def,
         "the row must say what the mask became"
     );
     assert_eq!(
-        row.get_i64("gained").unwrap() as u64,
+        gained as u64,
         admin_def & !STALE_ADMIN,
         "the row must say what the grant actually added"
     );
     assert!(
-        row.get_i64("rows").unwrap() >= 1,
+        rows_count >= 1,
         "the row must say how many organisations it covered"
     );
 
     // The masks are the record; the names are the part a human reads years
     // later without re-deriving a bitfield.
-    let names: Vec<String> = row
-        .get_array("gained_names")
-        .unwrap()
-        .iter()
-        .filter_map(|b| b.as_str().map(str::to_string))
-        .collect();
     assert!(
         names.iter().any(|n| n == "MANAGE_AGENTS"),
         "gained_names should name the grant in words, got {names:?}"
@@ -355,20 +349,25 @@ async fn the_grant_leaves_a_record_that_outlives_the_pod_that_made_it() {
         "the reconcile granted a root shell to every org: {names:?}"
     );
     assert_eq!(
-        row.get_i64("gained").unwrap() as u64
-            & (permissions::EXEC_DEVICE | permissions::SSH_DEVICE),
+        gained as u64 & (permissions::EXEC_DEVICE | permissions::SSH_DEVICE),
         0
     );
 
-    let after_first = audit.count_documents(doc! {}).await.unwrap();
+    let after_first: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_reconcile_audit")
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
 
     // Every pod boot runs this. A run that changes nothing must file nothing,
-    // or the collection grows on every restart and buries the one row that
+    // or the table grows on every restart and buries the one row that
     // matters.
     app.state.tenants.reconcile_managed_roles().await.unwrap();
+    let after_second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_reconcile_audit")
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap();
     assert_eq!(
-        audit.count_documents(doc! {}).await.unwrap(),
-        after_first,
+        after_second, after_first,
         "an idempotent run still wrote an audit row"
     );
 }

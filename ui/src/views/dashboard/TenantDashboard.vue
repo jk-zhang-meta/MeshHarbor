@@ -31,7 +31,7 @@
     </v-row>
 
     <!-- Insights (stats PR-4): the basic org graph, visible to every member. -->
-    <template v-if="statsStore.overview?.enabled">
+    <template v-if="currentOverview?.enabled">
       <h2 class="text-h6 mt-4 mb-2">{{ t('mh.dash.insights') }}</h2>
       <v-row>
         <v-col cols="12" md="6">
@@ -40,14 +40,14 @@
               {{ t('mh.dash.machinesOnline') }}
               <v-spacer />
               <span class="text-h6">
-                {{ statsStore.overview?.machines?.online ?? 0 }}/{{
-                  statsStore.overview?.machines?.total ?? 0
+                {{ currentOverview?.machines?.online ?? 0 }}/{{
+                  currentOverview?.machines?.total ?? 0
                 }}
               </span>
             </v-card-title>
             <v-card-text>
               <time-series-chart
-                :points="statsStore.overview?.spark_machines ?? []"
+                :points="currentOverview?.spark_machines ?? []"
                 :series="[{ key: 'online', label: t('mh.dash.online') }]"
                 :height="140"
                 area
@@ -151,9 +151,19 @@ const statsStore = useStatsStore()
 const caps = useCapabilitiesStore()
 
 const tenantId = computed(() => route.params.tenantId as string)
+const currentOverview = computed(() =>
+  statsStore.overviewTenantId && statsStore.overviewTenantId !== tenantId.value
+    ? null
+    : statsStore.overview,
+)
+const currentMesh = computed(() =>
+  statsStore.meshTenantId && statsStore.meshTenantId !== tenantId.value
+    ? null
+    : statsStore.mesh,
+)
 const onlineDevices = computed(() => agentStore.agents.filter((a) => a.is_online).length)
 const devicesOnlineLabel = computed(() => {
-  const m = statsStore.overview?.machines
+  const m = currentOverview.value?.machines
   if (m) return `${m.online}/${m.total}`
   return String(onlineDevices.value)
 })
@@ -169,14 +179,17 @@ const canInvite = computed(() =>
   canManageInvites(tenantStore.myPermissions, tenantStore.isOwner),
 )
 
-usePolling(async () => {
-  if (!tenantId.value) return
-  await statsStore.fetchOverview(tenantId.value)
-  await statsStore.fetchMesh(tenantId.value)
-}, 60_000)
+const statsPolling = usePolling(async (signal) => {
+  const tid = tenantId.value
+  if (!tid) return
+  await Promise.all([
+    statsStore.fetchOverview(tid, { signal }),
+    statsStore.fetchMesh(tid, { signal }),
+  ])
+}, 60_000, { immediate: false })
 
 const meshNodes = computed<MeshNode[]>(() => {
-  const m = statsStore.mesh
+  const m = currentMesh.value
   if (!m?.nodes) return []
   const meshAgentById = new Map((m.agents ?? []).map((a) => [a.id, a]))
   const fleetAgentById = new Map(agentStore.agents.map((a) => [a.id, a]))
@@ -229,19 +242,29 @@ const meshNodes = computed<MeshNode[]>(() => {
     }
   })
 })
-const meshEdges = computed(() => statsStore.mesh?.edges ?? [])
-const centerName = computed(() => statsStore.mesh?.center?.name ?? 'meshharbor.itachi.fans')
-const centerCountryCode = computed(() => statsStore.mesh?.center?.country_code ?? null)
+const meshEdges = computed(() => currentMesh.value?.edges ?? [])
+const centerName = computed(() => currentMesh.value?.center?.name ?? 'meshharbor.itachi.fans')
+const centerCountryCode = computed(() => currentMesh.value?.center?.country_code ?? null)
 
 function onMeshSelect(nodeId: string) {
-  const agentHex = statsStore.mesh?.nodes?.find((n) => n.id === nodeId)?.agent_id_hex
+  const agentHex = currentMesh.value?.nodes?.find((n) => n.id === nodeId)?.agent_id_hex
   if (agentHex && showFleet.value) {
     router.push(`/tenant/${tenantId.value}/devices`)
   }
 }
-watch(tenantId, (tid) => {
-  if (tid) void statsStore.fetchOverview(tid)
-})
+watch(
+  tenantId,
+  (tid, prevTid) => {
+    if (!tid) return
+    if (prevTid && prevTid !== tid) {
+      // Cancel any in-flight poll tick for the previous tenant and reset cadence.
+      statsPolling.start()
+    }
+    void statsStore.fetchOverview(tid)
+    void statsStore.fetchMesh(tid)
+  },
+  { immediate: true },
+)
 
 onMounted(() => {
   if (tenantId.value) {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Router;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 // FR-69 P1b — the socket layer's primitives, moved from the api crate

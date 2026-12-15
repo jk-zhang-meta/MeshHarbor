@@ -379,7 +379,7 @@ pub(crate) fn session_keepable(window_open: bool, worker_keeps: bool, external: 
 }
 
 /// FR-130 P2b (A1) — the session a delegable server message is about.
-pub(crate) fn server_session_id(msg: &ServerMsg) -> Option<bson::oid::ObjectId> {
+pub(crate) fn server_session_id(msg: &ServerMsg) -> Option<meshharbor_id::ObjectId> {
     match msg {
         ServerMsg::SessionCreated { session_id, .. }
         | ServerMsg::SharedLeaseRenewal { session_id, .. }
@@ -1128,7 +1128,7 @@ impl DelegateHost {
     /// Must reach the worker BEFORE the `SdpOffer` that consumes them. It does,
     /// because both travel the same ordered channel and the daemon resolves
     /// them while handling `Request`, which the server always sends first.
-    pub fn has_shared_params(&self, sid: bson::oid::ObjectId) -> bool {
+    pub fn has_shared_params(&self, sid: meshharbor_id::ObjectId) -> bool {
         self.inner
             .shared_sessions
             .lock()
@@ -1526,7 +1526,7 @@ impl DelegateHost {
             .drain()
             .collect();
         for (session, link) in bound {
-            let Ok(session_id) = bson::oid::ObjectId::parse_str(&session) else {
+            let Ok(session_id) = meshharbor_id::ObjectId::parse_str(&session) else {
                 continue;
             };
             tracing::info!(
@@ -2389,8 +2389,8 @@ mod routing_tests {
     use super::*;
     use meshharbor_remote_control::models::EndReason;
 
-    fn oid() -> bson::oid::ObjectId {
-        bson::oid::ObjectId::new()
+    fn oid() -> meshharbor_id::ObjectId {
+        meshharbor_id::ObjectId::new()
     }
 
     /// The five that make a remote-desktop session, and nothing else.
@@ -2526,7 +2526,7 @@ mod role_tests {
             outbound: out_tx,
             orders: None,
         });
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         in_tx
             .send(WorkerInbound::Msg(Box::new(ServerMsg::Ice {
                 session_id: sid,
@@ -2579,7 +2579,7 @@ mod params_tests {
     #[test]
     fn the_negotiated_transport_survives_the_crossing() {
         let params = SessionParams {
-            session_id: bson::oid::ObjectId::new().to_hex(),
+            session_id: meshharbor_id::ObjectId::new().to_hex(),
             shared_lease: None,
             codec: "h264".into(),
             transport: Some("data-channel-h264".into()),
@@ -2626,7 +2626,7 @@ mod params_tests {
     #[test]
     fn an_absent_transport_is_distinguishable_from_a_present_one() {
         let mut p = SessionParams {
-            session_id: bson::oid::ObjectId::new().to_hex(),
+            session_id: meshharbor_id::ObjectId::new().to_hex(),
             shared_lease: None,
             codec: "h264".into(),
             transport: None,
@@ -2688,7 +2688,7 @@ mod params_tests {
     #[test]
     fn the_overlay_decision_and_its_blocks_cross_and_absent_reads_off() {
         let mut p = params(
-            &bson::oid::ObjectId::new().to_hex(),
+            &meshharbor_id::ObjectId::new().to_hex(),
             meshharbor_remote_control::permissions::Permissions::all(),
         );
         p.rc_overlay = Some(crate::rc_overlay::RcOverlay {
@@ -2716,7 +2716,7 @@ mod params_tests {
     #[test]
     fn the_record_context_crosses_and_an_older_frame_still_parses() {
         let mut p = params(
-            &bson::oid::ObjectId::new().to_hex(),
+            &meshharbor_id::ObjectId::new().to_hex(),
             meshharbor_remote_control::permissions::Permissions::all(),
         );
         let old_wire = serde_json::to_string(&DelegateFrame::SessionParams(Box::new(p.clone())))
@@ -2730,7 +2730,7 @@ mod params_tests {
             other => panic!("expected SessionParams, got {other:?}"),
         }
 
-        let controller = bson::oid::ObjectId::new().to_hex();
+        let controller = meshharbor_id::ObjectId::new().to_hex();
         p.record = Some(DelegatedRecord {
             controller_user_id: controller.clone(),
             prompt_window_ms: Some(30_000),
@@ -2750,7 +2750,7 @@ mod params_tests {
         }
     }
 
-    fn activity(session_id: bson::oid::ObjectId) -> ClientMsg {
+    fn activity(session_id: meshharbor_id::ObjectId) -> ClientMsg {
         ClientMsg::RecordingActivity {
             session_id,
             kind: meshharbor_remote_control::models::RecordingActivityKind::Started,
@@ -2774,7 +2774,7 @@ mod params_tests {
 
     fn hand_over(
         host: &DelegateHost,
-        id: bson::oid::ObjectId,
+        id: meshharbor_id::ObjectId,
         permissions: meshharbor_remote_control::permissions::Permissions,
     ) -> bool {
         host.send_params(DelegateFrame::SessionParams(Box::new(params(
@@ -2789,9 +2789,9 @@ mod params_tests {
         let host = DelegateHost::new();
         let _worker = attach_worker(&host);
         let (recorded, watched, never) = (
-            bson::oid::ObjectId::new(),
-            bson::oid::ObjectId::new(),
-            bson::oid::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
+            meshharbor_id::ObjectId::new(),
         );
         assert!(hand_over(
             &host,
@@ -2834,9 +2834,9 @@ mod params_tests {
         use meshharbor_remote_control::permissions::Permissions;
         let host = DelegateHost::new();
         let _worker = attach_worker(&host);
-        let first = bson::oid::ObjectId::new();
+        let first = meshharbor_id::ObjectId::new();
         for id in std::iter::once(first)
-            .chain((0..RECORD_SESSIONS_KEPT).map(|_| bson::oid::ObjectId::new()))
+            .chain((0..RECORD_SESSIONS_KEPT).map(|_| meshharbor_id::ObjectId::new()))
         {
             assert!(hand_over(&host, id, Permissions::RECORD));
         }
@@ -2871,7 +2871,7 @@ mod params_tests {
     fn a_session_no_worker_received_is_not_noted() {
         use meshharbor_remote_control::permissions::Permissions;
         let host = DelegateHost::new();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         assert!(
             !hand_over(&host, sid, Permissions::VIEW | Permissions::RECORD),
             "nobody attached: the params went nowhere"
@@ -2898,7 +2898,7 @@ mod params_tests {
         use meshharbor_remote_control::permissions::Permissions;
         let host = DelegateHost::new();
         let _worker = attach_worker(&host);
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         assert!(hand_over(&host, sid, Permissions::RECORD));
         assert!(host.records_session_of(&activity(sid)));
         host.revoke();
@@ -2920,7 +2920,7 @@ mod params_tests {
         let _worker = attach_worker(&host);
         let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel::<ClientMsg>(8);
         host.set_outbound(ws_tx);
-        let (recorded, other) = (bson::oid::ObjectId::new(), bson::oid::ObjectId::new());
+        let (recorded, other) = (meshharbor_id::ObjectId::new(), meshharbor_id::ObjectId::new());
         assert!(hand_over(
             &host,
             recorded,
@@ -2985,9 +2985,9 @@ mod shared_lease_delegation_tests {
     #[test]
     fn shared_lease_delegation_requires_worker_cap_and_exact_handed_scope() {
         let host = DelegateHost::new();
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let scope = SharedSessionLease {
-            grant_id: bson::oid::ObjectId::new(),
+            grant_id: meshharbor_id::ObjectId::new(),
             lease_epoch: "11111111-1111-4111-8111-111111111111".into(),
             account: None,
         };
@@ -3039,7 +3039,7 @@ mod shared_lease_delegation_tests {
             !delegable_outbound(&challenge(scope.grant_id)),
             "not globally whitelisted as device authority"
         );
-        host.relay_upstream(challenge(bson::oid::ObjectId::new()));
+        host.relay_upstream(challenge(meshharbor_id::ObjectId::new()));
         assert!(replies.try_recv().is_err());
         host.relay_upstream(challenge(scope.grant_id));
         assert!(matches!(
@@ -3065,9 +3065,9 @@ mod shared_lease_params_scope_regressions {
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let scope = SharedSessionLease {
-            grant_id: bson::oid::ObjectId::new(),
+            grant_id: meshharbor_id::ObjectId::new(),
             lease_epoch: "11111111-1111-4111-8111-111111111111".into(),
             account: None,
         };
@@ -3140,7 +3140,7 @@ mod p2b_delegation_tests {
 
     #[test]
     fn worker_lane_separates_orders_from_session_traffic() {
-        let id = bson::oid::ObjectId::new();
+        let id = meshharbor_id::ObjectId::new();
         assert!(matches!(
             worker_lane(DelegateFrame::Detached {
                 sessions: vec![id.to_hex()],
@@ -3220,7 +3220,7 @@ mod p2b_delegation_tests {
             DelegateFrame::WorkerCaps { ref features, .. } if features.is_empty()
         ));
 
-        let id = bson::oid::ObjectId::new();
+        let id = meshharbor_id::ObjectId::new();
         let mut p = SessionParams {
             session_id: id.to_hex(),
             shared_lease: None,
@@ -3271,7 +3271,7 @@ mod p2b_delegation_tests {
         let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(8);
         host.set_outbound(ws_tx);
 
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let (link_tx, mut link_rx) = tokio::sync::mpsc::channel(8);
         host.bind(sid.to_hex(), link_tx);
 

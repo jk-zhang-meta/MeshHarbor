@@ -1,6 +1,6 @@
 //! Real Trojan outbound (TLS + optional WebSocket + TCP/UDP framing).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -41,6 +41,9 @@ pub struct TrojanOutbound {
     udp: bool,
     binder: SharedSocketBinder,
     domestic_dns: Vec<String>,
+    /// Per-outbound cached TLS config (never shared globally so `skip_cert_verify`,
+    /// ALPN, and session resumption remain strictly isolated per outbound).
+    tls_cfg: OnceLock<Arc<rustls::ClientConfig>>,
 }
 
 impl TrojanOutbound {
@@ -88,7 +91,21 @@ impl TrojanOutbound {
             udp,
             binder,
             domestic_dns,
+            tls_cfg: OnceLock::new(),
         })
+    }
+
+    fn client_tls_config(&self) -> Result<Arc<rustls::ClientConfig>> {
+        if let Some(existing) = self.tls_cfg.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_rustls_client_config(
+            &self.alpn,
+            self.skip_cert_verify,
+            false,
+        )?);
+        let _ = self.tls_cfg.set(Arc::clone(&built));
+        Ok(built)
     }
 
     async fn dial_tls_transport(&self) -> Result<OutboundStream> {
@@ -101,8 +118,7 @@ impl TrojanOutbound {
             true,
         )
         .await?;
-        let tls_cfg = build_rustls_client_config(&self.alpn, self.skip_cert_verify, false)?;
-        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let connector = TlsConnector::from(self.client_tls_config()?);
         let sni = self.sni.as_deref().unwrap_or(&self.server);
         let tls_stream = connector
             .connect(server_name_from_host(sni)?, tcp)

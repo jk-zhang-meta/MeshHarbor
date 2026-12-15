@@ -737,6 +737,9 @@
     }
     if (epoch !== epochNow() || mySeq !== wlSeq) return;
     window.MeshHarbor.welcomePending = false;
+    if (typeof window.MeshHarbor.setLifecycleLease === 'function') {
+      window.MeshHarbor.setLifecycleLease('first_run_interactive', false);
+    }
     navigate('overview');
   }
 
@@ -773,7 +776,11 @@
   }
 
   document.addEventListener('meshharbor:view', (ev) => {
-    if (ev.detail === 'welcome') void enter();
+    const onWelcome = ev.detail === 'welcome';
+    if (window.MeshHarbor && typeof window.MeshHarbor.setLifecycleLease === 'function') {
+      window.MeshHarbor.setLifecycleLease('first_run_interactive', onWelcome);
+    }
+    if (onWelcome) void enter();
     if (ev.detail === 'settings') {
       void paintAutostart('st-autostart-toggle', 'st-autostart-note', 'st-autostart-label');
     }

@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, Query, State},
     response::Response,
 };
-use bson::oid::ObjectId;
+use meshharbor_id::{DateTimeExt, ObjectId};
 use serde::Serialize;
 
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
@@ -49,7 +49,7 @@ pub async fn list(
             logs: t.logs,
             file_name: t.file_name,
             error: t.error,
-            created_at: t.created_at.try_to_rfc3339_string().unwrap_or_default(),
+            created_at: t.created_at.to_rfc3339_utc(),
         })
         .collect();
 
@@ -84,7 +84,7 @@ pub async fn get(
         logs: task.logs,
         file_name: task.file_name,
         error: task.error,
-        created_at: task.created_at.try_to_rfc3339_string().unwrap_or_default(),
+        created_at: task.created_at.to_rfc3339_utc(),
     }))
 }
 

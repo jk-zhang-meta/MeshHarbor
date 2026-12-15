@@ -5,10 +5,15 @@
 //! signed grant. Runtime consumers must additionally verify the current live
 //! authenticated connection, revocation/generation and complete actual path.
 
-use bson::{DateTime, doc, oid::ObjectId};
-use futures::TryStreamExt;
+use chrono::{DateTime, Utc};
+use meshharbor_db::sqlx::{self, Row, postgres::PgRow};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{Agent, AgentStatus, TunnelClient};
-use mongodb::options::ReturnDocument;
+use meshharbor_services::dao::{
+    agent::AgentDao,
+    base::{DaoError, PgDaoHelpers},
+    tunnel_client::TunnelClientDao,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -156,12 +161,12 @@ impl AuthenticatedDevice {
 /// or a node's relay setting. Unknown is an explicit revocation/default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoleApproval {
-    #[serde(rename = "_id")]
+    #[serde(rename = "_id", alias = "id")]
     pub id: String,
     pub identity: DeviceIdentity,
     pub role: DeviceUseRole,
     pub approved_by: ObjectId,
-    pub approved_at: DateTime,
+    pub approved_at: DateTime<Utc>,
     pub revision: i64,
     pub reason: String,
     pub revoked: bool,
@@ -172,7 +177,7 @@ impl RoleApproval {
         &self,
         device: &AuthenticatedDevice,
         owner: Option<ObjectId>,
-        now: DateTime,
+        now: DateTime<Utc>,
     ) -> bool {
         self.id == device.key()
             && self.identity == device.identity
@@ -189,14 +194,14 @@ impl RoleApproval {
 /// from this record into authority-bearing BusinessReachability inputs exists.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionObservation {
-    #[serde(rename = "_id")]
+    #[serde(rename = "_id", alias = "id")]
     pub id: String,
     pub identity: DeviceIdentity,
     pub connection_id: String,
-    pub captured_at: DateTime,
-    pub recorded_at: DateTime,
-    pub expires_at: DateTime,
-    pub closed_at: Option<DateTime>,
+    pub captured_at: DateTime<Utc>,
+    pub recorded_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
     pub transport_peer_ip: Option<String>,
     pub client_ip: Option<String>,
     pub origin_source: String,
@@ -212,7 +217,7 @@ impl ConnectionObservation {
         &self,
         device: &AuthenticatedDevice,
         connection_id: &str,
-        now: DateTime,
+        now: DateTime<Utc>,
     ) -> bool {
         let client = self
             .client_ip
@@ -298,9 +303,113 @@ pub struct DeviceAuthorityView {
     pub observation_is_current: bool,
 }
 
-fn storage_error(_: mongodb::error::Error) -> ApiError {
+const ROLE_APPROVAL_COLS: &str =
+    "id, identity, role, approved_by, approved_at, revision, reason, revoked";
+
+const OBSERVATION_COLS: &str = "id, identity, connection_id, captured_at, recorded_at, expires_at, \
+    closed_at, transport_peer_ip, client_ip, origin_source, country_code, zone, dataset, \
+    role_at_capture, role_revision_at_capture";
+
+fn storage_error(_: sqlx::Error) -> ApiError {
     // Do not include private source addresses/documents in user-visible errors.
     ApiError::ServiceUnavailable("Business authority storage unavailable".into())
+}
+
+fn dao_storage_error(_: DaoError) -> ApiError {
+    ApiError::ServiceUnavailable("Business authority storage unavailable".into())
+}
+
+fn device_kind_str(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Agent => "agent",
+        DeviceKind::TunnelClient => "tunnel_client",
+    }
+}
+
+fn role_to_str(role: DeviceUseRole) -> &'static str {
+    match role {
+        DeviceUseRole::Unknown => "unknown",
+        DeviceUseRole::Client => "client",
+        DeviceUseRole::Server => "server",
+    }
+}
+
+fn str_to_role(raw: &str) -> Result<DeviceUseRole, ApiError> {
+    match raw {
+        "unknown" => Ok(DeviceUseRole::Unknown),
+        "client" => Ok(DeviceUseRole::Client),
+        "server" => Ok(DeviceUseRole::Server),
+        _ => Err(ApiError::ServiceUnavailable(
+            "Business authority storage unavailable".into(),
+        )),
+    }
+}
+
+fn zone_to_str(zone: BusinessZone) -> &'static str {
+    match zone {
+        BusinessZone::Mainland => "mainland",
+        BusinessZone::NonMainland => "non_mainland",
+    }
+}
+
+fn str_to_zone(raw: &str) -> Result<BusinessZone, ApiError> {
+    match raw {
+        "mainland" => Ok(BusinessZone::Mainland),
+        "non_mainland" => Ok(BusinessZone::NonMainland),
+        _ => Err(ApiError::ServiceUnavailable(
+            "Business authority storage unavailable".into(),
+        )),
+    }
+}
+
+fn row_to_role_approval(row: &PgRow) -> Result<RoleApproval, ApiError> {
+    let identity_val: serde_json::Value = row.try_get("identity").map_err(storage_error)?;
+    let identity: DeviceIdentity =
+        PgDaoHelpers::from_jsonb(identity_val).map_err(dao_storage_error)?;
+    let raw_role: String = row.try_get("role").map_err(storage_error)?;
+    let role = str_to_role(&raw_role)?;
+    Ok(RoleApproval {
+        id: row.try_get("id").map_err(storage_error)?,
+        identity,
+        role,
+        approved_by: row.try_get("approved_by").map_err(storage_error)?,
+        approved_at: row.try_get("approved_at").map_err(storage_error)?,
+        revision: row.try_get("revision").map_err(storage_error)?,
+        reason: row.try_get("reason").map_err(storage_error)?,
+        revoked: row.try_get("revoked").map_err(storage_error)?,
+    })
+}
+
+fn row_to_observation(row: &PgRow) -> Result<ConnectionObservation, ApiError> {
+    let identity_val: serde_json::Value = row.try_get("identity").map_err(storage_error)?;
+    let identity: DeviceIdentity =
+        PgDaoHelpers::from_jsonb(identity_val).map_err(dao_storage_error)?;
+    let raw_zone: Option<String> = row.try_get("zone").map_err(storage_error)?;
+    let zone = raw_zone.as_deref().map(str_to_zone).transpose()?;
+    let dataset_val: Option<serde_json::Value> = row.try_get("dataset").map_err(storage_error)?;
+    let dataset: Option<GeoIpDatasetIdentity> =
+        PgDaoHelpers::from_opt_jsonb(dataset_val).map_err(dao_storage_error)?;
+    let raw_role: String = row.try_get("role_at_capture").map_err(storage_error)?;
+    let role_at_capture = str_to_role(&raw_role)?;
+    Ok(ConnectionObservation {
+        id: row.try_get("id").map_err(storage_error)?,
+        identity,
+        connection_id: row.try_get("connection_id").map_err(storage_error)?,
+        captured_at: row.try_get("captured_at").map_err(storage_error)?,
+        recorded_at: row.try_get("recorded_at").map_err(storage_error)?,
+        expires_at: row.try_get("expires_at").map_err(storage_error)?,
+        closed_at: row.try_get("closed_at").map_err(storage_error)?,
+        transport_peer_ip: row.try_get("transport_peer_ip").map_err(storage_error)?,
+        client_ip: row.try_get("client_ip").map_err(storage_error)?,
+        origin_source: row.try_get("origin_source").map_err(storage_error)?,
+        country_code: row.try_get("country_code").map_err(storage_error)?,
+        zone,
+        dataset,
+        role_at_capture,
+        role_revision_at_capture: row
+            .try_get("role_revision_at_capture")
+            .map_err(storage_error)?,
+    })
 }
 
 fn current_owner(core: &Core) -> Result<Option<ObjectId>, ApiError> {
@@ -330,36 +439,31 @@ async fn verify_current_device(
     device: &AuthenticatedDevice,
     require_active: bool,
 ) -> Result<(), ApiError> {
-    let filter = doc! { "_id": device.identity.device_id, "tenant_id": device.identity.tenant_id, "deleted_at": bson::Bson::Null };
     let actual = match device.identity.kind {
-        DeviceKind::Agent => core
-            .db
-            .collection::<Agent>(Agent::COLLECTION)
-            .find_one(filter)
+        DeviceKind::Agent => match AgentDao::new(&core.db)
+            .find_live_in_tenant(device.identity.tenant_id, device.identity.device_id)
             .await
-            .map_err(storage_error)?
-            .map(|row| {
-                Ok::<_, ApiError>((
-                    AuthenticatedDevice::from_agent(&row)?,
-                    row.status,
-                    row.owner_user_id,
-                ))
-            })
-            .transpose()?,
-        DeviceKind::TunnelClient => core
-            .db
-            .collection::<TunnelClient>(TunnelClient::COLLECTION)
-            .find_one(filter)
+        {
+            Ok(row) => Some((
+                AuthenticatedDevice::from_agent(&row)?,
+                row.status,
+                row.owner_user_id,
+            )),
+            Err(DaoError::NotFound) => None,
+            Err(e) => return Err(dao_storage_error(e)),
+        },
+        DeviceKind::TunnelClient => match TunnelClientDao::new(&core.db)
+            .find_live_in_tenant(device.identity.tenant_id, device.identity.device_id)
             .await
-            .map_err(storage_error)?
-            .map(|row| {
-                Ok::<_, ApiError>((
-                    AuthenticatedDevice::from_tunnel_client(&row)?,
-                    row.status,
-                    row.owner_user_id,
-                ))
-            })
-            .transpose()?,
+        {
+            Ok(row) => Some((
+                AuthenticatedDevice::from_tunnel_client(&row)?,
+                row.status,
+                row.owner_user_id,
+            )),
+            Err(DaoError::NotFound) => None,
+            Err(e) => return Err(dao_storage_error(e)),
+        },
     };
     let Some((_, status, owner)) = actual.filter(|(row, _, _)| row.identity == device.identity)
     else {
@@ -380,7 +484,7 @@ fn effective_role(
     approval: Option<&RoleApproval>,
     device: &AuthenticatedDevice,
     owner: Option<ObjectId>,
-    now: DateTime,
+    now: DateTime<Utc>,
 ) -> DeviceUseRole {
     approval
         .filter(|a| a.current_for(device, owner, now))
@@ -417,7 +521,7 @@ fn dataset_current(geo: &GeoIpSecurityLookup, now_secs: u64) -> bool {
 /// its own claim, so it may withdraw a zone but never grant one.
 pub fn address_zone(core: &Core, ip: std::net::IpAddr) -> Option<BusinessZone> {
     let geo = core.geoip.security_lookup(ip);
-    let now_secs = DateTime::now().timestamp_millis().max(0) as u64 / 1000;
+    let now_secs = now_ms_truncated().timestamp_millis().max(0) as u64 / 1000;
     if !dataset_current(&geo, now_secs) {
         return None;
     }
@@ -429,13 +533,13 @@ pub fn address_zone(core: &Core, ip: std::net::IpAddr) -> Option<BusinessZone> {
 /// connection observation, without persisting an observation or mutating
 /// [`LiveZones`].
 pub fn origin_zone(core: &Core, origin: &ConnectionOrigin) -> Option<BusinessZone> {
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let captured = origin.captured_at();
     let expiry = captured
         .timestamp_millis()
         .checked_add(OBSERVATION_TTL_MILLIS)
         .filter(|_| captured <= now)
-        .map(DateTime::from_millis)
+        .map(from_millis)
         .unwrap_or(now);
     if !(captured <= now && now < expiry) {
         return None;
@@ -485,7 +589,7 @@ fn observation(
     geo: GeoIpSecurityLookup,
     approval: Option<&RoleApproval>,
     owner: Option<ObjectId>,
-    now: DateTime,
+    now: DateTime<Utc>,
 ) -> Result<ConnectionObservation, ApiError> {
     if !valid_connection_id(connection_id) {
         return Err(ApiError::BadRequest(
@@ -497,7 +601,7 @@ fn observation(
         .timestamp_millis()
         .checked_add(OBSERVATION_TTL_MILLIS)
         .filter(|_| captured <= now)
-        .map(DateTime::from_millis)
+        .map(from_millis)
         .unwrap_or(now);
     let source_current = captured <= now && now < expiry && origin.client_ip().is_some();
     // Metadata is a database-defined version, not a content signature. A future,
@@ -547,12 +651,17 @@ pub async fn record_connection_observation(
     connection_id: &str,
 ) -> Result<ConnectionObservation, ApiError> {
     verify_current_device(core, device, true).await?;
-    let approval = core
-        .db
-        .collection::<RoleApproval>(ROLE_APPROVALS_COLLECTION)
-        .find_one(doc! { "_id": device.key() })
+    let approval_sql = format!(
+        "SELECT {ROLE_APPROVAL_COLS} FROM {ROLE_APPROVALS_COLLECTION} WHERE id = $1"
+    );
+    let approval = sqlx::query(&approval_sql)
+        .bind(device.key())
+        .fetch_optional(core.db.pool())
         .await
-        .map_err(storage_error)?;
+        .map_err(storage_error)?
+        .as_ref()
+        .map(row_to_role_approval)
+        .transpose()?;
     let geo = origin
         .client_ip()
         .map(|ip| core.geoip.security_lookup(ip))
@@ -567,7 +676,7 @@ pub async fn record_connection_observation(
         geo,
         approval.as_ref(),
         current_owner(core)?,
-        DateTime::now(),
+        now_ms_truncated(),
     )?;
     // T12 — the server owner's pin replaces the control connection's GeoIP
     // zone. Insertion below still requires a current observation, and GEO-04
@@ -580,14 +689,52 @@ pub async fn record_connection_observation(
         }
         row.zone = Some(pinned);
     }
-    core.db
-        .collection::<ConnectionObservation>(OBSERVATIONS_COLLECTION)
-        .insert_one(&row)
+    let identity_json = serde_json::to_value(&row.identity)
+        .map_err(|_| ApiError::Internal("Device identity serialization failed".into()))?;
+    let dataset_json = row
+        .dataset
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| ApiError::Internal("GeoIP dataset serialization failed".into()))?;
+    let insert_sql = format!(
+        "INSERT INTO {OBSERVATIONS_COLLECTION} (\
+            id, tenant_id, device_id, device_kind, connection_id, identity, \
+            captured_at, recorded_at, expires_at, closed_at, \
+            transport_peer_ip, client_ip, origin_source, country_code, zone, \
+            dataset, role_at_capture, role_revision_at_capture\
+         ) VALUES (\
+            $1, $2, $3, $4, $5, $6, \
+            $7, $8, $9, $10, \
+            $11, $12, $13, $14, $15, \
+            $16, $17, $18\
+         )"
+    );
+    sqlx::query(&insert_sql)
+        .bind(&row.id)
+        .bind(row.identity.tenant_id)
+        .bind(row.identity.device_id)
+        .bind(device_kind_str(row.identity.kind))
+        .bind(&row.connection_id)
+        .bind(identity_json)
+        .bind(row.captured_at)
+        .bind(row.recorded_at)
+        .bind(row.expires_at)
+        .bind(row.closed_at)
+        .bind(row.transport_peer_ip.as_deref())
+        .bind(row.client_ip.as_deref())
+        .bind(&row.origin_source)
+        .bind(row.country_code.as_deref())
+        .bind(row.zone.map(zone_to_str))
+        .bind(dataset_json)
+        .bind(role_to_str(row.role_at_capture))
+        .bind(row.role_revision_at_capture)
+        .execute(core.db.pool())
         .await
         .map_err(storage_error)?;
     if let Some(zone) = row
         .zone
-        .filter(|_| row.is_current_for(device, connection_id, DateTime::now()))
+        .filter(|_| row.is_current_for(device, connection_id, now_ms_truncated()))
     {
         core.business_zones
             .insert(row.id.clone(), (device.identity.clone(), zone));
@@ -639,8 +786,8 @@ impl ObservationTask {
 }
 
 /// Close exactly this old/new connection identity; never upsert, overwrite a
-/// different session, or extend source expiry. Mongo's TTL index is registered
-/// by the network owner; validity does not rely on timely TTL deletion.
+/// different session, or extend source expiry. Retention sweeper deletes aged
+/// rows asynchronously; queries enforce `expires_at > NOW()` strictly.
 pub async fn close_connection_observation(
     core: &Core,
     device: &AuthenticatedDevice,
@@ -653,13 +800,25 @@ pub async fn close_connection_observation(
     }
     core.business_zones
         .remove(&observation_key(device, connection_id));
-    let identity = bson::to_bson(&device.identity)
+    let identity = serde_json::to_value(&device.identity)
         .map_err(|_| ApiError::Internal("Device identity serialization failed".into()))?;
-    let now = DateTime::now();
-    core.db.collection::<ConnectionObservation>(OBSERVATIONS_COLLECTION)
-        .update_one(doc! { "_id": observation_key(device, connection_id), "identity": identity, "connection_id": connection_id },
-            doc! { "$set": { "closed_at": now }, "$min": { "expires_at": now } })
-        .await.map_err(storage_error)?;
+    let now = now_ms_truncated();
+    let sql = format!(
+        "UPDATE {OBSERVATIONS_COLLECTION} \
+         SET closed_at = $4, \
+             expires_at = LEAST(expires_at, $4) \
+         WHERE id = $1 \
+           AND identity = $2::jsonb \
+           AND connection_id = $3"
+    );
+    sqlx::query(&sql)
+        .bind(observation_key(device, connection_id))
+        .bind(identity)
+        .bind(connection_id)
+        .bind(now)
+        .execute(core.db.pool())
+        .await
+        .map_err(storage_error)?;
     Ok(())
 }
 
@@ -684,17 +843,46 @@ pub async fn approve_device_role(
             "A bounded approval/revocation reason is required".into(),
         ));
     }
-    let identity = bson::to_bson(&device.identity)
+    let identity = serde_json::to_value(&device.identity)
         .map_err(|_| ApiError::Internal("Device identity serialization failed".into()))?;
-    let role_value = bson::to_bson(&role)
-        .map_err(|_| ApiError::Internal("Device role serialization failed".into()))?;
-    core.db.collection::<RoleApproval>(ROLE_APPROVALS_COLLECTION)
-        .find_one_and_update(doc! { "_id": device.key() }, doc! {
-            "$set": { "identity": identity, "role": role_value, "approved_by": auth.user_id,
-                "approved_at": DateTime::now(), "reason": reason, "revoked": role == DeviceUseRole::Unknown },
-            "$inc": { "revision": 1_i64 }
-        }).upsert(true).return_document(ReturnDocument::After).await.map_err(storage_error)?
-        .ok_or_else(|| ApiError::ServiceUnavailable("Role approval was not confirmed".into()))
+    let now = now_ms_truncated();
+    let sql = format!(
+        "INSERT INTO {ROLE_APPROVALS_COLLECTION} (\
+            id, tenant_id, device_id, device_kind, identity, role, \
+            approved_by, approved_at, revision, reason, revoked\
+         ) VALUES (\
+            $1, $2, $3, $4, $5, $6, \
+            $7, $8, 1, $9, $10\
+         ) \
+         ON CONFLICT (id) DO UPDATE SET \
+            tenant_id = EXCLUDED.tenant_id, \
+            device_id = EXCLUDED.device_id, \
+            device_kind = EXCLUDED.device_kind, \
+            identity = EXCLUDED.identity, \
+            role = EXCLUDED.role, \
+            approved_by = EXCLUDED.approved_by, \
+            approved_at = EXCLUDED.approved_at, \
+            revision = {ROLE_APPROVALS_COLLECTION}.revision + 1, \
+            reason = EXCLUDED.reason, \
+            revoked = EXCLUDED.revoked \
+         RETURNING {ROLE_APPROVAL_COLS}"
+    );
+    let row = sqlx::query(&sql)
+        .bind(device.key())
+        .bind(device.identity.tenant_id)
+        .bind(device.identity.device_id)
+        .bind(device_kind_str(device.identity.kind))
+        .bind(identity)
+        .bind(role_to_str(role))
+        .bind(auth.user_id)
+        .bind(now)
+        .bind(reason)
+        .bind(role == DeviceUseRole::Unknown)
+        .fetch_optional(core.db.pool())
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| ApiError::ServiceUnavailable("Role approval was not confirmed".into()))?;
+    row_to_role_approval(&row)
 }
 
 /// Agents of `tenant_id` whose central-owner Server role is current right now,
@@ -741,19 +929,13 @@ async fn admitted_owner_set(
     if owner_ids.is_empty() {
         return Ok(Some(std::collections::HashSet::new()));
     }
-    let users: Vec<meshharbor_db::models::User> =
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            core.db
-                .collection::<meshharbor_db::models::User>(meshharbor_db::models::User::COLLECTION)
-                .find(doc! { "_id": { "$in": owner_ids } })
-                .await
-                .map_err(storage_error)?
-                .try_collect()
-                .await
-                .map_err(storage_error)
-        })
-        .await
-        .map_err(|_| ApiError::ServiceUnavailable("Account admission lookup timed out".into()))??;
+    let users = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        core.users.find_by_ids(owner_ids),
+    )
+    .await
+    .map_err(|_| ApiError::ServiceUnavailable("Account admission lookup timed out".into()))?
+    .map_err(dao_storage_error)?;
     let mut admitted = std::collections::HashSet::with_capacity(users.len());
     for user in users {
         if let Some(uid) = user.id
@@ -773,44 +955,55 @@ pub async fn current_server_agents(
     let Some(owner) = current_owner(core)? else {
         return Ok(Vec::new());
     };
-    let approvals: Vec<RoleApproval> = core
-        .db
-        .collection::<RoleApproval>(ROLE_APPROVALS_COLLECTION)
-        .find(doc! {
-            "identity.kind": "agent", "identity.tenant_id": tenant_id,
-            "role": "server", "revoked": false, "approved_by": owner
-        })
-        .await
-        .map_err(storage_error)?
-        .try_collect()
+    let approvals_sql = format!(
+        "SELECT {ROLE_APPROVAL_COLS} \
+         FROM {ROLE_APPROVALS_COLLECTION} \
+         WHERE device_kind = 'agent' \
+           AND tenant_id = $1 \
+           AND role = 'server' \
+           AND revoked = FALSE \
+           AND approved_by = $2"
+    );
+    let approval_rows = sqlx::query(&approvals_sql)
+        .bind(tenant_id)
+        .bind(owner)
+        .fetch_all(core.db.pool())
         .await
         .map_err(storage_error)?;
+    let approvals: Vec<RoleApproval> = approval_rows
+        .iter()
+        .map(row_to_role_approval)
+        .collect::<Result<Vec<_>, _>>()?;
     if approvals.is_empty() {
         return Ok(Vec::new());
     }
-    let agent_ids: Vec<ObjectId> = approvals.iter().map(|a| a.identity.device_id).collect();
-    let agents: Vec<Agent> = core
-        .db
-        .collection::<Agent>(Agent::COLLECTION)
-        .find(doc! {
-            "_id": { "$in": &agent_ids },
-            "tenant_id": tenant_id,
-            "deleted_at": bson::Bson::Null,
-        })
-        .await
-        .map_err(storage_error)?
-        .try_collect()
-        .await
-        .map_err(storage_error)?;
-    let mut agent_map: std::collections::HashMap<ObjectId, Agent> = agents
-        .into_iter()
-        .filter_map(|a| Some((a.id?, a)))
-        .collect();
+    let agent_dao = AgentDao::new(&core.db);
+    let mut agent_map: std::collections::HashMap<ObjectId, Agent> = if approvals.len() == 1 {
+        let aid = approvals[0].identity.device_id;
+        match agent_dao.find_live_in_tenant(tenant_id, aid).await {
+            Ok(agent) => agent.id.map(|id| (id, agent)).into_iter().collect(),
+            Err(DaoError::NotFound) => std::collections::HashMap::new(),
+            Err(e) => return Err(dao_storage_error(e)),
+        }
+    } else {
+        let wanted: std::collections::HashSet<ObjectId> =
+            approvals.iter().map(|a| a.identity.device_id).collect();
+        let rows = agent_dao
+            .list_all_active_for_tenant(tenant_id)
+            .await
+            .map_err(dao_storage_error)?;
+        rows.into_iter()
+            .filter_map(|a| {
+                let id = a.id?;
+                wanted.contains(&id).then_some((id, a))
+            })
+            .collect()
+    };
     let mut owner_ids: Vec<ObjectId> = agent_map.values().map(|a| a.owner_user_id).collect();
     owner_ids.sort_unstable();
     owner_ids.dedup();
     let admitted = admitted_owner_set(core, &owner_ids).await?;
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let mut out = Vec::new();
     for approval in approvals {
         let Some(agent) = agent_map.remove(&approval.identity.device_id) else {
@@ -835,7 +1028,7 @@ pub async fn current_server_agents(
 /// Every device (`Agent` or `TunnelClient`) in `tenant_id` whose current
 /// effective role is approved (`Client` or `Server`), re-checked against its
 /// live registration (`machine_id`, `token_generation`, `deleted_at`, agent
-/// quarantine, and the device owner's admission) using batch `$in` queries.
+/// quarantine, and the device owner's admission) using batch `= ANY($1)` queries.
 pub async fn current_approved_roles(
     core: &Core,
     tenant_id: ObjectId,
@@ -844,20 +1037,24 @@ pub async fn current_approved_roles(
     let Some(owner) = current_owner(core)? else {
         return Ok(std::collections::HashMap::new());
     };
-    let approvals: Vec<RoleApproval> = core
-        .db
-        .collection::<RoleApproval>(ROLE_APPROVALS_COLLECTION)
-        .find(doc! {
-            "identity.tenant_id": tenant_id,
-            "role": { "$in": ["client", "server"] },
-            "revoked": false,
-            "approved_by": owner,
-        })
-        .await
-        .map_err(storage_error)?
-        .try_collect()
+    let approvals_sql = format!(
+        "SELECT {ROLE_APPROVAL_COLS} \
+         FROM {ROLE_APPROVALS_COLLECTION} \
+         WHERE tenant_id = $1 \
+           AND role IN ('client', 'server') \
+           AND revoked = FALSE \
+           AND approved_by = $2"
+    );
+    let approval_rows = sqlx::query(&approvals_sql)
+        .bind(tenant_id)
+        .bind(owner)
+        .fetch_all(core.db.pool())
         .await
         .map_err(storage_error)?;
+    let approvals: Vec<RoleApproval> = approval_rows
+        .iter()
+        .map(row_to_role_approval)
+        .collect::<Result<Vec<_>, _>>()?;
     if approvals.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -869,41 +1066,80 @@ pub async fn current_approved_roles(
             DeviceKind::TunnelClient => client_ids.push(a.identity.device_id),
         }
     }
-    let agents: std::collections::HashMap<ObjectId, Agent> = if agent_ids.is_empty() {
+
+    struct LiveDeviceCheck {
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        machine_id: String,
+        quarantined: bool,
+        token_gen: u32,
+    }
+
+    let agents: std::collections::HashMap<ObjectId, LiveDeviceCheck> = if agent_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
-        let rows: Vec<Agent> = core
-            .db
-            .collection::<Agent>(Agent::COLLECTION)
-            .find(doc! {
-                "_id": { "$in": &agent_ids },
-                "tenant_id": tenant_id,
-                "deleted_at": bson::Bson::Null,
-            })
-            .await
-            .map_err(storage_error)?
-            .try_collect()
-            .await
-            .map_err(storage_error)?;
-        rows.into_iter().filter_map(|a| Some((a.id?, a))).collect()
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, owner_user_id, machine_id, status, token_gen \
+             FROM agents \
+             WHERE id = ANY($1::text[]) \
+               AND tenant_id = $2 \
+               AND deleted_at IS NULL",
+        )
+        .bind(&agent_ids)
+        .bind(tenant_id)
+        .fetch_all(core.db.pool())
+        .await
+        .map_err(storage_error)?;
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(storage_error)?;
+            let status: String = row.try_get("status").map_err(storage_error)?;
+            let token_gen_i64: i64 = row.try_get("token_gen").map_err(storage_error)?;
+            map.insert(
+                id,
+                LiveDeviceCheck {
+                    tenant_id: row.try_get("tenant_id").map_err(storage_error)?,
+                    owner_user_id: row.try_get("owner_user_id").map_err(storage_error)?,
+                    machine_id: row.try_get("machine_id").map_err(storage_error)?,
+                    quarantined: status == "quarantined",
+                    token_gen: u32::try_from(token_gen_i64).unwrap_or(u32::MAX),
+                },
+            );
+        }
+        map
     };
-    let clients: std::collections::HashMap<ObjectId, TunnelClient> = if client_ids.is_empty() {
+    let clients: std::collections::HashMap<ObjectId, LiveDeviceCheck> = if client_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
-        let rows: Vec<TunnelClient> = core
-            .db
-            .collection::<TunnelClient>(TunnelClient::COLLECTION)
-            .find(doc! {
-                "_id": { "$in": &client_ids },
-                "tenant_id": tenant_id,
-                "deleted_at": bson::Bson::Null,
-            })
-            .await
-            .map_err(storage_error)?
-            .try_collect()
-            .await
-            .map_err(storage_error)?;
-        rows.into_iter().filter_map(|c| Some((c.id?, c))).collect()
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, owner_user_id, machine_id, status, token_gen \
+             FROM tunnel_clients \
+             WHERE id = ANY($1::text[]) \
+               AND tenant_id = $2 \
+               AND deleted_at IS NULL",
+        )
+        .bind(&client_ids)
+        .bind(tenant_id)
+        .fetch_all(core.db.pool())
+        .await
+        .map_err(storage_error)?;
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: ObjectId = row.try_get("id").map_err(storage_error)?;
+            let status: String = row.try_get("status").map_err(storage_error)?;
+            let token_gen_i64: i64 = row.try_get("token_gen").map_err(storage_error)?;
+            map.insert(
+                id,
+                LiveDeviceCheck {
+                    tenant_id: row.try_get("tenant_id").map_err(storage_error)?,
+                    owner_user_id: row.try_get("owner_user_id").map_err(storage_error)?,
+                    machine_id: row.try_get("machine_id").map_err(storage_error)?,
+                    quarantined: status == "quarantined",
+                    token_gen: u32::try_from(token_gen_i64).unwrap_or(u32::MAX),
+                },
+            );
+        }
+        map
     };
     let mut owner_ids: Vec<ObjectId> = agents
         .values()
@@ -913,7 +1149,7 @@ pub async fn current_approved_roles(
     owner_ids.sort_unstable();
     owner_ids.dedup();
     let admitted = admitted_owner_set(core, &owner_ids).await?;
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let mut out = std::collections::HashMap::with_capacity(approvals.len());
     for approval in approvals {
         let device_id = approval.identity.device_id;
@@ -922,10 +1158,16 @@ pub async fn current_approved_roles(
                 let Some(agent) = agents.get(&device_id) else {
                     continue;
                 };
-                if matches!(agent.status, AgentStatus::Quarantined) {
+                if agent.quarantined {
                     continue;
                 }
-                let Ok(device) = AuthenticatedDevice::from_agent(agent) else {
+                let Ok(device) = AuthenticatedDevice::from_live_parts(
+                    DeviceKind::Agent,
+                    agent.tenant_id,
+                    device_id,
+                    &agent.machine_id,
+                    agent.token_gen,
+                ) else {
                     continue;
                 };
                 (device, agent.owner_user_id)
@@ -934,10 +1176,16 @@ pub async fn current_approved_roles(
                 let Some(client) = clients.get(&device_id) else {
                     continue;
                 };
-                if matches!(client.status, AgentStatus::Quarantined) {
+                if client.quarantined {
                     continue;
                 }
-                let Ok(device) = AuthenticatedDevice::from_tunnel_client(client) else {
+                let Ok(device) = AuthenticatedDevice::from_live_parts(
+                    DeviceKind::TunnelClient,
+                    client.tenant_id,
+                    device_id,
+                    &client.machine_id,
+                    client.token_gen,
+                ) else {
                     continue;
                 };
                 (device, client.owner_user_id)
@@ -977,20 +1225,19 @@ pub async fn trial_device_role_evidence(
         Ok(None) => return E::ApprovalDisabled,
         Err(_) => return E::Unknown,
     };
-    let key = format!(
-        "{}:{tenant_id}:{device_id}",
-        match kind {
-            DeviceKind::Agent => "agent",
-            DeviceKind::TunnelClient => "tunnel_client",
-        }
+    let key = format!("{}:{tenant_id}:{device_id}", device_kind_str(kind));
+    let approval_sql = format!(
+        "SELECT {ROLE_APPROVAL_COLS} FROM {ROLE_APPROVALS_COLLECTION} WHERE id = $1"
     );
-    let approval = match core
-        .db
-        .collection::<RoleApproval>(ROLE_APPROVALS_COLLECTION)
-        .find_one(doc! { "_id": key })
+    let approval = match sqlx::query(&approval_sql)
+        .bind(&key)
+        .fetch_optional(core.db.pool())
         .await
     {
-        Ok(Some(approval)) => approval,
+        Ok(Some(row)) => match row_to_role_approval(&row) {
+            Ok(a) => a,
+            Err(_) => return E::Unknown,
+        },
         Ok(None) => return E::MissingApproval,
         Err(_) => return E::Unknown,
     };
@@ -1006,18 +1253,12 @@ pub async fn trial_device_role_evidence(
     }
     let (device, owner_user_id) = match kind {
         DeviceKind::Agent => {
-            let agent = match core
-                .db
-                .collection::<Agent>(Agent::COLLECTION)
-                .find_one(doc! {
-                    "_id": device_id,
-                    "tenant_id": tenant_id,
-                    "deleted_at": bson::Bson::Null,
-                })
+            let agent = match AgentDao::new(&core.db)
+                .find_live_in_tenant(tenant_id, device_id)
                 .await
             {
-                Ok(Some(agent)) => agent,
-                Ok(None) => return E::ObservedInactive,
+                Ok(agent) => agent,
+                Err(DaoError::NotFound) => return E::ObservedInactive,
                 Err(_) => return E::Unknown,
             };
             if matches!(agent.status, AgentStatus::Quarantined) {
@@ -1029,18 +1270,12 @@ pub async fn trial_device_role_evidence(
             (device, agent.owner_user_id)
         }
         DeviceKind::TunnelClient => {
-            let client = match core
-                .db
-                .collection::<TunnelClient>(TunnelClient::COLLECTION)
-                .find_one(doc! {
-                    "_id": device_id,
-                    "tenant_id": tenant_id,
-                    "deleted_at": bson::Bson::Null,
-                })
+            let client = match TunnelClientDao::new(&core.db)
+                .find_live_in_tenant(tenant_id, device_id)
                 .await
             {
-                Ok(Some(client)) => client,
-                Ok(None) => return E::ObservedInactive,
+                Ok(client) => client,
+                Err(DaoError::NotFound) => return E::ObservedInactive,
                 Err(_) => return E::Unknown,
             };
             if matches!(client.status, AgentStatus::Quarantined) {
@@ -1052,7 +1287,7 @@ pub async fn trial_device_role_evidence(
             (device, client.owner_user_id)
         }
     };
-    let role = effective_role(Some(&approval), &device, Some(owner), DateTime::now());
+    let role = effective_role(Some(&approval), &device, Some(owner), now_ms_truncated());
     if role != approval.role || role == DeviceUseRole::Unknown {
         return E::ObservedInactive;
     }
@@ -1099,13 +1334,18 @@ pub async fn trial_server_evidence(
         Err(_) => return E::Unknown,
     };
     let key = format!("agent:{tenant_id}:{agent_id}");
-    let approval = match core
-        .db
-        .collection::<RoleApproval>(ROLE_APPROVALS_COLLECTION)
-        .find_one(doc! { "_id": key })
+    let approval_sql = format!(
+        "SELECT {ROLE_APPROVAL_COLS} FROM {ROLE_APPROVALS_COLLECTION} WHERE id = $1"
+    );
+    let approval = match sqlx::query(&approval_sql)
+        .bind(&key)
+        .fetch_optional(core.db.pool())
         .await
     {
-        Ok(Some(approval)) => approval,
+        Ok(Some(row)) => match row_to_role_approval(&row) {
+            Ok(a) => a,
+            Err(_) => return E::Unknown,
+        },
         Ok(None) => return E::MissingApproval,
         Err(_) => return E::Unknown,
     };
@@ -1125,21 +1365,19 @@ pub async fn trial_server_evidence(
     if approval.role == DeviceUseRole::Client {
         return E::ObservedClient;
     }
-    let agent = match core
-        .db
-        .collection::<Agent>(Agent::COLLECTION)
-        .find_one(doc! { "_id": agent_id, "tenant_id": tenant_id, "deleted_at": bson::Bson::Null })
+    let agent = match AgentDao::new(&core.db)
+        .find_live_in_tenant(tenant_id, agent_id)
         .await
     {
-        Ok(Some(agent)) => agent,
-        Ok(None) => return E::ObservedInactive,
+        Ok(agent) => agent,
+        Err(DaoError::NotFound) => return E::ObservedInactive,
         Err(_) => return E::Unknown,
     };
     let device = match AuthenticatedDevice::from_agent(&agent) {
         Ok(device) => device,
         Err(_) => return E::ObservedInactive,
     };
-    if effective_role(Some(&approval), &device, Some(owner), DateTime::now())
+    if effective_role(Some(&approval), &device, Some(owner), now_ms_truncated())
         != DeviceUseRole::Server
         || matches!(agent.status, AgentStatus::Quarantined)
     {
@@ -1163,29 +1401,66 @@ pub async fn get_device_authority(
     device: &AuthenticatedDevice,
 ) -> Result<DeviceAuthorityView, ApiError> {
     verify_current_device(core, device, false).await?;
-    let role_approval = core
-        .db
-        .collection::<RoleApproval>(ROLE_APPROVALS_COLLECTION)
-        .find_one(doc! { "_id": device.key() })
-        .await
-        .map_err(storage_error)?;
-    let identity = bson::to_bson(&device.identity)
-        .map_err(|_| ApiError::Internal("Device identity serialization failed".into()))?;
-    let observations = core
-        .db
-        .collection::<ConnectionObservation>(OBSERVATIONS_COLLECTION);
-    let last_observation = observations
-        .find_one(doc! { "identity": identity.clone() })
-        .sort(doc! { "captured_at": -1 })
-        .await
-        .map_err(storage_error)?;
-    // A newer closed row must not hide an older connection that is still open.
-    let now = DateTime::now();
-    let current_observation = observations
-        .find_one(doc! { "identity": identity, "closed_at": bson::Bson::Null })
-        .sort(doc! { "captured_at": -1 })
+    let approval_sql = format!(
+        "SELECT {ROLE_APPROVAL_COLS} FROM {ROLE_APPROVALS_COLLECTION} WHERE id = $1"
+    );
+    let role_approval = sqlx::query(&approval_sql)
+        .bind(device.key())
+        .fetch_optional(core.db.pool())
         .await
         .map_err(storage_error)?
+        .as_ref()
+        .map(row_to_role_approval)
+        .transpose()?;
+    let identity = serde_json::to_value(&device.identity)
+        .map_err(|_| ApiError::Internal("Device identity serialization failed".into()))?;
+    let last_sql = format!(
+        "SELECT {OBSERVATION_COLS} \
+         FROM {OBSERVATIONS_COLLECTION} \
+         WHERE tenant_id = $1 \
+           AND device_id = $2 \
+           AND device_kind = $3 \
+           AND identity = $4::jsonb \
+           AND expires_at > NOW() \
+         ORDER BY captured_at DESC \
+         LIMIT 1"
+    );
+    let last_observation = sqlx::query(&last_sql)
+        .bind(device.identity.tenant_id)
+        .bind(device.identity.device_id)
+        .bind(device_kind_str(device.identity.kind))
+        .bind(&identity)
+        .fetch_optional(core.db.pool())
+        .await
+        .map_err(storage_error)?
+        .as_ref()
+        .map(row_to_observation)
+        .transpose()?;
+    // A newer closed row must not hide an older connection that is still open.
+    let now = now_ms_truncated();
+    let current_sql = format!(
+        "SELECT {OBSERVATION_COLS} \
+         FROM {OBSERVATIONS_COLLECTION} \
+         WHERE tenant_id = $1 \
+           AND device_id = $2 \
+           AND device_kind = $3 \
+           AND identity = $4::jsonb \
+           AND closed_at IS NULL \
+           AND expires_at > NOW() \
+         ORDER BY captured_at DESC \
+         LIMIT 1"
+    );
+    let current_observation = sqlx::query(&current_sql)
+        .bind(device.identity.tenant_id)
+        .bind(device.identity.device_id)
+        .bind(device_kind_str(device.identity.kind))
+        .bind(&identity)
+        .fetch_optional(core.db.pool())
+        .await
+        .map_err(storage_error)?
+        .as_ref()
+        .map(row_to_observation)
+        .transpose()?
         .filter(|o| o.is_current_for(device, &o.connection_id, now));
     Ok(DeviceAuthorityView {
         identity: device.identity.clone(),
@@ -1250,7 +1525,7 @@ mod tests {
             country_code: code.map(str::to_string),
             dataset: Some(GeoIpDatasetIdentity {
                 database_type: "fixture-country".into(),
-                build_epoch: (DateTime::now().timestamp_millis() / 1000 - 86_400) as u64,
+                build_epoch: (now_ms_truncated().timestamp_millis() / 1000 - 86_400) as u64,
                 ip_version: 4,
             }),
         }
@@ -1259,7 +1534,7 @@ mod tests {
         device: &AuthenticatedDevice,
         owner: ObjectId,
         role: DeviceUseRole,
-        now: DateTime,
+        now: DateTime<Utc>,
     ) -> RoleApproval {
         RoleApproval {
             id: device.key(),
@@ -1352,7 +1627,7 @@ mod tests {
     fn role_approval_binds_owner_machine_generation_and_current_time() {
         let d = device(DeviceKind::Agent);
         let owner = ObjectId::new();
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         let a = approval(&d, owner, DeviceUseRole::Server, now);
         assert_eq!(
             effective_role(Some(&a), &d, Some(owner), now),
@@ -1385,7 +1660,7 @@ mod tests {
             DeviceUseRole::Unknown
         );
         let mut future = a.clone();
-        future.approved_at = DateTime::from_millis(now.timestamp_millis() + 1);
+        future.approved_at = from_millis(now.timestamp_millis() + 1);
         assert_eq!(
             effective_role(Some(&future), &d, Some(owner), now),
             DeviceUseRole::Unknown
@@ -1403,7 +1678,7 @@ mod tests {
         assert!(row.is_current_for(&d, "connection-a", now));
         assert!(!row.is_current_for(&d, "connection-b", now));
         assert_eq!(row.zone, Some(BusinessZone::Mainland));
-        let later = DateTime::from_millis(now.timestamp_millis() + OBSERVATION_TTL_MILLIS + 1);
+        let later = from_millis(now.timestamp_millis() + OBSERVATION_TTL_MILLIS + 1);
         let expired =
             observation(&d, &o, "connection-a", geo(Some("CN")), None, None, later).unwrap();
         assert_eq!(expired.client_ip, None);
@@ -1471,7 +1746,8 @@ mod tests {
         assert_ne!(first, d.key());
         let o = origin();
         let row = observation(&d, &o, "c", geo(Some("US")), None, None, o.captured_at()).unwrap();
-        let doc = bson::to_document(&row).unwrap();
+        let doc = serde_json::to_value(&row).unwrap();
+        let map = doc.as_object().unwrap();
         for forbidden in [
             "token",
             "credential",
@@ -1480,9 +1756,9 @@ mod tests {
             "agent_token",
             "password",
         ] {
-            assert!(!doc.contains_key(forbidden));
+            assert!(!map.contains_key(forbidden));
         }
-        let restored: ConnectionObservation = bson::from_document(doc).unwrap();
+        let restored: ConnectionObservation = serde_json::from_value(doc).unwrap();
         assert_eq!(restored.identity, d.identity);
         assert_eq!(restored.zone, Some(BusinessZone::NonMainland));
     }
@@ -1504,7 +1780,7 @@ mod tests {
         invalid.origin_source = "unknown".into();
         assert!(!invalid.is_current_for(&d, "c", now));
         invalid = row.clone();
-        invalid.recorded_at = DateTime::from_millis(now.timestamp_millis() + 1);
+        invalid.recorded_at = from_millis(now.timestamp_millis() + 1);
         assert!(!invalid.is_current_for(&d, "c", now));
         invalid = row.clone();
         invalid.closed_at = Some(now);

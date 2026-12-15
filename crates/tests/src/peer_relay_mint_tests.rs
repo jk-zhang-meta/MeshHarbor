@@ -17,7 +17,7 @@
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -857,15 +857,16 @@ async fn every_refusal_is_audited_with_its_reason() {
         )
         .await;
         assert_eq!(s, 400, "the route refuses a metadata-service endpoint");
-        rig.app
-            .db
-            .collection::<bson::Document>("agents")
-            .update_one(
-                doc! { "_id": ObjectId::parse_str(&rig.r_agent).unwrap() },
-                doc! { "$set": { "peer_relay_policy.static_endpoints": ["10.0.0.5:3478"] } },
-            )
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE agents \
+             SET peer_relay_policy = jsonb_set(peer_relay_policy, '{static_endpoints}', $1::jsonb, true) \
+             WHERE id = $2",
+        )
+        .bind(json!(["10.0.0.5:3478"]))
+        .bind(ObjectId::parse_str(&rig.r_agent).unwrap())
+        .execute(rig.app.db.pool())
+        .await
+        .unwrap();
         rig.request().await;
         let row = wait_mint_row(&rig.app, &rig.seeded).await;
         assert_eq!(row["denied"], json!("non_routable_endpoint"), "{row}");
@@ -897,22 +898,25 @@ async fn every_refusal_is_audited_with_its_reason() {
         let mut rig = Rig::up("mint-unread", true, Some(true)).await;
         rig.arm().await;
         let tid = ObjectId::parse_str(&rig.seeded.tenant_id).unwrap();
-        rig.app
-            .db
-            .collection::<bson::Document>("overlay_policies")
-            .insert_one(doc! {
-                "tenant_id": tid,
-                "name": "broken",
-                "enabled": true,
-                "sources": "not-an-array",
-                "via": [],
-                "destinations": [],
-                "created_at": bson::DateTime::now(),
-                "updated_at": bson::DateTime::now(),
-                "deleted_at": null,
-            })
-            .await
-            .unwrap();
+        let now = now_ms_truncated();
+        sqlx::query(
+            "INSERT INTO overlay_policies (id, tenant_id, name, payload, created_at, updated_at, deleted_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, NULL)",
+        )
+        .bind(ObjectId::new())
+        .bind(tid)
+        .bind("broken")
+        .bind(json!({
+            "enabled": true,
+            "sources": "not-an-array",
+            "via": [],
+            "destinations": [],
+        }))
+        .bind(now)
+        .bind(now)
+        .execute(rig.app.db.pool())
+        .await
+        .unwrap();
         rig.request().await;
         let row = wait_mint_row(&rig.app, &rig.seeded).await;
         assert_eq!(row["denied"], json!("policy_unreadable"), "{row}");
@@ -1342,7 +1346,6 @@ async fn live_listener_withdrawal_revokes_and_removes_discovery_without_reconnec
             .state
             .fleet()
             .agents
-            .base
             .find_by_id(agent)
             .await
             .unwrap()
@@ -2123,7 +2126,6 @@ async fn backbone_discovery_trial_dual_grants_return_and_edge_withdrawal_are_one
     let network = state.overlay_networks.get_or_create(tid).await.unwrap();
     let peer_row = state
         .overlay_nodes
-        .base
         .find_by_id(ObjectId::parse_str(&rig.b_node).unwrap())
         .await
         .unwrap();
@@ -2531,8 +2533,8 @@ async fn backbone_real_manager_fault_actual_echo_hysteresis_and_server_return_2p
             ws.send(Message::Text(json!({"t":"rc:overlay.join","wg_public_key":key,"mtu":1280,"endpoints":["203.0.113.10:41641"],"supports_org_relay":true,"supports_path_trial_v1":true,"supports_path_backbone_v1":true,"org_primary":true}).to_string().into())).await.unwrap();recv_t(ws,"rc:overlay.netmap",Duration::from_secs(5)).await.unwrap();
         }
         let a_id=ObjectId::parse_str(&rig.a_node).unwrap();let b_id=ObjectId::parse_str(&rig.b_node).unwrap();
-        let a_ip:Ipv4Addr=rig.app.state.network().overlay_nodes.base.find_by_id(a_id).await.unwrap().overlay_ip.parse().unwrap();
-        let b_ip:Ipv4Addr=rig.app.state.network().overlay_nodes.base.find_by_id(b_id).await.unwrap().overlay_ip.parse().unwrap();
+        let a_ip:Ipv4Addr=rig.app.state.network().overlay_nodes.find_by_id(a_id).await.unwrap().overlay_ip.parse().unwrap();
+        let b_ip:Ipv4Addr=rig.app.state.network().overlay_nodes.find_by_id(b_id).await.unwrap().overlay_ip.parse().unwrap();
         let sa=Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());let sb=Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let direct=CompositeDirectLink::new(sa.local_addr().unwrap(),sb.local_addr().unwrap()).await;
         let peer=|id:ObjectId,ip:Ipv4Addr,key:String|serde_json::from_value::<NetmapPeer>(json!({"node_id":id.to_hex(),"overlay_ip":ip.to_string(),"wg_public_key":key,"reachable":true,"supports_org_relay":true,"supports_overlay_echo":true})).unwrap();
@@ -2767,8 +2769,8 @@ async fn run_alternate_wg_composite(five_registered_relays: bool) {
         }
         let a_id=ObjectId::parse_str(&rig.a_node).unwrap();let b_id=ObjectId::parse_str(&rig.b_node).unwrap();
         let state=rig.app.state.network();
-        let a_ip:Ipv4Addr=state.overlay_nodes.base.find_by_id(a_id).await.unwrap().overlay_ip.parse().unwrap();
-        let b_ip:Ipv4Addr=state.overlay_nodes.base.find_by_id(b_id).await.unwrap().overlay_ip.parse().unwrap();
+        let a_ip:Ipv4Addr=state.overlay_nodes.find_by_id(a_id).await.unwrap().overlay_ip.parse().unwrap();
+        let b_ip:Ipv4Addr=state.overlay_nodes.find_by_id(b_id).await.unwrap().overlay_ip.parse().unwrap();
         let sa=Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let sb=Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let direct=CompositeDirectLink::new(sa.local_addr().unwrap(),sb.local_addr().unwrap()).await;
@@ -3682,15 +3684,15 @@ async fn org_only_fallback_reauthorizes_stale_cached_relay_and_mints_alternate()
     }
     // Simulate an out-of-band policy update: no route revoker removes the
     // cached lease. The next request itself must reauthorize and retire it.
-    rig.app
-        .db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! {"_id":ObjectId::parse_str(&old_agent).unwrap()},
-            doc! {"$set":{"peer_relay_policy.serve":false}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET peer_relay_policy = jsonb_set(peer_relay_policy, '{serve}', 'false'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(ObjectId::parse_str(&old_agent).unwrap())
+    .execute(rig.app.db.pool())
+    .await
+    .unwrap();
     request_org_only(&mut rig, 2).await;
     let fresh = recv_org_only_session(&mut rig.a).await;
     recv_org_only_session(&mut rig.b).await;

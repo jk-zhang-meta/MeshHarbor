@@ -18,7 +18,7 @@
 
 use axum::{extract::FromRequestParts, http::request::Parts};
 use meshharbor_core::ApiError;
-use meshharbor_mod_fleet::auth_agent::{AuthAgent, authenticate};
+use meshharbor_mod_fleet::auth_agent::{AuthAgent, authenticate_from_parts};
 
 use crate::state::AppState;
 
@@ -47,6 +47,8 @@ impl FromRequestParts<AppState> for HostAuthAgent {
                 "the fleet module is not mounted on this server".to_string(),
             ));
         };
-        authenticate(fleet, &parts.headers).await.map(HostAuthAgent)
+        authenticate_from_parts(fleet, parts)
+            .await
+            .map(HostAuthAgent)
     }
 }

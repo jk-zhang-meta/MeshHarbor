@@ -7,7 +7,7 @@
 //! an implicit grant must not be used to bypass cross-zone policy.
 
 use crate::business_isolation::Mode;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::business_authority::BusinessZone;
 use meshharbor_remote_control::models::{MAX_PEER_RELAY_BACKBONE_EDGES, PeerRelayBackboneEdge};
 use std::collections::{HashMap, HashSet};

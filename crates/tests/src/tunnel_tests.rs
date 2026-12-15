@@ -267,20 +267,19 @@ async fn policy_crud_round_trips() {
     // taken out of the lookup this fails at "GET of a removed policy" with
     // 200; with it taken out of the write filter, at "a write must not land
     // on a tombstone".
-    use bson::{Bson, doc, oid::ObjectId};
+    use chrono::{DateTime, Utc};
+    use meshharbor_id::ObjectId;
     use meshharbor_services::dao::base::DaoError;
     let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
     let pid = ObjectId::parse_str(policy_id).unwrap();
-    let policies = app.db.collection::<bson::Document>("tunnel_policies");
-    let row = policies
-        .find_one(doc! { "_id": pid })
-        .await
-        .unwrap()
-        .expect("a deleted policy tombstones in place");
-    let removed_at = match row.get("deleted_at") {
-        Some(Bson::DateTime(at)) => *at,
-        other => panic!("tombstone must carry a removal time, got {other:?}"),
-    };
+    let (deleted_at,): (Option<DateTime<Utc>>,) =
+        sqlx::query_as("SELECT deleted_at FROM tunnel_policies WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
+            .expect("a deleted policy tombstones in place");
+    let removed_at = deleted_at.expect("tombstone must carry a removal time");
     let one = format!(
         "/api/tenant/{}/tunnel-policy/{}",
         seeded.tenant_id, policy_id
@@ -303,14 +302,13 @@ async fn policy_crud_round_trips() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 404, "PUT on a removed policy");
-    let row = policies
-        .find_one(doc! { "_id": pid })
+    let name: String = sqlx::query_scalar("SELECT name FROM tunnel_policies WHERE id = $1")
+        .bind(pid)
+        .fetch_one(app.db.pool())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(
-        row.get_str("name").unwrap(),
-        "loopback-renamed",
+        name, "loopback-renamed",
         "the PUT must not land on the tombstone"
     );
 
@@ -327,13 +325,14 @@ async fn policy_crud_round_trips() {
     );
     // The removal time is written once: a repeat tombstoning is a no-op.
     assert!(!network.tunnel_policies.soft_delete(tid, pid).await.unwrap());
-    let row = policies
-        .find_one(doc! { "_id": pid })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.get_datetime("deleted_at").unwrap(), &removed_at);
-    assert_eq!(row.get_str("name").unwrap(), "loopback-renamed");
+    let (name, deleted_at): (String, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT name, deleted_at FROM tunnel_policies WHERE id = $1")
+            .bind(pid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(deleted_at.unwrap(), removed_at);
+    assert_eq!(name, "loopback-renamed");
 
     // The two lookups differ by NAME: LIVE is NotFound, ANY still sees the
     // tombstone (the reader an audit log of this policy would need).
@@ -404,7 +403,7 @@ async fn policy_crud_round_trips() {
 /// drop it from the per-id view while the gate still compiled it.
 #[tokio::test]
 async fn a_live_tunnel_policy_whose_deleted_at_field_is_absent_is_still_live() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::ObjectId;
 
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("tunnel-policy-absent").await;
@@ -437,9 +436,9 @@ async fn a_live_tunnel_policy_whose_deleted_at_field_is_absent_is_still_live() {
         seeded.tenant_id, policy_id
     );
 
-    app.db
-        .collection::<bson::Document>("tunnel_policies")
-        .update_one(doc! { "_id": pid }, doc! { "$unset": { "deleted_at": "" } })
+    sqlx::query("UPDATE tunnel_policies SET deleted_at = NULL WHERE id = $1")
+        .bind(pid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -539,7 +538,8 @@ async fn enroll_tunnel_client(
 /// tombstone".
 #[tokio::test]
 async fn a_removed_tunnel_client_is_a_404_on_its_per_client_routes() {
-    use bson::{Bson, doc, oid::ObjectId};
+    use chrono::{DateTime, Utc};
+    use meshharbor_id::ObjectId;
     use meshharbor_services::dao::base::DaoError;
 
     let app = TestApp::spawn().await;
@@ -552,7 +552,6 @@ async fn a_removed_tunnel_client_is_a_404_on_its_per_client_routes() {
     );
     let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
     let cid = ObjectId::parse_str(&client_id).unwrap();
-    let clients = app.db.collection::<bson::Document>("tunnel_clients");
 
     // The positive control: the LAST write before the removal — what the
     // tombstone must still say after every write below it has been refused.
@@ -577,15 +576,14 @@ async fn a_removed_tunnel_client_is_a_404_on_its_per_client_routes() {
     assert_eq!(body["deleted"], true);
 
     // The row is a TOMBSTONE, not gone — the case the bug lived in.
-    let row = clients
-        .find_one(doc! { "_id": cid })
-        .await
-        .unwrap()
-        .expect("a removed tunnel client tombstones in place");
-    let removed_at = match row.get("deleted_at") {
-        Some(Bson::DateTime(at)) => *at,
-        other => panic!("tombstone must carry a removal time, got {other:?}"),
-    };
+    let (deleted_at,): (Option<DateTime<Utc>>,) =
+        sqlx::query_as("SELECT deleted_at FROM tunnel_clients WHERE id = $1")
+            .bind(cid)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
+            .expect("a removed tunnel client tombstones in place");
+    let removed_at = deleted_at.expect("tombstone must carry a removal time");
 
     // PUT: 404, exactly like a bogus id — and none of its three writes
     // reaches the tombstone.
@@ -596,16 +594,17 @@ async fn a_removed_tunnel_client_is_a_404_on_its_per_client_routes() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 404, "PUT on a removed client");
-    let row = clients
-        .find_one(doc! { "_id": cid })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.get_str("name").unwrap(), "Gone laptop");
-    assert!(row.get("display_name").is_none());
+    let (name, display_name, tags): (String, Option<String>, Vec<String>) =
+        sqlx::query_as("SELECT name, display_name, tags FROM tunnel_clients WHERE id = $1")
+            .bind(cid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(name, "Gone laptop");
+    assert!(display_name.is_none());
     assert_eq!(
-        row.get_array("tags").unwrap(),
-        &vec![Bson::String("before".into())],
+        tags,
+        vec!["before".to_string()],
         "the settings write must not land on the tombstone"
     );
 
@@ -629,13 +628,14 @@ async fn a_removed_tunnel_client_is_a_404_on_its_per_client_routes() {
     );
     // The removal time is written once: a repeat tombstoning is a no-op.
     assert!(!network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
-    let row = clients
-        .find_one(doc! { "_id": cid })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.get_datetime("deleted_at").unwrap(), &removed_at);
-    assert_eq!(row.get_str("name").unwrap(), "Gone laptop");
+    let (name, deleted_at): (String, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT name, deleted_at FROM tunnel_clients WHERE id = $1")
+            .bind(cid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(deleted_at.unwrap(), removed_at);
+    assert_eq!(name, "Gone laptop");
 
     // The two lookups differ by NAME. LIVE is NotFound; ANY still sees the
     // tombstone — the contract the tunnel WS connect-time check and the 60 s
@@ -685,7 +685,7 @@ async fn a_removed_tunnel_client_is_a_404_on_its_per_client_routes() {
 /// that spelling would 404 a live client whose field is missing.
 #[tokio::test]
 async fn a_live_tunnel_client_whose_deleted_at_field_is_absent_is_still_live() {
-    use bson::{doc, oid::ObjectId};
+    use meshharbor_id::ObjectId;
 
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("tunnel-client-absent").await;
@@ -697,9 +697,9 @@ async fn a_live_tunnel_client_whose_deleted_at_field_is_absent_is_still_live() {
         seeded.tenant_id, client_id
     );
 
-    app.db
-        .collection::<bson::Document>("tunnel_clients")
-        .update_one(doc! { "_id": cid }, doc! { "$unset": { "deleted_at": "" } })
+    sqlx::query("UPDATE tunnel_clients SET deleted_at = NULL WHERE id = $1")
+        .bind(cid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 

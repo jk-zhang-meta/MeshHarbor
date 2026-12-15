@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 use argon2::password_hash::rand_core::OsRng;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use chrono::{Duration, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use meshharbor_config::JwtSettings;

@@ -1,31 +1,86 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! B3 MongoDB integration tests: control-plane multi-instance authority
+//! B3 PostgreSQL 17 integration tests: control-plane multi-instance authority
 //! revision monotonicity (`OverlayNetwork.auth_revision`) and node-level
 //! CAS acknowledgement watermarks (`OverlayNodeDao::record_applied_auth_revision`).
 
-use bson::oid::ObjectId;
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{NodeRef, OverlayAclMode, PeerRelayMode};
 use meshharbor_services::dao::{
     overlay_network::OverlayNetworkDao,
     overlay_node::{NewOverlayNode, OverlayNodeDao},
 };
-use mongodb::Client;
 
-async fn test_db(name: &str) -> mongodb::Database {
-    let uri = std::env::var("MESHHARBOR_TEST_MONGO_URL")
-        .or_else(|_| std::env::var("MESHHARBOR_KEY_FENCE_MONGO"))
-        .unwrap_or_else(|_| "mongodb://127.0.0.1:27017".to_string());
-    let client = Client::with_uri_str(&uri).await.unwrap();
-    let db_name = format!("mh_b3_{}_{}", name, ObjectId::new().to_hex());
-    let db = client.database(&db_name);
-    db.drop().await.unwrap();
-    db
+const DEFAULT_PG_URL: &str = "postgres://postgres:postgres@127.0.0.1:5432/meshharbor_test";
+
+struct TestDb {
+    url: String,
+    schema: String,
+    db: Database,
+}
+
+impl TestDb {
+    async fn new(name: &str) -> Self {
+        let url = std::env::var("MESHHARBOR__DATABASE__URL")
+            .unwrap_or_else(|_| DEFAULT_PG_URL.to_string());
+        let schema = format!("mh_b3_{}_{}", name, ObjectId::new().to_hex());
+        let db = Database::connect_with_schema(&url, &schema, 4)
+            .await
+            .expect("connect_with_schema");
+        db.run_migrations().await.expect("run_migrations");
+        Self { url, schema, db }
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let url = self.url.clone();
+        let schema = self.schema.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(3))
+                    .connect(&url)
+                    .await
+                {
+                    // Terminate any pooled connection from this test still parked
+                    // `idle in transaction` (SQLx async rollback cannot run while
+                    // Drop blocks the current-thread Tokio runtime) before dropping.
+                    let _ = sqlx::query(
+                        "SELECT pg_terminate_backend(pid) \
+                         FROM ( \
+                             SELECT DISTINCT l.pid \
+                             FROM pg_locks l \
+                             JOIN pg_class c ON c.oid = l.relation \
+                             JOIN pg_namespace n ON n.oid = c.relnamespace \
+                             WHERE n.nspname = $1 AND l.pid <> pg_backend_pid() \
+                         ) stuck",
+                    )
+                    .bind(&schema)
+                    .execute(&pool)
+                    .await;
+                    let _ = sqlx::query("SET lock_timeout = '5s'").execute(&pool).await;
+                    let sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+                    let _ = sqlx::query(&sql).execute(&pool).await;
+                    pool.close().await;
+                }
+            });
+        })
+        .join();
+    }
 }
 
 #[tokio::test]
 async fn b3_overlay_network_auth_revision_monotonic_across_authority_mutations() {
-    let db = test_db("net_rev").await;
-    let networks = OverlayNetworkDao::new(&db);
+    let test_db = TestDb::new("net_rev").await;
+    let networks = OverlayNetworkDao::new(&test_db.db);
     let tenant_id = ObjectId::new();
 
     let net = networks.get_or_create(tenant_id).await.unwrap();
@@ -71,17 +126,13 @@ async fn b3_overlay_network_auth_revision_monotonic_across_authority_mutations()
     assert_eq!(bumped, 5);
     assert_eq!(networks.current_auth_revision(tenant_id).await.unwrap(), 5);
 
-    // Simulate a legacy pre-B3 document where `auth_revision` is 0 / missing in MongoDB:
+    // Simulate a legacy pre-B3 row where `auth_revision` is 0 in PostgreSQL:
     // `get_or_create` must backfill it to 1 so the very first mutation advances 1 -> 2.
     let legacy_tid = ObjectId::new();
     let _ = networks.get_or_create(legacy_tid).await.unwrap();
-    networks
-        .base
-        .collection()
-        .update_one(
-            bson::doc! { "tenant_id": legacy_tid },
-            bson::doc! { "$unset": { "auth_revision": "" } },
-        )
+    sqlx::query("UPDATE overlay_networks SET auth_revision = 0 WHERE tenant_id = $1")
+        .bind(legacy_tid)
+        .execute(test_db.db.pool())
         .await
         .unwrap();
     let backfilled = networks.get_or_create(legacy_tid).await.unwrap();
@@ -95,14 +146,12 @@ async fn b3_overlay_network_auth_revision_monotonic_across_authority_mutations()
         2,
         "first mutation on a legacy network must advance auth_revision from 1 to 2"
     );
-
-    db.drop().await.unwrap();
 }
 
 #[tokio::test]
 async fn b3_overlay_node_record_applied_auth_revision_is_cas_monotonic() {
-    let db = test_db("node_ack").await;
-    let nodes = OverlayNodeDao::new(&db);
+    let test_db = TestDb::new("node_ack").await;
+    let nodes = OverlayNodeDao::new(&test_db.db);
     let tenant_id = ObjectId::new();
     let network_id = ObjectId::new();
 
@@ -148,7 +197,7 @@ async fn b3_overlay_node_record_applied_auth_revision_is_cas_monotonic() {
             .await
             .unwrap()
     );
-    let row = nodes.base.find_by_id(node_id).await.unwrap();
+    let row = nodes.find_by_id(node_id).await.unwrap();
     assert_eq!(row.applied_auth_revision, 2);
     assert_eq!(row.applied_netmap_epoch, 100);
     assert!(row.applied_auth_at.is_some());
@@ -160,7 +209,7 @@ async fn b3_overlay_node_record_applied_auth_revision_is_cas_monotonic() {
             .await
             .unwrap()
     );
-    let row = nodes.base.find_by_id(node_id).await.unwrap();
+    let row = nodes.find_by_id(node_id).await.unwrap();
     assert_eq!(row.applied_auth_revision, 2);
     assert_eq!(row.applied_netmap_epoch, 100);
 
@@ -179,7 +228,7 @@ async fn b3_overlay_node_record_applied_auth_revision_is_cas_monotonic() {
             .await
             .unwrap()
     );
-    let row = nodes.base.find_by_id(node_id).await.unwrap();
+    let row = nodes.find_by_id(node_id).await.unwrap();
     assert_eq!(row.applied_auth_revision, 2);
     assert_eq!(row.applied_netmap_epoch, 150);
 
@@ -190,9 +239,7 @@ async fn b3_overlay_node_record_applied_auth_revision_is_cas_monotonic() {
             .await
             .unwrap()
     );
-    let row = nodes.base.find_by_id(node_id).await.unwrap();
+    let row = nodes.find_by_id(node_id).await.unwrap();
     assert_eq!(row.applied_auth_revision, 3);
     assert_eq!(row.applied_netmap_epoch, 120);
-
-    db.drop().await.unwrap();
 }

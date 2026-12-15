@@ -47,7 +47,7 @@
 #![cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -150,11 +150,17 @@ const TICK: Duration = Duration::from_millis(120);
 /// Wakes the X11 loop when meeting annotations change. Because `x11rb` in this
 /// build omits the `shape` extension (`Cargo.toml`), X11 never maps a
 /// full-screen non-click-through window that could steal pointer events; the
-/// queue still prunes expired items cleanly on each tick.
+/// queue still prunes expired items cleanly on each wake.
 static ANNOTATE_DIRTY: AtomicBool = AtomicBool::new(false);
+static WAKE_TARGET: Mutex<Option<(Arc<Mutex<Shared>>, Arc<Condvar>)>> = Mutex::new(None);
 
 pub(super) fn notify_annotations() {
     ANNOTATE_DIRTY.store(true, Ordering::Release);
+    let target = WAKE_TARGET.lock().ok().and_then(|g| g.clone());
+    if let Some((shared, wake)) = target {
+        let _s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        wake.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -167,6 +173,7 @@ struct Shared {
 #[derive(Clone)]
 pub(super) struct Inner {
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<Condvar>,
     /// Whether the X thread is up. A dead thread must report `false` from
     /// `prompt` so the caller falls through to the companion rather than
     /// waiting on a panel nobody will draw.
@@ -226,14 +233,26 @@ impl Inner {
         // normal state for the root daemon, where falling back is right.
         let (conn, screen_num) = x11rb::connect(None).context("connecting to the X display")?;
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let wake = Arc::new(Condvar::new());
         let alive = Arc::new(AtomicBool::new(true));
 
+        if let Ok(mut target) = WAKE_TARGET.lock() {
+            *target = Some((shared.clone(), wake.clone()));
+        }
+
         let shared_for_thread = shared.clone();
+        let wake_for_thread = wake.clone();
         let alive_for_thread = alive.clone();
         std::thread::Builder::new()
             .name("meshharbor-consent-x11".into())
             .spawn(move || {
-                if let Err(e) = run(conn, screen_num, shared_for_thread, consent_tx) {
+                if let Err(e) = run(
+                    conn,
+                    screen_num,
+                    shared_for_thread,
+                    wake_for_thread,
+                    consent_tx,
+                ) {
                     tracing::warn!(error = %format!("{e:#}"), "x11 consent panel exited");
                 }
                 // Say so, so the NEXT prompt takes the companion path instead
@@ -243,7 +262,11 @@ impl Inner {
             .context("spawning the x11 consent thread")?;
 
         tracing::info!("x11 consent panel available");
-        Ok(Self { shared, alive })
+        Ok(Self {
+            shared,
+            wake,
+            alive,
+        })
     }
 
     pub(super) fn prompt(&self, view: PromptView) -> bool {
@@ -258,6 +281,7 @@ impl Inner {
         }
         s.prompt = Some(view);
         s.dirty = true;
+        self.wake.notify_all();
         true
     }
 
@@ -268,6 +292,7 @@ impl Inner {
         }
         s.prompt = None;
         s.dirty = true;
+        self.wake.notify_all();
     }
 }
 
@@ -293,6 +318,7 @@ fn run<C: Connection + Send + 'static>(
     conn: C,
     screen_num: usize,
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<Condvar>,
     consent_tx: ConsentSender,
 ) -> Result<()> {
     let screen = &conn.setup().roots[screen_num];
@@ -471,7 +497,28 @@ fn run<C: Connection + Send + 'static>(
             let _ = super::has_annotations(Instant::now());
         }
 
-        std::thread::sleep(TICK);
+        if !mapped && view.is_none() {
+            // Idle: zero polling! Park on the condvar until a prompt, dismiss,
+            // or annotation arrives, then revalidate the X11 connection before
+            // continuing so a gone X server trips `alive = false` cleanly.
+            let guard = shared.lock().unwrap();
+            let _guard = wake
+                .wait_while(guard, |s| {
+                    s.prompt.is_none() && !s.dirty && !ANNOTATE_DIRTY.load(Ordering::Acquire)
+                })
+                .unwrap();
+            drop(_guard);
+            conn.get_input_focus()?.reply()?;
+        } else {
+            // Active prompt: keep 120 ms responsiveness for countdown updates
+            // and X11 pointer events while waking immediately on dismiss.
+            let guard = shared.lock().unwrap();
+            let (_guard, _) = wake
+                .wait_timeout_while(guard, TICK, |s| {
+                    !s.dirty && !ANNOTATE_DIRTY.load(Ordering::Acquire)
+                })
+                .unwrap();
+        }
     }
 }
 

@@ -39,8 +39,8 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bson::{DateTime, Document, doc, oid::ObjectId};
 use meshharbor_core::cluster::session_slots::{Lease, SlotClaim, SlotScope};
+use meshharbor_id::{ObjectId, from_millis};
 use meshharbor_mod_fleet::hub::{OrgPolicy, ResumeHello};
 use meshharbor_remote_control::models::{ConsentMode, OsKind};
 use meshharbor_remote_control::permissions::Permissions;
@@ -51,9 +51,9 @@ use tokio::sync::mpsc;
 
 use crate::fixtures::test_app::TestApp;
 use crate::rc_resume_claim_tests::{
-    REMOTE_CONTROL, RESUME, WINDOW, WITHIN, answer_for, attach_seq, detached, drop_socket,
-    end_reason, ended, enroll, give_member, go_live, hello, insert, leftover, now_ms, oid, one,
-    open, row, scope, scope_all, tenant_of, wait_row,
+    REMOTE_CONTROL, RESUME, SessionRow, WINDOW, WITHIN, answer_for, attach_seq, detached,
+    drop_socket, end_reason, ended, enroll, give_member, go_live, hello, insert, leftover, now_ms,
+    oid, one, open, row, scope, scope_all, tenant_of, wait_row,
 };
 use crate::rc_resume_ends_tests::{as_read, claiming_connection, hub_answer, remote};
 use crate::rc_resume_rejoin_tests::{controller, live_session, rejoin, rejoin_answer, request};
@@ -69,10 +69,8 @@ async fn one_slotted(window: u64) -> TestApp {
 }
 
 /// The row's `resume_by`, in ms.
-fn resume_by_ms(r: &Document) -> i64 {
-    r.get_datetime("resume_by")
-        .expect("a resume_by")
-        .timestamp_millis()
+fn resume_by_ms(r: &SessionRow) -> i64 {
+    r.resume_by.expect("a resume_by").timestamp_millis()
 }
 
 /// `sid`'s score in the payer's set `set` (its lease's expiry, ms), when the
@@ -171,17 +169,10 @@ async fn at_window_zero_the_stale_lease_check_reads_no_row() {
     let now = now_ms();
     insert(
         &app,
-        leftover(
-            stale,
-            agent_id,
-            tenant,
-            admin_id,
-            now - 60_000,
-            doc! {
-                "detached_at": DateTime::from_millis(now - 1_000),
-                "resume_by": DateTime::from_millis(now + 59_000),
-            },
-        ),
+        leftover(stale, agent_id, tenant, admin_id, now - 60_000, |r| {
+            r.detached_at = Some(from_millis(now - 1_000));
+            r.resume_by = Some(from_millis(now + 59_000));
+        }),
     )
     .await;
 
@@ -305,7 +296,7 @@ async fn a_claim_whose_connection_is_gone_after_its_commit_writes_the_detach_bac
         open(r) && attach_seq(r) == 2
     })
     .await;
-    assert!(r.get("resume_by").is_none(), "{r}");
+    assert!(r.resume_by.is_none(), "{r}");
 }
 
 /// Review 1, L5 — the lease a session holds lives 90 s and is renewed every
@@ -391,10 +382,10 @@ async fn a_claim_of_an_external_session_is_refused() {
             tenant_of(&seeded),
             oid(&seeded.admin.id),
             now - 60_000,
-            doc! {
-                "external": true,
-                "detached_at": DateTime::from_millis(now - 1_000),
-                "resume_by": DateTime::from_millis(now + 59_000),
+            |r| {
+                r.external = true;
+                r.detached_at = Some(from_millis(now - 1_000));
+                r.resume_by = Some(from_millis(now + 59_000));
             },
         ),
     )
@@ -469,13 +460,9 @@ async fn an_external_session_is_marked_on_its_row_only_under_a_window() {
             .expect("the external session is created");
         let r = wait_row(&app, sid, "the row is written", |r| !r.is_empty()).await;
         if marked {
-            assert_eq!(
-                r.get_bool("external"),
-                Ok(true),
-                "marked under a window: {r}"
-            );
+            assert!(r.external, "marked under a window: {r}");
         } else {
-            assert!(r.get("external").is_none(), "no marker without one: {r}");
+            assert!(!r.external, "no marker without one: {r}");
         }
         kept.push((reg, rx));
     }
@@ -498,13 +485,13 @@ async fn an_admins_end_that_cannot_be_written_answers_503() {
     drop_socket(agent).await;
     wait_row(&app, sid, "the row records the detach", detached).await;
 
-    app.db
-        .run_command(doc! {
-            "collMod": "remote_sessions",
-            "validator": { "end_reason": { "$ne": "admin_terminated" } },
-        })
-        .await
-        .expect("the fault is in place");
+    sqlx::query(
+        "ALTER TABLE remote_sessions ADD CONSTRAINT test_deny_admin_terminated \
+         CHECK (end_reason IS DISTINCT FROM 'admin_terminated')",
+    )
+    .execute(app.db.pool())
+    .await
+    .expect("the fault is in place");
     let resp = app
         .auth_post(
             &format!("/api/tenant/{}/session/{sid}/terminate", seeded.tenant_id),
@@ -601,14 +588,7 @@ async fn a_dead_pods_lease_is_dropped_outside_the_resume_scope_and_kept_inside()
         );
         insert(
             &app,
-            leftover(
-                ghost,
-                agent_id,
-                tenant,
-                admin_id,
-                now_ms() - 60_000,
-                doc! {},
-            ),
+            leftover(ghost, agent_id, tenant, admin_id, now_ms() - 60_000, |_| {}),
         )
         .await;
 
@@ -664,17 +644,10 @@ async fn a_lease_past_its_deadline_is_kept_through_the_grace_and_no_longer() {
     let now = now_ms();
     insert(
         &app,
-        leftover(
-            ghost,
-            agent_id,
-            tenant,
-            admin_id,
-            now - 120_000,
-            doc! {
-                "detached_at": DateTime::from_millis(now - 63_000),
-                "resume_by": DateTime::from_millis(now - 3_000),
-            },
-        ),
+        leftover(ghost, agent_id, tenant, admin_id, now - 120_000, |r| {
+            r.detached_at = Some(from_millis(now - 63_000));
+            r.resume_by = Some(from_millis(now - 3_000));
+        }),
     )
     .await;
 
@@ -686,12 +659,10 @@ async fn a_lease_past_its_deadline_is_kept_through_the_grace_and_no_longer() {
     );
     assert_eq!(refused["code"], "org_session_limit", "{refused}");
 
-    app.db
-        .collection::<Document>("remote_sessions")
-        .update_one(
-            doc! { "_id": ghost },
-            doc! { "$set": { "resume_by": DateTime::from_millis(now - 11_000) } },
-        )
+    sqlx::query("UPDATE remote_sessions SET resume_by = $1 WHERE id = $2")
+        .bind(from_millis(now - 11_000))
+        .bind(ghost)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let mut ctl = controller(&app, &seeded.admin.access_token).await;

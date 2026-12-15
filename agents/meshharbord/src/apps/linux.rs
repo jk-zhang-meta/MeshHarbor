@@ -54,10 +54,13 @@ const LAUNCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(250)
 /// Remote Apps never engaged on a Wayland host — see [`discover`].
 #[derive(Debug)]
 pub enum Target {
-    /// Virtual-desktop mode: the daemon started Xvfb and owns it, so commands
-    /// run as the daemon with nothing but `DISPLAY`. Byte-for-byte the
-    /// pre-FR-56 behaviour, and the only population using this today.
-    Daemon { display: String },
+    /// Virtual-desktop mode: the daemon started Xvfb/XorgDummy and owns it, so
+    /// commands run as the daemon with explicit `DISPLAY` and optional
+    /// `XAUTHORITY` cookie (never mutating process env).
+    Daemon {
+        display: String,
+        xauthority: Option<PathBuf>,
+    },
     /// A logged-in user's session — X11, or Wayland whose compositor runs
     /// Xwayland (mutter does, even headless). Commands are **dropped to that
     /// account** and carry the session's X cookie.
@@ -102,8 +105,14 @@ impl LinuxWm {
     fn cmd(&self, program: &str) -> Result<Command> {
         let mut c = Command::new(program);
         match &self.target {
-            Target::Daemon { display } => {
+            Target::Daemon {
+                display,
+                xauthority,
+            } => {
                 c.env("DISPLAY", display);
+                if let Some(xa) = xauthority {
+                    c.env("XAUTHORITY", xa);
+                }
             }
             Target::Session {
                 display,
@@ -309,7 +318,7 @@ impl WindowManager for LinuxWm {
             bail!(
                 "wmctrl could not read the window list from {}: {}",
                 match &self.target {
-                    Target::Daemon { display } => display.clone(),
+                    Target::Daemon { display, .. } => display.clone(),
                     Target::Session { display, .. } => display.clone(),
                 },
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -499,10 +508,27 @@ fn is_safe_session(s: &str) -> bool {
 /// return `Option`, which threw away three different answers — no session, no
 /// X display, cannot run as the owner — on the way to one silent `None`.
 pub fn discover() -> Result<Target, Unavailable> {
+    if let Some(target) = crate::virtual_desktop::current_target() {
+        return Ok(Target::Daemon {
+            display: target.display,
+            xauthority: target.xauthority,
+        });
+    }
+    if crate::virtual_desktop::armed() {
+        // On-demand VD is armed at boot and starts lazily when a remote
+        // session connects; never fall through to an unrelated host/xrdp
+        // graphical session.
+        return refused(Unavailable::NoSession {
+            detail: "virtual desktop is armed on-demand and not currently running".to_string(),
+        });
+    }
     if let Some(display) = std::env::var_os("DISPLAY").and_then(|d| d.into_string().ok()) {
-        // Virtual-desktop mode. Unchanged, including running as the daemon:
-        // the daemon started that Xvfb and owns it.
-        return Ok(Target::Daemon { display });
+        // Explicit daemon DISPLAY (e.g. dev Xvfb or user-session daemon).
+        let xauthority = std::env::var_os("XAUTHORITY").map(PathBuf::from);
+        return Ok(Target::Daemon {
+            display,
+            xauthority,
+        });
     }
     discover_with(
         crate::companion::graphical_session().map_err(|e| format!("{e:#}")),
@@ -625,8 +651,12 @@ enum Probe {
 /// because `wmctrl` is what the whole backend runs on.
 fn probe(target: &Target) -> Probe {
     let wm = LinuxWm::new(match target {
-        Target::Daemon { display } => Target::Daemon {
+        Target::Daemon {
+            display,
+            xauthority,
+        } => Target::Daemon {
             display: display.clone(),
+            xauthority: xauthority.clone(),
         },
         Target::Session {
             display,
@@ -803,6 +833,7 @@ mod tests {
         // emptying the process-wide PATH (see `on_path_in`).
         let cov = LinuxWm::new(Target::Daemon {
             display: ":99".into(),
+            xauthority: None,
         })
         .coverage_with(|_| false);
 
@@ -865,6 +896,7 @@ mod tests {
         for t in [
             Target::Daemon {
                 display: ":99".into(),
+                xauthority: None,
             },
             Target::Session {
                 display: ":0".into(),
@@ -914,7 +946,7 @@ mod tests {
 
     fn display_of(t: &Target) -> String {
         match t {
-            Target::Daemon { display } | Target::Session { display, .. } => display.clone(),
+            Target::Daemon { display, .. } | Target::Session { display, .. } => display.clone(),
         }
     }
 

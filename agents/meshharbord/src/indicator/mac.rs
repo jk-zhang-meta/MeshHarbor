@@ -45,9 +45,9 @@ use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSButton,
-    NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEventMask, NSFont,
-    NSScreen, NSScreenSaverWindowLevel, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowSharingType, NSWindowStyleMask,
+    NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFont, NSScreen, NSScreenSaverWindowLevel, NSTextField,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
@@ -85,8 +85,64 @@ fn shared() -> &'static Mutex<Shared> {
 static PUMPING: AtomicBool = AtomicBool::new(false);
 static ANNOTATE_DIRTY: AtomicBool = AtomicBool::new(false);
 
+/// Wake the AppKit main run loop from any worker thread by dispatching an
+/// `NSEventType::ApplicationDefined` event onto the main queue.
+///
+/// While no prompt or annotation overlay is visible, `run_main_loop` blocks
+/// with `NSDate::distantFuture()` (zero idle wakeups) and relies on this wake
+/// whenever shared state changes.
+#[repr(C)]
+struct DispatchQueue {
+    _opaque: [u8; 0],
+}
+
+unsafe extern "C" {
+    static _dispatch_main_q: DispatchQueue;
+    fn dispatch_async_f(
+        queue: *const DispatchQueue,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+}
+
+extern "C" fn post_wake_event(_ctx: *mut std::ffi::c_void) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(ev) =
+        NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        )
+    {
+        app.postEvent_atStart(&ev, true);
+    }
+}
+
+fn wake_main_loop() {
+    if !PUMPING.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of!(_dispatch_main_q),
+            std::ptr::null_mut(),
+            post_wake_event,
+        );
+    }
+}
+
 pub(super) fn notify_annotations() {
     ANNOTATE_DIRTY.store(true, Ordering::Release);
+    wake_main_loop();
 }
 
 #[derive(Clone, Default)]
@@ -121,6 +177,8 @@ impl Inner {
         }
         s.prompt = Some(view);
         s.dirty = true;
+        drop(s);
+        wake_main_loop();
         true
     }
 
@@ -131,6 +189,8 @@ impl Inner {
         }
         s.prompt = None;
         s.dirty = true;
+        drop(s);
+        wake_main_loop();
     }
 }
 
@@ -165,16 +225,31 @@ pub fn run_main_loop() -> ! {
     loop {
         pump(mtm, &mut panel);
         pump_annotations(mtm, &mut overlay);
-        unsafe {
-            let until = NSDate::dateWithTimeIntervalSinceNow(0.12);
-            if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        // Zero idle wakeups when neither a prompt nor an annotation overlay is
+        // active: sleep until `distantFuture()` and let `wake_main_loop()` post
+        // an `ApplicationDefined` event on the main thread when work arrives.
+        let idle = panel.is_none()
+            && overlay.is_none()
+            && !ANNOTATE_DIRTY.load(Ordering::Acquire)
+            && {
+                let s = shared().lock().unwrap();
+                s.prompt.is_none() && !s.dirty
+            };
+        let until = if idle {
+            NSDate::distantFuture()
+        } else {
+            NSDate::dateWithTimeIntervalSinceNow(0.12)
+        };
+        if let Some(ev) = unsafe {
+            app.nextEventMatchingMask_untilDate_inMode_dequeue(
                 NSEventMask::Any,
                 Some(&until),
                 NSDefaultRunLoopMode,
                 true,
-            ) {
-                app.sendEvent(&ev);
-            }
+            )
+        } && ev.r#type() != NSEventType::ApplicationDefined
+        {
+            app.sendEvent(&ev);
         }
     }
 }

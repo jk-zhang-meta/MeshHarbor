@@ -1,13 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{DateTime, doc, oid::ObjectId};
-use meshharbor_db::models::{Invite, InviteStatus};
-use mongodb::Database;
+use chrono::Utc;
+use meshharbor_db::{
+    Database,
+    models::{Invite, InviteStatus},
+    sqlx::{self, Row, postgres::PgRow},
+};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 
-use super::base::{BaseDao, DaoError, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{
+    DaoError, DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err,
+};
 
+const INVITE_COLUMNS: &str = "id, tenant_id, room_id, code, inviter_id, target_email, \
+    target_user_id, max_uses, use_count, expires_at, assign_role_ids, status, \
+    created_at, updated_at";
+
+fn row_to_invite(row: &PgRow) -> DaoResult<Invite> {
+    let max_uses: Option<i32> = row.try_get("max_uses").map_err(map_pg_err)?;
+    let use_count: i32 = row.try_get("use_count").map_err(map_pg_err)?;
+    let raw_status: String = row.try_get("status").map_err(map_pg_err)?;
+    let status: InviteStatus = serde_json::from_value(serde_json::Value::String(raw_status))?;
+
+    Ok(Invite {
+        id: Some(row.try_get("id").map_err(map_pg_err)?),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        room_id: row.try_get("room_id").map_err(map_pg_err)?,
+        code: row.try_get("code").map_err(map_pg_err)?,
+        inviter_id: row.try_get("inviter_id").map_err(map_pg_err)?,
+        target_email: row.try_get("target_email").map_err(map_pg_err)?,
+        target_user_id: row.try_get("target_user_id").map_err(map_pg_err)?,
+        max_uses: max_uses.map(|v| v.max(0) as u32),
+        use_count: use_count.max(0) as u32,
+        expires_at: row.try_get("expires_at").map_err(map_pg_err)?,
+        assign_role_ids: row.try_get("assign_role_ids").map_err(map_pg_err)?,
+        status,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+#[derive(Clone)]
 pub struct InviteDao {
-    pub base: BaseDao<Invite>,
+    db: Database,
 }
 
 pub struct CreateInviteParams {
@@ -19,9 +54,18 @@ pub struct CreateInviteParams {
 
 impl InviteDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, Invite::COLLECTION),
-        }
+        Self { db: db.clone() }
+    }
+
+    pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<Invite> {
+        let sql = format!("SELECT {INVITE_COLUMNS} FROM invites WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_invite(&row)
     }
 
     pub async fn create(
@@ -30,51 +74,65 @@ impl InviteDao {
         inviter_id: ObjectId,
         params: CreateInviteParams,
     ) -> DaoResult<Invite> {
+        let id = ObjectId::new();
         let code = nanoid::nanoid!(21);
-        let now = DateTime::now();
+        let now = now_ms_truncated();
 
         let max_uses = if params.target_email.is_some() {
-            Some(1)
+            Some(1_u32)
         } else {
             params.max_uses
         };
+        let max_uses_i32 = max_uses
+            .map(|v| {
+                i32::try_from(v)
+                    .map_err(|_| DaoError::InvalidInput("max_uses exceeds i32::MAX".into()))
+            })
+            .transpose()?;
 
         let expires_at = params.expires_in_hours.map(|hours| {
-            let millis = now.timestamp_millis() + (hours as i64 * 3600 * 1000);
-            DateTime::from_millis(millis)
+            let millis = now
+                .timestamp_millis()
+                .saturating_add((hours as i64).saturating_mul(3600 * 1000));
+            from_millis(millis)
         });
 
-        let invite = Invite {
-            id: None,
-            tenant_id,
-            room_id: None,
-            code,
-            inviter_id,
-            target_email: params.target_email,
-            target_user_id: None,
-            max_uses,
-            use_count: 0,
-            expires_at,
-            assign_role_ids: params.assign_role_ids,
-            status: InviteStatus::Active,
-            created_at: now,
-            updated_at: now,
-        };
+        let sql = format!(
+            "INSERT INTO invites ({INVITE_COLUMNS}) \
+             VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, 0, $7, $8, 'active', $9, $9) \
+             RETURNING {INVITE_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(tenant_id)
+            .bind(&code)
+            .bind(inviter_id)
+            .bind(params.target_email.as_deref())
+            .bind(max_uses_i32)
+            .bind(expires_at)
+            .bind(&params.assign_role_ids)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
 
-        let id = self.base.insert_one(&invite).await?;
-        self.base.find_by_id(id).await
+        row_to_invite(&row)
     }
 
     pub async fn find_by_code(&self, code: &str) -> DaoResult<Invite> {
-        self.base
-            .find_one(doc! { "code": code })
-            .await?
-            .ok_or(DaoError::NotFound)
+        let sql = format!("SELECT {INVITE_COLUMNS} FROM invites WHERE code = $1");
+        let row = sqlx::query(&sql)
+            .bind(code)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        row_to_invite(&row)
     }
 
-    /// FR-11: `q` = escaped-regex over code/target_email; `status` = exact
+    /// FR-11: `q` = escaped `ILIKE` over `code`/`target_email`; `status` = exact
     /// match on the snake_case enum string; `sort` maps a route-whitelisted
-    /// key (default: created_at desc, today's order). `_id` tiebreak keeps
+    /// key (default: `created_at` desc, today's order). `id` tiebreak keeps
     /// pages disjoint.
     pub async fn list_by_tenant(
         &self,
@@ -85,90 +143,121 @@ impl InviteDao {
         sort: Option<&str>,
         desc: bool,
     ) -> DaoResult<PaginatedResult<Invite>> {
-        let mut filter = doc! { "tenant_id": tenant_id };
-        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
-            let escaped = super::base::escape_regex(q);
-            filter.insert(
-                "$or",
-                vec![
-                    doc! { "code": { "$regex": &escaped, "$options": "i" } },
-                    doc! { "target_email": { "$regex": &escaped, "$options": "i" } },
-                ],
-            );
-        }
-        if let Some(s) = status.map(str::trim).filter(|s| !s.is_empty()) {
-            filter.insert("status", s);
-        }
-        let dir = if desc { -1 } else { 1 };
-        let sort_doc = match sort {
-            Some("target_email") => doc! { "target_email": dir, "_id": dir },
-            Some("status") => doc! { "status": dir, "_id": dir },
-            Some("created_at") => doc! { "created_at": dir, "_id": dir },
-            _ => doc! { "created_at": -1, "_id": -1 },
+        let q_pattern = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", PgDaoHelpers::escape_ilike(s)));
+        let status_filter = status.map(str::trim).filter(|s| !s.is_empty());
+
+        let order_by = match (sort, desc) {
+            (Some("target_email"), true) => "target_email DESC NULLS LAST, id DESC",
+            (Some("target_email"), false) => "target_email ASC NULLS FIRST, id ASC",
+            (Some("status"), true) => "status DESC, id DESC",
+            (Some("status"), false) => "status ASC, id ASC",
+            (Some("created_at"), true) => "created_at DESC, id DESC",
+            (Some("created_at"), false) => "created_at ASC, id ASC",
+            _ => "created_at DESC, id DESC",
         };
-        self.base
-            .find_paginated(filter, Some(sort_doc), params)
+
+        let per_page = params.clamped_per_page();
+
+        let total_row = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS total \
+             FROM invites \
+             WHERE tenant_id = $1 \
+               AND ($2::text IS NULL OR code ILIKE $2 ESCAPE '\\' OR target_email ILIKE $2 ESCAPE '\\') \
+               AND ($3::text IS NULL OR status = $3)",
+        )
+        .bind(tenant_id)
+        .bind(q_pattern.as_deref())
+        .bind(status_filter)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let total = total_row
+            .try_get::<i64, _>("total")
+            .map_err(map_pg_err)?
+            .max(0) as u64;
+
+        let list_sql = format!(
+            "SELECT {INVITE_COLUMNS} \
+             FROM invites \
+             WHERE tenant_id = $1 \
+               AND ($2::text IS NULL OR code ILIKE $2 ESCAPE '\\' OR target_email ILIKE $2 ESCAPE '\\') \
+               AND ($3::text IS NULL OR status = $3) \
+             ORDER BY {order_by} \
+             LIMIT $4 OFFSET $5"
+        );
+        let rows = sqlx::query(&list_sql)
+            .bind(tenant_id)
+            .bind(q_pattern.as_deref())
+            .bind(status_filter)
+            .bind(params.limit())
+            .bind(params.offset())
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+
+        let items = rows
+            .iter()
+            .map(row_to_invite)
+            .collect::<DaoResult<Vec<_>>>()?;
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: params.clamped_page(),
+            per_page,
+            total_pages: PgDaoHelpers::total_pages(total, per_page),
+        })
     }
 
-    /// Atomically increment use_count. Returns the updated invite if successful.
-    /// Fails if use_count >= max_uses (invite exhausted).
+    /// Atomically increment `use_count` and transition to `exhausted` if
+    /// `use_count + 1 >= max_uses`. Fails if exhausted, expired, or revoked.
     pub async fn increment_use_count(&self, invite_id: ObjectId) -> DaoResult<Invite> {
-        use mongodb::options::FindOneAndUpdateOptions;
-        use mongodb::options::ReturnDocument;
-
-        // Atomic: only increment if status is Active and use_count < max_uses (or max_uses is null)
-        let filter = doc! {
-            "_id": invite_id,
-            "status": "active",
-            "$or": [
-                { "max_uses": null },
-                { "$expr": { "$lt": ["$use_count", "$max_uses"] } },
-            ],
-        };
-
-        let update = doc! {
-            "$inc": { "use_count": 1_i32 },
-            "$set": { "updated_at": DateTime::now() },
-        };
-
-        let options = FindOneAndUpdateOptions::builder()
-            .return_document(ReturnDocument::After)
-            .build();
-
-        let invite = self
-            .base
-            .collection()
-            .find_one_and_update(filter, update)
-            .with_options(options)
+        let now = now_ms_truncated();
+        let sql = format!(
+            "UPDATE invites \
+             SET use_count = use_count + 1, \
+                 status = CASE \
+                     WHEN max_uses IS NOT NULL AND use_count + 1 >= max_uses THEN 'exhausted' \
+                     ELSE status \
+                 END, \
+                 updated_at = $1 \
+             WHERE id = $2 \
+               AND status = 'active' \
+               AND (max_uses IS NULL OR use_count < max_uses) \
+               AND (expires_at IS NULL OR expires_at > NOW()) \
+             RETURNING {INVITE_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(now)
+            .bind(invite_id)
+            .fetch_optional(self.db.pool())
             .await
-            .map_err(DaoError::Mongo)?
+            .map_err(map_pg_err)?
             .ok_or_else(|| {
                 DaoError::Validation(
                     "Invite cannot be used (exhausted, expired, or revoked)".to_string(),
                 )
             })?;
 
-        // Auto-set status to Exhausted when use_count >= max_uses
-        if let Some(max) = invite.max_uses
-            && invite.use_count >= max
-        {
-            let _ = self
-                .base
-                .update_by_id(invite_id, doc! { "$set": { "status": "exhausted" } })
-                .await;
-        }
-
-        Ok(invite)
+        row_to_invite(&row)
     }
 
     pub async fn revoke(&self, invite_id: ObjectId, tenant_id: ObjectId) -> DaoResult<bool> {
-        self.base
-            .update_one(
-                doc! { "_id": invite_id, "tenant_id": tenant_id },
-                doc! { "$set": { "status": "revoked" } },
-            )
-            .await
+        let now = now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE invites SET status = 'revoked', updated_at = $1 \
+             WHERE id = $2 AND tenant_id = $3",
+        )
+        .bind(now)
+        .bind(invite_id)
+        .bind(tenant_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Validate that an invite is still usable.
@@ -190,7 +279,7 @@ impl InviteDao {
 
         // Check expiry
         if let Some(expires_at) = invite.expires_at
-            && DateTime::now().timestamp_millis() > expires_at.timestamp_millis()
+            && Utc::now().timestamp_millis() > expires_at.timestamp_millis()
         {
             return Err(DaoError::Validation("Invite has expired".to_string()));
         }

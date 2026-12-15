@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::flow_proto::{
     MHVF_MAX_UDP_PAYLOAD, MHVF_UDP_IDLE_TIMEOUT, MhvfChainHeader, MhvfCmd, MhvfRejectionError,
@@ -22,10 +22,12 @@ use crate::flow_proto::{
     encode_mhvf_udp_frame, mhvf_client_handshake_tcp, mhvf_client_handshake_udp,
 };
 use crate::ingress::{
-    IngressRouter, IngressServerHandle, relay_tcp_with_quota, relay_tcp_with_revocation,
+    INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, IngressRouter, IngressServerHandle,
+    relay_tcp_with_quota, relay_tcp_with_revocation,
 };
 use crate::quota::ActiveFlowPermit;
 use crate::topology::MAX_TRANSIT_CHAIN_HOPS;
+use crate::types::CancelToken;
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -48,12 +50,29 @@ impl MeshFlowServer {
         let local_addr = listener.local_addr()?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
+        let cancel = CancelToken::new();
 
         let sf = Arc::clone(&stop_flag);
         let sn = Arc::clone(&stop_notify);
+        let cancel_loop = cancel.clone();
+        let conn_sem = Arc::new(Semaphore::new(INGRESS_MAX_CONCURRENT_CONNS));
         let task = tokio::spawn(async move {
+            let mut children = tokio::task::JoinSet::new();
             while !sf.load(Ordering::Relaxed) {
+                while children.try_join_next().is_some() {}
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    _ = sn.notified() => break,
+                    _ = children.join_next(), if !children.is_empty() => continue,
+                    res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
                     _ = sn.notified() => break,
                     res = listener.accept() => {
                         match res {
@@ -61,15 +80,21 @@ impl MeshFlowServer {
                                 let _ = stream.set_nodelay(true);
                                 let auth = Arc::clone(&auth_table);
                                 let rt = Arc::clone(&router);
-                                tokio::spawn(async move {
-                                    if let Err(e) =
-                                        handle_mhvf_connection(stream, peer.ip(), auth, rt).await
-                                    {
-                                        tracing::debug!(
-                                            peer = %peer,
-                                            error = %e,
-                                            "MeshFlowServer connection ended with error"
-                                        );
+                                let cancel_conn = cancel_loop.clone();
+                                children.spawn(async move {
+                                    let _permit = permit;
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_conn.cancelled() => {}
+                                        res = handle_mhvf_connection(stream, peer.ip(), auth, rt) => {
+                                            if let Err(e) = res {
+                                                tracing::debug!(
+                                                    peer = %peer,
+                                                    error = %e,
+                                                    "MeshFlowServer connection ended with error"
+                                                );
+                                            }
+                                        }
                                     }
                                 });
                             }
@@ -80,12 +105,16 @@ impl MeshFlowServer {
                     }
                 }
             }
+            children.abort_all();
+            while children.join_next().await.is_some() {}
         });
 
         Ok(IngressServerHandle::new(
             local_addr,
             stop_flag,
             stop_notify,
+            cancel,
+            None,
             vec![task],
         ))
     }
@@ -152,13 +181,21 @@ pub async fn serve_mhvf_stream_chain_only_with_permit<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let req = match MhvfRequest::read_from(&mut stream).await {
-        Ok(r) => r,
-        Err(e) => {
+    let req = match tokio::time::timeout(
+        INGRESS_HANDSHAKE_TIMEOUT,
+        MhvfRequest::read_from(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
             let resp = MhvfResponse::err(MhvfStatus::Unsupported, e.to_string()).encode();
             let _ = stream.write_all(&resp).await;
             let _ = stream.flush().await;
             return Err(e);
+        }
+        Err(_) => {
+            return Err(anyhow::anyhow!("MHVF1 pre-auth handshake timeout"));
         }
     };
 
@@ -203,13 +240,21 @@ pub async fn serve_mhvf_stream_bound<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let req = match MhvfRequest::read_from(&mut stream).await {
-        Ok(r) => r,
-        Err(e) => {
+    let req = match tokio::time::timeout(
+        INGRESS_HANDSHAKE_TIMEOUT,
+        MhvfRequest::read_from(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
             let resp = MhvfResponse::err(MhvfStatus::Unsupported, e.to_string()).encode();
             let _ = stream.write_all(&resp).await;
             let _ = stream.flush().await;
             return Err(e);
+        }
+        Err(_) => {
+            return Err(anyhow::anyhow!("MHVF1 pre-auth handshake timeout"));
         }
     };
 

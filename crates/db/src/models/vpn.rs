@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use bson::{DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TEMPLATE_PRESET: &str = "xboard";
@@ -101,7 +102,7 @@ pub enum VpnGatewayApplyStateDb {
 /// (`vpn_user_grants`, unique `(tenant_id, user_id)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnUserGrant {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub user_id: ObjectId,
@@ -142,7 +143,7 @@ pub struct VpnUserGrant {
     #[serde(default)]
     pub suspended: bool,
     pub updated_by: ObjectId,
-    pub updated_at: DateTime,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl VpnUserGrant {
@@ -170,7 +171,7 @@ pub struct VpnTransitChainSpecDb {
 /// Admin transit policy (`vpn_transit_policies`, unique `(tenant_id, target_exit_node_id, target_user_id)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnTransitPolicy {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     /// `None` = tenant-wide or per-user default; `Some` = override for a specific Exit node.
@@ -198,7 +199,7 @@ pub struct VpnTransitPolicy {
     #[serde(default)]
     pub revision: u64,
     pub updated_by: ObjectId,
-    pub updated_at: DateTime,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl VpnTransitPolicy {
@@ -208,7 +209,7 @@ impl VpnTransitPolicy {
 /// Per-account Smart Mesh VPN routing profile (`vpn_user_profiles`, unique `(tenant_id, user_id)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnUserProfile {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub user_id: ObjectId,
@@ -228,7 +229,7 @@ pub struct VpnUserProfile {
     pub ipv6_policy: String,
     #[serde(default)]
     pub revision: u64,
-    pub updated_at: DateTime,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl VpnUserProfile {
@@ -247,7 +248,7 @@ impl VpnUserProfile {
             cn_bypass: true,
             ipv6_policy: default_ipv6_policy(),
             revision: 0,
-            updated_at: DateTime::now(),
+            updated_at: meshharbor_id::now_ms_truncated(),
         }
     }
 }
@@ -305,7 +306,7 @@ pub struct VpnCapsRecord {
 /// (`vpn_gateway_configs`, unique `(tenant_id, agent_id)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnGatewayConfig {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub agent_id: ObjectId,
@@ -344,13 +345,13 @@ pub struct VpnGatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied_at: Option<DateTime>,
+    pub applied_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub active_paths: Vec<VpnActivePathRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_caps: Option<VpnCapsRecord>,
     pub updated_by: ObjectId,
-    pub updated_at: DateTime,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl VpnGatewayConfig {
@@ -364,7 +365,7 @@ impl VpnGatewayConfig {
 /// compact JSON with ETag caching without rebuilding binaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnTemplateDoc {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub tenant_id: ObjectId,
     pub template_id: String,
@@ -376,7 +377,7 @@ pub struct VpnTemplateDoc {
     pub group_count: u32,
     pub rule_count: u32,
     pub updated_by: ObjectId,
-    pub updated_at: DateTime,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl VpnTemplateDoc {

@@ -199,9 +199,10 @@ impl X11Pointer {
     /// goes without a pointer, and its sidecar says so.
     pub fn open(origin: (i32, i32)) -> Option<Self> {
         use x11rb::protocol::xfixes::ConnectionExt as _;
-        let (conn, _screen) = x11rb::connect(None)
-            .map_err(|e| tracing::info!(%e, "recording: no X connection for the pointer"))
-            .ok()?;
+        let Some((conn, _screen)) = crate::virtual_desktop::connect_x11() else {
+            tracing::info!("recording: no X connection for the pointer");
+            return None;
+        };
         // The extension must be negotiated before any XFixes request is legal.
         // GetCursorImage is XFixes 1.0.
         let version = conn

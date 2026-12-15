@@ -8,11 +8,11 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -269,6 +269,8 @@ pub struct VlessOutbound {
     udp: bool,
     binder: SharedSocketBinder,
     domestic_dns: Vec<String>,
+    /// Per-outbound cached TLS config for standard non-Reality TLS (strictly isolated per outbound).
+    tls_cfg: OnceLock<Arc<rustls::ClientConfig>>,
 }
 
 impl VlessOutbound {
@@ -325,7 +327,21 @@ impl VlessOutbound {
             udp,
             binder,
             domestic_dns,
+            tls_cfg: OnceLock::new(),
         })
+    }
+
+    fn client_tls_config(&self) -> Result<Arc<rustls::ClientConfig>> {
+        if let Some(existing) = self.tls_cfg.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_rustls_client_config(
+            &self.alpn,
+            self.skip_cert_verify,
+            false,
+        )?);
+        let _ = self.tls_cfg.set(Arc::clone(&built));
+        Ok(built)
     }
 
     async fn dial_transport(&self) -> Result<OutboundStream> {
@@ -343,8 +359,7 @@ impl VlessOutbound {
             let reality_stream = reality_tls13_handshake(tcp, reality).await?;
             Box::new(reality_stream)
         } else if self.tls {
-            let tls_cfg = build_rustls_client_config(&self.alpn, self.skip_cert_verify, false)?;
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let connector = TlsConnector::from(self.client_tls_config()?);
             let sni = self.sni.as_deref().unwrap_or(&self.server);
             let tls_stream = connector
                 .connect(server_name_from_host(sni)?, tcp)
@@ -666,9 +681,14 @@ impl Tls13CipherSuite {
     }
 }
 
+enum ExpandedTls13Aead {
+    Aes128Gcm(Box<Aes128Gcm>),
+    Aes256Gcm(Box<Aes256Gcm>),
+    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+}
+
 pub(crate) struct TrafficCipher {
-    suite: Tls13CipherSuite,
-    key: Vec<u8>,
+    aead: ExpandedTls13Aead,
     iv: [u8; 12],
     seq: u64,
 }
@@ -679,12 +699,23 @@ impl TrafficCipher {
         let iv_vec = suite.hkdf_expand_label(secret, b"iv", &[], 12)?;
         let mut iv = [0u8; 12];
         iv.copy_from_slice(&iv_vec);
-        Ok(Self {
-            suite,
-            key,
-            iv,
-            seq: 0,
-        })
+        let aead = match suite {
+            Tls13CipherSuite::Aes128GcmSha256 => ExpandedTls13Aead::Aes128Gcm(Box::new(
+                Aes128Gcm::new_from_slice(&key)
+                    .map_err(|_| anyhow!("invalid TLS 1.3 AES-128-GCM key"))?,
+            )),
+            Tls13CipherSuite::Aes256GcmSha384 => ExpandedTls13Aead::Aes256Gcm(Box::new(
+                Aes256Gcm::new_from_slice(&key)
+                    .map_err(|_| anyhow!("invalid TLS 1.3 AES-256-GCM key"))?,
+            )),
+            Tls13CipherSuite::ChaCha20Poly1305Sha256 => {
+                ExpandedTls13Aead::ChaCha20Poly1305(Box::new(
+                    ChaCha20Poly1305::new_from_slice(&key)
+                        .map_err(|_| anyhow!("invalid TLS 1.3 ChaCha20-Poly1305 key"))?,
+                ))
+            }
+        };
+        Ok(Self { aead, iv, seq: 0 })
     }
 
     fn next_nonce(&mut self) -> [u8; 12] {
@@ -697,12 +728,15 @@ impl TrafficCipher {
         nonce
     }
 
-    pub(crate) fn encrypt_record(&mut self, content_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let mut inner = Vec::with_capacity(plaintext.len() + 1);
-        inner.extend_from_slice(plaintext);
-        inner.push(content_type);
-
-        let ct_len = inner.len() + 16;
+    /// Encrypt one TLS 1.3 record directly into `out` in-place using the pre-expanded AEAD
+    /// cipher (zero intermediate `inner` or `ct` Vec allocations!).
+    pub(crate) fn encrypt_record_into(
+        &mut self,
+        content_type: u8,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let ct_len = plaintext.len() + 1 + 16;
         let aad = [
             0x17u8,
             0x03,
@@ -710,47 +744,106 @@ impl TrafficCipher {
             ((ct_len >> 8) & 0xFF) as u8,
             (ct_len & 0xFF) as u8,
         ];
-        let nonce = self.next_nonce();
-        let ct = match self.suite {
-            Tls13CipherSuite::Aes128GcmSha256 => {
-                let c = Aes128Gcm::new_from_slice(&self.key).unwrap();
-                c.encrypt(
-                    Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: &inner,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| anyhow!("TLS 1.3 AES-128-GCM encrypt failed"))?
-            }
-            Tls13CipherSuite::Aes256GcmSha384 => {
-                let c = Aes256Gcm::new_from_slice(&self.key).unwrap();
-                c.encrypt(
-                    Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: &inner,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| anyhow!("TLS 1.3 AES-256-GCM encrypt failed"))?
-            }
-            Tls13CipherSuite::ChaCha20Poly1305Sha256 => {
-                let c = ChaCha20Poly1305::new_from_slice(&self.key).unwrap();
-                c.encrypt(
-                    chacha20poly1305::Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: &inner,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| anyhow!("TLS 1.3 ChaCha20-Poly1305 encrypt failed"))?
-            }
-        };
+        out.clear();
+        out.reserve(5 + ct_len);
+        out.extend_from_slice(&aad);
+        let payload_start = out.len();
+        out.extend_from_slice(plaintext);
+        out.push(content_type);
 
-        let mut rec = Vec::with_capacity(5 + ct.len());
-        rec.extend_from_slice(&aad);
-        rec.extend_from_slice(&ct);
+        let nonce = self.next_nonce();
+        let mut tag_bytes = [0u8; 16];
+        match &self.aead {
+            ExpandedTls13Aead::Aes128Gcm(c) => {
+                let tag = c
+                    .encrypt_in_place_detached(
+                        Nonce::from_slice(&nonce),
+                        &aad,
+                        &mut out[payload_start..],
+                    )
+                    .map_err(|_| anyhow!("TLS 1.3 AES-128-GCM encrypt failed"))?;
+                tag_bytes.copy_from_slice(tag.as_slice());
+            }
+            ExpandedTls13Aead::Aes256Gcm(c) => {
+                let tag = c
+                    .encrypt_in_place_detached(
+                        Nonce::from_slice(&nonce),
+                        &aad,
+                        &mut out[payload_start..],
+                    )
+                    .map_err(|_| anyhow!("TLS 1.3 AES-256-GCM encrypt failed"))?;
+                tag_bytes.copy_from_slice(tag.as_slice());
+            }
+            ExpandedTls13Aead::ChaCha20Poly1305(c) => {
+                let tag = c
+                    .encrypt_in_place_detached(
+                        chacha20poly1305::Nonce::from_slice(&nonce),
+                        &aad,
+                        &mut out[payload_start..],
+                    )
+                    .map_err(|_| anyhow!("TLS 1.3 ChaCha20-Poly1305 encrypt failed"))?;
+                tag_bytes.copy_from_slice(tag.as_slice());
+            }
+        }
+        out.extend_from_slice(&tag_bytes);
+        Ok(())
+    }
+
+    pub(crate) fn encrypt_record(&mut self, content_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let mut rec = Vec::with_capacity(5 + plaintext.len() + 17);
+        self.encrypt_record_into(content_type, plaintext, &mut rec)?;
         Ok(rec)
+    }
+
+    /// Decrypt one TLS 1.3 record body in-place using the pre-expanded AEAD cipher,
+    /// returning `(inner_content_type, plain_len)` so `buf[..plain_len]` holds the plaintext.
+    pub(crate) fn decrypt_record_in_place(
+        &mut self,
+        header: [u8; 5],
+        buf: &mut [u8],
+    ) -> Result<(u8, usize)> {
+        if buf.len() < 16 {
+            bail!("TLS 1.3 record ciphertext shorter than 16-byte AEAD tag");
+        }
+        let body_len = buf.len() - 16;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&buf[body_len..]);
+        let nonce = self.next_nonce();
+        match &self.aead {
+            ExpandedTls13Aead::Aes128Gcm(c) => c
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(&nonce),
+                    &header,
+                    &mut buf[..body_len],
+                    aes_gcm::Tag::from_slice(&tag),
+                )
+                .map_err(|_| anyhow!("TLS 1.3 AES-128-GCM decrypt failed"))?,
+            ExpandedTls13Aead::Aes256Gcm(c) => c
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(&nonce),
+                    &header,
+                    &mut buf[..body_len],
+                    aes_gcm::Tag::from_slice(&tag),
+                )
+                .map_err(|_| anyhow!("TLS 1.3 AES-256-GCM decrypt failed"))?,
+            ExpandedTls13Aead::ChaCha20Poly1305(c) => c
+                .decrypt_in_place_detached(
+                    chacha20poly1305::Nonce::from_slice(&nonce),
+                    &header,
+                    &mut buf[..body_len],
+                    chacha20poly1305::Tag::from_slice(&tag),
+                )
+                .map_err(|_| anyhow!("TLS 1.3 ChaCha20-Poly1305 decrypt failed"))?,
+        }
+        let mut end = body_len;
+        while end > 0 && buf[end - 1] == 0 {
+            end -= 1;
+        }
+        if end == 0 {
+            bail!("TLS 1.3 record missing inner content type");
+        }
+        let ct = buf[end - 1];
+        Ok((ct, end - 1))
     }
 
     pub(crate) fn decrypt_record(
@@ -758,49 +851,10 @@ impl TrafficCipher {
         header: [u8; 5],
         ciphertext: &[u8],
     ) -> Result<(u8, Vec<u8>)> {
-        let nonce = self.next_nonce();
-        let mut plain = match self.suite {
-            Tls13CipherSuite::Aes128GcmSha256 => {
-                let c = Aes128Gcm::new_from_slice(&self.key).unwrap();
-                c.decrypt(
-                    Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: ciphertext,
-                        aad: &header,
-                    },
-                )
-                .map_err(|_| anyhow!("TLS 1.3 AES-128-GCM decrypt failed"))?
-            }
-            Tls13CipherSuite::Aes256GcmSha384 => {
-                let c = Aes256Gcm::new_from_slice(&self.key).unwrap();
-                c.decrypt(
-                    Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: ciphertext,
-                        aad: &header,
-                    },
-                )
-                .map_err(|_| anyhow!("TLS 1.3 AES-256-GCM decrypt failed"))?
-            }
-            Tls13CipherSuite::ChaCha20Poly1305Sha256 => {
-                let c = ChaCha20Poly1305::new_from_slice(&self.key).unwrap();
-                c.decrypt(
-                    chacha20poly1305::Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: ciphertext,
-                        aad: &header,
-                    },
-                )
-                .map_err(|_| anyhow!("TLS 1.3 ChaCha20-Poly1305 decrypt failed"))?
-            }
-        };
-        while plain.last() == Some(&0) {
-            plain.pop();
-        }
-        let ct = plain
-            .pop()
-            .ok_or_else(|| anyhow!("TLS 1.3 record missing inner content type"))?;
-        Ok((ct, plain))
+        let mut buf = ciphertext.to_vec();
+        let (ct, plain_len) = self.decrypt_record_in_place(header, &mut buf)?;
+        buf.truncate(plain_len);
+        Ok((ct, buf))
     }
 }
 
@@ -1259,7 +1313,7 @@ pub async fn reality_tls13_handshake<S: AsyncRead + AsyncWrite + Unpin + Send + 
 
 enum RecReadState {
     Header { buf: [u8; 5], pos: usize },
-    Body { hdr: [u8; 5], buf: Vec<u8>, pos: usize },
+    Body { hdr: [u8; 5], target_len: usize, pos: usize },
 }
 
 pub struct RealityTlsStream<S> {
@@ -1268,6 +1322,7 @@ pub struct RealityTlsStream<S> {
     rx: TrafficCipher,
     tx_pending: Vec<u8>,
     tx_pending_pos: usize,
+    rx_body_buf: Vec<u8>,
     rx_state: RecReadState,
     rx_plain: VecDeque<u8>,
     eof: bool,
@@ -1281,6 +1336,7 @@ impl<S> RealityTlsStream<S> {
             rx,
             tx_pending: Vec::new(),
             tx_pending_pos: 0,
+            rx_body_buf: Vec::new(),
             rx_state: RecReadState::Header {
                 buf: [0u8; 5],
                 pos: 0,
@@ -1299,12 +1355,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityTlsStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-        if !this.rx_plain.is_empty() {
-            let n = crate::outbounds::copy_vecdeque_to_readbuf(&mut this.rx_plain, out);
-            if n > 0 {
-                return Poll::Ready(Ok(()));
+            if !this.rx_plain.is_empty() {
+                let n = crate::outbounds::copy_vecdeque_to_readbuf(&mut this.rx_plain, out);
+                if n > 0 {
+                    return Poll::Ready(Ok(()));
+                }
             }
-        }
             if this.eof {
                 return Poll::Ready(Ok(()));
             }
@@ -1334,15 +1390,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityTlsStream<S> {
                             "TLS 1.3 record too large",
                         )));
                     }
+                    this.rx_body_buf.resize(len, 0);
                     this.rx_state = RecReadState::Body {
                         hdr,
-                        buf: vec![0u8; len],
+                        target_len: len,
                         pos: 0,
                     };
                 }
-                RecReadState::Body { hdr, buf, pos } => {
-                    while *pos < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*pos..]);
+                RecReadState::Body {
+                    hdr,
+                    target_len,
+                    pos,
+                } => {
+                    let target = *target_len;
+                    while *pos < target {
+                        let mut rb = ReadBuf::new(&mut this.rx_body_buf[*pos..target]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1359,7 +1421,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityTlsStream<S> {
                         }
                     }
                     let rec_hdr = *hdr;
-                    let body = std::mem::take(buf);
                     this.rx_state = RecReadState::Header {
                         buf: [0u8; 5],
                         pos: 0,
@@ -1372,12 +1433,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityTlsStream<S> {
                         this.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    let (inner_ct, plain) = this
+                    let (inner_ct, plain_len) = this
                         .rx
-                        .decrypt_record(rec_hdr, &body)
+                        .decrypt_record_in_place(rec_hdr, &mut this.rx_body_buf[..target])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     match inner_ct {
-                        0x17 => this.rx_plain.extend(plain),
+                        0x17 => this.rx_plain.extend(&this.rx_body_buf[..plain_len]),
                         0x16 => continue,
                         0x15 => {
                             this.eof = true;
@@ -1420,9 +1481,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
             return Poll::Ready(Ok(0));
         }
         let chunk = &buf[..buf.len().min(16384)];
-        this.tx_pending = this
-            .tx
-            .encrypt_record(0x17, chunk)
+        this.tx
+            .encrypt_record_into(0x17, chunk, &mut this.tx_pending)
             .map_err(io::Error::other)?;
 
         while this.tx_pending_pos < this.tx_pending.len() {

@@ -1,15 +1,78 @@
-//! Real standalone Mongo admission regressions. No mock database or transactions.
-use bson::{doc, oid::ObjectId};
+//! Real standalone PostgreSQL 17 admission regressions. No mock database.
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{NodeRef, OverlayNode};
 use meshharbor_services::dao::overlay_node::{NewOverlayNode, OverlayNodeDao};
-use mongodb::{Client, Database};
 
-async fn fixture() -> (Database, OverlayNodeDao, OverlayNode) {
-    let uri =
-        std::env::var("MESHHARBOR_KEY_FENCE_MONGO").expect("explicit owned Mongo fixture required");
-    let client = Client::with_uri_str(uri).await.unwrap();
-    let db = client.database(&format!("b4_key_fence_{}", ObjectId::new().to_hex()));
-    let dao = OverlayNodeDao::new(&db);
+const DEFAULT_PG_URL: &str = "postgres://postgres:postgres@127.0.0.1:5432/meshharbor_test";
+
+struct TestDb {
+    url: String,
+    schema: String,
+    db: Database,
+}
+
+impl TestDb {
+    async fn new() -> Self {
+        let url = std::env::var("MESHHARBOR__DATABASE__URL")
+            .unwrap_or_else(|_| DEFAULT_PG_URL.to_string());
+        let schema = format!("b4_key_fence_{}", ObjectId::new().to_hex());
+        let db = Database::connect_with_schema(&url, &schema, 4)
+            .await
+            .expect("connect_with_schema");
+        db.run_migrations().await.expect("run_migrations");
+        Self { url, schema, db }
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let url = self.url.clone();
+        let schema = self.schema.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(3))
+                    .connect(&url)
+                    .await
+                {
+                    // Terminate any pooled connection from this test still parked
+                    // `idle in transaction` (SQLx async rollback cannot run while
+                    // Drop blocks the current-thread Tokio runtime) before dropping.
+                    let _ = sqlx::query(
+                        "SELECT pg_terminate_backend(pid) \
+                         FROM ( \
+                             SELECT DISTINCT l.pid \
+                             FROM pg_locks l \
+                             JOIN pg_class c ON c.oid = l.relation \
+                             JOIN pg_namespace n ON n.oid = c.relnamespace \
+                             WHERE n.nspname = $1 AND l.pid <> pg_backend_pid() \
+                         ) stuck",
+                    )
+                    .bind(&schema)
+                    .execute(&pool)
+                    .await;
+                    let _ = sqlx::query("SET lock_timeout = '5s'").execute(&pool).await;
+                    let sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+                    let _ = sqlx::query(&sql).execute(&pool).await;
+                    pool.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+async fn fixture() -> (TestDb, OverlayNodeDao, OverlayNode) {
+    let test_db = TestDb::new().await;
+    let dao = OverlayNodeDao::new(&test_db.db);
     let node = dao
         .create(NewOverlayNode {
             supports_invite_deadlines: true,
@@ -40,7 +103,7 @@ async fn fixture() -> (Database, OverlayNodeDao, OverlayNode) {
         })
         .await
         .unwrap();
-    (db, dao, node)
+    (test_db, dao, node)
 }
 
 async fn join(
@@ -73,17 +136,16 @@ async fn join(
 
 #[tokio::test]
 async fn persisted_rotation_refuses_old_config_after_dao_restart() {
-    let (db, dao, node) = fixture().await;
+    let (test_db, dao, node) = fixture().await;
     join(&dao, &node, "new-key", 1).await.unwrap();
     drop(dao);
-    let restarted = OverlayNodeDao::new(&db);
+    let restarted = OverlayNodeDao::new(&test_db.db);
     assert!(
         join(&restarted, &node, "old-key", 0).await.is_err(),
         "a persisted new identity must not admit the old config after restart"
     );
     assert_eq!(
         restarted
-            .base
             .find_by_id(node.id.unwrap())
             .await
             .unwrap()
@@ -106,11 +168,11 @@ async fn persisted_rotation_refuses_old_config_after_dao_restart() {
 
 #[tokio::test]
 async fn current_reconnect_is_idempotent_and_retired_key_cannot_aba_at_a_higher_epoch() {
-    let (db, dao, node) = fixture().await;
+    let (test_db, dao, node) = fixture().await;
     join(&dao, &node, "old-key", 0).await.unwrap();
     join(&dao, &node, "new-key", 1).await.unwrap();
     join(&dao, &node, "new-key", 1).await.unwrap();
-    let reread = OverlayNodeDao::new(&db);
+    let reread = OverlayNodeDao::new(&test_db.db);
     assert!(join(&reread, &node, "old-key", 2).await.is_err());
     assert!(join(&reread, &node, "new-key", 0).await.is_err());
     assert!(join(&reread, &node, "other-key", 1).await.is_err());
@@ -156,12 +218,11 @@ async fn concurrent_distinct_keys_cannot_both_win_the_same_generation() {
 
 #[tokio::test]
 async fn tombstone_is_never_reanimated_by_a_stale_join() {
-    let (_db, dao, node) = fixture().await;
+    let (_test_db, dao, node) = fixture().await;
     dao.release(node.id.unwrap()).await.unwrap().unwrap();
     assert!(join(&dao, &node, "new-key", 1).await.is_err());
     assert!(
-        dao.base
-            .find_by_id(node.id.unwrap())
+        dao.find_by_id(node.id.unwrap())
             .await
             .unwrap()
             .deleted_at
@@ -176,14 +237,16 @@ async fn tombstone_is_never_reanimated_by_a_stale_join() {
 
 #[tokio::test]
 async fn failed_atomic_rotation_does_not_retire_the_still_current_key() {
-    let (db, dao, node) = fixture().await;
-    db.run_command(doc! { "collMod": OverlayNode::COLLECTION,
-    "validator": { "wg_public_key": { "$ne": "write-rejected-key" } },
-    "validationLevel": "strict", "validationAction": "error" })
-        .await
-        .unwrap();
+    let (test_db, dao, node) = fixture().await;
+    sqlx::query(
+        "ALTER TABLE overlay_nodes \
+         ADD CONSTRAINT chk_test_reject_key CHECK (wg_public_key <> 'write-rejected-key')",
+    )
+    .execute(test_db.db.pool())
+    .await
+    .unwrap();
     assert!(join(&dao, &node, "write-rejected-key", 1).await.is_err());
-    let reread = OverlayNodeDao::new(&db);
+    let reread = OverlayNodeDao::new(&test_db.db);
     assert!(
         reread
             .accepts_current_key(node.id.unwrap(), "old-key", 0)
@@ -197,13 +260,12 @@ async fn failed_atomic_rotation_does_not_retire_the_still_current_key() {
 
 #[tokio::test]
 async fn a_legacy_row_missing_epoch_is_a_zero_baseline_not_an_unknown_history_guess() {
-    let (_db, dao, node) = fixture().await;
-    dao.base
-        .collection()
-        .update_one(
-            doc! { "_id": node.id.unwrap() },
-            doc! { "$unset": { "key_epoch": "" } },
-        )
+    let (test_db, dao, node) = fixture().await;
+    // In PostgreSQL, `key_epoch BIGINT NOT NULL DEFAULT 0` enforces the zero baseline
+    // at the schema level when a legacy/default row omits `key_epoch`.
+    sqlx::query("UPDATE overlay_nodes SET key_epoch = DEFAULT WHERE id = $1")
+        .bind(node.id.unwrap())
+        .execute(test_db.db.pool())
         .await
         .unwrap();
     assert!(
@@ -391,7 +453,7 @@ async fn b4_key_expiration_refuses_admission_and_same_key_rejoin_without_sliding
     );
 
     // Expire the key in the past.
-    let past = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 5_000);
+    let past = from_millis(now_ms_truncated().timestamp_millis() - 5_000);
     dao.set_key_expires_at(node_id, Some(past)).await.unwrap();
     assert!(
         !dao.accepts_current_key(node_id, "old-key", 0)
@@ -410,7 +472,7 @@ async fn b4_key_expiration_refuses_admission_and_same_key_rejoin_without_sliding
 
     // Sweeping due expirations marks reauth_required = true and retires the expired key.
     let swept = dao
-        .expire_keys_due(node.network_id, bson::DateTime::now())
+        .expire_keys_due(node.network_id, now_ms_truncated())
         .await
         .unwrap();
     assert_eq!(swept.len(), 1);
@@ -421,7 +483,7 @@ async fn b4_key_expiration_refuses_admission_and_same_key_rejoin_without_sliding
     let staged_ttl = dao.set_key_ttl(node_id, Some(300)).await.unwrap();
     assert!(staged_ttl.reauth_required);
     assert_eq!(staged_ttl.key_ttl_secs, Some(300));
-    assert!(!staged_ttl.is_key_authorized_at(bson::DateTime::now()));
+    assert!(!staged_ttl.is_key_authorized_at(now_ms_truncated()));
     assert!(
         !dao.accepts_current_key(node_id, "old-key", 0)
             .await
@@ -503,7 +565,7 @@ async fn b4_immediate_key_revocation_fences_current_key_and_requires_fresh_rotat
     assert!(revoked.reauth_required);
     assert!(revoked.key_revoked_at.is_some());
     assert!(
-        !revoked.is_key_authorized_at(bson::DateTime::now()),
+        !revoked.is_key_authorized_at(now_ms_truncated()),
         "revoked node must not be authorized"
     );
     assert!(
@@ -523,7 +585,7 @@ async fn b4_immediate_key_revocation_fences_current_key_and_requires_fresh_rotat
     let recovered = join(&dao, &node, "fresh-post-revoke-key", 1).await.unwrap();
     assert!(!recovered.reauth_required);
     assert!(recovered.key_revoked_at.is_none());
-    assert!(recovered.is_key_authorized_at(bson::DateTime::now()));
+    assert!(recovered.is_key_authorized_at(now_ms_truncated()));
     assert!(
         dao.accepts_current_key(node_id, "fresh-post-revoke-key", 1)
             .await
@@ -567,7 +629,7 @@ async fn b4_retired_wg_keys_bounded_slice_and_default_ttl_floor_and_pre_expiry_w
     // 3. Pre-expiry lead window (`list_keys_expiring_soon`):
     // Configure 60s TTL (lead window = 15s). Initially (~60s remaining), not yet due for pre-rotation.
     let with_ttl = dao.set_key_ttl(node_id, Some(60)).await.unwrap();
-    let now = bson::DateTime::now();
+    let now = now_ms_truncated();
     assert!(!with_ttl.should_pre_rotate_key_at(now));
     assert!(
         dao.list_keys_expiring_soon(node.network_id, now)
@@ -577,7 +639,7 @@ async fn b4_retired_wg_keys_bounded_slice_and_default_ttl_floor_and_pre_expiry_w
     );
 
     // Move key_expires_at to now + 10s (inside the 15s pre-expiry lead window, still authorized).
-    let soon = bson::DateTime::from_millis(now.timestamp_millis() + 10_000);
+    let soon = from_millis(now.timestamp_millis() + 10_000);
     let updated = dao.set_key_expires_at(node_id, Some(soon)).await.unwrap();
     assert!(updated.is_key_authorized_at(now));
     assert!(updated.should_pre_rotate_key_at(now));
@@ -597,7 +659,7 @@ async fn b4_retired_wg_keys_bounded_slice_and_default_ttl_floor_and_pre_expiry_w
 
     // 4. `find_same_machine_rejected_key_node` identifies same-machine tombstones with expired TTL
     //    while returning `None` when a different machine presents that key.
-    let past = bson::DateTime::from_millis(now.timestamp_millis() - 5_000);
+    let past = from_millis(now.timestamp_millis() - 5_000);
     dao.set_key_expires_at(node_id, Some(past)).await.unwrap();
     let _ = dao.release(node_id).await.unwrap();
     assert!(

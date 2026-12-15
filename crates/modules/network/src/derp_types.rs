@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use tokio::sync::mpsc;
 

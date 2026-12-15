@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::ClientMsg;
 use meshharbord::host_mute::{HostMute, Speakers};
 use meshharbord::privacy::{self, CurtainHost, PrivacyCtx};

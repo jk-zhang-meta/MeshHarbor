@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 use axum::extract::ws::{Message, WebSocket};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use futures::stream::SplitSink;
 use std::sync::Arc;
@@ -37,12 +37,14 @@ impl WsStorage {
     pub fn remove(&self, user_id: &ObjectId, connection_id: &str, sender: &WsSender) {
         if let Some(mut senders) = self.connections.get_mut(user_id) {
             senders.retain(|s| !Arc::ptr_eq(s, sender));
-            if senders.is_empty() {
-                drop(senders);
-                self.connections.remove(user_id);
-            }
         }
-        self.connection_map.remove(connection_id);
+        // Atomically prune the user entry only if it is still empty under the
+        // shard write lock, preventing a concurrent `add()` from losing its
+        // newly registered sender.
+        self.connections
+            .remove_if(user_id, |_, senders| senders.is_empty());
+        self.connection_map
+            .remove_if(connection_id, |_, (_, s)| Arc::ptr_eq(s, sender));
     }
 
     pub fn get_senders(&self, user_id: &ObjectId) -> Vec<WsSender> {

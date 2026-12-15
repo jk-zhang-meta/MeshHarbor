@@ -139,7 +139,7 @@ fn host_disconnect_grace_from(raw: Option<&str>) -> Duration {
 
 /// The one message the host's Disconnect puts on the wire. A function so a
 /// test can hold the daemon to the spelling the viewer and the audit key on.
-fn host_disconnect_terminate(session_id: bson::oid::ObjectId) -> ClientMsg {
+fn host_disconnect_terminate(session_id: meshharbor_id::ObjectId) -> ClientMsg {
     ClientMsg::Terminate {
         session_id,
         reason: EndReason::HostDisconnect,
@@ -151,7 +151,7 @@ fn host_disconnect_terminate(session_id: bson::oid::ObjectId) -> ClientMsg {
 /// every server already knows, and the limit a newer one names to the viewer
 /// and the audit (an older server ignores `limit` and ends the session as
 /// `IdleTimeout` all the same).
-fn idle_terminate(session_id: bson::oid::ObjectId) -> ClientMsg {
+fn idle_terminate(session_id: meshharbor_id::ObjectId) -> ClientMsg {
     ClientMsg::Terminate {
         session_id,
         reason: EndReason::IdleTimeout,
@@ -170,7 +170,7 @@ enum DeviceEnd {
 }
 
 impl DeviceEnd {
-    fn terminate(self, session_id: bson::oid::ObjectId) -> ClientMsg {
+    fn terminate(self, session_id: meshharbor_id::ObjectId) -> ClientMsg {
         match self {
             Self::HostDisconnect => host_disconnect_terminate(session_id),
             Self::Idle => idle_terminate(session_id),
@@ -188,9 +188,9 @@ impl DeviceEnd {
 /// The next session the device ends, from either channel. Both `recv`s are
 /// cancel-safe, so losing the outer `select!` drops no hand-back.
 async fn device_end(
-    kill_rx: &mut mpsc::Receiver<bson::oid::ObjectId>,
-    idle_rx: &mut mpsc::Receiver<bson::oid::ObjectId>,
-) -> Option<(bson::oid::ObjectId, DeviceEnd)> {
+    kill_rx: &mut mpsc::Receiver<meshharbor_id::ObjectId>,
+    idle_rx: &mut mpsc::Receiver<meshharbor_id::ObjectId>,
+) -> Option<(meshharbor_id::ObjectId, DeviceEnd)> {
     tokio::select! {
         Some(sid) = kill_rx.recv() => Some((sid, DeviceEnd::HostDisconnect)),
         Some(sid) = idle_rx.recv() => Some((sid, DeviceEnd::Idle)),
@@ -207,7 +207,7 @@ async fn device_end(
 /// through here so that it never happens without a line.
 pub(crate) async fn close_within_budget(
     close: impl std::future::Future<Output = ()>,
-    session: bson::oid::ObjectId,
+    session: meshharbor_id::ObjectId,
     why: &'static str,
 ) {
     if tokio::time::timeout(PEER_CLOSE_BUDGET, close)
@@ -265,9 +265,9 @@ pub(crate) struct PendingFileChildParent {
 
 #[derive(Clone)]
 pub(crate) struct FileChildParentScope {
-    pub(crate) session_id: bson::oid::ObjectId,
-    pub(crate) agent_id: bson::oid::ObjectId,
-    pub(crate) controller_user_id: bson::oid::ObjectId,
+    pub(crate) session_id: meshharbor_id::ObjectId,
+    pub(crate) agent_id: meshharbor_id::ObjectId,
+    pub(crate) controller_user_id: meshharbor_id::ObjectId,
     pub(crate) permissions: meshharbor_remote_control::permissions::Permissions,
 }
 
@@ -302,7 +302,7 @@ impl PendingFileChildParent {
                 )
             );
         let scope = if local_ordinary {
-            bson::oid::ObjectId::parse_str(agent_id)
+            meshharbor_id::ObjectId::parse_str(agent_id)
                 .ok()
                 .filter(|id| id.to_hex() == agent_id)
                 .map(|agent_id| FileChildParentScope {
@@ -380,7 +380,7 @@ impl PendingFileChildParent {
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "recording"), allow(dead_code))]
 pub(crate) struct RecordMeta {
-    controller_user_id: bson::oid::ObjectId,
+    controller_user_id: meshharbor_id::ObjectId,
     /// `Some(window)` = the session was consented on the host, so a
     /// recording asks again; `None` = auto-granted.
     prompt_window: Option<Duration>,
@@ -471,7 +471,7 @@ fn complete_local_consent(
     decision: crate::consent::Decision,
     have_surface: bool,
     external_cfg: Option<&crate::remote_config::RemoteConfigServices>,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     pending: Option<&PendingFileChildParent>,
 ) -> Option<ConsentReply> {
     let Some(mut reply) = consent_reply(decision, have_surface) else {
@@ -793,7 +793,7 @@ pub struct OrgCtx {
     /// Active RC session IDs owned by this signaling loop (primary loop shares
     /// this set with `DaemonState` so `retire_primary_runtime` disconnects ONLY
     /// primary RC sessions and leaves surviving secondary org sessions intact).
-    pub active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<bson::oid::ObjectId>>>,
+    pub active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<meshharbor_id::ObjectId>>>,
     /// Unified Smart Mesh VPN runtime manager (primary enrollment only).
     pub vpn: Option<Arc<crate::vpn::VpnRuntimeManager>>,
 }
@@ -871,7 +871,7 @@ impl OrgCtx {
     /// `DaemonState` so primary retirement never disconnects secondary orgs.
     pub fn with_active_rc_sessions(
         mut self,
-        active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<bson::oid::ObjectId>>>,
+        active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<meshharbor_id::ObjectId>>>,
     ) -> Self {
         self.active_rc_sessions = active_rc_sessions;
         self
@@ -1148,7 +1148,7 @@ pub async fn run(
     // reconnects. A `kill_tx` clone is retained below for the whole loop
     // so the channel never fully closes — a closed receiver would busy-
     // spin the select! — even when the overlay is disabled.
-    let (kill_tx, mut kill_rx) = mpsc::channel::<bson::oid::ObjectId>(4);
+    let (kill_tx, mut kill_rx) = mpsc::channel::<meshharbor_id::ObjectId>(4);
     // #1754 — where a tunnel peer reports that its client is gone, so the
     // loop reaps it without waiting for a `rc:tunnel.terminate` that an
     // older client, a crashed one or a dead network never sends. Same
@@ -1178,7 +1178,7 @@ pub async fn run(
     // for the loop's life so the receiver never closes and never busy-spins
     // the `select!`. A hand-back during a reconnect gap is drained by the next
     // connection, whose maps no longer hold the session: nothing to end.
-    let (idle_tx, mut idle_rx) = mpsc::channel::<bson::oid::ObjectId>(16);
+    let (idle_tx, mut idle_rx) = mpsc::channel::<meshharbor_id::ObjectId>(16);
     // FR-102 P9d — where a live session's carrier observation reports that it
     // has LANDED, so this loop sends ONE `rc:session.stats` for it promptly
     // instead of waiting for the free-running 30 s tick (a session shorter than
@@ -1190,7 +1190,7 @@ pub async fn run(
     // sender held for the loop's life so the receiver never closes and never
     // busy-spins the `select!`. Each live peer gets a clone via
     // `handle_server_msg` → `AgentPeer::new`.
-    let (carrier_ready_tx, mut carrier_ready_rx) = mpsc::channel::<bson::oid::ObjectId>(32);
+    let (carrier_ready_tx, mut carrier_ready_rx) = mpsc::channel::<meshharbor_id::ObjectId>(32);
     // rc.307 (B) — multi-region DERP admission-ticket cache, hoisted from
     // connect_once scope: the PERSISTENT overlay runtime's regional-DERP
     // factory captures this slot ONCE, so a per-connection slot went stale
@@ -2052,13 +2052,19 @@ pub async fn run(
                 // kept the redial is flat (`kept_redial_wait`): a claim the
                 // server has not answered by the deadline is a claim refused,
                 // and the ladder's later steps are longer than the window.
-                let wait = tokio::time::sleep(kept_redial_wait(backoff, table.has_kept()));
+                let has_kept = table.has_kept() || side_holds_any(&side);
+                let wait = tokio::time::sleep(jittered_reconnect_wait(backoff, has_kept));
                 tokio::pin!(wait);
                 loop {
                     let kept = table.has_kept() || side_holds_any(&side);
                     tokio::select! {
                         _ = &mut wait => {
-                            backoff = (backoff * 2).min(Duration::from_secs(60));
+                            let cap = if kept {
+                                Duration::from_secs(60)
+                            } else {
+                                UNKEPT_BACKOFF_MAX
+                            };
+                            backoff = (backoff * 2).min(cap);
                             break;
                         },
                         // netstate PR-2b — the network moved: retry NOW with a
@@ -2481,7 +2487,7 @@ async fn connect_once(
     delegation: &mut crate::delegate::Delegation,
     // Overlay "Disconnect" → session ObjectId to tear down. Borrowed
     // (not owned) so the same receiver survives across reconnects.
-    kill_rx: &mut mpsc::Receiver<bson::oid::ObjectId>,
+    kill_rx: &mut mpsc::Receiver<meshharbor_id::ObjectId>,
     // FR-27 — Approve/Deny from a NATIVE consent panel.
     consent_rx: &mut mpsc::Receiver<(String, bool)>,
     // #1754 — the tunnel-peer reap channel: the sender every new tunnel
@@ -2497,14 +2503,14 @@ async fn connect_once(
     // FR-101 P4b-2 — the idle-limit channel: the sender each live session's
     // watcher gets a clone of, and the receiver the device-end arm drains
     // beside `kill_rx`. Both borrowed from `run` so they span reconnects.
-    idle_tx: &mpsc::Sender<bson::oid::ObjectId>,
-    idle_rx: &mut mpsc::Receiver<bson::oid::ObjectId>,
+    idle_tx: &mpsc::Sender<meshharbor_id::ObjectId>,
+    idle_rx: &mut mpsc::Receiver<meshharbor_id::ObjectId>,
     // FR-102 P9d — handed (cloned) to every live session's peer so its carrier
     // observation can signal this loop, and the receiver the `carrier_ready_rx`
     // arm drains. Both borrowed from `run` so they span reconnects (see the
     // channel's doc).
-    carrier_ready_tx: &mpsc::Sender<bson::oid::ObjectId>,
-    carrier_ready_rx: &mut mpsc::Receiver<bson::oid::ObjectId>,
+    carrier_ready_tx: &mpsc::Sender<meshharbor_id::ObjectId>,
+    carrier_ready_rx: &mut mpsc::Receiver<meshharbor_id::ObjectId>,
     // FR-130 P2a — the org's sessions, borrowed from `run` so a kept one
     // outlives this connection. Every exit below detaches or closes them.
     peers: &mut SessionTable,
@@ -2651,10 +2657,12 @@ async fn connect_once(
         delegation.host().is_some(),
     );
     let kept_sessions = peers.begin_connection(survive).await;
+    let default_route_vpn_initial = crate::egress_probe::default_route_vpn();
     let mut hello_caps = stub_caps(
         cfg.overlay_multi_org,
         ctx.is_primary,
         crate::mgmt_entry::allowed_port(cfg).is_some(),
+        default_route_vpn_initial,
     );
     crate::session_table::apply_resume_word(&mut hello_caps.rpc, survive);
     // FR-94 — `exec-system` on exactly the connection of the device this
@@ -2954,7 +2962,7 @@ async fn connect_once(
                 let weak = t.downgrade();
                 let hook: crate::localapi_state::RttSampleHook =
                     Arc::new(move |node_hex: &str, rtt_ms: u32| {
-                        let Ok(node_id) = bson::oid::ObjectId::parse_str(node_hex) else {
+                        let Ok(node_id) = meshharbor_id::ObjectId::parse_str(node_hex) else {
                             return;
                         };
                         if let Some(tx) = weak.upgrade() {
@@ -2986,23 +2994,23 @@ async fn connect_once(
     // at `rc:sdp.offer` time to drive the track + encoder). Entries are
     // removed when the peer is built; orphaned entries (session
     // cancelled before SDP) get cleaned when the session is terminated.
-    let mut pending_codecs: HashMap<bson::oid::ObjectId, String> = HashMap::new();
+    let mut pending_codecs: HashMap<meshharbor_id::ObjectId, String> = HashMap::new();
     // Y.3: same lifecycle as `pending_codecs` but for the negotiated
     // video transport. Inserted when `rc:session.request` arrives,
     // consumed when `rc:sdp.offer` builds the AgentPeer + media pump.
     // `Some("data-channel-vp9-444")` flips the pump into DC mode;
     // None is the legacy WebRTC track.
-    let mut pending_transports: HashMap<bson::oid::ObjectId, Option<String>> = HashMap::new();
+    let mut pending_transports: HashMap<meshharbor_id::ObjectId, Option<String>> = HashMap::new();
     // rc.62: same lifecycle as `pending_transports` but for the
     // per-session VP9 chroma override forwarded from the controller's
     // `rc:session.request.chroma_pref`. `None` → fall back to the
     // agent's `MESHHARBORD_VP9_CHROMA` env-var default.
-    let mut pending_chroma: HashMap<bson::oid::ObjectId, Option<String>> = HashMap::new();
+    let mut pending_chroma: HashMap<meshharbor_id::ObjectId, Option<String>> = HashMap::new();
     // FR-17 — whether THIS controller can parse the framed DataChannel wire
     // format. Same lifecycle as `pending_chroma`: stashed by the Request
     // handler, consumed when the peer is built, cleared on WS teardown.
-    let mut pending_chunk_framing: HashMap<bson::oid::ObjectId, bool> = HashMap::new();
-    let mut pending_wire_caps: HashMap<bson::oid::ObjectId, crate::peer::SessionWireCaps> =
+    let mut pending_chunk_framing: HashMap<meshharbor_id::ObjectId, bool> = HashMap::new();
+    let mut pending_wire_caps: HashMap<meshharbor_id::ObjectId, crate::peer::SessionWireCaps> =
         HashMap::new();
     // Same lifecycle as `pending_transports`/`pending_chroma` but for the
     // opt-in system-audio flag forwarded from the controller's
@@ -3010,7 +3018,7 @@ async fn connect_once(
     // track. Inserted when `rc:request` arrives, consumed at
     // `rc:sdp.offer` time where the AgentPeer + (optional) audio pump
     // are built.
-    let mut pending_audio: HashMap<bson::oid::ObjectId, bool> = HashMap::new();
+    let mut pending_audio: HashMap<meshharbor_id::ObjectId, bool> = HashMap::new();
     // Clipboard-v2 hardening: session permission bitfield from
     // `rc:request`, consumed at `rc:sdp.offer` time so the AgentPeer's
     // DC handlers can enforce it (today: the clipboard handler).
@@ -3018,19 +3026,19 @@ async fn connect_once(
     // `Permissions` default (VIEW | INPUT | CLIPBOARD), which matches
     // pre-v2 behavior.
     let mut pending_permissions: HashMap<
-        bson::oid::ObjectId,
+        meshharbor_id::ObjectId,
         meshharbor_remote_control::permissions::Permissions,
     > = HashMap::new();
     // P6 — (controller display name, device-policy input mode) from
     // `rc:request`, consumed at `rc:sdp.offer` so AgentPeer can register
     // the session with the InputArbiter (participants rail + mode seed).
-    let mut pending_session_meta: HashMap<bson::oid::ObjectId, SessionMeta> = HashMap::new();
+    let mut pending_session_meta: HashMap<meshharbor_id::ObjectId, SessionMeta> = HashMap::new();
     // T2.10d: one `AgentTunnelPeer` per active `meshharbor`
     // session. Distinct map from `peers` (remote-control sessions)
     // because the namespaces don't overlap and the lifecycles
     // differ — tunnel peers live until `TunnelTerminate` /
     // disconnect; rc peers live until session-end.
-    let mut tunnel_peers: HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>> =
+    let mut tunnel_peers: HashMap<meshharbor_id::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>> =
         HashMap::new();
     // Phase 1d (quic-v1): one `AgentQuicPeer` per active tunnel session
     // negotiated onto the QUIC transport. Separate map from
@@ -3619,6 +3627,7 @@ async fn connect_once(
                         cfg.overlay_multi_org,
                         ctx.is_primary,
                         crate::mgmt_entry::allowed_port(cfg).is_some(),
+                        default_route_vpn_now,
                     );
                     crate::exec_service::apply_word(&mut c.rpc, exec_system_now);
                     crate::ssh_service::apply_word(&mut c.rpc, ssh_system_now);
@@ -3966,6 +3975,7 @@ async fn connect_once(
                 );
                 crate::extauth::end_session(remote_cfg, sid);
                 indicator.hide_session(sid.to_hex());
+                notify_rc_session_lifecycle_changed();
                 watchdog::tick(ctx.pump);
             }
             Some(reap) = tunnel_reap_rx.recv() => {
@@ -4082,7 +4092,7 @@ async fn connect_once(
                     // `Request` arm would have means the `SdpOffer` handler
                     // needs no delegation-specific branch at all.
                     crate::delegate::WorkerInbound::Params(p) => {
-                        match bson::oid::ObjectId::parse_str(&p.session_id) {
+                        match meshharbor_id::ObjectId::parse_str(&p.session_id) {
                             Ok(sid) => {
                                 if !shared_leases.note_optional(sid, p.shared_lease.as_ref()) {
                                     continue;
@@ -4107,7 +4117,7 @@ async fn connect_once(
                                 // refuses `unavailable`, as before.
                                 let record = p.record.and_then(|r| {
                                     Some(RecordMeta {
-                                        controller_user_id: bson::oid::ObjectId::parse_str(
+                                        controller_user_id: meshharbor_id::ObjectId::parse_str(
                                             &r.controller_user_id,
                                         )
                                         .ok()?,
@@ -4661,20 +4671,20 @@ async fn handle_server_msg(
     shared_leases: &mut crate::shared_lease::SharedLeases,
     shared_ssh: &mut crate::ssh_shared_bridge::SharedSshTargets,
     peers: &mut SessionTable,
-    pending_codecs: &mut HashMap<bson::oid::ObjectId, String>,
-    pending_transports: &mut HashMap<bson::oid::ObjectId, Option<String>>,
-    pending_chroma: &mut HashMap<bson::oid::ObjectId, Option<String>>,
-    pending_chunk_framing: &mut HashMap<bson::oid::ObjectId, bool>,
-    pending_wire_caps: &mut HashMap<bson::oid::ObjectId, crate::peer::SessionWireCaps>,
-    pending_audio: &mut HashMap<bson::oid::ObjectId, bool>,
+    pending_codecs: &mut HashMap<meshharbor_id::ObjectId, String>,
+    pending_transports: &mut HashMap<meshharbor_id::ObjectId, Option<String>>,
+    pending_chroma: &mut HashMap<meshharbor_id::ObjectId, Option<String>>,
+    pending_chunk_framing: &mut HashMap<meshharbor_id::ObjectId, bool>,
+    pending_wire_caps: &mut HashMap<meshharbor_id::ObjectId, crate::peer::SessionWireCaps>,
+    pending_audio: &mut HashMap<meshharbor_id::ObjectId, bool>,
     pending_permissions: &mut HashMap<
-        bson::oid::ObjectId,
+        meshharbor_id::ObjectId,
         meshharbor_remote_control::permissions::Permissions,
     >,
-    pending_session_meta: &mut HashMap<bson::oid::ObjectId, SessionMeta>,
-    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
+    pending_session_meta: &mut HashMap<meshharbor_id::ObjectId, SessionMeta>,
+    tunnel_peers: &mut HashMap<meshharbor_id::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
     tunnel_quic_peers: &mut HashMap<
-        bson::oid::ObjectId,
+        meshharbor_id::ObjectId,
         Arc<crate::tunnel::quic_peer::AgentQuicPeer>,
     >,
     outbound_tx: &mpsc::Sender<ClientMsg>,
@@ -4688,7 +4698,7 @@ async fn handle_server_msg(
     // FR-101 P4b-2 — handed (cloned) to every live session with an idle
     // limit, so its watcher can hand the session back to this org loop's
     // `idle_rx` arm to be ended.
-    idle_tx: &mpsc::Sender<bson::oid::ObjectId>,
+    idle_tx: &mpsc::Sender<meshharbor_id::ObjectId>,
     encoder_preference: crate::encode::EncoderPreference,
     indicator: &ViewerIndicator,
     consent_broker: &crate::consent::ConsentBroker,
@@ -4719,7 +4729,7 @@ async fn handle_server_msg(
     // the wrong identity for a delegated session, and `delegated` is
     // per-message, not per-connection, because the worker serves its own
     // sessions under its own row as well.
-    carrier_ready_tx: &mpsc::Sender<bson::oid::ObjectId>,
+    carrier_ready_tx: &mpsc::Sender<meshharbor_id::ObjectId>,
 ) -> Result<(), ConnectError> {
     // Do not send a child through the ordinary offer's Off/Audit policy,
     // delegation, or ordinary peer construction.
@@ -6427,6 +6437,7 @@ async fn handle_server_msg(
                     permissions.wire_names(),
                     banner_org,
                 );
+                notify_rc_session_lifecycle_changed();
             }
 
             if let Err(e) = reply_for_session(
@@ -6453,6 +6464,7 @@ async fn handle_server_msg(
                     set.remove(&session_id);
                 }
                 indicator.hide_session(session_id.to_hex());
+                notify_rc_session_lifecycle_changed();
                 close_within_budget(peer.close(), session_id, "answer_send_failed").await;
                 return Err(ConnectError::Transient(e.context("sending answer")));
             }
@@ -6601,6 +6613,7 @@ async fn handle_server_msg(
             // of the delegation branch, which a delegated Terminate never
             // gets past.)
             indicator.hide_session(session_id.to_hex());
+            notify_rc_session_lifecycle_changed();
         }
 
         ServerMsg::Error {
@@ -8393,7 +8406,7 @@ fn server_msg_tag(text: &str) -> Option<&str> {
 /// no-op when the map is empty (normal for agents that never serve
 /// a tunnel).
 async fn close_all_tunnel_peers(
-    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
+    tunnel_peers: &mut HashMap<meshharbor_id::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
 ) {
     if tunnel_peers.is_empty() {
         return;
@@ -8432,8 +8445,8 @@ impl ReapedTunnelPeer {
 /// for the same session — a peer's own close fires the same handlers — a
 /// no-op rather than a second close and a second terminate.
 fn take_reaped_tunnel_peer(
-    session_id: bson::oid::ObjectId,
-    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
+    session_id: meshharbor_id::ObjectId,
+    tunnel_peers: &mut HashMap<meshharbor_id::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
     tunnel_quic_peers: &mut TunnelQuicPeers,
 ) -> Option<ReapedTunnelPeer> {
     let webrtc = tunnel_peers.remove(&session_id);
@@ -8472,7 +8485,7 @@ async fn close_all_tunnel_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers) {
 /// peers) can't leak sockets without bound; a dropped peer self-closes via
 /// its #602 Drop.
 /// A control-WS session's live QUIC tunnel peers, keyed by tunnel session id.
-type TunnelQuicPeers = HashMap<bson::oid::ObjectId, Arc<crate::tunnel::quic_peer::AgentQuicPeer>>;
+type TunnelQuicPeers = HashMap<meshharbor_id::ObjectId, Arc<crate::tunnel::quic_peer::AgentQuicPeer>>;
 
 static TUNNEL_QUIC_SURVIVAL: std::sync::LazyLock<
     std::sync::Mutex<std::collections::BTreeMap<String, TunnelQuicPeers>>,
@@ -8672,7 +8685,7 @@ async fn next_delegated(
 /// flushes it when the answer lands.
 /// One `rc:session.stats` for `session_id`.
 fn session_stats_msg(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     t: &crate::peer::SessionTelemetry,
     transfers: meshharbor_remote_control::signaling::Transfers,
 ) -> ClientMsg {
@@ -8729,7 +8742,7 @@ fn session_stats_msg(
 /// never tear down a working session, and the heartbeat frame is what proves
 /// liveness. Returns whether a sample was queued.
 async fn send_one_session_stats(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     peer: &AgentPeer,
     pump: &'static str,
 ) -> bool {
@@ -8774,7 +8787,7 @@ async fn send_one_session_stats(
 /// [`SESSION_STATS_BUDGET`]: a sample of zeros could overwrite the live
 /// totals of a session the server has not ended yet.
 pub(crate) async fn final_session_stats(
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     peer: &AgentPeer,
 ) -> Option<ClientMsg> {
     let transfers = crate::session_telemetry::counters(session_id).take_transfers();
@@ -8867,7 +8880,36 @@ fn stub_displays() -> Vec<DisplayInfo> {
     crate::displays::enumerate()
 }
 
-fn stub_caps(multi_org_tun: bool, is_primary: bool, entry_eligible: bool) -> AgentCaps {
+const UNKEPT_BACKOFF_MAX: Duration = Duration::from_secs(120);
+
+/// Apply ±35% jitter to unkept WS reconnect waits (clamped to `[500 ms, 120 s]`)
+/// so fleet outages do not create thundering-herd reconnect spikes, while
+/// keeping continuity-critical `kept` redials strictly flat at [`KEPT_REDIAL`].
+fn jittered_reconnect_wait(backoff: Duration, kept: bool) -> Duration {
+    let base = kept_redial_wait(backoff, kept);
+    if kept {
+        return base;
+    }
+    use rand::Rng;
+    let cap_ms = UNKEPT_BACKOFF_MAX.as_millis() as u64;
+    let base_ms = (base.as_millis().min(u128::from(u64::MAX)) as u64).min(cap_ms);
+    let min_ms = (base_ms * 65 / 100).max(500).min(cap_ms);
+    let max_ms = (base_ms * 135 / 100).min(cap_ms).max(min_ms);
+    Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
+}
+
+fn notify_rc_session_lifecycle_changed() {
+    crate::power::notify_change();
+    #[cfg(unix)]
+    crate::delegate_worker::notify_sessions_changed();
+}
+
+fn stub_caps(
+    multi_org_tun: bool,
+    is_primary: bool,
+    entry_eligible: bool,
+    default_route_vpn: bool,
+) -> AgentCaps {
     // Real probe via encode::caps; replaces the empty-vec stub. The
     // resulting AgentCaps populates the rc:agent.hello payload, which
     // the server persists into the agents collection and surfaces in
@@ -8947,7 +8989,8 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, entry_eligible: bool) -> Age
     caps.two_factor = meshharbor_node_core::two_factor::active();
     // FR-138 — report whether the OS IPv4/IPv6 default route currently sits on a VPN/virtual
     // interface so the server holds last_clean_zone_id instead of following the VPN exit.
-    caps.default_route_vpn = crate::egress_probe::default_route_vpn();
+    // Sampled once by the caller and passed in so hello/heartbeat do not probe the routing table twice.
+    caps.default_route_vpn = default_route_vpn;
     // `detect()` is memoized and config-blind, so the one capability that
     // depends on the host's config gets appended here: `tun` says "this
     // daemon's TUN is already muxed — a second org can join the mesh
@@ -9054,18 +9097,18 @@ fn stamp_sw_capacity(cells: &mut [meshharbor_remote_control::models::VideoCell],
 /// timed-out, or terminated sessions never leak `pending_wire_caps` or siblings.
 #[allow(clippy::too_many_arguments)]
 fn clear_pending_session(
-    session_id: &bson::oid::ObjectId,
-    pending_codecs: &mut HashMap<bson::oid::ObjectId, String>,
-    pending_transports: &mut HashMap<bson::oid::ObjectId, Option<String>>,
-    pending_chroma: &mut HashMap<bson::oid::ObjectId, Option<String>>,
-    pending_chunk_framing: &mut HashMap<bson::oid::ObjectId, bool>,
-    pending_wire_caps: &mut HashMap<bson::oid::ObjectId, crate::peer::SessionWireCaps>,
-    pending_audio: &mut HashMap<bson::oid::ObjectId, bool>,
+    session_id: &meshharbor_id::ObjectId,
+    pending_codecs: &mut HashMap<meshharbor_id::ObjectId, String>,
+    pending_transports: &mut HashMap<meshharbor_id::ObjectId, Option<String>>,
+    pending_chroma: &mut HashMap<meshharbor_id::ObjectId, Option<String>>,
+    pending_chunk_framing: &mut HashMap<meshharbor_id::ObjectId, bool>,
+    pending_wire_caps: &mut HashMap<meshharbor_id::ObjectId, crate::peer::SessionWireCaps>,
+    pending_audio: &mut HashMap<meshharbor_id::ObjectId, bool>,
     pending_permissions: &mut HashMap<
-        bson::oid::ObjectId,
+        meshharbor_id::ObjectId,
         meshharbor_remote_control::permissions::Permissions,
     >,
-    pending_session_meta: &mut HashMap<bson::oid::ObjectId, SessionMeta>,
+    pending_session_meta: &mut HashMap<meshharbor_id::ObjectId, SessionMeta>,
 ) {
     pending_codecs.remove(session_id);
     pending_transports.remove(session_id);
@@ -9297,8 +9340,8 @@ async fn serving_kept<F: std::future::Future>(
     fut: F,
     table: &mut SessionTable,
     side: &mut Option<DelegatedSide>,
-    kill_rx: &mut mpsc::Receiver<bson::oid::ObjectId>,
-    idle_rx: &mut mpsc::Receiver<bson::oid::ObjectId>,
+    kill_rx: &mut mpsc::Receiver<meshharbor_id::ObjectId>,
+    idle_rx: &mut mpsc::Receiver<meshharbor_id::ObjectId>,
     indicator: &ViewerIndicator,
 ) -> F::Output {
     tokio::pin!(fut);
@@ -9330,7 +9373,7 @@ pub(crate) struct DelegatedSide {
     channel: mpsc::Sender<ClientMsg>,
     /// B2 — sessions whose params said `keepable`, until their offer puts them
     /// on the table or their end comes. Bounded, oldest out.
-    keepable: std::collections::VecDeque<bson::oid::ObjectId>,
+    keepable: std::collections::VecDeque<meshharbor_id::ObjectId>,
 }
 
 /// More than the device's capacity can ever ask for at once.
@@ -9352,7 +9395,7 @@ impl DelegatedSide {
 
     /// B2 — a session's params arrived: one the daemon will claim is noted,
     /// and its messages go to this table.
-    fn note_params(&mut self, session_id: bson::oid::ObjectId, keepable: bool) {
+    fn note_params(&mut self, session_id: meshharbor_id::ObjectId, keepable: bool) {
         self.keepable.retain(|s| *s != session_id);
         if keepable {
             self.keepable.push_back(session_id);
@@ -9371,7 +9414,7 @@ impl DelegatedSide {
 
     /// B2 — a message about `session_id` was served here: once the table holds
     /// it, or it ended, it needs no note.
-    fn served(&mut self, session_id: bson::oid::ObjectId, ended: bool) {
+    fn served(&mut self, session_id: meshharbor_id::ObjectId, ended: bool) {
         if ended || self.table.holds(&session_id) {
             self.keepable.retain(|s| *s != session_id);
         }
@@ -9464,7 +9507,7 @@ fn side_holds_any(side: &Option<DelegatedSide>) -> bool {
 /// device-end arm sends it; [`end_in_gap`] sends none.
 async fn end_delegated_by_device<P: crate::session_table::TablePeer>(
     table: &mut SessionTable<P>,
-    sid: bson::oid::ObjectId,
+    sid: meshharbor_id::ObjectId,
     end: DeviceEnd,
     last_sample: bool,
 ) {
@@ -9499,7 +9542,7 @@ async fn end_delegated_by_device<P: crate::session_table::TablePeer>(
 async fn end_in_gap(
     table: &mut SessionTable,
     side: &mut Option<DelegatedSide>,
-    sid: bson::oid::ObjectId,
+    sid: meshharbor_id::ObjectId,
     end: DeviceEnd,
     indicator: &ViewerIndicator,
 ) {
@@ -9531,6 +9574,7 @@ async fn end_in_gap(
             crate::recording::remote::host_ended(sid);
             table.queue_end(end.terminate(sid));
             indicator.hide_session(sid.to_hex());
+            notify_rc_session_lifecycle_changed();
         }
     }
 }
@@ -9569,7 +9613,7 @@ mod tests {
     #[tokio::test]
     async fn auto_grant_consent_completion_records_parent_without_reviving_closed_or_denied() {
         use crate::consent::{ConsentBroker, Decision, Mode};
-        use bson::oid::ObjectId;
+        use meshharbor_id::ObjectId;
         use meshharbor_remote_control::permissions::Permissions;
 
         let session_id = ObjectId::parse_str("111111111111111111111111").unwrap();
@@ -9671,7 +9715,7 @@ mod tests {
         };
         use base64::Engine;
         use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-        use bson::oid::ObjectId;
+        use meshharbor_id::ObjectId;
         use meshharbor_remote_control::permissions::Permissions;
         use meshharbor_remote_control::signaling::{
             FileChildDirection, FileChildOfferProof, file_child_offer_transcript, peer_auth_verify,
@@ -9955,7 +9999,7 @@ mod tests {
         };
         use base64::Engine;
         use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-        use bson::oid::ObjectId;
+        use meshharbor_id::ObjectId;
         use meshharbor_remote_control::permissions::Permissions;
         use meshharbor_remote_control::signaling::{
             FileChildDirection, FileChildOfferProof, file_child_offer_transcript, peer_auth_verify,
@@ -10190,7 +10234,7 @@ mod tests {
     /// builder copies the telemetry through rather than defaulting it.
     #[test]
     fn a_session_stats_sample_carries_real_telemetry_and_the_carrier() {
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let t = crate::peer::SessionTelemetry {
             bytes_sent: 1_234,
             bytes_recv: 5_678,
@@ -10236,14 +10280,14 @@ mod tests {
             carrier: Some(crate::session_carrier::SessionCarrier::Unknown),
             ..Default::default()
         };
-        match session_stats_msg(bson::oid::ObjectId::new(), &unknown, Default::default()) {
+        match session_stats_msg(meshharbor_id::ObjectId::new(), &unknown, Default::default()) {
             ClientMsg::SessionStats { carrier, .. } => {
                 assert_eq!(carrier.as_deref(), Some("unknown"))
             }
             other => panic!("wrong variant: {other:?}"),
         }
         let none = crate::peer::SessionTelemetry::default();
-        match session_stats_msg(bson::oid::ObjectId::new(), &none, Default::default()) {
+        match session_stats_msg(meshharbor_id::ObjectId::new(), &none, Default::default()) {
             ClientMsg::SessionStats { carrier, .. } => assert_eq!(carrier, None),
             other => panic!("wrong variant: {other:?}"),
         }
@@ -10254,7 +10298,7 @@ mod tests {
     /// sender it is constructed with (the FR-43 P2b-2 seam). Never offered
     /// anything, so it gathers no ICE and its telemetry answers at once.
     async fn peer_with_sender(
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         tx: mpsc::Sender<ClientMsg>,
     ) -> AgentPeer {
         AgentPeer::new(
@@ -10289,7 +10333,7 @@ mod tests {
     /// both the 30 s tick and the carrier-ready arm call.
     #[tokio::test]
     async fn a_session_stats_sample_leaves_through_the_peers_own_sender() {
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let (a_tx, mut a_rx) = mpsc::channel::<ClientMsg>(8);
         let peer = peer_with_sender(sid, a_tx).await;
         peer.record_carrier_for_test(crate::session_carrier::SessionCarrier::OverlayTurn);
@@ -10330,7 +10374,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_or_closed_sender_restores_the_file_notes_and_sends_nothing() {
         use meshharbor_remote_control::signaling::TransferDirection;
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         // Capacity one: the first sample fills it.
         let (a_tx, mut a_rx) = mpsc::channel::<ClientMsg>(1);
         let peer = peer_with_sender(sid, a_tx).await;
@@ -10391,7 +10435,7 @@ mod tests {
     /// daemon giving the session up, which is a different story.
     #[test]
     fn a_host_disconnect_terminates_as_host_disconnect() {
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let msg = host_disconnect_terminate(sid);
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""t":"rc:terminate""#), "{json}");
@@ -10415,7 +10459,7 @@ mod tests {
     /// the agent. The host's Disconnect is untouched by it.
     #[test]
     fn an_idle_end_terminates_as_idle_timeout_naming_the_limit() {
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         let json = serde_json::to_string(&DeviceEnd::Idle.terminate(sid)).unwrap();
         assert!(json.contains(r#""t":"rc:terminate""#), "{json}");
         assert!(json.contains(r#""reason":"idle_timeout""#), "{json}");
@@ -10433,7 +10477,7 @@ mod tests {
     async fn either_channel_ends_a_session() {
         let (kill_tx, mut kill_rx) = mpsc::channel(1);
         let (idle_tx, mut idle_rx) = mpsc::channel(1);
-        let (a, b) = (bson::oid::ObjectId::new(), bson::oid::ObjectId::new());
+        let (a, b) = (meshharbor_id::ObjectId::new(), meshharbor_id::ObjectId::new());
         idle_tx.send(a).await.unwrap();
         assert_eq!(
             device_end(&mut kill_rx, &mut idle_rx).await,
@@ -10520,7 +10564,7 @@ mod tests {
     /// A QUIC tunnel peer on loopback, as the `TunnelQuicSetup` arm builds
     /// one, for the map helpers below.
     fn quic_peer_for(
-        sid: bson::oid::ObjectId,
+        sid: meshharbor_id::ObjectId,
         reap_tx: &crate::tunnel::reap::ReapSender,
     ) -> Arc<crate::tunnel::quic_peer::AgentQuicPeer> {
         Arc::new(
@@ -10544,13 +10588,13 @@ mod tests {
         let mut quic_peers: TunnelQuicPeers = HashMap::new();
         let (reap_tx, _reap_rx) = mpsc::channel(8);
 
-        let unknown = bson::oid::ObjectId::new();
+        let unknown = meshharbor_id::ObjectId::new();
         assert!(
             take_reaped_tunnel_peer(unknown, &mut tunnel_peers, &mut quic_peers).is_none(),
             "a session no map holds takes nothing"
         );
 
-        let sid = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
         quic_peers.insert(sid, quic_peer_for(sid, &reap_tx));
         let first = take_reaped_tunnel_peer(sid, &mut tunnel_peers, &mut quic_peers)
             .expect("the held session is taken");
@@ -10574,8 +10618,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_reclaim_drops_a_parked_quic_peer_whose_connection_ended() {
         let (reap_tx, _reap_rx) = mpsc::channel(8);
-        let live_sid = bson::oid::ObjectId::new();
-        let dead_sid = bson::oid::ObjectId::new();
+        let live_sid = meshharbor_id::ObjectId::new();
+        let dead_sid = meshharbor_id::ObjectId::new();
         let live = quic_peer_for(live_sid, &reap_tx);
         let dead = quic_peer_for(dead_sid, &reap_tx);
         // End the dead one's accept task the way a client's departure
@@ -11256,7 +11300,7 @@ mod tests {
 
     #[tokio::test]
     async fn stub_caps_advertises_frontier_caps_and_negotiates_subset() {
-        let caps = stub_caps(false, true, false);
+        let caps = stub_caps(false, true, false, false);
         for v in ["lossless-tiles", "dc-fec", "frame-telemetry"] {
             assert!(
                 caps.video.iter().any(|c| c == v),
@@ -11315,8 +11359,8 @@ mod tests {
 
     #[test]
     fn clear_pending_session_removes_pending_wire_caps_and_siblings() {
-        let sid = bson::oid::ObjectId::new();
-        let other = bson::oid::ObjectId::new();
+        let sid = meshharbor_id::ObjectId::new();
+        let other = meshharbor_id::ObjectId::new();
         let mut codecs = HashMap::new();
         let mut transports = HashMap::new();
         let mut chroma = HashMap::new();

@@ -94,14 +94,14 @@ pub struct PendingOffers {
 
 #[derive(Default)]
 struct Table {
-    sessions: HashMap<bson::oid::ObjectId, Pending>,
+    sessions: HashMap<meshharbor_id::ObjectId, Pending>,
     /// Noting order, for evicting the oldest past the cap: a clock read in a
     /// tight loop can tie, an increment cannot.
     next_seq: u64,
 }
 
 struct Pending {
-    user_id: bson::oid::ObjectId,
+    user_id: meshharbor_id::ObjectId,
     /// `(offer fingerprint, nonce)` while an offer that asked is unanswered.
     asked: Option<(String, String)>,
     /// FR-100 P1c — what the device concluded about the browser that made the
@@ -120,7 +120,7 @@ const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 impl PendingOffers {
     /// An in-org session's request reached this daemon: remember who asked.
     /// An external session is never noted: FR-52's own MAC binds it.
-    pub fn note_request(&self, session_id: bson::oid::ObjectId, user_id: bson::oid::ObjectId) {
+    pub fn note_request(&self, session_id: meshharbor_id::ObjectId, user_id: meshharbor_id::ObjectId) {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         table
@@ -156,7 +156,7 @@ impl PendingOffers {
     /// never answered with a signature made for another offer.
     pub fn note_offer(
         &self,
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         offer_sdp: &str,
         ask: Option<&meshharbor_remote_control::signaling::PeerAuthOffer>,
     ) {
@@ -189,7 +189,7 @@ impl PendingOffers {
     }
 
     /// The session ended: nothing more to sign for it.
-    pub fn forget(&self, session_id: bson::oid::ObjectId) {
+    pub fn forget(&self, session_id: meshharbor_id::ObjectId) {
         self.table
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -199,7 +199,7 @@ impl PendingOffers {
 
     /// What signing this offer's answer needs, consumed: one answer per
     /// offer. The controller stays noted for a re-offer.
-    fn take(&self, session_id: bson::oid::ObjectId) -> Option<Asked> {
+    fn take(&self, session_id: meshharbor_id::ObjectId) -> Option<Asked> {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let pending = table.sessions.get_mut(&session_id)?;
         let (offer_fingerprint, nonce) = pending.asked.take()?;
@@ -219,7 +219,7 @@ impl PendingOffers {
     /// any delegation, for the reason `note_offer` is.
     pub fn judge_offer(
         &self,
-        session_id: bson::oid::ObjectId,
+        session_id: meshharbor_id::ObjectId,
         offer_sdp: &str,
         ask: Option<&meshharbor_remote_control::signaling::PeerAuthOffer>,
         check: &OfferCheck<'_>,
@@ -244,7 +244,7 @@ impl PendingOffers {
 
     /// FR-100 P1c — the verdict on `session_id`'s current offer, consumed: one
     /// report per offer, as one signature per offer.
-    fn take_verdict(&self, session_id: bson::oid::ObjectId) -> Option<Verdict> {
+    fn take_verdict(&self, session_id: meshharbor_id::ObjectId) -> Option<Verdict> {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         table.sessions.get_mut(&session_id)?.verdict.take()
     }
@@ -252,7 +252,7 @@ impl PendingOffers {
 
 /// An offer that asked for a signed answer, taken from the table to sign.
 struct Asked {
-    user_id: bson::oid::ObjectId,
+    user_id: meshharbor_id::ObjectId,
     offer_fingerprint: String,
     nonce: String,
 }
@@ -267,7 +267,7 @@ pub fn sign_answer(
     config_path: &Path,
     tenant_id: &str,
     agent_id: &str,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     answer_sdp: &str,
 ) -> Option<meshharbor_remote_control::signaling::PeerAuthAnswer> {
     let asked = offers.take(session_id)?;
@@ -296,7 +296,7 @@ fn signed_answer(
     config_path: &Path,
     tenant_id: &str,
     agent_id: &str,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     asked: &Asked,
     answer_sdp: &str,
 ) -> Result<meshharbor_remote_control::signaling::PeerAuthAnswer, String> {
@@ -360,7 +360,7 @@ pub fn sign_outbound(
 pub fn answer_verdict(
     offers: &PendingOffers,
     policy: PeerAuthPolicy,
-    session_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
     external: bool,
 ) -> Option<String> {
     if policy == PeerAuthPolicy::Off {
@@ -424,8 +424,8 @@ pub struct OfferCheck<'a> {
 /// new. A key that cannot be remembered still reads `Unknown`: the signature
 /// held, but nothing vouches for the key yet.
 fn judge(
-    session_id: bson::oid::ObjectId,
-    user_id: bson::oid::ObjectId,
+    session_id: meshharbor_id::ObjectId,
+    user_id: meshharbor_id::ObjectId,
     offer_sdp: &str,
     ask: Option<&meshharbor_remote_control::signaling::PeerAuthOffer>,
     check: &OfferCheck<'_>,
@@ -513,7 +513,7 @@ fn pins_path(config_path: &Path, tenant_id: &str) -> Result<PathBuf, String> {
 fn remember(
     config_path: &Path,
     tenant_id: &str,
-    user_id: bson::oid::ObjectId,
+    user_id: meshharbor_id::ObjectId,
     key: &str,
 ) -> Result<bool, String> {
     static PINS: OnceLock<Mutex<HashMap<PathBuf, PinFile>>> = OnceLock::new();
@@ -539,9 +539,8 @@ fn remember(
     let keys = next.users.entry(user).or_default();
     keys.push(PinnedKey {
         key: key.to_string(),
-        first_seen: bson::DateTime::now()
-            .try_to_rfc3339_string()
-            .unwrap_or_default(),
+        first_seen: meshharbor_id::now_ms_truncated()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     if keys.len() > MAX_KEYS_PER_USER {
         let excess = keys.len() - MAX_KEYS_PER_USER;
@@ -937,7 +936,7 @@ mod tests {
 
     // ─── P1b — signing the answer ───────────────────────────────────────
 
-    use bson::oid::ObjectId;
+    use meshharbor_id::ObjectId;
     use meshharbor_remote_control::signaling::{
         ClientMsg, PeerAuthAnswer, PeerAuthOffer, peer_auth_transcript, peer_auth_verify,
     };

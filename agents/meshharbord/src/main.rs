@@ -15,6 +15,19 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+
+// On Linux GNU builds, use jemalloc with a single background purge thread and
+// bounded arenas/decay so short-lived buffers return to the OS cleanly instead
+// of fragmenting across dozens of glibc arenas. C/libvpx allocations remain on
+// glibc and still benefit from `pin_mmap_threshold` + `mem_trim`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static MALLOC_CONF: &[u8] =
+    b"background_thread:true,max_background_threads:1,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:4\0";
 #[cfg(target_os = "windows")]
 use meshharbord::dpi;
 #[cfg(target_os = "macos")]
@@ -34,8 +47,6 @@ use meshharbord::{
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tunnel_core::env::node_env;
-#[cfg(target_os = "linux")]
-use tunnel_core::env::node_env_os;
 
 #[derive(Debug, Parser)]
 #[command(name = "meshharbord", version, about, long_about = None)]
@@ -2830,6 +2841,46 @@ where
     Ok(cli)
 }
 
+/// Bounded Tokio worker count for the daemon: avoids spawning 32+ idle Tokio
+/// worker threads on high-core boxes while keeping headroom for concurrent
+/// overlay/RC/LocalAPI work.
+fn daemon_worker_threads() -> usize {
+    if cfg!(feature = "router") {
+        2
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4)
+    }
+}
+
+/// Build the daemon's bounded multi-thread Tokio runtime.
+///
+/// Deliberately preserves Tokio's default `max_blocking_threads` (512): Windows
+/// ConPTY holds 3 long-lived blocking tasks per active PTY, so capping blocking
+/// threads aggressively would starve PTY and `spawn_blocking` workloads.
+fn build_daemon_runtime() -> Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .enable_all()
+        .worker_threads(daemon_worker_threads())
+        .thread_keep_alive(std::time::Duration::from_secs(5));
+    #[cfg(all(feature = "router", not(debug_assertions)))]
+    builder.thread_stack_size(1024 * 1024);
+    builder.build().context("building daemon tokio runtime")
+}
+
+/// Build the lightweight single-threaded Tokio runtime for embedded `mh` CLI
+/// invocations (`<= 3` idle threads instead of a full daemon worker pool).
+fn build_cli_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .build()
+        .context("building embedded CLI tokio runtime")
+}
+
 /// FR-27 — on macOS with the native consent panel, tokio may NOT own the main
 /// thread.
 ///
@@ -2858,28 +2909,21 @@ fn main() -> Result<()> {
     // daemon restarts/updates. Runs before logging, config, or instance lock.
     #[cfg(feature = "ssh-server")]
     meshharbord::ssh_pty_host::exit_if_requested();
-    #[cfg(feature = "ssh-server")]
-    meshharbord::ssh_pty_host::exit_if_requested();
     exit_for_cli_help_or_version();
     if meshharbord::tcc_recovery::probe_if_requested()? {
         return Ok(());
     }
-    // The embedded CLI must still short-circuit before any of this — and it
-    // must NOT hand the main thread to AppKit, since a CLI call has to be able
-    // to return an exit code.
+    // The embedded CLI must short-circuit BEFORE AppKit and BEFORE building the
+    // multi-thread daemon runtime, using a minimal current-thread runtime.
     if let Some(argv) = embedded_cli_args() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = build_cli_runtime()?;
         return rt.block_on(meshharbor_cli::cli::run_from(
             argv,
             meshharbor_cli::cli::Origin::EmbeddedInDaemon,
         ));
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let rt = build_daemon_runtime()?;
     std::thread::Builder::new()
         .name("meshharbord-main".into())
         .spawn(move || {
@@ -2913,11 +2957,10 @@ fn main() -> Result<()> {
     meshharbord::indicator::mac::run_main_loop();
 }
 
-/// Exactly what `#[tokio::main]` expanded to — a multi-thread runtime with
-/// every driver enabled, `block_on` the daemon, drop the runtime — spelled out
-/// for one reason: FR-84 D3's requested restart must pick its exit code only
-/// AFTER the runtime is gone, so its teardown is the one every other clean
-/// exit (an auto-update, a SIGTERM) already gets. Nothing else changes.
+/// Exactly what `#[tokio::main]` expanded to — a bounded multi-thread runtime
+/// with every driver enabled, `block_on` the daemon, drop the runtime — spelled
+/// out so FR-84 D3's requested restart picks its exit code AFTER teardown and
+/// embedded `mh` CLI invocations dispatch early on a `current_thread` runtime.
 #[cfg(not(all(target_os = "macos", feature = "viewer-indicator-macos")))]
 fn main() -> Result<()> {
     #[cfg(windows)]
@@ -2937,6 +2980,15 @@ fn main() -> Result<()> {
     meshharbord::ssh_pty_host::exit_if_requested();
 
     exit_for_cli_help_or_version();
+    // P3e lever D — dispatch embedded `mh` CLI BEFORE building the daemon
+    // multi-thread runtime across ALL OSes so `mh` runs on `current_thread`.
+    if let Some(argv) = embedded_cli_args() {
+        let rt = build_cli_runtime()?;
+        return rt.block_on(meshharbor_cli::cli::run_from(
+            argv,
+            meshharbor_cli::cli::Origin::EmbeddedInDaemon,
+        ));
+    }
     #[cfg(windows)]
     if let Ok(default_cfg) = meshharbor_node_core::config::default_config_path() {
         let _ = meshharbor_node_core::config::heal_windows_per_user_config_acl_if_needed(
@@ -2951,11 +3003,7 @@ fn main() -> Result<()> {
     pin_mmap_threshold();
     // The runtime is a temporary: it is dropped at the end of this statement,
     // cancelling every task still running and waiting on blocking work.
-    let res = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Failed building the Runtime")
-        .block_on(daemon_main());
+    let res = build_daemon_runtime()?.block_on(daemon_main());
     // FR-97 P0e — the runtime is gone (dropped with the statement above).
     purge_after_daemon();
     if res.is_ok() {
@@ -4934,113 +4982,9 @@ fn set_org_enabled(cfg: &mut config::AgentConfig, label: &str, enable: bool) -> 
 /// True if virtual-desktop mode was requested (`MESHHARBORD_VIRTUAL_DESKTOP`).
 /// The one copy is `virtual_desktop::requested` (the indicator and the
 /// recorder ask it too).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn virtual_desktop_requested() -> bool {
     meshharbord::virtual_desktop::requested()
-}
-
-/// Linux: if requested, bring up the virtual desktop, point capture at it via
-/// `DISPLAY`, and — only on a hostile-NAT host with no public IPv4 — auto-enable
-/// relay-over-TCP media (WSL / corp NAT flap the UDP TURN relay otherwise; a
-/// public-IP server uses normal ICE). Returns a handle to keep alive for the
-/// process lifetime. Config comes from env (`MESHHARBORD_VIRTUAL_DESKTOP_*`).
-#[cfg(target_os = "linux")]
-fn maybe_start_virtual_desktop() -> Result<Option<virtual_desktop::VirtualDesktop>> {
-    virtual_desktop::open_package_dir();
-    if !virtual_desktop_requested() {
-        return Ok(maybe_start_automatic_virtual_desktop());
-    }
-    let startup = node_env("VIRTUAL_DESKTOP_STARTUP")
-        .map(|s| {
-            s.split(',')
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let cfg = virtual_desktop::Config {
-        resolution: node_env("VIRTUAL_DESKTOP_RESOLUTION")
-            .unwrap_or_else(|| "1920x1080".to_string()),
-        wm: node_env("VIRTUAL_DESKTOP_WM").unwrap_or_else(|| "openbox".to_string()),
-        startup,
-        cookie_auth: false,
-        session: None,
-    };
-    let vd = virtual_desktop::start(&cfg).context("starting virtual desktop")?;
-    // Point capture at the virtual display + (by default) pin media to TURNS/TCP.
-    // Set here (early in `run_cmd`, before the agent spawns its session tasks) so
-    // the caps/display probe and every later capture see it. `set_var` is
-    // `unsafe` in edition 2024; sound here because nothing else reads these vars
-    // yet.
-    //
-    // vd-mode auto-pins media to TURNS/TCP ONLY on a hostile-NAT host (WSL /
-    // corp laptop), whose default NAT flaps the UDP TURN relay. A host with a
-    // routable PUBLIC IPv4 (cloud VM, dedicated server) uses normal ICE instead:
-    // forcing TURNS/TCP-only there wastes the direct path AND, against a
-    // co-located / dual-public-IP coturn, can strand ICE with no usable
-    // candidate ("pingAllCandidates: no candidate pairs"). Either way an operator
-    // overrides with an EXPLICIT `MESHHARBORD_ICE_RELAY_TCP=0|1` (`=1` on a
-    // cloud-NAT VM whose public IP isn't on a local iface; `=0` for WSL
-    // mirrored-mode with native UDP).
-    let relay_forced = node_env_os("ICE_RELAY_TCP").is_some();
-    let host_public = meshharbord::subnet_detect::host_has_public_ipv4();
-    unsafe {
-        std::env::set_var("DISPLAY", vd.display());
-        if !relay_forced && !host_public {
-            tunnel_core::env::test_env::set_as("MESHHARBORD_", "ICE_RELAY_TCP", "1");
-        }
-    }
-    let relay_over_tcp = node_env("ICE_RELAY_TCP").as_deref() == Some("1");
-    tracing::info!(
-        display = vd.display(),
-        relay_over_tcp,
-        host_public_ipv4 = host_public,
-        "virtual-desktop active — capturing it"
-    );
-    Ok(Some(vd))
-}
-
-/// FR-120 P2 — a host with no screen at all (no display manager, no
-/// graphical session, no X server, no display in the daemon's environment)
-/// gets a virtual desktop by itself, from the host's X packages or the
-/// package's own bundle, so Connect shows a desktop instead of "no display".
-/// Unlike the configured mode it never fails the daemon: anything that stops
-/// it leaves the host as it was, with `no_display` on Connect. Its X server is
-/// guarded by a private cookie, never `-ac`, and media is not pinned to TCP.
-/// `MESHHARBORD_VIRTUAL_DESKTOP=0` is the kill switch.
-#[cfg(target_os = "linux")]
-fn maybe_start_automatic_virtual_desktop() -> Option<virtual_desktop::VirtualDesktop> {
-    let facts = virtual_desktop::host_facts();
-    if let Err(why) = virtual_desktop::auto_decision(&facts) {
-        tracing::info!(why, "virtual-desktop: no automatic desktop (FR-120)");
-        return None;
-    }
-    let bundle = virtual_desktop::Bundle::find();
-    let cfg = virtual_desktop::auto_config(bundle.as_ref());
-    match virtual_desktop::start(&cfg) {
-        Ok(vd) => {
-            // SAFETY (edition 2024): as in `maybe_start_virtual_desktop`, this
-            // runs early in `run_cmd`, before the session tasks that read them.
-            unsafe {
-                std::env::set_var("DISPLAY", vd.display());
-                if let Some(auth) = virtual_desktop::xauthority() {
-                    std::env::set_var("XAUTHORITY", auth);
-                }
-            }
-            virtual_desktop::mark_auto_started();
-            tracing::info!(
-                display = vd.display(),
-                bundled = bundle.is_some(),
-                wm = %cfg.wm,
-                session = ?cfg.session,
-                "virtual-desktop: this host has no screen, so it got one by itself — capturing it (FR-120)"
-            );
-            Some(vd)
-        }
-        Err(e) => {
-            tracing::info!(error = %format!("{e:#}"), bundled = bundle.is_some(), "virtual-desktop: this host has no screen, and no desktop could be started for it (FR-120)");
-            None
-        }
-    }
 }
 
 /// Resolves when the OS asks this process to stop — SIGTERM on Unix.
@@ -5535,13 +5479,14 @@ async fn run_cmd(
         }
     }
 
-    // rc.162: virtual-desktop mode (Linux) — bring up a headless Xvfb desktop
-    // + WM the agent captures, so a Linux/WSL node becomes a browser-remotable
-    // desktop. WSLg's own display can't be screen-grabbed (rootless XWayland),
-    // so we spawn a dedicated one. The handle is kept alive for the process
-    // lifetime; its Drop tears the desktop down.
+    // rc.162: virtual-desktop mode (Linux) — arm on-demand (zero processes at
+    // boot; starts lazily on first remote session/recording lease) or start
+    // eagerly when `AlwaysOn` is explicitly requested, without mutating
+    // process-wide `DISPLAY`/`XAUTHORITY` env vars. The handle (when `AlwaysOn`)
+    // is kept alive for the process lifetime; its Drop + shutdown teardown
+    // cleanly reap the desktop.
     #[cfg(target_os = "linux")]
-    let _virtual_desktop = maybe_start_virtual_desktop()?;
+    let _virtual_desktop = virtual_desktop::init_at_boot()?;
     #[cfg(not(target_os = "linux"))]
     if virtual_desktop_requested() {
         tracing::warn!("virtual-desktop mode is Linux-only — ignoring on this platform");
@@ -6331,7 +6276,7 @@ async fn run_cmd(
     // the spawned supervisors share the SAME instances.
     let primary_retired_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let primary_rc_session_ids = std::sync::Arc::new(std::sync::Mutex::new(
-        std::collections::HashSet::<bson::oid::ObjectId>::new(),
+        std::collections::HashSet::<meshharbor_id::ObjectId>::new(),
     ));
     // Unified Smart Mesh VPN runtime manager (default-off on headless servers;
     // reconciled live by control-plane WS pushes and LocalAPI `Vpn*` verbs).
@@ -7061,7 +7006,7 @@ async fn run_cmd(
         });
     }
 
-    let sig_task = tokio::spawn({
+    let mut sig_task = tokio::spawn({
         let rx = shutdown_rx.clone();
         let connected = localapi_connected.clone();
         let view_tx = overlay_view_tx.clone();
@@ -7070,12 +7015,21 @@ async fn run_cmd(
         let primary_retire_check = primary_retire_rx.clone();
         let mut retire_watch = primary_retire_rx;
         async move {
+            struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+            impl<T> Drop for AbortOnDrop<T> {
+                fn drop(&mut self) {
+                    if let Some(h) = self.0.take() {
+                        h.abort();
+                    }
+                }
+            }
+
             let (primary_shutdown_tx, primary_shutdown_rx) = tokio::sync::watch::channel(false);
             let mut global_bridge = rx.clone();
             let mut retire_for_abort = retire_watch.clone();
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             let primary_org_key = cfg.org_runtime_key();
-            let bridge = tokio::spawn(async move {
+            let _bridge = AbortOnDrop(Some(tokio::spawn(async move {
                 loop {
                     if *global_bridge.borrow() || *retire_watch.borrow() {
                         let _ = primary_shutdown_tx.send(true);
@@ -7096,8 +7050,8 @@ async fn run_cmd(
                         }
                     }
                 }
-            });
-            let mut inner = tokio::spawn(signaling::run(
+            })));
+            let mut inner_guard = AbortOnDrop(Some(tokio::spawn(signaling::run(
                 primary_ctx,
                 // FR-43 P2b — the PRIMARY loop is the only one that may hand a
                 // session to the GUI worker, and the only one a worker serves.
@@ -7112,9 +7066,10 @@ async fn run_cmd(
                 tunnel_hub,
                 remote_cfg,
                 rc_sessions_primary,
-            ));
+            ))));
+            let inner = inner_guard.0.as_mut().expect("inner signaling task present");
             let res: Result<()> = tokio::select! {
-                joined = &mut inner => match joined {
+                joined = &mut *inner => match joined {
                     Ok(r) => r,
                     Err(e) => Err(anyhow::anyhow!("primary signaling task join error: {e}")),
                 },
@@ -7129,7 +7084,7 @@ async fn run_cmd(
                     // `primary_shutdown_rx`; if it stalls mid-setup or on a wedged
                     // socket, forcibly abort it and drop its overlay runtime slot
                     // before signalling `primary_drained_tx`.
-                    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut inner).await {
+                    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut *inner).await {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => Err(anyhow::anyhow!("primary signaling task join error: {e}")),
                         Err(_) => {
@@ -7143,7 +7098,8 @@ async fn run_cmd(
                     }
                 }
             };
-            bridge.abort();
+            inner_guard.0 = None;
+            drop(_bridge);
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             if *primary_retire_check.borrow() && !primary_org_key.is_empty() {
                 meshharbord::overlay::drop_runtime_slot(&primary_org_key);
@@ -7276,8 +7232,10 @@ async fn run_cmd(
     // arm is the auto-updater restarting the daemon, and de-enrolling there
     // would delete the device on every update.
     let mut os_initiated_stop = false;
+    let mut sig_exited = false;
     tokio::select! {
-        res = sig_task => {
+        res = &mut sig_task => {
+            sig_exited = true;
             meshharbord::ssh_persist::announce_restart("restart", 5_000, None).await;
             // FR-84 D3 — an accepted restart leaves through the graceful door
             // whatever the signalling loop did on its way out (an error, even
@@ -7294,6 +7252,8 @@ async fn run_cmd(
             if let Ok(Err(e)) = res {
                 if !restarting {
                     vpn_mgr.shutdown().await;
+                    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                    meshharbord::overlay_cache::flush_pending_for_shutdown().await;
                     tracing::error!(error = %e, "signaling task exited with error");
                     return Err(e);
                 }
@@ -7320,8 +7280,6 @@ async fn run_cmd(
             graceful_shutdown = true;
             os_initiated_stop = true;
             let _ = shutdown_tx.send(true);
-            // Give the signaling task a short window to flush.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         // Being asked to stop is not failing to run. See `terminate_signal`
         // for what this cost before it existed (#1040 on Unix; #1683 on the
@@ -7332,9 +7290,53 @@ async fn run_cmd(
             graceful_shutdown = true;
             os_initiated_stop = true;
             let _ = shutdown_tx.send(true);
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
+    // Ensure global shutdown is broadcast and quiesce primary + secondary org
+    // signaling tasks CONCURRENTLY under ONE shared absolute deadline (P1-1-02)
+    // so Windows's 5 s per-user `WM_ENDSESSION` clean-stop budget always retains
+    // >= 2.0 s headroom for cache flush, clean-state save, and stop-complete.
+    let _ = shutdown_tx.send(true);
+    let quiesce_budget = if cfg!(target_os = "windows") {
+        std::time::Duration::from_millis(2_500)
+    } else {
+        std::time::Duration::from_millis(3_500)
+    };
+    let quiesce_deadline = tokio::time::Instant::now() + quiesce_budget;
+    let primary_quiesce = async {
+        if sig_exited {
+            return;
+        }
+        match tokio::time::timeout_at(quiesce_deadline, &mut sig_task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(error = %e, "primary signaling task exited with error during shutdown");
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "primary signaling task join error during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    budget_ms = quiesce_budget.as_millis() as u64,
+                    "primary signaling task did not exit within shutdown budget; aborting"
+                );
+                sig_task.abort();
+                let _ = sig_task.await;
+            }
+        }
+    };
+    let secondary_quiesce = async {
+        for mut t in org_tasks {
+            if tokio::time::timeout_at(quiesce_deadline, &mut t)
+                .await
+                .is_err()
+            {
+                t.abort();
+                let _ = t.await;
+            }
+        }
+    };
+    tokio::join!(primary_quiesce, secondary_quiesce);
     wd_task.abort();
     clean_run_task.abort();
     if let Some(t) = pending_ack_task {
@@ -7345,11 +7347,10 @@ async fn run_cmd(
     vpn_mgr.shutdown().await;
     #[cfg(target_os = "macos")]
     tcc_recovery_task.abort();
-    // Multi-org P1 — the secondary org loops observe the same shutdown
-    // watch; the abort is belt-and-suspenders for loops mid-backoff.
-    for t in org_tasks {
-        t.abort();
-    }
+    // Flush any remaining debounced netmap cache snapshots after all signaling
+    // tasks have quiesced so clean shutdown never drops pending snapshots.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    meshharbord::overlay_cache::flush_pending_for_shutdown().await;
     if let Some(t) = upd_task {
         t.abort();
     }

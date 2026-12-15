@@ -26,7 +26,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::models::{
     Agent, AgentStatus, DeviceZoneResolution, MAX_PEER_RELAY_BACKBONE_EDGES, NetworkZone,
@@ -365,7 +365,7 @@ pub async fn set_policy(
         serve: Some(requested.serve),
         vni: None,
         warn_only: false,
-        at: DateTime::now(),
+        at: now_ms_truncated(),
         denied: verdict.err(),
         reason: None,
     };
@@ -387,7 +387,7 @@ pub async fn set_policy(
         return Err(ApiError::NotFound("Agent not found".to_string()));
     };
     let updated_net = state.overlay_networks.bump_zone_revision(tid).await?;
-    crate::network_zones::invalidate_tenant_cache(tid);
+    crate::network_zones::invalidate_tenant_cache(&state, tid);
     crate::org_relay::invalidate_relay_approved_cache(tid);
     let zones_configured = !updated_net.zones.is_empty();
     state.org_relay.note_probe_policy_change(aid);
@@ -512,9 +512,8 @@ fn default_audit_per_page() -> u64 {
 }
 
 /// The DTO the audit route returns. Deliberately NOT [`PeerRelayAuditEvent`]
-/// straight off the wire: bson's `ObjectId` / `DateTime` serialise to extended
-/// JSON that no client here parses — the `[object Object]` trap `ExecAuditRow`
-/// exists to avoid.
+/// straight off the wire: projecting IDs and timestamps to plain strings avoids
+/// extended-JSON object representations on the client.
 #[derive(Debug, Serialize)]
 pub struct PeerRelayAuditRow {
     pub id: String,
@@ -557,7 +556,7 @@ impl From<PeerRelayAuditEvent> for PeerRelayAuditRow {
             serve: e.serve,
             vni: e.vni,
             warn_only: e.warn_only,
-            at: e.at.try_to_rfc3339_string().unwrap_or_default(),
+            at: e.at.to_rfc3339_utc(),
             denied: e.denied,
             reason: e.reason,
         }
@@ -593,6 +592,9 @@ pub async fn audit(
         per_page: q.per_page,
         before: q.before.clone(),
     };
+    // Flush any buffered best-effort denial rows before reading so admins and
+    // tests observe fresh denials immediately.
+    let _ = crate::org_relay::flush_pending_denial_audits(&state).await;
     let page = match &q.agent_id {
         Some(a) => {
             let aid = ObjectId::parse_str(a)

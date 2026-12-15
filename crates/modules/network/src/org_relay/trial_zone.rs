@@ -201,7 +201,7 @@ pub(in crate::org_relay) async fn current_party_zone(
         NodeRef::Agent { agent_id } => *agent_id,
         NodeRef::TunnelClient { tunnel_client_id } => *tunnel_client_id,
     };
-    let Some(node) = trial_lookup(state.overlay_nodes.base.find_by_id(node_id).await)? else {
+    let Some(node) = trial_lookup(state.overlay_nodes.find_by_id(node_id).await)? else {
         return Ok(PartyZone::Invalid);
     };
     if node.tenant_id != tenant || node.deleted_at.is_some() || &node.node_ref != node_ref {
@@ -639,9 +639,9 @@ mod tests {
         use meshharbor_services::dao::base::DaoError;
         assert_eq!(trial_lookup::<u32>(Ok(7)), Ok(Some(7)));
         assert_eq!(trial_lookup::<u32>(Err(DaoError::NotFound)), Ok(None));
-        let bad_decode = bson::from_bson::<u32>(bson::Bson::String("invalid".into())).unwrap_err();
+        let bad_decode = serde_json::from_str::<u32>("\"invalid\"").unwrap_err();
         assert_eq!(
-            trial_lookup::<u32>(Err(DaoError::BsonDe(bad_decode))),
+            trial_lookup::<u32>(Err(DaoError::Json(bad_decode))),
             Err(())
         );
     }

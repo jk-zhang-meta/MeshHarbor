@@ -54,7 +54,10 @@ use axum::{
     response::Response,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::oid::ObjectId;
+use meshharbor_core::control_cache::RevocationEvent;
+use meshharbor_id::{ObjectId, now_ms_truncated};
+use meshharbor_remote_control::models::AgentStatus;
+use meshharbor_services::dao::stats::{Meter, UsageIncrementInput};
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use meshharbor_core::ws::upgrade::WsParams;
@@ -180,87 +183,380 @@ fn drain_network_bytes() -> Vec<(ObjectId, u64)> {
         })
         .collect()
 }
+/// Metadata tracked per live `/derp` socket on this pod for the single
+/// process-wide 5s batched DERP reconciler ([`spawn_derp_reconciler`]).
+#[derive(Clone)]
+pub struct DerpSessionMeta {
+    pub tenant_id: ObjectId,
+    pub network_id: ObjectId,
+    pub node_id: ObjectId,
+    pub agent_id: ObjectId,
+    pub owner_user_id: ObjectId,
+    pub pubkey: DerpPubKey,
+    pub pubkey_b64: String,
+    pub key_epoch: u32,
+    pub token_gen: u32,
+    pub cancel: Arc<tokio::sync::Notify>,
+}
+
+fn refusal_reason_for_facts(deleted: bool, status: AgentStatus) -> Option<&'static str> {
+    if deleted {
+        Some("agent has been deleted")
+    } else if matches!(status, AgentStatus::Quarantined) {
+        Some("agent is quarantined")
+    } else {
+        None
+    }
+}
+
+/// Single process-wide 5s batched DERP reconciler (replaces per-socket DB
+/// watchdogs). Checks zone refusal in RAM, then executes at most 1 batched
+/// `OverlayNodeDao::check_active_keys_batch` query and 1 batched
+/// `AgentDao::find_admission_facts_batch` query for ALL live DERP sockets on
+/// this pod (0 QPS when idle). Transient DB blips/timeouts fail open so a
+/// momentary database hiccup never mass-evicts a healthy fleet.
+pub fn spawn_derp_reconciler(state: NetworkState) {
+    tokio::spawn(async move {
+        let interval =
+            meshharbor_core::admission::admission_watchdog_interval(&state.settings.app.environment)
+                .min(Duration::from_secs(5));
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate first tick so boot-time sessions settle.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let sessions: Vec<DerpSessionMeta> = state
+                .derp_sessions
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect();
+            if sessions.is_empty() {
+                continue;
+            }
+
+            // 1. RAM-only zone refusal sweep (0 DB).
+            let mut surviving = Vec::with_capacity(sessions.len());
+            for session in sessions {
+                let refused = state
+                    .derp_acl
+                    .get(&session.network_id)
+                    .is_some_and(|t| t.refuses_registration(&session.pubkey));
+                if refused {
+                    info!(
+                        agent_id = %session.agent_id,
+                        network_id = %session.network_id,
+                        node_id = %session.node_id,
+                        "derp reconciler: closing — zone change keeps device on in-zone relays"
+                    );
+                    state
+                        .derp_registry
+                        .remove(&(session.network_id, session.pubkey));
+                    session.cancel.notify_one();
+                } else {
+                    surviving.push(session);
+                }
+            }
+            if surviving.is_empty() {
+                continue;
+            }
+
+            // 2. Single batched active-key check across all live DERP sockets.
+            let key_checks: Vec<(ObjectId, String)> = surviving
+                .iter()
+                .map(|s| (s.node_id, s.pubkey_b64.clone()))
+                .collect();
+            let mut after_keys = Vec::with_capacity(surviving.len());
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                state.overlay_nodes.check_active_keys_batch(&key_checks),
+            )
+            .await
+            {
+                Ok(Ok(valid_keys)) => {
+                    let now = now_ms_truncated();
+                    for session in surviving {
+                        if valid_keys.contains(&(session.node_id, session.pubkey_b64.clone())) {
+                            after_keys.push(session);
+                            continue;
+                        }
+                        // Preserve B4 expiry side-effects when a live DERP key expired.
+                        if let Ok(current) = state.overlay_nodes.find_by_id(session.node_id).await
+                            && current.deleted_at.is_none()
+                            && current.wg_public_key == session.pubkey_b64
+                            && !current.is_key_authorized_at(now)
+                        {
+                            let evicted = state
+                                .overlay_nodes
+                                .revoke_current_key(session.node_id, "expired")
+                                .await
+                                .unwrap_or(current);
+                            super::overlay::enforce_node_key_revocation_or_expiry(&state, &evicted)
+                                .await;
+                            super::overlay::order_auto_key_rotate_if_needed(
+                                &state, &evicted, "auto_ttl",
+                            )
+                            .await;
+                        }
+                        state
+                            .derp_registry
+                            .remove(&(session.network_id, session.pubkey));
+                        session.cancel.notify_one();
+                    }
+                }
+                Ok(Err(e)) => {
+                    warn!(%e, count = surviving.len(), "derp reconciler: transient key batch error; retaining sockets");
+                    after_keys = surviving;
+                }
+                Err(_) => {
+                    warn!(
+                        count = surviving.len(),
+                        "derp reconciler: key batch timed out; retaining sockets"
+                    );
+                    after_keys = surviving;
+                }
+            }
+            if after_keys.is_empty() {
+                continue;
+            }
+
+            // 3. Single batched agent admission-facts check across all live DERP sockets.
+            let mut unique_agents: Vec<ObjectId> = after_keys.iter().map(|s| s.agent_id).collect();
+            unique_agents.sort_unstable();
+            unique_agents.dedup();
+            let mut after_agents = Vec::with_capacity(after_keys.len());
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                state
+                    .fleet
+                    .agents
+                    .find_admission_facts_batch(&unique_agents),
+            )
+            .await
+            {
+                Ok(Ok(rows)) => {
+                    let by_id: std::collections::HashMap<ObjectId, _> =
+                        rows.into_iter().map(|r| (r.id, r)).collect();
+                    let gen_enforced = state.fleet.settings.rc.token_generation_check;
+                    for mut session in after_keys {
+                        let Some(facts) = by_id.get(&session.agent_id) else {
+                            // Authoritatively reaped / gone.
+                            info!(agent_id = %session.agent_id, "derp reconciler: agent row gone; closing");
+                            state
+                                .derp_registry
+                                .remove(&(session.network_id, session.pubkey));
+                            session.cancel.notify_one();
+                            continue;
+                        };
+                        state
+                            .core
+                            .control_cache
+                            .agent_admission
+                            .put_direct(session.agent_id, Some(facts.clone()));
+                        if let Some(reason) =
+                            refusal_reason_for_facts(facts.deleted_at.is_some(), facts.status)
+                        {
+                            info!(agent_id = %session.agent_id, reason, "derp reconciler: agent revoked; closing");
+                            state
+                                .derp_registry
+                                .remove(&(session.network_id, session.pubkey));
+                            session.cancel.notify_one();
+                            continue;
+                        }
+                        if let Some(reason) = meshharbor_mod_fleet::auth_agent::generation_refusal(
+                            session.token_gen,
+                            facts.token_gen,
+                            gen_enforced,
+                        ) {
+                            info!(agent_id = %session.agent_id, reason, "derp reconciler: agent token_gen superseded; closing");
+                            state
+                                .derp_registry
+                                .remove(&(session.network_id, session.pubkey));
+                            session.cancel.notify_one();
+                            continue;
+                        }
+                        session.owner_user_id = facts.owner_user_id;
+                        after_agents.push(session);
+                    }
+                }
+                Ok(Err(e)) => {
+                    warn!(%e, count = after_keys.len(), "derp reconciler: transient agent batch error; retaining sockets");
+                    after_agents = after_keys;
+                }
+                Err(_) => {
+                    warn!(
+                        count = after_keys.len(),
+                        "derp reconciler: agent batch timed out; retaining sockets"
+                    );
+                    after_agents = after_keys;
+                }
+            }
+
+            // 4. Account-approval owner gate (deduplicated per unique owner, backed
+            //    by `core.control_cache.user_admission`, fail-open on transient error).
+            if state.settings.auth.account_approval.enabled && !after_agents.is_empty() {
+                let mut unique_owners: Vec<ObjectId> =
+                    after_agents.iter().map(|s| s.owner_user_id).collect();
+                unique_owners.sort_unstable();
+                unique_owners.dedup();
+                let mut revoked_owners = std::collections::HashSet::new();
+                for uid in unique_owners {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        meshharbor_core::admission::authorize_user_id_watchdog(
+                            &state.core,
+                            uid,
+                            None,
+                        ),
+                    )
+                    .await;
+                    if meshharbor_core::admission::is_authoritative_revocation(
+                        &state.settings.auth.account_approval,
+                        &result,
+                    ) {
+                        revoked_owners.insert(uid);
+                    } else if let Ok(Err(e)) = result {
+                        warn!(user_id = %uid, %e, "derp reconciler: owner admission transient error; retaining sockets");
+                    } else if result.is_err() {
+                        warn!(user_id = %uid, "derp reconciler: owner admission timed out; retaining sockets");
+                    }
+                }
+                if !revoked_owners.is_empty() {
+                    for session in after_agents {
+                        if revoked_owners.contains(&session.owner_user_id) {
+                            info!(
+                                agent_id = %session.agent_id,
+                                owner_user_id = %session.owner_user_id,
+                                "derp reconciler: owner account admission revoked; closing"
+                            );
+                            state
+                                .derp_registry
+                                .remove(&(session.network_id, session.pubkey));
+                            session.cancel.notify_one();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// FR-20 P1 — drain the per-network byte counters into `stats_usage` every
+const MAX_DERP_NETWORK_COUNTERS: usize = 16_384;
+
+fn requeue_network_bytes(drained: Vec<(ObjectId, u64)>) {
+    for (network_id, bytes) in drained {
+        if bytes == 0 {
+            continue;
+        }
+        if let Some(c) = DERP_NETWORK_BYTES.get(&network_id) {
+            c.fetch_add(bytes, Ordering::Relaxed);
+        } else if DERP_NETWORK_BYTES.len() < MAX_DERP_NETWORK_COUNTERS {
+            DERP_NETWORK_BYTES
+                .entry(network_id)
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Flush accumulated per-network DERP byte counters once into `stats_usage`.
+/// Called periodically every [`USAGE_FLUSH`] and once on graceful shutdown.
+/// On transient DB lookup or write errors, re-credits drained counters back
+/// into `DERP_NETWORK_BYTES` so usage is not silently dropped (`P1-10`).
+pub async fn flush_derp_usage_once(state: &NetworkState) {
+    if !state.settings.stats.enabled {
+        return;
+    }
+    let drained = drain_network_bytes();
+    if drained.is_empty() {
+        return;
+    }
+    // ONE query for every network in this batch, not one per network:
+    // the flusher runs while frames keep arriving, so its cost has to
+    // stay flat in the number of active tenants.
+    let ids: Vec<String> = drained.iter().map(|(id, _)| id.to_hex()).collect();
+    let mut tenant_of: std::collections::HashMap<ObjectId, ObjectId> =
+        std::collections::HashMap::new();
+    let lookup: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT id, tenant_id FROM overlay_networks WHERE id = ANY($1::text[])",
+    )
+    .bind(&ids)
+    .fetch_all(state.core.db.pool())
+    .await;
+    match lookup {
+        Ok(rows) => {
+            for (nid_s, tid_s) in rows {
+                if let (Ok(nid), Ok(tid)) =
+                    (ObjectId::parse_str(&nid_s), ObjectId::parse_str(&tid_s))
+                {
+                    tenant_of.insert(nid, tid);
+                }
+            }
+        }
+        Err(e) => {
+            warn!(%e, batches = drained.len(), "fr-20: usage flush failed (network lookup failed); re-queuing bytes");
+            requeue_network_bytes(drained);
+            return;
+        }
+    }
+    let now = now_ms_truncated().timestamp();
+    let mut batch: Vec<UsageIncrementInput> = Vec::with_capacity(drained.len());
+    let mut attributed: Vec<(ObjectId, u64)> = Vec::with_capacity(drained.len());
+    let (mut written, mut unattributed) = (0u64, 0u64);
+    for (network_id, bytes) in drained {
+        let Some(tenant_id) = tenant_of.get(&network_id).copied() else {
+            // The network row is gone (tenant deleted mid-bucket).
+            // Counted and logged, never guessed at — an unattributed
+            // byte must not become a wrongly-attributed one.
+            unattributed += bytes;
+            continue;
+        };
+        batch.push(UsageIncrementInput {
+            tenant_id,
+            meter: Meter::DerpBytes,
+            unix: now,
+            value: bytes as i64,
+        });
+        attributed.push((network_id, bytes));
+        written += bytes;
+    }
+    if !batch.is_empty() {
+        let Ok(_permit) = state.core.control_cache.telemetry_write_sem.acquire().await else {
+            requeue_network_bytes(attributed);
+            return;
+        };
+        // `batch_inc_usage` is a single atomic PostgreSQL UNNEST statement:
+        // on Err the entire batch rolled back, so re-crediting is safe.
+        if let Err(e) = state.stats.batch_inc_usage(&batch).await {
+            warn!(%e, rows = batch.len(), "fr-20: usage batch write failed; re-queuing bytes");
+            requeue_network_bytes(attributed);
+            written = 0;
+        }
+    }
+    if unattributed > 0 {
+        warn!(
+            unattributed_bytes = unattributed,
+            "fr-20: relayed bytes could not be attributed to a tenant"
+        );
+    }
+    if written > 0 {
+        tracing::debug!(derp_bytes = written, "fr-20: usage flushed");
+    }
+}
+
 /// [`USAGE_FLUSH`].
 ///
-/// Runs on both pods. Each writes only the bytes IT relayed, into the same
-/// deterministic `_id`, and Mongo's `$inc` sums them — so no lease and no
-/// leader election is needed for the ledger to be correct on a 2-pod
-/// deployment.
+/// Runs on all pods. Each writes only the bytes IT relayed into the shared
+/// deterministic bucket via PostgreSQL atomic `ON CONFLICT DO UPDATE` addition
+/// under `core.control_cache.telemetry_write_sem`.
 pub fn spawn_derp_usage_flush(state: NetworkState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(USAGE_FLUSH);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if !state.settings.stats.enabled {
-                continue;
-            }
-            let drained = drain_network_bytes();
-            if drained.is_empty() {
-                continue;
-            }
-            // ONE query for every network in this batch, not one per network:
-            // the flusher runs while frames keep arriving, so its cost has to
-            // stay flat in the number of active tenants.
-            let ids: Vec<ObjectId> = drained.iter().map(|(id, _)| *id).collect();
-            let mut tenant_of: std::collections::HashMap<ObjectId, ObjectId> =
-                std::collections::HashMap::new();
-            match state
-                .overlay_networks
-                .base
-                .find_many(bson::doc! { "_id": { "$in": &ids } }, None)
-                .await
-            {
-                Ok(rows) => {
-                    for n in rows {
-                        if let Some(nid) = n.id {
-                            tenant_of.insert(nid, n.tenant_id);
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Drop this batch rather than retry: `$inc` is additive, so
-                    // a retry that partially succeeded would double-bill. An
-                    // under-reported minute is the cheaper error.
-                    warn!(%e, batches = drained.len(), "fr-20: usage flush skipped (network lookup failed)");
-                    continue;
-                }
-            }
-            let now = bson::DateTime::now().timestamp_millis() / 1000;
-            let (mut written, mut unattributed) = (0u64, 0u64);
-            for (network_id, bytes) in drained {
-                let Some(tenant_id) = tenant_of.get(&network_id).copied() else {
-                    // The network row is gone (tenant deleted mid-bucket).
-                    // Counted and logged, never guessed at — an unattributed
-                    // byte must not become a wrongly-attributed one.
-                    unattributed += bytes;
-                    continue;
-                };
-                if let Err(e) = state
-                    .stats
-                    .add_usage(
-                        tenant_id,
-                        meshharbor_services::dao::stats::Meter::DerpBytes,
-                        now,
-                        bytes as i64,
-                    )
-                    .await
-                {
-                    warn!(%tenant_id, %e, "fr-20: usage bucket write failed (bucket under-reports)");
-                    continue;
-                }
-                written += bytes;
-            }
-            if unattributed > 0 {
-                warn!(
-                    unattributed_bytes = unattributed,
-                    "fr-20: relayed bytes could not be attributed to a tenant"
-                );
-            }
-            if written > 0 {
-                tracing::debug!(derp_bytes = written, "fr-20: usage flushed");
-            }
+            flush_derp_usage_once(&state).await;
         }
     });
 }
@@ -395,14 +691,23 @@ pub async fn derp_upgrade(
     // ANY, not live (#1821): the tombstone is what this read is for — a
     // removed device is refused with its REASON in the log, and the `Err` arm
     // keeps meaning "the row could not be read", which is a different fault.
-    match state
+    // Single projected admission-facts read (~140 B vs full Agent row),
+    // deduplicating the pre-upgrade revocation + owner admission checks.
+    let facts = match state
         .fleet
         .agents
-        .find_any_in_tenant(tenant_id, agent_id)
+        .find_admission_facts_in_tenant(tenant_id, agent_id)
         .await
     {
-        Ok(agent) => {
-            if let Some(reason) = meshharbor_mod_fleet::auth_agent::refusal_reason(&agent) {
+        Ok(facts) => {
+            state
+                .core
+                .control_cache
+                .agent_admission
+                .put_direct(agent_id, Some(facts.clone()));
+            if let Some(reason) =
+                refusal_reason_for_facts(facts.deleted_at.is_some(), facts.status)
+            {
                 info!(%agent_id, %tenant_id, reason, "derp: REFUSED before upgrade");
                 return Response::builder()
                     .status(401)
@@ -412,51 +717,45 @@ pub async fn derp_upgrade(
             // FR-103 — a token minted before the device was removed.
             if let Some(reason) = meshharbor_mod_fleet::auth_agent::generation_refusal(
                 claims.generation,
-                agent.token_gen,
+                facts.token_gen,
                 state.fleet.settings.rc.token_generation_check,
             ) {
-                info!(%agent_id, %tenant_id, reason, row_gen = agent.token_gen, "derp: REFUSED before upgrade");
+                info!(%agent_id, %tenant_id, reason, row_gen = facts.token_gen, "derp: REFUSED before upgrade");
                 return Response::builder()
                     .status(401)
                     .body("Unauthorized (derp)".into())
                     .unwrap();
             }
+            facts
         }
         Err(e) => {
-            // Fail closed. This does NOT make DERP newly dependent on Mongo:
-            // `handle_derp_socket` already resolves the overlay node through
-            // `current_node`, which is `.ok().flatten()` — so a DB error was
-            // already a refusal, just a later and quieter one. Moving it here
-            // only changes WHERE the same refusal happens, and gives it a
-            // reason in the log.
             info!(%agent_id, %tenant_id, %e, "derp: REFUSED — agent row unavailable");
             return Response::builder()
                 .status(401)
                 .body("Unauthorized (derp)".into())
                 .unwrap();
         }
-    }
+    };
     if state.settings.auth.account_approval.enabled {
         let gate = tokio::time::timeout(
             Duration::from_secs(3),
-            meshharbor_mod_fleet::auth_agent::accepted_agent(
-                &state.fleet,
-                &claims.sub,
-                &claims.tenant_id,
-                Some(claims.generation),
-            ),
+            meshharbor_core::admission::authorize_user_id(&state.core, facts.owner_user_id, None),
         )
         .await;
-        if !matches!(gate, Ok(Ok(_))) {
+        if !matches!(gate, Ok(Ok(()))) {
             return Response::builder()
                 .status(403)
                 .body("Device owner admission required".into())
                 .unwrap();
         }
     }
+    let owner_user_id = facts.owner_user_id;
+    let token_gen = claims.generation;
     ws.max_message_size(meshharbor_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(meshharbor_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_derp_socket(state, socket, agent_id))
+        .on_upgrade(move |socket| {
+            handle_derp_socket(state, socket, agent_id, owner_user_id, token_gen)
+        })
 }
 /// Immediately evict a WireGuard public key from the local DERP registry and
 /// notify its active socket loop (`derp_cancels`) to close.
@@ -474,7 +773,16 @@ pub fn evict_pubkey(state: &NetworkState, network_id: ObjectId, wg_public_key_b6
 /// Drive one DERP connection: resolve the agent's node, validate its
 /// registration pubkey, add it to the registry, then pump frames until the
 /// socket closes.
-async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: ObjectId) {
+async fn handle_derp_socket(
+    state: NetworkState,
+    socket: WebSocket,
+    agent_id: ObjectId,
+    owner_user_id: ObjectId,
+    token_gen: u32,
+) {
+    // Subscribe BEFORE reading the registration frame so revocations landing
+    // between HTTP upgrade and frame receipt are never missed.
+    let mut rev_rx = state.core.control_cache.revocation_tx.subscribe();
     // Resolve this agent's overlay node → its network + its stored pubkey.
     // Refusals log at INFO: the client marks its mux "up" after merely
     // SENDING the registration frame, so a silent server-side refusal is a
@@ -523,23 +831,19 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
         );
         return;
     }
-    // Recheck after the registration frame: a client can delay that frame
-    // past an account suspension which happened after the HTTP upgrade.
-    let admission_check = || async {
-        tokio::time::timeout(
+    // Recheck after the registration frame using the shared single-flight
+    // `user_admission` cache (0 DB reads on warm hit; instant invalidation on
+    // suspension/revocation): a client can delay that frame past an account
+    // suspension which happened after the HTTP upgrade.
+    if state.settings.auth.account_approval.enabled {
+        let gate = tokio::time::timeout(
             Duration::from_secs(3),
-            meshharbor_mod_fleet::auth_agent::accepted_agent(
-                &state.fleet,
-                &agent_id.to_hex(),
-                &node.tenant_id.to_hex(),
-                None,
-            ),
+            meshharbor_core::admission::authorize_user_id(&state.core, owner_user_id, None),
         )
-        .await
-    };
-    if state.settings.auth.account_approval.enabled && !matches!(admission_check().await, Ok(Ok(_)))
-    {
-        return;
+        .await;
+        if !matches!(gate, Ok(Ok(()))) {
+            return;
+        }
     }
     // Load before serve (#18/#21): no frame from this node is forwarded until
     // its network's DERP table exists in this process. After a restart the
@@ -575,78 +879,6 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
         return;
     }
     let key_epoch = node.key_epoch;
-    let admission_watchdog = async {
-        let watchdog_interval =
-            meshharbor_core::admission::admission_watchdog_interval(&state.settings.app.environment);
-        // Deterministically stagger the first probe so peers re-registering
-        // together do not synchronize their periodic Mongo reads.
-        let initial_stagger =
-            meshharbor_core::admission::watchdog_stagger(agent_id, watchdog_interval);
-        if !initial_stagger.is_zero() {
-            tokio::time::sleep(initial_stagger).await;
-        }
-        loop {
-            tokio::time::sleep(watchdog_interval).await;
-            if zone_refused() {
-                info!(
-                    %agent_id, %network_id, node = %node_hex,
-                    "derp: closing — a zone change keeps this device on relays inside its zone"
-                );
-                return;
-            }
-            let key_ok = tokio::time::timeout(
-                Duration::from_secs(3),
-                state
-                    .overlay_nodes
-                    .accepts_current_key(node_id, &self_pubkey_b64, key_epoch),
-            )
-            .await;
-            if matches!(key_ok, Ok(Ok(false))) {
-                if let Ok(current) = state.overlay_nodes.base.find_by_id(node_id).await
-                    && current.deleted_at.is_none()
-                    && current.wg_public_key == self_pubkey_b64
-                    && !current.is_key_authorized_at(bson::DateTime::now())
-                {
-                    let evicted = state
-                        .overlay_nodes
-                        .revoke_current_key(node_id, "expired")
-                        .await
-                        .unwrap_or(current);
-                    super::overlay::enforce_node_key_revocation_or_expiry(&state, &evicted).await;
-                    super::overlay::order_auto_key_rotate_if_needed(&state, &evicted, "auto_ttl")
-                        .await;
-                }
-                return;
-            }
-            if state.settings.auth.account_approval.enabled {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    meshharbor_mod_fleet::auth_agent::accepted_agent_watchdog(
-                        &state.fleet,
-                        agent_id,
-                        node.tenant_id,
-                    ),
-                )
-                .await;
-                if meshharbor_core::admission::is_authoritative_revocation(
-                    &state.settings.auth.account_approval,
-                    &result,
-                ) {
-                    return;
-                }
-                match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!(%agent_id, %e, "derp: admission watchdog transient lookup error; retaining relay socket");
-                    }
-                    Err(_) => {
-                        tracing::warn!(%agent_id, "derp: admission watchdog timed out; retaining relay socket");
-                    }
-                }
-            }
-        }
-    };
-    tokio::pin!(admission_watchdog);
     let key: DerpKey = (network_id, self_pubkey);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(DERP_SEND_QUEUE);
     // Last-writer-wins on re-registration: a reconnect for the same pubkey
@@ -660,10 +892,25 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
             "derp: re-registration displaced a live socket (reconnect churn — old flow was still parked)"
         );
     }
-    // C-5 — cancel handle (rehome close) + directory record + one
-    // convergence sweep over this network's registrations.
+    // C-5 — cancel handle (rehome + process-wide reconciler eviction) +
+    // session metadata + directory record + convergence sweep.
     let cancel = Arc::new(tokio::sync::Notify::new());
     state.derp_cancels.insert(key, cancel.clone());
+    state.derp_sessions.insert(
+        key,
+        DerpSessionMeta {
+            tenant_id: node.tenant_id,
+            network_id,
+            node_id,
+            agent_id,
+            owner_user_id,
+            pubkey: self_pubkey,
+            pubkey_b64: self_pubkey_b64.clone(),
+            key_epoch,
+            token_gen,
+            cancel: cancel.clone(),
+        },
+    );
     super::derp_cluster::on_derp_register(&state, network_id, &self_pubkey, agent_id).await;
     info!(%agent_id, %network_id, node = %node_hex, pk = %pk8(&self_pubkey), "derp: node registered");
     // Write task: drain outbound frames → WS binary, interleaved with a
@@ -701,13 +948,57 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
         }
         let _ = ws_tx.close().await;
     });
-    // Read loop: forward each data frame to its dst within THIS network.
+    // Read loop: forward each data frame to its dst within THIS network,
+    // reacting immediately to event-driven revocations (0 periodic DB QPS per
+    // socket; the single process-wide 5s `spawn_derp_reconciler` covers
+    // cross-pod / expiry / lagged revocations via batched PG queries).
     loop {
         tokio::select! {
-            _ = &mut admission_watchdog => {
-                info!(%agent_id, "derp: device account admission revoked");
-                break;
-            }
+            rev = rev_rx.recv() => match rev {
+                Ok(RevocationEvent::OverlayKeyRevoked { tenant_id, node_id: nid })
+                    if tenant_id == node.tenant_id && nid == node_id =>
+                {
+                    info!(%agent_id, %network_id, node = %node_hex, "derp: overlay key revoked; closing");
+                    break;
+                }
+                Ok(RevocationEvent::AgentRevoked { tenant_id, agent_id: aid })
+                    if tenant_id == node.tenant_id && aid == agent_id =>
+                {
+                    info!(%agent_id, %network_id, node = %node_hex, "derp: agent revoked; closing");
+                    break;
+                }
+                Ok(RevocationEvent::UserRevoked { user_id })
+                    if user_id == owner_user_id && state.settings.auth.account_approval.enabled =>
+                {
+                    let check = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        meshharbor_core::admission::authorize_user_id(&state.core, owner_user_id, None),
+                    )
+                    .await;
+                    if meshharbor_core::admission::is_authoritative_revocation(
+                        &state.settings.auth.account_approval,
+                        &check,
+                    ) {
+                        info!(%agent_id, %owner_user_id, "derp: owner account admission revoked; closing");
+                        break;
+                    }
+                }
+                Ok(RevocationEvent::TenantSecurityBumped { tenant_id })
+                    if tenant_id == node.tenant_id =>
+                {
+                    if zone_refused() {
+                        info!(%agent_id, %network_id, node = %node_hex, "derp: closing — zone change keeps device on in-zone relays");
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if zone_refused() {
+                        info!(%agent_id, %network_id, node = %node_hex, "derp: closing after lag — zone refused");
+                        break;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+            },
             msg = ws_rx.next() => match msg {
                 Some(Ok(Message::Binary(frame))) => {
                     forward_frame(
@@ -725,10 +1016,9 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
             // If the write task ends (peer's socket died on the write side),
             // stop reading too.
             _ = &mut write => break,
-            // C-5 — cluster rehome: this socket is parked on the wrong
-            // pod; close it so the reconnect re-lands converged.
+            // C-5 — cluster rehome or process-wide reconciler eviction.
             _ = cancel.notified() => {
-                info!(%agent_id, %network_id, "derp: closing for cluster rehome");
+                info!(%agent_id, %network_id, "derp: closing for cluster rehome or admission eviction");
                 break;
             }
         }
@@ -741,6 +1031,9 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
         .derp_registry
         .remove_if(&key, |_, tx| tx.same_channel(&out_tx))
         .is_some();
+    state
+        .derp_sessions
+        .remove_if(&key, |_, meta| Arc::ptr_eq(&meta.cancel, &cancel));
     super::derp_cluster::remove_cancel_if_ours(&state, &key, &cancel);
     if removal_was_ours {
         // C-5 — release the directory record (a displaced older socket

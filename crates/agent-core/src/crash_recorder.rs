@@ -51,7 +51,7 @@
 //! Both the summary AND the log tail run through
 //! [`scrub_credentials`] before the payload is written to disk. The
 //! pipeline redacts known credential shapes (Bearer tokens, JWT
-//! triplets, MongoDB URIs with userinfo, `password=` query params,
+//! triplets, MongoDB/PostgreSQL URIs with userinfo, `password=` query params,
 //! WebRTC ICE ufrag/pwd lines). Each redaction increments a count
 //! that's appended to the summary as `[scrubbed N tokens]` so
 //! operators can tell at-a-glance when redaction fired (low number =
@@ -564,9 +564,10 @@ fn is_jwt_shape(token: &str) -> bool {
 }
 
 fn scrub_mongodb_uri(input: &str, count: &mut usize) -> String {
-    // Replace `mongodb://user:pass@…` with `mongodb://[REDACTED]@…`.
-    // Handles `mongodb+srv://` too. Pass-through if the URI has no
-    // userinfo segment ("@").
+    // Replace `<scheme>://user:pass@…` with `<scheme>://[REDACTED]@…`
+    // for MongoDB (`mongodb://`, `mongodb+srv://`) and PostgreSQL
+    // (`postgres://`, `postgresql://`) URIs. Pass-through if the URI
+    // has no userinfo segment ("@").
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
     while let Some(rel) = find_scheme(&input[cursor..]) {
@@ -596,17 +597,20 @@ fn scrub_mongodb_uri(input: &str, count: &mut usize) -> String {
 }
 
 fn find_scheme(haystack: &str) -> Option<(usize, &'static str)> {
-    let candidates = ["mongodb+srv://", "mongodb://"];
-    for c in candidates {
-        if let Some(idx) = haystack.find(&c[..c.len() - "://".len()]) {
-            // Confirm the "://" follows.
-            let after = idx + c.len() - "://".len();
-            if haystack[after..].starts_with("://") {
-                return Some((idx, &c[..c.len() - "://".len()]));
-            }
-        }
-    }
-    None
+    let candidates = [
+        "mongodb+srv://",
+        "mongodb://",
+        "postgresql://",
+        "postgres://",
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|c| {
+            haystack
+                .find(c)
+                .map(|idx| (idx, &c[..c.len() - "://".len()]))
+        })
+        .min_by_key(|(idx, _)| *idx)
 }
 
 fn scrub_password_param(input: &str, count: &mut usize) -> String {
@@ -930,6 +934,41 @@ mod tests {
         // Without userinfo "@" before whitespace, the URI passes
         // through unchanged.
         assert!(out.contains("mongodb://host:27017"));
+    }
+
+    // ─── scrub: PostgreSQL URI ─────────────────────────────────────────────
+
+    #[test]
+    fn scrub_redacts_postgres_uri_credentials() {
+        let (out, n) =
+            scrub_credentials("db=postgres://user:secret@host:5432/db?sslmode=require");
+        assert!(out.contains("postgres://[REDACTED]@host:5432/db"), "got: {out}");
+        assert!(!out.contains("user:secret"), "leaked credentials: {out}");
+        assert!(n >= 1);
+    }
+
+    #[test]
+    fn scrub_redacts_postgresql_uri_credentials() {
+        let (out, n) = scrub_credentials("dsn=postgresql://u:p@host/db");
+        assert!(out.contains("postgresql://[REDACTED]@host/db"), "got: {out}");
+        assert!(!out.contains("u:p"), "leaked credentials: {out}");
+        assert!(n >= 1);
+    }
+
+    #[test]
+    fn scrub_postgres_passthrough_when_no_userinfo_and_mixed_schemes() {
+        let (out, n) = scrub_credentials("postgres://host:5432/db (no userinfo)");
+        assert!(out.contains("postgres://host:5432/db"));
+        assert_eq!(n, 0);
+
+        let (mixed, count) = scrub_credentials(
+            "postgres failed: postgres://pguser:pgpass@pg:5432/app and mongodb://muser:mpass@mongo:27017/app",
+        );
+        assert!(mixed.contains("postgres://[REDACTED]@pg:5432/app"), "got: {mixed}");
+        assert!(mixed.contains("mongodb://[REDACTED]@mongo:27017/app"), "got: {mixed}");
+        assert!(!mixed.contains("pguser:pgpass"));
+        assert!(!mixed.contains("muser:mpass"));
+        assert_eq!(count, 2);
     }
 
     // ─── scrub: password=… ────────────────────────────────────────────────

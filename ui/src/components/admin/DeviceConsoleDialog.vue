@@ -174,6 +174,7 @@ import {
 } from '@/utils/twoFactor'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { deviceLabel } from '@/composables/useHideDeviceName'
+import { formatDisplayVersion } from '@/utils/format'
 import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
@@ -250,7 +251,7 @@ const blockedReason = computed<string | null>(() => {
     return t('mh.console.offline')
   }
   if (!(props.agent?.capabilities?.rpc ?? []).includes('exec')) {
-    return t('mh.console.tooOld', { version: props.agent?.agent_version ?? '?' })
+    return t('mh.console.tooOld', { version: formatDisplayVersion(props.agent?.agent_version) || '?' })
   }
   return null
 })

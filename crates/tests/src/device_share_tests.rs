@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Real loopback HTTP + isolated Mongo grant lifecycle; no agent or production host.
 use crate::fixtures::test_app::TestApp;
-use bson::{DateTime, doc, oid::ObjectId};
-use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant, User};
-use meshharbor_remote_control::models::{Agent, AgentStatus, OsKind};
+use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
+use meshharbor_remote_control::models::OsKind;
 use meshharbor_services::dao::agent::AgentDao;
 use serde_json::{Value, json};
 struct Actor {
@@ -47,13 +47,16 @@ async fn actor(
     u.id = Some(id);
     u.is_verified = true;
     u.account_approval.state = state;
-    let users = app.db.collection::<User>("users");
-    if id != generated {
-        users.delete_one(doc! {"_id":generated}).await.unwrap();
-        users.insert_one(&u).await.unwrap();
-    } else {
-        users.replace_one(doc! {"_id":id}, &u).await.unwrap();
-    }
+    let approval_json = serde_json::to_value(&u.account_approval).unwrap();
+    sqlx::query(
+        "UPDATE users SET id = $1, is_verified = TRUE, account_approval = $2 WHERE id = $3",
+    )
+    .bind(id)
+    .bind(&approval_json)
+    .bind(generated)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let token = app
         .state
         .auth
@@ -115,14 +118,15 @@ async fn fixture_with_settings(
         .unwrap()
         .id
         .unwrap();
-    app.db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":device},
-            doc! {"$set":{"capabilities.rpc":["shared-session-lease-v1"]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET capabilities = jsonb_set(capabilities, '{rpc}', '[\"shared-session-lease-v1\"]'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(device)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     Fixture {
         app,
         owner,
@@ -416,15 +420,11 @@ async fn device_share_creation_refuses_nonowner_pending_and_broad_scope() {
             400
         );
     }
-    assert_eq!(
-        f.app
-            .db
-            .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-            .count_documents(doc! {})
-            .await
-            .unwrap(),
-        0
-    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM device_share_grants")
+        .fetch_one(f.app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }
 /// A share may last as long as its owner says (no 30-day cap), or be permanent; both are
 /// live and revocable like any other.
@@ -439,7 +439,7 @@ async fn device_share_lifetimes_have_no_cap_and_a_permanent_share_never_expires(
         let mut b = create_body(&f);
         b.as_object_mut().unwrap().remove("expires_in_secs");
         b[field] = value;
-        let before = DateTime::now().timestamp_millis();
+        let before = now_ms_truncated().timestamp_millis();
         let r = f
             .app
             .auth_post("/api/device-shares", &f.owner.token)
@@ -457,13 +457,14 @@ async fn device_share_lifetimes_have_no_cap_and_a_permanent_share_never_expires(
             assert!((want..want + 60_000).contains(&at), "{at} vs {want}");
         }
     }
-    let live = f
-        .app
-        .db
-        .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-        .count_documents(doc! {"revoked_at": null, "expires_at": {"$gt": DateTime::now()}})
-        .await
-        .unwrap();
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM device_share_grants \
+         WHERE revoked_at IS NULL AND expires_at > $1",
+    )
+    .bind(now_ms_truncated())
+    .fetch_one(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(live, 2);
 }
 #[tokio::test]
@@ -527,13 +528,10 @@ async fn device_share_revoke_cas_and_expiry_are_enforced_by_real_check_route() {
     );
     let g = create(&f).await;
     let id = g["id"].as_str().unwrap();
-    f.app
-        .db
-        .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-        .update_one(
-            doc! {"_id":ObjectId::parse_str(id).unwrap()},
-            doc! {"$set":{"expires_at":DateTime::from_millis(1)}},
-        )
+    sqlx::query("UPDATE device_share_grants SET expires_at = $1 WHERE id = $2")
+        .bind(from_millis(1))
+        .bind(ObjectId::parse_str(id).unwrap())
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -546,7 +544,6 @@ async fn device_share_live_lookup_rejects_owner_change_quarantine_and_recipient_
     let f = fixture().await;
     let g = create(&f).await;
     let id = g["id"].as_str().unwrap();
-    let agents = f.app.db.collection::<Agent>("agents");
     // New owner is an active org member, so snapshot mismatch (not missing membership) denies.
     f.app
         .state
@@ -555,30 +552,45 @@ async fn device_share_live_lookup_rejects_owner_change_quarantine_and_recipient_
         .await
         .unwrap();
 
-    agents
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"owner_user_id":f.outsider.id}},
-        )
+    sqlx::query("UPDATE agents SET owner_user_id = $1 WHERE id = $2")
+        .bind(f.outsider.id)
+        .bind(f.device)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     assert_eq!(
         check(&f, id, &f.recipient.token, json!({"operation":"ssh"})).await,
         403
     );
-    agents.update_one(doc!{"_id":f.device},doc!{"$set":{"owner_user_id":f.owner.id,"status":bson::to_bson(&AgentStatus::Quarantined).unwrap()}}).await.unwrap();
+    sqlx::query("UPDATE agents SET owner_user_id = $1, status = 'quarantined' WHERE id = $2")
+        .bind(f.owner.id)
+        .bind(f.device)
+        .execute(f.app.db.pool())
+        .await
+        .unwrap();
     assert_eq!(
         check(&f, id, &f.recipient.token, json!({"operation":"ssh"})).await,
         403
     );
-    agents
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"status":bson::to_bson(&AgentStatus::Offline).unwrap()}},
-        )
+    sqlx::query("UPDATE agents SET status = 'offline' WHERE id = $1")
+        .bind(f.device)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
-    f.app.db.collection::<User>("users").update_one(doc!{"_id":f.recipient.id},doc!{"$set":{"account_approval.state":"suspended"},"$inc":{"account_approval.revision":1}}).await.unwrap();
+    sqlx::query(
+        "UPDATE users \
+         SET account_approval = jsonb_set(\
+             jsonb_set(account_approval, '{state}', '\"suspended\"'::jsonb, true), \
+             '{revision}', \
+             to_jsonb(COALESCE((account_approval->>'revision')::bigint, 0) + 1), \
+             true\
+         ) \
+         WHERE id = $1",
+    )
+    .bind(f.recipient.id)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         check(&f, id, &f.recipient.token, json!({"operation":"ssh"})).await,
         403
@@ -622,7 +634,7 @@ async fn shared_session_consent_and_revoke(temporary: bool) {
     let id = grant["id"].as_str().unwrap();
     if temporary {
         let fleet = f.app.state.fleet();
-        let agent = fleet.agents.base.find_by_id(f.device).await.unwrap();
+        let agent = fleet.agents.find_by_id(f.device).await.unwrap();
         meshharbor_mod_fleet::device_invite::create_bound(
             fleet,
             f.tenant,
@@ -636,17 +648,18 @@ async fn shared_session_consent_and_revoke(temporary: bool) {
     }
     // Public signing identity of this ONE device; never its private signing key.
     let public_key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":f.device},
-            // An agent that runs a shared session's file operations as the
-            // share account: only it is given FILES on a shared session.
-            doc! {"$set":{"peer_auth_key":public_key,"capabilities.rpc":["shared-session-lease-v1","shared-files-as-account"]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET peer_auth_key = $1, \
+             capabilities = jsonb_set(capabilities, '{rpc}', $2::jsonb, true) \
+         WHERE id = $3",
+    )
+    .bind(public_key)
+    .bind(json!(["shared-session-lease-v1", "shared-files-as-account"]))
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     let denied = f
         .app
         .auth_get(
@@ -1069,15 +1082,16 @@ async fn device_share_remote_distinct_grants_do_not_coalesce_and_live_allowlist_
     .unwrap();
     assert_eq!(sid, sessions[0]);
     assert!(hub.session_grant(sessions[1]).is_some());
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"access_policy.allowed_user_ids":[f.outsider.id]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET access_policy = jsonb_set(access_policy, '{allowed_user_ids}', $1::jsonb, true) \
+         WHERE id = $2",
+    )
+    .bind(json!([f.outsider.id.to_hex()]))
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     let sid = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             if let Some(ServerMsg::Terminate { session_id, .. }) = agent_rx.recv().await {
@@ -1228,15 +1242,16 @@ async fn device_share_shared_lease_exact_agent_scope_and_live_policy_pdp() {
     })
     .await
     .unwrap();
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"access_policy.allowed_user_ids":[f.outsider.id]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET access_policy = jsonb_set(access_policy, '{allowed_user_ids}', $1::jsonb, true) \
+         WHERE id = $2",
+    )
+    .bind(json!([f.outsider.id.to_hex()]))
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     handler
         .handle(
             &ctx,
@@ -1254,15 +1269,16 @@ async fn device_share_shared_lease_exact_agent_scope_and_live_policy_pdp() {
     );
     assert!(hub.session_grant(sid).is_none());
     // Old native builds cannot start any shared session, even with a valid ledger.
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"capabilities.rpc":[],"access_policy.allowed_user_ids":[]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET capabilities = jsonb_set(capabilities, '{rpc}', '[]'::jsonb, true), \
+             access_policy = jsonb_set(access_policy, '{allowed_user_ids}', '[]'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     ws.send(Message::Text(json!({"t":"rc:session.request","agent_id":f.device.to_hex(),"share_grant_id":grant_id.to_hex(),"permissions":"VIEW"}).to_string().into())).await.unwrap();
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
@@ -1304,16 +1320,31 @@ async fn shared_ssh_fixture() -> Fixture {
     })
     .await;
     let public = shared_ssh_public_key();
-    f.app
-        .db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            doc! {"_id":f.tenant},
-            doc! {"$set":{"settings.remote_ssh_enabled":true}},
-        )
-        .await
-        .unwrap();
-    f.app.db.collection::<Agent>("agents").update_one(doc! {"_id":f.device},doc! {"$set":{"ssh_host_pubkey":public,"ssh_policy.mode":"on","ssh_policy.consent_mode":"auto","capabilities.rpc":["ssh","ssh-consent","shared-session-lease-v1","shared-ssh-stream-v1"]}}).await.unwrap();
+    sqlx::query(
+        "UPDATE tenants SET settings = settings || '{\"remote_ssh_enabled\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(f.tenant)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET ssh_host_pubkey = $1, \
+             ssh_policy = ssh_policy || '{\"mode\":\"on\",\"consent_mode\":\"auto\"}'::jsonb, \
+             capabilities = jsonb_set(capabilities, '{rpc}', $2::jsonb, true) \
+         WHERE id = $3",
+    )
+    .bind(public)
+    .bind(json!([
+        "ssh",
+        "ssh-consent",
+        "shared-session-lease-v1",
+        "shared-ssh-stream-v1"
+    ]))
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     f
 }
 async fn shared_ssh_start(
@@ -1575,15 +1606,16 @@ async fn device_share_shared_ssh_metadata_caps_and_bearer_only_recipient_boundar
         denied.body(),
         "WebSocket rejection must not reveal grant existence"
     );
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"capabilities.rpc":["ssh","ssh-consent","shared-session-lease-v1"]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET capabilities = jsonb_set(capabilities, '{rpc}', $1::jsonb, true) \
+         WHERE id = $2",
+    )
+    .bind(json!(["ssh", "ssh-consent", "shared-session-lease-v1"]))
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         f.app
             .auth_get(
@@ -1795,24 +1827,20 @@ async fn browser_shared_ssh_authorization_requires_approval_and_never_yields_acc
     .await;
     // Authorization cannot override default-off org/device SSH policy. Only
     // this synthetic HTTP fixture permits SSH; it still has no live agent.
-    f.app
-        .db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            doc! {"_id": f.tenant},
-            doc! {"$set": {"settings.remote_ssh_enabled": true}},
-        )
-        .await
-        .unwrap();
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id": f.device},
-            doc! {"$set": {"ssh_policy.mode": "on"}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tenants SET settings = settings || '{\"remote_ssh_enabled\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(f.tenant)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agents SET ssh_policy = ssh_policy || '{\"mode\":\"on\"}'::jsonb WHERE id = $1",
+    )
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     let share = create(&f).await["id"].as_str().unwrap().to_owned();
     let public_key = shared_ssh_public_key();
     let verifier = "x17-synthetic-device-proof-verifier-012345678901234567890123456789";
@@ -2105,15 +2133,13 @@ async fn browser_shared_ssh_anonymous_start_does_not_enumerate_existing_or_unkno
     let created: Value = created.json().await.unwrap();
     let existing = created["id"].as_str().unwrap().to_owned();
     let unknown_id = ObjectId::new();
-    assert!(
-        f.app
-            .db
-            .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-            .find_one(doc! {"_id": unknown_id})
+    let unknown_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_share_grants WHERE id = $1)")
+            .bind(unknown_id)
+            .fetch_one(f.app.db.pool())
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap();
+    assert!(!unknown_exists);
     let verifier = "x17-synthetic-share-enumeration-verifier-012345678901234567890123456789";
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));
@@ -2278,7 +2304,7 @@ async fn browser_shared_ssh_preview_requires_recipient_and_binds_explicit_decisi
     let verifier = "x17-synthetic-scope-preview-verifier-012345678901234567890123456789";
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));
-    let before_start = DateTime::now().timestamp_millis();
+    let before_start = now_ms_truncated().timestamp_millis();
     let started = f
         .app
         .client
@@ -2295,7 +2321,7 @@ async fn browser_shared_ssh_preview_requires_recipient_and_binds_explicit_decisi
         .unwrap();
     assert_eq!(started.status().as_u16(), 201);
     let started: Value = started.json().await.unwrap();
-    let after_start = DateTime::now().timestamp_millis();
+    let after_start = now_ms_truncated().timestamp_millis();
     let authorization = started["authorization_id"].as_str().unwrap();
     let user_code = started["user_code"].as_str().unwrap();
     let device_code = started["device_code"].as_str().unwrap();
@@ -2629,16 +2655,25 @@ async fn browser_shared_ssh_changed_snapshot_requires_preview_again_and_blocks_e
     };
     // Both changes leave this recipient authorized. Rejection must compare the
     // displayed/security snapshot, rather than just ask whether SSH is allowed.
-    for change in [
-        doc! {"access_policy.allowed_user_ids": [f.recipient.id]},
-        doc! {"name": "Renamed shared host"},
-    ] {
-        f.app
-            .db
-            .collection::<Agent>("agents")
-            .update_one(doc! {"_id": f.device}, doc! {"$set":change})
+    for (idx, _) in [0, 1].into_iter().enumerate() {
+        if idx == 0 {
+            sqlx::query(
+                "UPDATE agents \
+                 SET access_policy = jsonb_set(access_policy, '{allowed_user_ids}', $1::jsonb, true) \
+                 WHERE id = $2",
+            )
+            .bind(json!([f.recipient.id.to_hex()]))
+            .bind(f.device)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
+        } else {
+            sqlx::query("UPDATE agents SET name = 'Renamed shared host' WHERE id = $1")
+                .bind(f.device)
+                .execute(f.app.db.pool())
+                .await
+                .unwrap();
+        }
         let refused = decision(&preview["scope_revision"]).send().await.unwrap();
         assert_eq!(refused.status().as_u16(), 403);
         assert_browser_ssh_request_pending(&f, device_code, &verifier).await;
@@ -2668,15 +2703,15 @@ async fn browser_shared_ssh_changed_snapshot_requires_preview_again_and_blocks_e
         200
     );
     // A relaxation after approval cannot silently replace the approved policy.
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"access_policy.allowed_user_ids":[]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET access_policy = jsonb_set(access_policy, '{allowed_user_ids}', '[]'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     let refused = f
         .app
         .client
@@ -2705,17 +2740,13 @@ async fn browser_shared_ssh_legacy_approval_without_preview_binding_cannot_excha
     let f = shared_ssh_fixture().await;
     let (device_code, verifier) = approved_browser_ssh_request(&f).await;
     // Simulate an unexpired approval produced before displayed-scope binding.
-    let changed = f
-        .app
-        .db
-        .collection::<bson::Document>("native_ssh_authorizations")
-        .update_one(
-            doc! {"state":"approved"},
-            doc! {"$unset":{"scope.binding":""}},
-        )
-        .await
-        .unwrap();
-    assert_eq!(changed.modified_count, 1);
+    let changed = sqlx::query(
+        "UPDATE native_ssh_authorizations SET scope = scope - 'binding' WHERE state = 'approved'",
+    )
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
     let refused = f
         .app
         .client
@@ -2877,15 +2908,13 @@ async fn native_shared_ssh_login_real_http_nonmember_general_access_no_refresh_c
         .unwrap()
         .id
         .unwrap();
-    f.app
-        .db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            doc! {"_id":other},
-            doc! {"$set":{"settings.mfa_required":true}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tenants SET settings = settings || '{\"mfa_required\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(other)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     let r = native_ssh_login(
         &f,
         "share_recipient",
@@ -2975,15 +3004,16 @@ async fn native_shared_ssh_login_real_http_account_lifecycle_and_exact_grant_den
         404
     );
     for state in ["pending", "legacy_unreviewed", "rejected", "suspended"] {
-        f.app
-            .db
-            .collection::<bson::Document>("users")
-            .update_one(
-                doc! {"_id":f.recipient.id},
-                doc! {"$set":{"account_approval.state":state}},
-            )
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE users \
+             SET account_approval = jsonb_set(account_approval, '{state}', to_jsonb($1::text), true) \
+             WHERE id = $2",
+        )
+        .bind(state)
+        .bind(f.recipient.id)
+        .execute(f.app.db.pool())
+        .await
+        .unwrap();
         assert_eq!(
             native_ssh_login(
                 &f,
@@ -2998,15 +3028,16 @@ async fn native_shared_ssh_login_real_http_account_lifecycle_and_exact_grant_den
             "{state}"
         );
     }
-    f.app
-        .db
-        .collection::<bson::Document>("users")
-        .update_one(
-            doc! {"_id":f.recipient.id},
-            doc! {"$set":{"account_approval.state":"approved","is_verified":false}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE users \
+         SET account_approval = jsonb_set(account_approval, '{state}', '\"approved\"'::jsonb, true), \
+             is_verified = FALSE \
+         WHERE id = $1",
+    )
+    .bind(f.recipient.id)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         native_ssh_login(
             &f,
@@ -3019,13 +3050,10 @@ async fn native_shared_ssh_login_real_http_account_lifecycle_and_exact_grant_den
         .as_u16(),
         403
     );
-    f.app
-        .db
-        .collection::<bson::Document>("users")
-        .update_one(
-            doc! {"_id":f.recipient.id},
-            doc! {"$set":{"is_verified":true,"deleted_at":DateTime::now()}},
-        )
+    sqlx::query("UPDATE users SET is_verified = TRUE, deleted_at = $1 WHERE id = $2")
+        .bind(now_ms_truncated())
+        .bind(f.recipient.id)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -3048,15 +3076,13 @@ async fn native_shared_ssh_login_real_http_account_lifecycle_and_exact_grant_den
         403,
         "owner bootstrap cannot substitute explicit recipient approval"
     );
-    f.app
-        .db
-        .collection::<bson::Document>("users")
-        .update_one(
-            doc! {"_id":f.recipient.id},
-            doc! {"$set":{"is_verified":true,"deleted_at":bson::Bson::Null,"password_hash":bson::Bson::Null}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE users SET is_verified = TRUE, deleted_at = NULL, password_hash = NULL WHERE id = $1",
+    )
+    .bind(f.recipient.id)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         native_ssh_login(
             &f,
@@ -3107,25 +3133,19 @@ async fn native_shared_ssh_mfa_real_metadata_ws_and_web_refresh_cannot_bypass() 
         .refresh_token;
     for target in ["account", "tenant"] {
         if target == "account" {
-            f.app
-                .db
-                .collection::<bson::Document>("users")
-                .update_one(
-                    doc! {"_id":f.recipient.id},
-                    doc! {"$set":{"is_mfa_enabled":true}},
-                )
+            sqlx::query("UPDATE users SET is_mfa_enabled = TRUE WHERE id = $1")
+                .bind(f.recipient.id)
+                .execute(f.app.db.pool())
                 .await
                 .unwrap();
         } else {
-            f.app
-                .db
-                .collection::<bson::Document>("tenants")
-                .update_one(
-                    doc! {"_id":f.tenant},
-                    doc! {"$set":{"settings.mfa_required":true}},
-                )
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE tenants SET settings = settings || '{\"mfa_required\":true}'::jsonb WHERE id = $1",
+            )
+            .bind(f.tenant)
+            .execute(f.app.db.pool())
+            .await
+            .unwrap();
         }
         assert_eq!(
             native_ssh_login(
@@ -3178,24 +3198,18 @@ async fn native_shared_ssh_mfa_real_metadata_ws_and_web_refresh_cannot_bypass() 
                 matches!(error,tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16()==403)
             );
         }
-        f.app
-            .db
-            .collection::<bson::Document>("users")
-            .update_one(
-                doc! {"_id":f.recipient.id},
-                doc! {"$set":{"is_mfa_enabled":false}},
-            )
+        sqlx::query("UPDATE users SET is_mfa_enabled = FALSE WHERE id = $1")
+            .bind(f.recipient.id)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
-        f.app
-            .db
-            .collection::<bson::Document>("tenants")
-            .update_one(
-                doc! {"_id":f.tenant},
-                doc! {"$set":{"settings.mfa_required":false}},
-            )
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE tenants SET settings = settings || '{\"mfa_required\":false}'::jsonb WHERE id = $1",
+        )
+        .bind(f.tenant)
+        .execute(f.app.db.pool())
+        .await
+        .unwrap();
     }
 }
 #[tokio::test]
@@ -3206,25 +3220,19 @@ async fn native_shared_ssh_mfa_real_live_lease_stops_after_account_or_tenant_cha
         let f = shared_ssh_fixture().await;
         let (_grant, _ws, sid, setup, ctx, handler, mut peer) = shared_ssh_start(&f).await;
         if target == "account" {
-            f.app
-                .db
-                .collection::<bson::Document>("users")
-                .update_one(
-                    doc! {"_id":f.recipient.id},
-                    doc! {"$set":{"is_mfa_enabled":true}},
-                )
+            sqlx::query("UPDATE users SET is_mfa_enabled = TRUE WHERE id = $1")
+                .bind(f.recipient.id)
+                .execute(f.app.db.pool())
                 .await
                 .unwrap();
         } else {
-            f.app
-                .db
-                .collection::<bson::Document>("tenants")
-                .update_one(
-                    doc! {"_id":f.tenant},
-                    doc! {"$set":{"settings.mfa_required":true}},
-                )
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE tenants SET settings = settings || '{\"mfa_required\":true}'::jsonb WHERE id = $1",
+            )
+            .bind(f.tenant)
+            .execute(f.app.db.pool())
+            .await
+            .unwrap();
         }
         handler
             .handle(
@@ -3275,15 +3283,10 @@ async fn native_shared_ssh_login_real_http_expiry_revoke_and_service_scope() {
     let f = fixture().await;
     let id = create(&f).await["id"].as_str().unwrap().to_owned();
     let gid = ObjectId::parse_str(&id).unwrap();
-    let grants = f
-        .app
-        .db
-        .collection::<bson::Document>(DeviceShareGrant::COLLECTION);
-    grants
-        .update_one(
-            doc! {"_id":gid},
-            doc! {"$set":{"expires_at":DateTime::from_millis(1)}},
-        )
+    sqlx::query("UPDATE device_share_grants SET expires_at = $1 WHERE id = $2")
+        .bind(from_millis(1))
+        .bind(gid)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -3298,7 +3301,16 @@ async fn native_shared_ssh_login_real_http_expiry_revoke_and_service_scope() {
         .as_u16(),
         403
     );
-    grants.update_one(doc!{"_id":gid},doc!{"$set":{"expires_at":DateTime::from_millis(DateTime::now().timestamp_millis()+60000),"permissions.ssh":false}}).await.unwrap();
+    sqlx::query(
+        "UPDATE device_share_grants \
+         SET expires_at = $1, permissions = permissions || '{\"ssh\":false}'::jsonb \
+         WHERE id = $2",
+    )
+    .bind(from_millis(now_ms_truncated().timestamp_millis() + 60_000))
+    .bind(gid)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         native_ssh_login(
             &f,
@@ -3311,13 +3323,16 @@ async fn native_shared_ssh_login_real_http_expiry_revoke_and_service_scope() {
         .as_u16(),
         403
     );
-    grants
-        .update_one(
-            doc! {"_id":gid},
-            doc! {"$set":{"permissions.ssh":true,"revoked_at":DateTime::now()}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE device_share_grants \
+         SET permissions = permissions || '{\"ssh\":true}'::jsonb, revoked_at = $1 \
+         WHERE id = $2",
+    )
+    .bind(now_ms_truncated())
+    .bind(gid)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         native_ssh_login(
             &f,
@@ -3465,16 +3480,22 @@ async fn native_shared_ssh_composed_hidden_prompt_nonce_live_revoke_and_reopen()
     cfg.overlay_enabled = false;
     let expected_host = meshharbord::ssh::host_public_key(&cfg);
     let device = ObjectId::parse_str(&cfg.agent_id).unwrap();
-    f.app
-        .db
-        .collection::<bson::Document>("tenants")
-        .update_one(
-            doc! {"_id":f.tenant},
-            doc! {"$set":{"settings.remote_ssh_enabled":true}},
-        )
-        .await
-        .unwrap();
-    f.app.db.collection::<Agent>("agents").update_one(doc!{"_id":device},doc!{"$set":{"ssh_policy.mode":"on","ssh_policy.account_mode":"daemon","ssh_policy.consent_mode":"auto"}}).await.unwrap();
+    sqlx::query(
+        "UPDATE tenants SET settings = settings || '{\"remote_ssh_enabled\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(f.tenant)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET ssh_policy = ssh_policy || '{\"mode\":\"on\",\"account_mode\":\"daemon\",\"consent_mode\":\"auto\"}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     let config = root.path().join("agent.toml");
     meshharbord::config::save(&config, &cfg).unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -3513,14 +3534,7 @@ async fn native_shared_ssh_composed_hidden_prompt_nonce_live_revoke_and_reopen()
             agent.try_wait().unwrap().is_none(),
             "real agent exited before online"
         );
-        let row = f
-            .app
-            .db
-            .collection::<Agent>("agents")
-            .find_one(doc! {"_id":device})
-            .await
-            .unwrap()
-            .unwrap();
+        let row = AgentDao::new(&f.app.db).find_by_id(device).await.unwrap();
         if f.app
             .state
             .modules
@@ -3761,21 +3775,15 @@ async fn device_share_ssh_requires_its_own_account_and_never_inherits_the_policy
         400,
         "an account on a share that is not SSH"
     );
-    let agents = f.app.db.collection::<bson::Document>("agents");
-    let os = |k: OsKind| bson::to_bson(&k).unwrap();
-    agents
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"os":os(OsKind::Windows)}},
-        )
+    sqlx::query("UPDATE agents SET os = 'windows' WHERE id = $1")
+        .bind(f.device)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     assert_eq!(post(body(ssh.clone(), Some("alice"))).await, 400, "Windows");
-    agents
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"os":os(OsKind::Linux)}},
-        )
+    sqlx::query("UPDATE agents SET os = 'linux' WHERE id = $1")
+        .bind(f.device)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     let r = f
@@ -3790,36 +3798,30 @@ async fn device_share_ssh_requires_its_own_account_and_never_inherits_the_policy
     assert_eq!(v["ssh_account"], "alice", "trimmed and returned");
 
     // A legacy row: SSH permission, no account. The policy says daemon (root); it must not apply.
-    let now = bson::DateTime::now();
-    let legacy = meshharbor_db::models::DeviceShareGrant {
-        id: None,
-        device_id: f.device,
-        tenant_id: f.tenant,
-        owner_user_id: f.owner.id,
-        recipient_user_id: f.recipient.id,
-        permissions: meshharbor_db::models::DeviceSharePermissions {
-            ssh: true,
-            ..Default::default()
-        },
-        tcp_ports: vec![],
-        created_at: now,
-        expires_at: bson::DateTime::from_millis(now.timestamp_millis() + 60_000),
-        revoked_at: None,
-        revision: 0,
-        ssh_account: None,
-    };
-    let id = f
-        .app
-        .db
-        .collection::<meshharbor_db::models::DeviceShareGrant>(
-            meshharbor_db::models::DeviceShareGrant::COLLECTION,
-        )
-        .insert_one(&legacy)
-        .await
-        .unwrap()
-        .inserted_id
-        .as_object_id()
-        .unwrap();
+    let now = now_ms_truncated();
+    let id = ObjectId::new();
+    let perms_json = serde_json::to_value(meshharbor_db::models::DeviceSharePermissions {
+        ssh: true,
+        ..Default::default()
+    })
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO device_share_grants \
+         (id, device_id, tenant_id, owner_user_id, recipient_user_id, permissions, tcp_ports, \
+          created_at, expires_at, revoked_at, revision, ssh_account) \
+         VALUES ($1, $2, $3, $4, $5, $6, '{}', $7, $8, NULL, 0, NULL)",
+    )
+    .bind(id)
+    .bind(f.device)
+    .bind(f.tenant)
+    .bind(f.owner.id)
+    .bind(f.recipient.id)
+    .bind(&perms_json)
+    .bind(now)
+    .bind(from_millis(now.timestamp_millis() + 60_000))
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     let _registered = f
         .app
         .state
@@ -3894,15 +3896,15 @@ async fn local_accounts_reach_the_device_for_its_owner_only() {
         400,
         "no capability advertised"
     );
-    f.app
-        .db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! {"_id":f.device},
-            doc! {"$set":{"capabilities.rpc":["local-accounts-v1"]}},
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents \
+         SET capabilities = jsonb_set(capabilities, '{rpc}', '[\"local-accounts-v1\"]'::jsonb, true) \
+         WHERE id = $1",
+    )
+    .bind(f.device)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(get(f.recipient.token.clone()).await.0, 403, "not the owner");
     assert_eq!(get(f.owner.token.clone()).await.0, 409, "not connected");
 

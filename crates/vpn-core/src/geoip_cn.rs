@@ -15,7 +15,7 @@ const fn cidr(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> (u32, u32) {
     (start, end)
 }
 
-static CN_IPV4_RANGES: &[(u32, u32)] = &[
+pub static CN_IPV4_RANGES: &[(u32, u32)] = &[
     cidr(1, 0, 1, 0, 24),
     cidr(1, 0, 2, 0, 23),
     cidr(1, 0, 8, 0, 21),
@@ -337,16 +337,68 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub fn match_geoip(code: &str, ip: IpAddr) -> bool {
-    match code.trim().to_ascii_uppercase().as_str() {
-        "CN" => is_cn_ip(ip),
-        "PRIVATE" | "LAN" | "LOCAL" => is_private_ip(ip),
-        _ => false,
+/// Compact `#[repr(u8)]` representation for built-in `GEOIP` categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum GeoIpCategory {
+    Cn = 0,
+    Private = 1,
+    Unknown = 2,
+}
+
+impl GeoIpCategory {
+    #[inline]
+    pub fn parse(code: &str) -> Self {
+        let trimmed = code.trim();
+        if trimmed.eq_ignore_ascii_case("CN") {
+            Self::Cn
+        } else if trimmed.eq_ignore_ascii_case("PRIVATE")
+            || trimmed.eq_ignore_ascii_case("LAN")
+            || trimmed.eq_ignore_ascii_case("LOCAL")
+        {
+            Self::Private
+        } else {
+            Self::Unknown
+        }
     }
+
+    #[inline]
+    pub fn matches(self, ip: IpAddr) -> bool {
+        match self {
+            Self::Cn => is_cn_ip(ip),
+            Self::Private => is_private_ip(ip),
+            Self::Unknown => false,
+        }
+    }
+}
+
+pub fn match_geoip(code: &str, ip: IpAddr) -> bool {
+    GeoIpCategory::parse(code).matches(ip)
 }
 
 pub const fn table_size_bytes() -> usize {
     std::mem::size_of_val(CN_IPV4_RANGES)
+}
+
+/// Iterate over `CN_IPV4_RANGES` decoded back into exact `(network_ip, prefix_len)` CIDRs
+/// (e.g. for OpenWrt `ipset mh_cn_ip` generation without duplicating the table).
+pub fn cn_ipv4_cidrs() -> impl Iterator<Item = (Ipv4Addr, u8)> {
+    CN_IPV4_RANGES.iter().filter_map(|&(start, end)| {
+        if end < start {
+            return None;
+        }
+        let span = end - start;
+        let host_bits = span.count_ones() as u8;
+        let expected_span = if host_bits == 32 {
+            u32::MAX
+        } else {
+            (1u32 << host_bits) - 1
+        };
+        if span != expected_span || (start & span) != 0 {
+            return None;
+        }
+        Some((Ipv4Addr::from(start), 32 - host_bits))
+    })
 }
 
 #[cfg(test)]

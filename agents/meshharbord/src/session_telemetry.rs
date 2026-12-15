@@ -17,7 +17,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use meshharbor_remote_control::signaling::{FileNote, Tally, TransferDirection, Transfers};
 use sha2::{Digest, Sha256};

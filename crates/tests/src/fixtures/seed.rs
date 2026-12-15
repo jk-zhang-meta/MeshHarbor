@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::oid::ObjectId;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde_json::Value;
 
 use super::test_app::TestApp;
@@ -64,17 +64,7 @@ impl TestApp {
         assert_eq!(status, 201, "Register failed: {}", body_text);
 
         // Auto-activate the user (bypass email verification for tests)
-        {
-            use bson::doc;
-            self.db
-                .collection::<bson::Document>("users")
-                .update_one(
-                    doc! { "email": email },
-                    doc! { "$set": { "is_verified": true } },
-                )
-                .await
-                .expect("Failed to activate user");
-        }
+        self.activate_user(email).await;
 
         // Login to get tokens
         let resp = self
@@ -159,12 +149,11 @@ impl TestApp {
     /// remote session at a time: a test that holds several at once in one org
     /// needs a plan without that cap (`"business"`).
     pub async fn set_plan(&self, tenant_id: &str, plan: &str) {
-        self.db
-            .collection::<bson::Document>("tenants")
-            .update_one(
-                bson::doc! { "_id": ObjectId::parse_str(tenant_id).unwrap() },
-                bson::doc! { "$set": { "plan": plan } },
-            )
+        let tid = ObjectId::parse_str(tenant_id).unwrap();
+        sqlx::query("UPDATE tenants SET plan = $1 WHERE id = $2")
+            .bind(plan)
+            .bind(tid)
+            .execute(self.db.pool())
             .await
             .expect("the org's plan is set");
     }
@@ -215,40 +204,36 @@ impl TestApp {
 
         // Add member to tenant (via direct DB for simplicity)
         {
-            use bson::doc;
             let tid = ObjectId::parse_str(&tenant_id).unwrap();
             let uid = ObjectId::parse_str(&member.id).unwrap();
 
             // Get the "member" role
-            let role: bson::Document = self
-                .db
-                .collection::<bson::Document>("roles")
-                .find_one(doc! { "tenant_id": tid, "name": "member" })
-                .await
-                .unwrap()
-                .expect("member role not found");
-            let role_id = role.get_object_id("_id").unwrap();
+            let role_id: ObjectId = sqlx::query_scalar(
+                "SELECT id FROM roles WHERE tenant_id = $1 AND name = 'member'",
+            )
+            .bind(tid)
+            .fetch_one(self.db.pool())
+            .await
+            .expect("member role not found");
 
-            let now = bson::DateTime::now();
-            let member_doc = doc! {
-                "tenant_id": tid,
-                "user_id": uid,
-                "nickname": bson::Bson::Null,
-                "role_ids": [role_id],
-                "joined_at": now,
-                "is_pending": false,
-                "is_muted": false,
-                "notification_override": bson::Bson::Null,
-                "invited_by": bson::Bson::Null,
-                "last_seen_at": bson::Bson::Null,
-                "created_at": now,
-                "updated_at": now,
-            };
-            self.db
-                .collection::<bson::Document>("tenant_members")
-                .insert_one(member_doc)
-                .await
-                .expect("Failed to add member to tenant");
+            let member_id = ObjectId::new();
+            let now = now_ms_truncated();
+            let role_ids = vec![role_id];
+            sqlx::query(
+                "INSERT INTO tenant_members \
+                     (id, tenant_id, user_id, security_rev, nickname, role_ids, joined_at, \
+                      is_pending, is_muted, notification_override, invited_by, last_seen_at, \
+                      created_at, updated_at) \
+                 VALUES ($1, $2, $3, 1, NULL, $4, $5, FALSE, FALSE, NULL, NULL, NULL, $5, $5)",
+            )
+            .bind(member_id)
+            .bind(tid)
+            .bind(uid)
+            .bind(&role_ids)
+            .bind(now)
+            .execute(self.db.pool())
+            .await
+            .expect("Failed to add member to tenant");
         }
 
         SeededTenant {

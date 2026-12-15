@@ -35,11 +35,12 @@ export function formatDuration(secs: number | null | undefined): string {
 }
 
 /**
- * Format generation-style MeshHarbor versions (`7.0.0` → `7`, `7.1.0` → `7.1`)
- * while preserving legacy `0.x.y` strings (`0.7.2` → `0.7.2`) untouched.
+ * Format generation-style MeshHarbor versions (`7.0.0` → `7`, `7.1.0` → `7.1`,
+ * `agent-v7.0.0` → `7`, `v7.0.0` → `7`) while preserving legacy `0.x.y`
+ * strings (`0.7.2` → `0.7.2`) untouched.
  */
 export function formatDisplayVersion(raw: string | null | undefined): string {
-  const s = (raw ?? '').trim().replace(/^v/i, '')
+  const s = (raw ?? '').trim().replace(/^(?:agent-)?v/i, '')
   if (!s) return ''
   if (/^[1-9]\d*\.0\.0$/.test(s)) return s.slice(0, s.indexOf('.'))
   if (/^[1-9]\d*\.[1-9]\d*\.0$/.test(s)) return s.slice(0, s.lastIndexOf('.'))

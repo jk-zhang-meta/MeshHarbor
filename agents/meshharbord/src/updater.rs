@@ -3058,12 +3058,20 @@ pub fn spawn_installer_for_flavour_with_properties(
 fn linux_install_candidates(euid: u32, path: &str) -> Vec<(&'static str, Vec<String>)> {
     let apt = |prefix: Vec<&str>| {
         let mut a: Vec<String> = prefix.into_iter().map(String::from).collect();
-        a.extend(["apt-get", "install", "-y", path].map(String::from));
+        a.extend(["apt-get", "install", "-y", "--reinstall", path].map(String::from));
         a
     };
     if euid == 0 {
         vec![
-            ("apt-get", vec!["install".into(), "-y".into(), path.into()]),
+            (
+                "apt-get",
+                vec![
+                    "install".into(),
+                    "-y".into(),
+                    "--reinstall".into(),
+                    path.into(),
+                ],
+            ),
             ("dpkg", vec!["--install".into(), path.into()]),
         ]
     } else {

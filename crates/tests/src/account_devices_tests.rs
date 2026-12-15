@@ -2,9 +2,9 @@
 //! Real account-only HTTP/Mongo directory and existing grant-ledger metadata.
 //! Synthetic identities, no agent session, desktop, production host or credentials.
 use crate::fixtures::test_app::TestApp;
-use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
-use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant, DeviceSharePermissions, User};
-use meshharbor_remote_control::models::{Agent, OsKind};
+use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant, DeviceSharePermissions};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
+use meshharbor_remote_control::models::OsKind;
 use meshharbor_services::dao::agent::AgentDao;
 use serde_json::{Value, json};
 
@@ -47,13 +47,16 @@ async fn actor(
     u.id = Some(id);
     u.is_verified = true;
     u.account_approval.state = state;
-    let users = app.db.collection::<User>("users");
-    if generated != id {
-        users.delete_one(doc! {"_id":generated}).await.unwrap();
-        users.insert_one(&u).await.unwrap();
-    } else {
-        users.replace_one(doc! {"_id":id}, &u).await.unwrap();
-    }
+    let approval_json = serde_json::to_value(&u.account_approval).unwrap();
+    sqlx::query(
+        "UPDATE users SET id = $1, is_verified = TRUE, account_approval = $2 WHERE id = $3",
+    )
+    .bind(id)
+    .bind(&approval_json)
+    .bind(generated)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let token = app
         .state
         .auth
@@ -161,19 +164,16 @@ async fn account_devices_actual_owner_two_orgs_and_membership_lifecycle_filters(
     let b = tenant(&f, "own-b").await;
     let one = device(&f, a, f.me.id, "registered-one").await;
     let two = device(&f, b, f.me.id, "registered-two").await;
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":one},
-            doc! {"$set":{"display_name":"Friendly personal device"}},
-        )
+    sqlx::query("UPDATE agents SET display_name = $1 WHERE id = $2")
+        .bind("Friendly personal device")
+        .bind(one)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(doc! {"_id":two}, doc! {"$set":{"display_name":"  "}})
+    sqlx::query("UPDATE agents SET display_name = $1 WHERE id = $2")
+        .bind("  ")
+        .bind(two)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     // A real org member/platform admin still cannot call someone else's device "mine".
@@ -191,38 +191,25 @@ async fn account_devices_actual_owner_two_orgs_and_membership_lifecycle_filters(
         .unwrap();
     device(&f, a, f.other.id, "other-owned-same-org").await;
     let pending = tenant(&f, "pending-membership").await;
-    f.app
-        .state
-        .tenants
-        .members
-        .collection()
-        .update_one(
-            doc! {"tenant_id":pending,"user_id":f.me.id},
-            doc! {"$set":{"is_pending":true}},
-        )
+    sqlx::query("UPDATE tenant_members SET is_pending = TRUE WHERE tenant_id = $1 AND user_id = $2")
+        .bind(pending)
+        .bind(f.me.id)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     device(&f, pending, f.me.id, "owned-but-pending").await;
     let archived = tenant(&f, "archived-tenant").await;
-    f.app
-        .state
-        .tenants
-        .base
-        .collection()
-        .update_one(doc! {"_id":archived}, doc! {"$set":{"is_archived":true}})
+    sqlx::query("UPDATE tenants SET is_archived = TRUE WHERE id = $1")
+        .bind(archived)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     device(&f, archived, f.me.id, "owned-but-archived").await;
     let deleted = tenant(&f, "deleted-tenant").await;
-    f.app
-        .state
-        .tenants
-        .base
-        .collection()
-        .update_one(
-            doc! {"_id":deleted},
-            doc! {"$set":{"deleted_at":DateTime::now()}},
-        )
+    sqlx::query("UPDATE tenants SET deleted_at = $1 WHERE id = $2")
+        .bind(now_ms_truncated())
+        .bind(deleted)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
     device(&f, deleted, f.me.id, "owned-but-tenant-deleted").await;
@@ -236,13 +223,10 @@ async fn account_devices_actual_owner_two_orgs_and_membership_lifecycle_filters(
     device(&f, removed, f.me.id, "owned-but-member-removed").await;
     device(&f, ObjectId::new(), f.me.id, "owned-but-missing-tenant").await;
     let tomb = device(&f, a, f.me.id, "deleted-device").await;
-    f.app
-        .db
-        .collection::<Agent>("agents")
-        .update_one(
-            doc! {"_id":tomb},
-            doc! {"$set":{"deleted_at":DateTime::now()}},
-        )
+    sqlx::query("UPDATE agents SET deleted_at = $1 WHERE id = $2")
+        .bind(now_ms_truncated())
+        .bind(tomb)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
 
@@ -309,24 +293,41 @@ async fn grant(
             ..Default::default()
         },
         tcp_ports: vec![],
-        created_at: DateTime::from_millis(created),
-        expires_at: DateTime::from_millis(expires),
-        revoked_at: revoked.then(|| DateTime::from_millis(created)),
+        created_at: from_millis(created),
+        expires_at: from_millis(expires),
+        revoked_at: revoked.then(|| from_millis(created)),
         revision: u32::from(revoked),
         ssh_account: Some("alice".into()),
     };
-    f.app
-        .db
-        .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-        .insert_one(&g)
-        .await
-        .unwrap();
+    let perms_json = serde_json::to_value(&g.permissions).unwrap();
+    let tcp_ports: Vec<i32> = g.tcp_ports.iter().map(|&p| i32::from(p)).collect();
+    sqlx::query(
+        "INSERT INTO device_share_grants \
+         (id, device_id, tenant_id, owner_user_id, recipient_user_id, permissions, tcp_ports, \
+          created_at, expires_at, revoked_at, revision, ssh_account) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(g.id.unwrap())
+    .bind(g.device_id)
+    .bind(g.tenant_id)
+    .bind(g.owner_user_id)
+    .bind(g.recipient_user_id)
+    .bind(&perms_json)
+    .bind(&tcp_ports)
+    .bind(g.created_at)
+    .bind(g.expires_at)
+    .bind(g.revoked_at)
+    .bind(g.revision as i32)
+    .bind(g.ssh_account.as_deref())
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
     g
 }
 #[tokio::test]
 async fn account_devices_summary_distinguishes_devices_grants_and_preserves_all_history() {
     let f = fixture().await;
-    let now = DateTime::now().timestamp_millis();
+    let now = now_ms_truncated().timestamp_millis();
     let live = now + 120_000;
     let expired = now - 120_000;
     let created = now - 240_000;
@@ -428,11 +429,8 @@ async fn account_devices_summary_distinguishes_devices_grants_and_preserves_all_
         created,
     )
     .await;
-    let count = f
-        .app
-        .db
-        .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-        .count_documents(doc! {})
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM device_share_grants")
+        .fetch_one(f.app.db.pool())
         .await
         .unwrap();
     assert_eq!(count, 10);
@@ -468,15 +466,11 @@ async fn account_devices_summary_distinguishes_devices_grants_and_preserves_all_
             assert!(row.get(key).is_some());
         }
     }
-    assert_eq!(
-        f.app
-            .db
-            .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION)
-            .count_documents(doc! {})
-            .await
-            .unwrap(),
-        count
-    );
+    let after_count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM device_share_grants")
+        .fetch_one(f.app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(after_count, count);
 }
 
 #[tokio::test]
@@ -565,104 +559,137 @@ async fn account_devices_raw_scalar_boundaries_reject_arrays_and_nonbooleans() {
     let f = fixture().await;
     let tid = tenant(&f, "scalar-boundary").await;
     let aid = device(&f, tid, f.me.id, "scalar-owned").await;
-    let agents = f.app.db.collection::<Document>("agents");
-    let members = f.app.db.collection::<Document>("tenant_members");
-    let tenants = f.app.db.collection::<Document>("tenants");
-    let member = members
-        .find_one(doc! {"tenant_id":tid,"user_id":f.me.id})
-        .await
-        .unwrap()
-        .unwrap();
-    let mid = member.get_object_id("_id").unwrap();
+    let mid: ObjectId = sqlx::query_scalar(
+        "SELECT id FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tid)
+    .bind(f.me.id)
+    .fetch_one(f.app.db.pool())
+    .await
+    .unwrap();
     own_count(&f, 1).await;
+
+    // PostgreSQL NOT NULL and strict column typing prevent NULL/array/non-boolean corruption;
+    // stringified array or mismatched scalar IDs also fail closed.
+    assert!(
+        sqlx::query("UPDATE agents SET owner_user_id = NULL WHERE id = $1")
+            .bind(aid)
+            .execute(f.app.db.pool())
+            .await
+            .is_err()
+    );
     for bad in [
-        Bson::Array(vec![f.me.id.into()]),
-        Bson::Null,
-        Bson::String(f.me.id.to_hex()),
-        Bson::Int32(0),
+        format!("[\"{}\"]", f.me.id.to_hex()),
+        format!(" {} ", f.me.id.to_hex()),
+        "0".to_owned(),
     ] {
-        agents
-            .update_one(doc! {"_id":aid}, doc! {"$set":{"owner_user_id":bad}})
+        sqlx::query("UPDATE agents SET owner_user_id = $1 WHERE id = $2")
+            .bind(&bad)
+            .bind(aid)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
         own_count(&f, 0).await;
     }
-    agents
-        .update_one(doc! {"_id":aid}, doc! {"$set":{"owner_user_id":f.me.id}})
+    sqlx::query("UPDATE agents SET owner_user_id = $1 WHERE id = $2")
+        .bind(f.me.id)
+        .bind(aid)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
+
+    assert!(
+        sqlx::query("UPDATE tenant_members SET user_id = NULL WHERE id = $1")
+            .bind(mid)
+            .execute(f.app.db.pool())
+            .await
+            .is_err()
+    );
     for bad in [
-        Bson::Array(vec![f.me.id.into()]),
-        Bson::Null,
-        Bson::String(f.me.id.to_hex()),
-        Bson::Int32(0),
+        format!("[\"{}\"]", f.me.id.to_hex()),
+        format!(" {} ", f.me.id.to_hex()),
+        "0".to_owned(),
     ] {
-        members
-            .update_one(doc! {"_id":mid}, doc! {"$set":{"user_id":bad}})
+        sqlx::query("UPDATE tenant_members SET user_id = $1 WHERE id = $2")
+            .bind(&bad)
+            .bind(mid)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
         own_count(&f, 0).await;
     }
-    members
-        .update_one(doc! {"_id":mid}, doc! {"$set":{"user_id":f.me.id}})
+    sqlx::query("UPDATE tenant_members SET user_id = $1 WHERE id = $2")
+        .bind(f.me.id)
+        .bind(mid)
+        .execute(f.app.db.pool())
         .await
         .unwrap();
-    for (collection, id, field) in [(&agents, aid, "tenant_id"), (&members, mid, "tenant_id")] {
-        collection
-            .update_one(doc! {"_id":id}, doc! {"$set":{field:[tid]}})
+
+    for (table, id) in [("agents", aid), ("tenant_members", mid)] {
+        let sql = format!("UPDATE {table} SET tenant_id = $1 WHERE id = $2");
+        sqlx::query(&sql)
+            .bind(format!("[\"{}\"]", tid.to_hex()))
+            .bind(id)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
         own_count(&f, 0).await;
-        collection
-            .update_one(doc! {"_id":id}, doc! {"$set":{field:tid}})
+        sqlx::query(&sql)
+            .bind(tid)
+            .bind(id)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
     }
-    let bad_booleans = vec![
-        Bson::Array(vec![false.into()]),
-        Bson::Array(vec![false.into(), true.into()]),
-        Bson::Null,
-        Bson::String("false".into()),
-        Bson::Int32(0),
-        Bson::Document(doc! {"v":false}),
-        Bson::Boolean(true),
-    ];
-    for (collection, id, field) in [
-        (&members, mid, "is_pending"),
-        (&tenants, tid, "is_archived"),
+
+    for (table, id, field) in [
+        ("tenant_members", mid, "is_pending"),
+        ("tenants", tid, "is_archived"),
     ] {
-        for bad in &bad_booleans {
-            collection
-                .update_one(doc! {"_id":id}, doc! {"$set":{field:bad.clone()}})
+        let null_sql = format!("UPDATE {table} SET {field} = NULL WHERE id = $1");
+        assert!(
+            sqlx::query(&null_sql)
+                .bind(id)
+                .execute(f.app.db.pool())
                 .await
-                .unwrap();
-            own_count(&f, 0).await;
-        }
-        // Legacy missing defaults false, then normal explicit scalar false.
-        collection
-            .update_one(doc! {"_id":id}, doc! {"$unset":{field:""}})
-            .await
-            .unwrap();
-        own_count(&f, 1).await;
-        collection
-            .update_one(doc! {"_id":id}, doc! {"$set":{field:false}})
-            .await
-            .unwrap();
-        own_count(&f, 1).await;
-    }
-    for (collection, id) in [(&agents, aid), (&tenants, tid)] {
-        collection
-            .update_one(doc! {"_id":id}, doc! {"$set":{"deleted_at":[Bson::Null]}})
+                .is_err()
+        );
+        let upd_sql = format!("UPDATE {table} SET {field} = $1 WHERE id = $2");
+        sqlx::query(&upd_sql)
+            .bind(true)
+            .bind(id)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
         own_count(&f, 0).await;
-        collection
-            .update_one(doc! {"_id":id}, doc! {"$unset":{"deleted_at":""}})
+        sqlx::query(&upd_sql)
+            .bind(false)
+            .bind(id)
+            .execute(f.app.db.pool())
             .await
             .unwrap();
         own_count(&f, 1).await;
     }
-    let now = DateTime::now().timestamp_millis();
+
+    for (table, id) in [("agents", aid), ("tenants", tid)] {
+        let set_sql = format!("UPDATE {table} SET deleted_at = $1 WHERE id = $2");
+        sqlx::query(&set_sql)
+            .bind(now_ms_truncated())
+            .bind(id)
+            .execute(f.app.db.pool())
+            .await
+            .unwrap();
+        own_count(&f, 0).await;
+        let clear_sql = format!("UPDATE {table} SET deleted_at = NULL WHERE id = $1");
+        sqlx::query(&clear_sql)
+            .bind(id)
+            .execute(f.app.db.pool())
+            .await
+            .unwrap();
+        own_count(&f, 1).await;
+    }
+
+    let now = now_ms_truncated().timestamp_millis();
     let receive = grant(
         &f,
         f.other.id,
@@ -683,31 +710,39 @@ async fn account_devices_raw_scalar_boundaries_reject_arrays_and_nonbooleans() {
         now - 1000,
     )
     .await;
-    let grants = f
-        .app
-        .db
-        .collection::<Document>(DeviceShareGrant::COLLECTION);
-    for original in [&receive, &send] {
-        for field in [
-            "owner_user_id",
-            "recipient_user_id",
-            "device_id",
-            "tenant_id",
-        ] {
-            let mut bad = bson::to_document(original).unwrap();
-            bad.insert("_id", ObjectId::new());
-            bad.insert(field, Bson::Array(vec![bad.get(field).unwrap().clone()]));
-            grants.insert_one(bad).await.unwrap();
-        }
+
+    // An unrelated grant with array-encoded actors containing caller cannot enter either facet.
+    let perms_json = serde_json::to_value(&receive.permissions).unwrap();
+    let wrapped_me = format!("[\"{}\"]", f.me.id.to_hex());
+    let wrapped_other = format!("[\"{}\"]", f.other.id.to_hex());
+    for (owner_str, recipient_str, dev_id, tenant_id) in [
+        (wrapped_other.as_str(), wrapped_me.as_str(), receive.device_id, receive.tenant_id),
+        (wrapped_me.as_str(), wrapped_other.as_str(), send.device_id, send.tenant_id),
+        (wrapped_me.as_str(), wrapped_me.as_str(), receive.device_id, receive.tenant_id),
+    ] {
+        sqlx::query(
+            "INSERT INTO device_share_grants \
+             (id, device_id, tenant_id, owner_user_id, recipient_user_id, permissions, tcp_ports, \
+              created_at, expires_at, revoked_at, revision, ssh_account) \
+             VALUES ($1, $2, $3, $4, $5, $6, '{}', $7, $8, NULL, 0, 'alice')",
+        )
+        .bind(ObjectId::new())
+        .bind(dev_id)
+        .bind(tenant_id)
+        .bind(owner_str)
+        .bind(recipient_str)
+        .bind(&perms_json)
+        .bind(receive.created_at)
+        .bind(receive.expires_at)
+        .execute(f.app.db.pool())
+        .await
+        .unwrap();
     }
-    // An unrelated grant with array actors containing caller cannot enter either facet.
-    let mut unrelated = bson::to_document(&receive).unwrap();
-    unrelated.insert("_id", ObjectId::new());
-    unrelated.insert("owner_user_id", vec![f.me.id]);
-    unrelated.insert("recipient_user_id", vec![f.me.id]);
-    grants.insert_one(unrelated).await.unwrap();
-    let before = grants.count_documents(doc! {}).await.unwrap();
-    assert_eq!(before, 11);
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM device_share_grants")
+        .fetch_one(f.app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(before, 5);
     let summary = get(&f, &f.me, "/api/account/devices/summary").await;
     for direction in ["received", "sent"] {
         assert_eq!(
@@ -715,8 +750,12 @@ async fn account_devices_raw_scalar_boundaries_reject_arrays_and_nonbooleans() {
             json!({"active_devices":1,"active_grants":1,"total_records":1,"expired_records":0,"revoked_records":0})
         );
     }
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM device_share_grants")
+        .fetch_one(f.app.db.pool())
+        .await
+        .unwrap();
     assert_eq!(
-        grants.count_documents(doc! {}).await.unwrap(),
+        after,
         before,
         "reading summary never deletes malformed or historical records"
     );
@@ -802,65 +841,62 @@ async fn account_devices_enriches_city_geoip_and_logical_network_zones_when_pres
         .unwrap()
         .id
         .unwrap();
-    app.db
-        .collection::<Document>("agents")
-        .update_one(
-            doc! { "_id": cn_dev },
-            doc! { "$set": { "public_ip": "139.199.1.45", "pinned_zone_id": "cn" } },
-        )
+    sqlx::query("UPDATE agents SET public_ip = $1, pinned_zone_id = $2 WHERE id = $3")
+        .bind("139.199.1.45")
+        .bind("cn")
+        .bind(cn_dev)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    app.db
-        .collection::<Document>("agents")
-        .update_one(
-            doc! { "_id": hk_dev },
-            doc! { "$set": { "public_ip": "202.181.7.10" } },
-        )
+    sqlx::query("UPDATE agents SET public_ip = $1 WHERE id = $2")
+        .bind("202.181.7.10")
+        .bind(hk_dev)
+        .execute(app.db.pool())
         .await
         .unwrap();
     // Auto router with no persisted `public_ip` and only an approved public CN `static_endpoints`
     // must resolve to `"cn"` in `/api/account/devices`, matching `agent_effective_country`.
-    app.db
-        .collection::<Document>("agents")
-        .update_one(
-            doc! { "_id": static_cn_router },
-            doc! { "$set": {
-                "peer_relay_policy": {
-                    "serve": true,
-                    "static_endpoints": ["139.199.1.45:3478"],
-                    "approved_backbone_edges": []
-                }
-            } },
-        )
+    let peer_relay_policy = json!({
+        "serve": true,
+        "static_endpoints": ["139.199.1.45:3478"],
+        "approved_backbone_edges": []
+    });
+    sqlx::query("UPDATE agents SET peer_relay_policy = $1 WHERE id = $2")
+        .bind(&peer_relay_policy)
+        .bind(static_cn_router)
+        .execute(app.db.pool())
         .await
         .unwrap();
-    app.db
-        .collection::<Document>("overlay_networks")
-        .insert_one(doc! {
-            "tenant_id": tid,
-            "cidr": "100.64.0.0/10",
-            "mtu": 1280,
-            "zones": [
-                {
-                    "id": "cn",
-                    "name": "CN 区",
-                    "auto_countries": ["CN"],
-                    "is_default": false,
-                    "gateway_relay_ids": [],
-                    "cross_zone_mode": "router_only"
-                },
-                {
-                    "id": "non-cn",
-                    "name": "非 CN 区",
-                    "auto_countries": ["HK", "US"],
-                    "is_default": true,
-                    "gateway_relay_ids": [],
-                    "cross_zone_mode": "router_only"
-                }
-            ]
-        })
-        .await
-        .unwrap();
+    let zones = json!([
+        {
+            "id": "cn",
+            "name": "CN 区",
+            "auto_countries": ["CN"],
+            "is_default": false,
+            "gateway_relay_ids": [],
+            "cross_zone_mode": "router_only"
+        },
+        {
+            "id": "non-cn",
+            "name": "非 CN 区",
+            "auto_countries": ["HK", "US"],
+            "is_default": true,
+            "gateway_relay_ids": [],
+            "cross_zone_mode": "router_only"
+        }
+    ]);
+    let now = now_ms_truncated();
+    sqlx::query(
+        "INSERT INTO overlay_networks (id, tenant_id, cidr, mtu, zones, created_at, updated_at) \
+         VALUES ($1, $2, '100.64.0.0/10', 1280, $3, $4, $4)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind(&zones)
+    .bind(now)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let resp = app
         .auth_get("/api/account/devices?page=1&per_page=25", &me.token)

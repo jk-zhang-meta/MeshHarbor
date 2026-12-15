@@ -24,16 +24,20 @@ use sha2::Sha512;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 use crate::flow_proto::NodeAuthTable;
-use crate::ingress::{IngressRouter, IngressServerHandle, relay_tcp_with_quota};
+use crate::ingress::{
+    INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, IngressRouter, IngressServerHandle,
+    relay_tcp_with_quota,
+};
 use crate::outbounds::vless::{
     RealityTlsStream, TLS_CS_AES_128_GCM_SHA256, Tls13CipherSuite, TrafficCipher, VLESS_CMD_TCP,
     VLESS_CMD_UDP, build_reality_temp_cert, derive_reality_auth_key, read_tls_record,
     read_vless_request_header,
 };
+use crate::types::CancelToken;
 
 const REALITY_MAX_TIME_SKEW_SECS: i64 = 120;
 const REALITY_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -64,13 +68,30 @@ impl VlessRealityServer {
         let local_addr = listener.local_addr()?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
+        let cancel = CancelToken::new();
         let cfg = Arc::new(cfg);
 
         let sf = Arc::clone(&stop_flag);
         let sn = Arc::clone(&stop_notify);
+        let cancel_loop = cancel.clone();
+        let conn_sem = Arc::new(Semaphore::new(INGRESS_MAX_CONCURRENT_CONNS));
         let task = tokio::spawn(async move {
+            let mut children = tokio::task::JoinSet::new();
             while !sf.load(Ordering::Relaxed) {
+                while children.try_join_next().is_some() {}
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    _ = sn.notified() => break,
+                    _ = children.join_next(), if !children.is_empty() => continue,
+                    res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
                     _ = sn.notified() => break,
                     res = listener.accept() => {
                         match res {
@@ -79,15 +100,21 @@ impl VlessRealityServer {
                                 let c = Arc::clone(&cfg);
                                 let a = Arc::clone(&auth_table);
                                 let r = Arc::clone(&router);
-                                tokio::spawn(async move {
-                                    if let Err(e) =
-                                        handle_reality_conn(stream, peer.ip(), c, a, r).await
-                                    {
-                                        tracing::debug!(
-                                            peer = %peer,
-                                            error = %e,
-                                            "VlessRealityServer connection ended with error"
-                                        );
+                                let cancel_conn = cancel_loop.clone();
+                                children.spawn(async move {
+                                    let _permit = permit;
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_conn.cancelled() => {}
+                                        res = handle_reality_conn(stream, peer.ip(), c, a, r) => {
+                                            if let Err(e) = res {
+                                                tracing::debug!(
+                                                    peer = %peer,
+                                                    error = %e,
+                                                    "VlessRealityServer connection ended with error"
+                                                );
+                                            }
+                                        }
                                     }
                                 });
                             }
@@ -98,12 +125,16 @@ impl VlessRealityServer {
                     }
                 }
             }
+            children.abort_all();
+            while children.join_next().await.is_some() {}
         });
 
         Ok(IngressServerHandle::new(
             local_addr,
             stop_flag,
             stop_notify,
+            cancel,
+            None,
             vec![task],
         ))
     }
@@ -217,9 +248,15 @@ async fn handle_reality_conn(
     auth_table: Arc<NodeAuthTable>,
     router: Arc<IngressRouter>,
 ) -> Result<()> {
+    let handshake_deadline = tokio::time::Instant::now() + INGRESS_HANDSHAKE_TIMEOUT;
     // Buffer initial bytes so we can replay them verbatim to `fallback_addr` on any probe!
     let mut raw_init = vec![0u8; 5];
-    if stream.read_exact(&mut raw_init).await.is_err() {
+    if tokio::time::timeout_at(handshake_deadline, stream.read_exact(&mut raw_init))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_none()
+    {
         return Ok(());
     }
     if raw_init[0] != 0x16 || raw_init[1] != 0x03 {
@@ -233,7 +270,12 @@ async fn handle_reality_conn(
         return Ok(());
     }
     let mut ch_hs = vec![0u8; rec_len];
-    if stream.read_exact(&mut ch_hs).await.is_err() {
+    if tokio::time::timeout_at(handshake_deadline, stream.read_exact(&mut ch_hs))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_none()
+    {
         return Ok(());
     }
     raw_init.extend_from_slice(&ch_hs);
@@ -416,27 +458,32 @@ async fn handle_reality_conn(
     stream.write_all(&enc_flight).await?;
     stream.flush().await?;
 
-    // Read & verify Client Finished
+    // Read & verify Client Finished within remaining pre-auth handshake deadline
     let sf_hash = suite.hash(&transcript);
-    loop {
-        let (hdr, body) = read_tls_record(&mut stream).await?;
-        if hdr[0] == 0x14 {
-            continue;
+    tokio::time::timeout_at(handshake_deadline, async {
+        loop {
+            let (hdr, body) = read_tls_record(&mut stream).await?;
+            if hdr[0] == 0x14 {
+                continue;
+            }
+            if hdr[0] != 0x17 {
+                bail!("unexpected record type waiting for Client Finished");
+            }
+            let (ct, plain) = c_hs_c.decrypt_record(hdr, &body)?;
+            if ct != 0x16 || plain.len() < 4 || plain[0] != 0x14 {
+                bail!("expected Client Finished handshake message");
+            }
+            let c_fin_key =
+                suite.hkdf_expand_label(&c_hs_sec, b"finished", &[], suite.hash_len())?;
+            let expected_c_mac = suite.hmac_verify_data(&c_fin_key, &sf_hash)?;
+            if !bool::from(expected_c_mac.as_slice().ct_eq(&plain[4..])) {
+                bail!("REALITY Client Finished MAC mismatch");
+            }
+            return Ok::<(), anyhow::Error>(());
         }
-        if hdr[0] != 0x17 {
-            bail!("unexpected record type waiting for Client Finished");
-        }
-        let (ct, plain) = c_hs_c.decrypt_record(hdr, &body)?;
-        if ct != 0x16 || plain.len() < 4 || plain[0] != 0x14 {
-            bail!("expected Client Finished handshake message");
-        }
-        let c_fin_key = suite.hkdf_expand_label(&c_hs_sec, b"finished", &[], suite.hash_len())?;
-        let expected_c_mac = suite.hmac_verify_data(&c_fin_key, &sf_hash)?;
-        if !bool::from(expected_c_mac.as_slice().ct_eq(&plain[4..])) {
-            bail!("REALITY Client Finished MAC mismatch");
-        }
-        break;
-    }
+    })
+    .await
+    .map_err(|_| anyhow!("REALITY Client Finished timeout"))??;
 
     // Derive application keys & wrap into encrypted RealityTlsStream
     let d2 = suite.derive_secret(&hs_secret, b"derived", &empty_hash)?;
@@ -450,7 +497,12 @@ async fn handle_reality_conn(
     );
 
     // Read VLESS v0 request header and authenticate UUID against NodeAuthTable
-    let (uuid, cmd, target) = read_vless_request_header(&mut tls_stream).await?;
+    let (uuid, cmd, target) = tokio::time::timeout_at(
+        handshake_deadline,
+        read_vless_request_header(&mut tls_stream),
+    )
+    .await
+    .map_err(|_| anyhow!("VLESS request header handshake timeout"))??;
     let initial_exit = if router.is_exit_only() {
         cfg.default_exit_id.as_deref().or_else(|| router.node_id())
     } else {

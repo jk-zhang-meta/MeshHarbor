@@ -18,6 +18,20 @@ use std::collections::HashMap;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::ErrorKind;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+const UID_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(300);
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct UidCache {
+    map: HashMap<u32, String>,
+    last_refresh: Option<Instant>,
+}
 
 /// Truncate an executable basename to at most 32 Unicode scalar values.
 pub fn truncate_proc_name(raw: &str) -> String {
@@ -120,11 +134,13 @@ pub struct ProcAttribution {
     pub access_denied: bool,
 }
 
-/// Lightweight per-cycle cache of UID -> username + boot time so sampling N
-/// GPU processes doesn't re-parse `/etc/passwd` or `/proc/stat` N times.
+/// Long-lived cache of UID -> username + boot time so sampling GPU processes
+/// across ticks never re-parses `/etc/passwd` or `/proc/stat` on every tick.
+/// UID lookups refresh `/etc/passwd` ONLY on cache miss and at most once per
+/// 5 minutes (`UID_REFRESH_MIN_INTERVAL`).
 pub struct ProcLookup {
     #[cfg(target_os = "linux")]
-    uid_map: HashMap<u32, String>,
+    uid_cache: Mutex<UidCache>,
     #[cfg(target_os = "linux")]
     boot_time_s: Option<i64>,
     #[cfg(target_os = "linux")]
@@ -135,17 +151,20 @@ impl ProcLookup {
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]
         {
-            let mut uid_map = HashMap::new();
+            let mut map = HashMap::new();
             let users = sysinfo::Users::new_with_refreshed_list();
             for u in users.list() {
-                uid_map.insert(**u.id(), u.name().to_string());
+                map.insert(**u.id(), u.name().to_string());
             }
             let boot_time_s = read_boot_time_s();
             // SAFETY: `sysconf(_SC_CLK_TCK)` is a standard POSIX query.
             let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
             let clk_tck = if tck > 0 { tck as i64 } else { 100 };
             Self {
-                uid_map,
+                uid_cache: Mutex::new(UidCache {
+                    map,
+                    last_refresh: Some(Instant::now()),
+                }),
                 boot_time_s,
                 clk_tck,
             }
@@ -154,6 +173,29 @@ impl ProcLookup {
         {
             Self {}
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_uid(&self, uid: u32) -> String {
+        let mut cache = self.uid_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(name) = cache.map.get(&uid) {
+            return name.clone();
+        }
+        if cache
+            .last_refresh
+            .is_none_or(|t| t.elapsed() >= UID_REFRESH_MIN_INTERVAL)
+        {
+            let users = sysinfo::Users::new_with_refreshed_list();
+            cache.map.clear();
+            for u in users.list() {
+                cache.map.insert(**u.id(), u.name().to_string());
+            }
+            cache.last_refresh = Some(Instant::now());
+            if let Some(name) = cache.map.get(&uid) {
+                return name.clone();
+            }
+        }
+        uid.to_string()
     }
 
     pub fn lookup(&self, pid: u32) -> ProcAttribution {
@@ -184,12 +226,7 @@ impl ProcLookup {
                         && let Some(uid_str) = rest.split_whitespace().next()
                         && let Ok(uid) = uid_str.parse::<u32>()
                     {
-                        attr.user = Some(
-                            self.uid_map
-                                .get(&uid)
-                                .cloned()
-                                .unwrap_or_else(|| uid.to_string()),
-                        );
+                        attr.user = Some(self.resolve_uid(uid));
                     }
                 }
             }
@@ -223,8 +260,20 @@ impl ProcLookup {
 }
 
 impl Default for ProcLookup {
+    /// Empty, zero-syscall placeholder for ticks with `include_procs == false`.
     fn default() -> Self {
-        Self::new()
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                uid_cache: Mutex::new(UidCache::default()),
+                boot_time_s: None,
+                clk_tck: 100,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
     }
 }
 
@@ -276,5 +325,15 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
         assert_eq!(truncate_proc_name("a").len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_lookup_default_is_empty_and_zero_syscall() {
+        let lookup = ProcLookup::default();
+        let cache = lookup.uid_cache.lock().unwrap();
+        assert!(cache.map.is_empty());
+        assert!(cache.last_refresh.is_none());
+        assert!(lookup.boot_time_s.is_none());
     }
 }

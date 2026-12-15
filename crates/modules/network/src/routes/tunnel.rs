@@ -16,7 +16,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use bson::oid::ObjectId;
+use meshharbor_id::{DateTimeExt, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::models::{
     AgentStatus, DestinationRule, NodeRef, OsKind, PolicySubject, PolicyTarget,
@@ -129,7 +129,7 @@ pub async fn enroll_tunnel_client(
         None => {
             // S5 — plan tunnel-client cap. Mirrors the device cap in
             // `enroll_agent`: only NEW rows consume a slot.
-            let tenant = state.tenants.base.find_by_id(tid).await?;
+            let tenant = state.tenants.find_by_id(tid).await?;
             let used = state.tunnel_clients.count_active_for_tenant(tid).await?;
             // FR-32: decision + record in `quota::check`. `MaxTunnelClients` is
             // an established limit, so it refuses whatever the mode says.
@@ -160,6 +160,7 @@ pub async fn enroll_tunnel_client(
     let client_id = client
         .id
         .ok_or_else(|| ApiError::Internal("tunnel client missing _id".to_string()))?;
+    state.core.control_cache.invalidate_tunnel_clients(tid);
     // FR-103 — at the row's CURRENT generation, so a client revived after a
     // removal gets a token that is accepted, and its old ones are not.
     let tunnel_client_token = state.auth.issue_tunnel_client_token(
@@ -365,13 +366,12 @@ pub async fn renew_tunnel_client(
     )?;
     let expires_at = if ttl > 0 {
         Some(
-            bson::DateTime::from_millis(
-                bson::DateTime::now()
+            from_millis(
+                now_ms_truncated()
                     .timestamp_millis()
                     .saturating_add((ttl as i64).saturating_mul(1000)),
             )
-            .try_to_rfc3339_string()
-            .unwrap_or_default(),
+            .to_rfc3339_utc(),
         )
     } else {
         None
@@ -433,7 +433,7 @@ fn to_tunnel_client_response(
         os: c.os,
         client_version: c.client_version,
         status: c.status,
-        last_seen_at: c.last_seen_at.try_to_rfc3339_string().unwrap_or_default(),
+        last_seen_at: c.last_seen_at.to_rfc3339_utc(),
     }
 }
 
@@ -541,6 +541,7 @@ pub async fn update_tunnel_client(
         let normalized = meshharbor_mod_fleet::agent::normalize_tags(tags)?;
         state.tunnel_clients.set_tags(tid, cid, &normalized).await?;
     }
+    state.core.control_cache.invalidate_tunnel_clients(tid);
 
     let client = state.tunnel_clients.find_live_in_tenant(tid, cid).await?;
     Ok(Json(serde_json::json!({
@@ -600,6 +601,7 @@ pub async fn delete_tunnel_client(
     .await;
 
     state.tunnel_clients.soft_delete(tid, cid).await?;
+    state.core.control_cache.invalidate_tunnel_clients(tid);
 
     Ok(Json(serde_json::json!({
         "deleted": true,
@@ -689,8 +691,8 @@ impl From<meshharbor_remote_control::models::TunnelPolicy> for TunnelPolicyRespo
             allowlist: p.allowlist,
             max_concurrent_flows: p.max_concurrent_flows,
             max_bytes_per_session: p.max_bytes_per_session,
-            created_at: p.created_at.try_to_rfc3339_string().unwrap_or_default(),
-            updated_at: p.updated_at.try_to_rfc3339_string().unwrap_or_default(),
+            created_at: p.created_at.to_rfc3339_utc(),
+            updated_at: p.updated_at.to_rfc3339_utc(),
         }
     }
 }

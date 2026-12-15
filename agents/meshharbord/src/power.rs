@@ -37,8 +37,8 @@
 //! packet from a peer on the same L2 (FR-55 P5); `womp` is already enabled on
 //! the MacBook and the overlay already knows which peers share a LAN.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// How often the keeper re-reads the world. A poll rather than an event
@@ -153,9 +153,57 @@ pub fn shared_activity() -> &'static ActivityCounter {
 /// restarted.
 pub struct ActivityGuard(ActivityCounter);
 
+/// Live device-owned power policy watch (`set_device_policy` updates it on
+/// `mh config set power_policy ...` without restarting the daemon).
+fn policy_tx() -> &'static tokio::sync::watch::Sender<PowerPolicy> {
+    static POLICY_TX: OnceLock<tokio::sync::watch::Sender<PowerPolicy>> = OnceLock::new();
+    POLICY_TX.get_or_init(|| tokio::sync::watch::channel(PowerPolicy::default()).0)
+}
+
+/// Update the live standing power policy (startup and `ConfigSet`).
+pub fn set_device_policy(policy: PowerPolicy) {
+    policy_tx().send_if_modified(|cur| {
+        if *cur == policy {
+            false
+        } else {
+            *cur = policy;
+            true
+        }
+    });
+}
+
+/// Subscribe to live standing power-policy updates.
+pub fn subscribe_policy() -> tokio::sync::watch::Receiver<PowerPolicy> {
+    policy_tx().subscribe()
+}
+
+fn change_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wake the power keeper after a session or activity count transition.
+pub fn notify_change() {
+    change_notify().notify_one();
+}
+
+/// Pure gate: `imp::on_ac()` is only queried when the standing policy is
+/// `OnAc` and no active session already forces stay-awake.
+pub(crate) fn needs_on_ac_query(policy: PowerPolicy, session_active: bool) -> bool {
+    !session_active && policy == PowerPolicy::OnAc
+}
+
+/// Pure gate: idle daemons under `Never` (default) or `Always` need zero
+/// periodic wakeups — only `OnAc` (for AC plug/unplug) or an active session
+/// arms the periodic safety poll.
+pub(crate) fn needs_periodic_poll(policy: PowerPolicy, session_active: bool) -> bool {
+    session_active || policy == PowerPolicy::OnAc
+}
+
 impl ActivityGuard {
     pub fn new(counter: &ActivityCounter) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
+        notify_change();
         Self(counter.clone())
     }
 }
@@ -163,6 +211,7 @@ impl ActivityGuard {
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+        notify_change();
     }
 }
 
@@ -193,16 +242,27 @@ impl PowerKeeper {
         }
     }
 
+    pub fn set_policy(&mut self, policy: PowerPolicy) {
+        self.policy = policy;
+    }
+
     /// Make the OS state match the decision. Idempotent.
-    pub fn reconcile(&mut self, session_active: bool) {
-        let on_ac = imp::on_ac();
+    ///
+    /// Queries `imp::on_ac()` ONLY when `self.policy == PowerPolicy::OnAc && !session_active`
+    /// so idle `Never`/`Always` hosts and active-session holds avoid platform power syscalls.
+    pub async fn reconcile(&mut self, session_active: bool) {
+        let on_ac = if needs_on_ac_query(self.policy, session_active) {
+            imp::on_ac()
+        } else {
+            None
+        };
         let want = should_stay_awake(Inputs {
             policy: self.policy,
             on_ac,
             session_active,
         });
         match (want, self.held.is_some()) {
-            (true, false) => match imp::acquire(REASON) {
+            (true, false) => match imp::acquire(REASON).await {
                 Ok(h) => {
                     tracing::info!(
                         policy = self.policy.as_str(),
@@ -334,9 +394,9 @@ impl Drop for DisplayAwake {
 
 /// Run the keeper for the process lifetime.
 ///
-/// `sessions` reports whether any rc session is live; it is polled rather than
-/// subscribed to, so a session that ends in any of the several ways a session
-/// can end still releases the assertion.
+/// Event-driven on activity/session notifications and live policy updates
+/// (`set_device_policy`). When idle under `Never` or `Always`, sleeps with
+/// zero periodic wakeups while preserving active-session wake-hold under `Never`.
 pub async fn run(
     policy: PowerPolicy,
     sessions: Option<crate::rc_sessions::RcSessionRegistry>,
@@ -346,10 +406,22 @@ pub async fn run(
     // NOTE: no early return for `Never`. That policy means "do not keep this
     // machine awake FOR THE MESH" — a live session must still hold it, and
     // returning here would have made `never` silently mean "let sessions die
-    // too". The keeper is cheap: one `load` and one platform call every 5 s.
+    // too".
+    set_device_policy(policy);
+    let mut policy_rx = subscribe_policy();
     tracing::info!(policy = policy.as_str(), "power: keeper started (FR-55)");
     let mut keeper = PowerKeeper::new(policy);
+    let notify = change_notify();
     loop {
+        if *shutdown.borrow() {
+            tracing::info!("power: keeper stopping");
+            return;
+        }
+        // Register the wake handle BEFORE inspecting activity/sessions so a
+        // concurrent guard creation/drop cannot slip between load and await.
+        let change_notified = notify.notified();
+        let current_policy = *policy_rx.borrow_and_update();
+        keeper.set_policy(current_policy);
         // Two independent sources, because they cover different work: the
         // registry knows about rc sessions, and the counter about SSH sessions
         // and `exec` runs, which have no row there.
@@ -358,9 +430,17 @@ pub async fn run(
             .map(|s| !s.list().is_empty())
             .unwrap_or(false)
             || activity.load(Ordering::Relaxed) > 0;
-        keeper.reconcile(session_active);
+        keeper.reconcile(session_active).await;
+        let poll_needed = needs_periodic_poll(current_policy, session_active);
         tokio::select! {
-            _ = tokio::time::sleep(POLL) => {}
+            _ = change_notified => {}
+            res = policy_rx.changed() => {
+                if res.is_err() {
+                    // Static sender never drops, but avoid spinning defensively.
+                    std::future::pending::<()>().await;
+                }
+            }
+            _ = tokio::time::sleep(POLL), if poll_needed => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     // `keeper` drops here, releasing the assertion.
@@ -464,7 +544,7 @@ mod imp {
         }
     }
 
-    pub fn acquire(reason: &str) -> std::io::Result<Handle> {
+    pub async fn acquire(reason: &str) -> std::io::Result<Handle> {
         acquire_typed(
             super::ASSERTION_TYPE_OVERRIDE.unwrap_or(ASSERTION_TYPE),
             reason,
@@ -581,7 +661,7 @@ mod imp {
     // to the creating thread, and we only ever touch it from the keeper.
     unsafe impl Send for Handle {}
 
-    pub fn acquire(reason: &str) -> std::io::Result<Handle> {
+    pub async fn acquire(reason: &str) -> std::io::Result<Handle> {
         // ⚠️ `PowerCreateRequest`, NOT `SetThreadExecutionState`: the latter is
         // per-THREAD, so it is tied to whichever tokio worker happened to run
         // the call and is documented as unreliable from a service — which is
@@ -651,33 +731,35 @@ mod imp {
         _fd: std::os::fd::OwnedFd,
     }
 
-    /// Ask logind for a `block` inhibitor, from a plain thread: zbus's
-    /// blocking API panics inside the tokio runtime the keeper runs on.
+    /// Ask logind for a `block` inhibitor asynchronously on our own Tokio
+    /// runtime using `zbus::Connection::system().await` so `zbus::blocking`'s
+    /// 32-thread internal runtime is never started.
     ///
     /// `sleep:idle` first. A per-user daemon runs outside every login session,
     /// where logind's polkit policy grants only `idle`
     /// (`inhibit-block-sleep` is `allow_any=no`), so it falls back to that and
     /// says so. A root daemon gets both.
-    pub fn acquire(reason: &str) -> std::io::Result<Handle> {
-        let why = reason.to_owned();
-        std::thread::Builder::new()
-            .name("power-inhibit".into())
-            .spawn(move || inhibit(&why))?
-            .join()
-            .map_err(|_| std::io::Error::other("the logind inhibit thread panicked"))?
-    }
-
-    fn inhibit(why: &str) -> std::io::Result<Handle> {
-        let conn = zbus::blocking::Connection::system().map_err(std::io::Error::other)?;
+    pub async fn acquire(reason: &str) -> std::io::Result<Handle> {
+        if !std::path::Path::new("/run/systemd/system").exists() {
+            return Err(std::io::Error::other(
+                "systemd/logind not running (/run/systemd/system absent)",
+            ));
+        }
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(std::io::Error::other)?;
         let mut refused = String::from("nothing asked");
         for what in ["sleep:idle", "idle"] {
-            match conn.call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
-                "Inhibit",
-                &(what, "meshharbord", why, "block"),
-            ) {
+            match conn
+                .call_method(
+                    Some("org.freedesktop.login1"),
+                    "/org/freedesktop/login1",
+                    Some("org.freedesktop.login1.Manager"),
+                    "Inhibit",
+                    &(what, "meshharbord", reason, "block"),
+                )
+                .await
+            {
                 Ok(reply) => {
                     let fd = reply
                         .body()
@@ -725,7 +807,7 @@ mod imp {
     /// D-Bus-only (no file or sysctl takes a sleep lock), and this build has no
     /// D-Bus stack: `zbus` comes with `portal-capture`, which every shipped
     /// Linux build carries (`full`), so only a hand-built agent lands here.
-    pub fn acquire(_reason: &str) -> std::io::Result<Handle> {
+    pub async fn acquire(_reason: &str) -> std::io::Result<Handle> {
         Err(std::io::Error::other(
             "no sleep-inhibit backend in this build (logind needs D-Bus: the portal-capture feature)",
         ))
@@ -869,6 +951,23 @@ mod tests {
         for p in [PowerPolicy::Never, PowerPolicy::OnAc, PowerPolicy::Always] {
             assert_eq!(PowerPolicy::parse(p.as_str()), p);
         }
+    }
+
+    #[test]
+    fn on_ac_query_and_idle_poll_gates_are_strict() {
+        assert!(!needs_on_ac_query(PowerPolicy::Never, false));
+        assert!(!needs_on_ac_query(PowerPolicy::Never, true));
+        assert!(!needs_on_ac_query(PowerPolicy::Always, false));
+        assert!(!needs_on_ac_query(PowerPolicy::Always, true));
+        assert!(!needs_on_ac_query(PowerPolicy::OnAc, true));
+        assert!(needs_on_ac_query(PowerPolicy::OnAc, false));
+
+        assert!(!needs_periodic_poll(PowerPolicy::Never, false));
+        assert!(!needs_periodic_poll(PowerPolicy::Always, false));
+        assert!(needs_periodic_poll(PowerPolicy::OnAc, false));
+        assert!(needs_periodic_poll(PowerPolicy::Never, true));
+        assert!(needs_periodic_poll(PowerPolicy::Always, true));
+        assert!(needs_periodic_poll(PowerPolicy::OnAc, true));
     }
 }
 

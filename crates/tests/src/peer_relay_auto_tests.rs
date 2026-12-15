@@ -19,9 +19,9 @@ use crate::peer_relay_mint_tests::{
     Ws, approve, audit_rows, connect_from, grant_relay, join, node_id, put, recv_t, set_mode,
     wait_mint_row,
 };
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::ObjectId;
 use futures::SinkExt;
-use meshharbor_db::models::{AccountApprovalState, User};
+use meshharbor_db::models::AccountApprovalState;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -125,28 +125,40 @@ fn zone_of(ip: &str) -> &'static str {
 /// `from` selects the one under test.
 pub(crate) async fn assert_observed(app: &TestApp, agent_id: &str, from: Option<&str>) {
     let id = ObjectId::parse_str(agent_id).unwrap();
-    let rows = app
-        .db
-        .collection::<bson::Document>(meshharbor_core::business_authority::OBSERVATIONS_COLLECTION);
-    let mut filter = doc! { "identity.device_id": id };
-    if let Some(ip) = from {
-        filter.insert("client_ip", ip);
-    }
-    let mut row = None;
+    let mut row: Option<(Option<String>, Option<String>)> = None;
     for _ in 0..100 {
-        row = rows.find_one(filter.clone()).await.unwrap();
+        row = match from {
+            Some(ip) => sqlx::query_as(
+                "SELECT client_ip, zone FROM business_connection_observations \
+                 WHERE device_id = $1 AND client_ip = $2 LIMIT 1",
+            )
+            .bind(id)
+            .bind(ip)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap(),
+            None => sqlx::query_as(
+                "SELECT client_ip, zone FROM business_connection_observations \
+                 WHERE device_id = $1 LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap(),
+        };
         if row.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let row = row.unwrap_or_else(|| panic!("no observation recorded for {agent_id}"));
+    let (client_ip, zone) =
+        row.unwrap_or_else(|| panic!("no observation recorded for {agent_id}"));
     match from {
         Some(ip) => {
-            assert_eq!(row.get_str("client_ip").ok(), Some(ip), "{row}");
-            assert_eq!(row.get_str("zone").ok(), Some(zone_of(ip)), "{row}");
+            assert_eq!(client_ip.as_deref(), Some(ip), "{client_ip:?} {zone:?}");
+            assert_eq!(zone.as_deref(), Some(zone_of(ip)), "{client_ip:?} {zone:?}");
         }
-        None => assert!(row.get_str("zone").is_err(), "{row}"),
+        None => assert!(zone.is_none(), "{client_ip:?} {zone:?}"),
     }
 }
 
@@ -180,13 +192,16 @@ pub(crate) async fn approved_user(
     u.id = Some(id);
     u.is_verified = true;
     u.account_approval.state = AccountApprovalState::Approved;
-    let users = app.db.collection::<User>("users");
-    if id != generated {
-        users.delete_one(doc! { "_id": generated }).await.unwrap();
-        users.insert_one(&u).await.unwrap();
-    } else {
-        users.replace_one(doc! { "_id": id }, &u).await.unwrap();
-    }
+    let approval_json = serde_json::to_value(&u.account_approval).unwrap();
+    sqlx::query(
+        "UPDATE users SET id = $1, is_verified = TRUE, account_approval = $2 WHERE id = $3",
+    )
+    .bind(id)
+    .bind(&approval_json)
+    .bind(generated)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let tokens = app
         .state
         .auth
@@ -423,10 +438,8 @@ async fn auto_server_role_relay_serves_a_same_zone_pair_without_serve_or_acl() {
 async fn auto_zone_evidence_outlives_the_expiring_observation_row() {
     let mut rig = AutoRig::up("auto-ttl", [Some(US_A), Some(US_B), Some(US_R)]).await;
     rig.arm().await;
-    rig.app
-        .db
-        .collection::<bson::Document>(meshharbor_core::business_authority::OBSERVATIONS_COLLECTION)
-        .delete_many(doc! {})
+    sqlx::query("DELETE FROM business_connection_observations")
+        .execute(rig.app.db.pool())
         .await
         .unwrap();
     rig.request().await;

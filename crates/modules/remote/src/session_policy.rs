@@ -18,9 +18,9 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 use meshharbor_db::models::{RcFeaturePolicy, RcSessionLimits, RcSessionPolicy, role::permissions};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{FeaturePolicy, SessionPolicy};
 use serde::Deserialize;
 use tracing::warn;
@@ -91,7 +91,7 @@ pub async fn get_policy(
     if !state.tenants.is_member(tid, auth.user_id).await? {
         return Err(ApiError::NotAMember);
     }
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(tenant.settings.rc_session))
 }
 
@@ -137,13 +137,7 @@ pub async fn set_policy(
         ));
     }
 
-    let before = state
-        .tenants
-        .base
-        .find_by_id(tid)
-        .await?
-        .settings
-        .rc_session;
+    let before = state.tenants.find_by_id(tid).await?.settings.rc_session;
     let after = state
         .tenants
         .set_rc_session_policy(tid, clipboard, files, audio)
@@ -235,7 +229,7 @@ pub async fn get_limits(
     if !state.tenants.is_member(tid, auth.user_id).await? {
         return Err(ApiError::NotAMember);
     }
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(tenant.settings.rc_limits.into()))
 }
 
@@ -264,7 +258,7 @@ pub async fn set_limits(
     }
     check_limit("max_secs", body.max_secs, &MAX_SECS_RANGE)?;
     check_limit("idle_secs", body.idle_secs, &IDLE_SECS_RANGE)?;
-    let before = state.tenants.base.find_by_id(tid).await?.settings.rc_limits;
+    let before = state.tenants.find_by_id(tid).await?.settings.rc_limits;
     let after = state
         .tenants
         .set_rc_session_limits(tid, body.max_secs, body.idle_secs)

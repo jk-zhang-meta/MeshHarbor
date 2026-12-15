@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::oid::ObjectId;
 use meshharbor_config::Settings;
 use meshharbor_core::turn::build_turn_map;
+use meshharbor_db::Database;
+use meshharbor_id::ObjectId;
 use meshharbor_services::{
     AuthService, EmailService, OAuthService, PushService, TaskService,
     dao::{
@@ -11,7 +12,6 @@ use meshharbor_services::{
         tenant::TenantDao, user::UserDao,
     },
 };
-use mongodb::Database;
 
 use std::sync::Arc;
 
@@ -303,6 +303,16 @@ impl AppState {
             }
         };
 
+        let control_cache = if settings.app.environment.eq_ignore_ascii_case("production") {
+            Arc::new(meshharbor_core::ControlCache::new())
+        } else {
+            // In dev/test, honor `MESHHARBOR_HOT_CACHE_MS` (default 0ms) so
+            // tests that mutate PostgreSQL rows directly observe immediate
+            // consistency while exercising the full ControlCache + revocation_tx path.
+            let ttl = meshharbor_core::admission::hot_cache_ttl(&settings.app.environment);
+            Arc::new(meshharbor_core::ControlCache::with_ttl(ttl))
+        };
+
         let core = Core {
             db: db.clone(),
             settings: settings.clone(),
@@ -338,6 +348,7 @@ impl AppState {
             // 0.5.0 is self-hosted only: no commercial plan gates.
             plans_sold: false,
             offline_cap,
+            control_cache: control_cache.clone(),
         };
         // FR-69 P2 — the module crates, after the core and before the host
         // state that mounts them.
@@ -358,17 +369,88 @@ impl AppState {
         // costs a push the peer's rejoin heals.
         let overlay_ctrl_tx = modules.overlay_ctrl_sender();
         if let Some(pubsub) = &redis_pubsub {
-            let (redis_tx, _) = tokio::sync::broadcast::channel::<String>(1024);
+            // Decouple slow client WS fan-outs from control/cache-invalidation
+            // processing (`P1-23`): control events (`cache_invalidate`,
+            // `overlay_removes`, `apply_rc_ctrl`) run synchronously with zero
+            // awaits inside the Redis receiver loop, while client WS deliveries
+            // ride a bounded mpsc worker so a slow browser tab can never cause
+            // `RecvError::Lagged` to drop cache invalidations.
+            enum WsForwardJob {
+                Conn {
+                    conn: String,
+                    message: serde_json::Value,
+                },
+                BroadcastAll {
+                    message: serde_json::Value,
+                },
+                BroadcastUsers {
+                    user_ids: Vec<ObjectId>,
+                    message: serde_json::Value,
+                },
+            }
+            let (ws_fwd_tx, mut ws_fwd_rx) = tokio::sync::mpsc::channel::<WsForwardJob>(2048);
+            {
+                let delivery_storage = ws_storage.clone();
+                tokio::spawn(async move {
+                    const DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+                    while let Some(job) = ws_fwd_rx.recv().await {
+                        match job {
+                            WsForwardJob::Conn { conn, message } => {
+                                let _ = tokio::time::timeout(
+                                    DELIVERY_TIMEOUT,
+                                    crate::ws::dispatcher::send_to_connection(
+                                        &delivery_storage,
+                                        &conn,
+                                        &message,
+                                    ),
+                                )
+                                .await;
+                            }
+                            WsForwardJob::BroadcastAll { message } => {
+                                let ids = delivery_storage.all_user_ids();
+                                let _ = tokio::time::timeout(
+                                    DELIVERY_TIMEOUT,
+                                    crate::ws::dispatcher::broadcast(
+                                        &delivery_storage,
+                                        &ids,
+                                        &message,
+                                    ),
+                                )
+                                .await;
+                            }
+                            WsForwardJob::BroadcastUsers { user_ids, message } => {
+                                let _ = tokio::time::timeout(
+                                    DELIVERY_TIMEOUT,
+                                    crate::ws::dispatcher::broadcast(
+                                        &delivery_storage,
+                                        &user_ids,
+                                        &message,
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Raised 1024 -> 8192 so bursty pub/sub traffic does not overflow;
+            // on RecvError::Lagged(n), evict all control caches and bump the
+            // monotonic resync generation rather than silently dropping
+            // cache invalidations.
+            let (redis_tx, _) = tokio::sync::broadcast::channel::<String>(8192);
             let mut redis_rx = redis_tx.subscribe();
             let own_instance = pubsub.instance_id().to_string();
-            let fwd_storage = ws_storage.clone();
             let ctrl_modules = modules.clone();
+            let fwd_control_cache = control_cache.clone();
+            let fwd_db_name = db.name().to_string();
             RedisPubSub::subscribe_with_reconnect(
                 settings.redis.url.clone(),
                 redis_tx,
                 redis_sub_alive.clone(),
             );
             tokio::spawn(async move {
+                let mut ws_fwd_drops: u64 = 0;
                 loop {
                     match redis_rx.recv().await {
                         Ok(payload) => {
@@ -382,9 +464,20 @@ impl AppState {
                                 continue;
                             }
                             // C-2 — rc control events (consent verdicts, admin
-                            // kicks): idempotent hub operations every pod
-                            // applies locally; the one holding the entity acts.
+                            // kicks, cache invalidations): idempotent O(1)
+                            // operations applied immediately without waiting on
+                            // client WebSocket fan-out.
                             if let Some(ctrl) = envelope.get("ctrl") {
+                                if ctrl.get("evt").and_then(|v| v.as_str())
+                                    == Some("cache_invalidate")
+                                {
+                                    if ctrl.get("db").and_then(|v| v.as_str())
+                                        == Some(fwd_db_name.as_str())
+                                    {
+                                        apply_cache_invalidate(&fwd_control_cache, ctrl);
+                                    }
+                                    continue;
+                                }
                                 // #1186 + B3 — state-needing overlay ctrl events
                                 // (`overlay_removes`, `overlay_policy_sync`) ride
                                 // their own channel to the post-construction applier.
@@ -401,26 +494,45 @@ impl AppState {
                                 continue;
                             }
                             // C-4 — conn-addressed delivery (media replies +
-                            // pushes from a room's owner pod): whichever pod
-                            // holds the socket delivers; everyone else drops.
+                            // pushes from a room's owner pod): queued onto the
+                            // bounded WS delivery worker so slow tabs never
+                            // stall control/invalidation delivery.
                             if let Some(conn) = envelope["conn"].as_str() {
-                                if let Some(message) = envelope.get("message") {
-                                    crate::ws::dispatcher::send_to_connection(
-                                        &fwd_storage,
-                                        conn,
-                                        message,
-                                    )
-                                    .await;
+                                if let Some(message) = envelope.get("message")
+                                    && ws_fwd_tx
+                                        .try_send(WsForwardJob::Conn {
+                                            conn: conn.to_string(),
+                                            message: message.clone(),
+                                        })
+                                        .is_err()
+                                {
+                                    ws_fwd_drops = ws_fwd_drops.saturating_add(1);
+                                    if ws_fwd_drops == 1 || ws_fwd_drops.is_multiple_of(100) {
+                                        tracing::warn!(
+                                            dropped = ws_fwd_drops,
+                                            "Redis WS delivery queue full; shedding client WS frame to protect ctrl lane"
+                                        );
+                                    }
                                 }
                                 continue;
                             }
                             // S6 broadcast envelopes (presence fan-out): each
                             // pod delivers to its own local connections.
                             if envelope["broadcast"].as_bool() == Some(true) {
-                                if let Some(message) = envelope.get("message") {
-                                    let ids = fwd_storage.all_user_ids();
-                                    crate::ws::dispatcher::broadcast(&fwd_storage, &ids, message)
-                                        .await;
+                                if let Some(message) = envelope.get("message")
+                                    && ws_fwd_tx
+                                        .try_send(WsForwardJob::BroadcastAll {
+                                            message: message.clone(),
+                                        })
+                                        .is_err()
+                                {
+                                    ws_fwd_drops = ws_fwd_drops.saturating_add(1);
+                                    if ws_fwd_drops == 1 || ws_fwd_drops.is_multiple_of(100) {
+                                        tracing::warn!(
+                                            dropped = ws_fwd_drops,
+                                            "Redis WS delivery queue full; shedding broadcast WS frame to protect ctrl lane"
+                                        );
+                                    }
                                 }
                                 continue;
                             }
@@ -433,11 +545,30 @@ impl AppState {
                                         v.as_str().and_then(|s| ObjectId::parse_str(s).ok())
                                     })
                                     .collect();
-                                crate::ws::dispatcher::broadcast(&fwd_storage, &ids, message).await;
+                                if ws_fwd_tx
+                                    .try_send(WsForwardJob::BroadcastUsers {
+                                        user_ids: ids,
+                                        message: message.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    ws_fwd_drops = ws_fwd_drops.saturating_add(1);
+                                    if ws_fwd_drops == 1 || ws_fwd_drops.is_multiple_of(100) {
+                                        tracing::warn!(
+                                            dropped = ws_fwd_drops,
+                                            "Redis WS delivery queue full; shedding user-targeted WS frame to protect ctrl lane"
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!("Redis Pub/Sub forwarder lagged; dropped {n} events");
+                            let resync_gen = fwd_control_cache.bump_resync_gen();
+                            tracing::warn!(
+                                dropped = n,
+                                resync_gen,
+                                "Redis Pub/Sub forwarder lagged; evicted all control caches and bumped resync generation"
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -446,17 +577,39 @@ impl AppState {
             });
             tracing::info!("Redis Pub/Sub cross-instance WS delivery enabled");
 
-            // S6 — online-registry heartbeat (also moved from main.rs).
+            // S6 — pipelined online-registry heartbeat: refresh all local
+            // users' presence TTLs in chunked Redis pipelines instead of
+            // N sequential round-trips.
             let hb_pubsub = pubsub.clone();
             let hb_storage = ws_storage.clone();
             tokio::spawn(async move {
+                const ONLINE_TTL_SECS: u64 = 90;
+                const PIPE_BATCH_SIZE: usize = 512;
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
-                    for uid in hb_storage.all_user_ids() {
-                        if let Err(e) = hb_pubsub.online_add(&uid.to_hex()).await {
-                            tracing::debug!("online-registry heartbeat failed: {e}");
+                    let uids = hb_storage.all_user_ids();
+                    if uids.is_empty() {
+                        continue;
+                    }
+                    let mut conn = hb_pubsub.connection();
+                    let instance_id = hb_pubsub.instance_id();
+                    for chunk in uids.chunks(PIPE_BATCH_SIZE) {
+                        let mut pipe = redis::pipe();
+                        for uid in chunk {
+                            let key = format!("meshharbor:online:{}", uid.to_hex());
+                            pipe.cmd("SADD")
+                                .arg(&key)
+                                .arg(instance_id)
+                                .ignore()
+                                .cmd("EXPIRE")
+                                .arg(&key)
+                                .arg(ONLINE_TTL_SECS)
+                                .ignore();
+                        }
+                        if let Err(e) = pipe.query_async::<()>(&mut conn).await {
+                            tracing::debug!("online-registry heartbeat pipeline failed: {e}");
                             break; // Redis down — retry whole set next tick.
                         }
                     }
@@ -485,6 +638,55 @@ impl AppState {
         state.modules.register_hooks(&state.core);
 
         Ok(state)
+    }
+}
+
+/// Apply a cross-pod `cache_invalidate` control envelope to this pod's
+/// [`meshharbor_core::ControlCache`] so revocations propagate in <10 ms across pods.
+fn apply_cache_invalidate(cache: &meshharbor_core::ControlCache, ctrl: &serde_json::Value) {
+    let oid = |k: &str| {
+        ctrl.get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| ObjectId::parse_str(s).ok())
+    };
+    match ctrl.get("kind").and_then(|v| v.as_str()) {
+        Some("user_revoked") => {
+            if let Some(uid) = oid("user_id") {
+                cache.invalidate_user(uid);
+            }
+        }
+        Some("native_session_revoked") => {
+            if let (Some(sid), Some(uid)) = (oid("session_id"), oid("user_id")) {
+                cache.invalidate_native_session(sid, uid);
+            }
+        }
+        Some("tenant_security") => {
+            if let Some(tid) = oid("tenant_id") {
+                cache.invalidate_tenant_security(tid);
+            }
+        }
+        Some("tenant") => {
+            if let Some(tid) = oid("tenant_id") {
+                cache.invalidate_tenant(tid);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Best-effort cross-pod cache invalidation publish over Redis pub/sub.
+/// Local invalidation has already occurred before this call.
+pub(crate) async fn publish_cache_invalidation(core: &Core, mut fields: serde_json::Value) {
+    let Some(redis) = &core.redis_pubsub else {
+        return;
+    };
+    if let Some(obj) = fields.as_object_mut() {
+        obj.insert("evt".into(), serde_json::json!("cache_invalidate"));
+        obj.insert("db".into(), serde_json::json!(core.db.name()));
+    }
+    let env = serde_json::json!({ "origin": redis.instance_id(), "ctrl": fields });
+    if let Err(e) = redis.publish(&env.to_string()).await {
+        tracing::debug!(%e, "cache_invalidate publish failed");
     }
 }
 

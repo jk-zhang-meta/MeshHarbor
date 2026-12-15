@@ -9,7 +9,7 @@
 //! half allocates a global P2b block slot that is quarantined forever once
 //! freed, and a GET must not be able to spend one.
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::NodeRef;
 use meshharbor_services::dao::overlay_network::OverlayNetworkDao;
 use meshharbor_services::dao::overlay_node::{NewOverlayNode, OverlayNodeDao};

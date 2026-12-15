@@ -73,7 +73,7 @@ async fn vp8_only_offer() -> Result<String> {
 async fn agent(track_codec: String) -> Result<(AgentPeer, mpsc::Receiver<ClientMsg>)> {
     let (tx, rx) = mpsc::channel::<ClientMsg>(256);
     let agent = AgentPeer::new(
-        bson::oid::ObjectId::new(),
+        meshharbor_id::ObjectId::new(),
         &[],
         tx,
         EncoderPreference::Software,

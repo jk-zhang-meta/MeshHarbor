@@ -40,7 +40,22 @@ impl RedisPubSub {
     /// old random id.
     pub async fn new(redis_url: &str, origin: String) -> Result<Self, redis::RedisError> {
         let client = redis::Client::open(redis_url)?;
-        let publisher = ConnectionManager::new(client).await?;
+        let config = redis::aio::ConnectionManagerConfig::new()
+            .set_connection_timeout(std::time::Duration::from_secs(2))
+            .set_response_timeout(std::time::Duration::from_secs(5))
+            .set_number_of_retries(2)
+            .set_max_delay(500);
+        let publisher = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ConnectionManager::new_with_config(client, config),
+        )
+        .await
+        .map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::IoError,
+                "Redis Pub/Sub initial connection timed out",
+            ))
+        })??;
         info!("Redis Pub/Sub publisher connected to {}", redis_url);
         Ok(Self {
             publisher,

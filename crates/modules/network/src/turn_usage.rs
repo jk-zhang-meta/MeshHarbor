@@ -28,7 +28,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bson::{DateTime, oid::ObjectId};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use futures::StreamExt;
 use meshharbor_remote_control::turn_creds::org_of_username;
 use meshharbor_services::dao::stats::Meter;
@@ -135,7 +135,7 @@ async fn record(state: &NetworkState, r: Reported) {
             return;
         }
     }
-    let now = DateTime::now().timestamp_millis() / 1000;
+    let now = now_ms_truncated().timestamp_millis() / 1000;
     if let Err(e) = state
         .stats
         .add_usage(org, Meter::TurnBytes, now, r.sentb as i64)

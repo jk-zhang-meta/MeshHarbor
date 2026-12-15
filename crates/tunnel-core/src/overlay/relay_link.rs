@@ -45,7 +45,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -1778,16 +1778,35 @@ impl RelayCoordinator {
         if self.is_tracking(&node_id) {
             return;
         }
-        if peer.backbone_only
-            && peer_supports_org_relay
-            && self.org_only_backbone_preferred
-            && self.org_relay
-        {
+        if peer.backbone_only {
+            // Transport-selection boundary for `backbone_only` peers:
+            // 1. An already-minted ORG session always binds immediately.
             if matches!(self.relay_strategy(&node_id, &peer), RelayStrategy::OrgRelay) {
                 self.request_at(node_id, peer, now).await;
                 return;
             }
-            let _ = self.request_org_fallback(node_id, now).await;
+            // 2. When ORG relay is enabled and the peer supports ORG relay:
+            //    - Confirmed servers use dedicated paced `OverlayOrgRelayFallbackRequest`.
+            //    - Legacy servers without dedicated fallback (`!org_only_backbone_preferred`)
+            //      still use the compatibility wire request so the server can mint ORG.
+            if self.org_relay && peer_supports_org_relay {
+                if self.org_only_backbone_preferred {
+                    let _ = self.request_org_fallback(node_id, now).await;
+                    return;
+                }
+                self.request_at(node_id, peer, now).await;
+                return;
+            }
+            // 3. Otherwise block TURN-only requests completely — the server will
+            //    never grant TURN for a `backbone_only` peer, so sending one
+            //    would only drive a retry storm.
+            let _ = self.refresh_ctx.remove(&node_id);
+            debug!(
+                peer = %node_id,
+                org_relay = self.org_relay,
+                peer_supports_org_relay,
+                "overlay relay: blocking TURN-only request for backbone_only peer"
+            );
             return;
         }
         self.request_at(node_id, peer, now).await;
@@ -1844,6 +1863,28 @@ impl RelayCoordinator {
             }
             RelayStrategy::SingleRelay(true) | RelayStrategy::BothAllocate => {}
         }
+        // Transport-selection boundary for `backbone_only` peers after checking
+        // non-TURN strategies (especially `RelayStrategy::OrgRelay` above):
+        // - If ORG relay is disabled, suppress TURN-only wire requests entirely.
+        // - If dedicated ORG fallback is preferred, route through paced ORG
+        //   fallback rather than generic TURN requests.
+        // - Legacy server ORG minting (`org_relay && !org_only_backbone_preferred`)
+        //   remains allowed under `generic_request_backoff` below.
+        if peer.backbone_only {
+            if !self.org_relay {
+                let _ = self.refresh_ctx.remove(&node_id);
+                debug!(
+                    peer = %node_id,
+                    "overlay relay: suppressing TURN-only request for backbone_only peer (ORG relay unavailable)"
+                );
+                return;
+            }
+            if self.org_only_backbone_preferred {
+                let _ = self.refresh_ctx.remove(&node_id);
+                let _ = self.request_org_fallback(node_id, now).await;
+                return;
+            }
+        }
         // Bounded per-peer generic `OverlayRelayRequest` retry backoff
         // (`0s, 5s, 10s, 20s, 40s, 60s` with jitter) independent of transient
         // `pending` state. Initial attempt (`attempts == 0`) sends immediately.
@@ -1886,6 +1927,7 @@ impl RelayCoordinator {
         // deliberately un-pinned — fast-committing it there would withhold
         // forever). Single-pair gate per the `warm_committed` field doc.
         if strat == RelayStrategy::SingleRelay(true)
+            && !peer.backbone_only
             && self.warm_committed.is_none()
             && let Some(conn) = self.warm_leg.clone()
         {
@@ -1900,7 +1942,7 @@ impl RelayCoordinator {
             // and is dropped by `grant_accept` harmlessly. A failed send
             // (detached WS — the VPN-capture case) changes nothing: the leg
             // works without the server.
-            let _ = self
+            let sent = self
                 .outbound
                 .send(ClientMsg::OverlayRelayRequest {
                     peer_node_id: node_id,
@@ -1908,7 +1950,11 @@ impl RelayCoordinator {
                     reason,
                     derp_mux_failed: self.derp_evidence_failed(),
                 })
-                .await;
+                .await
+                .is_ok();
+            if sent {
+                self.record_generic_request_attempt(node_id, now);
+            }
             self.roles.insert(node_id, strat);
             if let Ok(own) = conn.local_addr() {
                 info!(peer = %node_id, %own,
@@ -6368,5 +6414,39 @@ mod tests {
             rx.try_recv(),
             Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == peer_compat
         ));
+    }
+
+    #[tokio::test]
+    async fn backbone_only_blocks_turn_only_requests_while_preserving_org_bind() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut c = RelayCoordinator::new(tx, [0; 32], true, vec![], None);
+        let node = ObjectId::new();
+        let bb_peer = PeerConfig {
+            backbone_only: true,
+            relay_strategy: Some(RelayStrategyWire::BothAllocate),
+            ..base_peer()
+        };
+        let now = Instant::now();
+
+        // ORG relay disabled: neither `request_for_peer` nor `request_at` emits TURN requests.
+        c.set_org_relay(false);
+        c.request_for_peer(node, bb_peer.clone(), true, now).await;
+        assert!(rx.try_recv().is_err());
+        c.request_at(node, bb_peer.clone(), now).await;
+        assert!(rx.try_recv().is_err());
+
+        // ORG relay enabled locally, but peer lacks ORG support: TURN-only blocked.
+        c.set_org_relay(true);
+        c.request_for_peer(node, bb_peer.clone(), false, now).await;
+        assert!(rx.try_recv().is_err());
+
+        // Already-minted ORG session still binds immediately even for `backbone_only`.
+        assert!(c.org_session_accept(node, org_session(99, 120)));
+        c.request_for_peer(node, bb_peer, false, now).await;
+        let jobs = c.take_org_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].node_id, node);
+        assert_eq!(jobs[0].vni, 99);
+        assert!(rx.try_recv().is_err());
     }
 }

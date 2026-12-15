@@ -4,7 +4,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{doc, oid::ObjectId};
+use meshharbor_id::{DateTimeExt, ObjectId};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, extractors::auth::AuthUser, state::AppState};
@@ -102,11 +102,7 @@ pub async fn list_members(
     // FR-11: in-memory compose, like the devices grid — the search/sort
     // columns (name, email) live in the USERS collection while the rows are
     // tenant_members, and per-tenant membership is tens of rows.
-    let members = state
-        .tenants
-        .members
-        .find_many(doc! { "tenant_id": tid }, Some(doc! { "joined_at": 1 }))
-        .await?;
+    let members = state.tenants.list_members(tid).await?;
     let user_ids: Vec<ObjectId> = members.iter().map(|m| m.user_id).collect();
     let facts = state
         .users
@@ -125,7 +121,7 @@ pub async fn list_members(
                 display_name: f.map(|f| f.display_name.clone()).unwrap_or_default(),
                 email: f.map(|f| f.email.clone()).unwrap_or_default(),
                 role_ids: m.role_ids.iter().map(|r| r.to_hex()).collect(),
-                joined_at: m.joined_at.try_to_rfc3339_string().unwrap_or_default(),
+                joined_at: m.joined_at.to_rfc3339_utc(),
             }
         })
         .collect();
@@ -211,7 +207,7 @@ pub async fn remove_member(
         }
     }
 
-    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let tenant = state.tenants.find_by_id(tid).await?;
     if tenant.owner_id == target {
         return Err(ApiError::Conflict(
             "The organization owner cannot be removed".to_string(),
@@ -233,6 +229,7 @@ pub async fn remove_member(
     if !removed {
         return Err(ApiError::NotFound("Not a member".to_string()));
     }
+    state.control_cache.invalidate_tenant_member(tid, target);
     tracing::info!(admin = %auth.user_id, tenant = %tid, user = %target, "member removed");
     Ok(Json(serde_json::json!({ "removed": true })))
 }
@@ -245,7 +242,7 @@ pub async fn get_profile(
     let uid = ObjectId::parse_str(&user_id)
         .map_err(|_| ApiError::BadRequest("Invalid user_id".to_string()))?;
 
-    let user = state.users.base.find_by_id(uid).await?;
+    let user = state.users.find_by_id(uid).await?;
 
     Ok(Json(ProfileResponse {
         id: user.id.unwrap().to_hex(),
@@ -254,7 +251,7 @@ pub async fn get_profile(
         avatar: user.avatar,
         bio: user.bio,
         presence: format!("{:?}", user.presence).to_lowercase(),
-        created_at: user.created_at.try_to_rfc3339_string().unwrap_or_default(),
+        created_at: user.created_at.to_rfc3339_utc(),
     }))
 }
 
@@ -338,7 +335,6 @@ pub async fn my_membership(
         .await?;
     let is_owner = state
         .tenants
-        .base
         .find_by_id(tid)
         .await
         .map(|t| t.owner_id == auth.user_id)

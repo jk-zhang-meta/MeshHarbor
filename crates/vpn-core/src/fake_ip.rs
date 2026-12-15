@@ -42,7 +42,7 @@ pub fn is_fake_ip(ip: IpAddr) -> bool {
 
 #[derive(Debug, Clone)]
 struct FakeIpEntry {
-    domain: String,
+    domain: Arc<str>,
     refcount: u32,
     last_seq: u64,
 }
@@ -52,7 +52,7 @@ struct FakeIpInner {
     namespace_epoch: u64,
     seq: u64,
     next_cursor: u32,
-    by_domain: HashMap<String, Ipv4Addr>,
+    by_domain: HashMap<Arc<str>, Ipv4Addr>,
     by_ip: HashMap<Ipv4Addr, FakeIpEntry>,
     lru: VecDeque<(Ipv4Addr, u64)>,
 }
@@ -171,7 +171,7 @@ impl FakeIpPool {
         }
 
         let mut g = self.inner.lock();
-        if let Some(&existing_ip) = g.by_domain.get(&key) {
+        if let Some(&existing_ip) = g.by_domain.get(key.as_str()) {
             let seq = g.bump_seq();
             if let Some(entry) = g.by_ip.get_mut(&existing_ip) {
                 entry.last_seq = seq;
@@ -199,11 +199,12 @@ impl FakeIpPool {
         };
 
         let seq = g.bump_seq();
-        g.by_domain.insert(key.clone(), ip);
+        let domain_arc: Arc<str> = Arc::from(key);
+        g.by_domain.insert(Arc::clone(&domain_arc), ip);
         g.by_ip.insert(
             ip,
             FakeIpEntry {
-                domain: key,
+                domain: domain_arc,
                 refcount: 0,
                 last_seq: seq,
             },
@@ -219,7 +220,7 @@ impl FakeIpPool {
         let domain = {
             let entry = g.by_ip.get_mut(&ip)?;
             entry.last_seq = seq;
-            entry.domain.clone()
+            entry.domain.to_string()
         };
         g.lru.push_back((ip, seq));
         g.maybe_compact_lru();
@@ -255,7 +256,7 @@ impl FakeIpPool {
             let entry = g.by_ip.get_mut(&ip)?;
             entry.refcount = entry.refcount.saturating_add(1);
             entry.last_seq = seq;
-            entry.domain.clone()
+            entry.domain.to_string()
         };
         g.lru.push_back((ip, seq));
         g.maybe_compact_lru();
@@ -267,6 +268,25 @@ impl FakeIpPool {
                 epoch,
             },
         ))
+    }
+
+    /// Clear all Fake-IP mappings and release backing capacity while **preserving the
+    /// rotating allocation cursor** and bumping `namespace_epoch` (CodexDesign-4 P0.1).
+    ///
+    /// Guarantees that after VPN stop/restart, recently issued `198.18.x.x` addresses
+    /// still cached in OS/browser DNS caches are NEVER immediately recycled to a different
+    /// domain!
+    pub fn purge_mappings_preserving_cursor(&self) {
+        let mut g = self.inner.lock();
+        g.namespace_epoch = g.namespace_epoch.wrapping_add(1);
+        g.seq = 0;
+        // Intentionally preserve `g.next_cursor` so allocations continue rotating forward!
+        g.by_domain.clear();
+        g.by_domain.shrink_to_fit();
+        g.by_ip.clear();
+        g.by_ip.shrink_to_fit();
+        g.lru.clear();
+        g.lru.shrink_to_fit();
     }
 
     pub fn reset(&self) {
@@ -419,5 +439,42 @@ mod tests {
             "LRU queue grew unbounded: {}",
             pool.lru_len()
         );
+    }
+
+    #[test]
+    fn purge_mappings_preserving_cursor_prevents_immediate_ip_reuse_and_ignores_stale_guards() {
+        let pool = FakeIpPool::new(64);
+        let ip_a = pool.allocate("alpha.example.com").unwrap();
+        let ip_b = pool.allocate("beta.example.com").unwrap();
+        let ip_c = pool.allocate("gamma.example.com").unwrap();
+        let (_dom, stale_guard) = pool.pin_guard(ip_a).unwrap();
+        let epoch_before = pool.namespace_epoch();
+
+        // Purge mappings on VPN stop while keeping the rotating cursor advancing!
+        pool.purge_mappings_preserving_cursor();
+        assert!(pool.namespace_epoch() > epoch_before);
+        assert_eq!(pool.len(), 0);
+        assert!(pool.lookup(ip_a).is_none());
+        assert!(pool.lookup(ip_b).is_none());
+        assert!(pool.lookup(ip_c).is_none());
+
+        // Post-restart allocations for new domains MUST NOT immediately recycle ip_a..ip_c!
+        let ip_d = pool.allocate("delta.example.com").unwrap();
+        let ip_e = pool.allocate("epsilon.example.com").unwrap();
+        assert!(is_fake_ip_v4(ip_d));
+        assert!(is_fake_ip_v4(ip_e));
+        assert_ne!(ip_d, ip_a);
+        assert_ne!(ip_d, ip_b);
+        assert_ne!(ip_d, ip_c);
+        assert_ne!(ip_e, ip_a);
+        assert_ne!(ip_e, ip_b);
+        assert_ne!(ip_e, ip_c);
+        assert_ne!(ip_d, ip_e);
+
+        // Dropping pre-purge guard must not corrupt post-purge pin counts.
+        assert!(pool.pin(ip_d));
+        assert_eq!(pool.pinned_count(), 1);
+        drop(stale_guard);
+        assert_eq!(pool.pinned_count(), 1);
     }
 }

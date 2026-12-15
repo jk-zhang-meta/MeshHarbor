@@ -234,6 +234,9 @@ struct SelectorInner {
     /// (via OS TUN route or active userspace netstack dialer).
     overlay_reachable: bool,
     next_flow_id: u64,
+    /// Monotonic epoch bumped on `update_topology` and `purge_idle_state` so stale
+    /// in-flight probe results never recreate metrics after reload or VPN stop (P1-11).
+    topology_epoch: u64,
 }
 
 impl Default for SelectorInner {
@@ -245,6 +248,7 @@ impl Default for SelectorInner {
             active_slots: HashMap::new(),
             overlay_reachable: true,
             next_flow_id: 0,
+            topology_epoch: 1,
         }
     }
 }
@@ -263,10 +267,30 @@ impl SmartPathSelector {
         })
     }
 
+    /// Monotonic topology/purge epoch used to reject stale asynchronous probe writes (P1-11).
+    pub fn topology_epoch(&self) -> u64 {
+        self.inner.read().topology_epoch
+    }
+
+    /// Release retained topology, candidate paths, health metrics, and sticky slot state
+    /// when the VPN engine is stopped / OFF.
+    pub fn purge_idle_state(&self) {
+        let mut g = self.inner.write();
+        g.topology_epoch = g.topology_epoch.wrapping_add(1).max(1);
+        g.topology = VpnTopologySnapshot::default();
+        g.candidates_by_exit.clear();
+        g.candidates_by_exit.shrink_to_fit();
+        g.metrics.clear();
+        g.metrics.shrink_to_fit();
+        g.active_slots.clear();
+        g.active_slots.shrink_to_fit();
+    }
+
     /// Update topology snapshot, rebuild authorized candidate paths per Exit,
     /// and seed initial health metrics from netmap RTT hints.
     pub fn update_topology(&self, topology: VpnTopologySnapshot) {
         let mut g = self.inner.write();
+        g.topology_epoch = g.topology_epoch.wrapping_add(1).max(1);
         let mut candidates_by_exit: HashMap<String, Vec<CandidatePath>> = HashMap::new();
 
         for exit in &topology.visible_exits {
@@ -386,6 +410,35 @@ impl SmartPathSelector {
     /// real measurements only.
     pub fn record_probe(&self, path_id: &str, rtt_ms: Option<u32>, loss_ppm: u32, now: Instant) {
         let mut g = self.inner.write();
+        Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now);
+    }
+
+    /// Epoch-fenced variant of [`Self::record_probe`] that silently discards late probe
+    /// observations if `update_topology` or `purge_idle_state` advanced `topology_epoch`
+    /// while the probe was in flight (P1-11).
+    pub fn record_probe_for_epoch(
+        &self,
+        expected_epoch: u64,
+        path_id: &str,
+        rtt_ms: Option<u32>,
+        loss_ppm: u32,
+        now: Instant,
+    ) -> bool {
+        let mut g = self.inner.write();
+        if g.topology_epoch != expected_epoch {
+            return false;
+        }
+        Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now);
+        true
+    }
+
+    fn record_probe_locked(
+        g: &mut SelectorInner,
+        path_id: &str,
+        rtt_ms: Option<u32>,
+        loss_ppm: u32,
+        now: Instant,
+    ) {
         let entry = g.metrics.entry(path_id.to_string()).or_default();
         match rtt_ms {
             Some(ms) => {

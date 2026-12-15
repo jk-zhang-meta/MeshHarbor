@@ -19,15 +19,14 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::{DateTime, doc, oid::ObjectId};
-use futures::TryStreamExt;
+use chrono::{DateTime, Utc};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
-use meshharbor_db::models::{
-    DeviceShareGrant, TenantMember, User, role::permissions,
-};
-use meshharbor_mod_fleet::device_invite::{self, DeviceInviteRow};
-use meshharbor_remote_control::models::{Agent, EndReason, SessionPhase};
+use meshharbor_db::models::{User, role::permissions};
+use meshharbor_id::{DateTimeExt, ObjectId, from_millis, now_ms_truncated};
+use meshharbor_remote_control::models::{EndReason, SessionPhase};
+use meshharbor_services::dao::base::{DaoError, map_pg_err};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
 use crate::state::AppState;
 
@@ -329,156 +328,212 @@ pub struct SshGrantActivitiesResponse {
 // Batched dual-party attribution context (zero N+1 queries)
 // ────────────────────────────────────────────────────────────────────────────
 
-struct AttributionContext {
-    agents: HashMap<ObjectId, Agent>,
-    users: HashMap<ObjectId, User>,
-    members: HashMap<ObjectId, TenantMember>,
-    device_invites_by_agent: HashMap<ObjectId, DeviceInviteRow>,
-    shares_by_id: HashMap<ObjectId, DeviceShareGrant>,
-    shares_by_pair: HashMap<(ObjectId, ObjectId), DeviceShareGrant>,
+struct AgentBrief {
+    name: String,
+    display_name: Option<String>,
+    os: String,
+    owner_user_id: ObjectId,
 }
 
-fn db_err(e: mongodb::error::Error) -> ApiError {
-    meshharbor_services::dao::base::DaoError::from(e).into()
+struct InviteBrief {
+    id: ObjectId,
+    inviter_user_id: ObjectId,
+    label: String,
+}
+
+#[derive(Clone)]
+struct ShareBrief {
+    id: ObjectId,
+    owner_user_id: ObjectId,
+    ssh_account: Option<String>,
+}
+
+struct AttributionContext {
+    agents: HashMap<ObjectId, AgentBrief>,
+    users: HashMap<ObjectId, User>,
+    members_invited_by: HashMap<ObjectId, Option<ObjectId>>,
+    device_invites_by_agent: HashMap<ObjectId, InviteBrief>,
+    shares_by_id: HashMap<ObjectId, ShareBrief>,
+    shares_by_pair: HashMap<(ObjectId, ObjectId), ShareBrief>,
+}
+
+fn db_err(e: sqlx::Error) -> ApiError {
+    map_pg_err(e).into()
 }
 
 impl AttributionContext {
     async fn load(
         state: &AppState,
-        fleet: &meshharbor_mod_fleet::FleetState,
+        _fleet: &meshharbor_mod_fleet::FleetState,
         tenant_id: ObjectId,
         agent_ids: HashSet<ObjectId>,
         mut user_ids: HashSet<ObjectId>,
         share_grant_ids: HashSet<ObjectId>,
         share_pairs: HashSet<(ObjectId, ObjectId)>,
     ) -> Result<Self, ApiError> {
+        let pool = state.core.db.pool();
+
         // 1. Batch-load referenced agents (including removed/ephemeral rows for history).
         let mut agents = HashMap::new();
         if !agent_ids.is_empty() {
             let ids: Vec<ObjectId> = agent_ids.iter().copied().collect();
-            let mut cursor = fleet
-                .agents
-                .base
-                .collection()
-                .find(doc! { "tenant_id": tenant_id, "_id": { "$in": &ids } })
-                .await
-                .map_err(db_err)?;
-            while let Some(a) = cursor.try_next().await.map_err(db_err)? {
-                if let Some(id) = a.id {
-                    user_ids.insert(a.owner_user_id);
-                    if let Some(eb) = a.enrolled_by {
-                        user_ids.insert(eb);
-                    }
-                    agents.insert(id, a);
+            let rows = sqlx::query(
+                "SELECT id, name, display_name, os, owner_user_id, enrolled_by \
+                 FROM agents \
+                 WHERE tenant_id = $1 AND id = ANY($2)",
+            )
+            .bind(tenant_id)
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
+            .map_err(db_err)?;
+            for row in rows {
+                let id: ObjectId = row.try_get("id").map_err(db_err)?;
+                let owner_user_id: ObjectId = row.try_get("owner_user_id").map_err(db_err)?;
+                let enrolled_by: Option<ObjectId> = row.try_get("enrolled_by").map_err(db_err)?;
+                user_ids.insert(owner_user_id);
+                if let Some(eb) = enrolled_by {
+                    user_ids.insert(eb);
                 }
+                agents.insert(
+                    id,
+                    AgentBrief {
+                        name: row.try_get("name").map_err(db_err)?,
+                        display_name: row.try_get("display_name").map_err(db_err)?,
+                        os: row.try_get("os").map_err(db_err)?,
+                        owner_user_id,
+                    },
+                );
             }
         }
 
         // 2. Batch-load device invites for referenced agents (newest per agent wins).
-        let mut device_invites_by_agent: HashMap<ObjectId, DeviceInviteRow> = HashMap::new();
+        let mut device_invites_by_agent: HashMap<ObjectId, InviteBrief> = HashMap::new();
         if !agent_ids.is_empty() {
             let ids: Vec<ObjectId> = agent_ids.iter().copied().collect();
-            let coll = state.db.collection::<DeviceInviteRow>(device_invite::COLLECTION);
-            let opts = mongodb::options::FindOptions::builder()
-                .sort(doc! { "created_at": -1 })
-                .build();
-            if let Ok(mut cursor) = coll
-                .find(doc! { "tenant_id": tenant_id, "agent_id": { "$in": &ids } })
-                .with_options(opts)
-                .await
+            if let Ok(rows) = sqlx::query(
+                "SELECT DISTINCT ON (agent_id) id, agent_id, inviter_user_id, label \
+                 FROM device_invites \
+                 WHERE tenant_id = $1 AND agent_id = ANY($2) \
+                 ORDER BY agent_id, created_at DESC",
+            )
+            .bind(tenant_id)
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
             {
-                while let Ok(Some(row)) = cursor.try_next().await {
-                    if let Some(aid) = row.agent_id {
-                        user_ids.insert(row.inviter_user_id);
-                        device_invites_by_agent.entry(aid).or_insert(row);
+                for row in rows {
+                    if let (Ok(id), Ok(Some(aid)), Ok(inviter_user_id), Ok(label)) = (
+                        row.try_get::<ObjectId, _>("id"),
+                        row.try_get::<Option<ObjectId>, _>("agent_id"),
+                        row.try_get::<ObjectId, _>("inviter_user_id"),
+                        row.try_get::<String, _>("label"),
+                    ) {
+                        user_ids.insert(inviter_user_id);
+                        device_invites_by_agent.insert(
+                            aid,
+                            InviteBrief {
+                                id,
+                                inviter_user_id,
+                                label,
+                            },
+                        );
                     }
                 }
             }
         }
 
         // 3. Batch-load device share grants (by explicit id and/or (device_id, recipient_user_id)).
-        let mut shares_by_id: HashMap<ObjectId, DeviceShareGrant> = HashMap::new();
-        let mut shares_by_pair: HashMap<(ObjectId, ObjectId), DeviceShareGrant> = HashMap::new();
+        let mut shares_by_id: HashMap<ObjectId, ShareBrief> = HashMap::new();
+        let mut shares_by_pair: HashMap<(ObjectId, ObjectId), ShareBrief> = HashMap::new();
         if !share_grant_ids.is_empty() || !share_pairs.is_empty() {
-            let coll = state
-                .db
-                .collection::<DeviceShareGrant>(DeviceShareGrant::COLLECTION);
-            let mut or_clauses = Vec::new();
-            if !share_grant_ids.is_empty() {
-                let ids: Vec<ObjectId> = share_grant_ids.iter().copied().collect();
-                or_clauses.push(doc! { "_id": { "$in": ids } });
-            }
-            if !share_pairs.is_empty() {
-                let dev_ids: Vec<ObjectId> = share_pairs.iter().map(|(d, _)| *d).collect();
-                let rec_ids: Vec<ObjectId> = share_pairs.iter().map(|(_, u)| *u).collect();
-                or_clauses.push(doc! {
-                    "device_id": { "$in": dev_ids },
-                    "recipient_user_id": { "$in": rec_ids },
-                });
-            }
-            let opts = mongodb::options::FindOptions::builder()
-                .sort(doc! { "created_at": -1 })
-                .build();
-            if let Ok(mut cursor) = coll
-                .find(doc! { "tenant_id": tenant_id, "$or": or_clauses })
-                .with_options(opts)
-                .await
+            let ids: Vec<ObjectId> = share_grant_ids.iter().copied().collect();
+            let dev_ids: Vec<ObjectId> = share_pairs.iter().map(|(d, _)| *d).collect();
+            let rec_ids: Vec<ObjectId> = share_pairs.iter().map(|(_, u)| *u).collect();
+            if let Ok(rows) = sqlx::query(
+                "SELECT id, device_id, owner_user_id, recipient_user_id, ssh_account \
+                 FROM device_share_grants \
+                 WHERE tenant_id = $1 \
+                   AND (id = ANY($2) OR (device_id = ANY($3) AND recipient_user_id = ANY($4))) \
+                 ORDER BY created_at DESC",
+            )
+            .bind(tenant_id)
+            .bind(&ids)
+            .bind(&dev_ids)
+            .bind(&rec_ids)
+            .fetch_all(pool)
+            .await
             {
-                while let Ok(Some(g)) = cursor.try_next().await {
-                    user_ids.insert(g.owner_user_id);
-                    user_ids.insert(g.recipient_user_id);
-                    if let Some(id) = g.id {
-                        shares_by_id.insert(id, g.clone());
+                for row in rows {
+                    if let (Ok(id), Ok(device_id), Ok(owner_user_id), Ok(recipient_user_id), Ok(ssh_account)) = (
+                        row.try_get::<ObjectId, _>("id"),
+                        row.try_get::<ObjectId, _>("device_id"),
+                        row.try_get::<ObjectId, _>("owner_user_id"),
+                        row.try_get::<ObjectId, _>("recipient_user_id"),
+                        row.try_get::<Option<String>, _>("ssh_account"),
+                    ) {
+                        user_ids.insert(owner_user_id);
+                        user_ids.insert(recipient_user_id);
+                        let brief = ShareBrief {
+                            id,
+                            owner_user_id,
+                            ssh_account,
+                        };
+                        shares_by_id.insert(id, brief.clone());
+                        shares_by_pair
+                            .entry((device_id, recipient_user_id))
+                            .or_insert(brief);
                     }
-                    shares_by_pair
-                        .entry((g.device_id, g.recipient_user_id))
-                        .or_insert(g);
                 }
             }
         }
 
         // 4. Batch-load tenant memberships for referenced users to capture `invited_by`.
-        let mut members: HashMap<ObjectId, TenantMember> = HashMap::new();
+        let mut members_invited_by: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
         if !user_ids.is_empty() {
             let ids: Vec<ObjectId> = user_ids.iter().copied().collect();
-            let coll = state
-                .db
-                .collection::<TenantMember>(TenantMember::COLLECTION);
-            if let Ok(mut cursor) = coll
-                .find(doc! { "tenant_id": tenant_id, "user_id": { "$in": &ids } })
-                .await
+            if let Ok(rows) = sqlx::query(
+                "SELECT user_id, invited_by \
+                 FROM tenant_members \
+                 WHERE tenant_id = $1 AND user_id = ANY($2)",
+            )
+            .bind(tenant_id)
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
             {
-                while let Ok(Some(m)) = cursor.try_next().await {
-                    if let Some(inv) = m.invited_by {
-                        user_ids.insert(inv);
+                for row in rows {
+                    if let (Ok(uid), Ok(inv)) = (
+                        row.try_get::<ObjectId, _>("user_id"),
+                        row.try_get::<Option<ObjectId>, _>("invited_by"),
+                    ) {
+                        if let Some(inviter) = inv {
+                            user_ids.insert(inviter);
+                        }
+                        members_invited_by.insert(uid, inv);
                     }
-                    members.insert(m.user_id, m);
                 }
             }
         }
 
         // 5. Batch-load all referenced users in a single query.
-        let mut users: HashMap<ObjectId, User> = HashMap::new();
-        if !user_ids.is_empty() {
+        let users: HashMap<ObjectId, User> = if user_ids.is_empty() {
+            HashMap::new()
+        } else {
             let ids: Vec<ObjectId> = user_ids.iter().copied().collect();
-            let mut cursor = state
+            state
                 .users
-                .base
-                .collection()
-                .find(doc! { "_id": { "$in": &ids } })
-                .await
-                .map_err(db_err)?;
-            while let Some(u) = cursor.try_next().await.map_err(db_err)? {
-                if let Some(id) = u.id {
-                    users.insert(id, u);
-                }
-            }
-        }
+                .find_by_ids(&ids)
+                .await?
+                .into_iter()
+                .filter_map(|u| u.id.map(|id| (id, u)))
+                .collect()
+        };
 
         Ok(Self {
             agents,
             users,
-            members,
+            members_invited_by,
             device_invites_by_agent,
             shares_by_id,
             shares_by_pair,
@@ -496,15 +551,14 @@ impl AttributionContext {
         })
     }
 
-    fn agent_display(a: &Agent) -> (String, String) {
+    fn agent_display(a: &AgentBrief) -> (String, String) {
         let name = a
             .display_name
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&a.name)
             .to_string();
-        let os = format!("{:?}", a.os).to_lowercase();
-        (name, os)
+        (name, a.os.to_lowercase())
     }
 
     fn build_target(&self, agent_id: ObjectId) -> PartyAttribution {
@@ -542,10 +596,9 @@ impl AttributionContext {
         }
 
         if let Some(uid) = owner_id
-            && let Some(member) = self.members.get(&uid)
-            && let Some(inv_by) = member.invited_by
+            && let Some(Some(inv_by)) = self.members_invited_by.get(&uid)
         {
-            let (inviter_name, _) = self.user_display(inv_by);
+            let (inviter_name, _) = self.user_display(*inv_by);
             return PartyAttribution {
                 device_id: Some(agent_id.to_hex()),
                 device_name,
@@ -630,7 +683,7 @@ impl AttributionContext {
         if let Some(grant) = share
             && (share_grant_id.is_some()
                 || external
-                || user_id.is_some_and(|uid| !self.members.contains_key(&uid)))
+                || user_id.is_some_and(|uid| !self.members_invited_by.contains_key(&uid)))
         {
             let (owner_name, _) = self.user_display(grant.owner_user_id);
             return PartyAttribution {
@@ -643,7 +696,7 @@ impl AttributionContext {
                 attribution_kind: "device_share",
                 invite_or_share_label: grant.ssh_account.clone(),
                 inviter_or_owner_name: owner_name,
-                invite_or_share_id: grant.id.map(|id| id.to_hex()),
+                invite_or_share_id: Some(grant.id.to_hex()),
             };
         }
 
@@ -683,10 +736,9 @@ impl AttributionContext {
 
         // Check whether this org member joined via an org invitation (`invited_by`).
         if let Some(uid) = user_id
-            && let Some(member) = self.members.get(&uid)
-            && let Some(inv_by) = member.invited_by
+            && let Some(Some(inv_by)) = self.members_invited_by.get(&uid)
         {
-            let (inviter_name, _) = self.user_display(inv_by);
+            let (inviter_name, _) = self.user_display(*inv_by);
             return PartyAttribution {
                 device_id,
                 device_name,
@@ -721,13 +773,13 @@ fn short_id(id: ObjectId) -> String {
     hex.chars().take(8).collect()
 }
 
-fn parse_date_bound(raw: &str, end_of_day: bool) -> Option<DateTime> {
+fn parse_date_bound(raw: &str, end_of_day: bool) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(DateTime::from_millis(dt.timestamp_millis()));
+        return Some(from_millis(dt.timestamp_millis()));
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         let naive = if end_of_day {
@@ -735,14 +787,13 @@ fn parse_date_bound(raw: &str, end_of_day: bool) -> Option<DateTime> {
         } else {
             date.and_hms_opt(0, 0, 0)?
         };
-        return Some(DateTime::from_millis(naive.and_utc().timestamp_millis()));
+        return Some(from_millis(naive.and_utc().timestamp_millis()));
     }
     None
 }
 
-fn iso_string(dt: DateTime) -> String {
-    dt.try_to_rfc3339_string()
-        .unwrap_or_else(|_| dt.timestamp_millis().to_string())
+fn iso_string(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_utc()
 }
 
 fn phase_label(p: SessionPhase) -> &'static str {
@@ -842,7 +893,7 @@ pub async fn live(
     )
     .await?;
 
-    let now_ms = DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let mut items = Vec::with_capacity(rc_live.len() + ssh_live.len());
 
     for r in rc_live {
@@ -1000,43 +1051,82 @@ pub async fn history(
     const FETCH_CAP: i64 = 500;
 
     // 1. Fetch RC sessions if enabled & permitted.
+    struct RcHistoryRow {
+        id: ObjectId,
+        agent_id: ObjectId,
+        controller_user_id: ObjectId,
+        phase: SessionPhase,
+        created_at: DateTime<Utc>,
+        started_at: Option<DateTime<Utc>>,
+        ended_at: Option<DateTime<Utc>>,
+        end_reason: Option<EndReason>,
+        stats: LiveSessionStatsView,
+        carrier: Option<String>,
+        external: bool,
+    }
     #[cfg(feature = "remote")]
-    let rc_rows: Vec<meshharbor_remote_control::models::RemoteSession> = if want_rc
-        && let Some(remote) = state.modules.remote.as_ref()
-    {
-        let mut filter = doc! { "tenant_id": tid };
-        if from_dt.is_some() || to_dt.is_some() {
-            let mut range = bson::Document::new();
-            if let Some(f) = from_dt {
-                range.insert("$gte", f);
-            }
-            if let Some(t) = to_dt {
-                range.insert("$lte", t);
-            }
-            filter.insert("created_at", range);
+    let rc_rows: Vec<RcHistoryRow> = if want_rc && state.modules.remote.is_some() {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, controller_user_id, phase, created_at, started_at, \
+                    ended_at, end_reason, stats, carrier, external \
+             FROM remote_sessions \
+             WHERE tenant_id = $1 \
+               AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
+               AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3) \
+             ORDER BY created_at DESC \
+             LIMIT $4",
+        )
+        .bind(tid)
+        .bind(from_dt)
+        .bind(to_dt)
+        .bind(FETCH_CAP)
+        .fetch_all(state.core.db.pool())
+        .await
+        .map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let phase_raw: String = row.try_get("phase").map_err(db_err)?;
+            let phase: SessionPhase = serde_json::from_value(serde_json::Value::String(phase_raw))
+                .map_err(|e| ApiError::from(DaoError::Json(e)))?;
+            let end_reason_raw: Option<String> = row.try_get("end_reason").map_err(db_err)?;
+            let end_reason: Option<EndReason> = end_reason_raw
+                .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+                .transpose()
+                .map_err(|e| ApiError::from(DaoError::Json(e)))?;
+            let stats_val: serde_json::Value = row.try_get("stats").map_err(db_err)?;
+            let obj = stats_val.as_object();
+            let read_u64 = |k: &str| obj.and_then(|m| m.get(k)).and_then(|v| v.as_u64()).unwrap_or(0);
+            let read_f32 = |k: &str| {
+                obj.and_then(|m| m.get(k))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32
+            };
+            out.push(RcHistoryRow {
+                id: row.try_get("id").map_err(db_err)?,
+                agent_id: row.try_get("agent_id").map_err(db_err)?,
+                controller_user_id: row.try_get("controller_user_id").map_err(db_err)?,
+                phase,
+                created_at: row.try_get("created_at").map_err(db_err)?,
+                started_at: row.try_get("started_at").map_err(db_err)?,
+                ended_at: row.try_get("ended_at").map_err(db_err)?,
+                end_reason,
+                stats: LiveSessionStatsView {
+                    bytes_sent: read_u64("bytes_sent"),
+                    bytes_recv: read_u64("bytes_recv"),
+                    avg_rtt_ms: read_f32("avg_rtt_ms"),
+                    peak_fps: read_f32("peak_fps"),
+                    input_events: read_u64("input_events"),
+                },
+                carrier: row.try_get("carrier").map_err(db_err)?,
+                external: row.try_get("external").map_err(db_err)?,
+            });
         }
-        let opts = mongodb::options::FindOptions::builder()
-            .sort(doc! { "created_at": -1 })
-            .limit(FETCH_CAP)
-            .build();
-        let mut cursor = remote
-            .remote_sessions
-            .base
-            .collection()
-            .find(filter)
-            .with_options(opts)
-            .await
-            .map_err(db_err)?;
-        let mut rows = Vec::new();
-        while let Some(r) = cursor.try_next().await.map_err(db_err)? {
-            rows.push(r);
-        }
-        rows
+        out
     } else {
         Vec::new()
     };
     #[cfg(not(feature = "remote"))]
-    let rc_rows: Vec<meshharbor_remote_control::models::RemoteSession> = {
+    let rc_rows: Vec<RcHistoryRow> = {
         let _ = want_rc;
         Vec::new()
     };
@@ -1045,36 +1135,58 @@ pub async fn history(
     #[cfg(feature = "network")]
     let (ssh_rows, ssh_envelopes): (
         Vec<meshharbor_remote_control::models::SshAuditEvent>,
-        HashMap<(ObjectId, String), (Option<DateTime>, Option<DateTime>, u64)>,
-    ) = if want_ssh
-        && let Some(network) = state.modules.network.as_ref()
-    {
-        let mut filter = doc! { "tenant_id": tid };
-        if from_dt.is_some() || to_dt.is_some() {
-            let mut range = bson::Document::new();
-            if let Some(f) = from_dt {
-                range.insert("$gte", f);
+        HashMap<(ObjectId, String), (Option<DateTime<Utc>>, Option<DateTime<Utc>>, u64)>,
+    ) = if want_ssh && state.modules.network.is_some() {
+        let pool = state.core.db.pool();
+        let raw_rows = sqlx::query(
+            "SELECT id, tenant_id, agent_id, user_id, at, payload \
+             FROM ssh_audit \
+             WHERE tenant_id = $1 \
+               AND ($2::TIMESTAMPTZ IS NULL OR at >= $2) \
+               AND ($3::TIMESTAMPTZ IS NULL OR at <= $3) \
+             ORDER BY at DESC \
+             LIMIT $4",
+        )
+        .bind(tid)
+        .bind(from_dt)
+        .bind(to_dt)
+        .bind(FETCH_CAP)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let id: ObjectId = row.try_get("id").map_err(db_err)?;
+            let tenant_id: ObjectId = row.try_get("tenant_id").map_err(db_err)?;
+            let agent_id: ObjectId = row.try_get("agent_id").map_err(db_err)?;
+            let user_id: ObjectId = row.try_get("user_id").map_err(db_err)?;
+            let at: DateTime<Utc> = row.try_get("at").map_err(db_err)?;
+            let mut payload: serde_json::Value = row.try_get("payload").map_err(db_err)?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("_id".into(), serde_json::to_value(id).unwrap_or_default());
+                obj.insert(
+                    "tenant_id".into(),
+                    serde_json::to_value(tenant_id).unwrap_or_default(),
+                );
+                obj.insert(
+                    "agent_id".into(),
+                    serde_json::to_value(agent_id).unwrap_or_default(),
+                );
+                obj.insert(
+                    "user_id".into(),
+                    serde_json::to_value(user_id).unwrap_or_default(),
+                );
+                obj.insert("at".into(), serde_json::to_value(at).unwrap_or_default());
             }
-            if let Some(t) = to_dt {
-                range.insert("$lte", t);
-            }
-            filter.insert("at", range);
-        }
-        let opts = mongodb::options::FindOptions::builder()
-            .sort(doc! { "at": -1 })
-            .limit(FETCH_CAP)
-            .build();
-        let mut cursor = network
-            .ssh_audit
-            .base
-            .collection()
-            .find(filter)
-            .with_options(opts)
-            .await
-            .map_err(db_err)?;
-        let mut rows = Vec::new();
-        while let Some(r) = cursor.try_next().await.map_err(db_err)? {
-            rows.push(r);
+            let mut ev: meshharbor_remote_control::models::SshAuditEvent =
+                serde_json::from_value(payload).map_err(|e| ApiError::from(DaoError::Json(e)))?;
+            ev.id = Some(id);
+            ev.tenant_id = tenant_id;
+            ev.agent_id = agent_id;
+            ev.user_id = user_id;
+            ev.at = at;
+            rows.push(ev);
         }
 
         // Batch-load activity envelopes for all grant_ids in one query, keyed
@@ -1086,36 +1198,50 @@ pub async fn history(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let mut envelopes: HashMap<(ObjectId, String), (Option<DateTime>, Option<DateTime>, u64)> =
-            HashMap::new();
+        let mut envelopes: HashMap<
+            (ObjectId, String),
+            (Option<DateTime<Utc>>, Option<DateTime<Utc>>, u64),
+        > = HashMap::new();
         if !grant_ids.is_empty() {
             use meshharbor_remote_control::models::SshActivityKind;
-            let a_opts = mongodb::options::FindOptions::builder()
-                .sort(doc! { "at": 1 })
-                .build();
-            if let Ok(mut ac) = network
-                .ssh_activity
-                .base
-                .collection()
-                .find(doc! { "tenant_id": tid, "grant_id": { "$in": &grant_ids } })
-                .with_options(a_opts)
-                .await
+            if let Ok(act_rows) = sqlx::query(
+                "SELECT agent_id, grant_id, at, payload->>'kind' AS kind \
+                 FROM ssh_activity \
+                 WHERE tenant_id = $1 AND grant_id = ANY($2) \
+                 ORDER BY at ASC",
+            )
+            .bind(tid)
+            .bind(&grant_ids)
+            .fetch_all(pool)
+            .await
             {
-                while let Ok(Some(ev)) = ac.try_next().await {
-                    let Some(gid) = ev.grant_id else { continue };
-                    let entry = envelopes.entry((ev.agent_id, gid)).or_insert((None, None, 0));
-                    match ev.kind {
-                        SshActivityKind::SessionOpen => {
+                for ar in act_rows {
+                    let (Ok(agent_id), Ok(Some(gid)), Ok(at), Ok(kind_raw)) = (
+                        ar.try_get::<ObjectId, _>("agent_id"),
+                        ar.try_get::<Option<String>, _>("grant_id"),
+                        ar.try_get::<DateTime<Utc>, _>("at"),
+                        ar.try_get::<Option<String>, _>("kind"),
+                    ) else {
+                        continue;
+                    };
+                    let kind = kind_raw
+                        .and_then(|s| {
+                            serde_json::from_value::<SshActivityKind>(serde_json::Value::String(s))
+                                .ok()
+                        });
+                    let entry = envelopes.entry((agent_id, gid)).or_insert((None, None, 0));
+                    match kind {
+                        Some(SshActivityKind::SessionOpen) => {
                             if entry.0.is_none() {
-                                entry.0 = Some(ev.at);
+                                entry.0 = Some(at);
                             }
                         }
-                        SshActivityKind::SessionClose => {
-                            entry.1 = Some(ev.at);
+                        Some(SshActivityKind::SessionClose) => {
+                            entry.1 = Some(at);
                         }
                         _ => {
                             if entry.0.is_none() {
-                                entry.0 = Some(ev.at);
+                                entry.0 = Some(at);
                             }
                             entry.2 = entry.2.saturating_add(1);
                         }
@@ -1130,7 +1256,7 @@ pub async fn history(
     #[cfg(not(feature = "network"))]
     let (ssh_rows, ssh_envelopes): (
         Vec<meshharbor_remote_control::models::SshAuditEvent>,
-        HashMap<(ObjectId, String), (Option<DateTime>, Option<DateTime>, u64)>,
+        HashMap<(ObjectId, String), (Option<DateTime<Utc>>, Option<DateTime<Utc>>, u64)>,
     ) = {
         let _ = want_ssh;
         (Vec::new(), HashMap::new())
@@ -1183,12 +1309,12 @@ pub async fn history(
     )
     .await?;
 
-    let now_ms = DateTime::now().timestamp_millis();
+    let now_ms = now_ms_truncated().timestamp_millis();
     let mut all_items: Vec<HistoryMonitoringItem> =
         Vec::with_capacity(rc_rows.len() + ssh_rows.len());
 
     for r in rc_rows {
-        let sid = r.id.unwrap_or_default();
+        let sid = r.id;
         let start = r.started_at.unwrap_or(r.created_at);
         let start_ms = start.timestamp_millis();
         let is_live = live_rc_ids.contains(&sid) || (r.ended_at.is_none() && r.phase != SessionPhase::Closed);
@@ -1410,46 +1536,73 @@ pub async fn ssh_grant_activities(
         return Err(ApiError::Forbidden("Requires VIEW_SSH_AUDIT permission".into()));
     }
     #[cfg(feature = "network")]
-    let items = if let Some(network) = state.modules.network.as_ref() {
+    let items = if state.modules.network.is_some() {
+        let pool = state.core.db.pool();
         // Pin the authoritative target agent_id from `ssh_audit` so a report
         // from a different agent claiming the same `grant_id` cannot pollute
         // this session's activity timeline. Fail closed (404) if no audit row
         // exists in this tenant rather than dropping the agent filter.
-        let audit_agent = network
-            .ssh_audit
-            .base
-            .collection()
-            .find_one(doc! { "tenant_id": tid, "grant_id": &grant_id })
-            .await
-            .map_err(db_err)?
-            .map(|r| r.agent_id)
-            .ok_or_else(|| ApiError::NotFound("SSH grant not found in tenant".into()))?;
-        let filter = doc! { "tenant_id": tid, "grant_id": &grant_id, "agent_id": audit_agent };
-        let opts = mongodb::options::FindOptions::builder()
-            .sort(doc! { "at": 1 })
-            .limit(200)
-            .build();
-        let mut cursor = network
-            .ssh_activity
-            .base
-            .collection()
-            .find(filter)
-            .with_options(opts)
-            .await
-            .map_err(db_err)?;
-        let mut out = Vec::new();
-        while let Some(ev) = cursor.try_next().await.map_err(db_err)? {
+        let audit_agent: ObjectId = sqlx::query_scalar(
+            "SELECT agent_id FROM ssh_audit \
+             WHERE tenant_id = $1 AND payload->>'grant_id' = $2 \
+             LIMIT 1",
+        )
+        .bind(tid)
+        .bind(&grant_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ApiError::NotFound("SSH grant not found in tenant".into()))?;
+
+        let raw_rows = sqlx::query(
+            "SELECT id, tenant_id, agent_id, grant_id, at, payload \
+             FROM ssh_activity \
+             WHERE tenant_id = $1 AND grant_id = $2 AND agent_id = $3 \
+             ORDER BY at ASC \
+             LIMIT 200",
+        )
+        .bind(tid)
+        .bind(&grant_id)
+        .bind(audit_agent)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let id: ObjectId = row.try_get("id").map_err(db_err)?;
+            let at: DateTime<Utc> = row.try_get("at").map_err(db_err)?;
+            let payload: serde_json::Value = row.try_get("payload").map_err(db_err)?;
+            let kind = payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let detail = payload
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let exit_code = payload
+                .get("exit_code")
+                .and_then(|v| v.as_i64())
+                .and_then(|n| i32::try_from(n).ok());
+            let allowed = payload
+                .get("allowed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let caller = payload
+                .get("caller")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             out.push(SshGrantActivityItem {
-                id: ev.id.map(|i| i.to_hex()).unwrap_or_default(),
-                kind: serde_json::to_value(ev.kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_else(|| format!("{:?}", ev.kind)),
-                detail: ev.detail,
-                exit_code: ev.exit_code,
-                allowed: ev.allowed,
-                caller: ev.caller,
-                at: iso_string(ev.at),
+                id: id.to_hex(),
+                kind,
+                detail,
+                exit_code,
+                allowed,
+                caller,
+                at: iso_string(at),
             });
         }
         out

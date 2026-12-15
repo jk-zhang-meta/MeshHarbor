@@ -15,28 +15,46 @@
 //! content here, and never will be.
 //!
 //! Writes are best-effort and must never gate a request; the caller logs a
-//! failed insert loudly and proceeds. Rows TTL out after 90 days
-//! (`crates/db/src/indexes.rs`), matching `ssh_audit` / `exec_audit`.
+//! failed insert loudly and proceeds. Retention (90 days) is enforced by
+//! `crates/db/src/retention.rs`.
 
-use bson::{doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_db::{Database, sqlx};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::ExternalRcAuditEvent;
-use mongodb::Database;
+use sqlx::{Row, postgres::PgRow};
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err};
 
 pub struct ExternalRcAuditDao {
-    pub base: BaseDao<ExternalRcAuditEvent>,
+    db: Database,
 }
 
 impl ExternalRcAuditDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            base: BaseDao::new(db, ExternalRcAuditEvent::COLLECTION),
-        }
+        Self { db: db.clone() }
     }
 
-    pub async fn record(&self, event: ExternalRcAuditEvent) -> DaoResult<ObjectId> {
-        self.base.insert_one(&event).await
+    pub async fn record(&self, mut event: ExternalRcAuditEvent) -> DaoResult<ObjectId> {
+        let id = event.id.unwrap_or_else(ObjectId::new);
+        event.id = Some(id);
+        let payload = PgDaoHelpers::to_jsonb(&event)?;
+
+        sqlx::query(
+            "INSERT INTO external_rc_audit (id, tenant_id, agent_id, user_id, at, payload) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(event.tenant_id)
+        .bind(event.agent_id)
+        .bind(event.user_id)
+        .bind(event.at)
+        .bind(payload)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(id)
     }
 
     /// Org-wide "who has been opening my fleet to outsiders?", newest first.
@@ -45,13 +63,28 @@ impl ExternalRcAuditDao {
         tenant_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<ExternalRcAuditEvent>> {
-        self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id },
-                Some(doc! { "at": -1 }),
-                params,
-            )
-            .await
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM external_rc_audit WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_one(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, agent_id, user_id, at, payload \
+             FROM external_rc_audit \
+             WHERE tenant_id = $1 \
+             ORDER BY at DESC, id DESC \
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id)
+        .bind(params.limit())
+        .bind(params.offset())
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        build_page(rows, total, params)
     }
 
     /// Per-device history, newest first — "when was this machine opened up,
@@ -62,12 +95,69 @@ impl ExternalRcAuditDao {
         agent_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<ExternalRcAuditEvent>> {
-        self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id, "agent_id": agent_id },
-                Some(doc! { "at": -1 }),
-                params,
-            )
-            .await
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_rc_audit WHERE tenant_id = $1 AND agent_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, agent_id, user_id, at, payload \
+             FROM external_rc_audit \
+             WHERE tenant_id = $1 AND agent_id = $2 \
+             ORDER BY at DESC, id DESC \
+             LIMIT $3 OFFSET $4",
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(params.limit())
+        .bind(params.offset())
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        build_page(rows, total, params)
     }
+}
+
+fn build_page(
+    rows: Vec<PgRow>,
+    total: i64,
+    params: &PaginationParams,
+) -> DaoResult<PaginatedResult<ExternalRcAuditEvent>> {
+    let items = rows
+        .iter()
+        .map(row_to_event)
+        .collect::<DaoResult<Vec<_>>>()?;
+    let total_u64 = u64::try_from(total).unwrap_or(0);
+    let per_page = params.clamped_per_page();
+    Ok(PaginatedResult {
+        items,
+        total: total_u64,
+        page: params.page.max(1),
+        per_page,
+        total_pages: PgDaoHelpers::total_pages(total_u64, per_page),
+    })
+}
+
+fn row_to_event(row: &PgRow) -> DaoResult<ExternalRcAuditEvent> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let tenant_id: ObjectId = row.try_get("tenant_id").map_err(map_pg_err)?;
+    let agent_id: ObjectId = row.try_get("agent_id").map_err(map_pg_err)?;
+    let user_id: Option<ObjectId> = row.try_get("user_id").map_err(map_pg_err)?;
+    let at: DateTime<Utc> = row.try_get("at").map_err(map_pg_err)?;
+    let payload: serde_json::Value = row.try_get("payload").map_err(map_pg_err)?;
+
+    let mut ev: ExternalRcAuditEvent = PgDaoHelpers::from_jsonb(payload)?;
+    ev.id = Some(id);
+    ev.tenant_id = tenant_id;
+    ev.agent_id = agent_id;
+    if let Some(uid) = user_id {
+        ev.user_id = uid;
+    }
+    ev.at = at;
+    Ok(ev)
 }

@@ -17,8 +17,9 @@
 //! * the device's switch is the device's: a desired-config push naming it is
 //!   refused 403 by its whole name, as `rc_media_canary` is.
 
-use bson::{Document, doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -68,18 +69,22 @@ async fn call(
     )
 }
 
-async fn scope_rows(app: &TestApp) -> Vec<Document> {
-    let mut cursor = app
-        .db
-        .collection::<Document>("rc_resume_scope")
-        .find(doc! {})
-        .await
-        .unwrap();
-    let mut rows = Vec::new();
-    while let Some(row) = cursor.next().await {
-        rows.push(row.unwrap());
-    }
-    rows
+#[derive(Debug)]
+struct ScopeRow {
+    kind: String,
+    note: Option<String>,
+    at: DateTime<Utc>,
+}
+
+async fn scope_rows(app: &TestApp) -> Vec<ScopeRow> {
+    let rows: Vec<(String, Option<String>, DateTime<Utc>)> =
+        sqlx::query_as("SELECT kind, note, at FROM rc_resume_scope")
+            .fetch_all(app.db.pool())
+            .await
+            .unwrap();
+    rows.into_iter()
+        .map(|(kind, note, at)| ScopeRow { kind, note, at })
+        .collect()
 }
 
 #[tokio::test]
@@ -160,11 +165,9 @@ async fn the_scope_is_replaced_whole_and_the_hubs_read_follows_it() {
     let org_row_at = scope_rows(&app)
         .await
         .into_iter()
-        .find(|r| r.get_str("kind") == Ok("org"))
+        .find(|r| r.kind == "org")
         .unwrap()
-        .get_datetime("at")
-        .unwrap()
-        .to_owned();
+        .at;
 
     // A refused save changes nothing.
     let (status, v) = call(
@@ -194,18 +197,11 @@ async fn the_scope_is_replaced_whole_and_the_hubs_read_follows_it() {
     assert!(!scope.covers(org_b, dev_b2).await.unwrap(), "taken out");
     let rows = scope_rows(&app).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
-    let org_row = rows
-        .iter()
-        .find(|r| r.get_str("kind") == Ok("org"))
-        .unwrap();
-    assert_eq!(
-        org_row.get_datetime("at").unwrap(),
-        &org_row_at,
-        "a kept entry keeps its time"
-    );
+    let org_row = rows.iter().find(|r| r.kind == "org").unwrap();
+    assert_eq!(org_row.at, org_row_at, "a kept entry keeps its time");
     assert!(
-        matches!(org_row.get("note"), None | Some(bson::Bson::Null)),
-        "the new save's note (none) replaced the old one: {org_row}"
+        org_row.note.is_none(),
+        "the new save's note (none) replaced the old one: {org_row:?}"
     );
 
     // `all` covers every device; one entry at most.
@@ -249,7 +245,7 @@ async fn the_scope_is_replaced_whole_and_the_hubs_read_follows_it() {
 #[tokio::test]
 async fn an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads() {
     use meshharbor_remote_control::audit::AuditSink;
-    use meshharbor_remote_control::models::{AuditKind, RemoteAuditEvent};
+    use meshharbor_remote_control::models::AuditKind;
     use meshharbor_remote_control::permissions::Permissions;
 
     let app = TestApp::spawn().await;
@@ -283,23 +279,25 @@ async fn an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads()
         tid,
         AuditKind::SessionDetached {
             attach_seq: 0,
-            resume_by: bson::DateTime::now(),
+            resume_by: now_ms_truncated(),
         },
     );
     sink.record(sid, aid, tid, AuditKind::SessionResumed { attach_seq: 1 });
     drop(sink);
     flusher.await.expect("audit flusher");
-    app.db
-        .collection::<Document>(RemoteAuditEvent::COLLECTION)
-        .insert_one(doc! {
-            "session_id": sid,
-            "agent_id": aid,
-            "tenant_id": tid,
-            "at": bson::DateTime::now(),
-            "event": { "kind": "session_paused_in_a_later_build", "why": "x" },
-        })
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_audit (id, session_id, agent_id, tenant_id, at, event) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(ObjectId::new())
+    .bind(sid)
+    .bind(aid)
+    .bind(tid)
+    .bind(now_ms_truncated())
+    .bind(json!({ "kind": "session_paused_in_a_later_build", "why": "x" }))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let resp = app
         .auth_get(
@@ -330,16 +328,12 @@ async fn an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads()
     // A detach lands only on a live row at the fencing number it names, and a
     // resume is written by the claim itself, never by the sink (P1b-1): this
     // row never went live, so it reads with none of the resume fields.
-    let row = app
-        .db
-        .collection::<Document>("remote_sessions")
-        .find_one(doc! { "_id": sid })
-        .await
-        .unwrap()
-        .expect("the row the sink projected");
-    for key in ["attach_seq", "detached_at", "resume_by", "end_source"] {
-        assert!(!row.contains_key(key), "{key} on the row: {row}");
-    }
+    let row = crate::rc_resume_claim_tests::row(&app, sid).await;
+    assert!(row.exists, "the row the sink projected");
+    assert_eq!(row.attach_seq, 0, "attach_seq on the row: {row}");
+    assert!(row.detached_at.is_none(), "detached_at on the row: {row}");
+    assert!(row.resume_by.is_none(), "resume_by on the row: {row}");
+    assert!(row.end_source.is_none(), "end_source on the row: {row}");
     let resp = app
         .auth_get(
             &format!("/api/tenant/{}/session/{sid}", seeded.tenant_id),
@@ -478,24 +472,19 @@ async fn at_window_zero_the_new_wire_changes_nothing() {
         .await
         .unwrap();
     let oid = ObjectId::parse_str(&sid).unwrap();
-    let mut row = Document::new();
+    let mut row = crate::rc_resume_claim_tests::row(&app, oid).await;
     for _ in 0..50 {
-        row = app
-            .db
-            .collection::<Document>("remote_sessions")
-            .find_one(doc! { "_id": oid })
-            .await
-            .unwrap()
-            .unwrap_or_default();
-        if row.contains_key("stats_at") {
+        row = crate::rc_resume_claim_tests::row(&app, oid).await;
+        if row.stats_at.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(row.get_datetime("stats_at").is_ok(), "no stats_at: {row}");
-    for key in ["attach_seq", "detached_at", "resume_by", "end_source"] {
-        assert!(!row.contains_key(key), "{key} on the row: {row}");
-    }
+    assert!(row.stats_at.is_some(), "no stats_at: {row}");
+    assert_eq!(row.attach_seq, 0, "attach_seq on the row: {row}");
+    assert!(row.detached_at.is_none(), "detached_at on the row: {row}");
+    assert!(row.resume_by.is_none(), "resume_by on the row: {row}");
+    assert!(row.end_source.is_none(), "end_source on the row: {row}");
 }
 
 /// `rc_sessions_survive_reattach` is the device's switch, so a desired-config
@@ -531,25 +520,27 @@ async fn a_push_naming_the_resume_switch_is_refused_by_its_whole_name() {
         );
     }
 
-    let refused = app
-        .db
-        .collection::<Document>("config_audit")
-        .count_documents(doc! { "agent_id": aid, "denied": "device_owned_switch" })
-        .await
-        .unwrap();
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM config_audit WHERE agent_id = $1 AND denied = 'device_owned_switch'",
+    )
+    .bind(aid)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(refused, 3, "every refusal is on the record, under one code");
-    let row = app
-        .db
-        .collection::<Document>("agents")
-        .find_one(doc! { "_id": aid })
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        row.get_document("desired_config")
-            .map_or(true, |d| d.get_i64("revision").unwrap_or(0) == 0
-                && d.get_i32("revision").unwrap_or(0) == 0),
-        "a refused push stores nothing: {row:?}"
+    let desired_config: Value =
+        sqlx::query_scalar("SELECT desired_config FROM agents WHERE id = $1")
+            .bind(aid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        desired_config
+            .get("revision")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        0,
+        "a refused push stores nothing: {desired_config:?}"
     );
 
     // Equality, never a prefix: the same push without the switch is the push

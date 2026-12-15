@@ -19,13 +19,15 @@
 //! see `agents/meshharbord/src/logs_upload.rs` for the agent-side
 //! `tracing` layer that produces these batches.
 
-use bson::{DateTime, Document, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
-/// One batch as POSTed by an uploader. Maps 1:1 to a MongoDB document.
+/// One batch as POSTed by an uploader.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentLogBatch {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     /// Tenant scope. Always set; matches the agent JWT `tenant_id`
     /// claim for agent-source batches, the user's active tenant for
@@ -60,7 +62,7 @@ pub struct AgentLogBatch {
     pub line_count: u32,
     /// TTL anchor (7-day expiry per the index in
     /// [`crate::indexes::ensure_indexes`]).
-    pub created_at: DateTime,
+    pub created_at: DateTime<Utc>,
     pub lines: Vec<LogLine>,
 }
 
@@ -69,18 +71,19 @@ pub struct AgentLogBatch {
 /// + a string message + arbitrary structured fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogLine {
-    pub ts: DateTime,
+    #[serde(with = "meshharbor_id::serde_lenient_datetime")]
+    pub ts: DateTime<Utc>,
     pub level: LogLevel,
     /// `tracing` target on the agent side (e.g. `meshharbord::peer`)
     /// or the JS module / `console` site on the browser side.
     pub target: String,
     pub msg: String,
-    /// Structured fields from the tracing macro. Unschematized BSON so
+    /// Structured fields from the tracing macro. Unschematized JSON object so
     /// future tracing keys are forward-compatible — adding a new field
     /// doesn't require a migration. Common keys for the agent worker:
     /// `session_id`, `norm_x`, `norm_y`, `px`, `py`, `mon` etc.
-    #[serde(default, skip_serializing_if = "Document::is_empty")]
-    pub fields: Document,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -180,12 +183,15 @@ mod tests {
 
     #[test]
     fn log_line_roundtrips() {
+        let mut fields = Map::new();
+        fields.insert("norm_x".to_string(), serde_json::json!(0.615));
+        fields.insert("px".to_string(), serde_json::json!(1181));
         let line = LogLine {
-            ts: DateTime::now(),
+            ts: meshharbor_id::now_ms_truncated(),
             level: LogLevel::Info,
             target: "meshharbord::peer".to_string(),
             msg: "input dispatch".to_string(),
-            fields: bson::doc! { "norm_x": 0.615, "px": 1181 },
+            fields,
         };
         let json = serde_json::to_string(&line).expect("serialize");
         let back: LogLine = serde_json::from_str(&json).expect("deserialize");
@@ -208,7 +214,7 @@ mod tests {
             host_id_hash: None,
             agent_version: None,
             line_count: 0,
-            created_at: DateTime::now(),
+            created_at: meshharbor_id::now_ms_truncated(),
             lines: vec![],
         };
         let _ = serde_json::to_string(&batch).expect("serialize");

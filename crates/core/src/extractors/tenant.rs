@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 
 use crate::error::ApiError;
 

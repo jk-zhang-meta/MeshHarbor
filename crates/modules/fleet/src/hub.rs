@@ -12,7 +12,7 @@
 //! lock on every signaling message. The session inner state is wrapped in
 //! `parking_lot::Mutex` because it's read+modified together (state machine).
 
-use bson::oid::ObjectId;
+use meshharbor_id::{DbDateTime, ObjectId, now_ms_truncated};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -47,7 +47,7 @@ use meshharbor_remote_control::turn_creds::{
     pick_region_with_quality,
 };
 
-const SERVER_TX_CAPACITY: usize = 64;
+const SERVER_TX_CAPACITY: usize = 256;
 
 // The consent windows (`DEFAULT_CONSENT_TIMEOUT`, `ASYNC_CONSENT_TIMEOUT`,
 // `HOST_PROMPT_TIMEOUT`) live in `meshharbor_remote_control::consent` — FR-27 moved
@@ -778,6 +778,10 @@ pub struct HubInner {
     /// FR-138 — active control-WS `conn_id` for each online agent (tracked even when
     /// the WS connects from a non-public/loopback address).
     agent_live_conn_ids: DashMap<ObjectId, String>,
+    /// Monotonic generation bumped on every local or cross-pod server-side
+    /// rename so live agent sockets immediately invalidate their heartbeat
+    /// name-reconciliation memo (`P1-16`).
+    name_sync_generations: DashMap<ObjectId, u64>,
     /// FR-138 — per-agent in-memory zone hysteresis state scoped to `conn_id`.
     agent_zone_hysteresis:
         DashMap<ObjectId, meshharbor_remote_control::models::ConnectionZoneHysteresis>,
@@ -1030,6 +1034,7 @@ impl Hub {
                 agent_zones: DashMap::new(),
                 agent_live_ips: DashMap::new(),
                 agent_live_conn_ids: DashMap::new(),
+                name_sync_generations: DashMap::new(),
                 agent_zone_hysteresis: DashMap::new(),
                 agent_zone_ice_policies: DashMap::new(),
                 ice_zones: std::sync::OnceLock::new(),
@@ -1953,7 +1958,7 @@ impl Hub {
         };
         // FR-130 — a row created before this instant belongs to an earlier
         // connection: the registration read's line.
-        let registered_at = bson::DateTime::now();
+        let registered_at = now_ms_truncated();
         if let Some(prev) = self.inner.agents.insert(agent_id, entry) {
             // rc.53: don't just `drop(prev)` — that leaves the old WS
             // read-loop polling `socket_rx.next()` for up to one 25 s
@@ -2275,19 +2280,54 @@ impl Hub {
         true
     }
 
+    /// Bump an agent's server-side rename generation so its active heartbeat
+    /// loop invalidates any settled name-reconciliation memo on the next tick.
+    pub fn bump_name_sync_generation(&self, agent_id: ObjectId) {
+        self.inner
+            .name_sync_generations
+            .entry(agent_id)
+            .and_modify(|g| *g = g.wrapping_add(1))
+            .or_insert(1);
+    }
+
+    /// Current rename generation for `agent_id` (`0` if never bumped).
+    pub fn name_sync_generation(&self, agent_id: ObjectId) -> u64 {
+        self.inner
+            .name_sync_generations
+            .get(&agent_id)
+            .map(|g| *g.value())
+            .unwrap_or(0)
+    }
+
     /// Phase A-1 graceful shutdown: fire every registered agent's
     /// displacement-cancel notify so each read loop exits within
     /// milliseconds and runs its OWN teardown (unregister, gated
     /// mark-offline, presence release) — the per-socket teardown is the
     /// single source of cleanup truth, so shutdown reuses it instead of
-    /// duplicating it. Returns the notified agent ids for the caller's
-    /// belt-and-braces bulk cleanup.
+    /// duplicating it. Returns `(agent_id, conn_id)` pairs so the caller's
+    /// belt-and-braces bulk offline update only touches rows still owned by
+    /// this pod's connections (`P1-13`).
+    pub fn cancel_all_agents_with_conns(&self) -> Vec<(ObjectId, Option<String>)> {
+        let entries: Vec<(ObjectId, Option<String>)> = self
+            .inner
+            .agents
+            .iter()
+            .map(|a| {
+                let id = *a.key();
+                let conn_id = self.agent_live_conn_id(id);
+                a.value().cancel.notify_one();
+                (id, conn_id)
+            })
+            .collect();
+        entries
+    }
+
+    /// Phase A-1 graceful shutdown convenience wrapper returning notified agent IDs.
     pub fn cancel_all_agents(&self) -> Vec<ObjectId> {
-        let ids: Vec<ObjectId> = self.inner.agents.iter().map(|a| *a.key()).collect();
-        for entry in self.inner.agents.iter() {
-            entry.value().cancel.notify_waiters();
-        }
-        ids
+        self.cancel_all_agents_with_conns()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Called by the WS handler when a controller browser tab connects.
@@ -5698,7 +5738,7 @@ impl Hub {
                 .remove_if(&key, |_, s| s.tenant_id == tenant_id && s.agent_id == agent_id);
             return;
         }
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         if let Some(mut entry) = self.inner.live_ssh.get_mut(&key) {
             if entry.tenant_id == tenant_id && entry.agent_id == agent_id {
                 if matches!(kind, SshActivityKind::SessionOpen) && entry.phase != "active" {
@@ -5771,7 +5811,7 @@ impl Hub {
     }
 
     fn prune_stale_live_ssh(&self) {
-        let now_ms = bson::DateTime::now().timestamp_millis().max(0) as u64;
+        let now_ms = now_ms_truncated().timestamp_millis().max(0) as u64;
         self.inner.live_ssh.retain(|_, s| {
             let started_ms = s.started_at.timestamp_millis().max(0) as u64;
             if s.phase == "granted" {
@@ -5930,8 +5970,8 @@ pub struct LiveRcSessionInfo {
     pub controller_user_id: ObjectId,
     pub controller_name: String,
     pub phase: SessionPhase,
-    pub created_at: bson::DateTime,
-    pub started_at: Option<bson::DateTime>,
+    pub created_at: DbDateTime,
+    pub started_at: Option<DbDateTime>,
     pub stats: meshharbor_remote_control::models::SessionStats,
     pub external: bool,
     pub share_grant_id: Option<ObjectId>,
@@ -5960,8 +6000,8 @@ pub struct LiveSshSessionInfo {
     pub ran_as: Option<String>,
     pub resume_allowed: bool,
     pub phase: &'static str,
-    pub started_at: bson::DateTime,
-    pub last_activity_at: bson::DateTime,
+    pub started_at: DbDateTime,
+    pub last_activity_at: DbDateTime,
     pub expires_at_ms: Option<u64>,
     pub session_secs: Option<u64>,
     pub activity_count: u64,
@@ -6571,18 +6611,11 @@ mod tests {
     use super::*;
     use meshharbor_remote_control::audit::AuditSink;
     use meshharbor_remote_control::signaling::{FileChildDirection, FileChildOfferProof};
-    use mongodb::Client;
     use std::time::Duration;
 
     async fn test_hub() -> Hub {
-        // Use an in-memory-ish setup: Mongo isn't actually contacted unless we
-        // record audit; the channel buffers it and we never let the task tick.
-        // For a real CI test that exercises Mongo, see the integration tests.
-        let client = Client::with_uri_str("mongodb://localhost:27017")
-            .await
-            .expect("mongo for tests");
-        let db = client.database("rc_test");
-        let (audit, _h) = AuditSink::spawn(db);
+        let (audit, rx) = AuditSink::channel_for_tests();
+        std::mem::forget(rx);
         Hub::new(audit, None)
     }
 
@@ -12346,7 +12379,7 @@ mod ice_zone_gate_tests {
         let (_tx, _cancel, mut rx) =
             hub.register_agent(agent, tenant, owner, OsKind::Linux, 1, false, false);
 
-        let now = bson::DateTime::now();
+        let now = now_ms_truncated();
         let exp = (now.timestamp_millis().max(0) as u64) + 60_000;
         hub.note_ssh_grant_issued(LiveSshSessionInfo {
             key: "grant-abc".into(),

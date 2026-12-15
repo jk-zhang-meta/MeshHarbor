@@ -20,8 +20,8 @@
 
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
-use bson::{Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::ObjectId;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -161,13 +161,14 @@ async fn await_carrier(app: &TestApp, session_id: &str, want: Option<&str>) -> O
     let sid = ObjectId::parse_str(session_id).unwrap();
     let mut last = None;
     for _ in 0..50 {
-        let row = app
-            .db
-            .collection::<Document>("remote_sessions")
-            .find_one(doc! { "_id": sid })
-            .await
-            .unwrap();
-        last = row.and_then(|d| d.get_str("carrier").ok().map(str::to_string));
+        last = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT carrier FROM remote_sessions WHERE id = $1",
+        )
+        .bind(sid)
+        .fetch_optional(app.db.pool())
+        .await
+        .unwrap()
+        .flatten();
         if last.as_deref() == want {
             return last;
         }
@@ -232,17 +233,16 @@ async fn a_session_whose_agent_recorded_no_carrier_has_none() {
     report(&mut agent, &sid, None).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let sid_oid = ObjectId::parse_str(&sid).unwrap();
-    let row = app
-        .db
-        .collection::<Document>("remote_sessions")
-        .find_one(doc! { "_id": sid_oid })
-        .await
-        .unwrap()
-        .expect("the session row");
-    assert!(row.get("carrier").is_none(), "no carrier recorded: {row:?}");
+    let (carrier, stats): (Option<String>, Value) =
+        sqlx::query_as("SELECT carrier, stats FROM remote_sessions WHERE id = $1")
+            .bind(sid_oid)
+            .fetch_optional(app.db.pool())
+            .await
+            .unwrap()
+            .expect("the session row");
+    assert!(carrier.is_none(), "no carrier recorded: {carrier:?}");
     // But the rest of the sample landed — the merge ran.
-    let stats = row.get_document("stats").unwrap();
-    assert_eq!(stats.get_i64("bytes_recv").unwrap(), 2);
+    assert_eq!(stats["bytes_recv"].as_i64(), Some(2));
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -370,12 +370,12 @@ fn is_overlay_range(ip: IpAddr) -> bool {
 
 /// The stored `carrier`, or `None` if absent/null.
 async fn stored_carrier(app: &TestApp, sid: &ObjectId) -> Option<String> {
-    app.db
-        .collection::<Document>("remote_sessions")
-        .find_one(doc! { "_id": sid })
+    sqlx::query_scalar::<_, Option<String>>("SELECT carrier FROM remote_sessions WHERE id = $1")
+        .bind(*sid)
+        .fetch_optional(app.db.pool())
         .await
         .unwrap()
-        .and_then(|d| d.get_str("carrier").ok().map(str::to_string))
+        .flatten()
 }
 
 #[tokio::test]

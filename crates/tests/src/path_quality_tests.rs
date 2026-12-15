@@ -17,7 +17,7 @@ use crate::agent_presence_tests::enroll;
 use crate::fixtures::test_app::TestApp;
 use crate::peer_relay_mint_tests::{Ws, connect_from, node_id, recv_t};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use meshharbor_mod_network::path_quality::Mode;
 use serde_json::{Value, json};

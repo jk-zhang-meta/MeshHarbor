@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_db::models::vpn::{
     DEFAULT_TEMPLATE_PRESET, MAX_TEMPLATE_YAML_BYTES, NONE_TEMPLATE_PRESET, VpnTemplateDoc,
     validate_template_id,

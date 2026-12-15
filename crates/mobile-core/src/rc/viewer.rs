@@ -17,8 +17,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::permissions::Permissions;
 use meshharbor_remote_control::signaling::IceServer;
 use parking_lot::Mutex as SyncMutex;

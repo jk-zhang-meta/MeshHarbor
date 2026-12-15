@@ -50,7 +50,7 @@ async fn resolve(
             "This request has already been handled".to_string(),
         ));
     }
-    if req.expires_at < bson::DateTime::now() {
+    if req.expires_at < meshharbor_id::now_ms_truncated() {
         return Err(ApiError::BadRequest("This request has expired".to_string()));
     }
 

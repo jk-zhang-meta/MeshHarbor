@@ -178,16 +178,14 @@ async fn test_accept_invite_with_custom_role() {
     let seeded = app.seed_tenant("inv5").await;
 
     // Get admin role ID
-    use bson::doc;
-    let tid = bson::oid::ObjectId::parse_str(&seeded.tenant_id).unwrap();
-    let admin_role: bson::Document = app
-        .db
-        .collection::<bson::Document>("roles")
-        .find_one(doc! { "tenant_id": tid, "name": "admin" })
-        .await
-        .unwrap()
-        .unwrap();
-    let admin_role_id = admin_role.get_object_id("_id").unwrap().to_hex();
+    let tid = meshharbor_id::ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let admin_role_id: meshharbor_id::ObjectId =
+        sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND name = 'admin'")
+            .bind(tid)
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
+    let admin_role_id = admin_role_id.to_hex();
 
     // Create invite with admin role
     let resp = app

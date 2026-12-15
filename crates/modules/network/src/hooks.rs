@@ -10,10 +10,10 @@
 //! moves, the registration becomes the module's own.
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
 use meshharbor_core::hooks::{
     FleetLifecycle, ReleasedLease, RenamePropagation, TenantArchived, TenantLifecycle,
 };
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::NodeRef;
 
 use crate::NetworkState;
@@ -35,6 +35,8 @@ impl FleetLifecycle for NetworkHooks {
         machine_id: &str,
         reason: &str,
     ) -> anyhow::Result<Option<ReleasedLease>> {
+        self.state.core.control_cache.invalidate_agent(tenant_id, agent_id);
+        crate::overlay::invalidate_current_node(&self.state, tenant_id, machine_id);
         let released = crate::overlay::release_overlay_node_for(
             &self.state,
             tenant_id,
@@ -102,6 +104,8 @@ impl FleetLifecycle for NetworkHooks {
     }
 
     async fn agent_updated(&self, tenant_id: ObjectId, agent_id: ObjectId) -> anyhow::Result<()> {
+        self.state.core.control_cache.invalidate_agent(tenant_id, agent_id);
+        crate::overlay::invalidate_tenant_overlay_caches(&self.state, tenant_id);
         // A temporary device's invitations may be what changed: its mark
         // follows them BEFORE the fan, or an ended inviter would keep it.
         crate::overlay::sync_temporary_mark(&self.state, tenant_id, agent_id).await?;
@@ -114,10 +118,12 @@ impl FleetLifecycle for NetworkHooks {
             .await?
             .is_some()
         {
-            self.state
+            let rev = self
+                .state
                 .overlay_networks
                 .bump_auth_revision(tenant_id)
                 .await?;
+            self.state.overlay_caches.record_tenant_auth_rev(tenant_id, rev);
         }
         crate::overlay::publish_and_refan_tenant_authority(
             &self.state,
@@ -133,6 +139,8 @@ impl FleetLifecycle for NetworkHooks {
         tenant_id: ObjectId,
         agent_id: ObjectId,
     ) -> anyhow::Result<()> {
+        self.state.core.control_cache.invalidate_agent(tenant_id, agent_id);
+        crate::overlay::invalidate_tenant_overlay_caches(&self.state, tenant_id);
         crate::overlay::refresh_access_authority(&self.state, tenant_id, agent_id).await?;
         let _ = self.state.fleet.rc_hub.push_ssh_revoke_agent(
             tenant_id,
@@ -164,6 +172,15 @@ pub struct NetworkTenantHooks {
 #[async_trait]
 impl TenantLifecycle for NetworkTenantHooks {
     async fn member_removed(&self, tenant_id: ObjectId, user_id: ObjectId) -> anyhow::Result<()> {
+        self.state
+            .core
+            .control_cache
+            .invalidate_tenant_member(tenant_id, user_id);
+        self.state
+            .core
+            .control_cache
+            .invalidate_tenant_security(tenant_id);
+        crate::overlay::invalidate_tenant_overlay_caches(&self.state, tenant_id);
         crate::overlay::publish_and_refan_tenant_authority(
             &self.state,
             tenant_id,
@@ -199,6 +216,8 @@ impl TenantLifecycle for NetworkTenantHooks {
         reason: &str,
     ) -> anyhow::Result<TenantArchived> {
         let state = &self.state;
+        state.core.control_cache.invalidate_tenant_security(tenant_id);
+        crate::overlay::invalidate_tenant_overlay_caches(state, tenant_id);
         let network = state
             .overlay_networks
             .find_for_tenant(tenant_id)

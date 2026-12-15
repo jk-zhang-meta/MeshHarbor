@@ -20,8 +20,12 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::{DateTime, oid::ObjectId};
+#[cfg(test)]
+use chrono::{DateTime, Utc};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{ObjectId, now_ms_truncated};
+#[cfg(test)]
+use meshharbor_id::from_millis;
 use meshharbor_remote_control::{
     models::{KeyRotationRequest, RpcCap},
     signaling::ServerMsg,
@@ -165,7 +169,7 @@ pub async fn rotate_overlay_key(
             let request = KeyRotationRequest {
                 request_id: request_id.clone(),
                 requested_by: auth.user_id,
-                requested_at: DateTime::now(),
+                requested_at: now_ms_truncated(),
                 delivered_at: None,
                 // P1c — what the device holds NOW; a join under another key
                 // is the proof the rotation happened, report or no report.
@@ -303,7 +307,7 @@ pub async fn revoke_overlay_key(
         .await?;
     crate::overlay::enforce_node_key_revocation_or_expiry(&state, &revoked).await;
 
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let supports_rotation = agent.capabilities.has_rpc(RpcCap::KeyRotate);
     if let Some(existing_req) = &agent.key_rotation
         && !order_is_satisfied(existing_req, agent.overlay_identity.as_ref())
@@ -445,8 +449,12 @@ pub async fn set_overlay_key_ttl(
         .overlay_nodes
         .set_key_ttl(node_id, payload.key_ttl_secs)
         .await?;
-    crate::overlay::invalidate_current_node_by_id(node_id);
-    let now = DateTime::now();
+    crate::overlay::invalidate_current_node_by_id(&state, node_id);
+    state
+        .core
+        .control_cache
+        .invalidate_overlay_key(updated.tenant_id, node_id, Some(updated.network_id));
+    let now = now_ms_truncated();
     if !updated.is_key_authorized_at(now) {
         if let Ok(revoked) = state
             .overlay_nodes
@@ -481,14 +489,14 @@ pub use meshharbor_remote_control::models::{
 mod tests {
     use super::*;
 
-    fn req(delivered_secs_ago: Option<i64>, now: DateTime) -> KeyRotationRequest {
+    fn req(delivered_secs_ago: Option<i64>, now: DateTime<Utc>) -> KeyRotationRequest {
         KeyRotationRequest {
             request_id: "r1".into(),
             requested_by: ObjectId::new(),
             requested_at: now,
             public_key_before: None,
             delivered_at: delivered_secs_ago
-                .map(|s| DateTime::from_millis(now.timestamp_millis() - s * 1000)),
+                .map(|s| from_millis(now.timestamp_millis() - s * 1000)),
         }
     }
 
@@ -500,11 +508,11 @@ mod tests {
             new_public_key: None,
             key_epoch: 1,
             detail: None,
-            reported_at: DateTime::now(),
+            reported_at: now_ms_truncated(),
         }
     }
 
-    fn ident(key: &str, at: DateTime) -> meshharbor_remote_control::models::OverlayIdentity {
+    fn ident(key: &str, at: DateTime<Utc>) -> meshharbor_remote_control::models::OverlayIdentity {
         meshharbor_remote_control::models::OverlayIdentity {
             public_key: key.into(),
             key_epoch: 1,
@@ -515,9 +523,9 @@ mod tests {
     /// The third cycle: one click must never become three rotations.
     #[test]
     fn an_order_the_device_already_executed_is_satisfied_by_its_join_alone() {
-        let now = DateTime::now();
-        let later = DateTime::from_millis(now.timestamp_millis() + 5_000);
-        let earlier = DateTime::from_millis(now.timestamp_millis() - 5_000);
+        let now = now_ms_truncated();
+        let later = from_millis(now.timestamp_millis() + 5_000);
+        let earlier = from_millis(now.timestamp_millis() - 5_000);
         let mut r = req(Some(3600), now); // long past the P1b window, no report
         r.public_key_before = Some("OLD==".into());
         assert!(order_is_satisfied(&r, Some(&ident("NEW==", later))));
@@ -536,7 +544,7 @@ mod tests {
     /// The duplicate-delivery race from the first field run.
     #[test]
     fn a_freshly_delivered_order_is_not_pushed_again_on_reconnect() {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         assert!(!should_redeliver(&req(Some(1), now), None, now));
         assert!(!should_redeliver(
             &req(Some(REDELIVER_AFTER_SECS - 1), now),
@@ -547,7 +555,7 @@ mod tests {
 
     #[test]
     fn an_undelivered_or_stale_unanswered_order_is_pushed() {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         assert!(should_redeliver(&req(None, now), None, now));
         assert!(should_redeliver(
             &req(Some(REDELIVER_AFTER_SECS), now),
@@ -559,7 +567,7 @@ mod tests {
 
     #[test]
     fn an_answered_order_is_never_pushed_and_an_old_answer_does_not_count() {
-        let now = DateTime::now();
+        let now = now_ms_truncated();
         assert!(!should_redeliver(&req(None, now), Some(&report("r1")), now));
         // A report about an EARLIER order says nothing about this one.
         assert!(should_redeliver(&req(None, now), Some(&report("r0")), now));

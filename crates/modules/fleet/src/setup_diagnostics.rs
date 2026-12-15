@@ -31,7 +31,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use bson::DateTime;
+use meshharbor_id::now_ms_truncated;
 use meshharbor_services::dao::setup_diagnostics::Recorded;
 use serde::Serialize;
 use tracing::{debug, warn};
@@ -68,7 +68,7 @@ pub async fn ingest(State(state): State<FleetState>, body: Bytes) -> Response {
     if let Err(code) = d.validate() {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, code);
     }
-    match state.setup_diagnostics.record(&d, DateTime::now()).await {
+    match state.setup_diagnostics.record(&d, now_ms_truncated()).await {
         Ok(Recorded::Stored) => {
             debug!(
                 step = %d.step, outcome = %d.outcome, os = %d.os, wizard_version = %d.wizard_version,

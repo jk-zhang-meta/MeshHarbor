@@ -8,7 +8,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_config::AccountApprovalSettings;
 use meshharbor_core::{
     ApiError,
@@ -249,7 +249,7 @@ async fn run_role_change_reconcile(
     tenant_id: ObjectId,
     device_id: ObjectId,
 ) -> bool {
-    crate::overlay::invalidate_tenant_acl_cache(tenant_id);
+    crate::overlay::invalidate_tenant_acl_cache(state, tenant_id);
     state.org_relay.invalidate_mode(tenant_id);
     state.org_relay.invalidate_eligibility();
     let mut ok = true;

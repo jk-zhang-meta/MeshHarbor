@@ -1,7 +1,7 @@
 # MeshHarbor — self-hosted, one command.
 #
 # This is NOT `docker-compose.yml`. That file brings up the *development*
-# dependencies (Mongo, Redis, MinIO, coturn) and expects you to run the API and
+# dependencies (PostgreSQL, Redis, MinIO, coturn) and expects you to run the API and
 # the Vite dev server yourself. This one runs the whole product: the built image
 # serves the SPA and the API behind nginx on one port, with its own datastores.
 #
@@ -18,19 +18,43 @@
 # the API container is required.
 
 services:
-  mongo:
-    image: mongo:7
+  postgres:
+    image: postgres:17-alpine
     restart: unless-stopped
-    command: ["mongod", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.5}"]
-    cpus: ${MONGO_CPUS:-1.00}
-    mem_limit: ${MONGO_MEM_LIMIT:-2g}
+    command:
+      - postgres
+      - -c
+      - max_connections=24
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - effective_cache_size=288MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_parallel_workers=0
+      - -c
+      - max_parallel_workers_per_gather=0
+      - -c
+      - jit=off
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - wal_compression=lz4
+    cpus: ${PG_CPUS:-1.00}
+    mem_limit: ${PG_MEM_LIMIT:-512m}
     environment:
-      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME in .env.selfhost}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env.selfhost}
+      POSTGRES_USER: ${POSTGRES_USER:-meshharbor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.selfhost}
+      POSTGRES_DB: ${MESHHARBOR_DB_NAME:-meshharbor}
     volumes:
-      - mongo_data:/data/db
+      - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-meshharbor} -d ${MESHHARBOR_DB_NAME:-meshharbor}"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -157,7 +181,7 @@ services:
     mem_limit: ${MESHHARBOR_MEM_LIMIT:-1g}
     mem_reservation: ${MESHHARBOR_MEM_RESERVATION:-512m}
     depends_on:
-      mongo: { condition: service_healthy }
+      postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       minio: { condition: service_healthy }
     ports:
@@ -172,7 +196,7 @@ services:
       MESHHARBOR__APP__FRONTEND_URL: ${MESHHARBOR_PUBLIC_URL:-http://localhost:8080}
       MESHHARBOR__OAUTH__BASE_URL: ${MESHHARBOR_PUBLIC_URL:-http://localhost:8080}
       # ── datastores ─────────────────────────────────────────────────────────
-      MESHHARBOR__DATABASE__URL: mongodb://${MONGO_ROOT_USERNAME}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
+      MESHHARBOR__DATABASE__URL: postgres://${POSTGRES_USER:-meshharbor}:${POSTGRES_PASSWORD}@postgres:5432/${MESHHARBOR_DB_NAME:-meshharbor}
       MESHHARBOR__DATABASE__NAME: ${MESHHARBOR_DB_NAME:-meshharbor}
       MESHHARBOR__REDIS__URL: redis://redis:6379
       MESHHARBOR__S3__ENABLED: "true"
@@ -210,7 +234,7 @@ services:
     networks: [meshharbor]
 
 volumes:
-  mongo_data:
+  pg_data:
   redis_data:
   minio_data:
 

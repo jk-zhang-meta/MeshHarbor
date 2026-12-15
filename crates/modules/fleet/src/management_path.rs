@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::client_ip::ConnectionOrigin;
 use meshharbor_core::user_analytics::canonical_public_ip;
 use meshharbor_remote_control::management_entry as me;
@@ -461,7 +461,7 @@ async fn check_token(
         return Err("not_from_entry");
     }
     let key = key.bytes().ok_or("key")?;
-    let now = bson::DateTime::now().timestamp_millis() / 1000;
+    let now = meshharbor_id::now_ms_truncated().timestamp_millis() / 1000;
     let att = me::verify(&key, token, now).map_err(me::Refusal::as_str)?;
     Ok((entry_id, att))
 }

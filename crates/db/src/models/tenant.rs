@@ -1,26 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{Bson, DateTime, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tenant {
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub name: String,
     pub slug: String,
     pub description: Option<String>,
     pub icon: Option<String>,
     pub owner_id: ObjectId,
-    /// Preserve raw BSON so corrupt counters cannot block administration or
-    /// change during a full-document round trip. Authorization must use
-    /// `security_revision`, never coerce this raw value. New tenants start at one.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_security_rev",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub security_rev: Option<Bson>,
+    /// Nullable BIGINT security revision (`None` on legacy rows; NO default `1`).
+    /// Authorization must use [`Self::security_revision`]. New tenants start at `Some(1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_rev: Option<i64>,
     pub plan: Plan,
     pub features: Vec<String>,
     pub settings: TenantSettings,
@@ -28,16 +24,9 @@ pub struct Tenant {
     pub integrations: Option<IntegrationSettings>,
     #[serde(default)]
     pub is_archived: bool,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
-    pub deleted_at: Option<DateTime>,
-}
-
-fn deserialize_security_rev<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Bson>, D::Error> {
-    // Missing fields take serde's default; explicit null must remain present.
-    Bson::deserialize(deserializer).map(Some)
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 /// FR-32 — how far plan-limit checks are allowed to go for a tenant.
@@ -369,7 +358,7 @@ pub enum NotificationLevel {
 pub struct BillingInfo {
     pub customer_id: Option<String>,
     pub subscription_id: Option<String>,
-    pub current_period_end: Option<DateTime>,
+    pub current_period_end: Option<DateTime<Utc>>,
     #[serde(default)]
     pub status: SubscriptionStatus,
     #[serde(default)]
@@ -484,18 +473,15 @@ pub struct IntegrationSettings {
 pub struct OAuthCredential {
     pub access_token: String,
     pub refresh_token: Option<String>,
-    pub expires_at: Option<DateTime>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl Tenant {
     pub const COLLECTION: &'static str = "tenants";
 
-    /// Only a positive, non-exhausted BSON Int64 can bind native authority.
+    /// Only a positive, non-exhausted `i64` can bind native authority.
     pub fn security_revision(&self) -> Option<i64> {
-        match self.security_rev.as_ref() {
-            Some(Bson::Int64(revision)) if (1..i64::MAX).contains(revision) => Some(*revision),
-            _ => None,
-        }
+        self.security_rev.filter(|&rev| (1..i64::MAX).contains(&rev))
     }
 
     /// FR-115 — the seats this org's limits are computed for: the
@@ -706,14 +692,15 @@ mod plan_tests {
     use super::*;
 
     fn tenant(plan: Plan, seats: Option<u32>) -> Tenant {
+        let now = meshharbor_id::now_ms_truncated();
         Tenant {
             id: None,
             name: "t".into(),
             slug: "t".into(),
             description: None,
             icon: None,
-            owner_id: bson::oid::ObjectId::new(),
-            security_rev: Some(1_i64.into()),
+            owner_id: ObjectId::new(),
+            security_rev: Some(1),
             plan,
             features: vec![],
             settings: TenantSettings::default(),
@@ -729,52 +716,40 @@ mod plan_tests {
             }),
             integrations: None,
             is_archived: false,
-            created_at: DateTime::now(),
-            updated_at: DateTime::now(),
+            created_at: now,
+            updated_at: now,
             deleted_at: None,
         }
     }
 
     #[test]
     fn legacy_security_revision_is_unknown_without_a_read_default() {
-        let mut document = bson::to_document(&tenant(Plan::Free, None)).unwrap();
-        assert_eq!(document.get_i64("security_rev").unwrap(), 1);
-        document.remove("security_rev");
-        let legacy: Tenant = bson::from_document(document).unwrap();
+        let mut val = serde_json::to_value(&tenant(Plan::Free, None)).unwrap();
+        assert_eq!(val["security_rev"], 1);
+        val.as_object_mut().unwrap().remove("security_rev");
+        let legacy: Tenant = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.security_rev, None);
+        assert_eq!(legacy.security_revision(), None);
         assert!(
-            !bson::to_document(&legacy)
+            !serde_json::to_value(&legacy)
+                .unwrap()
+                .as_object()
                 .unwrap()
                 .contains_key("security_rev")
         );
     }
 
     #[test]
-    fn invalid_security_revisions_round_trip_losslessly_without_authority() {
-        for raw in [
-            Bson::Null,
-            Bson::Boolean(true),
-            Bson::String("invalid".into()),
-            Bson::Double(1.0),
-            Bson::Double(1.5),
-            Bson::Int32(1),
-            Bson::Int64(0),
-            Bson::Int64(-1),
-            Bson::Int64(i64::MAX),
-            Bson::Array(vec![Bson::Int64(1)]),
-            Bson::Document(bson::doc! {"value": 1_i64}),
-        ] {
-            let mut document = bson::to_document(&tenant(Plan::Free, None)).unwrap();
-            document.insert("security_rev", raw.clone());
-            let parsed: Tenant = bson::from_document(document.clone()).unwrap();
-            assert_eq!(parsed.security_rev.as_ref(), Some(&raw));
-            assert_eq!(parsed.security_revision(), None);
-            assert_eq!(bson::to_document(&parsed).unwrap(), document);
+    fn invalid_security_revisions_never_grant_authority() {
+        for invalid in [None, Some(0), Some(-1), Some(i64::MAX)] {
+            let mut t = tenant(Plan::Free, None);
+            t.security_rev = invalid;
+            assert_eq!(t.security_revision(), None);
         }
         for valid in [1_i64, i64::MAX - 1] {
-            let mut tenant = tenant(Plan::Free, None);
-            tenant.security_rev = Some(Bson::Int64(valid));
-            assert_eq!(tenant.security_revision(), Some(valid));
+            let mut t = tenant(Plan::Free, None);
+            t.security_rev = Some(valid);
+            assert_eq!(t.security_revision(), Some(valid));
         }
     }
 
@@ -952,21 +927,18 @@ mod rc_session_tests {
         assert_eq!(s.rc_session.audio, RcFeaturePolicy::Off);
     }
 
-    /// The driver's own path, BSON both ways: what `$set` writes is what the
-    /// typed cursor reads, and a hand-edited Int32 still loads.
     #[test]
-    fn the_policy_round_trips_through_bson() {
+    fn the_policy_round_trips_through_jsonb_values() {
         let p = RcSessionPolicy {
             clipboard: RcFeaturePolicy::Off,
             files: RcFeaturePolicy::Ask,
             audio: RcFeaturePolicy::On,
         };
-        let raw = bson::to_raw_document_buf(&p).unwrap();
-        let back: RcSessionPolicy = bson::from_slice(raw.as_bytes()).unwrap();
+        let raw = serde_json::to_vec(&p).unwrap();
+        let back: RcSessionPolicy = serde_json::from_slice(&raw).unwrap();
         assert_eq!(back, p);
-        let edited = bson::doc! { "clipboard": 1_i32, "files": "ask" };
-        let raw = bson::to_raw_document_buf(&edited).unwrap();
-        let back: RcSessionPolicy = bson::from_slice(raw.as_bytes()).unwrap();
+        let edited = serde_json::json!({ "clipboard": 1, "files": "ask" });
+        let back: RcSessionPolicy = serde_json::from_value(edited).unwrap();
         assert_eq!(back.clipboard, RcFeaturePolicy::Off);
         assert_eq!(back.files, RcFeaturePolicy::Ask);
         assert_eq!(back.audio, RcFeaturePolicy::On);

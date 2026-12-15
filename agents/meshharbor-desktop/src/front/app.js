@@ -1009,10 +1009,14 @@ window.MeshHarbor = (function () {
   async function pollStatus() {
     const epochBefore = state.authEpoch;
     const authSeqBefore = authFreshSeq;
+    // P1-11: allocate sequence BEFORE dispatch so an older slow poll can never
+    // regress newer status written by a faster push-triggered poll or auth snapshot.
+    const mySeq = ++freshSeq;
     try {
       const s = await invoke('cmd_status');
       if (!s) return;
-      // Never let a stale status poll from a prior epoch/snapshot overwrite fresh auth state.
+      // Never let a stale status poll from a prior epoch/snapshot or older request overwrite fresh state.
+      if (mySeq < statusFreshSeq) return;
       if (state.accountState !== null && (state.authEpoch !== epochBefore || authFreshSeq !== authSeqBefore)) {
         return;
       }
@@ -1070,7 +1074,8 @@ window.MeshHarbor = (function () {
         }
       }
 
-      statusFreshSeq = ++freshSeq;
+      if (mySeq < statusFreshSeq) return;
+      statusFreshSeq = mySeq;
       state.status = s;
       syncAppModeDom();
       emit('status', s);
@@ -1128,6 +1133,73 @@ window.MeshHarbor = (function () {
   };
 
   let lastAppliedHash = null;
+  let lastReportedRoute = null;
+  let lastAppliedWindowIntentRev = 0;
+  const reportedLeases = Object.create(null);
+
+  // P1-28: strictly monotonic per-document generation so in-place page reloads
+  // inside the same native WebView instance automatically retire prior-document
+  // client leases during `cmd_window_ready`.
+  const DOCUMENT_GEN = (() => {
+    try {
+      const store = typeof window !== 'undefined' && window.sessionStorage;
+      if (store && typeof store.getItem === 'function' && typeof store.setItem === 'function') {
+        const prev = Number(store.getItem('__mh_main_doc_gen__')) || 0;
+        const next = prev + 1;
+        store.setItem('__mh_main_doc_gen__', String(next));
+        return next;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return Math.max(1, (Date.now() % 0x7fffffff) * 1024 + Math.floor(Math.random() * 1024));
+  })();
+
+  function setLifecycleLease(kind, active) {
+    const key = String(kind || '').trim();
+    if (!key) return;
+    const next = Boolean(active);
+    if (reportedLeases[key] === next) return;
+    reportedLeases[key] = next;
+    const inst =
+      typeof window !== 'undefined' && typeof window.__MH_MAIN_INSTANCE_ID__ === 'number'
+        ? window.__MH_MAIN_INSTANCE_ID__
+        : null;
+    try {
+      const p = invoke('cmd_set_lifecycle_lease', {
+        kind: key,
+        active: next,
+        instanceId: inst,
+        docGen: DOCUMENT_GEN,
+      });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) {
+      /* ignore in test harnesses */
+    }
+  }
+
+  function currentRouteForPersist(view) {
+    const h = window.location.hash || '';
+    const qIdx = h.indexOf('?');
+    const qs = qIdx >= 0 ? h.slice(qIdx + 1) : '';
+    return '/' + view + (qs ? '?' + qs : '');
+  }
+
+  function reportRoute(rawRoute) {
+    const route = String(rawRoute || '').trim();
+    if (!route || route === lastReportedRoute) return;
+    lastReportedRoute = route;
+    try {
+      const p = invoke('cmd_report_main_route', { route });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) {
+      /* ignore in test harnesses */
+    }
+  }
+
+  function reportMainRoute(view) {
+    reportRoute(currentRouteForPersist(view));
+  }
 
   function currentView() {
     const h = window.location.hash;
@@ -1183,6 +1255,7 @@ window.MeshHarbor = (function () {
     });
     // Views listen for this to kick an immediate refresh on entry.
     document.dispatchEvent(new CustomEvent('meshharbor:view', { detail: view }));
+    reportMainRoute(view);
   }
 
   /* ── sidebar chrome: nav visibility + connection indicator ──────── */
@@ -3125,7 +3198,7 @@ window.MeshHarbor = (function () {
   }
 
   function formatDisplayVersion(raw) {
-    const s = String(raw || '').trim().replace(/^v/i, '');
+    const s = String(raw || '').trim().replace(/^(?:agent-)?v/i, '');
     if (!s) return '';
     if (/^[1-9]\d*\.0\.0$/.test(s)) return s.slice(0, s.indexOf('.'));
     if (/^[1-9]\d*\.[1-9]\d*\.0$/.test(s)) return s.slice(0, s.lastIndexOf('.'));
@@ -3163,6 +3236,162 @@ window.MeshHarbor = (function () {
     }
   }
 
+  function handleProfileRequiresSignin(payload) {
+    const pid = payload && payload.profile_id ? String(payload.profile_id) : '';
+    const target = pid ? getSavedProfiles().find((p) => p && p.profile_id === pid) || null : null;
+    const srv = String(
+      (payload && payload.server_url) || (target && target.server_url) || '',
+    ).trim();
+    const account =
+      String(
+        (payload && (payload.account || payload.label || payload.email)) ||
+          (target && (target.label || target.email || target.device_name)) ||
+          '',
+      ).trim() || t('sb.account.signedInFallback', null, 'your account');
+    const query = 'focus=login' + (srv ? '&server=' + encodeURIComponent(srv) : '');
+    navigate('onboarding', query);
+    setSidebarNotice(
+      'err.profileNeedsSignin',
+      { account },
+      'Sign in with ' + account + ' to reconnect this profile.',
+    );
+  }
+
+  function applyWindowIntent(intent) {
+    if (!intent || typeof intent !== 'object') return;
+    const rev = typeof intent.state_revision === 'number' ? intent.state_revision : 0;
+    if (rev > 0 && rev <= lastAppliedWindowIntentRev) return;
+    if (rev > 0) lastAppliedWindowIntentRev = rev;
+
+    if (typeof intent.route === 'string' && intent.route.trim()) {
+      const raw = intent.route.trim().replace(/^#/, '').replace(/^\//, '');
+      const qIdx = raw.indexOf('?');
+      const view = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+      const query = qIdx >= 0 ? raw.slice(qIdx + 1) : '';
+      if (VIEWS.includes(view)) {
+        navigate(view, query);
+      }
+    }
+
+    const actions = Array.isArray(intent.actions) ? intent.actions : [];
+    for (const action of actions) {
+      if (!action || typeof action !== 'object') continue;
+      if (action.kind === 'open_manage_profiles') {
+        openManageProfiles();
+      } else if (action.kind === 'update_check_result') {
+        window.__meshharbor_check_update_result = action.payload;
+        if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+          window.dispatchEvent(new Event('meshharbor-update-check'));
+        }
+      } else if (action.kind === 'recording_error') {
+        const wire = String(action.wire_error || '');
+        if (window.MeshHarborRecordings && typeof window.MeshHarborRecordings.showError === 'function') {
+          window.MeshHarborRecordings.showError(wire);
+        } else {
+          window.__meshharbor_pending_recording_error = wire;
+        }
+      } else if (action.kind === 'profile_requires_signin') {
+        handleProfileRequiresSignin(action);
+      } else if (action.kind === 'consent_fallback') {
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          document.dispatchEvent(new CustomEvent('meshharbor:consent-fallback'));
+        }
+      }
+    }
+  }
+
+  async function notifyWindowReady() {
+    try {
+      const instanceId =
+        typeof window !== 'undefined' && typeof window.__MH_MAIN_INSTANCE_ID__ === 'number'
+          ? window.__MH_MAIN_INSTANCE_ID__
+          : null;
+      const delivery = await invoke('cmd_window_ready', { instanceId, docGen: DOCUMENT_GEN });
+      if (delivery && typeof delivery === 'object') {
+        applyWindowIntent(delivery);
+      }
+    } catch (e) {
+      console.debug('cmd_window_ready unavailable', e);
+    }
+  }
+
+  // P1-12: track dirty daemon domains while hidden so warm-restore reconciles
+  // Settings / Overview / Recordings / VPN without polling while hidden.
+  const pendingDaemonDomains = {
+    status: false,
+    vpn: false,
+    sessions: false,
+    config: false,
+    update: false,
+    reconnected: false,
+  };
+
+  function hasPendingDaemonDomains() {
+    return (
+      pendingDaemonDomains.status ||
+      pendingDaemonDomains.vpn ||
+      pendingDaemonDomains.sessions ||
+      pendingDaemonDomains.config ||
+      pendingDaemonDomains.update ||
+      pendingDaemonDomains.reconnected
+    );
+  }
+
+  function mergePendingDaemonDomains(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.reconnected) {
+      pendingDaemonDomains.status = true;
+      pendingDaemonDomains.vpn = true;
+      pendingDaemonDomains.sessions = true;
+      pendingDaemonDomains.config = true;
+      pendingDaemonDomains.update = true;
+      pendingDaemonDomains.reconnected = true;
+      return;
+    }
+    if (payload.status) pendingDaemonDomains.status = true;
+    if (payload.vpn) pendingDaemonDomains.vpn = true;
+    if (payload.sessions) pendingDaemonDomains.sessions = true;
+    if (payload.config) pendingDaemonDomains.config = true;
+    if (payload.update) pendingDaemonDomains.update = true;
+  }
+
+  function drainPendingDaemonDomains() {
+    const out = {
+      status: pendingDaemonDomains.status,
+      vpn: pendingDaemonDomains.vpn,
+      sessions: pendingDaemonDomains.sessions,
+      config: pendingDaemonDomains.config,
+      update: pendingDaemonDomains.update,
+      reconnected: pendingDaemonDomains.reconnected,
+    };
+    pendingDaemonDomains.status = false;
+    pendingDaemonDomains.vpn = false;
+    pendingDaemonDomains.sessions = false;
+    pendingDaemonDomains.config = false;
+    pendingDaemonDomains.update = false;
+    pendingDaemonDomains.reconnected = false;
+    return out;
+  }
+
+  function handleDaemonEvents(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    mergePendingDaemonDomains(payload);
+    if (isDocHidden()) return;
+    const merged = drainPendingDaemonDomains();
+    if (payload.revisions) merged.revisions = payload.revisions;
+    if (merged.status || merged.config || merged.reconnected) {
+      void pollStatus();
+      void pollDeviceView();
+    }
+    document.dispatchEvent(new CustomEvent('meshharbor:daemon-events', { detail: merged }));
+  }
+
+  function flushPendingDaemonEventsOnShow() {
+    if (isDocHidden() || !hasPendingDaemonDomains()) return;
+    const merged = drainPendingDaemonDomains();
+    document.dispatchEvent(new CustomEvent('meshharbor:daemon-events', { detail: merged }));
+  }
+
   async function subscribeAuthEvents() {
     try {
       const evApi = window.__TAURI__ && window.__TAURI__.event;
@@ -3178,24 +3407,15 @@ window.MeshHarbor = (function () {
         });
         await evApi.listen('meshharbor:profile-requires-signin', (ev) => {
           const payload = ev && ev.payload !== undefined ? ev.payload : ev;
-          const pid = payload && payload.profile_id ? String(payload.profile_id) : '';
-          const target = pid ? getSavedProfiles().find((p) => p && p.profile_id === pid) || null : null;
-          const srv = String(
-            (payload && payload.server_url) || (target && target.server_url) || '',
-          ).trim();
-          const account =
-            String(
-              (payload && (payload.account || payload.label || payload.email)) ||
-                (target && (target.label || target.email || target.device_name)) ||
-                '',
-            ).trim() || t('sb.account.signedInFallback', null, 'your account');
-          const query = 'focus=login' + (srv ? '&server=' + encodeURIComponent(srv) : '');
-          navigate('onboarding', query);
-          setSidebarNotice(
-            'err.profileNeedsSignin',
-            { account },
-            'Sign in with ' + account + ' to reconnect this profile.',
-          );
+          handleProfileRequiresSignin(payload);
+        });
+        await evApi.listen('meshharbor:window-intent', (ev) => {
+          const payload = ev && ev.payload !== undefined ? ev.payload : ev;
+          applyWindowIntent(payload);
+        });
+        await evApi.listen('meshharbor:daemon-events', (ev) => {
+          const payload = ev && ev.payload !== undefined ? ev.payload : ev;
+          handleDaemonEvents(payload);
         });
       }
     } catch (e) {
@@ -3263,6 +3483,7 @@ window.MeshHarbor = (function () {
         if (state.accountState !== null) void refreshAccountState();
         void pollStatus();
         void pollDeviceView();
+        flushPendingDaemonEventsOnShow();
         startVisiblePolls();
       }
     });
@@ -3293,9 +3514,10 @@ window.MeshHarbor = (function () {
       renderManageProfilesModal();
     });
 
-    // Subscribe to push auth/appearance events BEFORE initial fetches so
-    // no transition racing with startup is ever missed.
+    // Subscribe to push auth/appearance/window-intent events BEFORE initial
+    // fetches so no transition racing with startup is ever missed.
     await subscribeAuthEvents();
+    void notifyWindowReady();
     void initAppearance();
     void initDefaultServerUrl();
 
@@ -3336,6 +3558,10 @@ window.MeshHarbor = (function () {
     switchProfile,
     deleteProfile,
     openManageProfiles,
+    applyWindowIntent,
+    setLifecycleLease,
+    reportRoute,
+    documentGen: () => DOCUMENT_GEN,
     startSignIn,
     isPersonalSignedIn,
     isInvitedOnly,

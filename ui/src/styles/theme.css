@@ -419,3 +419,12 @@ tr.mh-row--stale > td:first-child,
     font-size: 1.375rem;
   }
 }
+
+/* Opt-in pause for decorative infinite @keyframes animations while the tab is hidden.
+   Never target `*` globally because Vuetify modal/overlay transitions rely on
+   animationend/transitionend completion. */
+html.mh-doc-hidden .mh-ambient-animation,
+html.mh-doc-hidden .mh-ambient-animation::before,
+html.mh-doc-hidden .mh-ambient-animation::after {
+  animation-play-state: paused !important;
+}

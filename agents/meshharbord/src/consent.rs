@@ -691,16 +691,49 @@ impl ConsentBroker {
     }
 
     pub fn write_pending(&self, session_hex: &str, body: &str) -> Result<PathBuf> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static PENDING_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let path = self.pending_path(session_hex);
-        std::fs::write(&path, body)
-            .with_context(|| format!("writing pending marker {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&path)?.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(&path, perms)?;
+        let seq = PENDING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Sibling temp file does NOT end in `.pending`, so directory scanners
+        // and revision checks never observe partial JSON before atomic rename.
+        let tmp_path = self.inner.sentinel_dir.join(format!(
+            ".{session_hex}.pending.{}.{seq}.tmp",
+            std::process::id()
+        ));
+
+        let publish = (|| -> Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .with_context(|| format!("creating temp pending marker {}", tmp_path.display()))?;
+            file.write_all(body.as_bytes())
+                .with_context(|| format!("writing temp pending marker {}", tmp_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("syncing temp pending marker {}", tmp_path.display()))?;
+            drop(file);
+            std::fs::rename(&tmp_path, &path).with_context(|| {
+                format!(
+                    "atomically renaming pending marker {} -> {}",
+                    tmp_path.display(),
+                    path.display()
+                )
+            })?;
+            Ok(())
+        })();
+
+        if publish.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
+        publish?;
         Ok(path)
     }
 }
@@ -1431,6 +1464,38 @@ mod tests {
         let start = Instant::now();
         assert_eq!(broker.request("").await, Decision::Denied);
         assert!(start.elapsed() < Duration::from_millis(50));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_pending_publishes_atomically_without_leaving_temp_files() {
+        let dir = fixture_dir("atomic-pending");
+        let broker = ConsentBroker::new(Mode::AutoGrant, dir.clone()).unwrap();
+        let session = "abcdef0123456789abcdef01";
+        let body_v1 = r#"{"session_id":"abcdef0123456789abcdef01","controller_name":"Alice"}"#;
+        let path = broker.write_pending(session, body_v1).unwrap();
+        assert_eq!(path, broker.pending_path(session));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body_v1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "pending marker must have mode 0600");
+        }
+
+        // Overwrite atomically with updated content; zero leftover `.tmp` files.
+        let body_v2 = r#"{"session_id":"abcdef0123456789abcdef01","controller_name":"Bob"}"#;
+        broker.write_pending(session, body_v2).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body_v2);
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec![format!("{session}.pending")]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

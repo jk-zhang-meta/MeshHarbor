@@ -1,28 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! Atomic MongoDB DAO and rev-fenced HMAC-SHA256 credential helpers for
+//! Atomic PostgreSQL 17 DAO and rev-fenced HMAC-SHA256 credential helpers for
 //! Unified Smart Mesh VPN.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{DateTime, doc, oid::ObjectId};
 use chrono::{Datelike, TimeZone, Utc};
 use hmac::{Hmac, Mac};
-use meshharbor_db::models::vpn::{
-    DEFAULT_NON_ADMIN_MAX_CONCURRENT_FLOWS, DEFAULT_TRAFFIC_RESET_DAY, MAX_TRAFFIC_MULTIPLIER,
-    VpnActivePathRecord, VpnCapsRecord, VpnGatewayApplyStateDb, VpnGatewayConfig, VpnGatewayModeDb,
-    VpnLanFailPolicyDb, VpnRouteModeDb, VpnTemplateDoc, VpnTransitChainSpecDb, VpnTransitModeDb,
-    VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
+use meshharbor_db::{
+    Database,
+    models::vpn::{
+        DEFAULT_GATEWAY_DNS_PORT, DEFAULT_NON_ADMIN_MAX_CONCURRENT_FLOWS,
+        DEFAULT_TRAFFIC_RESET_DAY, MAX_TRAFFIC_MULTIPLIER, VpnActivePathRecord, VpnCapsRecord,
+        VpnGatewayApplyStateDb, VpnGatewayConfig, VpnGatewayModeDb, VpnLanFailPolicyDb,
+        VpnRouteModeDb, VpnTemplateDoc, VpnTransitChainSpecDb, VpnTransitModeDb, VpnTransitPolicy,
+        VpnUserGrant, VpnUserProfile,
+    },
+    sqlx,
 };
-use meshharbor_remote_control::models::{
-    OverlayNetwork, OverlayNode, VpnIngressEndpointSpec, VpnNodeRole, VpnNodeSecretConfig,
+use meshharbor_id::ObjectId;
+use meshharbor_remote_control::{
+    models::{
+        AgentStatus, NodeRef, OverlayNode, RetiredWgKey, TemporaryMark, VpnIngressEndpointSpec,
+        VpnNodeRole, VpnNodeSecretConfig,
+    },
+    signaling::CapVectorWire,
 };
-use mongodb::{Database, options::ReturnDocument};
 use sha2::{Digest, Sha256};
+use sqlx::{Row, postgres::PgRow};
 
-use super::base::{BaseDao, DaoError, DaoResult};
+use super::base::{DaoError, DaoResult, PgDaoHelpers, map_pg_err};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -318,38 +327,449 @@ pub struct VpnTrafficIncrementOutcome {
     pub period_was_reset: bool,
 }
 
-/// Unified DAO for Smart Mesh VPN collections (`vpn_user_grants`,
-/// `vpn_transit_policies`, `vpn_user_profiles`, `vpn_gateway_configs`) plus
-/// atomic VPN secret/revision and node-provisioning helpers.
+// ── SQL column lists & row mappers ──────────────────────────────────────────
+
+const VPN_TEMPLATE_COLS: &str = "id, tenant_id, template_id, name, description, raw_yaml, sha256, \
+     group_count, rule_count, updated_by, updated_at";
+
+const VPN_GRANT_COLS: &str = "id, tenant_id, user_id, allowed_exit_node_ids, \
+     allowed_entry_node_ids, allow_direct_exit, credential_rev, speed_limit_mbps, \
+     traffic_quota_bytes, traffic_used_bytes, traffic_reset_day, traffic_period_start_ms, \
+     device_limit, max_concurrent_flows, expires_at_ms, suspended, updated_by, updated_at";
+
+const VPN_TRANSIT_POLICY_COLS: &str = "id, tenant_id, target_exit_node_id, target_user_id, mode, \
+     pinned_entry_node_ids, protocol_order, forbid_direct_udp, transit_chains, fallback_to_auto, \
+     revision, updated_by, updated_at";
+
+const VPN_PROFILE_COLS: &str = "id, tenant_id, user_id, route_mode, template_preset, \
+     group_selections, custom_rules, adblock_enabled, cn_bypass, ipv6_policy, revision, updated_at";
+
+const VPN_GATEWAY_CONFIG_COLS: &str = "id, tenant_id, agent_id, desired_rev, enabled, \
+     gateway_mode, route_mode, template_preset, group_selections, custom_rules, lan_fail_policy, \
+     cn_bypass, ipv6_redir, adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id, \
+     applied_rev, apply_state, apply_error, applied_at, active_paths, live_caps, updated_by, \
+     updated_at";
+
+const OVERLAY_NODE_COLS: &str = "id, tenant_id, network_id, node_ref_kind, node_ref_id, \
+     machine_id, name, overlay_ip, wg_public_key, key_epoch, key_issued_at, key_ttl_secs, \
+     key_expires_at, key_revoked_at, reauth_required, applied_auth_revision, \
+     applied_netmap_epoch, applied_auth_at, endpoints, lan_endpoints, srflx_endpoints, srflx_nat, \
+     caps, caps_measured_at, udp_dialer_ok, relay_home, warm_relay_endpoint, supports_quic, \
+     supports_relay_single, supports_derp, supports_forced_derp, supports_server_relay_strategy, \
+     supports_derp_floor, supports_overlay_echo, supports_p2pctl, supports_org_relay, \
+     supports_invite_deadlines, personal_access_owner_id, advertised_routes, approved_routes, \
+     routes_zone, is_exit_node, route_offer_withheld, vpn_role, vpn_region, vpn_region_label, \
+     vpn_public_host, vpn_flow_port, vpn_endpoints, vpn_node_secret_config, \
+     vpn_traffic_multiplier, status, last_seen_at, temporary, created_at, updated_at, deleted_at";
+
+fn transit_mode_to_str(mode: VpnTransitModeDb) -> &'static str {
+    match mode {
+        VpnTransitModeDb::Auto => "auto",
+        VpnTransitModeDb::PinChain => "pin_chain",
+        VpnTransitModeDb::DirectOnly => "direct_only",
+    }
+}
+
+fn transit_mode_from_str(raw: &str) -> DaoResult<VpnTransitModeDb> {
+    match raw {
+        "auto" => Ok(VpnTransitModeDb::Auto),
+        "pin_chain" => Ok(VpnTransitModeDb::PinChain),
+        "direct_only" => Ok(VpnTransitModeDb::DirectOnly),
+        other => Err(DaoError::Other(format!(
+            "invalid vpn_transit_policies.mode: {other:?}"
+        ))),
+    }
+}
+
+fn route_mode_to_str(mode: VpnRouteModeDb) -> &'static str {
+    match mode {
+        VpnRouteModeDb::Rule => "rule",
+        VpnRouteModeDb::Global => "global",
+        VpnRouteModeDb::Direct => "direct",
+    }
+}
+
+fn route_mode_from_str(raw: &str) -> DaoResult<VpnRouteModeDb> {
+    match raw {
+        "rule" => Ok(VpnRouteModeDb::Rule),
+        "global" => Ok(VpnRouteModeDb::Global),
+        "direct" => Ok(VpnRouteModeDb::Direct),
+        other => Err(DaoError::Other(format!("invalid route_mode: {other:?}"))),
+    }
+}
+
+fn gateway_mode_to_str(mode: VpnGatewayModeDb) -> &'static str {
+    match mode {
+        VpnGatewayModeDb::Off => "off",
+        VpnGatewayModeDb::Proxy => "proxy",
+        VpnGatewayModeDb::Tun => "tun",
+        VpnGatewayModeDb::RouterMix => "router_mix",
+    }
+}
+
+fn gateway_mode_from_str(raw: &str) -> DaoResult<VpnGatewayModeDb> {
+    match raw {
+        "off" => Ok(VpnGatewayModeDb::Off),
+        "proxy" => Ok(VpnGatewayModeDb::Proxy),
+        "tun" => Ok(VpnGatewayModeDb::Tun),
+        "router_mix" => Ok(VpnGatewayModeDb::RouterMix),
+        other => Err(DaoError::Other(format!(
+            "invalid vpn_gateway_configs.gateway_mode: {other:?}"
+        ))),
+    }
+}
+
+fn lan_fail_policy_to_str(policy: VpnLanFailPolicyDb) -> &'static str {
+    match policy {
+        VpnLanFailPolicyDb::AvailabilityFirst => "availability_first",
+        VpnLanFailPolicyDb::StrictVpn => "strict_vpn",
+    }
+}
+
+fn lan_fail_policy_from_str(raw: &str) -> DaoResult<VpnLanFailPolicyDb> {
+    match raw {
+        "availability_first" => Ok(VpnLanFailPolicyDb::AvailabilityFirst),
+        "strict_vpn" => Ok(VpnLanFailPolicyDb::StrictVpn),
+        other => Err(DaoError::Other(format!(
+            "invalid vpn_gateway_configs.lan_fail_policy: {other:?}"
+        ))),
+    }
+}
+
+fn gateway_apply_state_to_str(state: VpnGatewayApplyStateDb) -> &'static str {
+    match state {
+        VpnGatewayApplyStateDb::Pending => "pending",
+        VpnGatewayApplyStateDb::Applied => "applied",
+        VpnGatewayApplyStateDb::Failed => "failed",
+    }
+}
+
+fn gateway_apply_state_from_str(raw: &str) -> DaoResult<VpnGatewayApplyStateDb> {
+    match raw {
+        "pending" => Ok(VpnGatewayApplyStateDb::Pending),
+        "applied" => Ok(VpnGatewayApplyStateDb::Applied),
+        "failed" => Ok(VpnGatewayApplyStateDb::Failed),
+        other => Err(DaoError::Other(format!(
+            "invalid vpn_gateway_configs.apply_state: {other:?}"
+        ))),
+    }
+}
+
+fn vpn_role_to_str(role: VpnNodeRole) -> &'static str {
+    match role {
+        VpnNodeRole::None => "none",
+        VpnNodeRole::Exit => "exit",
+        VpnNodeRole::Entry => "entry",
+        VpnNodeRole::Both => "both",
+    }
+}
+
+fn vpn_role_from_str(raw: &str) -> DaoResult<VpnNodeRole> {
+    match raw {
+        "none" => Ok(VpnNodeRole::None),
+        "exit" => Ok(VpnNodeRole::Exit),
+        "entry" => Ok(VpnNodeRole::Entry),
+        "both" => Ok(VpnNodeRole::Both),
+        other => Err(DaoError::Other(format!(
+            "invalid overlay_nodes.vpn_role: {other:?}"
+        ))),
+    }
+}
+
+fn agent_status_from_str(raw: &str) -> DaoResult<AgentStatus> {
+    match raw {
+        "online" => Ok(AgentStatus::Online),
+        "offline" => Ok(AgentStatus::Offline),
+        "unenrolled" => Ok(AgentStatus::Unenrolled),
+        "quarantined" => Ok(AgentStatus::Quarantined),
+        other => Err(DaoError::Other(format!(
+            "invalid overlay_nodes.status: {other:?}"
+        ))),
+    }
+}
+
+fn row_to_template(row: &PgRow) -> DaoResult<VpnTemplateDoc> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let group_count: i32 = row.try_get("group_count").map_err(map_pg_err)?;
+    let rule_count: i32 = row.try_get("rule_count").map_err(map_pg_err)?;
+    Ok(VpnTemplateDoc {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        template_id: row.try_get("template_id").map_err(map_pg_err)?,
+        name: row.try_get("name").map_err(map_pg_err)?,
+        description: row.try_get("description").map_err(map_pg_err)?,
+        raw_yaml: row.try_get("raw_yaml").map_err(map_pg_err)?,
+        sha256: row.try_get("sha256").map_err(map_pg_err)?,
+        group_count: group_count.max(0) as u32,
+        rule_count: rule_count.max(0) as u32,
+        updated_by: row.try_get("updated_by").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_grant(row: &PgRow) -> DaoResult<VpnUserGrant> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let credential_rev: i64 = row.try_get("credential_rev").map_err(map_pg_err)?;
+    let speed_limit_mbps: Option<i32> = row.try_get("speed_limit_mbps").map_err(map_pg_err)?;
+    let traffic_quota_bytes: Option<i64> =
+        row.try_get("traffic_quota_bytes").map_err(map_pg_err)?;
+    let traffic_used_bytes: i64 = row.try_get("traffic_used_bytes").map_err(map_pg_err)?;
+    let traffic_reset_day: i16 = row.try_get("traffic_reset_day").map_err(map_pg_err)?;
+    let device_limit: Option<i32> = row.try_get("device_limit").map_err(map_pg_err)?;
+    let max_concurrent_flows: Option<i32> =
+        row.try_get("max_concurrent_flows").map_err(map_pg_err)?;
+    Ok(VpnUserGrant {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        allowed_exit_node_ids: row.try_get("allowed_exit_node_ids").map_err(map_pg_err)?,
+        allowed_entry_node_ids: row.try_get("allowed_entry_node_ids").map_err(map_pg_err)?,
+        allow_direct_exit: row.try_get("allow_direct_exit").map_err(map_pg_err)?,
+        credential_rev: credential_rev.max(0) as u64,
+        speed_limit_mbps: speed_limit_mbps.map(|v| v.max(0) as u32),
+        traffic_quota_bytes: traffic_quota_bytes.map(|v| v.max(0) as u64),
+        traffic_used_bytes: traffic_used_bytes.max(0) as u64,
+        traffic_reset_day: traffic_reset_day.clamp(1, 28) as u8,
+        traffic_period_start_ms: row.try_get("traffic_period_start_ms").map_err(map_pg_err)?,
+        device_limit: device_limit.map(|v| v.max(0) as u32),
+        max_concurrent_flows: max_concurrent_flows.map(|v| v.max(0) as u32),
+        expires_at_ms: row.try_get("expires_at_ms").map_err(map_pg_err)?,
+        suspended: row.try_get("suspended").map_err(map_pg_err)?,
+        updated_by: row.try_get("updated_by").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_transit_policy(row: &PgRow) -> DaoResult<VpnTransitPolicy> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let mode_str: String = row.try_get("mode").map_err(map_pg_err)?;
+    let chains_val: serde_json::Value = row.try_get("transit_chains").map_err(map_pg_err)?;
+    let revision: i64 = row.try_get("revision").map_err(map_pg_err)?;
+    Ok(VpnTransitPolicy {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        target_exit_node_id: row.try_get("target_exit_node_id").map_err(map_pg_err)?,
+        target_user_id: row.try_get("target_user_id").map_err(map_pg_err)?,
+        mode: transit_mode_from_str(&mode_str)?,
+        pinned_entry_node_ids: row.try_get("pinned_entry_node_ids").map_err(map_pg_err)?,
+        protocol_order: row.try_get("protocol_order").map_err(map_pg_err)?,
+        forbid_direct_udp: row.try_get("forbid_direct_udp").map_err(map_pg_err)?,
+        transit_chains: PgDaoHelpers::from_jsonb(chains_val)?,
+        fallback_to_auto: row.try_get("fallback_to_auto").map_err(map_pg_err)?,
+        revision: revision.max(0) as u64,
+        updated_by: row.try_get("updated_by").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_profile(row: &PgRow) -> DaoResult<VpnUserProfile> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let route_mode_str: String = row.try_get("route_mode").map_err(map_pg_err)?;
+    let selections_val: serde_json::Value = row.try_get("group_selections").map_err(map_pg_err)?;
+    let revision: i64 = row.try_get("revision").map_err(map_pg_err)?;
+    Ok(VpnUserProfile {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        route_mode: route_mode_from_str(&route_mode_str)?,
+        template_preset: row.try_get("template_preset").map_err(map_pg_err)?,
+        group_selections: PgDaoHelpers::from_jsonb(selections_val)?,
+        custom_rules: row.try_get("custom_rules").map_err(map_pg_err)?,
+        adblock_enabled: row.try_get("adblock_enabled").map_err(map_pg_err)?,
+        cn_bypass: row.try_get("cn_bypass").map_err(map_pg_err)?,
+        ipv6_policy: row.try_get("ipv6_policy").map_err(map_pg_err)?,
+        revision: revision.max(0) as u64,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_gateway_config(row: &PgRow) -> DaoResult<VpnGatewayConfig> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let desired_rev: i64 = row.try_get("desired_rev").map_err(map_pg_err)?;
+    let gateway_mode_str: String = row.try_get("gateway_mode").map_err(map_pg_err)?;
+    let route_mode_str: String = row.try_get("route_mode").map_err(map_pg_err)?;
+    let selections_val: serde_json::Value = row.try_get("group_selections").map_err(map_pg_err)?;
+    let lan_fail_str: String = row.try_get("lan_fail_policy").map_err(map_pg_err)?;
+    let dns_port_i32: i32 = row.try_get("dns_port").map_err(map_pg_err)?;
+    let applied_rev: i64 = row.try_get("applied_rev").map_err(map_pg_err)?;
+    let apply_state_str: String = row.try_get("apply_state").map_err(map_pg_err)?;
+    let active_paths_val: serde_json::Value = row.try_get("active_paths").map_err(map_pg_err)?;
+    let live_caps_val: Option<serde_json::Value> = row.try_get("live_caps").map_err(map_pg_err)?;
+    Ok(VpnGatewayConfig {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        agent_id: row.try_get("agent_id").map_err(map_pg_err)?,
+        desired_rev: desired_rev.max(0) as u64,
+        enabled: row.try_get("enabled").map_err(map_pg_err)?,
+        gateway_mode: gateway_mode_from_str(&gateway_mode_str)?,
+        route_mode: route_mode_from_str(&route_mode_str)?,
+        template_preset: row.try_get("template_preset").map_err(map_pg_err)?,
+        group_selections: PgDaoHelpers::from_jsonb(selections_val)?,
+        custom_rules: row.try_get("custom_rules").map_err(map_pg_err)?,
+        lan_fail_policy: lan_fail_policy_from_str(&lan_fail_str)?,
+        cn_bypass: row.try_get("cn_bypass").map_err(map_pg_err)?,
+        ipv6_redir: row.try_get("ipv6_redir").map_err(map_pg_err)?,
+        adblock_enabled: row.try_get("adblock_enabled").map_err(map_pg_err)?,
+        dns_port: u16::try_from(dns_port_i32).unwrap_or(DEFAULT_GATEWAY_DNS_PORT),
+        allow_lan_proxy: row.try_get("allow_lan_proxy").map_err(map_pg_err)?,
+        entitlement_user_id: row.try_get("entitlement_user_id").map_err(map_pg_err)?,
+        applied_rev: applied_rev.max(0) as u64,
+        apply_state: gateway_apply_state_from_str(&apply_state_str)?,
+        apply_error: row.try_get("apply_error").map_err(map_pg_err)?,
+        applied_at: row.try_get("applied_at").map_err(map_pg_err)?,
+        active_paths: PgDaoHelpers::from_jsonb(active_paths_val)?,
+        live_caps: PgDaoHelpers::from_opt_jsonb(live_caps_val)?,
+        updated_by: row.try_get("updated_by").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_overlay_node(row: &PgRow) -> DaoResult<OverlayNode> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let node_ref_kind: String = row.try_get("node_ref_kind").map_err(map_pg_err)?;
+    let node_ref_id: ObjectId = row.try_get("node_ref_id").map_err(map_pg_err)?;
+    let node_ref = match node_ref_kind.as_str() {
+        "agent" => NodeRef::Agent {
+            agent_id: node_ref_id,
+        },
+        "tunnel_client" => NodeRef::TunnelClient {
+            tunnel_client_id: node_ref_id,
+        },
+        other => {
+            return Err(DaoError::Other(format!(
+                "invalid overlay_nodes.node_ref_kind: {other:?}"
+            )));
+        }
+    };
+    let key_epoch_i64: i64 = row.try_get("key_epoch").map_err(map_pg_err)?;
+    let key_ttl_secs: Option<i64> = row.try_get("key_ttl_secs").map_err(map_pg_err)?;
+    let applied_auth_revision: i64 = row.try_get("applied_auth_revision").map_err(map_pg_err)?;
+    let applied_netmap_epoch: i64 = row.try_get("applied_netmap_epoch").map_err(map_pg_err)?;
+    let caps_val: Option<serde_json::Value> = row.try_get("caps").map_err(map_pg_err)?;
+    let vpn_role_str: String = row.try_get("vpn_role").map_err(map_pg_err)?;
+    let vpn_flow_port_i32: Option<i32> = row.try_get("vpn_flow_port").map_err(map_pg_err)?;
+    let vpn_endpoints_val: serde_json::Value = row.try_get("vpn_endpoints").map_err(map_pg_err)?;
+    let vpn_secret_val: Option<serde_json::Value> =
+        row.try_get("vpn_node_secret_config").map_err(map_pg_err)?;
+    let status_str: String = row.try_get("status").map_err(map_pg_err)?;
+    let temporary_val: Option<serde_json::Value> = row.try_get("temporary").map_err(map_pg_err)?;
+
+    Ok(OverlayNode {
+        supports_invite_deadlines: row
+            .try_get("supports_invite_deadlines")
+            .map_err(map_pg_err)?,
+        personal_access_owner_id: row
+            .try_get("personal_access_owner_id")
+            .map_err(map_pg_err)?,
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        node_ref,
+        network_id: row.try_get("network_id").map_err(map_pg_err)?,
+        machine_id: row.try_get("machine_id").map_err(map_pg_err)?,
+        name: row.try_get("name").map_err(map_pg_err)?,
+        overlay_ip: row.try_get("overlay_ip").map_err(map_pg_err)?,
+        wg_public_key: row.try_get("wg_public_key").map_err(map_pg_err)?,
+        key_epoch: key_epoch_i64.clamp(0, i64::from(u32::MAX)) as u32,
+        retired_wg_keys: Vec::new(),
+        key_issued_at: row.try_get("key_issued_at").map_err(map_pg_err)?,
+        key_ttl_secs: key_ttl_secs.map(|v| v.max(0) as u64),
+        key_expires_at: row.try_get("key_expires_at").map_err(map_pg_err)?,
+        key_revoked_at: row.try_get("key_revoked_at").map_err(map_pg_err)?,
+        reauth_required: row.try_get("reauth_required").map_err(map_pg_err)?,
+        endpoints: row.try_get("endpoints").map_err(map_pg_err)?,
+        lan_endpoints: row.try_get("lan_endpoints").map_err(map_pg_err)?,
+        srflx_endpoints: row.try_get("srflx_endpoints").map_err(map_pg_err)?,
+        srflx_nat: row.try_get("srflx_nat").map_err(map_pg_err)?,
+        caps: PgDaoHelpers::from_opt_jsonb::<CapVectorWire>(caps_val)?,
+        caps_measured_at: row.try_get("caps_measured_at").map_err(map_pg_err)?,
+        udp_dialer_ok: row.try_get("udp_dialer_ok").map_err(map_pg_err)?,
+        relay_home: row.try_get("relay_home").map_err(map_pg_err)?,
+        warm_relay_endpoint: row.try_get("warm_relay_endpoint").map_err(map_pg_err)?,
+        supports_quic: row.try_get("supports_quic").map_err(map_pg_err)?,
+        supports_relay_single: row.try_get("supports_relay_single").map_err(map_pg_err)?,
+        supports_derp: row.try_get("supports_derp").map_err(map_pg_err)?,
+        supports_forced_derp: row.try_get("supports_forced_derp").map_err(map_pg_err)?,
+        supports_server_relay_strategy: row
+            .try_get("supports_server_relay_strategy")
+            .map_err(map_pg_err)?,
+        supports_derp_floor: row.try_get("supports_derp_floor").map_err(map_pg_err)?,
+        supports_overlay_echo: row.try_get("supports_overlay_echo").map_err(map_pg_err)?,
+        supports_p2pctl: row.try_get("supports_p2pctl").map_err(map_pg_err)?,
+        supports_org_relay: row.try_get("supports_org_relay").map_err(map_pg_err)?,
+        advertised_routes: row.try_get("advertised_routes").map_err(map_pg_err)?,
+        approved_routes: row.try_get("approved_routes").map_err(map_pg_err)?,
+        routes_zone: row.try_get("routes_zone").map_err(map_pg_err)?,
+        is_exit_node: row.try_get("is_exit_node").map_err(map_pg_err)?,
+        route_offer_withheld: row.try_get("route_offer_withheld").map_err(map_pg_err)?,
+        applied_auth_revision: applied_auth_revision.max(0) as u64,
+        applied_netmap_epoch: applied_netmap_epoch.max(0) as u64,
+        applied_auth_at: row.try_get("applied_auth_at").map_err(map_pg_err)?,
+        vpn_role: vpn_role_from_str(&vpn_role_str)?,
+        vpn_region: row.try_get("vpn_region").map_err(map_pg_err)?,
+        vpn_region_label: row.try_get("vpn_region_label").map_err(map_pg_err)?,
+        vpn_public_host: row.try_get("vpn_public_host").map_err(map_pg_err)?,
+        vpn_flow_port: vpn_flow_port_i32.and_then(|p| u16::try_from(p).ok()),
+        vpn_endpoints: PgDaoHelpers::from_jsonb(vpn_endpoints_val)?,
+        vpn_node_secret_config: PgDaoHelpers::from_opt_jsonb(vpn_secret_val)?,
+        vpn_traffic_multiplier: row.try_get("vpn_traffic_multiplier").map_err(map_pg_err)?,
+        status: agent_status_from_str(&status_str)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+        temporary: PgDaoHelpers::from_opt_jsonb::<TemporaryMark>(temporary_val)?,
+        deleted_at: row.try_get("deleted_at").map_err(map_pg_err)?,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileCasMode {
+    UnconditionalUpsert,
+    CreateOrZeroRevisionCas,
+    ExactRevisionCas(i64),
+}
+
+fn resolve_profile_cas_mode(expected_revision: Option<u64>) -> DaoResult<ProfileCasMode> {
+    match expected_revision {
+        None => Ok(ProfileCasMode::UnconditionalUpsert),
+        Some(0) => Ok(ProfileCasMode::CreateOrZeroRevisionCas),
+        Some(exp) => {
+            let exp_i64 = i64::try_from(exp)
+                .map_err(|_| DaoError::Validation("expected_revision overflow".to_string()))?;
+            Ok(ProfileCasMode::ExactRevisionCas(exp_i64))
+        }
+    }
+}
+
+/// Unified DAO for Smart Mesh VPN tables (`vpn_user_grants`,
+/// `vpn_transit_policies`, `vpn_user_profiles`, `vpn_gateway_configs`,
+/// `vpn_templates`) plus atomic VPN secret/revision and node-provisioning helpers.
+#[derive(Clone)]
 pub struct VpnDao {
-    pub grants: BaseDao<VpnUserGrant>,
-    pub transit_policies: BaseDao<VpnTransitPolicy>,
-    pub profiles: BaseDao<VpnUserProfile>,
-    pub gateway_configs: BaseDao<VpnGatewayConfig>,
-    pub templates: BaseDao<VpnTemplateDoc>,
-    overlay_networks: BaseDao<OverlayNetwork>,
-    overlay_nodes: BaseDao<OverlayNode>,
+    db: Database,
 }
 
 impl VpnDao {
     pub fn new(db: &Database) -> Self {
-        Self {
-            grants: BaseDao::new(db, VpnUserGrant::COLLECTION),
-            transit_policies: BaseDao::new(db, VpnTransitPolicy::COLLECTION),
-            profiles: BaseDao::new(db, VpnUserProfile::COLLECTION),
-            gateway_configs: BaseDao::new(db, VpnGatewayConfig::COLLECTION),
-            templates: BaseDao::new(db, VpnTemplateDoc::COLLECTION),
-            overlay_networks: BaseDao::new(db, OverlayNetwork::COLLECTION),
-            overlay_nodes: BaseDao::new(db, OverlayNode::COLLECTION),
-        }
+        Self { db: db.clone() }
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
     }
 
     // ── Server-hosted VPN routing templates (`vpn_templates`) ───────────────
 
     pub async fn list_templates(&self, tenant_id: ObjectId) -> DaoResult<Vec<VpnTemplateDoc>> {
-        self.templates
-            .find_many(doc! { "tenant_id": tenant_id }, None)
+        let sql = format!(
+            "SELECT {VPN_TEMPLATE_COLS} FROM vpn_templates \
+             WHERE tenant_id = $1 ORDER BY template_id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_template).collect()
     }
 
     pub async fn find_template(
@@ -357,9 +777,17 @@ impl VpnDao {
         tenant_id: ObjectId,
         template_id: &str,
     ) -> DaoResult<Option<VpnTemplateDoc>> {
-        self.templates
-            .find_one(doc! { "tenant_id": tenant_id, "template_id": template_id })
+        let sql = format!(
+            "SELECT {VPN_TEMPLATE_COLS} FROM vpn_templates \
+             WHERE tenant_id = $1 AND template_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(template_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_template).transpose()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -375,33 +803,43 @@ impl VpnDao {
         rule_count: u32,
         updated_by: ObjectId,
     ) -> DaoResult<VpnTemplateDoc> {
-        let now = DateTime::now();
-        let row = self
-            .templates
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id, "template_id": template_id },
-                doc! {
-                    "$set": {
-                        "name": name,
-                        "description": description,
-                        "raw_yaml": raw_yaml,
-                        "sha256": sha256,
-                        "group_count": group_count as i32,
-                        "rule_count": rule_count as i32,
-                        "updated_by": updated_by,
-                        "updated_at": now,
-                    },
-                    "$setOnInsert": {
-                        "tenant_id": tenant_id,
-                        "template_id": template_id,
-                    },
-                },
-            )
-            .upsert(true)
-            .return_document(ReturnDocument::After)
-            .await?;
-        row.ok_or(DaoError::NotFound)
+        let now = meshharbor_id::now_ms_truncated();
+        let new_id = ObjectId::new();
+        let group_count_i32 = i32::try_from(group_count).unwrap_or(i32::MAX);
+        let rule_count_i32 = i32::try_from(rule_count).unwrap_or(i32::MAX);
+        let sql = format!(
+            "INSERT INTO vpn_templates (
+                 id, tenant_id, template_id, name, description,
+                 raw_yaml, sha256, group_count, rule_count, updated_by, updated_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (tenant_id, template_id) DO UPDATE SET
+                 name = EXCLUDED.name,
+                 description = EXCLUDED.description,
+                 raw_yaml = EXCLUDED.raw_yaml,
+                 sha256 = EXCLUDED.sha256,
+                 group_count = EXCLUDED.group_count,
+                 rule_count = EXCLUDED.rule_count,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = EXCLUDED.updated_at
+             RETURNING {VPN_TEMPLATE_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(new_id)
+            .bind(tenant_id)
+            .bind(template_id)
+            .bind(name)
+            .bind(description)
+            .bind(raw_yaml)
+            .bind(sha256)
+            .bind(group_count_i32)
+            .bind(rule_count_i32)
+            .bind(updated_by)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_template(&row)
     }
 
     // ── Tenant VPN HMAC secret & monotonic revision ─────────────────────────
@@ -413,46 +851,42 @@ impl VpnDao {
     /// Caller should ensure the `overlay_networks` row exists first via
     /// `OverlayNetworkDao::get_or_create(tenant_id)`.
     pub async fn ensure_tenant_vpn_secret(&self, tenant_id: ObjectId) -> DaoResult<[u8; 32]> {
-        if let Some(net) = self
-            .overlay_networks
-            .find_one(doc! { "tenant_id": tenant_id })
-            .await?
-            && let Some(raw) = net.vpn_auth_secret.as_deref()
-            && let Some(secret) = decode_vpn_auth_secret(raw)
+        let existing: Option<Option<String>> =
+            sqlx::query_scalar("SELECT vpn_auth_secret FROM overlay_networks WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+        if let Some(Some(raw)) = existing
+            && let Some(secret) = decode_vpn_auth_secret(&raw)
         {
             return Ok(secret);
         }
 
         let (generated, encoded) = generate_vpn_auth_secret();
-        let now = DateTime::now();
-        let _ = self
-            .overlay_networks
-            .collection()
-            .update_one(
-                doc! {
-                    "tenant_id": tenant_id,
-                    "$or": [
-                        { "vpn_auth_secret": { "$exists": false } },
-                        { "vpn_auth_secret": bson::Bson::Null },
-                        { "vpn_auth_secret": "" },
-                    ],
-                },
-                doc! {
-                    "$set": {
-                        "vpn_auth_secret": &encoded,
-                        "updated_at": now,
-                    },
-                },
-            )
-            .await?;
+        let now = meshharbor_id::now_ms_truncated();
+        sqlx::query(
+            "UPDATE overlay_networks
+             SET vpn_auth_secret = $2, updated_at = $3
+             WHERE tenant_id = $1
+               AND (vpn_auth_secret IS NULL OR vpn_auth_secret = '')",
+        )
+        .bind(tenant_id)
+        .bind(&encoded)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
 
         // Re-read the winning value so losing concurrent pods adopt the winner.
-        if let Some(net) = self
-            .overlay_networks
-            .find_one(doc! { "tenant_id": tenant_id })
-            .await?
-            && let Some(raw) = net.vpn_auth_secret.as_deref()
-            && let Some(secret) = decode_vpn_auth_secret(raw)
+        let reread: Option<Option<String>> =
+            sqlx::query_scalar("SELECT vpn_auth_secret FROM overlay_networks WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+        if let Some(Some(raw)) = reread
+            && let Some(secret) = decode_vpn_auth_secret(&raw)
         {
             return Ok(secret);
         }
@@ -461,29 +895,30 @@ impl VpnDao {
 
     /// Atomically increment the tenant's `vpn_revision` on `overlay_networks`.
     pub async fn bump_tenant_vpn_revision(&self, tenant_id: ObjectId) -> DaoResult<u64> {
-        let updated = self
-            .overlay_networks
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id },
-                doc! {
-                    "$inc": { "vpn_revision": 1_i64 },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .return_document(ReturnDocument::After)
-            .await?;
-        Ok(updated.map(|n| n.vpn_revision).unwrap_or(1))
+        let now = meshharbor_id::now_ms_truncated();
+        let rev: Option<i64> = sqlx::query_scalar(
+            "UPDATE overlay_networks
+             SET vpn_revision = vpn_revision + 1, updated_at = $2
+             WHERE tenant_id = $1
+             RETURNING vpn_revision",
+        )
+        .bind(tenant_id)
+        .bind(now)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(rev.map(|r| r.max(0) as u64).unwrap_or(1))
     }
 
     /// Read the tenant's current `vpn_revision` (defaults to `0` if unset).
     pub async fn current_tenant_vpn_revision(&self, tenant_id: ObjectId) -> DaoResult<u64> {
-        Ok(self
-            .overlay_networks
-            .find_one(doc! { "tenant_id": tenant_id })
-            .await?
-            .map(|n| n.vpn_revision)
-            .unwrap_or(0))
+        let rev: Option<i64> =
+            sqlx::query_scalar("SELECT vpn_revision FROM overlay_networks WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
+        Ok(rev.map(|r| r.max(0) as u64).unwrap_or(0))
     }
 
     // ── Dual-dimension user grants (`vpn_user_grants`) ──────────────────────
@@ -493,18 +928,33 @@ impl VpnDao {
         tenant_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<Option<VpnUserGrant>> {
-        self.grants
-            .find_one(doc! { "tenant_id": tenant_id, "user_id": user_id })
+        let sql = format!(
+            "SELECT {VPN_GRANT_COLS} FROM vpn_user_grants \
+             WHERE tenant_id = $1 AND user_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(user_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_grant).transpose()
     }
 
     pub async fn list_grants(&self, tenant_id: ObjectId) -> DaoResult<Vec<VpnUserGrant>> {
-        self.grants
-            .find_many(doc! { "tenant_id": tenant_id }, Some(doc! { "user_id": 1 }))
+        let sql = format!(
+            "SELECT {VPN_GRANT_COLS} FROM vpn_user_grants \
+             WHERE tenant_id = $1 ORDER BY user_id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_grant).collect()
     }
 
-    /// Atomically upsert a user's dual-dimension grant and `$inc` `credential_rev`
+    /// Atomically upsert a user's dual-dimension grant and increment `credential_rev`
     /// so every grant change immediately invalidates prior tokens.
     pub async fn upsert_grant(
         &self,
@@ -515,43 +965,47 @@ impl VpnDao {
         allow_direct_exit: bool,
         updated_by: ObjectId,
     ) -> DaoResult<VpnUserGrant> {
-        let now = DateTime::now();
+        let now = meshharbor_id::now_ms_truncated();
         let cur_period = billing_period_start_ms(now.timestamp_millis(), DEFAULT_TRAFFIC_RESET_DAY);
-        let doc = self
-            .grants
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id, "user_id": user_id },
-                doc! {
-                    "$set": {
-                        "allowed_exit_node_ids": allowed_exit_node_ids,
-                        "allowed_entry_node_ids": allowed_entry_node_ids,
-                        "allow_direct_exit": allow_direct_exit,
-                        "updated_by": updated_by,
-                        "updated_at": now,
-                    },
-                    "$setOnInsert": {
-                        "tenant_id": tenant_id,
-                        "user_id": user_id,
-                        "traffic_used_bytes": 0_i64,
-                        "traffic_reset_day": DEFAULT_TRAFFIC_RESET_DAY as i32,
-                        "traffic_period_start_ms": cur_period,
-                        "suspended": false,
-                    },
-                    "$inc": { "credential_rev": 1_i64 },
-                },
-            )
-            .upsert(true)
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or(DaoError::NotFound)?;
-        Ok(doc)
+        let new_id = ObjectId::new();
+        let sql = format!(
+            "INSERT INTO vpn_user_grants (
+                 id, tenant_id, user_id,
+                 allowed_exit_node_ids, allowed_entry_node_ids, allow_direct_exit,
+                 credential_rev, traffic_used_bytes, traffic_reset_day,
+                 traffic_period_start_ms, suspended, updated_by, updated_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, 1, 0, $7, $8, FALSE, $9, $10)
+             ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+                 allowed_exit_node_ids = EXCLUDED.allowed_exit_node_ids,
+                 allowed_entry_node_ids = EXCLUDED.allowed_entry_node_ids,
+                 allow_direct_exit = EXCLUDED.allow_direct_exit,
+                 credential_rev = vpn_user_grants.credential_rev + 1,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = EXCLUDED.updated_at
+             RETURNING {VPN_GRANT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(new_id)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(&allowed_exit_node_ids)
+            .bind(&allowed_entry_node_ids)
+            .bind(allow_direct_exit)
+            .bind(i16::from(DEFAULT_TRAFFIC_RESET_DAY))
+            .bind(cur_period)
+            .bind(updated_by)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_grant(&row)
     }
 
     /// Atomically upsert a user's dual-dimension grant AND Xboard anti-abuse quotas
     /// (`speed_limit_mbps`, `traffic_quota_bytes`, `traffic_reset_day`, `device_limit`,
     /// `max_concurrent_flows`, `expires_at_ms`, `suspended`), preserving accumulated
-    /// `traffic_used_bytes` and `$inc`ing `credential_rev`.
+    /// `traffic_used_bytes` and incrementing `credential_rev`.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_grant_with_quotas(
         &self,
@@ -563,72 +1017,97 @@ impl VpnDao {
         quotas: VpnGrantQuotaUpdate,
         updated_by: ObjectId,
     ) -> DaoResult<VpnUserGrant> {
-        let now = DateTime::now();
+        let now = meshharbor_id::now_ms_truncated();
         let reset_day = quotas.traffic_reset_day.clamp(1, 28);
         let cur_period = billing_period_start_ms(now.timestamp_millis(), reset_day);
+        let new_id = ObjectId::new();
 
-        let speed_bson = quotas
+        let speed_limit_mbps = quotas
             .speed_limit_mbps
             .filter(|&v| v > 0)
-            .map(|v| bson::Bson::Int32(v as i32))
-            .unwrap_or(bson::Bson::Null);
-        let quota_bson = match quotas.traffic_quota_bytes.filter(|&v| v > 0) {
-            Some(q) => {
-                let qi = i64::try_from(q)
-                    .map_err(|_| DaoError::Validation("traffic_quota_bytes overflow".into()))?;
-                bson::Bson::Int64(qi)
-            }
-            None => bson::Bson::Null,
-        };
-        let device_bson = quotas
+            .map(|v| {
+                i32::try_from(v)
+                    .map_err(|_| DaoError::Validation("speed_limit_mbps overflow".into()))
+            })
+            .transpose()?;
+        let traffic_quota_bytes = quotas
+            .traffic_quota_bytes
+            .filter(|&v| v > 0)
+            .map(|q| {
+                i64::try_from(q)
+                    .map_err(|_| DaoError::Validation("traffic_quota_bytes overflow".into()))
+            })
+            .transpose()?;
+        let device_limit = quotas
             .device_limit
             .filter(|&v| v > 0)
-            .map(|v| bson::Bson::Int32(v as i32))
-            .unwrap_or(bson::Bson::Null);
-        let flows_bson = quotas
+            .map(|v| {
+                i32::try_from(v).map_err(|_| DaoError::Validation("device_limit overflow".into()))
+            })
+            .transpose()?;
+        let max_concurrent_flows = quotas
             .max_concurrent_flows
-            .map(|v| bson::Bson::Int32(v as i32))
-            .unwrap_or(bson::Bson::Null);
-        let expires_bson = quotas
-            .expires_at_ms
-            .filter(|&v| v > 0)
-            .map(bson::Bson::Int64)
-            .unwrap_or(bson::Bson::Null);
+            .map(|v| {
+                i32::try_from(v)
+                    .map_err(|_| DaoError::Validation("max_concurrent_flows overflow".into()))
+            })
+            .transpose()?;
+        let expires_at_ms = quotas.expires_at_ms.filter(|&v| v > 0);
 
-        let doc = self
-            .grants
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id, "user_id": user_id },
-                doc! {
-                    "$set": {
-                        "allowed_exit_node_ids": allowed_exit_node_ids,
-                        "allowed_entry_node_ids": allowed_entry_node_ids,
-                        "allow_direct_exit": allow_direct_exit,
-                        "speed_limit_mbps": speed_bson,
-                        "traffic_quota_bytes": quota_bson,
-                        "traffic_reset_day": reset_day as i32,
-                        "device_limit": device_bson,
-                        "max_concurrent_flows": flows_bson,
-                        "expires_at_ms": expires_bson,
-                        "suspended": quotas.suspended,
-                        "updated_by": updated_by,
-                        "updated_at": now,
-                    },
-                    "$setOnInsert": {
-                        "tenant_id": tenant_id,
-                        "user_id": user_id,
-                        "traffic_used_bytes": 0_i64,
-                        "traffic_period_start_ms": cur_period,
-                    },
-                    "$inc": { "credential_rev": 1_i64 },
-                },
-            )
-            .upsert(true)
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or(DaoError::NotFound)?;
-        Ok(doc)
+        let sql = format!(
+            "INSERT INTO vpn_user_grants (
+                 id, tenant_id, user_id,
+                 allowed_exit_node_ids, allowed_entry_node_ids, allow_direct_exit,
+                 credential_rev, speed_limit_mbps, traffic_quota_bytes,
+                 traffic_used_bytes, traffic_reset_day, traffic_period_start_ms,
+                 device_limit, max_concurrent_flows, expires_at_ms, suspended,
+                 updated_by, updated_at
+             )
+             VALUES (
+                 $1, $2, $3,
+                 $4, $5, $6,
+                 1, $7, $8,
+                 0, $9, $10,
+                 $11, $12, $13, $14,
+                 $15, $16
+             )
+             ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+                 allowed_exit_node_ids = EXCLUDED.allowed_exit_node_ids,
+                 allowed_entry_node_ids = EXCLUDED.allowed_entry_node_ids,
+                 allow_direct_exit = EXCLUDED.allow_direct_exit,
+                 credential_rev = vpn_user_grants.credential_rev + 1,
+                 speed_limit_mbps = EXCLUDED.speed_limit_mbps,
+                 traffic_quota_bytes = EXCLUDED.traffic_quota_bytes,
+                 traffic_reset_day = EXCLUDED.traffic_reset_day,
+                 device_limit = EXCLUDED.device_limit,
+                 max_concurrent_flows = EXCLUDED.max_concurrent_flows,
+                 expires_at_ms = EXCLUDED.expires_at_ms,
+                 suspended = EXCLUDED.suspended,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = EXCLUDED.updated_at
+             RETURNING {VPN_GRANT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(new_id)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(&allowed_exit_node_ids)
+            .bind(&allowed_entry_node_ids)
+            .bind(allow_direct_exit)
+            .bind(speed_limit_mbps)
+            .bind(traffic_quota_bytes)
+            .bind(i16::from(reset_day))
+            .bind(cur_period)
+            .bind(device_limit)
+            .bind(max_concurrent_flows)
+            .bind(expires_at_ms)
+            .bind(quotas.suspended)
+            .bind(updated_by)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_grant(&row)
     }
 
     /// Race-safe CAS check for monthly UTC billing rollover on `(tenant_id, user_id)`.
@@ -650,50 +1129,46 @@ impl VpnDao {
         };
         let cur_start = billing_period_start_ms(now_ms, existing.traffic_reset_day);
         if existing.traffic_period_start_ms == 0 {
-            let updated = self
-                .grants
-                .collection()
-                .find_one_and_update(
-                    doc! {
-                        "tenant_id": tenant_id,
-                        "user_id": user_id,
-                        "$or": [
-                            { "traffic_period_start_ms": 0_i64 },
-                            { "traffic_period_start_ms": { "$exists": false } },
-                        ],
-                    },
-                    doc! {
-                        "$set": {
-                            "traffic_period_start_ms": cur_start,
-                            "updated_at": DateTime::now(),
-                        },
-                    },
-                )
-                .return_document(ReturnDocument::After)
-                .await?;
+            let now = meshharbor_id::now_ms_truncated();
+            let sql = format!(
+                "UPDATE vpn_user_grants
+                 SET traffic_period_start_ms = $3, updated_at = $4
+                 WHERE tenant_id = $1 AND user_id = $2 AND traffic_period_start_ms = 0
+                 RETURNING {VPN_GRANT_COLS}"
+            );
+            let updated = sqlx::query(&sql)
+                .bind(tenant_id)
+                .bind(user_id)
+                .bind(cur_start)
+                .bind(now)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?
+                .as_ref()
+                .map(row_to_grant)
+                .transpose()?;
             return Ok((false, updated.or(Some(existing))));
         }
 
         if existing.traffic_period_start_ms < cur_start {
-            let reset_doc = self
-                .grants
-                .collection()
-                .find_one_and_update(
-                    doc! {
-                        "tenant_id": tenant_id,
-                        "user_id": user_id,
-                        "traffic_period_start_ms": { "$lt": cur_start },
-                    },
-                    doc! {
-                        "$set": {
-                            "traffic_used_bytes": 0_i64,
-                            "traffic_period_start_ms": cur_start,
-                            "updated_at": DateTime::now(),
-                        },
-                    },
-                )
-                .return_document(ReturnDocument::After)
-                .await?;
+            let now = meshharbor_id::now_ms_truncated();
+            let sql = format!(
+                "UPDATE vpn_user_grants
+                 SET traffic_used_bytes = 0, traffic_period_start_ms = $3, updated_at = $4
+                 WHERE tenant_id = $1 AND user_id = $2 AND traffic_period_start_ms < $3
+                 RETURNING {VPN_GRANT_COLS}"
+            );
+            let reset_doc = sqlx::query(&sql)
+                .bind(tenant_id)
+                .bind(user_id)
+                .bind(cur_start)
+                .bind(now)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?
+                .as_ref()
+                .map(row_to_grant)
+                .transpose()?;
             if let Some(after) = reset_doc {
                 return Ok((true, Some(after)));
             }
@@ -704,9 +1179,9 @@ impl VpnDao {
         Ok((false, Some(existing)))
     }
 
-    /// Auto-check monthly billing rollover, atomically `$inc` `traffic_used_bytes`
-    /// by `billed_bytes`, and immediately bump `credential_rev` if the account just
-    /// transitioned into `traffic_used_bytes >= traffic_quota_bytes`.
+    /// Auto-check monthly billing rollover, atomically add `billed_bytes` to
+    /// `traffic_used_bytes`, and immediately bump `credential_rev` if the account
+    /// just transitioned into `traffic_used_bytes >= traffic_quota_bytes`.
     pub async fn record_traffic_usage(
         &self,
         tenant_id: ObjectId,
@@ -728,34 +1203,34 @@ impl VpnDao {
             .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY);
         let cur_start = billing_period_start_ms(now_ms, reset_day);
         let billed_i64 = i64::try_from(billed_bytes).unwrap_or(i64::MAX);
-        let now = DateTime::now();
+        let now = meshharbor_id::now_ms_truncated();
+        let new_id = ObjectId::new();
 
-        let updated = self
-            .grants
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id, "user_id": user_id },
-                doc! {
-                    "$inc": { "traffic_used_bytes": billed_i64 },
-                    "$set": { "updated_at": now },
-                    "$setOnInsert": {
-                        "tenant_id": tenant_id,
-                        "user_id": user_id,
-                        "allowed_exit_node_ids": Vec::<ObjectId>::new(),
-                        "allowed_entry_node_ids": Vec::<ObjectId>::new(),
-                        "allow_direct_exit": false,
-                        "credential_rev": 0_i64,
-                        "traffic_reset_day": reset_day as i32,
-                        "traffic_period_start_ms": cur_start,
-                        "suspended": false,
-                        "updated_by": user_id,
-                    },
-                },
-            )
-            .upsert(true)
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or(DaoError::NotFound)?;
+        let sql = format!(
+            "INSERT INTO vpn_user_grants (
+                 id, tenant_id, user_id,
+                 allowed_exit_node_ids, allowed_entry_node_ids, allow_direct_exit,
+                 credential_rev, traffic_used_bytes, traffic_reset_day,
+                 traffic_period_start_ms, suspended, updated_by, updated_at
+             )
+             VALUES ($1, $2, $3, '{{}}', '{{}}', FALSE, 0, $4, $5, $6, FALSE, $3, $7)
+             ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+                 traffic_used_bytes = vpn_user_grants.traffic_used_bytes + EXCLUDED.traffic_used_bytes,
+                 updated_at = EXCLUDED.updated_at
+             RETURNING {VPN_GRANT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(new_id)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(billed_i64)
+            .bind(i16::from(reset_day))
+            .bind(cur_start)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        let updated = row_to_grant(&row)?;
 
         let quota = updated.traffic_quota_bytes;
         let was_exceeded = quota.is_some_and(|q| prev_used >= q);
@@ -763,17 +1238,22 @@ impl VpnDao {
         let newly_exceeded_quota = !was_exceeded && now_exceeded && billed_bytes > 0;
 
         let final_grant = if newly_exceeded_quota {
-            self.grants
-                .collection()
-                .find_one_and_update(
-                    doc! { "tenant_id": tenant_id, "user_id": user_id },
-                    doc! {
-                        "$inc": { "credential_rev": 1_i64 },
-                        "$set": { "updated_at": DateTime::now() },
-                    },
-                )
-                .return_document(ReturnDocument::After)
-                .await?
+            let bump_sql = format!(
+                "UPDATE vpn_user_grants
+                 SET credential_rev = credential_rev + 1, updated_at = $3
+                 WHERE tenant_id = $1 AND user_id = $2
+                 RETURNING {VPN_GRANT_COLS}"
+            );
+            sqlx::query(&bump_sql)
+                .bind(tenant_id)
+                .bind(user_id)
+                .bind(meshharbor_id::now_ms_truncated())
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(map_pg_err)?
+                .as_ref()
+                .map(row_to_grant)
+                .transpose()?
                 .unwrap_or(updated)
         } else {
             updated
@@ -802,35 +1282,37 @@ impl VpnDao {
             .map(|g| g.traffic_reset_day.clamp(1, 28))
             .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY);
         let cur_start = billing_period_start_ms(now_ms, reset_day);
-        let now = DateTime::now();
+        let now = meshharbor_id::now_ms_truncated();
+        let new_id = ObjectId::new();
 
-        self.grants
-            .collection()
-            .find_one_and_update(
-                doc! { "tenant_id": tenant_id, "user_id": user_id },
-                doc! {
-                    "$set": {
-                        "traffic_used_bytes": 0_i64,
-                        "traffic_period_start_ms": cur_start,
-                        "updated_by": updated_by,
-                        "updated_at": now,
-                    },
-                    "$setOnInsert": {
-                        "tenant_id": tenant_id,
-                        "user_id": user_id,
-                        "allowed_exit_node_ids": Vec::<ObjectId>::new(),
-                        "allowed_entry_node_ids": Vec::<ObjectId>::new(),
-                        "allow_direct_exit": false,
-                        "traffic_reset_day": reset_day as i32,
-                        "suspended": false,
-                    },
-                    "$inc": { "credential_rev": 1_i64 },
-                },
-            )
-            .upsert(true)
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or(DaoError::NotFound)
+        let sql = format!(
+            "INSERT INTO vpn_user_grants (
+                 id, tenant_id, user_id,
+                 allowed_exit_node_ids, allowed_entry_node_ids, allow_direct_exit,
+                 credential_rev, traffic_used_bytes, traffic_reset_day,
+                 traffic_period_start_ms, suspended, updated_by, updated_at
+             )
+             VALUES ($1, $2, $3, '{{}}', '{{}}', FALSE, 1, 0, $4, $5, FALSE, $6, $7)
+             ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+                 traffic_used_bytes = 0,
+                 traffic_period_start_ms = EXCLUDED.traffic_period_start_ms,
+                 credential_rev = vpn_user_grants.credential_rev + 1,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = EXCLUDED.updated_at
+             RETURNING {VPN_GRANT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(new_id)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(i16::from(reset_day))
+            .bind(cur_start)
+            .bind(updated_by)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_grant(&row)
     }
 
     /// Atomically bump `credential_rev` on any grant in `tenant_id` that
@@ -840,24 +1322,20 @@ impl VpnDao {
         tenant_id: ObjectId,
         node_id: ObjectId,
     ) -> DaoResult<u64> {
-        let res = self
-            .grants
-            .collection()
-            .update_many(
-                doc! {
-                    "tenant_id": tenant_id,
-                    "$or": [
-                        { "allowed_exit_node_ids": node_id },
-                        { "allowed_entry_node_ids": node_id },
-                    ],
-                },
-                doc! {
-                    "$inc": { "credential_rev": 1_i64 },
-                    "$set": { "updated_at": DateTime::now() },
-                },
-            )
-            .await?;
-        Ok(res.modified_count)
+        let now = meshharbor_id::now_ms_truncated();
+        let res = sqlx::query(
+            "UPDATE vpn_user_grants
+             SET credential_rev = credential_rev + 1, updated_at = $3
+             WHERE tenant_id = $1
+               AND ($2 = ANY(allowed_exit_node_ids) OR $2 = ANY(allowed_entry_node_ids))",
+        )
+        .bind(tenant_id)
+        .bind(node_id)
+        .bind(now)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected())
     }
 
     // ── Admin transit policies (`vpn_transit_policies`) ─────────────────────
@@ -866,12 +1344,17 @@ impl VpnDao {
         &self,
         tenant_id: ObjectId,
     ) -> DaoResult<Vec<VpnTransitPolicy>> {
-        self.transit_policies
-            .find_many(
-                doc! { "tenant_id": tenant_id },
-                Some(doc! { "target_user_id": 1, "target_exit_node_id": 1 }),
-            )
+        let sql = format!(
+            "SELECT {VPN_TRANSIT_POLICY_COLS} FROM vpn_transit_policies
+             WHERE tenant_id = $1
+             ORDER BY target_user_id ASC NULLS FIRST, target_exit_node_id ASC NULLS FIRST"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_transit_policy).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -888,48 +1371,45 @@ impl VpnDao {
         fallback_to_auto: bool,
         updated_by: ObjectId,
     ) -> DaoResult<VpnTransitPolicy> {
-        let exit_bson = target_exit_node_id
-            .map(bson::Bson::ObjectId)
-            .unwrap_or(bson::Bson::Null);
-        let user_bson = target_user_id
-            .map(bson::Bson::ObjectId)
-            .unwrap_or(bson::Bson::Null);
-        let mode_bson = bson::to_bson(&mode)?;
-        let chains_bson = bson::to_bson(&transit_chains)?;
-        let now = DateTime::now();
-        let policy = self
-            .transit_policies
-            .collection()
-            .find_one_and_update(
-                doc! {
-                    "tenant_id": tenant_id,
-                    "target_exit_node_id": exit_bson.clone(),
-                    "target_user_id": user_bson.clone(),
-                },
-                doc! {
-                    "$set": {
-                        "mode": mode_bson,
-                        "pinned_entry_node_ids": pinned_entry_node_ids,
-                        "protocol_order": protocol_order,
-                        "forbid_direct_udp": forbid_direct_udp,
-                        "transit_chains": chains_bson,
-                        "fallback_to_auto": fallback_to_auto,
-                        "updated_by": updated_by,
-                        "updated_at": now,
-                    },
-                    "$setOnInsert": {
-                        "tenant_id": tenant_id,
-                        "target_exit_node_id": exit_bson,
-                        "target_user_id": user_bson,
-                    },
-                    "$inc": { "revision": 1_i64 },
-                },
-            )
-            .upsert(true)
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or(DaoError::NotFound)?;
-        Ok(policy)
+        let chains_json = PgDaoHelpers::to_jsonb(&transit_chains)?;
+        let now = meshharbor_id::now_ms_truncated();
+        let new_id = ObjectId::new();
+        let sql = format!(
+            "INSERT INTO vpn_transit_policies (
+                 id, tenant_id, target_exit_node_id, target_user_id,
+                 mode, pinned_entry_node_ids, protocol_order, forbid_direct_udp,
+                 transit_chains, fallback_to_auto, revision, updated_by, updated_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11, $12)
+             ON CONFLICT ON CONSTRAINT uq_vpn_transit_policies_target DO UPDATE SET
+                 mode = EXCLUDED.mode,
+                 pinned_entry_node_ids = EXCLUDED.pinned_entry_node_ids,
+                 protocol_order = EXCLUDED.protocol_order,
+                 forbid_direct_udp = EXCLUDED.forbid_direct_udp,
+                 transit_chains = EXCLUDED.transit_chains,
+                 fallback_to_auto = EXCLUDED.fallback_to_auto,
+                 revision = vpn_transit_policies.revision + 1,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = EXCLUDED.updated_at
+             RETURNING {VPN_TRANSIT_POLICY_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(new_id)
+            .bind(tenant_id)
+            .bind(target_exit_node_id)
+            .bind(target_user_id)
+            .bind(transit_mode_to_str(mode))
+            .bind(&pinned_entry_node_ids)
+            .bind(&protocol_order)
+            .bind(forbid_direct_udp)
+            .bind(chains_json)
+            .bind(fallback_to_auto)
+            .bind(updated_by)
+            .bind(now)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row_to_transit_policy(&row)
     }
 
     pub async fn delete_transit_policy_by_scope(
@@ -938,22 +1418,19 @@ impl VpnDao {
         target_exit_node_id: Option<ObjectId>,
         target_user_id: Option<ObjectId>,
     ) -> DaoResult<bool> {
-        let exit_bson = target_exit_node_id
-            .map(bson::Bson::ObjectId)
-            .unwrap_or(bson::Bson::Null);
-        let user_bson = target_user_id
-            .map(bson::Bson::ObjectId)
-            .unwrap_or(bson::Bson::Null);
-        let res = self
-            .transit_policies
-            .collection()
-            .delete_one(doc! {
-                "tenant_id": tenant_id,
-                "target_exit_node_id": exit_bson,
-                "target_user_id": user_bson,
-            })
-            .await?;
-        Ok(res.deleted_count > 0)
+        let res = sqlx::query(
+            "DELETE FROM vpn_transit_policies
+             WHERE tenant_id = $1
+               AND target_exit_node_id IS NOT DISTINCT FROM $2
+               AND target_user_id IS NOT DISTINCT FROM $3",
+        )
+        .bind(tenant_id)
+        .bind(target_exit_node_id)
+        .bind(target_user_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn delete_transit_policy_by_id(
@@ -961,15 +1438,16 @@ impl VpnDao {
         tenant_id: ObjectId,
         policy_id: ObjectId,
     ) -> DaoResult<bool> {
-        let res = self
-            .transit_policies
-            .collection()
-            .delete_one(doc! {
-                "_id": policy_id,
-                "tenant_id": tenant_id,
-            })
-            .await?;
-        Ok(res.deleted_count > 0)
+        let res = sqlx::query(
+            "DELETE FROM vpn_transit_policies
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(policy_id)
+        .bind(tenant_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     // ── Per-account routing profiles (`vpn_user_profiles`) ──────────────────
@@ -979,9 +1457,17 @@ impl VpnDao {
         tenant_id: ObjectId,
         user_id: ObjectId,
     ) -> DaoResult<Option<VpnUserProfile>> {
-        self.profiles
-            .find_one(doc! { "tenant_id": tenant_id, "user_id": user_id })
+        let sql = format!(
+            "SELECT {VPN_PROFILE_COLS} FROM vpn_user_profiles \
+             WHERE tenant_id = $1 AND user_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(user_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_profile).transpose()
     }
 
     pub async fn upsert_profile(
@@ -990,50 +1476,131 @@ impl VpnDao {
         user_id: ObjectId,
         update: VpnUserProfileUpdate,
     ) -> DaoResult<VpnUserProfile> {
-        let route_mode_bson = bson::to_bson(&update.route_mode)?;
-        let selections_bson = bson::to_bson(&update.group_selections)?;
-        let now = DateTime::now();
-        let expected_revision = update.expected_revision;
-        let (filter, upsert) =
-            build_profile_upsert_filter_and_mode(tenant_id, user_id, expected_revision)?;
-        let update_doc = doc! {
-            "$set": {
-                "route_mode": route_mode_bson,
-                "template_preset": update.template_preset,
-                "group_selections": selections_bson,
-                "custom_rules": update.custom_rules,
-                "adblock_enabled": update.adblock_enabled,
-                "cn_bypass": update.cn_bypass,
-                "ipv6_policy": update.ipv6_policy,
-                "updated_at": now,
-            },
-            "$setOnInsert": {
-                "tenant_id": tenant_id,
-                "user_id": user_id,
-            },
-            "$inc": { "revision": 1_i64 },
-        };
-        let res = self
-            .profiles
-            .collection()
-            .find_one_and_update(filter, update_doc)
-            .upsert(upsert)
-            .return_document(ReturnDocument::After)
-            .await;
-        match res {
-            Ok(Some(profile)) => Ok(profile),
-            Ok(None) => match expected_revision {
-                Some(exp) => Err(DaoError::DuplicateKey(format!(
-                    "vpn profile revision conflict: expected revision {exp}"
-                ))),
-                None => Err(DaoError::NotFound),
-            },
-            Err(e) if expected_revision == Some(0) && is_mongo_duplicate_key(&e) => {
-                Err(DaoError::DuplicateKey(
-                    "vpn profile revision conflict: expected revision 0".to_string(),
-                ))
+        let cas_mode = resolve_profile_cas_mode(update.expected_revision)?;
+        let route_mode_str = route_mode_to_str(update.route_mode);
+        let selections_json = PgDaoHelpers::to_jsonb(&update.group_selections)?;
+        let now = meshharbor_id::now_ms_truncated();
+
+        match cas_mode {
+            ProfileCasMode::UnconditionalUpsert => {
+                let new_id = ObjectId::new();
+                let sql = format!(
+                    "INSERT INTO vpn_user_profiles (
+                         id, tenant_id, user_id, route_mode, template_preset,
+                         group_selections, custom_rules, adblock_enabled, cn_bypass,
+                         ipv6_policy, revision, updated_at
+                     )
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11)
+                     ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+                         route_mode = EXCLUDED.route_mode,
+                         template_preset = EXCLUDED.template_preset,
+                         group_selections = EXCLUDED.group_selections,
+                         custom_rules = EXCLUDED.custom_rules,
+                         adblock_enabled = EXCLUDED.adblock_enabled,
+                         cn_bypass = EXCLUDED.cn_bypass,
+                         ipv6_policy = EXCLUDED.ipv6_policy,
+                         revision = vpn_user_profiles.revision + 1,
+                         updated_at = EXCLUDED.updated_at
+                     RETURNING {VPN_PROFILE_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(new_id)
+                    .bind(tenant_id)
+                    .bind(user_id)
+                    .bind(route_mode_str)
+                    .bind(&update.template_preset)
+                    .bind(selections_json)
+                    .bind(&update.custom_rules)
+                    .bind(update.adblock_enabled)
+                    .bind(update.cn_bypass)
+                    .bind(&update.ipv6_policy)
+                    .bind(now)
+                    .fetch_one(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
+                row_to_profile(&row)
             }
-            Err(e) => Err(e.into()),
+            ProfileCasMode::CreateOrZeroRevisionCas => {
+                let new_id = ObjectId::new();
+                let sql = format!(
+                    "INSERT INTO vpn_user_profiles (
+                         id, tenant_id, user_id, route_mode, template_preset,
+                         group_selections, custom_rules, adblock_enabled, cn_bypass,
+                         ipv6_policy, revision, updated_at
+                     )
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11)
+                     ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+                         route_mode = EXCLUDED.route_mode,
+                         template_preset = EXCLUDED.template_preset,
+                         group_selections = EXCLUDED.group_selections,
+                         custom_rules = EXCLUDED.custom_rules,
+                         adblock_enabled = EXCLUDED.adblock_enabled,
+                         cn_bypass = EXCLUDED.cn_bypass,
+                         ipv6_policy = EXCLUDED.ipv6_policy,
+                         revision = vpn_user_profiles.revision + 1,
+                         updated_at = EXCLUDED.updated_at
+                     WHERE vpn_user_profiles.revision = 0
+                     RETURNING {VPN_PROFILE_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(new_id)
+                    .bind(tenant_id)
+                    .bind(user_id)
+                    .bind(route_mode_str)
+                    .bind(&update.template_preset)
+                    .bind(selections_json)
+                    .bind(&update.custom_rules)
+                    .bind(update.adblock_enabled)
+                    .bind(update.cn_bypass)
+                    .bind(&update.ipv6_policy)
+                    .bind(now)
+                    .fetch_optional(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
+                match row {
+                    Some(r) => row_to_profile(&r),
+                    None => Err(DaoError::Conflict(
+                        "vpn profile revision conflict: expected revision 0".to_string(),
+                    )),
+                }
+            }
+            ProfileCasMode::ExactRevisionCas(exp_i64) => {
+                let sql = format!(
+                    "UPDATE vpn_user_profiles
+                     SET route_mode = $4,
+                         template_preset = $5,
+                         group_selections = $6,
+                         custom_rules = $7,
+                         adblock_enabled = $8,
+                         cn_bypass = $9,
+                         ipv6_policy = $10,
+                         revision = revision + 1,
+                         updated_at = $11
+                     WHERE tenant_id = $1 AND user_id = $2 AND revision = $3
+                     RETURNING {VPN_PROFILE_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(user_id)
+                    .bind(exp_i64)
+                    .bind(route_mode_str)
+                    .bind(&update.template_preset)
+                    .bind(selections_json)
+                    .bind(&update.custom_rules)
+                    .bind(update.adblock_enabled)
+                    .bind(update.cn_bypass)
+                    .bind(&update.ipv6_policy)
+                    .bind(now)
+                    .fetch_optional(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
+                match row {
+                    Some(r) => row_to_profile(&r),
+                    None => Err(DaoError::Conflict(format!(
+                        "vpn profile revision conflict: expected revision {exp_i64}"
+                    ))),
+                }
+            }
         }
     }
 
@@ -1044,21 +1611,33 @@ impl VpnDao {
         tenant_id: ObjectId,
         agent_id: ObjectId,
     ) -> DaoResult<Option<VpnGatewayConfig>> {
-        self.gateway_configs
-            .find_one(doc! { "tenant_id": tenant_id, "agent_id": agent_id })
+        let sql = format!(
+            "SELECT {VPN_GATEWAY_CONFIG_COLS} FROM vpn_gateway_configs \
+             WHERE tenant_id = $1 AND agent_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(agent_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_gateway_config).transpose()
     }
 
     pub async fn list_gateway_configs(
         &self,
         tenant_id: ObjectId,
     ) -> DaoResult<Vec<VpnGatewayConfig>> {
-        self.gateway_configs
-            .find_many(
-                doc! { "tenant_id": tenant_id },
-                Some(doc! { "agent_id": 1 }),
-            )
+        let sql = format!(
+            "SELECT {VPN_GATEWAY_CONFIG_COLS} FROM vpn_gateway_configs \
+             WHERE tenant_id = $1 ORDER BY agent_id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_gateway_config).collect()
     }
 
     pub async fn list_gateway_configs_by_entitlement_user(
@@ -1066,19 +1645,22 @@ impl VpnDao {
         tenant_id: ObjectId,
         entitlement_user_id: ObjectId,
     ) -> DaoResult<Vec<VpnGatewayConfig>> {
-        self.gateway_configs
-            .find_many(
-                doc! {
-                    "tenant_id": tenant_id,
-                    "entitlement_user_id": entitlement_user_id,
-                },
-                Some(doc! { "agent_id": 1 }),
-            )
+        let sql = format!(
+            "SELECT {VPN_GATEWAY_CONFIG_COLS} FROM vpn_gateway_configs
+             WHERE tenant_id = $1 AND entitlement_user_id = $2
+             ORDER BY agent_id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(entitlement_user_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_gateway_config).collect()
     }
 
     /// Atomically update (or create) desired router gateway configuration,
-    /// incrementing `desired_rev` monotonically via `$inc` and marking `apply_state`
+    /// incrementing `desired_rev` monotonically and marking `apply_state`
     /// back to `pending`.
     ///
     /// When `expected_desired_rev` is `Some(0)` and no row exists yet, inserts the
@@ -1093,111 +1675,197 @@ impl VpnDao {
         spec: VpnGatewayDesiredUpdate,
         updated_by: ObjectId,
     ) -> DaoResult<Option<VpnGatewayConfig>> {
-        let gateway_mode_bson = bson::to_bson(&spec.gateway_mode)?;
-        let route_mode_bson = bson::to_bson(&spec.route_mode)?;
-        let selections_bson = bson::to_bson(&spec.group_selections)?;
-        let lan_fail_bson = bson::to_bson(&spec.lan_fail_policy)?;
-        let pending_bson = bson::to_bson(&VpnGatewayApplyStateDb::Pending)?;
-        let now = DateTime::now();
-
-        let update_doc = doc! {
-            "$set": {
-                "enabled": spec.enabled,
-                "gateway_mode": gateway_mode_bson,
-                "route_mode": route_mode_bson,
-                "template_preset": spec.template_preset,
-                "group_selections": selections_bson,
-                "custom_rules": spec.custom_rules,
-                "lan_fail_policy": lan_fail_bson,
-                "cn_bypass": spec.cn_bypass,
-                "ipv6_redir": spec.ipv6_redir,
-                "adblock_enabled": spec.adblock_enabled,
-                "dns_port": spec.dns_port as i32,
-                "allow_lan_proxy": spec.allow_lan_proxy,
-                "entitlement_user_id": spec.entitlement_user_id,
-                "apply_state": pending_bson,
-                "apply_error": bson::Bson::Null,
-                "updated_by": updated_by,
-                "updated_at": now,
-            },
-            "$setOnInsert": {
-                "tenant_id": tenant_id,
-                "agent_id": agent_id,
-                "applied_rev": 0_i64,
-                "active_paths": Vec::<bson::Document>::new(),
-            },
-            "$inc": { "desired_rev": 1_i64 },
-        };
+        let gateway_mode_str = gateway_mode_to_str(spec.gateway_mode);
+        let route_mode_str = route_mode_to_str(spec.route_mode);
+        let selections_json = PgDaoHelpers::to_jsonb(&spec.group_selections)?;
+        let lan_fail_str = lan_fail_policy_to_str(spec.lan_fail_policy);
+        let pending_str = gateway_apply_state_to_str(VpnGatewayApplyStateDb::Pending);
+        let dns_port_i32 = i32::from(spec.dns_port);
+        let now = meshharbor_id::now_ms_truncated();
 
         match expected_desired_rev {
             None => {
-                let row = self
-                    .gateway_configs
-                    .collection()
-                    .find_one_and_update(
-                        doc! { "tenant_id": tenant_id, "agent_id": agent_id },
-                        update_doc,
-                    )
-                    .upsert(true)
-                    .return_document(ReturnDocument::After)
-                    .await?;
-                Ok(row)
+                let new_id = ObjectId::new();
+                let sql = format!(
+                    "INSERT INTO vpn_gateway_configs (
+                         id, tenant_id, agent_id, desired_rev, enabled,
+                         gateway_mode, route_mode, template_preset, group_selections,
+                         custom_rules, lan_fail_policy, cn_bypass, ipv6_redir,
+                         adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id,
+                         applied_rev, apply_state, apply_error, active_paths,
+                         updated_by, updated_at
+                     )
+                     VALUES (
+                         $1, $2, $3, 1, $4,
+                         $5, $6, $7, $8,
+                         $9, $10, $11, $12,
+                         $13, $14, $15, $16,
+                         0, $17, NULL, '[]'::jsonb,
+                         $18, $19
+                     )
+                     ON CONFLICT (tenant_id, agent_id) DO UPDATE SET
+                         desired_rev = vpn_gateway_configs.desired_rev + 1,
+                         enabled = EXCLUDED.enabled,
+                         gateway_mode = EXCLUDED.gateway_mode,
+                         route_mode = EXCLUDED.route_mode,
+                         template_preset = EXCLUDED.template_preset,
+                         group_selections = EXCLUDED.group_selections,
+                         custom_rules = EXCLUDED.custom_rules,
+                         lan_fail_policy = EXCLUDED.lan_fail_policy,
+                         cn_bypass = EXCLUDED.cn_bypass,
+                         ipv6_redir = EXCLUDED.ipv6_redir,
+                         adblock_enabled = EXCLUDED.adblock_enabled,
+                         dns_port = EXCLUDED.dns_port,
+                         allow_lan_proxy = EXCLUDED.allow_lan_proxy,
+                         entitlement_user_id = EXCLUDED.entitlement_user_id,
+                         apply_state = EXCLUDED.apply_state,
+                         apply_error = NULL,
+                         updated_by = EXCLUDED.updated_by,
+                         updated_at = EXCLUDED.updated_at
+                     RETURNING {VPN_GATEWAY_CONFIG_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(new_id)
+                    .bind(tenant_id)
+                    .bind(agent_id)
+                    .bind(spec.enabled)
+                    .bind(gateway_mode_str)
+                    .bind(route_mode_str)
+                    .bind(&spec.template_preset)
+                    .bind(selections_json)
+                    .bind(&spec.custom_rules)
+                    .bind(lan_fail_str)
+                    .bind(spec.cn_bypass)
+                    .bind(spec.ipv6_redir)
+                    .bind(spec.adblock_enabled)
+                    .bind(dns_port_i32)
+                    .bind(spec.allow_lan_proxy)
+                    .bind(spec.entitlement_user_id)
+                    .bind(pending_str)
+                    .bind(updated_by)
+                    .bind(now)
+                    .fetch_optional(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
+                row.as_ref().map(row_to_gateway_config).transpose()
             }
             Some(0) => {
                 // Only valid if no config row exists yet (or row is at desired_rev == 0).
-                let existing = self.find_gateway_config(tenant_id, agent_id).await?;
-                if existing.as_ref().is_some_and(|e| e.desired_rev != 0) {
-                    return Ok(None);
-                }
-                let res = self
-                    .gateway_configs
-                    .collection()
-                    .find_one_and_update(
-                        doc! {
-                            "tenant_id": tenant_id,
-                            "agent_id": agent_id,
-                            "$or": [
-                                { "desired_rev": 0_i64 },
-                                { "desired_rev": { "$exists": false } },
-                            ],
-                        },
-                        update_doc,
-                    )
-                    .upsert(true)
-                    .return_document(ReturnDocument::After)
-                    .await;
-                match res {
-                    Ok(row) => Ok(row),
-                    Err(e)
-                        if matches!(
-                            &*e.kind,
-                            mongodb::error::ErrorKind::Write(
-                                mongodb::error::WriteFailure::WriteError(w)
-                            ) if w.code == 11000
-                        ) =>
-                    {
-                        Ok(None)
-                    }
-                    Err(e) => Err(e.into()),
-                }
+                let new_id = ObjectId::new();
+                let sql = format!(
+                    "INSERT INTO vpn_gateway_configs (
+                         id, tenant_id, agent_id, desired_rev, enabled,
+                         gateway_mode, route_mode, template_preset, group_selections,
+                         custom_rules, lan_fail_policy, cn_bypass, ipv6_redir,
+                         adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id,
+                         applied_rev, apply_state, apply_error, active_paths,
+                         updated_by, updated_at
+                     )
+                     VALUES (
+                         $1, $2, $3, 1, $4,
+                         $5, $6, $7, $8,
+                         $9, $10, $11, $12,
+                         $13, $14, $15, $16,
+                         0, $17, NULL, '[]'::jsonb,
+                         $18, $19
+                     )
+                     ON CONFLICT (tenant_id, agent_id) DO UPDATE SET
+                         desired_rev = vpn_gateway_configs.desired_rev + 1,
+                         enabled = EXCLUDED.enabled,
+                         gateway_mode = EXCLUDED.gateway_mode,
+                         route_mode = EXCLUDED.route_mode,
+                         template_preset = EXCLUDED.template_preset,
+                         group_selections = EXCLUDED.group_selections,
+                         custom_rules = EXCLUDED.custom_rules,
+                         lan_fail_policy = EXCLUDED.lan_fail_policy,
+                         cn_bypass = EXCLUDED.cn_bypass,
+                         ipv6_redir = EXCLUDED.ipv6_redir,
+                         adblock_enabled = EXCLUDED.adblock_enabled,
+                         dns_port = EXCLUDED.dns_port,
+                         allow_lan_proxy = EXCLUDED.allow_lan_proxy,
+                         entitlement_user_id = EXCLUDED.entitlement_user_id,
+                         apply_state = EXCLUDED.apply_state,
+                         apply_error = NULL,
+                         updated_by = EXCLUDED.updated_by,
+                         updated_at = EXCLUDED.updated_at
+                     WHERE vpn_gateway_configs.desired_rev = 0
+                     RETURNING {VPN_GATEWAY_CONFIG_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(new_id)
+                    .bind(tenant_id)
+                    .bind(agent_id)
+                    .bind(spec.enabled)
+                    .bind(gateway_mode_str)
+                    .bind(route_mode_str)
+                    .bind(&spec.template_preset)
+                    .bind(selections_json)
+                    .bind(&spec.custom_rules)
+                    .bind(lan_fail_str)
+                    .bind(spec.cn_bypass)
+                    .bind(spec.ipv6_redir)
+                    .bind(spec.adblock_enabled)
+                    .bind(dns_port_i32)
+                    .bind(spec.allow_lan_proxy)
+                    .bind(spec.entitlement_user_id)
+                    .bind(pending_str)
+                    .bind(updated_by)
+                    .bind(now)
+                    .fetch_optional(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
+                row.as_ref().map(row_to_gateway_config).transpose()
             }
             Some(expected) => {
                 let expected_i64 = i64::try_from(expected)
                     .map_err(|_| DaoError::Validation("desired_rev overflow".to_string()))?;
-                let row = self
-                    .gateway_configs
-                    .collection()
-                    .find_one_and_update(
-                        doc! {
-                            "tenant_id": tenant_id,
-                            "agent_id": agent_id,
-                            "desired_rev": expected_i64,
-                        },
-                        update_doc,
-                    )
-                    .return_document(ReturnDocument::After)
-                    .await?;
-                Ok(row)
+                let sql = format!(
+                    "UPDATE vpn_gateway_configs
+                     SET desired_rev = desired_rev + 1,
+                         enabled = $4,
+                         gateway_mode = $5,
+                         route_mode = $6,
+                         template_preset = $7,
+                         group_selections = $8,
+                         custom_rules = $9,
+                         lan_fail_policy = $10,
+                         cn_bypass = $11,
+                         ipv6_redir = $12,
+                         adblock_enabled = $13,
+                         dns_port = $14,
+                         allow_lan_proxy = $15,
+                         entitlement_user_id = $16,
+                         apply_state = $17,
+                         apply_error = NULL,
+                         updated_by = $18,
+                         updated_at = $19
+                     WHERE tenant_id = $1 AND agent_id = $2 AND desired_rev = $3
+                     RETURNING {VPN_GATEWAY_CONFIG_COLS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(agent_id)
+                    .bind(expected_i64)
+                    .bind(spec.enabled)
+                    .bind(gateway_mode_str)
+                    .bind(route_mode_str)
+                    .bind(&spec.template_preset)
+                    .bind(selections_json)
+                    .bind(&spec.custom_rules)
+                    .bind(lan_fail_str)
+                    .bind(spec.cn_bypass)
+                    .bind(spec.ipv6_redir)
+                    .bind(spec.adblock_enabled)
+                    .bind(dns_port_i32)
+                    .bind(spec.allow_lan_proxy)
+                    .bind(spec.entitlement_user_id)
+                    .bind(pending_str)
+                    .bind(updated_by)
+                    .bind(now)
+                    .fetch_optional(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
+                row.as_ref().map(row_to_gateway_config).transpose()
             }
         }
     }
@@ -1220,53 +1888,106 @@ impl VpnDao {
     ) -> DaoResult<Option<VpnGatewayConfig>> {
         let applied_i64 = i64::try_from(applied_rev)
             .map_err(|_| DaoError::Validation("applied_rev overflow".to_string()))?;
-        let state_bson = bson::to_bson(&apply_state)?;
-        let paths_bson = bson::to_bson(&active_paths)?;
-        let now = DateTime::now();
+        let state_str = gateway_apply_state_to_str(apply_state);
+        let paths_json = PgDaoHelpers::to_jsonb(&active_paths)?;
+        let caps_json = live_caps.as_ref().map(PgDaoHelpers::to_jsonb).transpose()?;
+        let now = meshharbor_id::now_ms_truncated();
 
-        let mut set_doc = doc! {
-            "applied_rev": applied_i64,
-            "apply_state": state_bson,
-            "apply_error": apply_error.map(bson::Bson::String).unwrap_or(bson::Bson::Null),
-            "applied_at": now,
-            "active_paths": paths_bson,
-            "updated_at": now,
-        };
-        if let Some(caps) = live_caps {
-            set_doc.insert("live_caps", bson::to_bson(&caps)?);
-        }
-
-        let row = self
-            .gateway_configs
-            .collection()
-            .find_one_and_update(
-                doc! {
-                    "tenant_id": tenant_id,
-                    "agent_id": agent_id,
-                    "$or": [
-                        { "applied_rev": { "$lte": applied_i64 } },
-                        { "applied_rev": { "$exists": false } },
-                    ],
-                },
-                doc! { "$set": set_doc },
-            )
-            .return_document(ReturnDocument::After)
-            .await?;
-        Ok(row)
+        let sql = format!(
+            "UPDATE vpn_gateway_configs
+             SET applied_rev = $3,
+                 apply_state = $4,
+                 apply_error = $5,
+                 applied_at = $6,
+                 active_paths = $7,
+                 live_caps = COALESCE($8, live_caps),
+                 updated_at = $6
+             WHERE tenant_id = $1
+               AND agent_id = $2
+               AND applied_rev <= $3
+             RETURNING {VPN_GATEWAY_CONFIG_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(agent_id)
+            .bind(applied_i64)
+            .bind(state_str)
+            .bind(apply_error)
+            .bind(now)
+            .bind(paths_json)
+            .bind(caps_json)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_gateway_config).transpose()
     }
 
     // ── OverlayNode VPN metadata provisioning ───────────────────────────────
+
+    async fn hydrate_retired_wg_keys(&self, nodes: &mut [OverlayNode]) -> DaoResult<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let node_ids: Vec<ObjectId> = nodes.iter().filter_map(|n| n.id).collect();
+        if node_ids.is_empty() {
+            return Ok(());
+        }
+        let rows = sqlx::query(
+            "SELECT node_id, public_key, key_epoch, retired_at, reason
+             FROM overlay_node_retired_keys
+             WHERE node_id = ANY($1::text[])
+             ORDER BY key_epoch ASC",
+        )
+        .bind(&node_ids)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut by_node: HashMap<ObjectId, Vec<RetiredWgKey>> = HashMap::new();
+        for row in rows {
+            let node_id: ObjectId = row.try_get("node_id").map_err(map_pg_err)?;
+            let key_epoch_i64: i64 = row.try_get("key_epoch").map_err(map_pg_err)?;
+            let reason: Option<String> = row.try_get("reason").map_err(map_pg_err)?;
+            by_node.entry(node_id).or_default().push(RetiredWgKey {
+                public_key: row.try_get("public_key").map_err(map_pg_err)?,
+                key_epoch: key_epoch_i64.clamp(0, i64::from(u32::MAX)) as u32,
+                retired_at: row.try_get("retired_at").map_err(map_pg_err)?,
+                reason: reason.unwrap_or_default(),
+            });
+        }
+        for node in nodes.iter_mut() {
+            if let Some(id) = node.id
+                && let Some(keys) = by_node.remove(&id)
+            {
+                node.retired_wg_keys = keys;
+            }
+        }
+        Ok(())
+    }
 
     pub async fn list_live_nodes_for_tenant(
         &self,
         tenant_id: ObjectId,
     ) -> DaoResult<Vec<OverlayNode>> {
-        self.overlay_nodes
-            .find_many(
-                doc! { "tenant_id": tenant_id, "deleted_at": bson::Bson::Null },
-                Some(doc! { "name": 1 }),
-            )
+        let sql = format!(
+            "SELECT {OVERLAY_NODE_COLS} FROM overlay_nodes
+             WHERE tenant_id = $1 AND deleted_at IS NULL
+             ORDER BY name ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
             .await
+            .map_err(map_pg_err)?;
+        let mut nodes: Vec<OverlayNode> = rows
+            .iter()
+            .map(row_to_overlay_node)
+            .collect::<DaoResult<_>>()?;
+        self.hydrate_retired_wg_keys(&mut nodes).await?;
+        Ok(nodes)
     }
 
     pub async fn find_live_node_in_tenant(
@@ -1274,9 +1995,21 @@ impl VpnDao {
         tenant_id: ObjectId,
         node_id: ObjectId,
     ) -> DaoResult<OverlayNode> {
-        self.overlay_nodes
-            .find_live_by_id_in_tenant(tenant_id, node_id)
+        let sql = format!(
+            "SELECT {OVERLAY_NODE_COLS} FROM overlay_nodes
+             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL"
+        );
+        let row = sqlx::query(&sql)
+            .bind(node_id)
+            .bind(tenant_id)
+            .fetch_optional(self.db.pool())
             .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        let mut node = row_to_overlay_node(&row)?;
+        self.hydrate_retired_wg_keys(std::slice::from_mut(&mut node))
+            .await?;
+        Ok(node)
     }
 
     /// Admin update of an [`OverlayNode`]'s VPN role, region, host, flow port,
@@ -1287,42 +2020,57 @@ impl VpnDao {
         node_id: ObjectId,
         update: VpnNodeProvisionUpdate,
     ) -> DaoResult<OverlayNode> {
-        let mut set_doc = doc! {
-            "vpn_role": bson::to_bson(&update.vpn_role)?,
-            "vpn_region": update.vpn_region.map(bson::Bson::String).unwrap_or(bson::Bson::Null),
-            "vpn_region_label": update.vpn_region_label.map(bson::Bson::String).unwrap_or(bson::Bson::Null),
-            "vpn_public_host": update.vpn_public_host.map(bson::Bson::String).unwrap_or(bson::Bson::Null),
-            "updated_at": DateTime::now(),
-        };
-        if let Some(port) = update.vpn_flow_port {
-            set_doc.insert("vpn_flow_port", port as i32);
-        } else {
-            set_doc.insert("vpn_flow_port", bson::Bson::Null);
-        }
-        if let Some(endpoints) = update.vpn_endpoints {
-            set_doc.insert("vpn_endpoints", bson::to_bson(&endpoints)?);
-        }
-        if let Some(secret_cfg) = update.vpn_node_secret_config {
-            set_doc.insert("vpn_node_secret_config", bson::to_bson(&secret_cfg)?);
-        }
-        if let Some(multiplier) = update.vpn_traffic_multiplier {
-            set_doc.insert("vpn_traffic_multiplier", multiplier);
-        }
+        let role_str = vpn_role_to_str(update.vpn_role);
+        let flow_port_i32 = update.vpn_flow_port.map(i32::from);
+        let endpoints_json = update
+            .vpn_endpoints
+            .as_ref()
+            .map(PgDaoHelpers::to_jsonb)
+            .transpose()?;
+        let secret_cfg_json = update
+            .vpn_node_secret_config
+            .as_ref()
+            .map(PgDaoHelpers::to_jsonb)
+            .transpose()?;
+        let now = meshharbor_id::now_ms_truncated();
 
-        self.overlay_nodes
-            .collection()
-            .find_one_and_update(
-                doc! {
-                    "_id": node_id,
-                    "tenant_id": tenant_id,
-                    "deleted_at": bson::Bson::Null,
-                    "temporary": bson::Bson::Null,
-                },
-                doc! { "$set": set_doc },
-            )
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or(DaoError::NotFound)
+        let sql = format!(
+            "UPDATE overlay_nodes
+             SET vpn_role = $3,
+                 vpn_region = $4,
+                 vpn_region_label = $5,
+                 vpn_public_host = $6,
+                 vpn_flow_port = $7,
+                 vpn_endpoints = COALESCE($8, vpn_endpoints),
+                 vpn_node_secret_config = COALESCE($9, vpn_node_secret_config),
+                 vpn_traffic_multiplier = COALESCE($10, vpn_traffic_multiplier),
+                 updated_at = $11
+             WHERE id = $1
+               AND tenant_id = $2
+               AND deleted_at IS NULL
+               AND temporary IS NULL
+             RETURNING {OVERLAY_NODE_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(node_id)
+            .bind(tenant_id)
+            .bind(role_str)
+            .bind(update.vpn_region)
+            .bind(update.vpn_region_label)
+            .bind(update.vpn_public_host)
+            .bind(flow_port_i32)
+            .bind(endpoints_json)
+            .bind(secret_cfg_json)
+            .bind(update.vpn_traffic_multiplier)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        let mut node = row_to_overlay_node(&row)?;
+        self.hydrate_retired_wg_keys(std::slice::from_mut(&mut node))
+            .await?;
+        Ok(node)
     }
 
     /// Update public ingress endpoints/flow port self-reported by an Entry/Exit
@@ -1336,43 +2084,55 @@ impl VpnDao {
         vpn_flow_port: Option<u16>,
         vpn_public_host: Option<&str>,
     ) -> DaoResult<Option<OverlayNode>> {
-        let mut set_doc = doc! {
-            "updated_at": DateTime::now(),
+        let endpoints_json = if !vpn_endpoints.is_empty() {
+            Some(PgDaoHelpers::to_jsonb(vpn_endpoints)?)
+        } else {
+            None
         };
-        let mut has_change = false;
-        if !vpn_endpoints.is_empty() {
-            set_doc.insert("vpn_endpoints", bson::to_bson(vpn_endpoints)?);
-            has_change = true;
-        }
-        if let Some(port) = vpn_flow_port {
-            set_doc.insert("vpn_flow_port", port as i32);
-            has_change = true;
-        }
-        if let Some(host) = vpn_public_host.map(str::trim).filter(|s| !s.is_empty()) {
-            set_doc.insert("vpn_public_host", host);
-            has_change = true;
-        }
-        if !has_change {
+        let flow_port_i32 = vpn_flow_port.map(i32::from);
+        let host_opt = vpn_public_host.map(str::trim).filter(|s| !s.is_empty());
+        if endpoints_json.is_none() && flow_port_i32.is_none() && host_opt.is_none() {
             return Ok(None);
         }
+        let now = meshharbor_id::now_ms_truncated();
 
-        let updated = self
-            .overlay_nodes
-            .collection()
-            .find_one_and_update(
-                doc! {
-                    "tenant_id": tenant_id,
-                    "node_ref.kind": "agent",
-                    "node_ref.id": agent_id,
-                    "deleted_at": bson::Bson::Null,
-                    "temporary": bson::Bson::Null,
-                    "vpn_role": { "$in": ["exit", "entry", "both"] },
-                },
-                doc! { "$set": set_doc },
-            )
-            .return_document(ReturnDocument::After)
-            .await?;
-        Ok(updated)
+        let sql = format!(
+            "UPDATE overlay_nodes
+             SET vpn_endpoints = COALESCE($3, vpn_endpoints),
+                 vpn_flow_port = COALESCE($4, vpn_flow_port),
+                 vpn_public_host = COALESCE($5, vpn_public_host),
+                 updated_at = $6
+             WHERE id = (
+                 SELECT id FROM overlay_nodes
+                 WHERE tenant_id = $1
+                   AND node_ref_kind = 'agent'
+                   AND node_ref_id = $2
+                   AND deleted_at IS NULL
+                   AND temporary IS NULL
+                   AND vpn_role IN ('exit', 'entry', 'both')
+                 LIMIT 1
+             )
+             RETURNING {OVERLAY_NODE_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(agent_id)
+            .bind(endpoints_json)
+            .bind(flow_port_i32)
+            .bind(host_opt)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        match row {
+            Some(r) => {
+                let mut node = row_to_overlay_node(&r)?;
+                self.hydrate_retired_wg_keys(std::slice::from_mut(&mut node))
+                    .await?;
+                Ok(Some(node))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -1471,7 +2231,7 @@ mod tests {
             expires_at_ms: None,
             suspended: false,
             updated_by: ObjectId::new(),
-            updated_at: DateTime::now(),
+            updated_at: meshharbor_id::now_ms_truncated(),
         };
         assert_eq!(effective_traffic_used_bytes(&grant, mar_14), 950_000);
         assert_eq!(effective_traffic_used_bytes(&grant, mar_15), 0);
@@ -1527,7 +2287,7 @@ mod tests {
             expires_at_ms: None,
             suspended: false,
             updated_by: ObjectId::new(),
-            updated_at: DateTime::now(),
+            updated_at: meshharbor_id::now_ms_truncated(),
         };
         assert_eq!(effective_max_concurrent_flows(false, Some(&g)), Some(64));
         assert_eq!(effective_max_concurrent_flows(true, Some(&g)), Some(64));
@@ -1536,79 +2296,105 @@ mod tests {
     }
 
     #[test]
-    fn profile_upsert_revision_predicate_handles_none_zero_and_positive() {
-        let tid = ObjectId::new();
-        let uid = ObjectId::new();
-
-        // Unconditional legacy upsert when `expected_revision` is None.
-        let (f_none, u_none) = build_profile_upsert_filter_and_mode(tid, uid, None).unwrap();
-        assert!(u_none);
-        assert_eq!(f_none, doc! { "tenant_id": tid, "user_id": uid });
-
-        // Initial creation / revision-0 CAS (`upsert: true` + unique index guards concurrent create).
-        let (f_zero, u_zero) = build_profile_upsert_filter_and_mode(tid, uid, Some(0)).unwrap();
-        assert!(u_zero);
+    fn profile_upsert_revision_predicate_handles_none_zero_positive_and_overflow() {
         assert_eq!(
-            f_zero,
-            doc! {
-                "tenant_id": tid,
-                "user_id": uid,
-                "$or": [
-                    { "revision": 0_i64 },
-                    { "revision": { "$exists": false } },
-                ],
-            }
+            resolve_profile_cas_mode(None).unwrap(),
+            ProfileCasMode::UnconditionalUpsert
         );
-
-        // Positive revision CAS (`upsert: false` + exact revision match).
-        let (f_pos, u_pos) = build_profile_upsert_filter_and_mode(tid, uid, Some(7)).unwrap();
-        assert!(!u_pos);
         assert_eq!(
-            f_pos,
-            doc! { "tenant_id": tid, "user_id": uid, "revision": 7_i64 }
+            resolve_profile_cas_mode(Some(0)).unwrap(),
+            ProfileCasMode::CreateOrZeroRevisionCas
         );
+        assert_eq!(
+            resolve_profile_cas_mode(Some(7)).unwrap(),
+            ProfileCasMode::ExactRevisionCas(7)
+        );
+        assert!(matches!(
+            resolve_profile_cas_mode(Some(u64::MAX)),
+            Err(DaoError::Validation(_))
+        ));
     }
-}
 
-fn is_mongo_duplicate_key(err: &mongodb::error::Error) -> bool {
-    match err.kind.as_ref() {
-        mongodb::error::ErrorKind::Command(ce) => ce.code == 11000,
-        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(we)) => {
-            we.code == 11000
-        }
-        _ => false,
+    #[test]
+    fn group_selections_unicode_and_emoji_keys_round_trip_jsonb() {
+        let mut map = BTreeMap::new();
+        map.insert("🚀 节点选择".to_string(), "🇭🇰 香港 IPLC".to_string());
+        map.insert("🍎 苹果.服务".to_string(), "🎯 全球直连".to_string());
+        map.insert("$special.key".to_string(), "AUTO".to_string());
+
+        let jsonb = PgDaoHelpers::to_jsonb(&map).expect("encode jsonb");
+        let decoded: BTreeMap<String, String> =
+            PgDaoHelpers::from_jsonb(jsonb).expect("decode jsonb");
+        assert_eq!(decoded, map);
     }
-}
 
-fn build_profile_upsert_filter_and_mode(
-    tenant_id: ObjectId,
-    user_id: ObjectId,
-    expected_revision: Option<u64>,
-) -> DaoResult<(bson::Document, bool)> {
-    match expected_revision {
-        None => Ok((doc! { "tenant_id": tenant_id, "user_id": user_id }, true)),
-        Some(0) => Ok((
-            doc! {
-                "tenant_id": tenant_id,
-                "user_id": user_id,
-                "$or": [
-                    { "revision": 0_i64 },
-                    { "revision": { "$exists": false } },
-                ],
-            },
-            true,
-        )),
-        Some(exp) => {
-            let exp_i64 = i64::try_from(exp)
-                .map_err(|_| DaoError::Validation("expected_revision overflow".to_string()))?;
-            Ok((
-                doc! {
-                    "tenant_id": tenant_id,
-                    "user_id": user_id,
-                    "revision": exp_i64,
-                },
-                false,
-            ))
+    #[test]
+    fn enum_sql_text_codecs_round_trip_and_reject_unknown() {
+        for mode in [
+            VpnTransitModeDb::Auto,
+            VpnTransitModeDb::PinChain,
+            VpnTransitModeDb::DirectOnly,
+        ] {
+            assert_eq!(
+                transit_mode_from_str(transit_mode_to_str(mode)).unwrap(),
+                mode
+            );
         }
+        assert!(transit_mode_from_str("bogus").is_err());
+
+        for mode in [
+            VpnRouteModeDb::Rule,
+            VpnRouteModeDb::Global,
+            VpnRouteModeDb::Direct,
+        ] {
+            assert_eq!(route_mode_from_str(route_mode_to_str(mode)).unwrap(), mode);
+        }
+        assert!(route_mode_from_str("bogus").is_err());
+
+        for mode in [
+            VpnGatewayModeDb::Off,
+            VpnGatewayModeDb::Proxy,
+            VpnGatewayModeDb::Tun,
+            VpnGatewayModeDb::RouterMix,
+        ] {
+            assert_eq!(
+                gateway_mode_from_str(gateway_mode_to_str(mode)).unwrap(),
+                mode
+            );
+        }
+        assert!(gateway_mode_from_str("bogus").is_err());
+
+        for policy in [
+            VpnLanFailPolicyDb::AvailabilityFirst,
+            VpnLanFailPolicyDb::StrictVpn,
+        ] {
+            assert_eq!(
+                lan_fail_policy_from_str(lan_fail_policy_to_str(policy)).unwrap(),
+                policy
+            );
+        }
+        assert!(lan_fail_policy_from_str("bogus").is_err());
+
+        for state in [
+            VpnGatewayApplyStateDb::Pending,
+            VpnGatewayApplyStateDb::Applied,
+            VpnGatewayApplyStateDb::Failed,
+        ] {
+            assert_eq!(
+                gateway_apply_state_from_str(gateway_apply_state_to_str(state)).unwrap(),
+                state
+            );
+        }
+        assert!(gateway_apply_state_from_str("bogus").is_err());
+
+        for role in [
+            VpnNodeRole::None,
+            VpnNodeRole::Exit,
+            VpnNodeRole::Entry,
+            VpnNodeRole::Both,
+        ] {
+            assert_eq!(vpn_role_from_str(vpn_role_to_str(role)).unwrap(), role);
+        }
+        assert!(vpn_role_from_str("bogus").is_err());
     }
 }

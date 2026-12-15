@@ -6,8 +6,8 @@
 //! naming this crate.
 
 use async_trait::async_trait;
-use bson::oid::ObjectId;
 use meshharbor_core::{AgentCtx, AgentMsgHandler, AgentSocketLifecycle};
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
     PrivacyActivityEvent, PrivacyActivityKind, RecordingActivityEvent, RecordingActivityKind,
     TransferActivityEvent, TransferActivityKind,
@@ -240,7 +240,7 @@ impl RemoteAgentSocket {
             bytes,
             duration_ms,
             reason: clip(reason),
-            at: bson::DateTime::now(),
+            at: now_ms_truncated(),
         };
         if let Err(e) = self.state.recording_activity.record(event).await {
             // Best-effort, like every activity log: never gates the session.
@@ -291,7 +291,7 @@ impl RemoteAgentSocket {
             controller_user_id,
             kind,
             reason,
-            at: bson::DateTime::now(),
+            at: now_ms_truncated(),
         };
         if let Err(e) = self.state.privacy_activity.record(event).await {
             // Best-effort, like every activity log: never gates the session.
@@ -341,7 +341,7 @@ impl RemoteAgentSocket {
             );
             return;
         }
-        let at = bson::DateTime::now();
+        let at = now_ms_truncated();
         let row = |kind, count, bytes, name_sha256| TransferActivityEvent {
             id: None,
             tenant_id: ctx.tenant_id,

@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 pub mod gpu;
 pub use gpu::{
@@ -474,6 +474,35 @@ pub struct NodeStatus {
     /// absent from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_version: Option<String>,
+    /// Whether this daemon supports streaming [`EventRevisions`] push updates
+    /// over [`Request::SubscribeEvents`]. Defaults to `false` on older daemons
+    /// and macOS delegated mode so clients fall back cleanly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_event_stream: bool,
+    /// Current monotonic [`EventRevisions`] snapshot when event streaming is
+    /// supported. Absent on older daemons and delegated modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions: Option<EventRevisions>,
+}
+
+/// Monotonic state-revision counters pushed by the daemon over
+/// [`Request::SubscribeEvents`] and mirrored on [`NodeStatus::revisions`].
+/// Thin clients (`meshharbor-desktop`) compare each counter against their last
+/// seen snapshot and refresh ONLY the affected surface — zero idle IPC when
+/// nothing changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventRevisions {
+    /// Signaling / overlay / device / peer / GPU-alert state changes.
+    pub status_rev: u64,
+    /// Smart Mesh VPN enabled / mode / exit / rule / group / template changes.
+    pub vpn_rev: u64,
+    /// Remote-control / consent / recording / keep-busy active session changes.
+    pub sessions_rev: u64,
+    /// Config / account / enrollment / invitation / profile changes.
+    pub config_rev: u64,
+    /// Self-updater status / staging changes.
+    pub update_rev: u64,
 }
 
 /// FR-138 — live physical-path probe & current egress summary surfaced in `mh status`.
@@ -1866,6 +1895,11 @@ pub enum Request {
     VpnProbe {
         group: String,
     },
+    /// Subscribe to monotonic [`EventRevisions`] push updates over a dedicated
+    /// LocalAPI connection. The daemon immediately pushes the current snapshot
+    /// (`Response::Events`) and then pushes a new `Response::Events` frame
+    /// whenever any revision counter advances, until the client disconnects.
+    SubscribeEvents,
 }
 
 /// Active Smart Multi-Hop path entry reported by [`LocalVpnStatus`].
@@ -2775,6 +2809,8 @@ pub enum Response {
     VpnStatus(Box<LocalVpnStatus>),
     /// Answer to [`Request::VpnProbe`].
     VpnProbe(Vec<LocalVpnProbeItem>),
+    /// Streaming push frame for [`Request::SubscribeEvents`].
+    Events(EventRevisions),
 }
 
 /// FR-85 — options for a LOCAL recording. The microphone and system audio are
@@ -4107,6 +4143,92 @@ pub trait LocalApiState: Send + Sync {
             message: "smart VPN probe is not supported on this daemon".into(),
         }
     }
+    /// Subscribe to streaming [`EventRevisions`] push updates. Default:
+    /// unsupported so existing mocks and older/delegated modes fail closed.
+    fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
+        Err(EventSubscribeError::Unsupported(
+            "event streaming is not supported on this daemon".into(),
+        ))
+    }
+}
+
+/// Default maximum concurrent [`Request::SubscribeEvents`] subscribers allowed
+/// per daemon instance so rogue local processes cannot exhaust daemon tasks or
+/// pipe/socket handles.
+pub const DEFAULT_MAX_EVENT_SUBSCRIBERS: usize = 8;
+
+/// Maximum wire size (bytes, including trailing `\n`) accepted for a single
+/// newline-delimited frame read by [`EventStream`]. Bounds client memory even
+/// against a corrupted stream or huge line.
+pub const MAX_EVENT_FRAME_BYTES: usize = 64 * 1024;
+
+/// Per-frame write timeout for [`Request::SubscribeEvents`] push frames so a
+/// stalled or dead subscriber is dropped immediately without blocking or
+/// holding an admission slot.
+pub const EVENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Bounded admission controller for concurrent [`Request::SubscribeEvents`]
+/// subscribers. Permits are released automatically on drop (disconnect, write
+/// timeout, or task abort).
+#[derive(Debug, Clone)]
+pub struct EventAdmission {
+    sem: Arc<tokio::sync::Semaphore>,
+    max: usize,
+}
+
+impl Default for EventAdmission {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_EVENT_SUBSCRIBERS)
+    }
+}
+
+impl EventAdmission {
+    pub fn new(max: usize) -> Self {
+        Self {
+            sem: Arc::new(tokio::sync::Semaphore::new(max)),
+            max,
+        }
+    }
+
+    /// Try to acquire one subscriber slot without blocking.
+    pub fn try_acquire(&self) -> Option<EventAdmissionPermit> {
+        self.sem
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|permit| EventAdmissionPermit { _permit: permit })
+    }
+
+    /// Number of currently active subscribers.
+    pub fn active(&self) -> usize {
+        self.max.saturating_sub(self.sem.available_permits())
+    }
+
+    /// Configured maximum concurrent subscribers.
+    pub fn capacity(&self) -> usize {
+        self.max
+    }
+}
+
+/// RAII admission permit for one active [`Request::SubscribeEvents`] stream.
+#[derive(Debug)]
+pub struct EventAdmissionPermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Active subscription returned by [`LocalApiState::subscribe_events`].
+pub struct EventSubscription {
+    pub rx: watch::Receiver<EventRevisions>,
+    pub permit: EventAdmissionPermit,
+}
+
+/// Failure modes for [`LocalApiState::subscribe_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventSubscribeError {
+    /// Daemon does not support event push (e.g. mock or macOS delegated mode).
+    Unsupported(String),
+    /// Concurrent subscriber cap reached ([`EventAdmission`]).
+    Saturated { max: usize },
 }
 
 /// FR-85 — the refusal a non-console caller gets for a recording verb.
@@ -4266,7 +4388,11 @@ pub fn person_may(req: &Request) -> bool {
         | Request::VpnStatus
         | Request::VpnApply(_)
         | Request::VpnSelectGroup { .. }
-        | Request::VpnProbe { .. } => true,
+        | Request::VpnProbe { .. }
+        // Opaque monotonic revision counters only (no secrets or endpoints):
+        // lets desktop companions on Linux system installs and macOS single-daemon
+        // root installs park idle polling loops over the person socket.
+        | Request::SubscribeEvents => true,
         Request::Flows
         | Request::CreateForward { .. }
         | Request::CreateSocks5 { .. }
@@ -4455,7 +4581,8 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::VpnStatus
         | Request::VpnApply(_)
         | Request::VpnSelectGroup { .. }
-        | Request::VpnProbe { .. } => Response::Error {
+        | Request::VpnProbe { .. }
+        | Request::SubscribeEvents => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
     }
@@ -4514,7 +4641,34 @@ where
             if line.trim().is_empty() {
                 continue;
             }
-            let resp = match serde_json::from_str::<Request>(&line) {
+            let parsed = serde_json::from_str::<Request>(&line);
+            if let Ok(Request::SubscribeEvents) = parsed {
+                if scope == Scope::Person && !person_may(&Request::SubscribeEvents) {
+                    write_response_line(&mut wr, &not_on_the_person_socket()).await?;
+                    continue;
+                }
+                match state.subscribe_events() {
+                    Ok(sub) => {
+                        let rd = lines.into_inner();
+                        return serve_event_stream(rd, wr, sub, EVENT_WRITE_TIMEOUT).await;
+                    }
+                    Err(EventSubscribeError::Unsupported(message)) => {
+                        write_response_line(&mut wr, &Response::Error { message }).await?;
+                        continue;
+                    }
+                    Err(EventSubscribeError::Saturated { max }) => {
+                        write_response_line(
+                            &mut wr,
+                            &Response::Error {
+                                message: format!("event stream subscriber limit reached ({max})"),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            }
+            let resp = match parsed {
                 // FR-27 P11 — on the person-at-the-device socket, anything but the
                 // safety surface is refused before any handler runs.
                 Ok(ref req) if scope == Scope::Person && !person_may(req) => {
@@ -4921,6 +5075,7 @@ where
                     state.vpn_select_group(&group, &member).await
                 }
                 Ok(Request::VpnProbe { group }) => state.vpn_probe(&group).await,
+                Ok(Request::SubscribeEvents) => unreachable!("handled above"),
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
@@ -4971,6 +5126,93 @@ where
     }
     .await;
     served
+}
+
+async fn write_response_line<W>(wr: &mut W, resp: &Response) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut out = serde_json::to_vec(resp).unwrap_or_else(|e| {
+        serde_json::to_vec(&Response::Error {
+            message: format!("encode error: {e}"),
+        })
+        .expect("Error response always serialises")
+    });
+    out.push(b'\n');
+    wr.write_all(&out).await?;
+    wr.flush().await
+}
+
+async fn write_event_frame<W>(
+    wr: &mut W,
+    revs: EventRevisions,
+    write_timeout: std::time::Duration,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut out = serde_json::to_vec(&Response::Events(revs)).map_err(std::io::Error::other)?;
+    out.push(b'\n');
+    match tokio::time::timeout(write_timeout, async {
+        wr.write_all(&out).await?;
+        wr.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "localapi: event stream write timed out",
+        )),
+    }
+}
+
+async fn serve_event_stream<R, W>(
+    mut rd: R,
+    mut wr: W,
+    sub: EventSubscription,
+    write_timeout: std::time::Duration,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let EventSubscription {
+        mut rx,
+        permit: _permit,
+    } = sub;
+    // Immediately push the current snapshot and mark it seen before awaiting changes.
+    let initial = *rx.borrow_and_update();
+    write_event_frame(&mut wr, initial, write_timeout).await?;
+
+    let mut discard = [0u8; 64];
+    loop {
+        tokio::select! {
+            biased;
+            read_res = rd.read(&mut discard) => match read_res {
+                // Client disconnected cleanly (EOF) or transport reset.
+                Ok(0) | Err(_) => return Ok(()),
+                Ok(n) => {
+                    // Dedicated event stream accepts no further client requests;
+                    // ignore stray whitespace and drop on unexpected frames.
+                    if discard[..n].iter().any(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t')) {
+                        return Ok(());
+                    }
+                }
+            },
+            changed = rx.changed() => match changed {
+                Ok(()) => {
+                    let next = *rx.borrow_and_update();
+                    if let Err(e) = write_event_frame(&mut wr, next, write_timeout).await {
+                        tracing::debug!(error = %e, "localapi: dropping slow/disconnected event subscriber");
+                        return Ok(());
+                    }
+                }
+                // Daemon shutting down (watch sender dropped).
+                Err(_) => return Ok(()),
+            },
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6087,6 +6329,15 @@ impl Client {
         }
     }
 
+    /// Construct a [`Client`] over any async duplex/byte stream (useful for
+    /// in-memory tests across crates without binding a real socket or pipe).
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::new(Box::new(stream))
+    }
+
     /// One newline-JSON round-trip — write the request, read one response line.
     /// Mirrors the server's [`serve_connection`] framing.
     pub async fn request(&mut self, req: &Request) -> std::io::Result<Response> {
@@ -7020,6 +7271,162 @@ impl Client {
             other => Err(unexpected_response(other)),
         }
     }
+
+    /// Consume this dedicated [`Client`] connection and upgrade it into a
+    /// bounded [`EventStream`] via [`Request::SubscribeEvents`].
+    ///
+    /// Performs the initial handshake immediately (sending `SubscribeEvents`
+    /// and reading the first bounded frame) so callers learn upfront whether
+    /// the daemon supports event push (`ErrorKind::Unsupported` for older
+    /// daemons or macOS delegated mode) or rejected the connection due to
+    /// [`EventAdmission`] saturation.
+    pub async fn into_event_stream(self) -> std::io::Result<EventStream> {
+        self.into_event_stream_with_limit(MAX_EVENT_FRAME_BYTES).await
+    }
+
+    async fn into_event_stream_with_limit(
+        mut self,
+        max_frame_bytes: usize,
+    ) -> std::io::Result<EventStream> {
+        let mut buf = serde_json::to_vec(&Request::SubscribeEvents)
+            .map_err(std::io::Error::other)?;
+        buf.push(b'\n');
+        self.stream.write_all(&buf).await?;
+        self.stream.flush().await?;
+
+        let line = read_bounded_line(&mut self.stream, max_frame_bytes)
+            .await?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "localapi: connection closed before initial event snapshot",
+                )
+            })?;
+        let resp: Response = serde_json::from_str(line.trim_end()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("localapi: invalid event frame json: {e}"),
+            )
+        })?;
+        match resp {
+            Response::Events(initial) => Ok(EventStream {
+                stream: self.stream,
+                pending_initial: Some(initial),
+                max_frame_bytes,
+            }),
+            Response::Error { message } => {
+                let lower = message.to_ascii_lowercase();
+                let kind = if is_unknown_verb(&message)
+                    || lower.contains("not supported")
+                    || lower.contains("unsupported")
+                {
+                    std::io::ErrorKind::Unsupported
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                Err(std::io::Error::new(kind, message))
+            }
+            other => Err(unexpected_response(other)),
+        }
+    }
+}
+
+/// Bounded streaming receiver for [`Request::SubscribeEvents`].
+///
+/// The first call to [`Self::next`] yields the initial [`EventRevisions`]
+/// snapshot received during [`Client::into_event_stream`]; subsequent calls
+/// await pushed updates from the daemon with a strict per-frame byte cap
+/// ([`MAX_EVENT_FRAME_BYTES`]).
+pub struct EventStream {
+    stream: tokio::io::BufReader<Box<dyn ClientStream>>,
+    pending_initial: Option<EventRevisions>,
+    max_frame_bytes: usize,
+}
+
+impl EventStream {
+    /// Inspect the initial [`EventRevisions`] snapshot if it has not yet been
+    /// yielded by [`Self::next`].
+    pub fn peek_initial(&self) -> Option<EventRevisions> {
+        self.pending_initial
+    }
+
+    /// Receive the next [`EventRevisions`] snapshot from the daemon.
+    /// Returns `Ok(None)` when the daemon closes the stream cleanly (EOF).
+    pub async fn next(&mut self) -> std::io::Result<Option<EventRevisions>> {
+        if let Some(initial) = self.pending_initial.take() {
+            return Ok(Some(initial));
+        }
+        loop {
+            let Some(line) = read_bounded_line(&mut self.stream, self.max_frame_bytes).await?
+            else {
+                return Ok(None);
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resp: Response = serde_json::from_str(trimmed).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("localapi: invalid event frame json: {e}"),
+                )
+            })?;
+            return match resp {
+                Response::Events(revs) => Ok(Some(revs)),
+                Response::Error { message } => Err(std::io::Error::other(message)),
+                other => Err(unexpected_response(other)),
+            };
+        }
+    }
+}
+
+/// Read one `\n`-terminated UTF-8 line with a hard upper bound of `max_bytes`
+/// bytes BEFORE growing the buffer, so an oversize or unterminated frame can
+/// never trigger unbounded allocation.
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "localapi: connection closed mid-frame",
+            ));
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("localapi: event frame exceeds {max_frame_bytes}-byte limit", max_frame_bytes = max_bytes),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let line = String::from_utf8(buf).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("localapi: invalid utf-8 event frame: {e}"),
+                )
+            })?;
+            return Ok(Some(line));
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("localapi: event frame exceeds {max_bytes}-byte limit"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
 }
 
 /// FR-84 D3 — what a daemon said to [`Request::RestartDaemon`], classified
@@ -7489,7 +7896,7 @@ mod tests {
         assert_eq!(old.lan_captures, None);
     }
 
-    struct Mock;
+    pub(super) struct Mock;
     #[async_trait]
     impl LocalApiState for Mock {
         fn status(&self) -> NodeStatus {
@@ -7539,6 +7946,8 @@ mod tests {
                 management_path: None,
                 egress: None,
                 companion_version: None,
+                supports_event_stream: false,
+                revisions: None,
                 derp_inbound_drops: None,
                 netcheck: None,
                 pid: None,
@@ -12219,5 +12628,283 @@ mod personal_system_status_tests {
             modern_nonempty.custom_rules,
             Some(vec!["DOMAIN,a.com,DIRECT".to_string()])
         );
+    }
+
+    #[test]
+    fn event_revisions_and_node_status_backwards_compat() {
+        use crate::tests::Mock;
+        // Legacy daemon omits supports_event_stream and revisions -> defaults cleanly.
+        let base_json = serde_json::to_string(&Mock.status()).unwrap();
+        assert!(!base_json.contains("supports_event_stream"));
+        assert!(!base_json.contains("\"revisions\""));
+        let parsed: NodeStatus = serde_json::from_str(&base_json).unwrap();
+        assert!(!parsed.supports_event_stream);
+        assert_eq!(parsed.revisions, None);
+
+        // Modern daemon advertises capability and revisions.
+        let revs = EventRevisions {
+            status_rev: 3,
+            vpn_rev: 2,
+            sessions_rev: 5,
+            config_rev: 1,
+            update_rev: 4,
+        };
+        let mut modern = Mock.status();
+        modern.supports_event_stream = true;
+        modern.revisions = Some(revs);
+        let json = serde_json::to_string(&modern).unwrap();
+        assert!(json.contains("\"supports_event_stream\":true"));
+        let roundtrip: NodeStatus = serde_json::from_str(&json).unwrap();
+        assert!(roundtrip.supports_event_stream);
+        assert_eq!(roundtrip.revisions, Some(revs));
+
+        // Partial EventRevisions JSON from an older/newer peer fills missing fields with 0.
+        let partial: EventRevisions = serde_json::from_str(r#"{"status_rev":7}"#).unwrap();
+        assert_eq!(
+            partial,
+            EventRevisions {
+                status_rev: 7,
+                ..Default::default()
+            }
+        );
+
+        // Request/Response wire tag shapes.
+        assert_eq!(
+            serde_json::to_string(&Request::SubscribeEvents).unwrap(),
+            r#"{"t":"subscribe_events"}"#
+        );
+        assert!(person_may(&Request::SubscribeEvents));
+    }
+
+    struct EventStreamMock {
+        tx: watch::Sender<EventRevisions>,
+        admission: EventAdmission,
+    }
+
+    impl EventStreamMock {
+        fn new(max_subs: usize) -> Self {
+            let (tx, _) = watch::channel(EventRevisions {
+                status_rev: 1,
+                vpn_rev: 0,
+                sessions_rev: 0,
+                config_rev: 0,
+                update_rev: 0,
+            });
+            Self {
+                tx,
+                admission: EventAdmission::new(max_subs),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LocalApiState for EventStreamMock {
+        fn status(&self) -> NodeStatus {
+            NodeStatus {
+                supports_event_stream: true,
+                revisions: Some(*self.tx.borrow()),
+                ..crate::tests::Mock.status()
+            }
+        }
+        fn peers(&self) -> Vec<PeerInfo> {
+            Vec::new()
+        }
+        fn flows(&self) -> Vec<FlowInfo> {
+            Vec::new()
+        }
+        fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
+            let permit = self
+                .admission
+                .try_acquire()
+                .ok_or(EventSubscribeError::Saturated {
+                    max: self.admission.capacity(),
+                })?;
+            Ok(EventSubscription {
+                rx: self.tx.subscribe(),
+                permit,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_pushes_initial_and_updates_on_person_scope() {
+        let state = Arc::new(EventStreamMock::new(4));
+        let (c_io, s_io) = tokio::io::duplex(8192);
+        let st = state.clone();
+        let srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_io,
+                &*st,
+                ClientPeer {
+                    uid: Some(1000),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Person,
+            )
+            .await
+        });
+
+        let mut client = Client::from_stream(c_io);
+        let status = client.status().await.unwrap();
+        assert!(status.supports_event_stream);
+        assert_eq!(status.revisions.unwrap().status_rev, 1);
+
+        let mut stream = client.into_event_stream().await.unwrap();
+        assert_eq!(state.admission.active(), 1);
+        let initial = stream.next().await.unwrap().unwrap();
+        assert_eq!(initial.status_rev, 1);
+
+        state.tx.send_modify(|r| {
+            r.vpn_rev += 1;
+            r.sessions_rev += 2;
+        });
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status_rev, 1);
+        assert_eq!(updated.vpn_rev, 1);
+        assert_eq!(updated.sessions_rev, 2);
+
+        // Disconnect releases the admission permit promptly even with no further events.
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(2), srv)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.admission.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_admission_cap_and_cleanup() {
+        let state = Arc::new(EventStreamMock::new(2));
+        let mut streams = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let (c_io, s_io) = tokio::io::duplex(4096);
+            let st = state.clone();
+            servers.push(tokio::spawn(async move {
+                serve_connection(s_io, &*st).await
+            }));
+            let stream = Client::from_stream(c_io).into_event_stream().await.unwrap();
+            streams.push(stream);
+        }
+        assert_eq!(state.admission.active(), 2);
+
+        // Third concurrent subscriber must be refused cleanly.
+        let (c3, s3) = tokio::io::duplex(4096);
+        let st3 = state.clone();
+        let srv3 = tokio::spawn(async move { serve_connection(s3, &*st3).await });
+        let err = Client::from_stream(c3)
+            .into_event_stream()
+            .await
+            .err()
+            .expect("3rd subscriber should be rejected when cap=2");
+        assert!(
+            err.to_string().contains("subscriber limit reached (2)"),
+            "unexpected error: {err}"
+        );
+        srv3.await.unwrap().unwrap();
+        assert_eq!(state.admission.active(), 2);
+
+        // Drop one subscriber -> slot frees and a new subscriber succeeds.
+        streams.pop();
+        let finished = servers.pop().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), finished)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.admission.active(), 1);
+
+        let (c4, s4) = tokio::io::duplex(4096);
+        let st4 = state.clone();
+        let srv4 = tokio::spawn(async move { serve_connection(s4, &*st4).await });
+        let s4_stream = Client::from_stream(c4).into_event_stream().await.unwrap();
+        assert_eq!(state.admission.active(), 2);
+
+        drop(s4_stream);
+        drop(streams);
+        for h in servers {
+            h.await.unwrap().unwrap();
+        }
+        srv4.await.unwrap().unwrap();
+        assert_eq!(state.admission.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_unsupported_daemon_returns_unsupported_error() {
+        let state = Arc::new(crate::tests::Mock);
+        let (c_io, s_io) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move { serve_connection(s_io, &*state).await });
+        let err = Client::from_stream(c_io)
+            .into_event_stream()
+            .await
+            .err()
+            .expect("Mock does not support event stream");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn event_stream_rejects_oversize_frame_without_oom() {
+        let (c_io, mut s_io) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            // Read the SubscribeEvents request line.
+            let mut req = [0u8; 256];
+            let _ = s_io.read(&mut req).await;
+            // Send valid initial snapshot.
+            let initial = format!(
+                "{}\n",
+                serde_json::to_string(&Response::Events(EventRevisions::default())).unwrap()
+            );
+            s_io.write_all(initial.as_bytes()).await.unwrap();
+            s_io.flush().await.unwrap();
+            // Now stream an oversize frame exceeding the configured limit.
+            let junk = vec![b'x'; 512];
+            for _ in 0..8 {
+                if s_io.write_all(&junk).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut stream = Client::from_stream(c_io)
+            .into_event_stream_with_limit(256)
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap(), Some(EventRevisions::default()));
+        let err = stream
+            .next()
+            .await
+            .expect_err("oversize frame must fail with InvalidData");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds 256-byte limit"), "{err}");
+        drop(stream);
+        let _ = writer.await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_write_timeout_drops_stalled_client_and_releases_permit() {
+        let state = Arc::new(EventStreamMock::new(1));
+        // Tiny 16-byte duplex buffer so a non-reading client fills the pipe immediately.
+        let (c_io, s_io) = tokio::io::duplex(16);
+        let sub = state.subscribe_events().unwrap();
+        assert_eq!(state.admission.active(), 1);
+        let (s_rd, s_wr) = tokio::io::split(s_io);
+        let srv = tokio::spawn(async move {
+            serve_event_stream(s_rd, s_wr, sub, std::time::Duration::from_millis(50)).await
+        });
+
+        // Deliberately do NOT read from `c_io`: initial frame > 16 bytes stalls and times out.
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_err() || state.admission.active() == 0);
+        assert_eq!(state.admission.active(), 0);
+        drop(c_io);
     }
 }

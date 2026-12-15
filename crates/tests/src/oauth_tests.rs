@@ -69,10 +69,8 @@ async fn oauth_callback_without_code_returns_error() {
 async fn oauth_user_dao_find_or_create_new_user() {
     let app = TestApp::spawn().await;
 
-    let user = app
-        .db
-        .collection::<bson::Document>("users")
-        .count_documents(bson::doc! {})
+    let user: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM users")
+        .fetch_one(app.db.pool())
         .await
         .unwrap();
     assert_eq!(user, 0);
@@ -276,12 +274,12 @@ async fn unverified_oauth_email_never_links_into_an_existing_account() {
     assert!(victim_after.oauth_providers.is_empty());
 
     // ...and no second account was created behind the scenes.
-    let all_with_email = app
-        .db
-        .collection::<bson::Document>("users")
-        .count_documents(bson::doc! { "email": "victim@corp.example" })
-        .await
-        .unwrap();
+    let all_with_email: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM users WHERE email = $1")
+            .bind("victim@corp.example")
+            .fetch_one(app.db.pool())
+            .await
+            .unwrap();
     assert_eq!(all_with_email, 1, "no shadow account for the same address");
 
     // An unverified identity on a FRESH address is unaffected — it still gets
@@ -446,7 +444,7 @@ async fn an_unactivated_signup_cannot_hold_an_address_against_a_proven_identity(
 
     // The claim is evicted, not deleted — the row survives, it just no longer
     // owns the address, and says what it used to claim.
-    let evicted = dao.base.find_by_id(squatter.id.unwrap()).await.unwrap();
+    let evicted = dao.find_by_id(squatter.id.unwrap()).await.unwrap();
     assert!(
         evicted.email.ends_with("@unverified.invalid"),
         "evicted claim must release the address, got {}",

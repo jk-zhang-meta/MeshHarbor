@@ -25,7 +25,7 @@
 
 use std::time::Duration;
 
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -272,12 +272,13 @@ async fn a_live_session_outlives_its_devices_control_socket() {
         1,
         "one consent, at the session's start: {trail:?}"
     );
-    let sessions = app
-        .db
-        .collection::<bson::Document>("remote_sessions")
-        .count_documents(bson::doc! { "agent_id": agent })
-        .await
-        .unwrap();
+    let sessions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM remote_sessions WHERE agent_id = $1",
+    )
+    .bind(agent)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(sessions, 1, "no new session row");
 
     // Past the deadline every revocation has: the real device acknowledged

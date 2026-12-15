@@ -12,7 +12,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useAgentStore } from '@/stores/agents'
 import { useCapabilitiesStore } from '@/stores/capabilities'
-import type { DeviceListFacets, DeviceRow } from '@/stores/devices'
+import { useDeviceStore, type DeviceListFacets, type DeviceRow } from '@/stores/devices'
 import AgentsSection from '@/components/admin/AgentsSection.vue'
 import en from '@/locales/en.json'
 import zhCN from '@/locales/zh-CN.json'
@@ -378,5 +378,115 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
     expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TID}/device-invite`)
     expect(mockApi.delete).toHaveBeenCalledWith(`/tenant/${TID}/device-invite/inv-102`)
     expect(mockApi.delete).not.toHaveBeenCalledWith(`/tenant/${TID}/device-invite/inv-ended`)
+  })
+
+  it('reconciles grid membership & facets after hidden-tab changes and reconnects during in-flight loads (P1-23)', async () => {
+    let hiddenValue = false
+    const hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hiddenValue)
+    try {
+      const { wrapper: w } = await mountAgentsSection({
+        admin: true,
+        initialQuery: { presence: 'online' },
+      })
+      const deviceCalls = () =>
+        mockApi.get.mock.calls.filter(([url]) => String(url).includes(`/tenant/${TID}/device?`))
+      const initialCount = deviceCalls().length
+
+      // 1. Tab hides, WS presence flips a device offline while hidden, tab returns visible -> must reconcile.
+      hiddenValue = true
+      document.dispatchEvent(new Event('visibilitychange'))
+      useDeviceStore().applyPresence([{ agent_id: '66f000000000000000000101', presence: 'offline' }])
+      await flushPromises()
+      // No HTTP call while hidden.
+      expect(deviceCalls().length).toBe(initialCount)
+
+      hiddenValue = false
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(deviceCalls().length).toBe(initialCount + 1)
+
+      // 2. A WS reconnect arriving WHILE a grid fetch is already in flight must NOT be dropped;
+      //    once the in-flight fetch completes, one trailing reconciliation fetch must fire.
+      let resolveInFlight!: (v: unknown) => void
+      const origImpl = mockApi.get.getMockImplementation() as ((url: string) => unknown) | undefined
+      mockApi.get.mockImplementation((url: string) => {
+        if (url.includes(`/tenant/${TID}/device?`) && !resolveInFlight) {
+          return new Promise((r) => {
+            resolveInFlight = r
+          })
+        }
+        return origImpl?.(url)
+      })
+
+      const countBeforeInFlight = deviceCalls().length
+      // Trigger first fetch via visibility cycle
+      hiddenValue = true
+      document.dispatchEvent(new Event('visibilitychange'))
+      hiddenValue = false
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(deviceCalls().length).toBe(countBeforeInFlight + 1)
+      expect(resolveInFlight).toBeTypeOf('function')
+
+      // Reconnect fires WHILE that fetch is still in flight.
+      window.dispatchEvent(new CustomEvent('ws:reconnected'))
+      await flushPromises()
+
+      // Resolve the in-flight fetch -> trailing reconcile fetch MUST run automatically!
+      resolveInFlight({
+        items: [makeRow()],
+        total: 1,
+        page: 1,
+        per_page: 25,
+        total_pages: 1,
+        owners: [],
+        facets: makeFacets(),
+      })
+      await flushPromises()
+      expect(deviceCalls().length).toBe(countBeforeInFlight + 2)
+      expect(w.exists()).toBe(true)
+    } finally {
+      hiddenSpy.mockRestore()
+    }
+  })
+
+  it('formats generation-style daemon and desktop companion skew versions as v7 / v8 (P1-33)', async () => {
+    const { wrapper: w } = await mountAgentsSection({
+      admin: true,
+      rows: [makeRow({ version: '8.0.0' })],
+    })
+    const agentStore = useAgentStore()
+    agentStore.agents = [
+      {
+        id: '66f000000000000000000101',
+        tenant_id: TID,
+        owner_user_id: 'u-admin',
+        name: 'tokyo-exit',
+        machine_id: 'm-tokyo',
+        os: 'linux',
+        agent_version: '8.0.0',
+        companion_version: '7.0.0',
+        status: 'online',
+        presence: 'online',
+        is_online: true,
+        last_seen_at: '2026-12-14T00:00:00Z',
+        access_policy: {
+          consent_mode: 'prompt',
+          allowed_role_ids: [],
+          allowed_user_ids: [],
+          auto_terminate_idle_minutes: null,
+        },
+      } as never,
+    ]
+    await flushPromises()
+
+    const skew = w.find('.companion-skew')
+    expect(skew.exists()).toBe(true)
+    expect(skew.text()).toContain('v7')
+    expect(skew.text()).not.toContain('7.0.0')
+    expect(skew.attributes('title')).toContain('v7')
+    expect(skew.attributes('title')).toContain('v8')
+    expect(skew.attributes('title')).not.toContain('7.0.0')
+    expect(skew.attributes('title')).not.toContain('8.0.0')
   })
 })

@@ -17,7 +17,7 @@
 //! - [`turn_creds`]  — short-lived TURN credentials (HMAC over coturn shared secret)
 //! - [`turn_url`]    — port-correct TURN URL parsing + transport-variant expansion
 //! - [`audit`]       — write-side of the remote_audit collection
-//! - [`models`]      — Mongo-backed entities (Agent, RemoteSession, RemoteAuditEvent)
+//! - [`models`]      — PostgreSQL-backed entities (Agent, RemoteSession, RemoteAuditEvent)
 //! - [`hive`]        — FR-90 Hive vocabulary: session refusals, run states, limits
 //! - [`error`]       — unified error type
 //!
@@ -25,13 +25,12 @@
 //! bridge for N-watcher sessions lives in a sibling crate (`sfu`) and is
 //! invoked via a trait object passed into [`hub::Hub::new`].
 
-// P3e Phase 3: `audit` (the Mongo-backed DAO) and `hub` (the server-side
-// session hub, whose constructor takes an AuditSink) are SERVER-only — no
-// agent-side crate names either — and they are the only production code in
-// this crate that touches the mongodb driver. Gating them keeps the driver
-// (and ~40 transitive crates) out of every agent/CLI/tray/derp-relay binary;
-// `server` is a default feature, so api/services/tests are unchanged, and
-// agent-side consumers opt out with `default-features = false`.
+// P3e Phase 3: `audit` (the PostgreSQL-backed DAO) is SERVER-only — no
+// agent-side crate names it — and it is the only production code in this
+// crate that touches PostgreSQL / SQLx. Gating it keeps the database driver
+// out of every agent/CLI/tray/derp-relay binary; `server` is a default
+// feature, so api/services/tests are unchanged, and agent-side consumers opt
+// out with `default-features = false`.
 #[cfg(feature = "server")]
 pub mod audit;
 /// Shared hard-region and protected-management decision model. Authority-bearing

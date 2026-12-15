@@ -35,8 +35,8 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
 use dashmap::DashMap;
+use meshharbor_id::ObjectId;
 use meshharbor_mod_fleet::hub::{DispatchCtx, OrgPolicy};
 use meshharbor_remote_control::models::{ConsentMode, InputMode, SessionPolicy};
 use meshharbor_remote_control::signaling::{ClientMsg, Role};

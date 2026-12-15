@@ -20,6 +20,7 @@
  * never invent a problem on a healthy device.
  */
 import i18n from '@/plugins/i18n'
+import { formatDisplayVersion } from '@/utils/format'
 
 /** Read at call time, so a caller re-renders in the current language. */
 function t(key: string, named?: Record<string, unknown>): string {
@@ -101,7 +102,12 @@ export function updateStallChip(
     text: t('mh.stall.chip'),
     color: 'warning',
     tooltip:
-      t('mh.stall.tooltip', { version, behind, first: first.version, ago }) +
+      t('mh.stall.tooltip', {
+        version: formatDisplayVersion(version) || version,
+        behind,
+        first: formatDisplayVersion(first.version) || first.version,
+        ago,
+      }) +
       ' ' +
       (os === 'linux' ? t('mh.stall.remedyLinux') : t('mh.stall.remedyOther')),
   }

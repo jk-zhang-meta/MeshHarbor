@@ -103,13 +103,15 @@ impl From<DaoError> for ApiError {
     fn from(err: DaoError) -> Self {
         match err {
             DaoError::NotFound => ApiError::NotFound("Resource not found".to_string()),
-            DaoError::DuplicateKey(msg) => ApiError::Conflict(msg),
+            DaoError::DuplicateKey { detail, .. } => ApiError::Conflict(detail),
+            DaoError::Conflict(msg) => ApiError::Conflict(msg),
+            DaoError::InvalidInput(msg) => ApiError::BadRequest(msg),
             DaoError::Forbidden(msg) => ApiError::Forbidden(msg),
             DaoError::NotAMember => ApiError::NotAMember,
             DaoError::Validation(msg) => ApiError::Validation(msg),
-            DaoError::Mongo(e) => ApiError::Internal(e.to_string()),
-            DaoError::BsonSer(e) => ApiError::Internal(e.to_string()),
-            DaoError::BsonDe(e) => ApiError::Internal(e.to_string()),
+            DaoError::Sqlx(e) => ApiError::Internal(e.to_string()),
+            DaoError::Json(e) => ApiError::Internal(e.to_string()),
+            DaoError::Other(msg) => ApiError::Internal(msg),
         }
     }
 }

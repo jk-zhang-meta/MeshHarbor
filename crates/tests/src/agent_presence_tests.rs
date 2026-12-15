@@ -10,7 +10,9 @@
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use serde_json::{Value, json};
+use sqlx::Row as _;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 /// Normal authenticated hello publication must reach the ordinary Fleet DTO,
@@ -310,7 +312,7 @@ async fn presence_online_cross_pod_via_redis() {
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
     // Sanity: pod 2's LOCAL hub genuinely doesn't know the agent.
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
     assert!(!app2.state.fleet().rc_hub.is_agent_online(aid));
     assert!(app1.state.fleet().rc_hub.is_agent_online(aid));
 
@@ -333,7 +335,7 @@ async fn rehome_race_keeps_newest_claim() {
     }
     let seeded = app1.seed_tenant("presy").await;
     let (agent_id, agent_token) = enroll(&app1, &seeded, "mach-presy-a").await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
 
     // Old socket on pod 1, then the agent re-homes to pod 2.
     let mut ws_old = connect_agent(&app1, &agent_token).await;
@@ -383,7 +385,7 @@ async fn rx_deadline_reaps_silent_socket() {
     .await;
     let seeded = app.seed_tenant("presz").await;
     let (agent_id, agent_token) = enroll(&app, &seeded, "mach-presz-a").await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
 
     let ws = connect_agent(&app, &agent_token).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -420,7 +422,7 @@ async fn shutdown_cleanup_marks_local_agents_offline() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("presw").await;
     let (agent_id, agent_token) = enroll(&app, &seeded, "mach-presw-a").await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
 
     let _ws = connect_agent(&app, &agent_token).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -518,23 +520,18 @@ async fn presence_sweep_transitions_stale_then_offline_once() {
     user_ws.next().await;
 
     let (agent_id, _token) = enroll(&app, &seeded, "mach-presp4-b").await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
 
-    use bson::doc;
-    let agents_coll = app.db.collection::<bson::Document>("agents");
-    // Fabricate the stranded shape: last broadcast said online, Mongo still
+    // Fabricate the stranded shape: last broadcast said online, DB still
     // says Online + fresh heartbeat, but no socket ever registered.
-    agents_coll
-        .update_one(
-            doc! { "_id": aid },
-            doc! { "$set": {
-                "status": "online",
-                "last_seen_at": bson::DateTime::now(),
-                "last_presence": "online",
-            } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents SET status = 'online', last_seen_at = $1, last_presence = 'online' WHERE id = $2",
+    )
+    .bind(now_ms_truncated())
+    .bind(aid)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
 
     let n = meshharbor_mod_fleet::presence::run_presence_sweep(app.state.fleet()).await;
     assert_eq!(n, 1, "fresh-heartbeat stranded row must announce stale");
@@ -546,12 +543,11 @@ async fn presence_sweep_transitions_stale_then_offline_once() {
     assert_eq!(n, 0, "repeat sweep with no transition must be silent");
 
     // Age the heartbeat past the 90 s freshness window ⇒ offline + heal.
-    let aged = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 120_000);
-    agents_coll
-        .update_one(
-            doc! { "_id": aid },
-            doc! { "$set": { "last_seen_at": aged } },
-        )
+    let aged = from_millis(now_ms_truncated().timestamp_millis() - 120_000);
+    sqlx::query("UPDATE agents SET last_seen_at = $1 WHERE id = $2")
+        .bind(aged)
+        .bind(aid)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let n = meshharbor_mod_fleet::presence::run_presence_sweep(app.state.fleet()).await;
@@ -559,17 +555,20 @@ async fn presence_sweep_transitions_stale_then_offline_once() {
     let ev = wait_for_event(&mut user_ws, "device:presence", 5).await;
     assert_eq!(ev["data"]["agents"][0]["presence"], "offline", "ev: {ev}");
 
-    let row = agents_coll
-        .find_one(doc! { "_id": aid })
+    let row = sqlx::query("SELECT status, last_presence FROM agents WHERE id = $1")
+        .bind(aid)
+        .fetch_one(app.db.pool())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(
-        row.get_str("status").unwrap(),
+        row.get::<String, _>("status"),
         "offline",
         "row status healed"
     );
-    assert_eq!(row.get_str("last_presence").unwrap(), "offline");
+    assert_eq!(
+        row.get::<Option<String>, _>("last_presence").as_deref(),
+        Some("offline")
+    );
 
     // Offline rows leave the scan set entirely.
     let n = meshharbor_mod_fleet::presence::run_presence_sweep(app.state.fleet()).await;
@@ -644,17 +643,14 @@ async fn stale_when_heartbeat_fresh_but_no_socket() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("presv").await;
     let (agent_id, _token) = enroll(&app, &seeded, "mach-presv-a").await;
-    let aid = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
 
     // Fabricate the stranded row directly: status Online + fresh
     // last_seen_at, no WS ever connected.
-    use bson::doc;
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": aid },
-            doc! { "$set": { "status": "online", "last_seen_at": bson::DateTime::now() } },
-        )
+    sqlx::query("UPDATE agents SET status = 'online', last_seen_at = $1 WHERE id = $2")
+        .bind(now_ms_truncated())
+        .bind(aid)
+        .execute(app.db.pool())
         .await
         .unwrap();
 
@@ -676,7 +672,7 @@ async fn a_displaced_connections_late_offline_leaves_the_newer_hello_online() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("p2552").await;
     let (agent_id, _) = enroll(&app, &seeded, "mach-2552").await;
-    let id = bson::oid::ObjectId::parse_str(&agent_id).unwrap();
+    let id = ObjectId::parse_str(&agent_id).unwrap();
     let dao = AgentDao::new(&app.db);
     for conn in ["the-old-connection", "the-new-connection"] {
         dao.update_hello(
@@ -694,7 +690,7 @@ async fn a_displaced_connections_late_offline_leaves_the_newer_hello_online() {
         .await
         .unwrap();
     }
-    let status = || async { dao.base.find_by_id(id).await.unwrap().status };
+    let status = || async { dao.find_by_id(id).await.unwrap().status };
     assert!(
         !dao.mark_offline_if_conn(id, "the-old-connection")
             .await

@@ -12,11 +12,13 @@
 //! of a permanent device stays 403, and no proof that is missing, stale,
 //! spent, of another machine, of the same org or not a person's approval
 //! removes anything.
-use bson::{doc, oid::ObjectId};
+use chrono::{DateTime, Utc};
+use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::NodeRef;
 use meshharbor_services::dao::overlay_network::OverlayNetworkDao;
 use meshharbor_services::dao::overlay_node::{NewOverlayNode, OverlayNodeDao};
 use serde_json::{Value, json};
+use sqlx::Row as _;
 
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 
@@ -180,17 +182,14 @@ async fn move_out(app: &TestApp, old_token: &str, new_token: &str) -> (u16, Valu
     (s, r.json().await.unwrap_or(Value::Null))
 }
 
-async fn row(app: &TestApp, agent_id: &str) -> bson::Document {
-    app.db
-        .collection::<bson::Document>("agents")
-        .find_one(doc! { "_id": oid(agent_id) })
-        .await
-        .unwrap()
-        .expect("the row (or its tombstone) is there")
-}
-
-fn is_live(d: &bson::Document) -> bool {
-    matches!(d.get("deleted_at"), None | Some(bson::Bson::Null))
+async fn is_live(app: &TestApp, agent_id: &str) -> bool {
+    let deleted_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT deleted_at FROM agents WHERE id = $1")
+            .bind(oid(agent_id))
+            .fetch_one(app.db.pool())
+            .await
+            .expect("the row (or its tombstone) is there");
+    deleted_at.is_none()
 }
 
 async fn listed(app: &TestApp, org: &SeededTenant, agent_id: &str) -> bool {
@@ -269,7 +268,7 @@ async fn a_device_moved_by_a_person_from_another_org_leaves_with_a_record_and_a_
         403,
         "self/unenroll of a permanent device"
     );
-    assert!(is_live(&row(&app, &a_id).await));
+    assert!(is_live(&app, &a_id).await);
 
     // B's person approves the same machine into B; the device enrolls there.
     let (b_id, b_token) = personal(&app, &b, machine).await;
@@ -284,31 +283,26 @@ async fn a_device_moved_by_a_person_from_another_org_leaves_with_a_record_and_a_
     );
 
     // AC2 — gone from A (a tombstone, never a delete), live in B.
-    let a_row = row(&app, &a_id).await;
-    assert!(!is_live(&a_row), "A's row is tombstoned");
-    assert!(is_live(&row(&app, &b_id).await));
+    assert!(!is_live(&app, &a_id).await, "A's row is tombstoned");
+    assert!(is_live(&app, &b_id).await);
     assert!(!listed(&app, &a, &a_id).await, "A no longer lists it");
     assert!(listed(&app, &b, &b_id).await, "B lists it");
-    let after = nodes.base.find_by_id(node.id.unwrap()).await.unwrap();
+    let after = nodes.find_by_id(node.id.unwrap()).await.unwrap();
     assert!(after.deleted_at.is_some(), "the overlay node is tombstoned");
-    let freed = networks.base.find_by_id(net.id.unwrap()).await.unwrap();
+    let freed = networks.find_by_id(net.id.unwrap()).await.unwrap();
     assert_eq!(freed.free_hosts, vec![1], "the host went back to A's pool");
 
     // A's audit has the entry, naming nothing of B.
-    let audits: Vec<bson::Document> = {
-        use futures::TryStreamExt;
-        app.db
-            .collection::<bson::Document>("device_move_audit")
-            .find(doc! { "tenant_id": oid(&a.tenant_id) })
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap()
-    };
+    let audits: Vec<(String, Option<String>, Value)> = sqlx::query_as(
+        "SELECT outcome, reason, payload FROM device_move_audit WHERE tenant_id = $1",
+    )
+    .bind(oid(&a.tenant_id))
+    .fetch_all(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(audits.len(), 1, "{audits:?}");
-    assert_eq!(audits[0].get_str("decision").unwrap(), "moved");
-    assert_eq!(audits[0].get_str("reason").unwrap(), "moved_to_other_org");
+    assert_eq!(audits[0].0, "moved");
+    assert_eq!(audits[0].1.as_deref(), Some("moved_to_other_org"));
     let text = format!("{audits:?}");
     let leaks = [
         b.tenant_id.as_str(),
@@ -323,31 +317,41 @@ async fn a_device_moved_by_a_person_from_another_org_leaves_with_a_record_and_a_
 
     // A's device admin got the notice; a plain member did not; it names no
     // one and nothing of B.
-    let notes = app.db.collection::<bson::Document>("notifications");
-    let admin_note = notes
-        .find_one(doc! { "user_id": oid(&a.admin.id), "notification_type": "device_moved" })
-        .await
-        .unwrap()
-        .expect("A's admin is told");
-    assert_eq!(
-        admin_note.get_object_id("tenant_id").unwrap(),
-        oid(&a.tenant_id)
-    );
-    let body_text = admin_note.get_str("body").unwrap();
+    let admin_note = sqlx::query(
+        "SELECT tenant_id, title, body, link, source FROM notifications \
+         WHERE user_id = $1 AND notification_type = 'device_moved'",
+    )
+    .bind(oid(&a.admin.id))
+    .fetch_optional(app.db.pool())
+    .await
+    .unwrap()
+    .expect("A's admin is told");
+    assert_eq!(admin_note.get::<ObjectId, _>("tenant_id"), oid(&a.tenant_id));
+    let body_text: String = admin_note.get("body");
     assert!(
         body_text.contains("moved to another organization by a person signed in at the device"),
         "{body_text}"
     );
-    let note_text = format!("{admin_note:?}");
+    let note_text = format!(
+        "{:?} {:?} {:?} {:?}",
+        admin_note.get::<String, _>("title"),
+        body_text,
+        admin_note.get::<Option<String>, _>("link"),
+        admin_note.get::<Value, _>("source"),
+    );
     for leak in leaks {
         assert!(!note_text.contains(leak), "the notice names {leak}");
     }
-    assert!(
-        notes
-            .find_one(doc! { "user_id": oid(&a.member.id), "notification_type": "device_moved" })
-            .await
-            .unwrap()
-            .is_none(),
+    let member_note_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM notifications \
+         WHERE user_id = $1 AND notification_type = 'device_moved'",
+    )
+    .bind(oid(&a.member.id))
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        member_note_count, 0,
         "a member without MANAGE_AGENTS is not told"
     );
 
@@ -393,53 +397,51 @@ async fn no_proof_that_is_missing_stale_spent_foreign_or_same_org_removes_anythi
 
     // A stale decision: approved 11 minutes ago.
     let (_, b_token) = personal(&app, &b, machine).await;
-    let logins = app.db.collection::<bson::Document>("device_login_requests");
-    let stale = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 11 * 60_000);
-    logins
-        .update_many(
-            doc! { "state": "consumed" },
-            doc! { "$set": { "decided_at": stale } },
-        )
+    let stale = from_millis(now_ms_truncated().timestamp_millis() - 11 * 60_000);
+    sqlx::query("UPDATE device_login_requests SET decided_at = $1 WHERE state = 'consumed'")
+        .bind(stale)
+        .execute(app.db.pool())
         .await
         .unwrap();
     let (s, _) = move_out(&app, &a_token, &b_token).await;
     assert_eq!(s, 403, "a stale approval");
-    assert!(
-        is_live(&row(&app, &a_id).await),
-        "nothing was removed so far"
-    );
+    assert!(is_live(&app, &a_id).await, "nothing was removed so far");
 
     // Fresh again: it moves A's row ...
     let (_, b_token) = personal(&app, &b, machine).await;
     let (s, body) = move_out(&app, &a_token, &b_token).await;
     assert_eq!(s, 200, "{body}");
-    assert!(!is_live(&row(&app, &a_id).await));
+    assert!(!is_live(&app, &a_id).await);
     // ... and it is spent: C's row of the same machine cannot ride it.
     let (s, _) = move_out(&app, &c_token, &b_token).await;
     assert_eq!(s, 403, "a proof removes one row");
-    assert!(is_live(&row(&app, &c_id).await));
+    assert!(is_live(&app, &c_id).await);
 
     // Every refusal is in A's or C's own audit, never B's.
-    let audit = app.db.collection::<bson::Document>("device_move_audit");
-    let refused_a = audit
-        .count_documents(doc! { "tenant_id": oid(&a.tenant_id), "decision": "refused" })
-        .await
-        .unwrap();
+    let refused_a: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM device_move_audit WHERE tenant_id = $1 AND outcome = 'refused'",
+    )
+    .bind(oid(&a.tenant_id))
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
     assert_eq!(refused_a, 6, "each refusal against A is recorded");
-    assert_eq!(
-        audit
-            .count_documents(doc! { "tenant_id": oid(&c.tenant_id), "decision": "refused" })
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        audit
-            .count_documents(doc! { "tenant_id": oid(&b.tenant_id) })
-            .await
-            .unwrap(),
-        0
-    );
+    let refused_c: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM device_move_audit WHERE tenant_id = $1 AND outcome = 'refused'",
+    )
+    .bind(oid(&c.tenant_id))
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(refused_c, 1);
+    let audit_b: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM device_move_audit WHERE tenant_id = $1",
+    )
+    .bind(oid(&b.tenant_id))
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit_b, 0);
 }
 
 #[tokio::test]
@@ -461,18 +463,17 @@ async fn what_stays_an_admin_decision_is_refused() {
             .contains("personal device"),
         "{body}"
     );
-    assert!(is_live(&row(&app, &a_id).await));
+    assert!(is_live(&app, &a_id).await);
 
     // A two-factor device refuses: moving it changes who controls it.
     let (tf_id, tf_token) = personal(&app, &a, "fr133-machine-2fa").await;
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": oid(&tf_id) },
-            doc! { "$set": { "capabilities.two_factor": true } },
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents SET capabilities = capabilities || '{\"two_factor\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(oid(&tf_id))
+    .execute(app.db.pool())
+    .await
+    .unwrap();
     let (_, b_token) = personal(&app, &b, "fr133-machine-2fa").await;
     let (s, body) = move_out(&app, &tf_token, &b_token).await;
     assert_eq!(s, 403, "{body}");
@@ -482,7 +483,7 @@ async fn what_stays_an_admin_decision_is_refused() {
             .unwrap_or_default()
             .contains("two-factor")
     );
-    assert!(is_live(&row(&app, &tf_id).await));
+    assert!(is_live(&app, &tf_id).await);
 
     // A temporary (invitation) device leaves with `mh leave`, never `self/move`.
     let (tmp_id, tmp_token) = temporary_device(&app, &a, "fr133-machine-temp").await;
@@ -496,16 +497,13 @@ async fn what_stays_an_admin_decision_is_refused() {
             .contains("mh leave"),
         "{body}"
     );
-    assert!(is_live(&row(&app, &tmp_id).await));
+    assert!(is_live(&app, &tmp_id).await);
 
     // An ephemeral device removes itself with `self/unenroll`, never `self/move`.
     let (eph_id, eph_token) = personal(&app, &a, "fr133-machine-eph").await;
-    app.db
-        .collection::<bson::Document>("agents")
-        .update_one(
-            doc! { "_id": oid(&eph_id) },
-            doc! { "$set": { "ephemeral": true } },
-        )
+    sqlx::query("UPDATE agents SET ephemeral = TRUE WHERE id = $1")
+        .bind(oid(&eph_id))
+        .execute(app.db.pool())
         .await
         .unwrap();
     let (_, b_token) = personal(&app, &b, "fr133-machine-eph").await;
@@ -518,7 +516,7 @@ async fn what_stays_an_admin_decision_is_refused() {
             .contains("self/unenroll"),
         "{body}"
     );
-    assert!(is_live(&row(&app, &eph_id).await));
+    assert!(is_live(&app, &eph_id).await);
 }
 
 #[tokio::test]
@@ -620,8 +618,8 @@ async fn cross_org_replace_preserves_secondary_orgs_and_handles_older_server_fal
     let out = remove_old_row(&leaving, &merged.agent_token).await;
     assert_eq!(out, MoveOut::Removed);
     assert_eq!(out.notice(), None);
-    assert!(!is_live(&row(&app_on, &a_id).await), "Org A row tombstoned");
-    assert!(is_live(&row(&app_on, &b_id).await), "Org B row stays live");
+    assert!(!is_live(&app_on, &a_id).await, "Org A row tombstoned");
+    assert!(is_live(&app_on, &b_id).await, "Org B row stays live");
 
     // 2. Kill switch off (403): keeps Org A's row and tells the person an admin must remove it.
     let app_off = app_with(false).await;
@@ -643,7 +641,7 @@ async fn cross_org_replace_preserves_secondary_orgs_and_handles_older_server_fal
             .unwrap()
             .contains("an admin there must remove it")
     );
-    assert!(is_live(&row(&app_off, &a_off_id).await));
+    assert!(is_live(&app_off, &a_off_id).await);
 
     // 3. Older server without `/api/agent/self/move` (404): keeps behaviour and tells the person.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -699,5 +697,5 @@ async fn the_kill_switch_answers_exactly_todays_refusal() {
         moved["message"].as_str(),
         Some(meshharbor_mod_fleet::agent::PERMANENT_SELF_REMOVAL_REFUSAL)
     );
-    assert!(is_live(&row(&app, &a_id).await));
+    assert!(is_live(&app, &a_id).await);
 }

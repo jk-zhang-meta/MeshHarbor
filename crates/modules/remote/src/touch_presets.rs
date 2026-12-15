@@ -23,9 +23,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use bson::{DateTime, oid::ObjectId};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::agent::fmt_dt;
 use meshharbor_remote_control::models::{TouchControl, TouchPreset, TouchPresetRequest};
 use meshharbor_services::dao::base::DaoError;
@@ -34,8 +34,7 @@ use tracing::{info, warn};
 
 use crate::{RemoteState, routes::refuse};
 
-/// A preset as the viewer reads it: ids as hex, the time as RFC 3339 (never a
-/// raw `bson::DateTime`, which serialises as an object).
+/// A preset as the viewer reads it: ids as hex, the time as RFC 3339.
 #[derive(Debug, Serialize)]
 pub struct TouchPresetView {
     pub id: String,
@@ -122,7 +121,7 @@ pub async fn create(
     if state.touch_presets.count(tid).await? >= TouchPreset::MAX_PER_TENANT {
         return Ok(refuse(StatusCode::CONFLICT, "too_many_presets"));
     }
-    let now = DateTime::now();
+    let now = now_ms_truncated();
     let mut preset = TouchPreset {
         id: None,
         tenant_id: tid,
@@ -139,7 +138,7 @@ pub async fn create(
             info!(tenant = %tid, preset = %id, by = %auth.user_id, "touch preset created");
             Ok((StatusCode::CREATED, Json(view(preset))).into_response())
         }
-        Err(DaoError::DuplicateKey(_)) => Ok(refuse(StatusCode::CONFLICT, "name_taken")),
+        Err(DaoError::DuplicateKey { .. }) => Ok(refuse(StatusCode::CONFLICT, "name_taken")),
         Err(e) => {
             warn!(tenant = %tid, error = %e, "touch preset: create failed");
             Err(e.into())
@@ -172,7 +171,7 @@ pub async fn update(
             Ok(Json(view(stored)).into_response())
         }
         Ok(None) => Err(ApiError::NotFound("Touch preset not found".into())),
-        Err(DaoError::DuplicateKey(_)) => Ok(refuse(StatusCode::CONFLICT, "name_taken")),
+        Err(DaoError::DuplicateKey { .. }) => Ok(refuse(StatusCode::CONFLICT, "name_taken")),
         Err(e) => {
             warn!(tenant = %tid, preset = %pid, error = %e, "touch preset: change failed");
             Err(e.into())

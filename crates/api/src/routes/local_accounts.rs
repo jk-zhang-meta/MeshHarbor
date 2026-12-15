@@ -10,7 +10,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use bson::oid::ObjectId;
+use meshharbor_id::ObjectId;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::device_share::valid_share_account;
 use meshharbor_remote_control::{
@@ -40,7 +40,7 @@ pub struct CreateAccount {
 async fn owned_device(state: &AppState, auth: &AuthUser, id: &str) -> Result<Agent, ApiError> {
     let id =
         ObjectId::parse_str(id).map_err(|_| ApiError::BadRequest("Invalid device ID".into()))?;
-    let agent = AgentDao::new(&state.db).base.find_by_id(id).await?;
+    let agent = AgentDao::new(&state.db).find_by_id(id).await?;
     if agent.owner_user_id != auth.user_id
         || agent.deleted_at.is_some()
         || agent.status == AgentStatus::Quarantined
@@ -49,7 +49,7 @@ async fn owned_device(state: &AppState, auth: &AuthUser, id: &str) -> Result<Age
             "Only the active device owner may do this".into(),
         ));
     }
-    let owner = state.users.base.find_by_id(auth.user_id).await?;
+    let owner = state.users.find_by_id(auth.user_id).await?;
     meshharbor_core::admission::require_user(state, &owner, None)?;
     if !matches!(agent.os, OsKind::Linux | OsKind::Macos) {
         return Err(ApiError::BadRequest(
