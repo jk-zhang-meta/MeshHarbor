@@ -3748,9 +3748,14 @@ async fn device_share_ssh_requires_its_own_account_and_never_inherits_the_policy
     };
     let ssh = json!({"ssh":true});
     assert_eq!(post(body(ssh.clone(), None)).await, 400, "no account");
-    for bad in ["", "  ", "root", "Root", "../etc", "a b", "a:b", "x\ny"] {
+    for bad in ["", "  ", "Root", "../etc", "a b", "a:b", "x\ny"] {
         assert_eq!(post(body(ssh.clone(), Some(bad))).await, 400, "{bad:?}");
     }
+    assert_eq!(
+        post(body(ssh.clone(), Some("root"))).await,
+        200,
+        "explicit root share is allowed when the owner chooses it"
+    );
     assert_eq!(
         post(body(json!({"desktop_view":true}), Some("alice"))).await,
         400,

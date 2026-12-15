@@ -181,8 +181,17 @@ pub(crate) fn decide(account: Option<&str>, privilege: Privilege) -> SharedFiles
 
 #[cfg(target_os = "linux")]
 fn as_named(name: &str, privilege: Privilege) -> Result<FsAs, String> {
-    // `exec`'s resolution: uid 0 is refused by name, so a share can never be
-    // pointed at root.
+    // SAFETY: reads this process's own credentials.
+    let euid = unsafe { libc::geteuid() };
+    if name == "root" {
+        return match privilege {
+            Privilege::Root if euid == 0 => Ok(FsAs::Daemon),
+            _ => Err(
+                "this device's agent does not run as root and cannot act as the share account root"
+                    .into(),
+            ),
+        };
+    }
     let account = match crate::fs_identity::Account::by_name(name) {
         Ok(a) => a,
         Err(e) => {
@@ -191,8 +200,6 @@ fn as_named(name: &str, privilege: Privilege) -> Result<FsAs, String> {
             ));
         }
     };
-    // SAFETY: reads this process's own credentials.
-    let euid = unsafe { libc::geteuid() };
     match privilege {
         Privilege::Root if euid == 0 => match crate::exec::account_home(name) {
             Ok(home) => Ok(FsAs::Person { account, home }),
@@ -210,11 +217,19 @@ fn as_named(name: &str, privilege: Privilege) -> Result<FsAs, String> {
 
 #[cfg(target_os = "macos")]
 fn as_named(name: &str, privilege: Privilege) -> Result<FsAs, String> {
+    // SAFETY: reads this process's own credentials.
+    let euid = unsafe { libc::geteuid() };
+    if name == "root" {
+        return match privilege {
+            Privilege::Root if euid == 0 => Ok(FsAs::Daemon),
+            _ => Err(
+                "this device's agent does not run as root and cannot act as the share account root"
+                    .into(),
+            ),
+        };
+    }
     match privilege {
-        // SAFETY: reads this process's own credentials.
-        Privilege::Unprivileged if uid_of(name) == Some(unsafe { libc::geteuid() }) => {
-            Ok(FsAs::Daemon)
-        }
+        Privilege::Unprivileged if uid_of(name) == Some(euid) => Ok(FsAs::Daemon),
         Privilege::Unprivileged => Err(format!(
             "this device's agent runs as a single user and cannot act as the share \
              account {name}"
@@ -351,7 +366,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_root_runs_as_the_share_account_and_never_as_root() {
+    fn linux_root_runs_as_the_share_account_including_explicit_root() {
         // SAFETY: reads our own credentials.
         if unsafe { libc::geteuid() } != 0 {
             return;
@@ -366,8 +381,16 @@ mod tests {
             }
             other => panic!("expected the share account, got {other:?}"),
         }
-        // uid 0 is refused by name, even on a root install.
-        assert!(refused(decide(Some("root"), Privilege::Root)).contains("not usable"));
+        // Explicit `root` on a root daemon runs as `FsAs::Daemon`; unprivileged
+        // installs still refuse `root`, and missing accounts stay refused.
+        assert!(matches!(
+            decide(Some("root"), Privilege::Root),
+            SharedFiles::As {
+                who: FsAs::Daemon,
+                ..
+            }
+        ));
+        assert!(refused(decide(Some("root"), Privilege::Unprivileged)).contains("cannot act as"));
         assert!(
             refused(decide(Some("no-such-account-mh"), Privilege::Root)).contains("not usable")
         );

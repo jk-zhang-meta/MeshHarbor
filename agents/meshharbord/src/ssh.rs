@@ -1160,8 +1160,8 @@ pub(crate) mod sshd {
             // refusal is deferred to run time (an `Err` here) so it can say
             // this on stderr; an auth failure cannot explain itself.
             let run_as = match crate::exec::RunAs::from_wire(&account_mode, account.as_deref()) {
-                Ok(crate::exec::RunAs::Daemon) if deny_daemon_grants => Err(
-                    "this device refuses ssh sessions that run as the daemon identity \
+                Ok(ref r) if deny_daemon_grants && r.is_privileged() => Err(
+                    "this device refuses ssh sessions that run as root or the daemon identity \
                      (ssh_max_privilege = console_user). Ask for console_user instead."
                         .to_string(),
                 ),
@@ -7361,6 +7361,27 @@ mod tests {
                 "ssh_max_privilege = {value:?} should arm={armed}"
             );
         }
+    }
+
+    #[test]
+    fn named_root_grant_is_allowed_when_unrestricted_and_refused_under_console_user_ceiling() {
+        let mut root_grant = test_grant(None, 0);
+        root_grant.account_mode = "named".into();
+        root_grant.account = Some("root".into());
+
+        let allowed =
+            super::sshd::ResolvedSessionPolicy::from_grant(root_grant.clone(), test_peer(), false);
+        assert_eq!(
+            allowed.run_as.expect("explicit named root allowed without ceiling"),
+            crate::exec::RunAs::Named("root".into())
+        );
+
+        let refused =
+            super::sshd::ResolvedSessionPolicy::from_grant(root_grant, test_peer(), true);
+        let err = refused
+            .run_as
+            .expect_err("ssh_max_privilege = console_user must still refuse named root");
+        assert!(err.contains("ssh_max_privilege = console_user"), "{err}");
     }
 
     // ── Operator consent ──────────────────────────────────────────────────

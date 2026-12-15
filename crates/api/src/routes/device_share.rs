@@ -337,14 +337,6 @@ fn validate(body: &mut CreateShare) -> Result<(), ApiError> {
                 "A device account is chosen only for an SSH or file share".into(),
             ));
         }
-        // The device refuses to become uid 0 by name (`exec.rs`), so a root share could
-        // never connect: root rights come from an administrator account instead.
-        (Some(a), _, _) if a == "root" => {
-            return Err(ApiError::BadRequest(
-                "root cannot be shared directly; create an administrator account for the recipient"
-                    .into(),
-            ));
-        }
         (Some(a), _, _) if !valid_share_account(a) => {
             return Err(ApiError::BadRequest(
                 "The device account must be a Linux/macOS user name (lowercase letters, digits, _ and -)"
@@ -691,12 +683,14 @@ mod tests {
     }
 
     #[test]
-    fn a_file_share_may_carry_a_valid_account_and_root_or_junk_is_refused() {
-        let mut b = files_body(Some("alice"));
-        validate(&mut b).unwrap();
+    fn a_file_share_may_carry_a_valid_account_including_root_and_junk_is_refused() {
+        for ok in ["alice", "root"] {
+            let mut b = files_body(Some(ok));
+            validate(&mut b).unwrap();
+        }
         let mut b = files_body(None);
         validate(&mut b).unwrap(); // the OS half decides whether one is required
-        for bad in ["root", "Alice", "a b", "../x"] {
+        for bad in ["Root", "a b", "../x"] {
             let mut b = files_body(Some(bad));
             assert!(validate(&mut b).is_err(), "{bad:?}");
         }

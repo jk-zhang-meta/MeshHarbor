@@ -205,7 +205,6 @@ async function create() {
   if (!OBJECT_ID.test(deviceId.value ?? '') || !recipient || recipient.length > 320 || lifetime === null || (!desktopView.value && !files.value && !ssh.value)) { error.value = t('mh.shares.invalid'); return }
   const account = sshAccount.value.trim()
   const withAccount = needsAccount.value
-  if (withAccount && account === 'root') { error.value = t('mh.shares.sshRootRefused'); return }
   if (withAccount && !SHARE_ACCOUNT.test(account)) { error.value = t(ssh.value ? 'mh.shares.sshAccountInvalid' : 'mh.shares.filesAccountInvalid'); return }
   const user = auth.user?.id, identity = identityGeneration, attempt = generation; saving.value = true; error.value = ''
   try { await api.post('/device-shares', { device_id: deviceId.value, recipient, permissions: { ssh: ssh.value, desktop_view: desktopView.value, desktop_control: desktopView.value && desktopControl.value, files_read: files.value, files_write: files.value }, tcp_ports: [], ...lifetime, ...(withAccount ? { ssh_account: account } : {}) })

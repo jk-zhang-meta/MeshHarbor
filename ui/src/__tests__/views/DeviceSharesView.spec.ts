@@ -68,7 +68,7 @@ describe('single-device SSH share authorization and truthful native instructions
       expect(wrapper!.text()).toContain('Enter the device account for SSH')
     }
     await account('root'); await wrapper!.get('form').trigger('submit'); await flushPromises()
-    expect(api.post).not.toHaveBeenCalled(); expect(wrapper!.text()).toContain('root cannot be shared directly')
+    expect(api.post).toHaveBeenCalledWith('/device-shares', expect.objectContaining({ ssh_account: 'root' }))
   })
   it('asks the device for its accounts and lets one be picked instead of typed', async () => {
     await open(); await form(); await checkbox('share-desktop-permission', false); await checkbox('share-ssh-permission', true); await flushPromises()
@@ -200,11 +200,14 @@ describe('a recipient\'s file transfers run as a chosen account, never as root',
     await account('alice'); await wrapper!.get('form').trigger('submit'); await flushPromises()
     expect(api.post).toHaveBeenCalledWith('/device-shares', expect.objectContaining({ permissions: { ...no, files_read: true, files_write: true }, ssh_account: 'alice' }))
   })
-  it('refuses root as the files account on macOS too', async () => {
+  it('allows explicit root and refuses malformed accounts for macOS file shares', async () => {
     ownedAs('macos')
-    await open(); await form(); await checkbox('share-files-permission', true); await account('root')
+    await open(); await form(); await checkbox('share-files-permission', true); await account('../etc')
     await wrapper!.get('form').trigger('submit'); await flushPromises()
     expect(api.post).not.toHaveBeenCalled()
+    await account('root')
+    await wrapper!.get('form').trigger('submit'); await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/device-shares', expect.objectContaining({ permissions: { ...no, desktop_view: true, files_read: true, files_write: true }, ssh_account: 'root' }))
   })
   it('takes no account for a Windows device: its file shares run as the device\'s own user', async () => {
     ownedAs('windows')

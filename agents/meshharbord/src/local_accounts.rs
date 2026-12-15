@@ -32,8 +32,20 @@ pub fn handle(cfg: &AgentConfig, op: &LocalAccountOp) -> Result<Vec<LocalAccount
                 .into(),
         );
     }
+    let include_root = {
+        #[cfg(unix)]
+        {
+            // SAFETY: reads this process's own credentials.
+            let is_root = unsafe { libc::geteuid() } == 0;
+            is_root && cfg.ssh_max_privilege.as_deref() != Some("console_user")
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
     match op {
-        LocalAccountOp::List => imp::list(),
+        LocalAccountOp::List => imp::list(include_root),
         LocalAccountOp::Create { name, admin } => {
             if !valid_name(name) {
                 return Err(
@@ -50,7 +62,7 @@ pub fn handle(cfg: &AgentConfig, op: &LocalAccountOp) -> Result<Vec<LocalAccount
                 );
             }
             imp::create(name, *admin)?;
-            imp::list()
+            imp::list(include_root)
         }
     }
 }
@@ -163,15 +175,27 @@ fn require_root() -> Result<(), String> {
 mod imp {
     use super::*;
 
-    /// Login accounts from `/etc/passwd` only: a regular uid and a real shell.
-    pub fn list() -> Result<Vec<LocalAccount>, String> {
+    /// Login accounts from `/etc/passwd` only: regular uids with a real shell,
+    /// plus `root` when `include_root` is enabled by a root daemon without a
+    /// `console_user` ceiling.
+    pub fn list(include_root: bool) -> Result<Vec<LocalAccount>, String> {
         let passwd =
             std::fs::read_to_string("/etc/passwd").map_err(|e| format!("/etc/passwd: {e}"))?;
         let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
-        Ok(parse(&passwd, &groups, |n| sudoers_path(n).exists()))
+        Ok(parse(
+            &passwd,
+            &groups,
+            |n| sudoers_path(n).exists(),
+            include_root,
+        ))
     }
 
-    pub fn parse(passwd: &str, groups: &str, has_rule: impl Fn(&str) -> bool) -> Vec<LocalAccount> {
+    pub fn parse(
+        passwd: &str,
+        groups: &str,
+        has_rule: impl Fn(&str) -> bool,
+        include_root: bool,
+    ) -> Vec<LocalAccount> {
         let admins: Vec<&str> = groups
             .lines()
             .filter_map(|l| {
@@ -193,10 +217,13 @@ mod imp {
                 let shell = f[6].trim();
                 let login =
                     !shell.is_empty() && !shell.ends_with("nologin") && !shell.ends_with("false");
-                ((1000..60000).contains(&uid) && login).then(|| LocalAccount {
-                    name: f[0].to_string(),
-                    uid,
-                    admin: admins.contains(&f[0]) || has_rule(f[0]),
+                let is_explicit_root = include_root && f[0] == "root" && uid == 0;
+                ((is_explicit_root || (1000..60000).contains(&uid)) && login).then(|| {
+                    LocalAccount {
+                        name: f[0].to_string(),
+                        uid,
+                        admin: is_explicit_root || admins.contains(&f[0]) || has_rule(f[0]),
+                    }
                 })
             })
             .collect();
@@ -262,7 +289,7 @@ mod imp {
     /// Accounts from the LOCAL directory node only (`dscl .`): uid ≥ 501, not a
     /// `_service` account, and one that can log in (as on Linux: a package's
     /// account with `/usr/bin/false` is no one to share SSH as).
-    pub fn list() -> Result<Vec<LocalAccount>, String> {
+    pub fn list(include_root: bool) -> Result<Vec<LocalAccount>, String> {
         let users = run("/usr/bin/dscl", &[".", "-list", "/Users", "UniqueID"])?;
         let shells = run("/usr/bin/dscl", &[".", "-list", "/Users", "UserShell"])?;
         let admins = run(
@@ -270,9 +297,13 @@ mod imp {
             &[".", "-read", "/Groups/admin", "GroupMembership"],
         )
         .unwrap_or_default();
-        Ok(parse(&users, &shells, &admins, |n| {
-            sudoers_path(n).exists()
-        }))
+        Ok(parse(
+            &users,
+            &shells,
+            &admins,
+            |n| sudoers_path(n).exists(),
+            include_root,
+        ))
     }
 
     pub fn parse(
@@ -280,6 +311,7 @@ mod imp {
         shells: &str,
         admins: &str,
         has_rule: impl Fn(&str) -> bool,
+        include_root: bool,
     ) -> Vec<LocalAccount> {
         let no_login: Vec<&str> = shells
             .lines()
@@ -301,11 +333,13 @@ mod imp {
                 let name = it.next()?;
                 let uid: u32 = it.next()?.parse().ok()?;
                 let login = !no_login.contains(&name);
-                ((501..60000).contains(&uid) && valid_name(name) && login).then(|| LocalAccount {
-                    name: name.to_string(),
-                    uid,
-                    admin: admins.contains(&name) || has_rule(name),
-                })
+                let is_explicit_root = include_root && name == "root" && uid == 0;
+                ((is_explicit_root || (501..60000).contains(&uid)) && valid_name(name) && login)
+                    .then(|| LocalAccount {
+                        name: name.to_string(),
+                        uid,
+                        admin: is_explicit_root || admins.contains(&name) || has_rule(name),
+                    })
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -381,11 +415,11 @@ mod imp {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
     use super::*;
-    pub fn list() -> Result<Vec<LocalAccount>, String> {
+    pub fn list(_include_root: bool) -> Result<Vec<LocalAccount>, String> {
         Err("choosing an account for SSH sharing is available on Linux and macOS devices".into())
     }
     pub fn create(_: &str, _: bool) -> Result<(), String> {
-        list().map(|_| ())
+        list(false).map(|_| ())
     }
 }
 
@@ -458,11 +492,25 @@ mod tests {
                       share1:x:1003:1003::/home/share1:/bin/bash\n\
                       Bad:x:1004:1004::/home/x:/bin/bash\n";
         let groups = "sudo:x:27:alice\nwheel:x:10:\nusers:x:100:bob\n";
-        let got = imp::parse(passwd, groups, |n| n == "share1");
+        let got = imp::parse(passwd, groups, |n| n == "share1", false);
         let names: Vec<(&str, bool)> = got.iter().map(|a| (a.name.as_str(), a.admin)).collect();
         assert_eq!(
             names,
             vec![("alice", true), ("bob", false), ("share1", true)]
+        );
+        let with_root = imp::parse(passwd, groups, |n| n == "share1", true);
+        let names_with_root: Vec<(&str, bool)> = with_root
+            .iter()
+            .map(|a| (a.name.as_str(), a.admin))
+            .collect();
+        assert_eq!(
+            names_with_root,
+            vec![
+                ("alice", true),
+                ("bob", false),
+                ("root", true),
+                ("share1", true)
+            ]
         );
     }
 
@@ -568,8 +616,17 @@ mod tests {
         let users = "_spotlight 89\nroot 0\nnobody -2\njane 501\nkim 502\nmacports 503\n";
         let shells = "jane /bin/zsh\nkim /bin/bash\nmacports /usr/bin/false\n";
         let admins = "GroupMembership: root jane\n";
-        let got = imp::parse(users, shells, admins, |_| false);
+        let got = imp::parse(users, shells, admins, |_| false, false);
         let names: Vec<(&str, bool)> = got.iter().map(|a| (a.name.as_str(), a.admin)).collect();
         assert_eq!(names, vec![("jane", true), ("kim", false)]);
+        let with_root = imp::parse(users, shells, admins, |_| false, true);
+        let names_with_root: Vec<(&str, bool)> = with_root
+            .iter()
+            .map(|a| (a.name.as_str(), a.admin))
+            .collect();
+        assert_eq!(
+            names_with_root,
+            vec![("jane", true), ("kim", false), ("root", true)]
+        );
     }
 }

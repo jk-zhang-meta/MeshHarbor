@@ -1104,9 +1104,9 @@ impl RunAs {
         }
     }
 
-    /// Does this ask for the daemon's own (privileged) identity?
+    /// Does this ask for a privileged (daemon or explicit `root`) identity?
     pub fn is_privileged(&self) -> bool {
-        matches!(self, Self::Daemon)
+        matches!(self, Self::Daemon) || matches!(self, Self::Named(a) if a == "root")
     }
 }
 
@@ -1326,8 +1326,22 @@ mod unix_priv {
         name: String,
     }
 
-    /// Look up an account by name.
+    /// Look up a non-root local account by name (uid 0 refused).
+    /// Used by `console_user`, `drop_to_std`, `account_ids`, and `account_home`
+    /// where running as uid 0 must never happen implicitly.
     fn resolve(account: &str) -> Result<Account, String> {
+        resolve_inner(account, false)
+    }
+
+    /// Look up an explicitly named local account for `RunAs::Named`.
+    /// Allows uid 0 ONLY when the owner explicitly named `"root"` AND this
+    /// daemon is already running with `euid == 0`. Non-`"root"` uid-0 aliases
+    /// and unprivileged daemons are still refused.
+    fn resolve_named(account: &str) -> Result<Account, String> {
+        resolve_inner(account, account == "root")
+    }
+
+    fn resolve_inner(account: &str, allow_explicit_root: bool) -> Result<Account, String> {
         let c_name = CString::new(account)
             .map_err(|_| format!("account name {account:?} contains a NUL byte"))?;
 
@@ -1369,15 +1383,19 @@ mod unix_priv {
         let uid = pwd.pw_uid;
         let gid = pwd.pw_gid;
 
-        // Refuse uid 0 through this path. Not because running as root is
-        // impossible — `RunAs::Daemon` already is root here — but because it
-        // must be an explicit choice in the policy rather than a side effect
-        // of naming an account that happens to be uid 0.
         if uid == 0 {
-            return Err(format!(
-                "account {account:?} is uid 0; use account_mode `daemon` if running as root is \
-                 really intended"
-            ));
+            if !allow_explicit_root {
+                return Err(format!(
+                    "account {account:?} is uid 0; use account_mode `daemon` if running as root is \
+                     really intended"
+                ));
+            }
+            // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return Err(
+                    "cannot run as root: this MeshHarbor daemon is not running as root".into(),
+                );
+            }
         }
 
         let home = unsafe { cstr_to_string(pwd.pw_dir) };
@@ -1561,12 +1579,14 @@ mod unix_priv {
         account: &str,
         at_home: bool,
     ) -> Result<(), String> {
-        let acct = resolve(account)?;
+        let acct = resolve_named(account)?;
         cmd.env("HOME", &acct.home)
             .env("USER", &acct.name)
             .env("LOGNAME", &acct.name);
-        // SAFETY: see `drop_body`.
-        unsafe { cmd.pre_exec(drop_body(&acct)) };
+        if acct.uid != 0 {
+            // SAFETY: see `drop_body`.
+            unsafe { cmd.pre_exec(drop_body(&acct)) };
+        }
         if at_home {
             start_in_home(cmd, &acct);
         }
@@ -1831,12 +1851,25 @@ mod unix_priv {
         }
 
         #[test]
-        fn root_is_refused_through_the_named_path() {
-            // uid 0 by any name must be an explicit `daemon`, never a side
-            // effect of naming an account.
+        fn root_is_refused_through_implicit_resolve_and_allowed_when_explicitly_named_as_root() {
+            // Implicit resolution (`console_user`, `drop_to_std`, `account_ids`)
+            // still refuses uid 0.
             match resolve("root") {
                 Err(e) => assert!(e.contains("uid 0"), "unexpected refusal: {e}"),
-                Ok(_) => panic!("resolving root as a named account must be refused"),
+                Ok(_) => panic!("implicit resolve('root') must remain refused"),
+            }
+            // Explicit `resolve_named("root")` succeeds iff this process is euid 0.
+            let euid = unsafe { libc::geteuid() };
+            match resolve_named("root") {
+                Ok(acct) => {
+                    assert_eq!(euid, 0, "resolve_named('root') must require euid 0");
+                    assert_eq!(acct.uid, 0);
+                    assert_eq!(acct.name, "root");
+                }
+                Err(e) => {
+                    assert_ne!(euid, 0, "unexpected refusal as root: {e}");
+                    assert!(e.contains("not running as root"), "unexpected error: {e}");
+                }
             }
         }
 
@@ -2693,8 +2726,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_daemon_identity_reports_as_privileged() {
+    fn only_daemon_and_explicit_root_report_as_privileged() {
         assert!(RunAs::Daemon.is_privileged());
+        assert!(RunAs::Named("root".into()).is_privileged());
         assert!(!RunAs::Named("nobody".into()).is_privileged());
         assert!(!RunAs::ConsoleUser.is_privileged());
         assert_eq!(RunAs::Named("goran".into()).label(), "named:goran");
@@ -2776,18 +2810,23 @@ mod tests {
         assert!(!outcome.stdout.contains("should-never-run"));
     }
 
-    /// Naming root is refused through the `named` path even though the daemon
-    /// IS root — running as root has to be the policy's explicit choice.
+    /// Naming `"root"` runs as root when the daemon itself runs as euid 0, and
+    /// is refused when running unprivileged.
     #[cfg(unix)]
     #[tokio::test]
-    async fn naming_root_is_refused_even_though_the_daemon_is_root() {
+    async fn naming_root_runs_only_when_daemon_is_root() {
         let engine = ExecEngine::new();
-        let mut r = req("echo should-never-run");
+        let mut r = req("id -u");
         r.run_as = RunAs::Named("root".into());
         let outcome = engine.run(r, &Redactor::default()).await;
 
-        assert!(outcome.error.is_some(), "{outcome:?}");
-        assert!(!outcome.stdout.contains("should-never-run"));
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(outcome.error.is_none(), "{outcome:?}");
+            assert_eq!(outcome.stdout.trim(), "0");
+        } else {
+            assert!(outcome.error.is_some(), "{outcome:?}");
+            assert!(outcome.stdout.trim().is_empty());
+        }
     }
 
     fn req(command: &str) -> ExecRequest {
