@@ -199,7 +199,8 @@ pub fn sample_process_vram_mb() -> HashMap<(u32, String), u32> {
                 .max(item_count as usize);
             if let Ok(mut aligned_bytes) = u32::try_from(cap.saturating_mul(item_size)) {
                 let mut items_buf: Vec<std::mem::MaybeUninit<PdhFmtCountervalueItemW>> =
-                    vec![std::mem::MaybeUninit::uninit(); cap];
+                    Vec::with_capacity(cap);
+                items_buf.resize_with(cap, std::mem::MaybeUninit::uninit);
                 let items_ptr = items_buf.as_mut_ptr().cast::<PdhFmtCountervalueItemW>();
                 if unsafe {
                     get_arr(
