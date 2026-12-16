@@ -177,8 +177,12 @@ impl PolicyGroupManager {
         let probe_concurrency = memory_profile.max_concurrent_probes().max(1);
         #[cfg(feature = "smart-route")]
         let candidate_probe_concurrency = match memory_profile {
-            MemoryProfile::Desktop => 16,
-            MemoryProfile::Android => 8,
+            // Probe dials use 64 KiB lightweight netstack sockets (`connect_lightweight`),
+            // so 64 concurrent desktop candidate probes consume only ~4 MiB out of the
+            // 128 MiB desktop budget while letting 8 exits × 8 entries run without
+            // semaphore starvation.
+            MemoryProfile::Desktop => 64,
+            MemoryProfile::Android => 24,
             MemoryProfile::Router | MemoryProfile::IosExtension => 4,
         };
         let router_flow_sem = memory_profile
@@ -3207,12 +3211,17 @@ impl PolicyGroupManager {
                     })
                     .collect();
 
+                const MULTI_ENTRY_TAIL_GRACE: Duration = Duration::from_millis(800);
+                let cand_count = materialized.len();
                 let cand_concurrency = self.memory_profile.max_concurrent_probes().clamp(2, 8);
                 let cand_sem = Arc::clone(&self.candidate_probe_sem);
                 let exit_deadline = Instant::now() + timeout;
                 let boxed_futs: Vec<
                     std::pin::Pin<
-                        Box<dyn std::future::Future<Output = (String, Result<u32>)> + Send>,
+                        Box<
+                            dyn std::future::Future<Output = (String, CandidateProbeOutcome)>
+                                + Send,
+                        >,
                     >,
                 > = materialized
                     .into_iter()
@@ -3227,23 +3236,40 @@ impl PolicyGroupManager {
                         ))
                             as std::pin::Pin<
                                 Box<
-                                    dyn std::future::Future<Output = (String, Result<u32>)> + Send,
+                                    dyn std::future::Future<
+                                            Output = (String, CandidateProbeOutcome),
+                                        > + Send,
                                 >,
                             >
                     })
                     .collect();
-                let probe_results: Vec<(String, Result<u32>)> = stream::iter(boxed_futs)
-                    .buffer_unordered(cand_concurrency)
-                    .collect()
-                    .await;
 
+                let mut pending = stream::iter(boxed_futs).buffer_unordered(cand_concurrency);
                 let mut best_succeeded_rtt: Option<u32> = None;
+                let mut succeeded_count: usize = 0;
+                let mut tail_deadline: Option<Instant> = None;
                 let mut stale_epoch_discarded = false;
                 let mut last_err: Option<String> = None;
-                let now = Instant::now();
-                for (cand_id, probe_res) in probe_results {
-                    match probe_res {
-                        Ok(ms) => {
+                loop {
+                    let next_item = if let Some(td) = tail_deadline {
+                        match tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(td),
+                            pending.next(),
+                        )
+                        .await
+                        {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        }
+                    } else {
+                        pending.next().await
+                    };
+                    let Some((cand_id, outcome)) = next_item else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    match outcome {
+                        CandidateProbeOutcome::Measured(ms) => {
                             if self.smart_route.record_probe_for_epoch(
                                 smart_epoch,
                                 &cand_id,
@@ -3255,11 +3281,25 @@ impl PolicyGroupManager {
                                     Some(cur) => cur.min(ms),
                                     None => ms,
                                 });
+                                succeeded_count += 1;
+                                // Once >=3 distinct healthy entries have responded on a wide
+                                // multi-entry exit (>4 candidates), give remaining slow/degraded
+                                // entries a short tail grace so one dead entry never stalls UI
+                                // probes for the full 4.5s budget or starves sibling exits.
+                                if cand_count > 4
+                                    && succeeded_count >= 3
+                                    && tail_deadline.is_none()
+                                {
+                                    tail_deadline = Some(
+                                        (Instant::now() + MULTI_ENTRY_TAIL_GRACE)
+                                            .min(exit_deadline),
+                                    );
+                                }
                             } else {
                                 stale_epoch_discarded = true;
                             }
                         }
-                        Err(e) => {
+                        CandidateProbeOutcome::RemoteFailed(msg) => {
                             let _ = self.smart_route.record_probe_for_epoch(
                                 smart_epoch,
                                 &cand_id,
@@ -3267,10 +3307,16 @@ impl PolicyGroupManager {
                                 1_000_000,
                                 now,
                             );
-                            last_err = Some(e.to_string());
+                            last_err = Some(msg);
+                        }
+                        CandidateProbeOutcome::LocalSkipped(msg) => {
+                            // Never poison healthy `smart_route` candidates on local
+                            // semaphore contention or pre-dial deadline expiry!
+                            last_err.get_or_insert(msg);
                         }
                     }
                 }
+                drop(pending);
 
                 // Prefer the SELECTED active path's measured latency; only fall back to
                 // `best_succeeded_rtt` (strictly epoch-accepted in this batch) when
@@ -3723,19 +3769,28 @@ fn build_protocol_endpoint_outbound(
 }
 
 #[cfg(feature = "smart-route")]
+enum CandidateProbeOutcome {
+    Measured(u32),
+    RemoteFailed(String),
+    LocalSkipped(String),
+}
+
+#[cfg(feature = "smart-route")]
 async fn probe_single_candidate_owned(
     cand_id: String,
     ob_opt: Option<Arc<dyn Outbound>>,
     url_owned: String,
     exit_deadline: Instant,
     candidate_probe_sem: Arc<Semaphore>,
-) -> (String, Result<u32>) {
-    let res = match ob_opt {
+) -> (String, CandidateProbeOutcome) {
+    let outcome = match ob_opt {
         Some(ob) => {
             if exit_deadline.saturating_duration_since(Instant::now()).is_zero() {
                 return (
                     cand_id,
-                    Err(anyhow!("candidate probe deadline expired before semaphore")),
+                    CandidateProbeOutcome::LocalSkipped(
+                        "candidate probe deadline expired before semaphore".into(),
+                    ),
                 );
             }
             let _permit = match tokio::time::timeout_at(
@@ -3746,33 +3801,44 @@ async fn probe_single_candidate_owned(
             {
                 Ok(Ok(permit)) => permit,
                 Ok(Err(_)) => {
-                    return (cand_id, Err(anyhow!("candidate probe semaphore closed")));
+                    return (
+                        cand_id,
+                        CandidateProbeOutcome::LocalSkipped(
+                            "candidate probe semaphore closed".into(),
+                        ),
+                    );
                 }
                 Err(_) => {
                     return (
                         cand_id,
-                        Err(anyhow!("candidate probe timed out waiting for semaphore")),
+                        CandidateProbeOutcome::LocalSkipped(
+                            "candidate probe timed out waiting for semaphore".into(),
+                        ),
                     );
                 }
             };
             let remaining = exit_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return (cand_id, Err(anyhow!("candidate probe deadline expired")));
+                return (
+                    cand_id,
+                    CandidateProbeOutcome::LocalSkipped("candidate probe deadline expired".into()),
+                );
             }
             let lat =
                 probe_single_outbound_timeout(cand_id.clone(), ob, &url_owned, remaining, true)
                     .await;
             match lat.rtt_ms {
-                Some(ms) => Ok(ms),
-                None => Err(anyhow!(
-                    "{}",
-                    lat.error.unwrap_or_else(|| "probe failed".into())
-                )),
+                Some(ms) => CandidateProbeOutcome::Measured(ms),
+                None => CandidateProbeOutcome::RemoteFailed(
+                    lat.error.unwrap_or_else(|| "probe failed".into()),
+                ),
             }
         }
-        None => Err(anyhow!("candidate '{cand_id}' outbound not initialized")),
+        None => CandidateProbeOutcome::LocalSkipped(format!(
+            "candidate '{cand_id}' outbound not initialized"
+        )),
     };
-    (cand_id, res)
+    (cand_id, outcome)
 }
 
 fn is_local_or_test_probe_host(host: &str) -> bool {
@@ -7372,6 +7438,26 @@ mod tests {
             blocked_elapsed < Duration::from_millis(650),
             "semaphore-blocked probe exceeded shared exit_deadline: elapsed={blocked_elapsed:?}"
         );
+        // Semaphore starvation (`LocalSkipped`) MUST NEVER poison `smart_route` into
+        // circuit-breaking healthy paths!
+        assert!(
+            mgr.smart_route
+                .selected_path_summary("exit-sem-deadline")
+                .is_some(),
+            "local semaphore timeout must not poison healthy candidates into circuit-break"
+        );
+        // Desktop profile provides 64 candidate permits (~4 MiB @ 64 KiB lightweight sockets)
+        // so 8 exits × 8 entries never starve on semaphore contention.
+        let desktop_mgr = PolicyGroupManager::new(
+            Arc::new(DirectEndpointsOnlyOverlay {
+                exits: Mutex::new(Vec::new()),
+            }),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        assert_eq!(desktop_mgr.candidate_probe_sem.available_permits(), 64);
 
         // 2. Permits held for 180ms then released; 1 stalled + 1 healthy candidate under a
         //    500ms budget -> semaphore wait comes out of the SAME 500ms deadline (stalled
