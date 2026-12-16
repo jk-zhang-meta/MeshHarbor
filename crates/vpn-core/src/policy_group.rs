@@ -51,9 +51,14 @@ use crate::smart_route::{
     VpnTopologySnapshot, is_overlay_mhvf_candidate,
 };
 
-pub const DEFAULT_PROBE_URL: &str = "http://cp.cloudflare.com/generate_204";
+pub const DEFAULT_PROBE_URL: &str = "https://cp.cloudflare.com/generate_204";
+const DIRECT_PROBE_FALLBACK_URLS: &[&str] = &[
+    "http://connect.rom.miui.com/generate_204",
+    "https://www.apple.com/library/test/success.html",
+];
+const DIRECT_FALLBACK_PER_URL_CAP: Duration = Duration::from_millis(2_500);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const CANDIDATE_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const CANDIDATE_PROBE_TIMEOUT: Duration = Duration::from_millis(4500);
 const MIN_PROBE_TIMEOUT_MS: u32 = 500;
 const MAX_PROBE_TIMEOUT_MS: u32 = 15_000;
 const DEFAULT_SINGLE_PROBE_TIMEOUT_MS: u32 = 5_000;
@@ -117,10 +122,17 @@ pub struct PolicyGroupManager {
     binder: SharedSocketBinder,
     memory_profile: MemoryProfile,
     direct: Arc<DirectOutbound>,
+    #[cfg(test)]
+    direct_override: RwLock<Option<Arc<dyn Outbound>>>,
     #[cfg(feature = "smart-route")]
     smart_route: Arc<SmartPathSelector>,
     /// Shared concurrency cap across all concurrent group latency probes.
     probe_sem: Arc<Semaphore>,
+    /// Global concurrency cap across all inner smart-route candidate probes so N concurrent
+    /// `probe_single_member` / `probe_group_latencies` calls never multiply into N × K
+    /// simultaneous overlay connections.
+    #[cfg(feature = "smart-route")]
+    candidate_probe_sem: Arc<Semaphore>,
     /// Shared cross-listener proxy flow semaphore for constrained routers (P0-4) so combined
     /// MixedProxy + REDIRECT TCP + TPROXY UDP flows stay below a 1,024-FD ceiling with headroom.
     router_flow_sem: Option<Arc<Semaphore>>,
@@ -163,6 +175,12 @@ impl PolicyGroupManager {
             domestic_dns.clone(),
         ));
         let probe_concurrency = memory_profile.max_concurrent_probes().max(1);
+        #[cfg(feature = "smart-route")]
+        let candidate_probe_concurrency = match memory_profile {
+            MemoryProfile::Desktop => 16,
+            MemoryProfile::Android => 8,
+            MemoryProfile::Router | MemoryProfile::IosExtension => 4,
+        };
         let router_flow_sem = memory_profile
             .shared_router_flow_limit()
             .map(|cap| Arc::new(Semaphore::new(cap)));
@@ -171,9 +189,13 @@ impl PolicyGroupManager {
             binder,
             memory_profile,
             direct,
+            #[cfg(test)]
+            direct_override: RwLock::new(None),
             #[cfg(feature = "smart-route")]
             smart_route: SmartPathSelector::new(HysteresisConfig::default()),
             probe_sem: Arc::new(Semaphore::new(probe_concurrency)),
+            #[cfg(feature = "smart-route")]
+            candidate_probe_sem: Arc::new(Semaphore::new(candidate_probe_concurrency)),
             router_flow_sem,
             inflight_group_probes: SyncMutex::new(HashMap::new()),
             inner: RwLock::new(PolicyGroupState {
@@ -202,7 +224,16 @@ impl PolicyGroupManager {
     }
 
     pub fn direct_outbound(&self) -> Arc<dyn Outbound> {
+        #[cfg(test)]
+        if let Some(ob) = self.direct_override.read().as_ref() {
+            return Arc::clone(ob);
+        }
         self.direct.clone()
+    }
+
+    #[cfg(test)]
+    fn set_direct_outbound_override(&self, ob: Arc<dyn Outbound>) {
+        *self.direct_override.write() = Some(ob);
     }
 
     pub fn memory_profile(&self) -> MemoryProfile {
@@ -1912,7 +1943,7 @@ impl PolicyGroupManager {
             bail!("policy group cycle detected resolving '{target}'");
         }
         if target.eq_ignore_ascii_case("DIRECT") {
-            return Ok(ResolvedRoute::Direct(self.direct.clone()));
+            return Ok(ResolvedRoute::Direct(self.direct_outbound()));
         }
         if target.eq_ignore_ascii_case("REJECT") {
             return Ok(ResolvedRoute::Reject);
@@ -2706,6 +2737,7 @@ impl PolicyGroupManager {
             SingleOutbound {
                 member: String,
                 ob: Arc<dyn Outbound>,
+                is_direct: bool,
             },
             MeshExit {
                 exit_id: String,
@@ -2744,7 +2776,11 @@ impl PolicyGroupManager {
                     }
                 }
                 Ok(ResolvedRoute::Direct(ob)) => {
-                    work.push(ProbeWork::SingleOutbound { member, ob });
+                    work.push(ProbeWork::SingleOutbound {
+                        member,
+                        ob,
+                        is_direct: true,
+                    });
                 }
                 Ok(ResolvedRoute::Proxy(ob)) => {
                     let smart_exit_id = {
@@ -2769,7 +2805,11 @@ impl PolicyGroupManager {
                             });
                         }
                     } else {
-                        work.push(ProbeWork::SingleOutbound { member, ob });
+                        work.push(ProbeWork::SingleOutbound {
+                            member,
+                            ob,
+                            is_direct: false,
+                        });
                     }
                 }
                 Err(e) => work.push(ProbeWork::Immediate(OutboundLatency {
@@ -2782,6 +2822,7 @@ impl PolicyGroupManager {
 
         let concurrency = self.memory_profile.max_concurrent_probes().max(1);
         let probe_sem = Arc::clone(&self.probe_sem);
+        let allow_direct_cn_fallback = matches!(kind, PolicyGroupKind::Select);
         let batches: Vec<Vec<OutboundLatency>> = stream::iter(work)
             .map(|item| {
                 let probe_url = probe_url.clone();
@@ -2789,9 +2830,26 @@ impl PolicyGroupManager {
                 async move {
                     match item {
                         ProbeWork::Immediate(lat) => vec![lat],
-                        ProbeWork::SingleOutbound { member, ob } => {
+                        ProbeWork::SingleOutbound {
+                            member,
+                            ob,
+                            is_direct,
+                        } => {
                             let _permit = sem.acquire_owned().await;
-                            vec![probe_single_outbound(member, ob, &probe_url).await]
+                            let lat = if is_direct {
+                                probe_direct_outbound_with_fallback(
+                                    member,
+                                    ob,
+                                    &probe_url,
+                                    PROBE_TIMEOUT,
+                                    true,
+                                    allow_direct_cn_fallback,
+                                )
+                                .await
+                            } else {
+                                probe_single_outbound(member, ob, &probe_url).await
+                            };
+                            vec![lat]
                         }
                         ProbeWork::MeshExit {
                             exit_id,
@@ -2977,7 +3035,15 @@ impl PolicyGroupManager {
             }
             Ok(ResolvedRoute::Direct(ob)) => {
                 let _permit = Arc::clone(&self.probe_sem).acquire_owned().await;
-                probe_single_outbound_timeout(canonical_member, ob, &probe_url, timeout, true).await
+                probe_direct_outbound_with_fallback(
+                    canonical_member,
+                    ob,
+                    &probe_url,
+                    timeout,
+                    true,
+                    true,
+                )
+                .await
             }
             Ok(ResolvedRoute::Proxy(ob)) => {
                 let smart_exit_id = {
@@ -3030,7 +3096,7 @@ impl PolicyGroupManager {
         let started = Instant::now();
         if let Some(dialer) = self.overlay.overlay_tcp_dialer() {
             if dialer.handles_addr(addr) {
-                let _s = dialer.dial_overlay_tcp(addr, timeout).await?;
+                let _s = dialer.dial_overlay_tcp_probe(addr, timeout).await?;
                 return Ok(started.elapsed().as_millis().max(1) as u32);
             }
         }
@@ -3115,12 +3181,13 @@ impl PolicyGroupManager {
             let smart_epoch = self.smart_route.topology_epoch();
             let overlay_reachable = self.overlay.overlay_tcp_reachable();
             self.smart_route.set_overlay_reachable(overlay_reachable);
-            let candidates: Vec<CandidatePath> = self
+            let mut candidates: Vec<CandidatePath> = self
                 .smart_route
                 .list_candidates(exit_id)
                 .into_iter()
                 .filter(|c| overlay_reachable || !is_overlay_mhvf_candidate(c))
                 .collect();
+            candidates.sort_by_key(|c| (c.chain_tier, c.policy_rank));
             if !candidates.is_empty() {
                 // Pre-materialize all eligible single-path outbounds (failover DISABLED so
                 // shared-entry exits report distinct real end-to-end RTTs) and probe them
@@ -3141,6 +3208,8 @@ impl PolicyGroupManager {
                     .collect();
 
                 let cand_concurrency = self.memory_profile.max_concurrent_probes().clamp(2, 8);
+                let cand_sem = Arc::clone(&self.candidate_probe_sem);
+                let exit_deadline = Instant::now() + timeout;
                 let boxed_futs: Vec<
                     std::pin::Pin<
                         Box<dyn std::future::Future<Output = (String, Result<u32>)> + Send>,
@@ -3148,8 +3217,13 @@ impl PolicyGroupManager {
                 > = materialized
                     .into_iter()
                     .map(|(cand_id, ob_opt, url_owned)| {
+                        let sem = Arc::clone(&cand_sem);
                         Box::pin(probe_single_candidate_owned(
-                            cand_id, ob_opt, url_owned, timeout,
+                            cand_id,
+                            ob_opt,
+                            url_owned,
+                            exit_deadline,
+                            sem,
                         ))
                             as std::pin::Pin<
                                 Box<
@@ -3163,18 +3237,27 @@ impl PolicyGroupManager {
                     .collect()
                     .await;
 
+                let mut best_succeeded_rtt: Option<u32> = None;
+                let mut stale_epoch_discarded = false;
                 let mut last_err: Option<String> = None;
                 let now = Instant::now();
                 for (cand_id, probe_res) in probe_results {
                     match probe_res {
                         Ok(ms) => {
-                            let _ = self.smart_route.record_probe_for_epoch(
+                            if self.smart_route.record_probe_for_epoch(
                                 smart_epoch,
                                 &cand_id,
                                 Some(ms),
                                 0,
                                 now,
-                            );
+                            ) {
+                                best_succeeded_rtt = Some(match best_succeeded_rtt {
+                                    Some(cur) => cur.min(ms),
+                                    None => ms,
+                                });
+                            } else {
+                                stale_epoch_discarded = true;
+                            }
                         }
                         Err(e) => {
                             let _ = self.smart_route.record_probe_for_epoch(
@@ -3189,11 +3272,14 @@ impl PolicyGroupManager {
                     }
                 }
 
-                // Report the SELECTED active path's measured latency (NOT the min across unrelated alternatives!)
+                // Prefer the SELECTED active path's measured latency; only fall back to
+                // `best_succeeded_rtt` (strictly epoch-accepted in this batch) when
+                // `selected_path_summary` has no RTT.
                 let selected_rtt = self
                     .smart_route
                     .selected_path_summary(exit_id)
-                    .and_then(|s| s.rtt_ms);
+                    .and_then(|s| s.rtt_ms)
+                    .or(best_succeeded_rtt);
                 return match selected_rtt {
                     Some(ms) => OutboundLatency {
                         name: member_name,
@@ -3203,7 +3289,11 @@ impl PolicyGroupManager {
                     None => OutboundLatency {
                         name: member_name,
                         rtt_ms: None,
-                        error: last_err.or_else(|| Some("all exit candidates unreachable".into())),
+                        error: if stale_epoch_discarded {
+                            Some("topology changed during exit probe".into())
+                        } else {
+                            last_err.or_else(|| Some("all exit candidates unreachable".into()))
+                        },
                     },
                 };
             }
@@ -3637,12 +3727,41 @@ async fn probe_single_candidate_owned(
     cand_id: String,
     ob_opt: Option<Arc<dyn Outbound>>,
     url_owned: String,
-    timeout: Duration,
+    exit_deadline: Instant,
+    candidate_probe_sem: Arc<Semaphore>,
 ) -> (String, Result<u32>) {
     let res = match ob_opt {
         Some(ob) => {
+            if exit_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                return (
+                    cand_id,
+                    Err(anyhow!("candidate probe deadline expired before semaphore")),
+                );
+            }
+            let _permit = match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(exit_deadline),
+                candidate_probe_sem.acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    return (cand_id, Err(anyhow!("candidate probe semaphore closed")));
+                }
+                Err(_) => {
+                    return (
+                        cand_id,
+                        Err(anyhow!("candidate probe timed out waiting for semaphore")),
+                    );
+                }
+            };
+            let remaining = exit_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return (cand_id, Err(anyhow!("candidate probe deadline expired")));
+            }
             let lat =
-                probe_single_outbound_timeout(cand_id.clone(), ob, &url_owned, timeout, true).await;
+                probe_single_outbound_timeout(cand_id.clone(), ob, &url_owned, remaining, true)
+                    .await;
             match lat.rtt_ms {
                 Some(ms) => Ok(ms),
                 None => Err(anyhow!(
@@ -3654,6 +3773,124 @@ async fn probe_single_candidate_owned(
         None => Err(anyhow!("candidate '{cand_id}' outbound not initialized")),
     };
     (cand_id, res)
+}
+
+fn is_local_or_test_probe_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_matches(&['[', ']'][..])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare.is_empty()
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".test")
+        || bare.ends_with(".local")
+        || bare.ends_with(".invalid")
+    {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+fn should_use_direct_probe_fallback(probe_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(probe_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !is_local_or_test_probe_host(host)
+}
+
+async fn probe_direct_outbound_with_fallbacks(
+    name: String,
+    outbound: Arc<dyn Outbound>,
+    probe_url: &str,
+    fallback_urls: &[&str],
+    timeout: Duration,
+    unified_delay: bool,
+) -> OutboundLatency {
+    let deadline = Instant::now() + timeout;
+    let trimmed_primary = probe_url.trim();
+    let eligible_fallbacks: Vec<&str> = fallback_urls
+        .iter()
+        .copied()
+        .filter(|fb| !fb.eq_ignore_ascii_case(trimmed_primary))
+        .collect();
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let primary_timeout = if eligible_fallbacks.is_empty() {
+        remaining
+    } else {
+        remaining
+            .min(timeout / 2)
+            .max(Duration::from_millis(1_200))
+            .min(remaining)
+    };
+    let primary = probe_single_outbound_timeout(
+        name.clone(),
+        Arc::clone(&outbound),
+        probe_url,
+        primary_timeout,
+        unified_delay,
+    )
+    .await;
+    if primary.rtt_ms.is_some() || eligible_fallbacks.is_empty() {
+        return primary;
+    }
+
+    let mut last = primary;
+    for (idx, &fallback_url) in eligible_fallbacks.iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let urls_left = (eligible_fallbacks.len() - idx) as u32;
+        let share = rem / urls_left;
+        let fb_timeout = (if share.is_zero() { rem } else { share })
+            .min(DIRECT_FALLBACK_PER_URL_CAP)
+            .min(rem);
+        let attempt = probe_single_outbound_timeout(
+            name.clone(),
+            Arc::clone(&outbound),
+            fallback_url,
+            fb_timeout,
+            unified_delay,
+        )
+        .await;
+        if attempt.rtt_ms.is_some() {
+            return attempt;
+        }
+        last = attempt;
+    }
+    last
+}
+
+async fn probe_direct_outbound_with_fallback(
+    name: String,
+    outbound: Arc<dyn Outbound>,
+    probe_url: &str,
+    timeout: Duration,
+    unified_delay: bool,
+    allow_direct_cn_fallback: bool,
+) -> OutboundLatency {
+    let fallbacks: &[&str] =
+        if allow_direct_cn_fallback && should_use_direct_probe_fallback(probe_url) {
+            DIRECT_PROBE_FALLBACK_URLS
+        } else {
+            &[]
+        };
+    probe_direct_outbound_with_fallbacks(
+        name,
+        outbound,
+        probe_url,
+        fallbacks,
+        timeout,
+        unified_delay,
+    )
+    .await
 }
 
 fn shared_probe_tls_config() -> Result<Arc<rustls::ClientConfig>> {
@@ -3969,6 +4206,27 @@ mod tests {
         }
         fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
             self.exits.lock().clone()
+        }
+    }
+
+    struct DirectEndpointsOnlyOverlay {
+        exits: Mutex<Vec<ExitNodeCandidate>>,
+    }
+    impl OverlayBridge for DirectEndpointsOnlyOverlay {
+        fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+            true
+        }
+        fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+            None
+        }
+        fn is_overlay_or_service_ip(&self, _ip: IpAddr) -> bool {
+            false
+        }
+        fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+            self.exits.lock().clone()
+        }
+        fn overlay_tcp_reachable(&self) -> bool {
+            false
         }
     }
 
@@ -6119,7 +6377,7 @@ mod tests {
 
     #[tokio::test]
     async fn unified_delay_reports_warm_second_head_rtt_and_falls_back_on_connection_close() {
-        assert_eq!(DEFAULT_PROBE_URL, "http://cp.cloudflare.com/generate_204");
+        assert_eq!(DEFAULT_PROBE_URL, "https://cp.cloudflare.com/generate_204");
 
         async fn read_one_http_request(sock: &mut tokio::net::TcpStream) -> Option<String> {
             let mut req = Vec::with_capacity(256);
@@ -6635,5 +6893,908 @@ mod tests {
             vec![],
         );
         assert_send(caller(&mgr, MESHHARBOR_EXIT_GROUP, "DIRECT", None));
+    }
+
+    #[cfg(all(feature = "client-outbounds", feature = "smart-route"))]
+    #[tokio::test]
+    async fn candidate_probe_sem_bounds_concurrent_inner_candidate_probes() {
+        use crate::smart_route::{
+            AdminTransitPolicy, TransitPolicyMode, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+
+        // Router profile caps global inner candidate probes at 4 (`candidate_probe_sem`).
+        // Create 4 exits × 4 candidates = 16 candidate probes triggered simultaneously;
+        // without the global semaphore they would fan out up to 4 × 4 = 16 concurrent dials.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut srv_handles = Vec::new();
+        let mut exit_infos = Vec::new();
+        let mut exit_cands = Vec::new();
+
+        for exit_idx in 0..4usize {
+            let mut endpoints = Vec::new();
+            for _cand_idx in 0..4usize {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let cur_in_flight = Arc::clone(&in_flight);
+                let cur_peak = Arc::clone(&peak_in_flight);
+                srv_handles.push(tokio::spawn(async move {
+                    while let Ok((mut s, _)) = listener.accept().await {
+                        let cur_in_flight = Arc::clone(&cur_in_flight);
+                        let cur_peak = Arc::clone(&cur_peak);
+                        tokio::spawn(async move {
+                            let now_active = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            cur_peak.fetch_max(now_active, Ordering::SeqCst);
+                            let mut buf = [0u8; 512];
+                            let _ = s.read(&mut buf).await;
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                            let _ = s.flush().await;
+                            for _ in 0..2 {
+                                let Ok(n) = s.read(&mut buf).await else {
+                                    break;
+                                };
+                                if n == 0 {
+                                    break;
+                                }
+                                let _ = s
+                                    .write_all(
+                                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = s.flush().await;
+                            }
+                            cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                }));
+                endpoints.push(VpnProtocolEndpoint {
+                    protocol: "http".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    sni: None,
+                    public_key: None,
+                    short_id: None,
+                    server_ipsk_b64: None,
+                    obfs: None,
+                    obfs_password: None,
+                    alpn: vec![],
+                    skip_cert_verify: false,
+                    supports_ipv6: false,
+                    supports_udp: false,
+                });
+            }
+            let node_id = format!("exit-sem-{exit_idx}");
+            let name = format!("Sem Exit {exit_idx}");
+            exit_cands.push(ExitNodeCandidate {
+                node_id: node_id.clone(),
+                name: name.clone(),
+                overlay_ip: format!("100.64.2.{}", exit_idx + 1),
+                online: true,
+                rtt_ms: None,
+            });
+            exit_infos.push(VpnExitNodeInfo {
+                node_id,
+                name,
+                overlay_ip: format!("100.64.2.{}", exit_idx + 1),
+                flow_port: 18443,
+                region_code: "HK".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: endpoints,
+                schedule_hint: Default::default(),
+            });
+        }
+
+        let overlay = Arc::new(DirectEndpointsOnlyOverlay {
+            exits: Mutex::new(exit_cands),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Router,
+            vec![],
+            vec![],
+        );
+        mgr.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-sem".into(),
+            visible_exits: exit_infos,
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["http".into()],
+                forbid_direct_udp: false,
+                ..AdminTransitPolicy::default()
+            },
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x44u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        });
+
+        let mut tasks = Vec::new();
+        for exit_idx in 0..4usize {
+            let mgr = Arc::clone(&mgr);
+            let name = format!("Sem Exit {exit_idx}");
+            tasks.push(tokio::spawn(async move {
+                mgr.probe_single_member(
+                    MESHHARBOR_EXIT_GROUP,
+                    &name,
+                    Some("http://127.0.0.1:80/generate_204"),
+                    Some(4_000),
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            let res = task.await.unwrap().expect("probe must succeed");
+            assert!(res.rtt_ms.is_some(), "expected measured RTT: {res:?}");
+            assert!(res.error.is_none());
+        }
+
+        let peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak >= 2 && peak <= 4,
+            "Router candidate_probe_sem must cap concurrent inner probes to 2..=4, saw peak={peak}"
+        );
+
+        for h in srv_handles {
+            h.abort();
+        }
+    }
+
+    #[cfg(all(feature = "client-outbounds", feature = "smart-route"))]
+    #[tokio::test]
+    async fn probe_mesh_exit_member_rejects_stale_epoch_best_succeeded_rtt() {
+        use crate::smart_route::{
+            AdminTransitPolicy, TransitPolicyMode, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+
+        // 1 failing endpoint + 1 healthy endpoint (with a brief 80ms delay so a mid-probe
+        // topology reload advances `topology_epoch` before probe observations commit).
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ok_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                    for _ in 0..2 {
+                        let Ok(n) = s.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let overlay = Arc::new(DirectEndpointsOnlyOverlay {
+            exits: Mutex::new(vec![ExitNodeCandidate {
+                node_id: "exit-fallback-rtt".into(),
+                name: "Fallback RTT Exit".into(),
+                overlay_ip: "100.64.2.99".into(),
+                online: true,
+                rtt_ms: None,
+            }]),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+
+        let make_topo = move || VpnTopologySnapshot {
+            tenant_id: "t-fb-rtt".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-fallback-rtt".into(),
+                name: "Fallback RTT Exit".into(),
+                overlay_ip: "100.64.2.99".into(),
+                flow_port: 18443,
+                region_code: "DE".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![
+                    VpnProtocolEndpoint {
+                        protocol: "http".into(),
+                        host: "127.0.0.1".into(),
+                        port: dead_port,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: false,
+                    },
+                    VpnProtocolEndpoint {
+                        protocol: "http".into(),
+                        host: "127.0.0.1".into(),
+                        port: ok_port,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: false,
+                    },
+                ],
+                schedule_hint: Default::default(),
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["http".into()],
+                forbid_direct_udp: false,
+                ..AdminTransitPolicy::default()
+            },
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x55u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        };
+        mgr.update_topology(make_topo());
+
+        // Bump topology epoch mid-probe so `record_probe_for_epoch` returns `false`:
+        // obsolete candidate RTTs from the replaced topology MUST NEVER leak into
+        // `best_succeeded_rtt` or the returned `OutboundLatency`.
+        let mgr_reload = Arc::clone(&mgr);
+        let reload_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            mgr_reload.update_topology(make_topo());
+        });
+
+        let stale_res = mgr
+            .probe_mesh_exit_member_with_timeout(
+                "Fallback RTT Exit".into(),
+                "exit-fallback-rtt",
+                "http://127.0.0.1:80/generate_204",
+                Duration::from_secs(3),
+            )
+            .await;
+        reload_task.await.unwrap();
+
+        assert_eq!(
+            mgr.smart_route()
+                .selected_path_summary("exit-fallback-rtt")
+                .and_then(|s| s.rtt_ms),
+            None,
+            "selected_path_summary must have rtt_ms == None after mid-probe epoch bump"
+        );
+        assert_eq!(
+            stale_res.rtt_ms, None,
+            "stale-epoch candidate must NOT leak into best_succeeded_rtt: {stale_res:?}"
+        );
+        assert!(stale_res.error.is_some());
+
+        // When the topology epoch stays unchanged, the succeeding candidate is accepted
+        // and reports a valid RTT cleanly.
+        let fresh_res = mgr
+            .probe_mesh_exit_member_with_timeout(
+                "Fallback RTT Exit".into(),
+                "exit-fallback-rtt",
+                "http://127.0.0.1:80/generate_204",
+                Duration::from_secs(3),
+            )
+            .await;
+        assert!(
+            fresh_res.rtt_ms.is_some() && fresh_res.error.is_none(),
+            "same-epoch probe must accept and report measured RTT: {fresh_res:?}"
+        );
+        ok_srv.abort();
+    }
+
+    #[cfg(all(feature = "client-outbounds", feature = "smart-route"))]
+    #[tokio::test]
+    async fn probe_mesh_exit_member_enforces_shared_deadline_across_semaphore_wait() {
+        use crate::smart_route::{
+            AdminTransitPolicy, TransitPolicyMode, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ok_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                    for _ in 0..2 {
+                        let Ok(n) = s.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let stall_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stall_listener.accept().await {
+                held.push(s);
+            }
+        });
+
+        let overlay = Arc::new(DirectEndpointsOnlyOverlay {
+            exits: Mutex::new(vec![ExitNodeCandidate {
+                node_id: "exit-sem-deadline".into(),
+                name: "Sem Deadline Exit".into(),
+                overlay_ip: "100.64.2.101".into(),
+                online: true,
+                rtt_ms: None,
+            }]),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Router,
+            vec![],
+            vec![],
+        );
+        mgr.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-sem-dl".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-sem-deadline".into(),
+                name: "Sem Deadline Exit".into(),
+                overlay_ip: "100.64.2.101".into(),
+                flow_port: 18443,
+                region_code: "SG".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![
+                    VpnProtocolEndpoint {
+                        protocol: "http".into(),
+                        host: "127.0.0.1".into(),
+                        port: stall_port,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: false,
+                    },
+                    VpnProtocolEndpoint {
+                        protocol: "http".into(),
+                        host: "127.0.0.1".into(),
+                        port: ok_port,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: false,
+                    },
+                ],
+                schedule_hint: Default::default(),
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["http".into()],
+                forbid_direct_udp: false,
+                ..AdminTransitPolicy::default()
+            },
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x66u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        });
+
+        // 1. All 4 Router `candidate_probe_sem` permits held past `timeout` -> must fail
+        //    at `exit_deadline` instead of waiting indefinitely on semaphore acquisition.
+        let held_permits = Arc::clone(&mgr.candidate_probe_sem)
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        let started_blocked = Instant::now();
+        let blocked_res = mgr
+            .probe_mesh_exit_member_with_timeout(
+                "Sem Deadline Exit".into(),
+                "exit-sem-deadline",
+                "http://127.0.0.1:80/generate_204",
+                Duration::from_millis(250),
+            )
+            .await;
+        let blocked_elapsed = started_blocked.elapsed();
+        drop(held_permits);
+        assert_eq!(blocked_res.rtt_ms, None);
+        assert!(
+            blocked_elapsed < Duration::from_millis(650),
+            "semaphore-blocked probe exceeded shared exit_deadline: elapsed={blocked_elapsed:?}"
+        );
+
+        // 2. Permits held for 180ms then released; 1 stalled + 1 healthy candidate under a
+        //    500ms budget -> semaphore wait comes out of the SAME 500ms deadline (stalled
+        //    candidate only gets ~320ms remaining, NOT a fresh 500ms) and fast candidate
+        //    RTT is preserved!
+        let sem_holder = Arc::clone(&mgr.candidate_probe_sem)
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            drop(sem_holder);
+        });
+        let started_partial = Instant::now();
+        let partial_res = mgr
+            .probe_mesh_exit_member_with_timeout(
+                "Sem Deadline Exit".into(),
+                "exit-sem-deadline",
+                "http://127.0.0.1:80/generate_204",
+                Duration::from_millis(500),
+            )
+            .await;
+        let partial_elapsed = started_partial.elapsed();
+        release_task.await.unwrap();
+        assert!(
+            partial_res.rtt_ms.is_some() && partial_res.error.is_none(),
+            "healthy candidate must succeed and preserve RTT under shared deadline: {partial_res:?}"
+        );
+        assert!(
+            partial_elapsed < Duration::from_millis(800),
+            "total probe wall time must stay bounded by shared exit_deadline (not wait+timeout): elapsed={partial_elapsed:?}"
+        );
+
+        ok_srv.abort();
+        stall_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_selection_groups_never_apply_direct_cn_fallback() {
+        struct MockProbeOutbound {
+            name: &'static str,
+            succeed_hosts: &'static [&'static str],
+            dialed_hosts: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Outbound for MockProbeOutbound {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn kind(&self) -> &'static str {
+                if self.name == "DIRECT" {
+                    "direct"
+                } else {
+                    "mock-proxy"
+                }
+            }
+            fn capabilities(&self) -> TransportCaps {
+                TransportCaps::default()
+            }
+            async fn dial_tcp(&self, target: &TargetAddr) -> Result<OutboundStream> {
+                let host = match target {
+                    TargetAddr::Domain(h, _) => h.clone(),
+                    TargetAddr::Socket(sa) => sa.ip().to_string(),
+                };
+                self.dialed_hosts.lock().push(host.clone());
+                if !self
+                    .succeed_hosts
+                    .iter()
+                    .any(|ok| ok.eq_ignore_ascii_case(&host))
+                {
+                    bail!("simulated ISP block for {host}");
+                }
+                let (client, mut server) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    for _ in 0..2 {
+                        let Ok(n) = server.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = server
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = server.flush().await;
+                    }
+                });
+                Ok(Box::new(client))
+            }
+            async fn dial_udp(&self, _target: &TargetAddr) -> Result<Box<dyn OutboundUdpSocket>> {
+                bail!("unused in test")
+            }
+        }
+
+        let direct_hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let proxy_hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let mock_direct: Arc<dyn Outbound> = Arc::new(MockProbeOutbound {
+            name: "DIRECT",
+            // Fails on configured probe host `cp.cloudflare.com`, succeeds on CN fallback host!
+            succeed_hosts: &["connect.rom.miui.com", "www.apple.com"],
+            dialed_hosts: Arc::clone(&direct_hosts),
+        });
+        let mock_proxy: Arc<dyn Outbound> = Arc::new(MockProbeOutbound {
+            name: "ProxyNode",
+            // Succeeds on configured probe host `cp.cloudflare.com`.
+            succeed_hosts: &["cp.cloudflare.com"],
+            dialed_hosts: Arc::clone(&proxy_hosts),
+        });
+
+        let overlay = Arc::new(TestOverlay {
+            exits: Mutex::new(vec![]),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        mgr.set_direct_outbound_override(mock_direct);
+
+        let probe_url = "http://cp.cloudflare.com/generate_204";
+        let profile = CompiledProfile {
+            version: 1,
+            outbounds: vec![],
+            groups: vec![
+                PolicyGroupConfig {
+                    name: "AutoFallback".into(),
+                    kind: PolicyGroupKind::Fallback,
+                    proxies: vec!["DIRECT".into(), "ProxyNode".into()],
+                    url: Some(probe_url.into()),
+                    interval_secs: 300,
+                    tolerance_ms: 50,
+                },
+                PolicyGroupConfig {
+                    name: "AutoUrlTest".into(),
+                    kind: PolicyGroupKind::UrlTest,
+                    proxies: vec!["DIRECT".into(), "ProxyNode".into()],
+                    url: Some(probe_url.into()),
+                    interval_secs: 300,
+                    tolerance_ms: 50,
+                },
+                PolicyGroupConfig {
+                    name: "ManualSelect".into(),
+                    kind: PolicyGroupKind::Select,
+                    proxies: vec!["DIRECT".into(), "ProxyNode".into()],
+                    url: Some(probe_url.into()),
+                    interval_secs: 300,
+                    tolerance_ms: 50,
+                },
+            ],
+            rules: vec![],
+        };
+        mgr.load_profile(&profile, None, None);
+        mgr.inner
+            .write()
+            .outbounds
+            .insert("ProxyNode".into(), mock_proxy);
+
+        // 1. Fallback auto-selection: DIRECT must NOT retry CN fallback endpoints and must select ProxyNode.
+        let fb_res = mgr.probe_group_latencies("AutoFallback").await.unwrap();
+        let fb_direct = fb_res.iter().find(|r| r.name == "DIRECT").unwrap();
+        assert_eq!(
+            fb_direct.rtt_ms, None,
+            "Fallback group must not apply CN fallback for DIRECT: {fb_direct:?}"
+        );
+        assert_eq!(
+            *direct_hosts.lock(),
+            vec!["cp.cloudflare.com".to_string()],
+            "Fallback DIRECT probe must only contact configured probe URL"
+        );
+        match mgr.resolve("AutoFallback").unwrap() {
+            ResolvedRoute::Proxy(ob) => assert_eq!(ob.name(), "ProxyNode"),
+            _ => panic!("Fallback group must pick ProxyNode rather than DIRECT"),
+        }
+
+        // 2. UrlTest auto-selection: DIRECT must NOT retry CN fallback endpoints and must select ProxyNode.
+        direct_hosts.lock().clear();
+        let ut_res = mgr.probe_group_latencies("AutoUrlTest").await.unwrap();
+        let ut_direct = ut_res.iter().find(|r| r.name == "DIRECT").unwrap();
+        assert_eq!(
+            ut_direct.rtt_ms, None,
+            "UrlTest group must not apply CN fallback for DIRECT: {ut_direct:?}"
+        );
+        assert_eq!(
+            *direct_hosts.lock(),
+            vec!["cp.cloudflare.com".to_string()],
+            "UrlTest DIRECT probe must only contact configured probe URL"
+        );
+        match mgr.resolve("AutoUrlTest").unwrap() {
+            ResolvedRoute::Proxy(ob) => assert_eq!(ob.name(), "ProxyNode"),
+            _ => panic!("UrlTest group must pick ProxyNode rather than DIRECT"),
+        }
+
+        // 3. Select display probe and manual `probe_single_member` MUST still allow CN fallback.
+        direct_hosts.lock().clear();
+        let sel_res = mgr.probe_group_latencies("ManualSelect").await.unwrap();
+        let sel_direct = sel_res.iter().find(|r| r.name == "DIRECT").unwrap();
+        assert!(
+            sel_direct.rtt_ms.is_some(),
+            "Select group display probe should still apply DIRECT CN fallback: {sel_direct:?}"
+        );
+        assert!(
+            direct_hosts
+                .lock()
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("connect.rom.miui.com")),
+            "Select group DIRECT probe should retry CN fallback host: {:?}",
+            *direct_hosts.lock()
+        );
+
+        direct_hosts.lock().clear();
+        let single_direct = mgr
+            .probe_single_member("AutoFallback", "DIRECT", Some(probe_url), Some(2_000))
+            .await
+            .unwrap();
+        assert!(
+            single_direct.rtt_ms.is_some(),
+            "manual probe_single_member on DIRECT should still apply CN fallback: {single_direct:?}"
+        );
+        assert!(
+            direct_hosts
+                .lock()
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("connect.rom.miui.com"))
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_probe_fallback_shares_single_deadline_and_caps_stalled_primary() {
+        // Primary and 1st fallback accept TCP and stall silently; 2nd fallback replies 204 immediately.
+        let stall_primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_primary_port = stall_primary.local_addr().unwrap().port();
+        let primary_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stall_primary.accept().await {
+                held.push(s);
+            }
+        });
+
+        let stall_fb1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_fb1_port = stall_fb1.local_addr().unwrap().port();
+        let fb1_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stall_fb1.accept().await {
+                held.push(s);
+            }
+        });
+
+        let ok_fb2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_fb2_port = ok_fb2.local_addr().unwrap().port();
+        let fb2_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ok_fb2.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    for _ in 0..2 {
+                        let Ok(n) = s.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let direct_ob: Arc<dyn Outbound> =
+            Arc::new(DirectOutbound::new(Arc::new(NoopSocketBinder), vec![]));
+        let primary_url = format!("http://127.0.0.1:{stall_primary_port}/generate_204");
+        let fb1_url = format!("http://127.0.0.1:{stall_fb1_port}/generate_204");
+        let fb2_url = format!("http://127.0.0.1:{ok_fb2_port}/generate_204");
+
+        let started = Instant::now();
+        let res = probe_direct_outbound_with_fallbacks(
+            "DIRECT".into(),
+            direct_ob,
+            &primary_url,
+            &[fb1_url.as_str(), fb2_url.as_str()],
+            Duration::from_millis(2_400),
+            true,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            res.rtt_ms.is_some() && res.error.is_none(),
+            "2nd fallback must succeed within shared 2.4s deadline after primary + 1st fallback stall: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_400),
+            "total DIRECT fallback chain elapsed {elapsed:?} must stay strictly within shared 2.4s timeout"
+        );
+
+        primary_srv.abort();
+        fb1_srv.abort();
+        fb2_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_probe_loopback_skips_external_fallback_and_eligibility_helper() {
+        // 1. Verify fallback eligibility helper blocks loopback (including IPv4-mapped IPv6) and local/test hosts.
+        for local in [
+            "http://127.0.0.1/generate_204",
+            "http://127.0.0.1:8080/generate_204",
+            "http://127.0.1.1/generate_204",
+            "http://[::1]:8080/generate_204",
+            "http://[::ffff:127.0.0.1]/generate_204",
+            "http://[::ffff:127.0.0.1]:8080/generate_204",
+            "http://[::ffff:7f00:1]/generate_204",
+            "https://localhost/generate_204",
+            "http://LOCALHOST./generate_204",
+            "http://sub.localhost/generate_204",
+            "http://probe.mesh.test/generate_204",
+            "https://router.local/generate_204",
+            "http://bad.invalid/generate_204",
+            "not-a-valid-url",
+        ] {
+            assert!(
+                !should_use_direct_probe_fallback(local),
+                "expected fallback disabled for local/test/invalid URL: {local}"
+            );
+        }
+        for public in [
+            "https://cp.cloudflare.com/generate_204",
+            "http://cp.cloudflare.com/generate_204",
+            "http://1.1.1.1/generate_204",
+            "https://www.apple.com/library/test/success.html",
+        ] {
+            assert!(
+                should_use_direct_probe_fallback(public),
+                "expected fallback enabled for public URL: {public}"
+            );
+        }
+
+        // 2. Probing DIRECT against an unreachable loopback URL MUST fail fast without
+        //    calling external CN fallback URLs!
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let overlay = Arc::new(TestOverlay {
+            exits: Mutex::new(vec![]),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        let profile = CompiledProfile {
+            version: 1,
+            outbounds: vec![],
+            groups: vec![PolicyGroupConfig {
+                name: "🚀 节点选择".into(),
+                kind: PolicyGroupKind::Select,
+                proxies: vec!["DIRECT".into()],
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 50,
+            }],
+            rules: vec![],
+        };
+        mgr.load_profile(&profile, None, None);
+
+        let loopback_url = format!("http://127.0.0.1:{closed_port}/generate_204");
+        let direct_res = mgr
+            .probe_single_member("🚀 节点选择", "DIRECT", Some(&loopback_url), Some(1_000))
+            .await
+            .expect("probe_single_member on DIRECT must return Ok(OutboundLatency)");
+        assert_eq!(
+            direct_res.rtt_ms, None,
+            "unreachable loopback DIRECT probe must NOT fall back to external URLs: {direct_res:?}"
+        );
+        assert!(direct_res.error.is_some());
+
+        // 3. Verify fallback retry chain returns the first succeeding fallback RTT.
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ok_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    for _ in 0..2 {
+                        let Ok(n) = s.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let direct_ob: Arc<dyn Outbound> =
+            Arc::new(DirectOutbound::new(Arc::new(NoopSocketBinder), vec![]));
+        let ok_url = format!("http://127.0.0.1:{ok_port}/generate_204");
+        let fb_res = probe_direct_outbound_with_fallbacks(
+            "DIRECT".into(),
+            direct_ob,
+            &loopback_url,
+            &[loopback_url.as_str(), ok_url.as_str()],
+            Duration::from_secs(2),
+            true,
+        )
+        .await;
+        assert!(
+            fb_res.rtt_ms.is_some() && fb_res.error.is_none(),
+            "DIRECT fallback chain must return first successful RTT: {fb_res:?}"
+        );
+        ok_srv.abort();
     }
 }

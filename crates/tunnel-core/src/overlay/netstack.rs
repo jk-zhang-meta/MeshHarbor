@@ -53,6 +53,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -89,11 +91,14 @@ const TCP_TX_BUF: usize = 1024 * 1024;
 /// Conservative per-direction TCP socket buffer default on constrained/router
 /// hosts (OpenWrt musl, <=512 MiB RAM, or `OVERLAY_NETSTACK_LOW_MEM=1`).
 const TCP_CONSTRAINED_BUF: usize = 256 * 1024;
+/// Lightweight per-direction TCP socket buffer for short-lived latency and
+/// reachability probes (32 KiB RX + 32 KiB TX = 64 KiB total per socket).
+const TCP_LIGHTWEIGHT_BUF: usize = 32 * 1024;
 const TCP_BUF_MIN: usize = 16 * 1024;
 const TCP_BUF_MAX: usize = 16 * 1024 * 1024;
 /// Default global ceiling on total smoltcp TCP RX+TX buffer bytes across all
 /// live sockets (listening, connecting, established) in one [`Netstack`].
-const MAX_TOTAL_TCP_BUF_DEFAULT: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_TCP_BUF_DEFAULT: usize = 128 * 1024 * 1024;
 /// Tighter global TCP buffer ceiling for constrained/router hosts (~100 MiB RAM).
 const MAX_TOTAL_TCP_BUF_CONSTRAINED: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_TCP_BUF_MIN: usize = 2 * TCP_BUF_MIN;
@@ -352,6 +357,8 @@ pub struct NetstackTun {
     wake: Arc<Notify>,
     #[cfg(test)]
     poll_ticks: Arc<AtomicU64>,
+    #[cfg(test)]
+    total_tcp_buf_bytes: Arc<AtomicUsize>,
 }
 
 impl NetstackTun {
@@ -364,6 +371,11 @@ impl NetstackTun {
     #[cfg(test)]
     pub(crate) fn poll_ticks_for_test(&self) -> u64 {
         self.poll_ticks.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_tcp_buf_bytes_for_test(&self) -> usize {
+        self.total_tcp_buf_bytes.load(Ordering::Acquire)
     }
 
     fn wake_if_backpressured(&self) {
@@ -433,6 +445,7 @@ impl TunIo for NetstackTun {
 enum Control {
     Connect {
         dst: SocketAddr,
+        buf_override: Option<(usize, usize)>,
         resp: oneshot::Sender<io::Result<NsTcpStream>>,
     },
     Listen {
@@ -464,14 +477,57 @@ impl NetstackHandle {
     /// handshake completes (or errors / times out). This is the SOCKS-CONNECT
     /// backend: the returned [`NsTcpStream`] is [`AsyncRead`]+[`AsyncWrite`].
     pub async fn connect(&self, dst: SocketAddr) -> io::Result<NsTcpStream> {
+        self.connect_with_bufs(dst, None).await
+    }
+
+    /// Open a lightweight TCP connection to an overlay address sized for
+    /// short-lived latency/reachability probes (`32 KiB RX + 32 KiB TX = 64 KiB`
+    /// clamped to `[TCP_BUF_MIN, TCP_BUF_MAX]`), preventing concurrent probes
+    /// from exhausting the shared global TCP buffer ceiling.
+    pub async fn connect_lightweight(&self, dst: SocketAddr) -> io::Result<NsTcpStream> {
+        self.connect_with_bufs(dst, Some((TCP_LIGHTWEIGHT_BUF, TCP_LIGHTWEIGHT_BUF)))
+            .await
+    }
+
+    async fn connect_with_bufs(
+        &self,
+        dst: SocketAddr,
+        buf_override: Option<(usize, usize)>,
+    ) -> io::Result<NsTcpStream> {
+        struct WakeOnCancel<'a> {
+            wake: &'a Notify,
+            armed: bool,
+        }
+        impl Drop for WakeOnCancel<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.wake.notify_one();
+                }
+            }
+        }
+
         let (resp, rx) = oneshot::channel();
         self.ctl
-            .send(Control::Connect { dst, resp })
+            .send(Control::Connect {
+                dst,
+                buf_override,
+                resp,
+            })
             .await
             .map_err(|_| io::Error::other("netstack poll loop gone"))?;
+        let mut cancel_wake = WakeOnCancel {
+            wake: &self.wake,
+            armed: true,
+        };
         match tokio::time::timeout(CONNECT_TIMEOUT, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(io::Error::other("netstack dropped the connect request")),
+            Ok(Ok(res)) => {
+                cancel_wake.armed = false;
+                res
+            }
+            Ok(Err(_)) => {
+                cancel_wake.armed = false;
+                Err(io::Error::other("netstack dropped the connect request"))
+            }
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("netstack connect to {dst} timed out"),
@@ -873,6 +929,8 @@ struct PollLoop {
     self_v6: Ipv6Addr,
     #[cfg(test)]
     poll_ticks: Arc<AtomicU64>,
+    #[cfg(test)]
+    total_tcp_buf_bytes_obs: Arc<AtomicUsize>,
 }
 
 /// `name`'s byte count within the TCP buffer bounds; an unparseable or
@@ -980,6 +1038,17 @@ impl PollLoop {
     /// concurrent socket count grows and returning `None` if even the minimum
     /// `2 * TCP_BUF_MIN` would exceed the cap.
     fn plan_tcp_socket_bufs(&self) -> Option<(usize, usize)> {
+        self.plan_tcp_socket_bufs_with_target(self.config.tcp_rx_buf, self.config.tcp_tx_buf)
+    }
+
+    /// Choose `(rx, tx)` buffer sizes targeting `(target_rx, target_tx)`
+    /// (clamped to `[TCP_BUF_MIN, TCP_BUF_MAX]`) while strictly respecting the
+    /// global `config.max_total_tcp_buf_bytes` ceiling.
+    fn plan_tcp_socket_bufs_with_target(
+        &self,
+        target_rx: usize,
+        target_tx: usize,
+    ) -> Option<(usize, usize)> {
         let remaining = self
             .config
             .max_total_tcp_buf_bytes
@@ -992,8 +1061,8 @@ impl PollLoop {
         } else {
             remaining
         };
-        let mut rx = self.config.tcp_rx_buf.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
-        let mut tx = self.config.tcp_tx_buf.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
+        let mut rx = target_rx.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
+        let mut tx = target_tx.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
         while rx.saturating_add(tx) > target_cap && (rx > TCP_BUF_MIN || tx > TCP_BUF_MIN) {
             rx = (rx / 2).max(TCP_BUF_MIN);
             tx = (tx / 2).max(TCP_BUF_MIN);
@@ -1015,14 +1084,30 @@ impl PollLoop {
         Some((sock, rx + tx))
     }
 
+    fn allocate_tcp_socket_with_target(
+        &mut self,
+        target_rx: usize,
+        target_tx: usize,
+    ) -> Option<(tcp::Socket<'static>, usize)> {
+        let (rx, tx) = self.plan_tcp_socket_bufs_with_target(target_rx, target_tx)?;
+        let sock = Self::new_tcp_socket_sized(rx, tx);
+        Some((sock, rx + tx))
+    }
+
     fn track_tcp_socket(&mut self, handle: SocketHandle, bytes: usize) {
         self.socket_buf_bytes.insert(handle, bytes);
         self.total_tcp_buf_bytes = self.total_tcp_buf_bytes.saturating_add(bytes);
+        #[cfg(test)]
+        self.total_tcp_buf_bytes_obs
+            .store(self.total_tcp_buf_bytes, Ordering::Release);
     }
 
     fn remove_tcp_socket(&mut self, handle: SocketHandle) {
         if let Some(bytes) = self.socket_buf_bytes.remove(&handle) {
             self.total_tcp_buf_bytes = self.total_tcp_buf_bytes.saturating_sub(bytes);
+            #[cfg(test)]
+            self.total_tcp_buf_bytes_obs
+                .store(self.total_tcp_buf_bytes, Ordering::Release);
         }
         self.sockets.remove(handle);
         self.try_arm_deferred_listeners();
@@ -1067,8 +1152,22 @@ impl PollLoop {
         sock
     }
 
-    fn do_connect(&mut self, dst: SocketAddr, resp: oneshot::Sender<io::Result<NsTcpStream>>) {
-        let Some((mut sock, buf_bytes)) = self.allocate_tcp_socket() else {
+    fn do_connect(
+        &mut self,
+        dst: SocketAddr,
+        buf_override: Option<(usize, usize)>,
+        resp: oneshot::Sender<io::Result<NsTcpStream>>,
+    ) {
+        let (target_rx, target_tx) = match buf_override {
+            Some((rx, tx)) => (
+                rx.min(self.config.tcp_rx_buf).clamp(TCP_BUF_MIN, TCP_BUF_MAX),
+                tx.min(self.config.tcp_tx_buf).clamp(TCP_BUF_MIN, TCP_BUF_MAX),
+            ),
+            None => (self.config.tcp_rx_buf, self.config.tcp_tx_buf),
+        };
+        let Some((mut sock, buf_bytes)) =
+            self.allocate_tcp_socket_with_target(target_rx, target_tx)
+        else {
             warn!(
                 %dst,
                 total_tcp_buf_bytes = self.total_tcp_buf_bytes,
@@ -1808,7 +1907,11 @@ impl PollLoop {
             tokio::select! {
                 biased;
                 ctl = self.ctl_rx.recv() => match ctl {
-                    Some(Control::Connect { dst, resp }) => self.do_connect(dst, resp),
+                    Some(Control::Connect {
+                        dst,
+                        buf_override,
+                        resp,
+                    }) => self.do_connect(dst, buf_override, resp),
                     Some(Control::Listen { port, accepted }) => self.do_listen(port, accepted),
                     Some(Control::Unlisten { port }) => self.do_unlisten(port),
                     Some(Control::UdpBind { resp }) => self.do_udp_bind(resp),
@@ -1928,6 +2031,8 @@ impl Netstack {
         let out_backpressured = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let poll_ticks = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let total_tcp_buf_bytes_obs = Arc::new(AtomicUsize::new(0));
 
         let mut device = NetstackDevice {
             rx: VecDeque::new(),
@@ -1998,6 +2103,8 @@ impl Netstack {
             self_v6,
             #[cfg(test)]
             poll_ticks: poll_ticks.clone(),
+            #[cfg(test)]
+            total_tcp_buf_bytes_obs: total_tcp_buf_bytes_obs.clone(),
         };
         tokio::spawn(poll_loop.run());
 
@@ -2010,6 +2117,8 @@ impl Netstack {
                 wake: wake.clone(),
                 #[cfg(test)]
                 poll_ticks,
+                #[cfg(test)]
+                total_tcp_buf_bytes: total_tcp_buf_bytes_obs,
             }),
             handle: NetstackHandle { ctl: ctl_tx, wake },
         }
@@ -3659,10 +3768,117 @@ mod tests {
 
     #[test]
     fn constrained_netstack_config_stays_router_safe() {
+        assert_eq!(MAX_TOTAL_TCP_BUF_DEFAULT, 128 * 1024 * 1024);
+        assert_eq!(MAX_TOTAL_TCP_BUF_CONSTRAINED, 8 * 1024 * 1024);
         let cfg = NetstackConfig::constrained();
         assert_eq!(cfg.tcp_rx_buf, 256 * 1024);
         assert_eq!(cfg.tcp_tx_buf, 256 * 1024);
         assert!(cfg.max_total_tcp_buf_bytes <= 8 * 1024 * 1024);
         assert!(cfg.packet_queue_cap <= 256);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_lightweight_allocates_small_buffers_and_fits_many_concurrent_sockets() {
+        // Tight 512 KiB global budget with 256 KiB/dir default buffers:
+        // a single full-size connect() consumes the entire 512 KiB budget so a 2nd full-size
+        // connect() fails with OutOfMemory, whereas connect_lightweight() uses <= 64 KiB
+        // (32 KiB RX + 32 KiB TX) and admits many concurrent streams comfortably.
+        let a_ip = Ipv4Addr::new(10, 8, 2, 1);
+        let b_ip = Ipv4Addr::new(10, 8, 2, 2);
+        let tight_cfg = NetstackConfig {
+            tcp_rx_buf: 256 * 1024,
+            tcp_tx_buf: 256 * 1024,
+            max_total_tcp_buf_bytes: 512 * 1024,
+            packet_queue_cap: 64,
+        };
+        let a = Netstack::start_with_config(a_ip, 24, 1280, tight_cfg);
+        let b = Netstack::start(b_ip, 24, 1280);
+        cross_link(&a, &b);
+
+        let mut listener = b.handle.listen(4444).await.unwrap();
+        let server = tokio::spawn(async move {
+            while let Some(stream) = listener.accept().await {
+                tokio::spawn(echo(stream));
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let dst = SocketAddr::new(IpAddr::V4(b_ip), 4444);
+
+        // 1. Full-size connect consumes 512 KiB -> 2nd full-size connect fails with OutOfMemory.
+        let full1 = tokio::time::timeout(Duration::from_secs(5), a.handle.connect(dst))
+            .await
+            .expect("full1 connect in time")
+            .expect("full1 connect succeeds");
+        assert_eq!(a.tun.total_tcp_buf_bytes_for_test(), 512 * 1024);
+        let err = a
+            .handle
+            .connect(dst)
+            .await
+            .err()
+            .expect("2nd full-size connect must exhaust 512 KiB budget");
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        drop(full1);
+
+        // Wait for the dropped full-size socket to be reaped back to 0 bytes.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while a.tun.total_tcp_buf_bytes_for_test() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "dropped full-size socket failed to reclaim budget (remaining={})",
+                a.tun.total_tcp_buf_bytes_for_test()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 2. Single lightweight connect allocates <= 64 KiB (32 KiB RX + 32 KiB TX).
+        let mut lw_streams = Vec::new();
+        let mut lw0 = tokio::time::timeout(
+            Duration::from_secs(5),
+            a.handle.connect_lightweight(dst),
+        )
+        .await
+        .expect("lw0 connect in time")
+        .expect("lw0 connect succeeds");
+        let single_bytes = a.tun.total_tcp_buf_bytes_for_test();
+        assert!(
+            single_bytes > 0 && single_bytes <= 64 * 1024,
+            "connect_lightweight must allocate <= 64 KiB, got {single_bytes}"
+        );
+        lw0.write_all(b"lw-0").await.unwrap();
+        let mut buf = [0u8; 4];
+        lw0.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"lw-0");
+        lw_streams.push(lw0);
+
+        // 3. Open 7 more concurrent lightweight sockets (8 total simultaneously alive) in the
+        //    same 512 KiB budget where 2 full-size sockets exhausted!
+        for idx in 1..8usize {
+            let mut s = tokio::time::timeout(
+                Duration::from_secs(5),
+                a.handle.connect_lightweight(dst),
+            )
+            .await
+            .expect("lw connect in time")
+            .unwrap_or_else(|e| panic!("lightweight socket #{idx} must fit in 512 KiB budget: {e}"));
+            let msg = format!("lw-{idx}");
+            s.write_all(msg.as_bytes()).await.unwrap();
+            let mut got = vec![0u8; msg.len()];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, msg.as_bytes());
+            lw_streams.push(s);
+        }
+        let total_live = a.tun.total_tcp_buf_bytes_for_test();
+        assert!(
+            total_live <= 512 * 1024,
+            "8 lightweight sockets must stay within global 512 KiB cap, got {total_live}"
+        );
+        assert!(
+            total_live <= 8 * 64 * 1024,
+            "8 lightweight sockets must average <= 64 KiB each, got {total_live}"
+        );
+
+        drop(lw_streams);
+        server.abort();
     }
 }

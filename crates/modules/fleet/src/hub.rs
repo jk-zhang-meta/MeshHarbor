@@ -12982,4 +12982,145 @@ mod ice_zone_gate_tests {
             Ok(ServerMsg::VpnNodeAuthTable { .. })
         ));
     }
+
+    #[tokio::test]
+    async fn headless_client_vpn_gateway_probe_and_config_push_accepted() {
+        use meshharbor_remote_control::models::{
+            VpnCaps, VpnGatewayConfigPayload, VpnGatewayMode, VpnGatewayProbeAnswer,
+            VpnGatewayProbeItem, VpnLanFailPolicy, VpnRouteMode, VpnTopologyPayload,
+        };
+
+        let (audit, _ev) = AuditSink::channel_for_tests();
+        let hub = Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let headless_client = ObjectId::new();
+        let exit_only_agent = ObjectId::new();
+
+        let (_hc_tx, _hc_cancel, mut hc_rx) =
+            hub.register_agent(headless_client, tenant, owner, OsKind::Linux, 1, false, false);
+        hub.set_agent_vpn_caps(
+            headless_client,
+            Some(VpnCaps {
+                protocol_version: 1,
+                client: true,
+                entry: false,
+                exit: false,
+                gateway: false,
+                transports: vec!["vless_reality".into()],
+                udp: true,
+                ipv6: true,
+                firewall_backend: None,
+                gateway_modes: vec!["off".into(), "proxy".into(), "tun".into()],
+                chain_mhvf: true,
+            }),
+        );
+
+        let (_ex_tx, _ex_cancel, _ex_rx) =
+            hub.register_agent(exit_only_agent, tenant, owner, OsKind::Linux, 1, false, false);
+        hub.set_agent_vpn_caps(
+            exit_only_agent,
+            Some(VpnCaps {
+                protocol_version: 1,
+                client: false,
+                entry: false,
+                exit: true,
+                gateway: false,
+                ..Default::default()
+            }),
+        );
+
+        // Exit-only agent (client=false, gateway=false) MUST be rejected by probe_vpn_gateway.
+        assert!(matches!(
+            hub.probe_vpn_gateway(exit_only_agent, tenant, vec!["jp".into()], 2000)
+                .await,
+            Err(Error::ExecUnsupported(_))
+        ));
+
+        // Headless client (client=true, gateway=false) MUST accept remote VpnGatewayConfig pushes.
+        let cfg_msg = ServerMsg::VpnGatewayConfig {
+            payload: Box::new(VpnGatewayConfigPayload {
+                tenant_id: tenant.to_hex(),
+                agent_id: headless_client.to_hex(),
+                desired_rev: 1,
+                enabled: true,
+                gateway_mode: VpnGatewayMode::Proxy,
+                route_mode: VpnRouteMode::Rule,
+                template_preset: "xboard".into(),
+                group_selections: std::collections::BTreeMap::new(),
+                custom_rules: vec![],
+                lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                cn_bypass: true,
+                ipv6_redir: false,
+                adblock_enabled: false,
+                dns_port: 5353,
+                allow_lan_proxy: false,
+                entitlement_user_id: owner.to_hex(),
+                topology: VpnTopologyPayload {
+                    tenant_id: tenant.to_hex(),
+                    user_id: owner.to_hex(),
+                    is_admin: false,
+                    allow_direct_exit: true,
+                    exits: vec![],
+                    entries: vec![],
+                    regions: vec![],
+                    transit_policies: vec![],
+                    user_vpn_token: "tok".into(),
+                    credential_rev: 1,
+                    expires_at_ms: 1_900_000_000_000,
+                    profile: None,
+                    manageable_gateways: vec![],
+                    usage: None,
+                    client_region_code: None,
+                    template_id: None,
+                    template_sha256: None,
+                    available_templates: vec![],
+                },
+            }),
+        };
+        hub.send_vpn_to_agent_in_tenant(headless_client, tenant, cfg_msg)
+            .expect("headless client accepts VpnGatewayConfig");
+        assert!(matches!(
+            hc_rx.try_recv(),
+            Ok(ServerMsg::VpnGatewayConfig { .. })
+        ));
+
+        // Headless client (client=true, gateway=false) MUST also succeed on remote latency probe.
+        let hub_bg = hub.clone();
+        let probe_task = tokio::spawn(async move {
+            hub_bg
+                .probe_vpn_gateway(headless_client, tenant, vec!["proxy:jp-1".into()], 2000)
+                .await
+        });
+        let req_id = match hc_rx.recv().await {
+            Some(ServerMsg::VpnGatewayProbe {
+                request_id,
+                group_or_exits,
+                timeout_ms,
+            }) => {
+                assert_eq!(group_or_exits, vec!["proxy:jp-1".to_string()]);
+                assert_eq!(timeout_ms, 2000);
+                request_id
+            }
+            other => panic!("expected VpnGatewayProbe, got {other:?}"),
+        };
+        assert!(hub.deliver_vpn_gateway_probe_result(
+            &req_id,
+            VpnGatewayProbeAnswer {
+                request_id: req_id.clone(),
+                results: vec![VpnGatewayProbeItem {
+                    target_id: "proxy:jp-1".into(),
+                    entry_node_id: None,
+                    transport: Some("vless_reality".into()),
+                    rtt_ms: Some(27),
+                    ok: true,
+                    error: None,
+                }],
+                error: None,
+            },
+        ));
+        let answer = probe_task.await.unwrap().unwrap();
+        assert_eq!(answer.results.len(), 1);
+        assert_eq!(answer.results[0].rtt_ms, Some(27));
+    }
 }

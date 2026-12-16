@@ -5569,6 +5569,9 @@ input.vpn-inline-search {
   background: var(--bg-surface);
   overflow: hidden;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+  contain: layout style;
   transition: border-color 140ms var(--mh-ease);
 }
 .clash-group-card.is-open {

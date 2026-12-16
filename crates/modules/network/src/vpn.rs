@@ -1738,12 +1738,57 @@ pub fn is_vpn_admin(tenant_owner_id: ObjectId, user_id: ObjectId, member_perms: 
         || permissions::has(member_perms, permissions::MANAGE_AGENTS)
 }
 
-/// Separate strict permission check for managing a remote router gateway.
+/// Whether an agent is eligible for authenticated Web UI remote VPN control
+/// (`manageable_gateways` list and `PUT /vpn/gateway/{agent_id}/config`).
 ///
-/// - Temporary/invited devices can NEVER be managed as router gateways.
+/// Includes all VPN-capable client and gateway devices (headless Linux servers,
+/// WSL, macOS, Windows, OpenWrt routers) as well as devices with an existing
+/// saved gateway configuration. Authorization is still strictly enforced by
+/// [`can_manage_vpn_gateway`].
+pub fn is_remote_vpn_manageable(caps: Option<&VpnCaps>, has_saved_config: bool) -> bool {
+    caps.is_some_and(|c| c.gateway || c.client) || has_saved_config
+}
+
+/// Whether the agent's advertised VPN capabilities allow transparent LAN
+/// `router_mix` gateway mode.
+///
+/// Requires `caps.gateway` and `"router_mix"` in `caps.gateway_modes` (or an
+/// empty `gateway_modes` list for legacy routers that advertised `gateway: true`
+/// before per-mode capability lists existed). Headless client-only devices
+/// (`caps.client = true, caps.gateway = false`) are strictly rejected.
+pub fn supports_router_mix(caps: Option<&VpnCaps>) -> bool {
+    let Some(c) = caps else {
+        return false;
+    };
+    if !c.gateway {
+        return false;
+    }
+    if c.gateway_modes.is_empty() {
+        return true;
+    }
+    c.gateway_modes
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case("router_mix"))
+}
+
+/// Deterministically sort manageable VPN devices: online first, then enabled
+/// first, then case-insensitive name ascending, then `agent_id` ascending.
+pub fn sort_manageable_gateways(list: &mut [VpnManageableGatewaySummary]) {
+    list.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.enabled.cmp(&a.enabled))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+}
+
+/// Separate strict permission check for managing a remote VPN device / router gateway.
+///
+/// - Temporary/invited devices can NEVER be managed as remote VPN gateways.
 /// - VPN Admins (`owner_id`, `ADMINISTRATOR`, `MANAGE_AGENTS`) can manage any
-///   non-temporary gateway in the tenant.
-/// - Non-admin accounts CANNOT manage shared/org routers; they may ONLY manage
+///   non-temporary VPN-capable device in the tenant.
+/// - Non-admin accounts CANNOT manage shared/org devices; they may ONLY manage
 ///   a personal-only device (`personal_access_owner_id == Some(caller)`) that
 ///   they own (`agent_owner_user_id == caller`).
 pub fn can_manage_vpn_gateway(
@@ -3398,6 +3443,67 @@ pub async fn build_topology_for_user_with_template(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_manageable_gateways_pure(
+    tenant_owner_id: ObjectId,
+    caller_user_id: ObjectId,
+    perms: u64,
+    active_agents: &[Agent],
+    temp_agents: &HashSet<ObjectId>,
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    cfg_by_agent: &HashMap<ObjectId, VpnGatewayConfig>,
+    personal_owner_by_agent: &HashMap<ObjectId, Option<ObjectId>>,
+    live_online_agents: &HashSet<ObjectId>,
+) -> Vec<VpnManageableGatewaySummary> {
+    let mut out = Vec::new();
+    for a in active_agents {
+        let Some(aid) = a.id else { continue };
+        let is_temp = temp_agents.contains(&aid);
+        if is_temp {
+            continue;
+        }
+        let caps = caps_by_agent.get(&aid);
+        let cfg = cfg_by_agent.get(&aid);
+        let is_gateway_capable = is_remote_vpn_manageable(caps, cfg.is_some());
+        if !is_gateway_capable {
+            continue;
+        }
+        let personal_owner = personal_owner_by_agent.get(&aid).copied().flatten();
+        if !can_manage_vpn_gateway(
+            tenant_owner_id,
+            caller_user_id,
+            perms,
+            a.owner_user_id,
+            personal_owner,
+            is_temp,
+        ) {
+            continue;
+        }
+        let online = matches!(a.status, AgentStatus::Online) || live_online_agents.contains(&aid);
+        let live_caps = cfg
+            .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
+            .or_else(|| caps.cloned());
+        out.push(VpnManageableGatewaySummary {
+            agent_id: aid.to_hex(),
+            name: a.display_name.clone().unwrap_or_else(|| a.name.clone()),
+            online,
+            enabled: cfg.is_some_and(|c| c.enabled),
+            gateway_mode: cfg
+                .map(|c| gateway_mode_to_wire(c.gateway_mode))
+                .unwrap_or(VpnGatewayMode::Off),
+            desired_rev: cfg.map(|c| c.desired_rev).unwrap_or(0),
+            applied_rev: cfg.map(|c| c.applied_rev).unwrap_or(0),
+            apply_state: cfg
+                .map(|c| apply_state_to_wire(c.apply_state))
+                .unwrap_or(VpnGatewayApplyState::Pending),
+            firewall_backend: live_caps.as_ref().and_then(|c| c.firewall_backend.clone()),
+            gateway_modes: live_caps.map(|c| c.gateway_modes).unwrap_or_default(),
+        });
+    }
+    sort_manageable_gateways(&mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_manageable_gateways_list(
     state: &NetworkState,
     tenant: &Tenant,
@@ -3426,55 +3532,38 @@ async fn build_manageable_gateways_list(
         })
         .collect();
 
-    let mut out = Vec::new();
+    let mut personal_owner_by_agent = HashMap::new();
+    let mut live_online_agents = HashSet::new();
     for a in active_agents {
         let Some(aid) = a.id else { continue };
-        let is_temp = temp_agents.contains(&aid);
-        if is_temp {
+        if temp_agents.contains(&aid) {
             continue;
         }
         let caps = caps_by_agent.get(&aid);
         let cfg = cfg_by_agent.get(&aid);
-        let is_gateway_capable = caps.is_some_and(|c| c.gateway) || cfg.is_some();
-        if !is_gateway_capable {
+        if !is_remote_vpn_manageable(caps, cfg.is_some()) {
             continue;
         }
         let personal_owner =
             lookup_agent_personal_owner(state, tenant_id, aid, node_by_agent.get(&aid).copied())
                 .await;
-        if !can_manage_vpn_gateway(
-            tenant.owner_id,
-            caller_user_id,
-            perms,
-            a.owner_user_id,
-            personal_owner,
-            is_temp,
-        ) {
-            continue;
+        personal_owner_by_agent.insert(aid, personal_owner);
+        if state.fleet.rc_hub.is_agent_online(aid) {
+            live_online_agents.insert(aid);
         }
-        let online =
-            matches!(a.status, AgentStatus::Online) || state.fleet.rc_hub.is_agent_online(aid);
-        let live_caps = cfg
-            .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
-            .or_else(|| caps.cloned());
-        out.push(VpnManageableGatewaySummary {
-            agent_id: aid.to_hex(),
-            name: a.display_name.clone().unwrap_or_else(|| a.name.clone()),
-            online,
-            enabled: cfg.is_some_and(|c| c.enabled),
-            gateway_mode: cfg
-                .map(|c| gateway_mode_to_wire(c.gateway_mode))
-                .unwrap_or(VpnGatewayMode::Off),
-            desired_rev: cfg.map(|c| c.desired_rev).unwrap_or(0),
-            applied_rev: cfg.map(|c| c.applied_rev).unwrap_or(0),
-            apply_state: cfg
-                .map(|c| apply_state_to_wire(c.apply_state))
-                .unwrap_or(VpnGatewayApplyState::Pending),
-            firewall_backend: live_caps.as_ref().and_then(|c| c.firewall_backend.clone()),
-            gateway_modes: live_caps.map(|c| c.gateway_modes).unwrap_or_default(),
-        });
     }
-    out
+
+    build_manageable_gateways_pure(
+        tenant.owner_id,
+        caller_user_id,
+        perms,
+        active_agents,
+        temp_agents,
+        caps_by_agent,
+        &cfg_by_agent,
+        &personal_owner_by_agent,
+        &live_online_agents,
+    )
 }
 
 /// Build a full [`VpnGatewayConfigPayload`] for a router gateway, resolving its
@@ -5354,6 +5443,226 @@ mod tests {
         assert!(!should_reconcile_gateway_on_connect(&cfg, false));
         // Still reconciles on first connect after router reboot!
         assert!(should_reconcile_gateway_on_connect(&cfg, true));
+    }
+
+    #[test]
+    fn headless_clients_appear_in_manageable_gateways_sorted_and_router_mix_is_strictly_gated() {
+        let tid = ObjectId::new();
+        let tenant_owner = ObjectId::new();
+        let admin_user = ObjectId::new();
+        let user_a = ObjectId::new();
+        let user_b = ObjectId::new();
+
+        let mk_agent = |id: ObjectId, owner: ObjectId, name: &str, online: bool| -> Agent {
+            let now = now_ms_truncated();
+            let mut a: Agent = serde_json::from_value(serde_json::json!({
+                "_id": id,
+                "tenant_id": tid,
+                "owner_user_id": owner,
+                "name": name,
+                "machine_id": format!("mach-{name}"),
+                "os": "linux",
+                "agent_version": "7.0.0",
+                "agent_token_hash": "hash",
+                "status": if online { "online" } else { "offline" },
+                "last_seen_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }))
+            .expect("test Agent fixture deserializes");
+            a.id = Some(id);
+            a
+        };
+
+        let aid_headless_on_off = ObjectId::new(); // online, enabled=false, "Beta-wsl"
+        let aid_headless_on_en = ObjectId::new(); // online, enabled=true,  "alpha-linux"
+        let aid_router_on_en = ObjectId::new(); // online, enabled=true,  "Zeta-router"
+        let aid_headless_offline = ObjectId::new(); // offline, enabled=true, "aaa-offline"
+        let aid_shared_headless = ObjectId::new(); // org-shared headless client (personal_owner=None)
+        let aid_temp_headless = ObjectId::new(); // temporary invited device (NEVER manageable)
+        let aid_exit_only = ObjectId::new(); // exit=true, client=false, gateway=false (excluded)
+
+        let agents = vec![
+            mk_agent(aid_headless_offline, user_a, "aaa-offline", false),
+            mk_agent(aid_router_on_en, user_a, "Zeta-router", true),
+            mk_agent(aid_headless_on_off, user_a, "Beta-wsl", true),
+            mk_agent(aid_headless_on_en, user_a, "alpha-linux", true),
+            mk_agent(aid_shared_headless, user_a, "shared-gpu-srv", true),
+            mk_agent(aid_temp_headless, user_a, "temp-guest", true),
+            mk_agent(aid_exit_only, user_a, "pure-exit", true),
+        ];
+
+        let headless_caps = VpnCaps {
+            protocol_version: 1,
+            client: true,
+            entry: false,
+            exit: false,
+            gateway: false,
+            transports: vec!["vless_reality".into()],
+            udp: true,
+            ipv6: true,
+            firewall_backend: None,
+            gateway_modes: vec!["off".into(), "proxy".into(), "tun".into()],
+            chain_mhvf: true,
+        };
+        let router_caps = VpnCaps {
+            protocol_version: 1,
+            client: true,
+            entry: false,
+            exit: false,
+            gateway: true,
+            transports: vec!["vless_reality".into()],
+            udp: true,
+            ipv6: true,
+            firewall_backend: Some("nftables".into()),
+            gateway_modes: vec!["off".into(), "proxy".into(), "tun".into(), "router_mix".into()],
+            chain_mhvf: true,
+        };
+        let exit_only_caps = VpnCaps {
+            protocol_version: 1,
+            client: false,
+            entry: false,
+            exit: true,
+            gateway: false,
+            ..Default::default()
+        };
+
+        // Capability gates: headless client IS manageable, NEVER router_mix; router supports router_mix.
+        assert!(is_remote_vpn_manageable(Some(&headless_caps), false));
+        assert!(!supports_router_mix(Some(&headless_caps)));
+        assert!(is_remote_vpn_manageable(Some(&router_caps), false));
+        assert!(supports_router_mix(Some(&router_caps)));
+        assert!(!is_remote_vpn_manageable(Some(&exit_only_caps), false));
+        assert!(!supports_router_mix(Some(&exit_only_caps)));
+        assert!(!supports_router_mix(None));
+        // Even with gateway=true, omitting "router_mix" from non-empty gateway_modes rejects router_mix!
+        let mac_caps = VpnCaps {
+            gateway: true,
+            client: true,
+            gateway_modes: vec!["off".into(), "proxy".into(), "tun".into()],
+            ..Default::default()
+        };
+        assert!(is_remote_vpn_manageable(Some(&mac_caps), false));
+        assert!(!supports_router_mix(Some(&mac_caps)));
+
+        let mut caps_by_agent = HashMap::new();
+        caps_by_agent.insert(aid_headless_on_off, headless_caps.clone());
+        caps_by_agent.insert(aid_headless_on_en, headless_caps.clone());
+        caps_by_agent.insert(aid_headless_offline, headless_caps.clone());
+        caps_by_agent.insert(aid_shared_headless, headless_caps.clone());
+        caps_by_agent.insert(aid_temp_headless, headless_caps.clone());
+        caps_by_agent.insert(aid_router_on_en, router_caps);
+        caps_by_agent.insert(aid_exit_only, exit_only_caps);
+
+        let mk_cfg = |aid: ObjectId, enabled: bool, mode: VpnGatewayModeDb| VpnGatewayConfig {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            agent_id: aid,
+            desired_rev: 2,
+            enabled,
+            gateway_mode: mode,
+            route_mode: VpnRouteModeDb::Rule,
+            template_preset: "xboard".into(),
+            group_selections: BTreeMap::new(),
+            custom_rules: vec![],
+            lan_fail_policy: VpnLanFailPolicyDb::AvailabilityFirst,
+            cn_bypass: true,
+            ipv6_redir: false,
+            adblock_enabled: false,
+            dns_port: 5353,
+            allow_lan_proxy: false,
+            entitlement_user_id: user_a,
+            applied_rev: 2,
+            apply_state: VpnGatewayApplyStateDb::Applied,
+            apply_error: None,
+            applied_at: None,
+            active_paths: vec![],
+            live_caps: None,
+            updated_by: user_a,
+            updated_at: now_ms_truncated(),
+        };
+        let mut cfg_by_agent = HashMap::new();
+        cfg_by_agent.insert(
+            aid_headless_on_en,
+            mk_cfg(aid_headless_on_en, true, VpnGatewayModeDb::Proxy),
+        );
+        cfg_by_agent.insert(
+            aid_router_on_en,
+            mk_cfg(aid_router_on_en, true, VpnGatewayModeDb::RouterMix),
+        );
+        cfg_by_agent.insert(
+            aid_headless_offline,
+            mk_cfg(aid_headless_offline, true, VpnGatewayModeDb::Tun),
+        );
+
+        let mut personal_owners = HashMap::new();
+        personal_owners.insert(aid_headless_on_off, Some(user_a));
+        personal_owners.insert(aid_headless_on_en, Some(user_a));
+        personal_owners.insert(aid_router_on_en, Some(user_a));
+        personal_owners.insert(aid_headless_offline, Some(user_a));
+        personal_owners.insert(aid_shared_headless, None);
+        personal_owners.insert(aid_temp_headless, Some(user_a));
+
+        let mut temp_agents = HashSet::new();
+        temp_agents.insert(aid_temp_headless);
+
+        // 1. Non-admin owner (`user_a`) sees personal headless clients + personal router sorted deterministically:
+        //    online+enabled (`alpha-linux`, `Zeta-router`), then online+disabled (`Beta-wsl`), then offline (`aaa-offline`).
+        //    Shared org server, temporary guest, and pure-exit node MUST NOT appear.
+        let owner_list = build_manageable_gateways_pure(
+            tenant_owner,
+            user_a,
+            permissions::REMOTE_CONTROL,
+            &agents,
+            &temp_agents,
+            &caps_by_agent,
+            &cfg_by_agent,
+            &personal_owners,
+            &HashSet::new(),
+        );
+        let owner_names: Vec<&str> = owner_list.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            owner_names,
+            vec!["alpha-linux", "Zeta-router", "Beta-wsl", "aaa-offline"]
+        );
+
+        // 2. Different non-admin (`user_b`) sees ZERO devices (no privilege loosening!).
+        let other_list = build_manageable_gateways_pure(
+            tenant_owner,
+            user_b,
+            permissions::REMOTE_CONTROL,
+            &agents,
+            &temp_agents,
+            &caps_by_agent,
+            &cfg_by_agent,
+            &personal_owners,
+            &HashSet::new(),
+        );
+        assert!(other_list.is_empty());
+
+        // 3. Admin (`MANAGE_AGENTS`) sees shared org headless client too, still excluding temporary & pure-exit.
+        let admin_list = build_manageable_gateways_pure(
+            tenant_owner,
+            admin_user,
+            permissions::MANAGE_AGENTS,
+            &agents,
+            &temp_agents,
+            &caps_by_agent,
+            &cfg_by_agent,
+            &personal_owners,
+            &HashSet::new(),
+        );
+        let admin_names: Vec<&str> = admin_list.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            admin_names,
+            vec![
+                "alpha-linux",
+                "Zeta-router",
+                "Beta-wsl",
+                "shared-gpu-srv",
+                "aaa-offline",
+            ]
+        );
     }
 
     #[test]

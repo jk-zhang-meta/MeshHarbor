@@ -40,7 +40,8 @@
   const DEFAULT_TUN_MTU = 1500;
   const DEFAULT_DNS_MODE = 'fake-ip';
   const DEFAULT_LOG_LEVEL = 'info';
-  const DEFAULT_LATENCY_TEST_URL = 'http://cp.cloudflare.com/generate_204';
+  const LEGACY_DEFAULT_LATENCY_TEST_URL = 'http://cp.cloudflare.com/generate_204';
+  const DEFAULT_LATENCY_TEST_URL = 'https://cp.cloudflare.com/generate_204';
   const DEFAULT_DELAY_TIMEOUT_MS = 5000;
   const DELAY_TESTING = -2;
   const DELAY_UNTESTED = -1;
@@ -308,21 +309,26 @@
     return '2';
   }
 
-  const DEFAULT_EXPANDED_GROUP_LIMIT = 8;
+  const DEFAULT_EXPANDED_GROUP_LIMIT = 1;
 
   function computeDefaultExpandedGroups(groups) {
     const out = Object.create(null);
+    const list = Array.isArray(groups) ? groups : [];
     let count = 0;
-    for (const g of Array.isArray(groups) ? groups : []) {
-      if (!g || !g.name) continue;
+    if (list.some((g) => g && g.name === GROUP_NODE_SELECT) && count < DEFAULT_EXPANDED_GROUP_LIMIT) {
+      out[GROUP_NODE_SELECT] = true;
+      count += 1;
+    }
+    for (const g of list) {
+      if (!g || !g.name || out[g.name]) continue;
       const rank = routerGroupCategoryRank(g);
       if ((rank === 0 || rank === 1) && count < DEFAULT_EXPANDED_GROUP_LIMIT) {
         out[g.name] = true;
         count += 1;
       }
     }
-    if (count === 0 && Array.isArray(groups) && groups.length > 0 && groups[0] && groups[0].name) {
-      out[groups[0].name] = true;
+    if (count === 0 && list.length > 0 && list[0] && list[0].name) {
+      out[list[0].name] = true;
     }
     return out;
   }
@@ -709,6 +715,14 @@
     }
   }
 
+  function normalizeLatencyTestUrl(raw) {
+    const valid = validateSiteTestUrl(raw);
+    if (!valid || valid === LEGACY_DEFAULT_LATENCY_TEST_URL) {
+      return DEFAULT_LATENCY_TEST_URL;
+    }
+    return valid;
+  }
+
   function loadStoredClientPrefs() {
     const saved = readStorageJson(CLIENT_PREFS_STORAGE_KEY);
     const s = saved && typeof saved === 'object' ? saved : {};
@@ -717,6 +731,11 @@
     const latencyTimeout = Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 60000
       ? Math.round(rawTimeout)
       : DEFAULT_DELAY_TIMEOUT_MS;
+    const validatedUrl = validateSiteTestUrl(s.latency_test_url);
+    const latencyTestUrl = normalizeLatencyTestUrl(validatedUrl);
+    if (validatedUrl === LEGACY_DEFAULT_LATENCY_TEST_URL) {
+      writeStorageJson(CLIENT_PREFS_STORAGE_KEY, Object.assign({}, s, { latency_test_url: DEFAULT_LATENCY_TEST_URL }));
+    }
     return {
       system_proxy_bypass: typeof s.system_proxy_bypass === 'string' ? s.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
       tun_stack: normalizeTunStack(s.tun_stack),
@@ -727,7 +746,7 @@
       unified_delay: typeof s.unified_delay === 'boolean' ? s.unified_delay : true,
       tcp_concurrent: typeof s.tcp_concurrent === 'boolean' ? s.tcp_concurrent : true,
       log_level: normalizeLogLevel(s.log_level),
-      latency_test_url: validateSiteTestUrl(s.latency_test_url) || DEFAULT_LATENCY_TEST_URL,
+      latency_test_url: latencyTestUrl,
       latency_timeout_ms: latencyTimeout,
     };
   }
@@ -748,7 +767,7 @@
       unified_delay: Boolean(draft.unified_delay),
       tcp_concurrent: Boolean(draft.tcp_concurrent),
       log_level: normalizeLogLevel(draft.log_level),
-      latency_test_url: validateSiteTestUrl(draft.latency_test_url) || DEFAULT_LATENCY_TEST_URL,
+      latency_test_url: normalizeLatencyTestUrl(draft.latency_test_url),
       latency_timeout_ms: latencyTimeout,
     });
   }
@@ -2965,6 +2984,8 @@
     groupProbeBtnRegistry: new Map(),
     pendingDelayFlushKeys: new Set(),
     delayFlushScheduled: false,
+    _lastGroupsRenderKey: '',
+    _lastGroupsDelaySnapshot: Object.create(null),
     adminNodes: [],
     adminGrants: [],
     adminTransit: [],
@@ -4650,7 +4671,7 @@
   function resolveLatencyTestConfig() {
     const draft = drafts.get('local');
     const rawUrl = draft && typeof draft.latency_test_url === 'string' ? draft.latency_test_url.trim() : '';
-    const url = validateSiteTestUrl(rawUrl) || DEFAULT_LATENCY_TEST_URL;
+    const url = normalizeLatencyTestUrl(rawUrl);
     const rawTimeout = draft && draft.latency_timeout_ms != null ? Number(draft.latency_timeout_ms) : NaN;
     const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 60000
       ? Math.round(rawTimeout)
@@ -5047,6 +5068,19 @@
     const now = Date.now();
     const updatedPills = new Set();
     const updatedDots = new Set();
+    if (!st._lastGroupsDelaySnapshot || typeof st._lastGroupsDelaySnapshot !== 'object') {
+      st._lastGroupsDelaySnapshot = Object.create(null);
+    }
+    const recordRenderedDelay = (optName, delay) => {
+      if (!optName || isPresetProxyName(optName)) return;
+      for (const v of normalizeDelayKeyVariants(optName)) {
+        if (delay === DELAY_UNTESTED) {
+          delete st._lastGroupsDelaySnapshot[v];
+        } else {
+          st._lastGroupsDelaySnapshot[v] = delay;
+        }
+      }
+    };
 
     for (const key of keys) {
       const entries = st.nodePillRegistry.get(key);
@@ -5056,6 +5090,7 @@
           updatedPills.add(entry.pillEl);
           const delay = getEffectiveDelayForMember(entry.opt, statusRttMap, timeoutMs, now);
           applyDelayToPillEl(entry.pillEl, delay, timeoutMs);
+          recordRenderedDelay(entry.opt, delay);
         }
       }
       const dotEntries = st.nodeDotRegistry.get(key);
@@ -5070,6 +5105,7 @@
             isOffline: entry.isOffline,
             isPreset: entry.isPreset,
           });
+          recordRenderedDelay(entry.opt, delay);
         }
       }
     }
@@ -5086,6 +5122,7 @@
       const delay = resolveGroupHeaderLiveDelay(hdr.selectedOpt, hdr.leafOpt, statusRttMap, timeoutMs, now);
       if (hdr.rttEl && !hdr.hardExhausted && !isPresetProxyName(hdr.leafOpt || hdr.selectedOpt)) {
         applyDelayToHeaderRttEl(hdr.rttEl, delay, timeoutMs);
+        recordRenderedDelay(hdr.leafOpt || hdr.selectedOpt, delay);
       }
       if (hdr.activeDotEl) {
         applyDelayToActiveDotEl(hdr.activeDotEl, delay, timeoutMs, {
@@ -5496,7 +5533,7 @@
     }, LOCATE_HIGHLIGHT_MS);
   }
 
-  function renderGroupsGrid() {
+  function renderGroupsGrid(forceRebuild) {
     const draft = drafts.get('local');
     const grid = $('vpn-groups-grid');
     const sub = $('vpn-groups-sub');
@@ -5547,11 +5584,11 @@
     const tpl = activeTemplatePayload();
     const summaryMeta = st.templates.find((x) => x && normalizeTemplatePreset(x.id) === norm);
     const shaEl = $('vpn-proxies-tpl-sha');
+    const sha = norm === NONE_TEMPLATE_PRESET
+      ? ''
+      : ((tpl && tpl.sha256) || (summaryMeta && summaryMeta.sha256) || (st.localStatus && st.localStatus.template_sha256) || '');
+    const cleanSha = sha && sha !== 'builtin-none' ? sha.slice(0, 8) : '';
     if (shaEl) {
-      const sha = norm === NONE_TEMPLATE_PRESET
-        ? ''
-        : ((tpl && tpl.sha256) || (summaryMeta && summaryMeta.sha256) || (st.localStatus && st.localStatus.template_sha256) || '');
-      const cleanSha = sha && sha !== 'builtin-none' ? sha.slice(0, 8) : '';
       shaEl.hidden = !cleanSha;
       shaEl.textContent = cleanSha ? '#' + cleanSha : '';
     }
@@ -5582,7 +5619,8 @@
     const groupByName = new Map(allGroups.map((g) => [g.name, g]));
     const regionNames = new Set(allGroups.filter((g) => g.category === 'region').map((g) => g.name));
     const exitMetaByOpt = new Map();
-    for (const ex of (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : []) {
+    const topologyExits = (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : [];
+    for (const ex of topologyExits) {
       if (!ex || !ex.name) continue;
       exitMetaByOpt.set('📍 ' + ex.name, ex);
       exitMetaByOpt.set(ex.name, ex);
@@ -5602,12 +5640,14 @@
         : t('vpn.groups.expandAll', null, 'Expand All');
     }
 
-    st.nodePillRegistry.clear();
-    st.nodeDotRegistry.clear();
-    st.groupHeaderRttRegistry.clear();
-    st.groupProbeBtnRegistry.clear();
-    grid.replaceChildren();
     if (!visible.length) {
+      st._lastGroupsRenderKey = '';
+      st._lastGroupsDelaySnapshot = Object.create(null);
+      st.nodePillRegistry.clear();
+      st.nodeDotRegistry.clear();
+      st.groupHeaderRttRegistry.clear();
+      st.groupProbeBtnRegistry.clear();
+      grid.replaceChildren();
       grid.className = 'clash-group-stack';
       const empty = document.createElement('p');
       empty.className = 'muted small';
@@ -5637,37 +5677,22 @@
         wideViewport = true;
       }
     }
-    const useTwoColMasonry =
-      normalizeGroupLayout(st.groupLayout) === '2' && wideViewport && visible.length > 1;
-    let leftCol = null;
-    let rightCol = null;
-    if (useTwoColMasonry) {
-      grid.className = 'clash-groups-masonry';
-      leftCol = document.createElement('div');
-      leftCol.className = 'clash-groups-col';
-      leftCol.dataset.vpnMasonryCol = 'left';
-      rightCol = document.createElement('div');
-      rightCol.className = 'clash-groups-col';
-      rightCol.dataset.vpnMasonryCol = 'right';
-      grid.append(leftCol, rightCol);
-    } else {
-      grid.className = 'clash-group-stack';
-    }
+    const normGroupLayout = normalizeGroupLayout(st.groupLayout);
+    const normProxyCols = normalizeProxyCols(st.proxyCols);
+    const useTwoColMasonry = normGroupLayout === '2' && wideViewport && visible.length > 1;
+    const sortingFrozen = st.activeProbeBatches > 0 && st.groupSort === 'latency';
+    const locatedNodeKey = st.locatedNode ? (st.locatedNode.group + '\x1f' + st.locatedNode.member) : '';
 
+    // Precompute filtered/sorted member order and selection chains once for BOTH
+    // the structural render signature check AND card construction.
+    const preparedGroups = new Array(visible.length);
+    const groupKeyParts = new Array(visible.length);
     for (let groupIdx = 0; groupIdx < visible.length; groupIdx += 1) {
       const g = visible[groupIdx];
       const isOpen = st.expandedGroups[g.name] === true;
-      const card = document.createElement('div');
-      card.className = 'clash-group-card' + (isOpen ? ' is-open' : '');
-      card.dataset.vpnGroupName = g.name;
-      card.dataset.vpnGroupIndex = String(groupIdx);
-
-      // Compute visible/sorted member order once so Row 2 status dot strip & expanded node grid match 1:1.
       let opts = [];
       if (g.options.length > 0) {
-        const frozenOrder = st.activeProbeBatches > 0 && st.groupSort === 'latency'
-          ? st.frozenSortOrder[g.name]
-          : null;
+        const frozenOrder = sortingFrozen ? st.frozenSortOrder[g.name] : null;
         if (Array.isArray(frozenOrder) && frozenOrder.length) {
           const rankByName = new Map(frozenOrder.map((nm, idx) => [nm, idx]));
           opts = filterAndSortProxyMembers(g.options, {
@@ -5695,9 +5720,108 @@
           });
         }
       }
-
       const chain = resolveGroupSelectionChain(g, groupByName);
       const leafOpt = chain.length > 0 ? chain[chain.length - 1] : g.selected;
+      preparedGroups[groupIdx] = { g, isOpen, opts, chain, leafOpt };
+      groupKeyParts[groupIdx] = [
+        g.name,
+        g.kind || '',
+        g.editable ? '1' : '0',
+        g.selected || '',
+        isOpen ? '1' : '0',
+        chain.join('\x1d'),
+        String(g.options.length),
+        opts.join('\x1d'),
+      ].join('\x1e');
+    }
+
+    const exitSummaryParts = [];
+    for (let i = 0; i < topologyExits.length; i += 1) {
+      const ex = topologyExits[i];
+      if (!ex || !ex.name) continue;
+      const hardEx = Boolean(ex.schedule_hint && ex.schedule_hint.hard_exhausted === true);
+      const primaryProto = Array.isArray(ex.endpoints) && ex.endpoints[0] ? (ex.endpoints[0].protocol || '') : '';
+      let detailSig = primaryProto;
+      if (st.proxyShowDetail) {
+        const protos = Array.isArray(ex.endpoints)
+          ? ex.endpoints.map((ep) => (ep && ep.protocol) || '').join(',')
+          : '';
+        detailSig = protos + ':' + (ex.region || '') + ':' + (ex.traffic_multiplier == null ? '' : String(ex.traffic_multiplier));
+      }
+      exitSummaryParts.push(
+        ex.name + ':' + (ex.online === false ? '0' : '1') + ':' + (hardEx ? '1' : '0') + ':' + detailSig,
+      );
+    }
+
+    const renderKey = [
+      norm,
+      cleanSha,
+      locked ? '1' : '0',
+      (st.groupSearch || '').trim(),
+      st.groupSort,
+      normGroupLayout,
+      normProxyCols,
+      st.hideUnavailable ? '1' : '0',
+      st.proxyShowDetail ? '1' : '0',
+      wideViewport ? '1' : '0',
+      sortingFrozen ? '1' : '0',
+      String(timeoutMs),
+      locatedNodeKey,
+      exitSummaryParts.join('\x1e'),
+      groupKeyParts.join('\x1c'),
+    ].join('\x1f');
+
+    const gridChildCount = typeof grid.childElementCount === 'number'
+      ? grid.childElementCount
+      : (grid.children ? grid.children.length : 0);
+    if (!forceRebuild && gridChildCount > 0 && st._lastGroupsRenderKey === renderKey) {
+      const prevDelays = st._lastGroupsDelaySnapshot || Object.create(null);
+      for (const k of Object.keys(delayMap)) {
+        if (prevDelays[k] !== delayMap[k]) {
+          for (const v of normalizeDelayKeyVariants(k)) st.pendingDelayFlushKeys.add(v);
+        }
+      }
+      for (const k of Object.keys(prevDelays)) {
+        if (!Object.prototype.hasOwnProperty.call(delayMap, k)) {
+          for (const v of normalizeDelayKeyVariants(k)) st.pendingDelayFlushKeys.add(v);
+        }
+      }
+      st._lastGroupsDelaySnapshot = Object.assign(Object.create(null), delayMap);
+      flushPendingDelayDom();
+      updateProbeButtonsDom();
+      return;
+    }
+
+    st._lastGroupsRenderKey = renderKey;
+    st._lastGroupsDelaySnapshot = Object.assign(Object.create(null), delayMap);
+    st.nodePillRegistry.clear();
+    st.nodeDotRegistry.clear();
+    st.groupHeaderRttRegistry.clear();
+    st.groupProbeBtnRegistry.clear();
+    grid.replaceChildren();
+
+    let leftCol = null;
+    let rightCol = null;
+    if (useTwoColMasonry) {
+      grid.className = 'clash-groups-masonry';
+      leftCol = document.createElement('div');
+      leftCol.className = 'clash-groups-col';
+      leftCol.dataset.vpnMasonryCol = 'left';
+      rightCol = document.createElement('div');
+      rightCol.className = 'clash-groups-col';
+      rightCol.dataset.vpnMasonryCol = 'right';
+      grid.append(leftCol, rightCol);
+    } else {
+      grid.className = 'clash-group-stack';
+    }
+
+    for (let groupIdx = 0; groupIdx < preparedGroups.length; groupIdx += 1) {
+      const { g, isOpen, opts, chain, leafOpt } = preparedGroups[groupIdx];
+      const card = document.createElement('div');
+      card.className = 'clash-group-card' + (isOpen ? ' is-open' : '');
+      card.dataset.vpnGroupName = g.name;
+      card.dataset.vpnGroupIndex = String(groupIdx);
+
       const selExit = exitMetaByOpt.get(leafOpt) || exitMetaByOpt.get(g.selected) || null;
       const selHardExhausted = Boolean(selExit && selExit.schedule_hint && selExit.schedule_hint.hard_exhausted === true);
       const selIsOffline = Boolean(selExit && selExit.online === false);
@@ -9787,6 +9911,8 @@
     st.profileSyncPromise = null;
     st.expandedGroups = { [GROUP_NODE_SELECT]: true };
     st.userTouchedExpandedGroups = false;
+    st._lastGroupsRenderKey = '';
+    st._lastGroupsDelaySnapshot = Object.create(null);
     st.groupSearch = '';
     st.connSearch = '';
     st.rulesSubTab = 'rules';
@@ -10584,6 +10710,7 @@
 
     document.addEventListener('meshharbor:lang', () => {
       clearCopyFeedbackTimer();
+      st._lastGroupsRenderKey = '';
       if (currentView() === 'vpn') renderActiveTab(true);
     });
 

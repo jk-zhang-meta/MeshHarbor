@@ -27,7 +27,12 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tunnel_core::localapi::LocalVpnLiveConnection;
 
-pub const DEFAULT_DELAY_TEST_URL: &str = "http://cp.cloudflare.com/generate_204";
+pub const DEFAULT_DELAY_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
+const DIRECT_DELAY_FALLBACK_URLS: &[&str] = &[
+    "http://connect.rom.miui.com/generate_204",
+    "https://www.apple.com/library/test/success.html",
+];
+const DIRECT_FALLBACK_MAX_TIMEOUT_MS: u32 = 2_500;
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -64,9 +69,10 @@ fn configure_linux_pdeathsig(cmd: &mut Command) {
     }
 }
 
-/// Sanitize an optional delay test URL, matching Clash Verge Rev's default
-/// plain-HTTP 1-RTT probe target (`http://cp.cloudflare.com/generate_204`) when
-/// omitted or invalid.
+/// Sanitize an optional delay test URL, defaulting to HTTPS Cloudflare 204
+/// (`https://cp.cloudflare.com/generate_204`, measured on the 2nd warm HEAD via
+/// `unified-delay: true` so RTT stays pure 1-RTT while bypassing residential ISP
+/// port-80 RSTs) when omitted or invalid.
 ///
 /// Accepts `http://` or `https://` URLs with a non-empty host, trims surrounding
 /// whitespace, and rejects empty strings, values longer than 512 bytes, control
@@ -94,6 +100,46 @@ pub fn sanitize_delay_test_url(url: Option<&str>) -> &str {
         return DEFAULT_DELAY_TEST_URL;
     }
     trimmed
+}
+
+fn is_local_or_test_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_matches(&['[', ']'][..])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare.is_empty()
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".test")
+        || bare.ends_with(".local")
+        || bare.ends_with(".invalid")
+    {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// Subtract small loopback HTTP controller overhead from `http_budget` so Mihomo's
+/// internal delay probe times out cleanly before the outer reqwest/RPC deadline.
+fn mihomo_query_timeout_ms(http_budget: Duration) -> u32 {
+    let overhead = Duration::from_millis(150).min(http_budget / 4);
+    http_budget
+        .saturating_sub(overhead)
+        .max(Duration::from_millis(1))
+        .as_millis()
+        .min(u32::MAX as u128) as u32
+}
+
+fn should_use_direct_delay_fallback(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !is_local_or_test_host(host)
 }
 
 /// RFC 3986 percent-encoder for single URL path segments (handles UTF-8 emojis & spaces).
@@ -923,6 +969,11 @@ impl MihomoRuntimeHandle {
 
     /// Probe delay of a single proxy via Mihomo's `GET /proxies/{name}/delay`
     /// with an optional sanitized test URL and bounded timeout (`500..=15_000ms`).
+    ///
+    /// For `"DIRECT"` ONLY, if the requested non-local/non-test URL fails (e.g.
+    /// Cloudflare blocked/reset on China residential ISPs), retries CN-reachable
+    /// fallback URLs (`connect.rom.miui.com`, `www.apple.com`) from ONE shared
+    /// `deadline = Instant::now() + timeout` and returns the first successful RTT.
     pub async fn probe_proxy_delay(
         &self,
         name: &str,
@@ -930,13 +981,113 @@ impl MihomoRuntimeHandle {
         timeout_ms: u32,
     ) -> Result<Option<u32>> {
         let timeout_ms = timeout_ms.clamp(500, 15_000);
-        self.probe_single_proxy_bounded(
-            name,
-            url,
-            timeout_ms,
-            Duration::from_millis(timeout_ms as u64 + 2_000),
+        let timeout = Duration::from_millis(timeout_ms as u64);
+        let deadline = Instant::now() + timeout;
+        let effective_url = sanitize_delay_test_url(url);
+
+        let fallback_urls: Vec<&str> = if name.eq_ignore_ascii_case("DIRECT")
+            && should_use_direct_delay_fallback(effective_url)
+        {
+            DIRECT_DELAY_FALLBACK_URLS
+                .iter()
+                .copied()
+                .filter(|fb| !fb.eq_ignore_ascii_case(effective_url))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if fallback_urls.is_empty() {
+            return self
+                .probe_single_proxy_bounded(
+                    name,
+                    Some(effective_url),
+                    timeout_ms,
+                    Duration::from_millis(timeout_ms as u64 + 2_000),
+                )
+                .await;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let primary_budget = remaining
+            .min(timeout / 2)
+            .max(Duration::from_millis(1_200))
+            .min(remaining);
+        let primary_query_ms = mihomo_query_timeout_ms(primary_budget);
+        let primary = match tokio::time::timeout(
+            primary_budget,
+            self.probe_single_proxy_bounded(
+                name,
+                Some(effective_url),
+                primary_query_ms,
+                primary_budget,
+            ),
         )
         .await
+        {
+            Ok(res) => res,
+            Err(_) => Ok(None),
+        };
+        if matches!(primary, Ok(Some(_))) || self.try_check_exited().is_some() {
+            return primary;
+        }
+
+        let mut saw_timeout = matches!(primary, Ok(None))
+            || primary.as_ref().is_err_and(|e| {
+                e.chain().any(|c| {
+                    c.downcast_ref::<reqwest::Error>()
+                        .is_some_and(|re| re.is_timeout())
+                })
+            });
+        let mut last_err = primary.err();
+
+        for (idx, &fallback_url) in fallback_urls.iter().enumerate() {
+            if self.try_check_exited().is_some() {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem < Duration::from_millis(50) {
+                saw_timeout = true;
+                break;
+            }
+            let urls_left = (fallback_urls.len() - idx) as u32;
+            let share = rem / urls_left;
+            let fb_http_timeout = (if share.is_zero() { rem } else { share })
+                .min(Duration::from_millis(DIRECT_FALLBACK_MAX_TIMEOUT_MS as u64))
+                .min(rem);
+            let fb_query_ms = mihomo_query_timeout_ms(fb_http_timeout);
+            match tokio::time::timeout(
+                fb_http_timeout,
+                self.probe_single_proxy_bounded(
+                    name,
+                    Some(fallback_url),
+                    fb_query_ms,
+                    fb_http_timeout,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(Some(rtt))) => return Ok(Some(rtt)),
+                Ok(Ok(None)) | Err(_) => saw_timeout = true,
+                Ok(Err(e)) => {
+                    if e.chain().any(|c| {
+                        c.downcast_ref::<reqwest::Error>()
+                            .is_some_and(|re| re.is_timeout())
+                    }) {
+                        saw_timeout = true;
+                    } else if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        if saw_timeout {
+            Ok(None)
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Probe delay of a single proxy or group via `GET /proxies/{name}/delay`.
@@ -1010,12 +1161,51 @@ impl MihomoRuntimeHandle {
 
             if let Ok(Ok(r)) = resp
                 && r.status().is_success()
-                && let Ok(Ok(map)) = tokio::time::timeout(
+                && let Ok(Ok(mut map)) = tokio::time::timeout(
                     deadline.saturating_duration_since(Instant::now()),
                     r.json::<HashMap<String, u32>>(),
                 )
                 .await
             {
+                if let Some((direct_key, delay)) = map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("DIRECT"))
+                    .map(|(k, &d)| (k.clone(), d))
+                    && delay == 0
+                    && should_use_direct_delay_fallback(effective_url)
+                {
+                    let eligible_fallbacks: Vec<&str> = DIRECT_DELAY_FALLBACK_URLS
+                        .iter()
+                        .copied()
+                        .filter(|fb| !fb.eq_ignore_ascii_case(effective_url))
+                        .collect();
+                    for (idx, &fallback_url) in eligible_fallbacks.iter().enumerate() {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem < Duration::from_millis(200) || self.try_check_exited().is_some() {
+                            break;
+                        }
+                        let urls_left = (eligible_fallbacks.len() - idx) as u32;
+                        let share = rem / urls_left;
+                        let fb_dur = (if share.is_zero() { rem } else { share })
+                            .min(Duration::from_millis(DIRECT_FALLBACK_MAX_TIMEOUT_MS as u64))
+                            .min(rem);
+                        let fb_ms = mihomo_query_timeout_ms(fb_dur);
+                        if let Ok(Ok(Some(rtt))) = tokio::time::timeout(
+                            fb_dur,
+                            self.probe_single_proxy_bounded(
+                                &direct_key,
+                                Some(fallback_url),
+                                fb_ms,
+                                fb_dur,
+                            ),
+                        )
+                        .await
+                        {
+                            map.insert(direct_key, rtt);
+                            break;
+                        }
+                    }
+                }
                 let mut out: Vec<(String, Option<u32>, Option<String>)> = map
                     .into_iter()
                     .map(|(name, delay)| {
@@ -1630,14 +1820,14 @@ mod tests {
     fn sanitize_delay_test_url_accepts_http_https_and_rejects_invalid_inputs() {
         assert_eq!(
             DEFAULT_DELAY_TEST_URL,
-            "http://cp.cloudflare.com/generate_204"
+            "https://cp.cloudflare.com/generate_204"
         );
         assert_eq!(sanitize_delay_test_url(None), DEFAULT_DELAY_TEST_URL);
         assert_eq!(sanitize_delay_test_url(Some("")), DEFAULT_DELAY_TEST_URL);
         assert_eq!(sanitize_delay_test_url(Some("   \t ")), DEFAULT_DELAY_TEST_URL);
         assert_eq!(
-            sanitize_delay_test_url(Some("  http://cp.cloudflare.com/generate_204  ")),
-            "http://cp.cloudflare.com/generate_204"
+            sanitize_delay_test_url(Some("  https://cp.cloudflare.com/generate_204  ")),
+            "https://cp.cloudflare.com/generate_204"
         );
         assert_eq!(
             sanitize_delay_test_url(Some("https://www.gstatic.com/generate_204")),
@@ -1729,7 +1919,7 @@ mod tests {
         });
 
         let handle = test_handle_for_controller(port, None);
-        // Default URL (plain HTTP Cloudflare 204) + lower-bound clamping (10 -> 500)
+        // Default URL (HTTPS Cloudflare 204) + lower-bound clamping (10 -> 500)
         assert_eq!(
             handle.probe_proxy_delay("ok-node", None, 10).await.unwrap(),
             Some(38)
@@ -2158,6 +2348,205 @@ mod tests {
         assert!(reqs
             .iter()
             .any(|r| r.starts_with("PUT /providers/rules/my%20set%20%F0%9F%9B%A1 ")));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_delay_probe_retries_cn_fallbacks_only_for_non_local_urls() {
+        for local in [
+            "http://127.0.0.1/generate_204",
+            "http://[::1]:8080/generate_204",
+            "http://[::ffff:127.0.0.1]/generate_204",
+            "http://[::ffff:127.0.0.1]:8080/generate_204",
+            "http://[::ffff:7f00:1]/generate_204",
+            "https://localhost/generate_204",
+            "http://probe.mesh.test/generate_204",
+            "https://host.local/generate_204",
+            "http://bad.invalid/generate_204",
+        ] {
+            assert!(
+                !should_use_direct_delay_fallback(local),
+                "fallback must be disabled for local/test URL: {local}"
+            );
+        }
+        assert!(should_use_direct_delay_fallback(DEFAULT_DELAY_TEST_URL));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let miui_enc = percent_encode_query_value("http://connect.rom.miui.com/generate_204");
+        let apple_enc =
+            percent_encode_query_value("https://www.apple.com/library/test/success.html");
+        let miui_enc_srv = miui_enc.clone();
+        let apple_enc_srv = apple_enc.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_srv);
+                let miui_enc_req = miui_enc_srv.clone();
+                let apple_enc_req = apple_enc_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    recorded_req.lock().await.push(path.clone());
+
+                    let resp = if path.starts_with("/proxies/DIRECT/delay")
+                        && path.contains(&apple_enc_req)
+                    {
+                        let body = r#"{"delay":23}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path.starts_with("/proxies/DIRECT/delay")
+                        && path.contains(&miui_enc_req)
+                    {
+                        "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\nConnection: close\r\n\r\nempty reply"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+
+        // 1. DIRECT with default Cloudflare URL fails -> tries MIUI (504) -> succeeds on Apple (23ms).
+        let rtt = handle
+            .probe_proxy_delay("DIRECT", None, 5_000)
+            .await
+            .expect("DIRECT fallback must succeed on Apple URL");
+        assert_eq!(rtt, Some(23));
+
+        // 2. DIRECT with loopback URL fails -> MUST NOT call external fallback URLs.
+        recorded.lock().await.clear();
+        let loopback_res = handle
+            .probe_proxy_delay("DIRECT", Some("http://127.0.0.1:9999/generate_204"), 5_000)
+            .await;
+        assert!(loopback_res.is_err());
+        assert_eq!(
+            recorded.lock().await.len(),
+            1,
+            "loopback DIRECT probe must issue strictly 1 request with no external fallback"
+        );
+
+        // 2b. DIRECT with IPv4-mapped IPv6 loopback URL fails -> MUST NOT call external fallbacks.
+        recorded.lock().await.clear();
+        let mapped_loopback_res = handle
+            .probe_proxy_delay(
+                "DIRECT",
+                Some("http://[::ffff:127.0.0.1]:9999/generate_204"),
+                5_000,
+            )
+            .await;
+        assert!(mapped_loopback_res.is_err());
+        assert_eq!(
+            recorded.lock().await.len(),
+            1,
+            "IPv4-mapped IPv6 loopback DIRECT probe must issue strictly 1 request with no external fallback"
+        );
+
+        // 3. Non-DIRECT proxy with default Cloudflare URL fails -> MUST NOT call CN fallbacks.
+        recorded.lock().await.clear();
+        let proxy_res = handle.probe_proxy_delay("hk-exit", None, 5_000).await;
+        assert!(proxy_res.is_err());
+        assert_eq!(
+            recorded.lock().await.len(),
+            1,
+            "non-DIRECT proxy probe must never retry CN fallback URLs"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_delay_probe_shares_single_deadline_when_primary_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let apple_enc =
+            percent_encode_query_value("https://www.apple.com/library/test/success.html");
+        let apple_enc_srv = apple_enc.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_srv);
+                let apple_enc_req = apple_enc_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    recorded_req.lock().await.push(path.clone());
+
+                    if path.starts_with("/proxies/DIRECT/delay") && path.contains(&apple_enc_req) {
+                        let body = r#"{"delay":19}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Simulate stalled primary Cloudflare and stalled MIUI fallback!
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                });
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+        let started = Instant::now();
+        let rtt = handle
+            .probe_proxy_delay("DIRECT", None, 2_400)
+            .await
+            .expect("DIRECT fallback must succeed on Apple within shared deadline");
+        let elapsed = started.elapsed();
+
+        assert_eq!(rtt, Some(19));
+        assert!(
+            elapsed < Duration::from_millis(2_400),
+            "DIRECT delay probe with stalled primary+MIUI exceeded 2.4s shared deadline: elapsed={elapsed:?}"
+        );
+
+        let reqs = recorded.lock().await.clone();
+        assert_eq!(reqs.len(), 3, "expected primary + MIUI + Apple attempts: {reqs:?}");
+        // Verify primary query timeout was capped at <= 1200ms minus controller HTTP overhead.
+        let primary_timeout_ms: u32 = reqs[0]
+            .split("timeout=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .and_then(|s| s.parse().ok())
+            .expect("primary request must carry timeout query param");
+        assert!(
+            primary_timeout_ms < 1_200,
+            "primary timeout query param must subtract HTTP overhead below 1200ms cap, got {primary_timeout_ms}"
+        );
+
         srv.abort();
     }
 }

@@ -55,14 +55,14 @@ use crate::vpn::{
     build_topology_for_user, build_topology_for_user_with_template,
     calibrate_node_carrier_usage_coordinated, can_manage_vpn_gateway, clear_carrier_demotion_grace,
     clear_exit_demotion_grace, gateway_mode_to_db, gateway_mode_to_wire,
-    get_gateway_live_telemetry, is_eligible_cross_tenant_vpn_user, is_vpn_admin,
-    lan_fail_policy_to_db, lan_fail_policy_to_wire, lookup_agent_personal_owner,
+    get_gateway_live_telemetry, is_eligible_cross_tenant_vpn_user, is_remote_vpn_manageable,
+    is_vpn_admin, lan_fail_policy_to_db, lan_fail_policy_to_wire, lookup_agent_personal_owner,
     node_carrier_config, node_carrier_telemetry, node_supports_chain_exit,
     node_supports_chain_intermediate, normalize_region_code, notify_vpn_sync, now_unix_ms,
     profile_to_wire, push_demoted_node_auth_table_cluster, record_carrier_demotion_grace,
     record_exit_demotion_grace, resolve_agent_client_region_code, resolve_effective_vpn_tenant,
-    resolve_member_vpn_admin, route_mode_to_db, route_mode_to_wire, transit_chain_to_wire,
-    transit_mode_to_db, transit_mode_to_wire, vpn_caps_to_wire,
+    resolve_member_vpn_admin, route_mode_to_db, route_mode_to_wire, supports_router_mix,
+    transit_chain_to_wire, transit_mode_to_db, transit_mode_to_wire, vpn_caps_to_wire,
 };
 
 fn parse_oid(raw: &str, label: &str) -> Result<ObjectId, ApiError> {
@@ -1926,6 +1926,34 @@ pub async fn get_gateway(
     Ok(Json(gateway_status_response(&state, tid, &agent, cfg)))
 }
 
+/// Normalize and validate `gateway_mode` against the target device's advertised
+/// capabilities before persisting a gateway config update.
+///
+/// When disabling (`enabled == false`) a device that previously had `router_mix`
+/// persisted but no longer advertises `router_mix` capability, normalize
+/// `RouterMix` to `Off` so the device can always be stopped cleanly.
+fn normalize_and_validate_gateway_mode(
+    enabled: bool,
+    requested_mode: VpnGatewayMode,
+    effective_caps: Option<&VpnCaps>,
+) -> Result<VpnGatewayMode, ApiError> {
+    let gateway_mode = if !enabled
+        && requested_mode == VpnGatewayMode::RouterMix
+        && !supports_router_mix(effective_caps)
+    {
+        VpnGatewayMode::Off
+    } else {
+        requested_mode
+    };
+    if gateway_mode == VpnGatewayMode::RouterMix && !supports_router_mix(effective_caps) {
+        return Err(ApiError::Validation(
+            "Target device does not advertise router_mix transparent gateway capability"
+                .to_string(),
+        ));
+    }
+    Ok(gateway_mode)
+}
+
 /// `PUT /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/config`
 pub async fn put_gateway_config(
     State(state): State<NetworkState>,
@@ -1945,6 +1973,27 @@ pub async fn put_gateway_config(
     }
 
     let existing = state.vpn.find_gateway_config(tid, aid).await?;
+    let effective_caps = state
+        .fleet
+        .rc_hub
+        .agent_vpn_caps(aid)
+        .or_else(|| agent.capabilities.vpn.clone())
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
+        });
+    if !is_remote_vpn_manageable(effective_caps.as_ref(), existing.is_some()) {
+        return Err(ApiError::Conflict(
+            "Target agent does not advertise VPN client or gateway capability".to_string(),
+        ));
+    }
+    let gateway_mode = normalize_and_validate_gateway_mode(
+        body.enabled,
+        body.gateway_mode,
+        effective_caps.as_ref(),
+    )?;
+
     let (group_selections, custom_rules) = resolve_profile_collections(
         body.group_selections.as_ref(),
         body.custom_rules.as_deref(),
@@ -1998,7 +2047,7 @@ pub async fn put_gateway_config(
             body.expected_desired_rev,
             VpnGatewayDesiredUpdate {
                 enabled: body.enabled,
-                gateway_mode: gateway_mode_to_db(body.gateway_mode),
+                gateway_mode: gateway_mode_to_db(gateway_mode),
                 route_mode: route_mode_to_db(body.route_mode),
                 template_preset,
                 group_selections,
@@ -2020,7 +2069,14 @@ pub async fn put_gateway_config(
             )
         })?;
 
-    // Push live to the router gateway on this pod AND broadcast cross-pod `vpn_sync`.
+    // Hydrate Hub VPN caps from the live agent row if hello reconciliation is still racing.
+    if state.fleet.rc_hub.agent_vpn_caps(aid).is_none()
+        && let Some(caps) = agent.capabilities.vpn.clone()
+    {
+        state.fleet.rc_hub.set_agent_vpn_caps(aid, Some(caps));
+    }
+
+    // Push live to the remote VPN device/gateway on this pod AND broadcast cross-pod `vpn_sync`.
     notify_vpn_sync(&state, tid, "gateway", None, Some(aid)).await;
 
     Ok(Json(gateway_status_response(
@@ -2928,5 +2984,76 @@ mod tests {
             authorize_vpn_grant_target(true, false, Some(&suspended), false),
             Err(ApiError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn put_gateway_config_disabling_router_mix_without_capability_normalizes_to_off() {
+        let client_only_caps = VpnCaps {
+            client: true,
+            gateway: false,
+            gateway_modes: vec!["proxy".into(), "tun".into()],
+            ..Default::default()
+        };
+        let proxy_only_gateway_caps = VpnCaps {
+            client: true,
+            gateway: true,
+            gateway_modes: vec!["proxy".into(), "tun".into()],
+            ..Default::default()
+        };
+        let router_mix_caps = VpnCaps {
+            client: true,
+            gateway: true,
+            gateway_modes: vec!["proxy".into(), "router_mix".into()],
+            ..Default::default()
+        };
+
+        assert!(!supports_router_mix(Some(&client_only_caps)));
+        assert!(!supports_router_mix(Some(&proxy_only_gateway_caps)));
+        assert!(!supports_router_mix(None));
+        assert!(supports_router_mix(Some(&router_mix_caps)));
+
+        // Disabling an enabled router_mix config after capability loss must normalize to Off and succeed.
+        for caps in [
+            Some(&client_only_caps),
+            Some(&proxy_only_gateway_caps),
+            None,
+        ] {
+            let normalized =
+                normalize_and_validate_gateway_mode(false, VpnGatewayMode::RouterMix, caps)
+                    .expect("disabling router_mix without router_mix capability must succeed");
+            assert_eq!(normalized, VpnGatewayMode::Off);
+        }
+
+        // Enabling router_mix without router_mix capability remains strictly rejected.
+        for caps in [
+            Some(&client_only_caps),
+            Some(&proxy_only_gateway_caps),
+            None,
+        ] {
+            assert!(matches!(
+                normalize_and_validate_gateway_mode(true, VpnGatewayMode::RouterMix, caps),
+                Err(ApiError::Validation(_))
+            ));
+        }
+
+        // Devices that still advertise router_mix keep RouterMix whether enabled or disabled.
+        assert_eq!(
+            normalize_and_validate_gateway_mode(
+                false,
+                VpnGatewayMode::RouterMix,
+                Some(&router_mix_caps),
+            )
+            .unwrap(),
+            VpnGatewayMode::RouterMix
+        );
+        assert_eq!(
+            normalize_and_validate_gateway_mode(
+                true,
+                VpnGatewayMode::RouterMix,
+                Some(&router_mix_caps),
+            )
+            .unwrap(),
+            VpnGatewayMode::RouterMix
+        );
     }
 }

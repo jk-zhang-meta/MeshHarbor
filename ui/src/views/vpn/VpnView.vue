@@ -49,31 +49,117 @@
         </div>
 
         <div v-if="tenantId" class="vpn-header-actions">
+          <!-- Apple-Native Target Device Switcher (Account Default vs Any Manageable Device) -->
+          <div
+            v-if="vpnStore.manageableGateways.length > 0"
+            class="vpn-device-switcher-wrap"
+            data-testid="vpn-device-switcher-wrap"
+          >
+            <v-select
+              :model-value="selectedDeviceId"
+              :items="targetDeviceItems"
+              item-title="title"
+              item-value="value"
+              density="compact"
+              variant="outlined"
+              hide-details
+              class="vpn-device-switcher"
+              :aria-label="t('mh.vpn.device.switcherLabel')"
+              data-testid="vpn-device-switcher"
+              @update:model-value="(val) => onSelectTargetDevice(String(val ?? ''))"
+            >
+              <template #selection="{ item }">
+                <div class="vpn-device-selection min-width-0">
+                  <v-icon
+                    v-if="item.raw.isAccountDefault"
+                    size="15"
+                    class="flex-shrink-0 text-medium-emphasis"
+                  >
+                    mdi-account-circle-outline
+                  </v-icon>
+                  <span
+                    v-else
+                    class="vpn-device-dot flex-shrink-0"
+                    :class="item.raw.online ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
+                  />
+                  <span class="vpn-device-selection-name text-truncate">
+                    {{ item.raw.title }}
+                  </span>
+                  <span
+                    v-if="!item.raw.isAccountDefault && item.raw.statusTag"
+                    class="vpn-device-mode-pill mh-mono flex-shrink-0"
+                    :class="item.raw.isActive ? 'vpn-device-mode-pill--on' : 'vpn-device-mode-pill--off'"
+                  >
+                    {{ item.raw.statusTag }}
+                  </span>
+                </div>
+              </template>
+              <template #item="{ item, props: itemProps }">
+                <v-list-item
+                  v-bind="itemProps"
+                  :title="undefined"
+                  density="compact"
+                  :data-testid="
+                    item.raw.isAccountDefault
+                      ? 'vpn-device-option-default'
+                      : `vpn-device-option-${item.raw.value}`
+                  "
+                >
+                  <template #prepend>
+                    <v-icon
+                      v-if="item.raw.isAccountDefault"
+                      size="16"
+                      class="mr-2 text-medium-emphasis"
+                    >
+                      mdi-account-circle-outline
+                    </v-icon>
+                    <span
+                      v-else
+                      class="vpn-device-dot mr-2"
+                      :class="item.raw.online ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
+                    />
+                  </template>
+                  <v-list-item-title class="text-body-2 font-weight-medium">
+                    {{ item.raw.title }}
+                  </v-list-item-title>
+                  <template v-if="!item.raw.isAccountDefault && item.raw.statusTag" #append>
+                    <span
+                      class="vpn-device-mode-pill mh-mono ml-2"
+                      :class="item.raw.isActive ? 'vpn-device-mode-pill--on' : 'vpn-device-mode-pill--off'"
+                    >
+                      {{ item.raw.statusTag }}
+                    </span>
+                  </template>
+                </v-list-item>
+              </template>
+            </v-select>
+          </div>
+
           <v-chip
-            v-if="vpnStore.savingProfile"
+            v-if="isDeviceMode ? selectedDeviceSaving : vpnStore.savingProfile"
             size="small"
             variant="tonal"
             color="primary"
             prepend-icon="mdi-cloud-sync-outline"
           >
-            {{ t('mh.vpn.profile.saving') }}
+            {{ isDeviceMode ? t('mh.vpn.device.pushing') : t('mh.vpn.profile.saving') }}
           </v-chip>
           <v-chip
-            v-else-if="profileSavedNotice"
+            v-else-if="isDeviceMode ? deviceSavedNotice : profileSavedNotice"
             size="small"
             variant="tonal"
             color="success"
             prepend-icon="mdi-check"
             closable
-            @click:close="profileSavedNotice = null"
+            @click:close="isDeviceMode ? (deviceSavedNotice = null) : (profileSavedNotice = null)"
           >
-            {{ profileSavedNotice }}
+            {{ isDeviceMode ? deviceSavedNotice : profileSavedNotice }}
           </v-chip>
           <v-btn
             variant="outlined"
             size="small"
             prepend-icon="mdi-refresh"
-            :loading="vpnStore.loadingTopology || vpnStore.loadingTemplate"
+            :loading="vpnStore.loadingTopology || vpnStore.loadingTemplate || selectedDeviceLoading"
             @click="refreshAll"
           >
             {{ t('common.refresh') }}
@@ -167,7 +253,373 @@
            TAB 1: HOME — CLASH VERGE REV v2.6.0 3-ROW LAYOUT (NO SUBSCRIPTION, NO CLASH INFO)
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-if="activeTab === 'home'">
-        <div class="vpn-home-layout">
+        <!-- REMOTE DEVICE HOME SURFACE (When a specific device is selected in top switcher) -->
+        <div
+          v-if="isDeviceMode"
+          class="vpn-home-layout"
+          data-testid="vpn-device-home-panel"
+        >
+          <!-- Remote Device Control Hero Card -->
+          <section
+            class="vpn-surface vpn-bento-card vpn-mode-card vpn-device-hero-card"
+            :class="{ 'vpn-mode-card--online': selectedDeviceOnline && selectedDeviceIsRunning }"
+            data-testid="vpn-device-control-card"
+          >
+            <div class="vpn-device-hero-head">
+              <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+                <v-icon size="20" color="primary" class="flex-shrink-0">
+                  {{ selectedDeviceSupportsRouterMix ? 'mdi-router-wireless' : 'mdi-server-network-outline' }}
+                </v-icon>
+                <h2
+                  class="vpn-device-hero-name text-truncate"
+                  data-testid="vpn-device-home-name"
+                >
+                  {{ selectedDeviceDisplayName }}
+                </h2>
+                <span
+                  class="mh-presence vpn-live-pill"
+                  :class="selectedDeviceOnline ? 'mh-presence--online vpn-live-pill--online' : 'mh-presence--offline'"
+                  data-testid="vpn-device-online-pill"
+                >
+                  <span class="mh-presence__dot" />
+                  {{ selectedDeviceOnline ? t('mh.vpn.device.online') : t('mh.vpn.device.offline') }}
+                </span>
+                <v-chip
+                  size="x-small"
+                  variant="tonal"
+                  :color="selectedDeviceConvergence.color"
+                  class="mh-tabular"
+                  data-testid="vpn-device-convergence-pill"
+                >
+                  {{ selectedDeviceConvergence.label }}
+                </v-chip>
+              </div>
+
+              <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+                <v-btn
+                  size="small"
+                  :color="selectedDeviceIsRunning ? 'error' : 'primary'"
+                  :variant="selectedDeviceIsRunning ? 'tonal' : 'flat'"
+                  :prepend-icon="selectedDeviceIsRunning ? 'mdi-stop-circle-outline' : 'mdi-power'"
+                  :loading="selectedDeviceSaving"
+                  :disabled="!isSelectedDeviceHydrated"
+                  data-testid="vpn-device-power-btn"
+                  @click="onToggleSelectedDevicePower"
+                >
+                  {{ selectedDeviceIsRunning ? t('mh.vpn.device.stopBtn') : t('mh.vpn.device.startBtn') }}
+                </v-btn>
+              </div>
+            </div>
+
+            <v-alert
+              v-if="selectedDeviceError"
+              type="error"
+              variant="tonal"
+              density="compact"
+              class="mb-3"
+              data-testid="vpn-device-apply-error"
+            >
+              {{ selectedDeviceError }}
+            </v-alert>
+
+            <v-alert
+              v-if="!selectedDeviceOnline"
+              type="warning"
+              variant="tonal"
+              density="compact"
+              class="mb-3"
+              data-testid="vpn-device-offline-alert"
+            >
+              {{ t('mh.vpn.device.offlineHint') }}
+            </v-alert>
+
+            <v-alert
+              v-if="selectedDeviceLoadError && !isSelectedDeviceHydrated"
+              type="error"
+              variant="tonal"
+              density="compact"
+              class="mb-3"
+              data-testid="vpn-device-load-error"
+            >
+              <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+                <span>{{ t('mh.vpn.device.loadFailedHint') }}</span>
+                <v-btn
+                  size="x-small"
+                  variant="tonal"
+                  color="error"
+                  prepend-icon="mdi-refresh"
+                  :loading="selectedDeviceLoading"
+                  data-testid="vpn-device-retry-load-btn"
+                  @click="retryLoadSelectedDevice"
+                >
+                  {{ t('mh.vpn.device.retryLoad') }}
+                </v-btn>
+              </div>
+            </v-alert>
+
+            <div
+              v-else-if="!isSelectedDeviceHydrated"
+              class="d-flex align-center ga-2 text-caption text-medium-emphasis py-3"
+              data-testid="vpn-device-hydrating-state"
+            >
+              <v-progress-circular
+                indeterminate
+                :size="14"
+                :width="2"
+                color="primary"
+              />
+              <span>{{ t('mh.vpn.device.loadingState') }}</span>
+            </div>
+
+            <template v-if="selectedDeviceDraft">
+              <div class="vpn-home-row-2">
+                <!-- Gateway Mode Segmented Toggle -->
+                <div class="vpn-device-control-block">
+                  <div class="d-flex align-center justify-space-between ga-2 mb-2">
+                    <span class="vpn-device-control-label">
+                      {{ t('mh.vpn.device.gatewayModeTitle') }}
+                    </span>
+                    <span class="vpn-subtle-meta mh-mono">
+                      {{ selectedDeviceStatusTag }}
+                    </span>
+                  </div>
+                  <v-btn-toggle
+                    :model-value="selectedDeviceDraft.gateway_mode"
+                    density="compact"
+                    variant="outlined"
+                    divided
+                    :disabled="!selectedDeviceOnline || !isSelectedDeviceHydrated"
+                    class="mh-segmented vpn-mode-segmented-full"
+                    data-testid="vpn-device-gateway-mode-toggle"
+                    @update:model-value="(val) => val && onSelectedDeviceGatewayModeChange(String(val) as VpnGatewayMode)"
+                  >
+                    <v-btn
+                      value="proxy"
+                      size="small"
+                      class="flex-grow-1"
+                      data-testid="vpn-device-mode-proxy"
+                    >
+                      {{ t('mh.vpn.device.modeProxy') }}
+                    </v-btn>
+                    <v-btn
+                      value="tun"
+                      size="small"
+                      class="flex-grow-1"
+                      data-testid="vpn-device-mode-tun"
+                    >
+                      {{ t('mh.vpn.device.modeTun') }}
+                    </v-btn>
+                    <v-btn
+                      v-if="selectedDeviceSupportsRouterMix"
+                      value="router_mix"
+                      size="small"
+                      class="flex-grow-1"
+                      data-testid="vpn-device-mode-router-mix"
+                    >
+                      {{ t('mh.vpn.device.modeRouterMix') }}
+                    </v-btn>
+                  </v-btn-toggle>
+                  <p class="vpn-mode-desc">
+                    {{ selectedDeviceGatewayModeDesc }}
+                  </p>
+                </div>
+
+                <!-- Route Mode Segmented Toggle -->
+                <div class="vpn-device-control-block">
+                  <div class="d-flex align-center justify-space-between ga-2 mb-2">
+                    <span class="vpn-device-control-label">
+                      {{ t('mh.vpn.device.routeModeTitle') }}
+                    </span>
+                    <span class="vpn-subtle-meta">
+                      {{ routeModeLabel }}
+                    </span>
+                  </div>
+                  <v-btn-toggle
+                    :model-value="selectedDeviceDraft.route_mode"
+                    mandatory
+                    density="compact"
+                    variant="outlined"
+                    divided
+                    :disabled="!isSelectedDeviceHydrated"
+                    class="mh-segmented vpn-mode-segmented-full"
+                    data-testid="vpn-device-route-mode-toggle"
+                    @update:model-value="(val) => val && onRouteModeChange(String(val) as VpnRouteMode)"
+                  >
+                    <v-btn
+                      value="rule"
+                      size="small"
+                      class="flex-grow-1"
+                      data-testid="vpn-device-route-rule"
+                    >
+                      {{ t('mh.vpn.routeMode.rule') }}
+                    </v-btn>
+                    <v-btn
+                      value="global"
+                      size="small"
+                      class="flex-grow-1"
+                      data-testid="vpn-device-route-global"
+                    >
+                      {{ t('mh.vpn.routeMode.global') }}
+                    </v-btn>
+                    <v-btn
+                      value="direct"
+                      size="small"
+                      class="flex-grow-1"
+                      data-testid="vpn-device-route-direct"
+                    >
+                      {{ t('mh.vpn.routeMode.direct') }}
+                    </v-btn>
+                  </v-btn-toggle>
+                  <p class="vpn-mode-desc">
+                    {{ routeModeTitle }}
+                  </p>
+                </div>
+              </div>
+
+              <!-- CLI Proxy Env Helper Strip + Quick Actions -->
+              <div class="vpn-device-env-strip mt-4" data-testid="vpn-device-proxy-env-box">
+                <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-2">
+                  <div class="d-flex align-center flex-wrap ga-2">
+                    <span class="vpn-device-control-label">
+                      {{ t('mh.vpn.device.proxyEnvTitle') }}
+                    </span>
+                    <span
+                      v-if="!selectedDeviceProxyPortInfo.isReported"
+                      class="vpn-subtle-meta"
+                      data-testid="vpn-device-proxy-env-default-hint"
+                    >
+                      {{ t('mh.vpn.device.proxyEnvDefaultPortHint', { port: selectedDeviceProxyPortInfo.port }) }}
+                    </span>
+                  </div>
+                  <div class="d-flex align-center flex-wrap ga-2">
+                    <v-btn
+                      size="x-small"
+                      variant="tonal"
+                      :color="copyProxyEnvCopied ? 'success' : 'primary'"
+                      :prepend-icon="copyProxyEnvCopied ? 'mdi-check' : 'mdi-content-copy'"
+                      data-testid="vpn-device-copy-proxy-env-btn"
+                      @click="copyDeviceProxyEnv"
+                    >
+                      {{
+                        copyProxyEnvCopied
+                          ? t('mh.vpn.device.copiedProxyEnv')
+                          : t('mh.vpn.device.copyProxyEnv')
+                      }}
+                    </v-btn>
+                    <span
+                      class="d-inline-flex"
+                      :title="!canTestAllProxies && testAllDisabledReason ? testAllDisabledReason : undefined"
+                    >
+                      <v-btn
+                        size="x-small"
+                        variant="outlined"
+                        prepend-icon="mdi-flash"
+                        :loading="probingAll"
+                        :disabled="!canTestAllProxies"
+                        data-testid="vpn-device-home-test-all-btn"
+                        @click="testAllProxies()"
+                      >
+                        {{ t('mh.vpn.actions.probeAll') }}
+                      </v-btn>
+                    </span>
+                    <v-btn
+                      size="x-small"
+                      variant="outlined"
+                      append-icon="mdi-chevron-right"
+                      data-testid="vpn-device-home-open-proxies-btn"
+                      @click="activeTab = 'proxies'"
+                    >
+                      {{ t('mh.vpn.home.openProxies') }}
+                    </v-btn>
+                  </div>
+                </div>
+                <code class="vpn-device-env-code mh-mono" data-testid="vpn-device-proxy-env-cmd">{{ selectedDeviceProxyEnvCmd }}</code>
+              </div>
+            </template>
+          </section>
+
+          <!-- Live Active Paths for Selected Device -->
+          <section class="vpn-surface" data-testid="vpn-device-active-paths-card">
+            <div class="vpn-card-head">
+              <div class="d-flex align-center flex-wrap ga-2">
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.device.activePathsTitle') }}
+                </h2>
+                <span class="vpn-count-badge mh-tabular">
+                  {{ selectedDeviceActivePaths.length }}
+                </span>
+                <span
+                  v-if="selectedDeviceThroughputText"
+                  class="vpn-subtle-tag vpn-subtle-tag--primary mh-mono mh-tabular"
+                >
+                  {{ selectedDeviceThroughputText }}
+                </span>
+              </div>
+              <span
+                v-if="selectedDeviceCoreLabel"
+                class="mh-presence mh-mono vpn-runtime-engine"
+                :class="selectedDeviceOnline ? 'mh-presence--online' : 'mh-presence--offline'"
+              >
+                <span class="mh-presence__dot" />
+                <span>{{ selectedDeviceCoreLabel }}</span>
+              </span>
+            </div>
+
+            <div v-if="selectedDeviceActivePaths.length" class="vpn-path-list">
+              <div
+                v-for="path in selectedDeviceActivePaths"
+                :key="path.key"
+                class="vpn-path-row"
+                :class="path.healthy ? 'vpn-path-row--healthy' : 'vpn-path-row--degraded'"
+                data-testid="vpn-device-active-path-row"
+              >
+                <div class="min-width-0">
+                  <div class="d-flex align-center flex-wrap ga-2">
+                    <span class="text-body-2 font-weight-semibold">
+                      {{ path.resolvedExit }}
+                    </span>
+                    <span v-if="path.group" class="vpn-subtle-tag">
+                      {{ path.group }}
+                    </span>
+                    <span
+                      v-if="path.transportLabel"
+                      class="vpn-subtle-tag vpn-subtle-tag--primary mh-mono"
+                    >
+                      {{ path.transportLabel }}
+                    </span>
+                  </div>
+                  <div class="vpn-path-meta mh-mono mt-1">
+                    <span>{{ t('mh.vpn.connections.exitLabel') }}: {{ path.resolvedExit }}</span>
+                    <span class="vpn-meta-sep">·</span>
+                    <span>{{ t('mh.vpn.connections.entryLabel') }}: {{ path.resolvedEntry }}</span>
+                  </div>
+                </div>
+                <div class="d-flex align-center ga-3 flex-shrink-0">
+                  <span
+                    class="vpn-conn-rtt mh-tabular"
+                    :class="rttTierClass(path.rtt_ms)"
+                    data-testid="vpn-device-path-rtt"
+                  >
+                    {{ formatRttMs(path.rtt_ms) }}
+                  </span>
+                  <span
+                    class="mh-presence"
+                    :class="path.healthy ? 'mh-presence--online' : 'vpn-presence--error'"
+                  >
+                    <span class="mh-presence__dot" />
+                    {{ path.healthy ? t('mh.vpn.status.healthy') : t('mh.vpn.status.degraded') }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div v-else class="text-body-2 text-medium-emphasis py-6 text-center">
+              {{ t('mh.vpn.device.noActivePaths') }}
+            </div>
+          </section>
+        </div>
+
+        <!-- ACCOUNT DEFAULT HOME SURFACE (Existing 3-Row Clash Verge Rev Layout) -->
+        <div v-else class="vpn-home-layout">
           <!-- ROW 1: 2 Balanced Cards — Current Proxy & Quick Selector | Proxy Mode & Core Runtime -->
           <div class="vpn-home-row-2">
             <!-- CARD 1: Current Proxy & Inline Quick Group/Node Selector -->
@@ -634,42 +1086,37 @@
       </template>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 2: PROXIES — UNIQUE HOME OF ROUTING TEMPLATE + CLASH CARDS
-      ═══════════════════════════════════════════════════════════════════════ -->
-      <template v-else-if="activeTab === 'proxies'">
-        <vpn-template-groups-card
-          :topology="vpnStore.topology"
-          :preset="normalizedPreset"
-          :template-payload="activeTemplatePayload"
-          :templates="vpnStore.templates"
-          :template-sha="activeTemplateShaShort"
-          :show-sync="true"
-          :show-probe="true"
-          :probing="probingAll"
-          :probe-disabled="!canTestAllProxies"
-          :probe-hint="testAllDisabledReason"
-          :group-selections="profileDraft.group_selections"
-          :latencies-by-name="latenciesByOptionName"
-          :testing-nodes="testingNodeMap"
-          :sorting-frozen="sortingFrozen"
-          :loading-template="vpnStore.loadingTemplate"
-          @update:preset="onTemplatePresetChange"
-          @update:group-selections="onGroupSelectionsChange"
-          @sync-template="syncActiveTemplate"
-          @probe="testAllProxies()"
-          @probe-group="testAllProxies"
-          @probe-node="testSingleProxy"
-        />
-      </template>
-
-      <!-- ═══════════════════════════════════════════════════════════════════════
            TAB 3: CONNECTIONS — LIVE MIHOMO CONNECTIONS + ENTRY LOAD + PATHS
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-else-if="activeTab === 'connections'">
         <div class="d-flex flex-column ga-4">
+          <div
+            v-if="isDeviceMode"
+            class="vpn-device-context-bar"
+            data-testid="vpn-device-connections-banner"
+          >
+            <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+              <span
+                class="vpn-device-dot flex-shrink-0"
+                :class="selectedDeviceOnline ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
+              />
+              <span class="text-body-2 font-weight-medium text-truncate">
+                {{ t('mh.vpn.device.connectionsBanner', { name: selectedDeviceDisplayName }) }}
+              </span>
+            </div>
+            <v-chip
+              size="x-small"
+              variant="tonal"
+              :color="selectedDeviceConvergence.color"
+              class="mh-tabular flex-shrink-0"
+            >
+              {{ selectedDeviceConvergence.label }}
+            </v-chip>
+          </div>
+
           <!-- Searchable Clash Verge Live Mihomo Connections Table -->
           <section
-            v-if="vpnStore.liveConnections.length > 0"
+            v-if="scopedLiveConnections.length > 0"
             class="vpn-surface vpn-surface--table"
             data-testid="vpn-live-connections-card"
           >
@@ -680,9 +1127,9 @@
                 </h2>
                 <span class="vpn-count-badge mh-tabular">
                   {{
-                    filteredLiveConnections.length === vpnStore.liveConnections.length
-                      ? vpnStore.liveConnections.length
-                      : `${filteredLiveConnections.length} / ${vpnStore.liveConnections.length}`
+                    filteredLiveConnections.length === scopedLiveConnections.length
+                      ? scopedLiveConnections.length
+                      : `${filteredLiveConnections.length} / ${scopedLiveConnections.length}`
                   }}
                 </span>
                 <span class="vpn-subtle-meta mh-mono mh-tabular">
@@ -869,13 +1316,13 @@
                 {{ t('mh.vpn.connections.activePathsTitle') }}
               </h2>
               <span class="vpn-count-badge mh-tabular">
-                {{ vpnStore.activePaths.length }}
+                {{ scopedActivePaths.length }}
               </span>
             </div>
 
-            <div v-if="vpnStore.activePaths.length" class="vpn-path-list">
+            <div v-if="scopedActivePaths.length" class="vpn-path-list">
               <div
-                v-for="path in vpnStore.activePaths"
+                v-for="path in scopedActivePaths"
                 :key="path.key"
                 class="vpn-path-row"
                 :class="path.healthy ? 'vpn-path-row--healthy' : 'vpn-path-row--degraded'"
@@ -1007,6 +1454,65 @@
            TAB 4: RULES — SHELLCRASH / YACD-META TWO-TAB LAYOUT (RULES + RULE PROVIDERS)
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-else-if="activeTab === 'rules'">
+        <div
+          v-if="isDeviceMode"
+          class="vpn-device-context-bar mb-4"
+          data-testid="vpn-device-rules-banner"
+        >
+          <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+            <span
+              class="vpn-device-dot flex-shrink-0"
+              :class="selectedDeviceOnline ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
+            />
+            <span class="text-body-2 font-weight-medium text-truncate">
+              {{ t('mh.vpn.device.rulesBanner', { name: selectedDeviceDisplayName }) }}
+            </span>
+          </div>
+          <v-chip
+            size="x-small"
+            variant="tonal"
+            :color="selectedDeviceConvergence.color"
+            class="mh-tabular flex-shrink-0"
+          >
+            {{ selectedDeviceConvergence.label }}
+          </v-chip>
+        </div>
+        <v-alert
+          v-if="isDeviceMode && selectedDeviceLoadError && !isSelectedDeviceHydrated"
+          type="error"
+          variant="tonal"
+          density="compact"
+          class="mb-4"
+          data-testid="vpn-device-rules-load-error"
+        >
+          <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+            <span>{{ t('mh.vpn.device.loadFailedHint') }}</span>
+            <v-btn
+              size="x-small"
+              variant="tonal"
+              color="error"
+              prepend-icon="mdi-refresh"
+              :loading="selectedDeviceLoading"
+              data-testid="vpn-device-retry-load-btn"
+              @click="retryLoadSelectedDevice"
+            >
+              {{ t('mh.vpn.device.retryLoad') }}
+            </v-btn>
+          </div>
+        </v-alert>
+        <div
+          v-else-if="isDeviceMode && !isSelectedDeviceHydrated"
+          class="d-flex align-center ga-2 text-caption text-medium-emphasis mb-3"
+          data-testid="vpn-device-rules-hydrating"
+        >
+          <v-progress-circular
+            indeterminate
+            :size="14"
+            :width="2"
+            color="primary"
+          />
+          <span>{{ t('mh.vpn.device.loadingState') }}</span>
+        </div>
         <section class="vpn-surface vpn-surface--table" data-testid="vpn-rules-surface">
           <!-- Yacd-meta Sub-Tab Header: Rules | Rule Providers -->
           <div class="vpn-rules-subhead">
@@ -1036,6 +1542,7 @@
                 :variant="showAddRuleForm ? 'tonal' : 'outlined'"
                 color="primary"
                 :prepend-icon="showAddRuleForm ? 'mdi-close' : 'mdi-plus'"
+                :disabled="!canEditSelectedDevice"
                 data-testid="vpn-rules-add-toggle-btn"
                 @click="showAddRuleForm = !showAddRuleForm"
               >
@@ -1153,7 +1660,7 @@
                     density="compact"
                     variant="outlined"
                     hide-details
-                    :disabled="newCustomRuleType === 'MATCH'"
+                    :disabled="newCustomRuleType === 'MATCH' || !canEditSelectedDevice"
                     :placeholder="newCustomRuleType === 'MATCH' ? '*' : t('mh.vpn.rules.addPayloadPlaceholder')"
                     class="mh-mono"
                     data-testid="vpn-custom-rule-input"
@@ -1166,6 +1673,7 @@
                     density="compact"
                     variant="outlined"
                     hide-details
+                    :disabled="!canEditSelectedDevice"
                     :label="t('mh.vpn.rules.colPolicy')"
                     data-testid="vpn-custom-rule-policy-select"
                   />
@@ -1174,7 +1682,7 @@
                     variant="tonal"
                     height="40"
                     prepend-icon="mdi-plus"
-                    :disabled="!canSubmitCustomRule"
+                    :disabled="!canSubmitCustomRule || !canEditSelectedDevice"
                     data-testid="vpn-custom-rule-submit-btn"
                     @click="addCustomRule"
                   >
@@ -1242,6 +1750,7 @@
                       size="x-small"
                       variant="text"
                       color="error"
+                      :disabled="!canEditSelectedDevice"
                       :aria-label="t('mh.vpn.rules.deleteRule')"
                       data-testid="vpn-custom-rule-delete-btn"
                       @click="removeCustomRule(row.raw)"
@@ -1403,7 +1912,241 @@
            TAB 5: SETTINGS — APPLE MACOS SYSTEM SETTINGS GROUPED INSET LIST
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-else-if="activeTab === 'settings'">
-        <div class="vpn-settings-layout">
+        <!-- REMOTE DEVICE SETTINGS (When a specific device is selected) -->
+        <div v-if="isDeviceMode" class="vpn-settings-layout" data-testid="vpn-device-settings-layout">
+          <section class="vpn-settings-shell" data-testid="vpn-device-settings-card">
+            <!-- Clear Target Device Banner -->
+            <div class="vpn-device-settings-banner mb-5" data-testid="vpn-device-settings-banner">
+              <div class="min-width-0">
+                <div class="d-flex align-center flex-wrap ga-2">
+                  <v-icon size="18" color="primary" class="flex-shrink-0">
+                    {{ selectedDeviceSupportsRouterMix ? 'mdi-router-wireless' : 'mdi-server-network-outline' }}
+                  </v-icon>
+                  <h2 class="vpn-card-title text-truncate">
+                    {{ t('mh.vpn.device.settingsBannerTitle', { name: selectedDeviceDisplayName }) }}
+                  </h2>
+                  <span
+                    class="mh-presence vpn-live-pill"
+                    :class="selectedDeviceOnline ? 'mh-presence--online vpn-live-pill--online' : 'mh-presence--offline'"
+                  >
+                    <span class="mh-presence__dot" />
+                    {{ selectedDeviceOnline ? t('mh.vpn.device.online') : t('mh.vpn.device.offline') }}
+                  </span>
+                  <v-chip
+                    size="x-small"
+                    variant="tonal"
+                    :color="selectedDeviceConvergence.color"
+                    class="mh-tabular"
+                  >
+                    {{ selectedDeviceConvergence.label }}
+                  </v-chip>
+                </div>
+                <p class="vpn-card-hint mb-0 mt-1">
+                  {{ t('mh.vpn.device.settingsBannerSub') }}
+                </p>
+              </div>
+              <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+                <v-btn
+                  size="small"
+                  variant="outlined"
+                  prepend-icon="mdi-account-circle-outline"
+                  data-testid="vpn-device-settings-back-default-btn"
+                  @click="onSelectTargetDevice('')"
+                >
+                  {{ t('mh.vpn.device.backToAccountDefault') }}
+                </v-btn>
+                <v-btn
+                  color="primary"
+                  size="small"
+                  prepend-icon="mdi-send"
+                  :loading="selectedDeviceSaving"
+                  :disabled="!isSelectedDeviceHydrated"
+                  data-testid="vpn-device-settings-save-btn"
+                  @click="pushSelectedDeviceSettingsNow"
+                >
+                  {{ t('mh.vpn.device.pushNow') }}
+                </v-btn>
+              </div>
+            </div>
+
+            <v-alert
+              v-if="selectedDeviceError"
+              type="error"
+              variant="tonal"
+              density="compact"
+              class="mb-4"
+              data-testid="vpn-device-settings-error"
+            >
+              {{ selectedDeviceError }}
+            </v-alert>
+
+            <v-alert
+              v-if="selectedDeviceLoadError && !isSelectedDeviceHydrated"
+              type="error"
+              variant="tonal"
+              density="compact"
+              class="mb-4"
+              data-testid="vpn-device-settings-load-error"
+            >
+              <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+                <span>{{ t('mh.vpn.device.loadFailedHint') }}</span>
+                <v-btn
+                  size="x-small"
+                  variant="tonal"
+                  color="error"
+                  prepend-icon="mdi-refresh"
+                  :loading="selectedDeviceLoading"
+                  data-testid="vpn-device-retry-load-btn"
+                  @click="retryLoadSelectedDevice"
+                >
+                  {{ t('mh.vpn.device.retryLoad') }}
+                </v-btn>
+              </div>
+            </v-alert>
+
+            <div
+              v-else-if="!isSelectedDeviceHydrated"
+              class="d-flex align-center ga-2 text-caption text-medium-emphasis py-3"
+              data-testid="vpn-device-settings-hydrating"
+            >
+              <v-progress-circular
+                indeterminate
+                :size="14"
+                :width="2"
+                color="primary"
+              />
+              <span>{{ t('mh.vpn.device.loadingState') }}</span>
+            </div>
+
+            <template v-if="selectedDeviceDraft">
+              <!-- Group 1: Routing & Protection -->
+              <div class="vpn-settings-group-block">
+                <h3 class="vpn-settings-group-label">
+                  {{ t('mh.vpn.device.settingsRoutingGroup') }}
+                </h3>
+                <div class="vpn-settings-group">
+                  <!-- CN Direct Bypass -->
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <div class="vpn-setting-title">{{ t('mh.vpn.controls.cnBypass') }}</div>
+                      <div class="vpn-setting-desc">{{ t('mh.vpn.settings.cnBypassDesc') }}</div>
+                    </div>
+                    <v-switch
+                      :model-value="selectedDeviceDraft.cn_bypass"
+                      color="primary"
+                      density="compact"
+                      hide-details
+                      :disabled="!isSelectedDeviceHydrated"
+                      class="flex-shrink-0"
+                      :aria-label="t('mh.vpn.controls.cnBypass')"
+                      data-testid="vpn-device-setting-cn-bypass"
+                      @update:model-value="(val) => onSelectedDeviceSettingChange({ cn_bypass: Boolean(val) })"
+                    />
+                  </div>
+
+                  <!-- AdBlock -->
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <div class="vpn-setting-title">{{ t('mh.vpn.controls.adblock') }}</div>
+                      <div class="vpn-setting-desc">{{ t('mh.vpn.settings.adblockDesc') }}</div>
+                    </div>
+                    <v-switch
+                      :model-value="selectedDeviceDraft.adblock_enabled"
+                      color="primary"
+                      density="compact"
+                      hide-details
+                      :disabled="!isSelectedDeviceHydrated"
+                      class="flex-shrink-0"
+                      :aria-label="t('mh.vpn.controls.adblock')"
+                      data-testid="vpn-device-setting-adblock"
+                      @update:model-value="(val) => onSelectedDeviceSettingChange({ adblock_enabled: Boolean(val) })"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group 2: Network & Gateway -->
+              <div class="vpn-settings-group-block mt-5">
+                <h3 class="vpn-settings-group-label">
+                  {{ t('mh.vpn.device.settingsNetworkGroup') }}
+                </h3>
+                <div class="vpn-settings-group">
+                  <!-- Allow LAN Proxy -->
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <div class="vpn-setting-title">{{ t('mh.vpn.gateway.allowLanProxy') }}</div>
+                      <div class="vpn-setting-desc">{{ t('mh.vpn.device.allowLanProxyDesc') }}</div>
+                    </div>
+                    <v-switch
+                      :model-value="selectedDeviceDraft.allow_lan_proxy"
+                      color="primary"
+                      density="compact"
+                      hide-details
+                      :disabled="!isSelectedDeviceHydrated"
+                      class="flex-shrink-0"
+                      :aria-label="t('mh.vpn.gateway.allowLanProxy')"
+                      data-testid="vpn-device-setting-allow-lan-proxy"
+                      @update:model-value="(val) => onSelectedDeviceSettingChange({ allow_lan_proxy: Boolean(val) })"
+                    />
+                  </div>
+
+                  <!-- DNS Port -->
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <div class="vpn-setting-title">{{ t('mh.vpn.gateway.dnsPort') }}</div>
+                      <div class="vpn-setting-desc">{{ t('mh.vpn.device.dnsPortDesc') }}</div>
+                    </div>
+                    <v-text-field
+                      :model-value="selectedDeviceDraft.dns_port"
+                      type="number"
+                      min="1"
+                      max="65535"
+                      density="compact"
+                      variant="outlined"
+                      hide-details
+                      :disabled="!isSelectedDeviceHydrated"
+                      class="vpn-setting-select mh-mono"
+                      :aria-label="t('mh.vpn.gateway.dnsPort')"
+                      data-testid="vpn-device-setting-dns-port"
+                      @update:model-value="onSelectedDeviceDnsPortInput"
+                      @blur="onSelectedDeviceDnsPortCommit"
+                      @keyup.enter="onSelectedDeviceDnsPortCommit"
+                    />
+                  </div>
+
+                  <!-- LAN Failure Policy (STRICTLY shown only when router_mix is active or supported) -->
+                  <div
+                    v-if="selectedDeviceShowLanFailPolicy"
+                    class="vpn-setting-row"
+                    data-testid="vpn-device-setting-lan-fail-policy-row"
+                  >
+                    <div class="vpn-setting-copy">
+                      <div class="vpn-setting-title">{{ t('mh.vpn.gateway.lanFailPolicy') }}</div>
+                      <div class="vpn-setting-desc">{{ t('mh.vpn.device.lanFailPolicyDesc') }}</div>
+                    </div>
+                    <v-select
+                      :model-value="selectedDeviceDraft.lan_fail_policy"
+                      :items="lanFailPolicyItems"
+                      item-title="title"
+                      item-value="value"
+                      density="compact"
+                      variant="outlined"
+                      hide-details
+                      :disabled="!isSelectedDeviceHydrated"
+                      class="vpn-setting-select"
+                      :aria-label="t('mh.vpn.gateway.lanFailPolicy')"
+                      data-testid="vpn-device-setting-lan-fail-policy"
+                      @update:model-value="(val) => val && onSelectedDeviceSettingChange({ lan_fail_policy: String(val) as VpnLanFailPolicy })"
+                    />
+                  </div>
+                </div>
+              </div>
+            </template>
+          </section>
+        </div>
+
+        <!-- ACCOUNT DEFAULT SETTINGS (Existing Pure Client Preferences + Router Gateways) -->
+        <div v-else class="vpn-settings-layout">
           <!-- Pure Client Preferences (max-width: 820px) -->
           <section class="vpn-settings-shell" data-testid="vpn-settings-preferences-card">
             <div class="vpn-settings-section-head">
@@ -1735,13 +2478,125 @@
           </div>
         </section>
       </template>
+
+      <!-- ═══════════════════════════════════════════════════════════════════════
+           TAB 2: PROXIES — UNIQUE HOME OF ROUTING TEMPLATE + CLASH CARDS
+           Lazy-mounted on first visit and kept mounted via v-show so switching
+           tabs never destroys & rebuilds ~50 group cards.
+      ═══════════════════════════════════════════════════════════════════════ -->
+      <div
+        v-if="proxiesTabVisited"
+        v-show="activeTab === 'proxies'"
+        data-testid="vpn-proxies-tab-panel"
+      >
+        <div
+          v-if="isDeviceMode"
+          class="vpn-device-context-bar mb-3"
+          data-testid="vpn-device-proxies-banner"
+        >
+          <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+            <span
+              class="vpn-device-dot flex-shrink-0"
+              :class="selectedDeviceOnline ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
+            />
+            <span class="text-body-2 font-weight-medium text-truncate">
+              {{ t('mh.vpn.device.proxiesBanner', { name: selectedDeviceDisplayName }) }}
+            </span>
+          </div>
+          <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+            <span
+              class="vpn-device-mode-pill mh-mono"
+              :class="selectedDeviceIsRunning ? 'vpn-device-mode-pill--on' : 'vpn-device-mode-pill--off'"
+            >
+              {{ selectedDeviceStatusTag }}
+            </span>
+            <v-chip
+              size="x-small"
+              variant="tonal"
+              :color="selectedDeviceConvergence.color"
+              class="mh-tabular"
+              data-testid="vpn-device-proxies-convergence-pill"
+            >
+              {{ selectedDeviceConvergence.label }}
+            </v-chip>
+          </div>
+        </div>
+
+        <v-alert
+          v-if="isDeviceMode && selectedDeviceLoadError && !isSelectedDeviceHydrated"
+          type="error"
+          variant="tonal"
+          density="compact"
+          class="mb-3"
+          data-testid="vpn-device-proxies-load-error"
+        >
+          <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+            <span>{{ t('mh.vpn.device.loadFailedHint') }}</span>
+            <v-btn
+              size="x-small"
+              variant="tonal"
+              color="error"
+              prepend-icon="mdi-refresh"
+              :loading="selectedDeviceLoading"
+              data-testid="vpn-device-retry-load-btn"
+              @click="retryLoadSelectedDevice"
+            >
+              {{ t('mh.vpn.device.retryLoad') }}
+            </v-btn>
+          </div>
+        </v-alert>
+        <div
+          v-else-if="isDeviceMode && !isSelectedDeviceHydrated"
+          class="d-flex align-center ga-2 text-caption text-medium-emphasis mb-3"
+          data-testid="vpn-device-proxies-hydrating"
+        >
+          <v-progress-circular
+            indeterminate
+            :size="14"
+            :width="2"
+            color="primary"
+          />
+          <span>{{ t('mh.vpn.device.loadingState') }}</span>
+        </div>
+
+        <div
+          :class="{ 'vpn-device-controls-disabled': isDeviceMode && !isSelectedDeviceHydrated }"
+          :aria-disabled="isDeviceMode && !isSelectedDeviceHydrated ? 'true' : undefined"
+          data-testid="vpn-device-proxies-guard"
+        >
+          <vpn-template-groups-card
+            :key="tenantId"
+            :topology="vpnStore.topology"
+            :preset="normalizedPreset"
+            :template-payload="activeTemplatePayload"
+            :templates="vpnStore.templates"
+            :template-sha="activeTemplateShaShort"
+            :show-sync="true"
+            :show-probe="true"
+            :probing="probingAll"
+            :probe-disabled="!canTestAllProxies"
+            :probe-hint="testAllDisabledReason"
+            :group-selections="activeGroupSelections"
+            :latencies-by-name="latenciesByOptionName"
+            :testing-nodes="testingNodeMap"
+            :sorting-frozen="sortingFrozen"
+            :loading-template="vpnStore.loadingTemplate"
+            @update:preset="onTemplatePresetChange"
+            @update:group-selections="onGroupSelectionsChange"
+            @sync-template="syncActiveTemplate"
+            @probe="testAllProxies()"
+            @probe-group="testAllProxies"
+            @probe-node="testSingleProxy"
+          />
+        </div>
+      </div>
     </template>
   </v-container>
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   BUILTIN_NONE_TEMPLATE,
@@ -1770,10 +2625,16 @@ import {
   vpnApi,
   type CustomRuleValidationErrorCode,
   type ParsedVpnRuleRow,
+  type PutVpnGatewayConfigRequest,
   type PutVpnProfileRequest,
   type ResolvedTemplateGroup,
+  type VpnCaps,
+  type VpnGatewayMode,
   type VpnGatewayProbeAnswer,
   type VpnGatewayProbeItem,
+  type VpnGatewayStatusResponse,
+  type VpnLanFailPolicy,
+  type VpnManageableGatewaySummary,
   type VpnRouteMode,
   type VpnRuleProviderDisplay,
   type VpnRuleProviderEntry,
@@ -1810,6 +2671,7 @@ type CustomRuleTypeOption = (typeof CUSTOM_RULE_TYPE_ITEMS)[number]
 
 const { t } = useI18n()
 const route = useRoute()
+const router = useRouter()
 const tenantStore = useTenantStore()
 const vpnStore = useVpnStore()
 
@@ -1817,8 +2679,423 @@ const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
 
+// ── Unified Target Device Switcher (Account Default vs Remote Device Control) ─
+const DEFAULT_HEADLESS_PROXY_PORT = 7890
+const DEVICE_POLL_INTERVAL_MS = 5000
+const DEVICE_POLL_BACKOFF_INITIAL_MS = 10_000
+const DEVICE_POLL_BACKOFF_MAX_MS = 30_000
+
+interface DeviceControlDraft {
+  agent_id: string
+  enabled: boolean
+  gateway_mode: VpnGatewayMode
+  route_mode: VpnRouteMode
+  template_preset: string
+  group_selections: Record<string, string>
+  custom_rules: string[]
+  lan_fail_policy: VpnLanFailPolicy
+  cn_bypass: boolean
+  ipv6_redir: boolean
+  adblock_enabled: boolean
+  dns_port: number
+  allow_lan_proxy: boolean
+  entitlement_user_id: string
+  desired_rev: number
+  editSeq: number
+}
+
+type DeviceScalarPatch = Partial<
+  Pick<
+    DeviceControlDraft,
+    | 'enabled'
+    | 'gateway_mode'
+    | 'route_mode'
+    | 'template_preset'
+    | 'lan_fail_policy'
+    | 'cn_bypass'
+    | 'ipv6_redir'
+    | 'adblock_enabled'
+    | 'dns_port'
+    | 'allow_lan_proxy'
+    | 'entitlement_user_id'
+  >
+>
+
+interface DeviceConfigPatch extends DeviceScalarPatch {
+  group_selections?: Record<string, string | undefined>
+  custom_rules?: string[]
+  custom_rules_ops?: Array<{ op: 'add' | 'remove'; rule: string }>
+}
+
+function mergeDevicePatch(base: DeviceConfigPatch, incoming: DeviceConfigPatch): DeviceConfigPatch {
+  const merged: DeviceConfigPatch = {
+    ...base,
+    ...incoming,
+  }
+  if (base.group_selections || incoming.group_selections) {
+    merged.group_selections = {
+      ...(base.group_selections ?? {}),
+      ...(incoming.group_selections ?? {}),
+    }
+  }
+  if (incoming.custom_rules !== undefined) {
+    merged.custom_rules = [...incoming.custom_rules]
+    delete merged.custom_rules_ops
+  } else if (base.custom_rules_ops || incoming.custom_rules_ops) {
+    merged.custom_rules_ops = [
+      ...(base.custom_rules_ops ?? []),
+      ...(incoming.custom_rules_ops ?? []),
+    ]
+  }
+  return merged
+}
+
+function applyDevicePatch(base: DeviceControlDraft, patch: DeviceConfigPatch): DeviceControlDraft {
+  const next: DeviceControlDraft = {
+    ...base,
+    group_selections: { ...base.group_selections },
+    custom_rules: [...base.custom_rules],
+  }
+  if (patch.enabled !== undefined) next.enabled = patch.enabled
+  if (patch.gateway_mode !== undefined) next.gateway_mode = patch.gateway_mode
+  if (patch.route_mode !== undefined) next.route_mode = patch.route_mode
+  if (patch.template_preset !== undefined) {
+    next.template_preset = normalizeTemplatePreset(patch.template_preset)
+  }
+  if (patch.lan_fail_policy !== undefined) next.lan_fail_policy = patch.lan_fail_policy
+  if (patch.cn_bypass !== undefined) next.cn_bypass = patch.cn_bypass
+  if (patch.ipv6_redir !== undefined) next.ipv6_redir = patch.ipv6_redir
+  if (patch.adblock_enabled !== undefined) next.adblock_enabled = patch.adblock_enabled
+  if (patch.dns_port !== undefined) {
+    next.dns_port = Math.max(1, Math.min(65535, Math.round(Number(patch.dns_port) || 5353)))
+  }
+  if (patch.allow_lan_proxy !== undefined) next.allow_lan_proxy = patch.allow_lan_proxy
+  if (patch.entitlement_user_id !== undefined) next.entitlement_user_id = patch.entitlement_user_id
+
+  if (patch.group_selections) {
+    for (const [k, v] of Object.entries(patch.group_selections)) {
+      if (v === undefined) {
+        delete next.group_selections[k]
+      } else {
+        next.group_selections[k] = v
+      }
+    }
+  }
+  if (patch.custom_rules !== undefined) {
+    next.custom_rules = [...patch.custom_rules]
+  } else if (patch.custom_rules_ops) {
+    let rules = [...next.custom_rules]
+    for (const item of patch.custom_rules_ops) {
+      if (item.op === 'add') {
+        if (!rules.includes(item.rule)) {
+          rules = [item.rule, ...rules]
+        }
+      } else if (item.op === 'remove') {
+        rules = rules.filter((r) => r !== item.rule)
+      }
+    }
+    next.custom_rules = rules
+  }
+  return next
+}
+
+function parseValidListenPort(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : null
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed)
+      return Number.isSafeInteger(n) && n >= 1 && n <= 65535 ? n : null
+    }
+    const match = /:(\d+)$/.exec(trimmed)
+    if (match) {
+      const n = Number(match[1])
+      return Number.isSafeInteger(n) && n >= 1 && n <= 65535 ? n : null
+    }
+  }
+  return null
+}
+
+function nextDevicePollDelayMs(consecutiveErrors: number): number {
+  if (consecutiveErrors <= 0) return DEVICE_POLL_INTERVAL_MS
+  return Math.min(
+    DEVICE_POLL_BACKOFF_MAX_MS,
+    DEVICE_POLL_BACKOFF_INITIAL_MS * Math.pow(2, consecutiveErrors - 1),
+  )
+}
+
+function queryDeviceFromRoute(): string {
+  const raw = route.query?.device
+  if (Array.isArray(raw)) {
+    return typeof raw[0] === 'string' ? raw[0].trim() : ''
+  }
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+function deviceSupportsRouterMix(
+  gw: VpnGatewayStatusResponse | null | undefined,
+  summary: VpnManageableGatewaySummary | null | undefined,
+): boolean {
+  const caps = gw?.live_caps as (VpnCaps & { router_mix?: boolean }) | null | undefined
+  if (caps) {
+    if (caps.router_mix === true) return true
+    if (caps.router_mix === false) return false
+    if (caps.gateway !== true) return false
+    const modes = Array.isArray(caps.gateway_modes) ? caps.gateway_modes : []
+    return modes.length === 0 || modes.some((m) => m.toLowerCase() === 'router_mix')
+  }
+  const summaryModes = summary?.gateway_modes ?? []
+  return summaryModes.some((m) => m.toLowerCase() === 'router_mix')
+}
+
+function formatDeviceStatusTag(
+  enabled: boolean,
+  gatewayMode: VpnGatewayMode | string | null | undefined,
+): { tag: string; isActive: boolean } {
+  if (!enabled || !gatewayMode || gatewayMode === 'off') {
+    return { tag: t('mh.vpn.device.statusOff'), isActive: false }
+  }
+  if (gatewayMode === 'proxy') {
+    return { tag: t('mh.vpn.device.statusOnProxy'), isActive: true }
+  }
+  if (gatewayMode === 'tun') {
+    return { tag: t('mh.vpn.device.statusOnTun'), isActive: true }
+  }
+  if (gatewayMode === 'router_mix') {
+    return { tag: t('mh.vpn.device.statusOnRouter'), isActive: true }
+  }
+  return { tag: t('mh.vpn.device.statusOnProxy'), isActive: true }
+}
+
+const selectedDeviceId = ref<string>(queryDeviceFromRoute())
+const hydratedDeviceIds = reactive(new Set<string>())
+const deviceLoadErrorById = reactive<Record<string, string | null>>({})
+const deviceDnsPortDirty = reactive<Record<string, boolean>>({})
+const deviceDraftsById = reactive<Record<string, DeviceControlDraft>>({})
+const devicePushInFlight = reactive<Record<string, boolean>>({})
+const devicePushError = ref<string | null>(null)
+const deviceSavedNotice = ref<string | null>(null)
+const copyProxyEnvCopied = ref(false)
+let copyProxyEnvTimer: ReturnType<typeof setTimeout> | null = null
+let devicePollTimer: ReturnType<typeof setTimeout> | null = null
+let devicePollGeneration = 0
+let devicePollConsecutiveErrors = 0
+let probeGeneration = 0
+const deviceSaveSeqById = new Map<string, number>()
+const pendingDevicePatches = new Map<string, DeviceConfigPatch>()
+const pendingDeviceSaves = new Map<string, { gen: number; tenantId: string; seq: number }>()
+const deviceActiveSaveLoopById = new Map<string, { gen: number; promise: Promise<void> }>()
+
+const isDeviceMode = computed(() => Boolean(selectedDeviceId.value))
+const isSelectedDeviceHydrated = computed(() =>
+  Boolean(selectedDeviceId.value && hydratedDeviceIds.has(selectedDeviceId.value)),
+)
+const selectedDeviceLoadError = computed(() =>
+  selectedDeviceId.value ? deviceLoadErrorById[selectedDeviceId.value] ?? null : null,
+)
+const canEditSelectedDevice = computed(
+  () => !isDeviceMode.value || isSelectedDeviceHydrated.value,
+)
+
+const selectedDeviceSummary = computed<VpnManageableGatewaySummary | null>(() =>
+  selectedDeviceId.value
+    ? vpnStore.manageableGateways.find((g) => g.agent_id === selectedDeviceId.value) ?? null
+    : null,
+)
+
+const selectedDeviceGateway = computed<VpnGatewayStatusResponse | null>(() =>
+  selectedDeviceId.value ? vpnStore.gatewaysById[selectedDeviceId.value] ?? null : null,
+)
+
+const selectedDeviceDraft = computed<DeviceControlDraft | null>(() =>
+  selectedDeviceId.value ? deviceDraftsById[selectedDeviceId.value] ?? null : null,
+)
+
+const selectedDeviceDisplayName = computed(
+  () =>
+    selectedDeviceGateway.value?.agent_name ||
+    selectedDeviceSummary.value?.name ||
+    selectedDeviceId.value,
+)
+
+const selectedDeviceOnline = computed(
+  () => selectedDeviceGateway.value?.online ?? selectedDeviceSummary.value?.online ?? false,
+)
+
+const selectedDeviceIsRunning = computed(() => {
+  const draft = selectedDeviceDraft.value
+  if (draft) return draft.enabled && draft.gateway_mode !== 'off'
+  const gw = selectedDeviceGateway.value
+  if (gw) return gw.enabled && gw.gateway_mode !== 'off'
+  const summary = selectedDeviceSummary.value
+  return Boolean(summary?.enabled && summary.gateway_mode !== 'off')
+})
+
+const selectedDeviceSupportsRouterMix = computed(() =>
+  deviceSupportsRouterMix(selectedDeviceGateway.value, selectedDeviceSummary.value),
+)
+
+const selectedDeviceShowLanFailPolicy = computed(
+  () =>
+    selectedDeviceSupportsRouterMix.value ||
+    selectedDeviceDraft.value?.gateway_mode === 'router_mix' ||
+    selectedDeviceGateway.value?.gateway_mode === 'router_mix',
+)
+
+const selectedDeviceLoading = computed(() =>
+  Boolean(
+    selectedDeviceId.value &&
+      vpnStore.loadingGatewayId === selectedDeviceId.value &&
+      !isSelectedDeviceHydrated.value,
+  ),
+)
+
+const selectedDeviceProxyPortInfo = computed<{ port: number; isReported: boolean }>(() => {
+  const gw = selectedDeviceGateway.value as
+    | (VpnGatewayStatusResponse & { listen_port?: number | null; listen_addr?: string | null })
+    | null
+  const fromPort = parseValidListenPort(gw?.listen_port)
+  if (fromPort !== null) return { port: fromPort, isReported: true }
+  const fromAddr = parseValidListenPort(gw?.listen_addr)
+  if (fromAddr !== null) return { port: fromAddr, isReported: true }
+  return { port: DEFAULT_HEADLESS_PROXY_PORT, isReported: false }
+})
+
+const selectedDeviceProxyEnvCmd = computed(() => {
+  const p = selectedDeviceProxyPortInfo.value.port
+  return `export http_proxy=http://127.0.0.1:${p} https_proxy=http://127.0.0.1:${p} all_proxy=socks5h://127.0.0.1:${p}`
+})
+
+const selectedDeviceSaving = computed(() =>
+  Boolean(
+    selectedDeviceId.value &&
+      (vpnStore.savingGatewayId === selectedDeviceId.value ||
+        devicePushInFlight[selectedDeviceId.value]),
+  ),
+)
+
+const selectedDeviceError = computed(
+  () => devicePushError.value || selectedDeviceGateway.value?.apply_error || null,
+)
+
+const selectedDeviceStatusTag = computed(() => {
+  const draft = selectedDeviceDraft.value
+  if (draft) {
+    return formatDeviceStatusTag(draft.enabled, draft.gateway_mode).tag
+  }
+  const gw = selectedDeviceGateway.value
+  if (gw) {
+    return formatDeviceStatusTag(gw.enabled, gw.gateway_mode).tag
+  }
+  const summary = selectedDeviceSummary.value
+  return formatDeviceStatusTag(Boolean(summary?.enabled), summary?.gateway_mode).tag
+})
+
+const selectedDeviceConvergence = computed<{ color: string; label: string }>(() => {
+  const gw = selectedDeviceGateway.value
+  const summary = selectedDeviceSummary.value
+  const applyState = gw?.apply_state ?? summary?.apply_state ?? 'pending'
+  const desiredRev = gw?.desired_rev ?? summary?.desired_rev ?? 0
+  const appliedRev = gw?.applied_rev ?? summary?.applied_rev ?? 0
+
+  if (applyState === 'failed') {
+    return { color: 'error', label: t('mh.vpn.device.failedState') }
+  }
+  if (desiredRev === 0 && !selectedDeviceIsRunning.value) {
+    return { color: 'default', label: t('mh.vpn.device.idleState') }
+  }
+  if (applyState === 'applied' && appliedRev >= desiredRev) {
+    return { color: 'success', label: t('mh.vpn.device.appliedRev') }
+  }
+  return {
+    color: 'warning',
+    label: t('mh.vpn.device.syncingRev', { applied: appliedRev, desired: desiredRev }),
+  }
+})
+
+const selectedDeviceGatewayModeDesc = computed(() => {
+  const mode = selectedDeviceDraft.value?.gateway_mode
+  if (mode === 'tun') return t('mh.vpn.device.modeTunDesc')
+  if (mode === 'router_mix') return t('mh.vpn.device.modeRouterMixDesc')
+  return t('mh.vpn.device.modeProxyDesc')
+})
+
+const selectedDeviceThroughputText = computed(() => {
+  const gw = selectedDeviceGateway.value
+  const hasRx = typeof gw?.rx_bps === 'number' && Number.isFinite(gw.rx_bps)
+  const hasTx = typeof gw?.tx_bps === 'number' && Number.isFinite(gw.tx_bps)
+  if (!hasRx && !hasTx) return ''
+  return `↓ ${formatThroughputBps(hasRx ? Math.max(0, gw!.rx_bps!) : 0)} · ↑ ${formatThroughputBps(hasTx ? Math.max(0, gw!.tx_bps!) : 0)}`
+})
+
+const selectedDeviceCoreLabel = computed(() => {
+  const gw = selectedDeviceGateway.value
+  const engineRaw = (gw?.core_engine ?? '').trim()
+  const verRaw = (gw?.core_version ?? '').trim()
+  if (!engineRaw && !verRaw) return ''
+  const engine = engineRaw.toLowerCase().includes('mihomo') ? 'Mihomo' : engineRaw || 'Mihomo'
+  if (!verRaw) return engine
+  const cleanedVer = verRaw.replace(/[-+.\s]*itachi[-_]tls[-_]fallback$/i, '')
+  const verDisplay = /^v/i.test(cleanedVer) ? cleanedVer : `v${cleanedVer}`
+  return `${engine} ${verDisplay}`
+})
+
+const targetDeviceItems = computed(() => {
+  const items: Array<{
+    value: string
+    title: string
+    isAccountDefault: boolean
+    online: boolean
+    isActive: boolean
+    statusTag: string
+  }> = [
+    {
+      value: '',
+      title: t('mh.vpn.device.accountDefault'),
+      isAccountDefault: true,
+      online: true,
+      isActive: false,
+      statusTag: '',
+    },
+  ]
+  for (const gw of vpnStore.manageableGateways) {
+    const draft = deviceDraftsById[gw.agent_id]
+    const live = vpnStore.gatewaysById[gw.agent_id]
+    const online = live ? live.online : gw.online
+    const enabled = draft ? draft.enabled : live ? live.enabled : gw.enabled
+    const mode = draft ? draft.gateway_mode : live ? live.gateway_mode : gw.gateway_mode
+    const status = formatDeviceStatusTag(enabled, mode)
+    items.push({
+      value: gw.agent_id,
+      title: live?.agent_name || gw.name,
+      isAccountDefault: false,
+      online,
+      isActive: status.isActive,
+      statusTag: status.tag,
+    })
+  }
+  return items
+})
+
+const lanFailPolicyItems = computed(() => [
+  { value: 'availability_first', title: t('mh.vpn.gateway.failPolicy.availabilityFirst') },
+  { value: 'strict_vpn', title: t('mh.vpn.gateway.failPolicy.strictVpn') },
+])
+
 // 5 user modules + 6th Admin-only module
 const activeTab = ref<VpnMainTab>('home')
+const proxiesTabVisited = ref(false)
+watch(
+  activeTab,
+  (tab) => {
+    if (tab === 'proxies') {
+      proxiesTabVisited.value = true
+    }
+  },
+  { immediate: true, flush: 'sync' },
+)
 const adminSubTab = ref<VpnAdminSubTab>('nodes')
 const profileSavedNotice = ref<string | null>(null)
 const probingAll = ref(false)
@@ -1901,7 +3178,37 @@ const profileDraft = reactive<{
   ipv6_policy: string
 }>(defaultProfileFields())
 
-const normalizedPreset = computed(() => normalizeTemplatePreset(profileDraft.template_preset))
+const normalizedPreset = computed(() =>
+  normalizeTemplatePreset(
+    isDeviceMode.value
+      ? selectedDeviceDraft.value?.template_preset ?? selectedDeviceGateway.value?.template_preset
+      : profileDraft.template_preset,
+  ),
+)
+
+const activeGroupSelections = computed<Record<string, string>>(() =>
+  isDeviceMode.value
+    ? selectedDeviceDraft.value?.group_selections ?? {}
+    : profileDraft.group_selections,
+)
+
+const activeCustomRules = computed<string[]>(() =>
+  isDeviceMode.value
+    ? selectedDeviceDraft.value?.custom_rules ?? []
+    : profileDraft.custom_rules,
+)
+
+const activeRouteMode = computed<VpnRouteMode>(() =>
+  isDeviceMode.value
+    ? selectedDeviceDraft.value?.route_mode ?? 'rule'
+    : profileDraft.route_mode,
+)
+
+const activeAdblockEnabled = computed<boolean>(() =>
+  isDeviceMode.value
+    ? selectedDeviceDraft.value?.adblock_enabled ?? false
+    : profileDraft.adblock_enabled,
+)
 
 const activeTemplatePayload = computed<VpnTemplatePayload>(() => {
   if (normalizedPreset.value === NONE_TEMPLATE_PRESET) {
@@ -1989,14 +3296,14 @@ const activeTemplateRuleCount = computed(() => {
 })
 
 const routeModeTitle = computed(() => {
-  if (profileDraft.route_mode === 'global') return t('mh.vpn.home.modeGlobalDesc')
-  if (profileDraft.route_mode === 'direct') return t('mh.vpn.home.modeDirectDesc')
+  if (activeRouteMode.value === 'global') return t('mh.vpn.home.modeGlobalDesc')
+  if (activeRouteMode.value === 'direct') return t('mh.vpn.home.modeDirectDesc')
   return t('mh.vpn.home.modeRuleDesc')
 })
 
 const routeModeLabel = computed(() => {
-  if (profileDraft.route_mode === 'global') return t('mh.vpn.routeMode.global')
-  if (profileDraft.route_mode === 'direct') return t('mh.vpn.routeMode.direct')
+  if (activeRouteMode.value === 'global') return t('mh.vpn.routeMode.global')
+  if (activeRouteMode.value === 'direct') return t('mh.vpn.routeMode.direct')
   return t('mh.vpn.routeMode.rule')
 })
 
@@ -2004,7 +3311,7 @@ const resolvedHomeGroups = computed<ResolvedTemplateGroup[]>(() =>
   buildVisibleTemplateGroups(
     vpnStore.topology,
     activeTemplatePayload.value,
-    profileDraft.group_selections,
+    activeGroupSelections.value,
   ),
 )
 
@@ -2308,18 +3615,104 @@ const onlineManageableGateway = computed(
   () => vpnStore.manageableGateways.find((g) => g.online) ?? null,
 )
 
+const probeTargetGateway = computed<VpnManageableGatewaySummary | null>(() => {
+  if (selectedDeviceId.value) {
+    const summary = selectedDeviceSummary.value
+    const gw = selectedDeviceGateway.value
+    const online = gw ? gw.online : summary?.online ?? false
+    if (!online) return null
+    if (summary) {
+      return { ...summary, online }
+    }
+    if (gw) {
+      return {
+        agent_id: gw.agent_id,
+        name: gw.agent_name,
+        online: gw.online,
+        enabled: gw.enabled,
+        gateway_mode: gw.gateway_mode,
+        desired_rev: gw.desired_rev,
+        applied_rev: gw.applied_rev,
+        apply_state: gw.apply_state,
+        firewall_backend: gw.live_caps?.firewall_backend ?? null,
+        gateway_modes: gw.live_caps?.gateway_modes ?? [],
+      }
+    }
+    return null
+  }
+  return onlineManageableGateway.value
+})
+
 const canTestAllProxies = computed(
-  () => vpnStore.exits.length > 0 && onlineManageableGateway.value !== null,
+  () =>
+    vpnStore.exits.length > 0 &&
+    probeTargetGateway.value !== null &&
+    (!isDeviceMode.value || isSelectedDeviceHydrated.value),
 )
 
 const testAllDisabledReason = computed<string | null>(() => {
   if (!vpnStore.exits.length) return t('mh.vpn.groups.noExitsHint')
-  if (!onlineManageableGateway.value) return t('mh.vpn.actions.probeNoGatewayHint')
+  if (!probeTargetGateway.value) {
+    return isDeviceMode.value
+      ? t('mh.vpn.device.probeOfflineHint')
+      : t('mh.vpn.actions.probeNoGatewayHint')
+  }
   return null
 })
 
+const scopedActivePaths = computed<VpnDisplayedActivePath[]>(() => {
+  if (!selectedDeviceId.value) return vpnStore.activePaths
+  const gw = selectedDeviceGateway.value
+  if (!gw) return []
+  return (gw.active_paths ?? []).map((p, idx) => ({
+    key: `gw:${gw.agent_id}:${idx}:${p.group}:${p.target}`,
+    sourceLabel: gw.agent_name,
+    group: p.group,
+    target: p.target,
+    exit_node_id: p.exit_node_id ?? null,
+    entry_node_id: p.entry_node_id ?? null,
+    entry_name: p.entry_name ?? null,
+    hop_names: p.hop_names ? [...p.hop_names] : undefined,
+    chain_name: p.chain_name ?? null,
+    transport: p.transport,
+    rtt_ms: p.rtt_ms ?? null,
+    healthy: p.healthy,
+    traffic_class: p.traffic_class ?? null,
+    tx_bps: p.tx_bps ?? null,
+    rx_bps: p.rx_bps ?? null,
+    tx_bytes: p.bytes_tx ?? p.tx_bytes ?? null,
+    rx_bytes: p.bytes_rx ?? p.rx_bytes ?? null,
+    active_flows: p.active_flows ?? null,
+  }))
+})
+
+const selectedDeviceActivePaths = computed(() =>
+  scopedActivePaths.value.map((p) => {
+    const resolvedExit =
+      p.exit_node_id && vpnStore.exits.some((e) => e.node_id === p.exit_node_id)
+        ? resolveNodeName(p.exit_node_id)
+        : p.target || (p.exit_node_id ? resolveNodeName(p.exit_node_id) : '—')
+    const resolvedEntry = resolvePathEntryLabel(p)
+    return {
+      key: p.key,
+      group: p.group || '',
+      resolvedExit,
+      resolvedEntry,
+      transportLabel: formatProtocolLabel(p.transport),
+      rtt_ms: p.rtt_ms ?? null,
+      healthy: p.healthy,
+    }
+  }),
+)
+
+const scopedLiveConnections = computed(() => {
+  if (!selectedDeviceId.value) return vpnStore.liveConnections
+  const prefix = `gw:${selectedDeviceId.value}:`
+  return vpnStore.liveConnections.filter((c) => c.key.startsWith(prefix))
+})
+
 const connectionsTabBadgeCount = computed(
-  () => vpnStore.liveConnections.length || vpnStore.activePaths.length,
+  () => scopedLiveConnections.value.length || scopedActivePaths.value.length,
 )
 
 const coreEngineBadgeLabel = computed(() => {
@@ -2411,7 +3804,7 @@ const userVisibleChainTokens = computed(() => {
   }
   for (const builtin of BUILTIN_CLASH_CHAIN_TARGETS) add(builtin)
   for (const g of resolvedHomeGroups.value) add(g.name)
-  for (const key of Object.keys(profileDraft.group_selections)) add(key)
+  for (const key of Object.keys(activeGroupSelections.value)) add(key)
   for (const row of allParsedRuleRows.value) {
     if (row.target && row.target !== '—') add(row.target)
   }
@@ -2492,7 +3885,7 @@ function sanitizeLiveConnectionChain(conn: { chain: string; chains: string[] }):
 }
 
 const displayedLiveConnections = computed(() =>
-  vpnStore.liveConnections.map((c) => ({
+  scopedLiveConnections.value.map((c) => ({
     ...c,
     displayChain: sanitizeLiveConnectionChain(c),
   })),
@@ -2557,16 +3950,21 @@ function setLatencyAliases(
 
 const latenciesByOptionName = computed<Record<string, number | null>>(() => {
   const map: Record<string, number | null> = {}
-  for (const p of vpnStore.activePaths) {
-    if (p.rtt_ms != null && Number.isFinite(p.rtt_ms)) {
-      setLatencyAliases(map, p.target, p.rtt_ms)
-      if (p.group && !isPresetProxyName(p.group)) {
-        map[p.group] = p.rtt_ms
+  if (selectedDeviceId.value) {
+    const gw = selectedDeviceGateway.value
+    for (const p of gw?.active_paths ?? []) {
+      if (p.rtt_ms != null && Number.isFinite(p.rtt_ms)) {
+        setLatencyAliases(map, p.target, p.rtt_ms)
+        if (p.exit_node_id) {
+          setLatencyAliases(map, p.exit_node_id, p.rtt_ms)
+        }
+        if (p.group && !isPresetProxyName(p.group)) {
+          map[p.group] = p.rtt_ms
+        }
       }
     }
-  }
-  for (const probe of Object.values(vpnStore.gatewayProbesById)) {
-    for (const item of probe.results ?? []) {
+    const probe = vpnStore.gatewayProbesById[selectedDeviceId.value]
+    for (const item of probe?.results ?? []) {
       if (
         item.ok &&
         item.rtt_ms != null &&
@@ -2577,6 +3975,30 @@ const latenciesByOptionName = computed<Record<string, number | null>>(() => {
         setLatencyAliases(map, item.target_id, item.rtt_ms)
       } else if (!item.ok) {
         setLatencyAliases(map, item.target_id, null, { onlyIfAbsent: true })
+      }
+    }
+  } else {
+    for (const p of vpnStore.activePaths) {
+      if (p.rtt_ms != null && Number.isFinite(p.rtt_ms)) {
+        setLatencyAliases(map, p.target, p.rtt_ms)
+        if (p.group && !isPresetProxyName(p.group)) {
+          map[p.group] = p.rtt_ms
+        }
+      }
+    }
+    for (const probe of Object.values(vpnStore.gatewayProbesById)) {
+      for (const item of probe.results ?? []) {
+        if (
+          item.ok &&
+          item.rtt_ms != null &&
+          Number.isFinite(item.rtt_ms) &&
+          item.rtt_ms > 0 &&
+          item.rtt_ms <= IMPLAUSIBLE_DELAY_MS
+        ) {
+          setLatencyAliases(map, item.target_id, item.rtt_ms)
+        } else if (!item.ok) {
+          setLatencyAliases(map, item.target_id, null, { onlyIfAbsent: true })
+        }
       }
     }
   }
@@ -2719,7 +4141,7 @@ const sparklineGeometry = computed(() => {
 
 const allParsedRuleRows = computed<ParsedVpnRuleRow[]>(() => {
   const rows: ParsedVpnRuleRow[] = []
-  for (const line of profileDraft.custom_rules) {
+  for (const line of activeCustomRules.value) {
     const parsed = parseVpnRuleLine(line, 'custom')
     if (parsed) {
       rows.push(parsed)
@@ -2793,9 +4215,13 @@ const mergedLiveRuleProviders = computed<Record<string, VpnRuleProviderEntry>>((
       }
     }
   }
-  ingest(vpnStore.topology?.rule_providers)
-  for (const gw of Object.values(vpnStore.gatewaysById)) {
-    ingest(gw.rule_providers)
+  if (selectedDeviceId.value) {
+    ingest(selectedDeviceGateway.value?.rule_providers)
+  } else {
+    ingest(vpnStore.topology?.rule_providers)
+    for (const gw of Object.values(vpnStore.gatewaysById)) {
+      ingest(gw.rule_providers)
+    }
   }
   ingest(liveRuleProviders.value)
   return merged
@@ -2827,11 +4253,11 @@ const filteredRuleProviders = computed<VpnRuleProviderDisplay[]>(() => {
 const ruleTestResult = computed(() =>
   evaluateVpnRuleMatch(
     ruleTestInput.value,
-    profileDraft.custom_rules,
+    activeCustomRules.value,
     activeTemplatePayload.value.rules,
     {
-      routeMode: profileDraft.route_mode,
-      adblockEnabled: profileDraft.adblock_enabled,
+      routeMode: activeRouteMode.value,
+      adblockEnabled: activeAdblockEnabled.value,
       activeGroup: GROUP_NODE_SELECT,
     },
   ),
@@ -3221,14 +4647,559 @@ async function ensureActiveTemplateLoaded(
   }
 }
 
+function isCurrentProbeScope(gen: number, pinnedTenantId: string, pGen: number): boolean {
+  return isCurrentGeneration(gen, pinnedTenantId) && pGen === probeGeneration
+}
+
+function snapshotDeviceFromGateway(
+  gw: VpnGatewayStatusResponse,
+  editSeq = 0,
+): DeviceControlDraft {
+  return {
+    agent_id: gw.agent_id,
+    enabled: Boolean(gw.enabled),
+    gateway_mode: gw.gateway_mode || 'off',
+    route_mode: gw.route_mode || 'rule',
+    template_preset: normalizeTemplatePreset(gw.template_preset),
+    group_selections: { ...(gw.group_selections || {}) },
+    custom_rules: [...(gw.custom_rules || [])],
+    lan_fail_policy: gw.lan_fail_policy || 'availability_first',
+    cn_bypass: gw.cn_bypass !== false,
+    ipv6_redir: Boolean(gw.ipv6_redir),
+    adblock_enabled: Boolean(gw.adblock_enabled),
+    dns_port: Math.max(1, Math.min(65535, Number(gw.dns_port) || 5353)),
+    allow_lan_proxy: Boolean(gw.allow_lan_proxy),
+    entitlement_user_id: gw.entitlement_user_id || vpnStore.topology?.user_id || '',
+    desired_rev: typeof gw.desired_rev === 'number' ? gw.desired_rev : 0,
+    editSeq,
+  }
+}
+
+function hydrateDeviceDraft(gw: VpnGatewayStatusResponse, force = false) {
+  const prev = deviceDraftsById[gw.agent_id]
+  if (
+    !force &&
+    prev &&
+    (devicePushInFlight[gw.agent_id] || pendingDeviceSaves.has(gw.agent_id))
+  ) {
+    return
+  }
+  const next = snapshotDeviceFromGateway(gw, prev?.editSeq ?? 0)
+  if (prev && deviceDnsPortDirty[gw.agent_id]) {
+    next.dns_port = prev.dns_port
+  }
+  deviceDraftsById[gw.agent_id] = next
+}
+
+function clearDevicePollTimer() {
+  if (devicePollTimer !== null) {
+    clearTimeout(devicePollTimer)
+    devicePollTimer = null
+  }
+}
+
+function shouldPollDevice(gw: VpnGatewayStatusResponse | null | undefined): boolean {
+  if (!gw) return false
+  const isPending =
+    (gw.apply_state === 'pending' && gw.desired_rev > 0) ||
+    gw.applied_rev < gw.desired_rev
+  const isActive = gw.online && gw.enabled && gw.gateway_mode !== 'off'
+  return isPending || isActive
+}
+
+function scheduleSelectedDevicePollIfNeeded(
+  tid: string,
+  agentId: string,
+  gw: VpnGatewayStatusResponse | null | undefined,
+  gen = tenantGeneration,
+  delayMs = DEVICE_POLL_INTERVAL_MS,
+) {
+  clearDevicePollTimer()
+  if (
+    isUnmounted ||
+    !tid ||
+    !agentId ||
+    !isCurrentGeneration(gen, tid) ||
+    selectedDeviceId.value !== agentId ||
+    !shouldPollDevice(gw)
+  ) {
+    return
+  }
+  if (typeof document !== 'undefined' && document.hidden) {
+    return
+  }
+  const pollGen = ++devicePollGeneration
+  devicePollTimer = setTimeout(async () => {
+    devicePollTimer = null
+    if (
+      isUnmounted ||
+      pollGen !== devicePollGeneration ||
+      !isCurrentGeneration(gen, tid) ||
+      selectedDeviceId.value !== agentId
+    ) {
+      return
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+      return
+    }
+    try {
+      const latest = await vpnStore.fetchGateway(tid, agentId)
+      if (
+        isUnmounted ||
+        pollGen !== devicePollGeneration ||
+        !isCurrentGeneration(gen, tid) ||
+        selectedDeviceId.value !== agentId
+      ) {
+        return
+      }
+      devicePollConsecutiveErrors = 0
+      hydrateDeviceDraft(latest)
+      hydratedDeviceIds.add(agentId)
+      delete deviceLoadErrorById[agentId]
+      scheduleSelectedDevicePollIfNeeded(tid, agentId, latest, gen, DEVICE_POLL_INTERVAL_MS)
+    } catch {
+      if (
+        isUnmounted ||
+        pollGen !== devicePollGeneration ||
+        !isCurrentGeneration(gen, tid) ||
+        selectedDeviceId.value !== agentId
+      ) {
+        return
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        return
+      }
+      devicePollConsecutiveErrors += 1
+      const backoffMs = nextDevicePollDelayMs(devicePollConsecutiveErrors)
+      scheduleSelectedDevicePollIfNeeded(
+        tid,
+        agentId,
+        vpnStore.gatewaysById[agentId] ?? gw,
+        gen,
+        backoffMs,
+      )
+    }
+  }, delayMs)
+}
+
+function onDocumentVisibilityChange() {
+  if (isUnmounted || typeof document === 'undefined') return
+  if (document.hidden) {
+    clearDevicePollTimer()
+    return
+  }
+  const tid = tenantId.value
+  const aid = selectedDeviceId.value
+  if (tid && aid) {
+    devicePollConsecutiveErrors = 0
+    scheduleSelectedDevicePollIfNeeded(tid, aid, vpnStore.gatewaysById[aid], tenantGeneration)
+  }
+}
+
+async function loadSelectedDevice(
+  tid: string,
+  agentId: string,
+  gen = tenantGeneration,
+): Promise<void> {
+  if (!tid || !agentId || !isCurrentGeneration(gen, tid)) return
+  delete deviceLoadErrorById[agentId]
+  try {
+    const gw = await vpnStore.fetchGateway(tid, agentId)
+    if (!isCurrentGeneration(gen, tid)) return
+    hydrateDeviceDraft(gw)
+    hydratedDeviceIds.add(agentId)
+    delete deviceLoadErrorById[agentId]
+    if (selectedDeviceId.value !== agentId) return
+    devicePollConsecutiveErrors = 0
+    const effectivePreset = deviceDraftsById[agentId]?.template_preset ?? gw.template_preset
+    await ensureActiveTemplateLoaded(tid, effectivePreset, false, gen)
+    if (!isCurrentGeneration(gen, tid) || selectedDeviceId.value !== agentId) return
+    scheduleSelectedDevicePollIfNeeded(tid, agentId, gw, gen)
+  } catch (err) {
+    if (!isCurrentGeneration(gen, tid)) return
+    hydratedDeviceIds.delete(agentId)
+    deviceLoadErrorById[agentId] = err instanceof Error ? err.message : String(err)
+  }
+}
+
+function retryLoadSelectedDevice() {
+  const tid = tenantId.value
+  const aid = selectedDeviceId.value
+  if (!tid || !aid) return
+  void loadSelectedDevice(tid, aid, tenantGeneration)
+}
+
+function syncDeviceQueryParam(agentId: string) {
+  const current = queryDeviceFromRoute()
+  if (current === agentId) return
+  const nextQuery: Record<string, string | string[] | null | undefined> = {
+    ...(route.query as Record<string, string | string[] | null | undefined>),
+  }
+  if (agentId) {
+    nextQuery.device = agentId
+  } else {
+    delete nextQuery.device
+  }
+  void router.replace({ path: route.path, query: nextQuery }).catch(() => {})
+}
+
+function onSelectTargetDevice(nextAgentId: string) {
+  const cleaned = nextAgentId.trim()
+  if (selectedDeviceId.value === cleaned) return
+  selectedDeviceId.value = cleaned
+  syncDeviceQueryParam(cleaned)
+}
+
+function buildGatewayPutPayload(
+  draft: DeviceControlDraft,
+  expectedDesiredRev: number | null,
+): PutVpnGatewayConfigRequest {
+  return {
+    expected_desired_rev: expectedDesiredRev,
+    enabled: draft.enabled,
+    gateway_mode: draft.gateway_mode,
+    route_mode: draft.route_mode,
+    template_preset: normalizeTemplatePreset(draft.template_preset),
+    group_selections: { ...draft.group_selections },
+    custom_rules: [...draft.custom_rules],
+    lan_fail_policy: draft.lan_fail_policy,
+    cn_bypass: draft.cn_bypass,
+    ipv6_redir: draft.ipv6_redir,
+    adblock_enabled: draft.adblock_enabled,
+    dns_port: Math.max(1, Math.min(65535, Math.round(Number(draft.dns_port) || 5353))),
+    allow_lan_proxy: draft.allow_lan_proxy,
+    entitlement_user_id: draft.entitlement_user_id || null,
+  }
+}
+
+async function saveDeviceConfig(agentId: string, patch: DeviceConfigPatch = {}): Promise<void> {
+  const pinnedTenantId = tenantId.value
+  const gen = tenantGeneration
+  if (!pinnedTenantId || !agentId || !isCurrentGeneration(gen, pinnedTenantId)) return
+  if (!hydratedDeviceIds.has(agentId)) return
+
+  const prevPatch = pendingDevicePatches.get(agentId) ?? {}
+  pendingDevicePatches.set(agentId, mergeDevicePatch(prevPatch, patch))
+  const nextSeq = (deviceSaveSeqById.get(agentId) ?? 0) + 1
+  deviceSaveSeqById.set(agentId, nextSeq)
+  pendingDeviceSaves.set(agentId, { gen, tenantId: pinnedTenantId, seq: nextSeq })
+
+  const activeLoop = deviceActiveSaveLoopById.get(agentId)
+  if (activeLoop && activeLoop.gen === gen) {
+    return activeLoop.promise
+  }
+
+  const runLoop = async () => {
+    let passes = 0
+    while (passes < 20) {
+      const pending = pendingDeviceSaves.get(agentId)
+      if (
+        !pending ||
+        pending.gen !== gen ||
+        pending.tenantId !== pinnedTenantId ||
+        !isCurrentGeneration(gen, pinnedTenantId) ||
+        !hydratedDeviceIds.has(agentId)
+      ) {
+        break
+      }
+      passes += 1
+      pendingDeviceSaves.delete(agentId)
+      const attemptPatch = pendingDevicePatches.get(agentId) ?? {}
+      pendingDevicePatches.delete(agentId)
+      const attemptSaveSeq = deviceSaveSeqById.get(agentId) ?? 0
+      const draft = deviceDraftsById[agentId]
+      if (!draft) break
+      const attemptEditSeq = draft.editSeq
+      const currentGw = vpnStore.gatewaysById[agentId]
+      let expectedRev: number | null =
+        currentGw?.desired_rev ?? (draft.desired_rev > 0 ? draft.desired_rev : null)
+      const baseSnapshot: DeviceControlDraft = currentGw
+        ? snapshotDeviceFromGateway(currentGw, attemptEditSeq)
+        : {
+            ...draft,
+            group_selections: { ...draft.group_selections },
+            custom_rules: [...draft.custom_rules],
+          }
+      let intendedSnapshot: DeviceControlDraft = applyDevicePatch(baseSnapshot, attemptPatch)
+
+      devicePushInFlight[agentId] = true
+      if (selectedDeviceId.value === agentId) {
+        devicePushError.value = null
+        deviceSavedNotice.value = null
+      }
+
+      let terminalFailure = false
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (!isCurrentGeneration(gen, pinnedTenantId)) return
+          if ((deviceSaveSeqById.get(agentId) ?? 0) !== attemptSaveSeq) {
+            const newerPatch = pendingDevicePatches.get(agentId) ?? {}
+            pendingDevicePatches.set(agentId, mergeDevicePatch(attemptPatch, newerPatch))
+            pendingDeviceSaves.set(agentId, {
+              gen,
+              tenantId: pinnedTenantId,
+              seq: deviceSaveSeqById.get(agentId) ?? attemptSaveSeq,
+            })
+            break
+          }
+          try {
+            const payload = buildGatewayPutPayload(intendedSnapshot, expectedRev)
+            const saved = await vpnStore.saveGatewayConfig(pinnedTenantId, agentId, payload)
+            if (!isCurrentGeneration(gen, pinnedTenantId)) return
+            const latestDraft = deviceDraftsById[agentId]
+            if (
+              latestDraft &&
+              latestDraft.editSeq === attemptEditSeq &&
+              (deviceSaveSeqById.get(agentId) ?? 0) === attemptSaveSeq
+            ) {
+              hydrateDeviceDraft(saved, true)
+              if (selectedDeviceId.value === agentId) {
+                devicePollConsecutiveErrors = 0
+                deviceSavedNotice.value = t('mh.vpn.device.pushedNotice', { rev: saved.desired_rev })
+                scheduleSelectedDevicePollIfNeeded(pinnedTenantId, agentId, saved, gen)
+              }
+            } else {
+              const newerPatch = pendingDevicePatches.get(agentId)
+              if (newerPatch) {
+                const rebased = applyDevicePatch(
+                  snapshotDeviceFromGateway(saved, latestDraft?.editSeq ?? attemptEditSeq),
+                  newerPatch,
+                )
+                if (latestDraft && deviceDnsPortDirty[agentId]) {
+                  rebased.dns_port = latestDraft.dns_port
+                }
+                deviceDraftsById[agentId] = rebased
+              } else if (latestDraft) {
+                latestDraft.desired_rev = saved.desired_rev
+              }
+              if ((deviceSaveSeqById.get(agentId) ?? 0) !== attemptSaveSeq) {
+                pendingDeviceSaves.set(agentId, {
+                  gen,
+                  tenantId: pinnedTenantId,
+                  seq: deviceSaveSeqById.get(agentId) ?? attemptSaveSeq,
+                })
+              }
+            }
+            break
+          } catch (err) {
+            if (!isCurrentGeneration(gen, pinnedTenantId)) return
+            const status = (err as { status?: number } | null)?.status
+            if (status === 409 && attempt === 0) {
+              try {
+                const fresh = await vpnStore.fetchGateway(pinnedTenantId, agentId)
+                if (!isCurrentGeneration(gen, pinnedTenantId)) return
+                expectedRev = fresh.desired_rev
+                const latestDraft = deviceDraftsById[agentId]
+                const freshBase = snapshotDeviceFromGateway(
+                  fresh,
+                  latestDraft?.editSeq ?? attemptEditSeq,
+                )
+                if ((deviceSaveSeqById.get(agentId) ?? 0) !== attemptSaveSeq) {
+                  const newerPatch = pendingDevicePatches.get(agentId) ?? {}
+                  const combinedPatch = mergeDevicePatch(attemptPatch, newerPatch)
+                  pendingDevicePatches.set(agentId, combinedPatch)
+                  pendingDeviceSaves.set(agentId, {
+                    gen,
+                    tenantId: pinnedTenantId,
+                    seq: deviceSaveSeqById.get(agentId) ?? attemptSaveSeq,
+                  })
+                  const rebased = applyDevicePatch(freshBase, combinedPatch)
+                  if (latestDraft && deviceDnsPortDirty[agentId]) {
+                    rebased.dns_port = latestDraft.dns_port
+                  }
+                  deviceDraftsById[agentId] = rebased
+                  break
+                }
+                intendedSnapshot = applyDevicePatch(freshBase, attemptPatch)
+                const mergedDraft: DeviceControlDraft = {
+                  ...intendedSnapshot,
+                  group_selections: { ...intendedSnapshot.group_selections },
+                  custom_rules: [...intendedSnapshot.custom_rules],
+                }
+                if (latestDraft && deviceDnsPortDirty[agentId]) {
+                  mergedDraft.dns_port = latestDraft.dns_port
+                }
+                deviceDraftsById[agentId] = mergedDraft
+                continue
+              } catch (fetchErr) {
+                err = fetchErr
+              }
+            }
+
+            terminalFailure = true
+            pendingDeviceSaves.delete(agentId)
+            pendingDevicePatches.delete(agentId)
+            delete deviceDnsPortDirty[agentId]
+            const authoritativeGw = vpnStore.gatewaysById[agentId]
+            if (authoritativeGw) {
+              hydrateDeviceDraft(authoritativeGw, true)
+            }
+            if (selectedDeviceId.value === agentId) {
+              const finalStatus = (err as { status?: number } | null)?.status
+              devicePushError.value =
+                finalStatus === 409
+                  ? t('mh.vpn.device.conflictError')
+                  : err instanceof Error
+                    ? err.message
+                    : String(err)
+            }
+            break
+          }
+        }
+      } finally {
+        if (isCurrentGeneration(gen, pinnedTenantId)) {
+          devicePushInFlight[agentId] = false
+        }
+      }
+      if (terminalFailure) {
+        break
+      }
+    }
+  }
+
+  const promise = runLoop().finally(() => {
+    const cur = deviceActiveSaveLoopById.get(agentId)
+    if (cur?.promise === promise) {
+      deviceActiveSaveLoopById.delete(agentId)
+    }
+  })
+  deviceActiveSaveLoopById.set(agentId, { gen, promise })
+  return promise
+}
+
+function mutateSelectedDeviceAndPush(patch: DeviceConfigPatch) {
+  const aid = selectedDeviceId.value
+  if (!aid || !hydratedDeviceIds.has(aid)) return
+  const draft = deviceDraftsById[aid]
+  if (!draft) return
+  const next = applyDevicePatch(draft, patch)
+  next.editSeq = draft.editSeq + 1
+  deviceDraftsById[aid] = next
+  void saveDeviceConfig(aid, patch).catch(() => {})
+}
+
+function onToggleSelectedDevicePower() {
+  const aid = selectedDeviceId.value
+  if (!aid || !hydratedDeviceIds.has(aid)) return
+  const draft = deviceDraftsById[aid]
+  if (!draft) return
+  const currentlyRunning = draft.enabled && draft.gateway_mode !== 'off'
+  if (currentlyRunning) {
+    const patch: DeviceConfigPatch = { enabled: false }
+    if (draft.gateway_mode === 'router_mix' && !selectedDeviceSupportsRouterMix.value) {
+      patch.gateway_mode = 'off'
+    }
+    mutateSelectedDeviceAndPush(patch)
+  } else {
+    const patch: DeviceConfigPatch = { enabled: true }
+    if (
+      draft.gateway_mode === 'off' ||
+      (draft.gateway_mode === 'router_mix' && !selectedDeviceSupportsRouterMix.value)
+    ) {
+      patch.gateway_mode = 'proxy'
+    }
+    mutateSelectedDeviceAndPush(patch)
+  }
+}
+
+function onSelectedDeviceGatewayModeChange(mode: VpnGatewayMode) {
+  const aid = selectedDeviceId.value
+  if (!aid || !hydratedDeviceIds.has(aid)) return
+  if (!selectedDeviceOnline.value) return
+  if (mode === 'router_mix' && !selectedDeviceSupportsRouterMix.value) return
+  const draft = deviceDraftsById[aid]
+  if (!draft || draft.gateway_mode === mode) return
+  mutateSelectedDeviceAndPush({ gateway_mode: mode })
+}
+
+function onSelectedDeviceSettingChange(
+  patch: Partial<
+    Pick<
+      DeviceControlDraft,
+      'cn_bypass' | 'adblock_enabled' | 'ipv6_redir' | 'allow_lan_proxy' | 'lan_fail_policy'
+    >
+  >,
+) {
+  mutateSelectedDeviceAndPush(patch)
+}
+
+function onSelectedDeviceDnsPortInput(raw: string | number) {
+  const aid = selectedDeviceId.value
+  if (!aid || !hydratedDeviceIds.has(aid)) return
+  const draft = deviceDraftsById[aid]
+  if (!draft) return
+  deviceDnsPortDirty[aid] = true
+  const parsed = Number(raw)
+  if (raw !== '' && Number.isFinite(parsed)) {
+    draft.dns_port = parsed
+  }
+}
+
+function onSelectedDeviceDnsPortCommit() {
+  const aid = selectedDeviceId.value
+  if (!aid || !hydratedDeviceIds.has(aid)) return
+  const draft = deviceDraftsById[aid]
+  if (!draft) return
+  const clamped = Math.max(1, Math.min(65535, Math.round(Number(draft.dns_port) || 5353)))
+  const wasDirty = Boolean(deviceDnsPortDirty[aid])
+  delete deviceDnsPortDirty[aid]
+  if (!wasDirty && clamped === vpnStore.gatewaysById[aid]?.dns_port) {
+    draft.dns_port = clamped
+    return
+  }
+  mutateSelectedDeviceAndPush({ dns_port: clamped })
+}
+
+function pushSelectedDeviceSettingsNow() {
+  const aid = selectedDeviceId.value
+  if (!aid || !hydratedDeviceIds.has(aid)) return
+  const draft = deviceDraftsById[aid]
+  if (!draft) return
+  const clamped = Math.max(1, Math.min(65535, Math.round(Number(draft.dns_port) || 5353)))
+  delete deviceDnsPortDirty[aid]
+  mutateSelectedDeviceAndPush({ dns_port: clamped })
+}
+
+async function copyDeviceProxyEnv() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(selectedDeviceProxyEnvCmd.value)
+    }
+  } catch {
+    // Ignore clipboard API denial in restricted contexts
+  }
+  copyProxyEnvCopied.value = true
+  if (copyProxyEnvTimer !== null) {
+    clearTimeout(copyProxyEnvTimer)
+  }
+  copyProxyEnvTimer = setTimeout(() => {
+    copyProxyEnvTimer = null
+    copyProxyEnvCopied.value = false
+  }, 2000)
+}
+
 async function loadAll(tid: string, gen = tenantGeneration) {
   if (!tid || !isCurrentGeneration(gen, tid)) return
   const topo = await vpnStore.fetchTopology(tid)
   if (!topo || !isCurrentGeneration(gen, tid)) return
   hydrateProfile(topo.profile ?? null)
+
+  // Validate deep-linked or retained selectedDeviceId against this tenant's manageable devices.
+  const activeDev = selectedDeviceId.value
+  let validDeviceId = ''
+  if (activeDev) {
+    if (topo.manageable_gateways.some((g) => g.agent_id === activeDev)) {
+      validDeviceId = activeDev
+    } else {
+      selectedDeviceId.value = ''
+      syncDeviceQueryParam('')
+    }
+  }
+
   await Promise.all([
     vpnStore.fetchTemplates(tid).catch(() => {}),
     ensureActiveTemplateLoaded(tid, profileDraft.template_preset, false, gen),
+    validDeviceId ? loadSelectedDevice(tid, validDeviceId, gen) : Promise.resolve(),
   ])
   if (!isCurrentGeneration(gen, tid)) return
   if (vpnStore.isAdmin) {
@@ -3380,6 +5351,7 @@ async function probeSingleMemberWithRetry(
   agentId: string,
   member: string,
   gen: number,
+  pGen: number,
   token: number,
   onRetry?: () => void,
 ): Promise<void> {
@@ -3395,7 +5367,7 @@ async function probeSingleMemberWithRetry(
   }
 
   let answer = await attempt()
-  if (!isCurrentGeneration(gen, pinnedTenantId) || !isCurrentMemberEpoch(member, token)) return
+  if (!isCurrentProbeScope(gen, pinnedTenantId, pGen) || !isCurrentMemberEpoch(member, token)) return
 
   let items = Array.isArray(answer?.results) ? answer.results : []
   let matched = items.find((item) => probeItemMatchesMember(item, member)) ?? null
@@ -3404,7 +5376,7 @@ async function probeSingleMemberWithRetry(
   if (isTransientProbeTimeout(matched, answer)) {
     onRetry?.()
     answer = await attempt()
-    if (!isCurrentGeneration(gen, pinnedTenantId) || !isCurrentMemberEpoch(member, token)) return
+    if (!isCurrentProbeScope(gen, pinnedTenantId, pGen) || !isCurrentMemberEpoch(member, token)) return
     items = Array.isArray(answer?.results) ? answer.results : []
     matched = items.find((item) => probeItemMatchesMember(item, member)) ?? null
   }
@@ -3452,8 +5424,9 @@ function collectProbeTargets(groupName?: string): string[] {
 async function testAllProxies(groupName?: string) {
   const pinnedTenantId = tenantId.value
   const gen = tenantGeneration
-  const onlineGw = onlineManageableGateway.value
-  if (!pinnedTenantId || !onlineGw || !vpnStore.exits.length || !isCurrentGeneration(gen, pinnedTenantId)) {
+  const pGen = probeGeneration
+  const targetGw = probeTargetGateway.value
+  if (!pinnedTenantId || !targetGw || !vpnStore.exits.length || !isCurrentProbeScope(gen, pinnedTenantId, pGen)) {
     return
   }
 
@@ -3475,7 +5448,7 @@ async function testAllProxies(groupName?: string) {
   let detached = 0
 
   const worker = async (): Promise<void> => {
-    if (!isCurrentGeneration(gen, pinnedTenantId)) return
+    if (!isCurrentProbeScope(gen, pinnedTenantId, pGen)) return
     const member = targets[index++]
     if (!member) return
     const token = targetTokens.get(member)!
@@ -3484,19 +5457,20 @@ async function testAllProxies(groupName?: string) {
     try {
       await probeSingleMemberWithRetry(
         pinnedTenantId,
-        onlineGw.agent_id,
+        targetGw.agent_id,
         member,
         gen,
+        pGen,
         token,
         () => {
-          if (!isCurrentGeneration(gen, pinnedTenantId)) return
+          if (!isCurrentProbeScope(gen, pinnedTenantId, pGen)) return
           if (detached >= actualConcurrency) return
           detached += 1
           next = worker()
         },
       )
     } catch {
-      if (isCurrentGeneration(gen, pinnedTenantId) && isCurrentMemberEpoch(member, token)) {
+      if (isCurrentProbeScope(gen, pinnedTenantId, pGen) && isCurrentMemberEpoch(member, token)) {
         updateLiveLatency(member, null)
         markNodesTesting([member], false)
       }
@@ -3514,7 +5488,7 @@ async function testAllProxies(groupName?: string) {
   try {
     await Promise.all(workers)
   } finally {
-    if (isCurrentGeneration(gen, pinnedTenantId)) {
+    if (isCurrentProbeScope(gen, pinnedTenantId, pGen)) {
       activeBatchCount.value = Math.max(0, activeBatchCount.value - 1)
       if (activeBatchCount.value === 0) {
         probingAll.value = false
@@ -3526,14 +5500,15 @@ async function testAllProxies(groupName?: string) {
 async function testSingleProxy(_groupName: string, memberName: string) {
   const pinnedTenantId = tenantId.value
   const gen = tenantGeneration
-  const onlineGw = onlineManageableGateway.value
+  const pGen = probeGeneration
+  const targetGw = probeTargetGateway.value
   const member = (memberName ?? '').trim()
   if (
     !member ||
     isPresetProxyName(member) ||
     !pinnedTenantId ||
-    !onlineGw ||
-    !isCurrentGeneration(gen, pinnedTenantId) ||
+    !targetGw ||
+    !isCurrentProbeScope(gen, pinnedTenantId, pGen) ||
     isMemberCurrentlyTesting(member)
   ) {
     return
@@ -3542,9 +5517,9 @@ async function testSingleProxy(_groupName: string, memberName: string) {
   const token = bumpMemberProbeEpoch(member)
   markNodesTesting([member], true)
   try {
-    await probeSingleMemberWithRetry(pinnedTenantId, onlineGw.agent_id, member, gen, token)
+    await probeSingleMemberWithRetry(pinnedTenantId, targetGw.agent_id, member, gen, pGen, token)
   } catch {
-    if (isCurrentGeneration(gen, pinnedTenantId) && isCurrentMemberEpoch(member, token)) {
+    if (isCurrentProbeScope(gen, pinnedTenantId, pGen) && isCurrentMemberEpoch(member, token)) {
       updateLiveLatency(member, null)
       markNodesTesting([member], false)
     }
@@ -3574,6 +5549,14 @@ async function syncAllTemplates() {
 }
 
 function onRouteModeChange(mode: VpnRouteMode) {
+  if (isDeviceMode.value) {
+    const aid = selectedDeviceId.value
+    if (!aid || !hydratedDeviceIds.has(aid)) return
+    const draft = deviceDraftsById[aid]
+    if (!draft || draft.route_mode === mode) return
+    mutateSelectedDeviceAndPush({ route_mode: mode })
+    return
+  }
   if (profileDraft.route_mode === mode) return
   profileDraft.route_mode = mode
   markDraftEdited()
@@ -3585,6 +5568,22 @@ async function onTemplatePresetChange(nextId: string) {
   const gen = tenantGeneration
   if (!pinnedTenantId || !isCurrentGeneration(gen, pinnedTenantId)) return
   const norm = normalizeTemplatePreset(nextId)
+  if (isDeviceMode.value) {
+    const aid = selectedDeviceId.value
+    if (!aid || !hydratedDeviceIds.has(aid)) return
+    const draft = deviceDraftsById[aid]
+    if (!draft) return
+    draft.template_preset = norm
+    draft.editSeq += 1
+    if (norm !== NONE_TEMPLATE_PRESET) {
+      await ensureActiveTemplateLoaded(pinnedTenantId, norm, false, gen)
+      if (!isCurrentGeneration(gen, pinnedTenantId) || selectedDeviceId.value !== aid || !hydratedDeviceIds.has(aid)) {
+        return
+      }
+    }
+    await saveDeviceConfig(aid, { template_preset: norm }).catch(() => {})
+    return
+  }
   profileDraft.template_preset = norm
   markDraftEdited()
   if (norm !== NONE_TEMPLATE_PRESET) {
@@ -3595,6 +5594,25 @@ async function onTemplatePresetChange(nextId: string) {
 }
 
 function onGroupSelectionsChange(nextSelections: Record<string, string>) {
+  if (isDeviceMode.value) {
+    const aid = selectedDeviceId.value
+    if (!aid || !hydratedDeviceIds.has(aid)) return
+    const draft = deviceDraftsById[aid]
+    if (!draft) return
+    const groupPatch: Record<string, string | undefined> = {}
+    const allKeys = new Set([
+      ...Object.keys(draft.group_selections),
+      ...Object.keys(nextSelections),
+    ])
+    for (const key of allKeys) {
+      if (draft.group_selections[key] !== nextSelections[key]) {
+        groupPatch[key] = nextSelections[key]
+      }
+    }
+    if (Object.keys(groupPatch).length === 0) return
+    mutateSelectedDeviceAndPush({ group_selections: groupPatch })
+    return
+  }
   profileDraft.group_selections = nextSelections
   markDraftEdited()
   void saveProfile().catch(() => {})
@@ -3639,13 +5657,26 @@ function buildSubmittedCustomRuleLine(): string {
 }
 
 function addCustomRule() {
+  if (isDeviceMode.value && (!selectedDeviceId.value || !hydratedDeviceIds.has(selectedDeviceId.value))) {
+    return
+  }
   const candidate = buildSubmittedCustomRuleLine()
-  const validation = validateVpnCustomRuleLine(candidate, profileDraft.custom_rules.length)
+  const existingRules = activeCustomRules.value
+  const validation = validateVpnCustomRuleLine(candidate, existingRules.length)
   if (!validation.ok) {
     customRuleError.value = formatCustomRuleError(validation.code, validation.detail)
     return
   }
   customRuleError.value = null
+  if (isDeviceMode.value) {
+    if (!existingRules.includes(validation.normalized)) {
+      mutateSelectedDeviceAndPush({
+        custom_rules_ops: [{ op: 'add', rule: validation.normalized }],
+      })
+    }
+    newCustomRule.value = ''
+    return
+  }
   if (!profileDraft.custom_rules.includes(validation.normalized)) {
     profileDraft.custom_rules = [validation.normalized, ...profileDraft.custom_rules]
     markDraftEdited()
@@ -3655,6 +5686,13 @@ function addCustomRule() {
 }
 
 function removeCustomRule(raw: string) {
+  if (isDeviceMode.value) {
+    if (!selectedDeviceId.value || !hydratedDeviceIds.has(selectedDeviceId.value)) return
+    mutateSelectedDeviceAndPush({
+      custom_rules_ops: [{ op: 'remove', rule: raw }],
+    })
+    return
+  }
   profileDraft.custom_rules = profileDraft.custom_rules.filter((r) => r !== raw)
   markDraftEdited()
   void saveProfile().catch(() => {})
@@ -3705,15 +5743,17 @@ async function updateRuleProvider(name: string) {
   const gen = tenantGeneration
   if (!pinnedTenantId || !name || !isCurrentGeneration(gen, pinnedTenantId)) return
   if (updatingProviders[name]) return
-  const onlineGw = onlineManageableGateway.value
-  if (!onlineGw) {
-    providerUpdateNotice.value = t('mh.vpn.rules.providersNoRuntimeHint')
+  const targetGw = probeTargetGateway.value
+  if (!targetGw) {
+    providerUpdateNotice.value = isDeviceMode.value
+      ? t('mh.vpn.device.probeOfflineHint')
+      : t('mh.vpn.rules.providersNoRuntimeHint')
     return
   }
   updatingProviders[name] = true
   providerUpdateNotice.value = null
   try {
-    const res = await vpnApi.updateGatewayRuleProvider(pinnedTenantId, onlineGw.agent_id, name)
+    const res = await vpnApi.updateGatewayRuleProvider(pinnedTenantId, targetGw.agent_id, name)
     if (!isCurrentGeneration(gen, pinnedTenantId)) return
     applyProviderUpdatePayload(name, res)
     providerUpdateNotice.value = t('mh.vpn.rules.providersUpdatedOne', { name })
@@ -3745,9 +5785,11 @@ async function updateAllRuleProviders() {
   if (!pinnedTenantId || !ruleProviders.value.length || !isCurrentGeneration(gen, pinnedTenantId)) {
     return
   }
-  const onlineGw = onlineManageableGateway.value
-  if (!onlineGw) {
-    providerUpdateNotice.value = t('mh.vpn.rules.providersNoRuntimeHint')
+  const targetGw = probeTargetGateway.value
+  if (!targetGw) {
+    providerUpdateNotice.value = isDeviceMode.value
+      ? t('mh.vpn.device.probeOfflineHint')
+      : t('mh.vpn.rules.providersNoRuntimeHint')
     return
   }
   updatingAllProviders.value = true
@@ -3762,7 +5804,7 @@ async function updateAllRuleProviders() {
       if (!isCurrentGeneration(gen, pinnedTenantId)) return
       updatingProviders[name] = true
       try {
-        const res = await vpnApi.updateGatewayRuleProvider(pinnedTenantId, onlineGw.agent_id, name)
+        const res = await vpnApi.updateGatewayRuleProvider(pinnedTenantId, targetGw.agent_id, name)
         if (!isCurrentGeneration(gen, pinnedTenantId)) return
         applyProviderUpdatePayload(name, res)
         updatedCount += 1
@@ -3974,13 +6016,78 @@ async function saveProfile(): Promise<void> {
   return promise
 }
 
+watch(selectedDeviceId, (aid) => {
+  probeGeneration += 1
+  devicePollGeneration += 1
+  devicePollConsecutiveErrors = 0
+  clearDevicePollTimer()
+  for (const key of Object.keys(deviceDnsPortDirty)) {
+    delete deviceDnsPortDirty[key]
+  }
+  probingAll.value = false
+  activeBatchCount.value = 0
+  testingNodeMap.value = {}
+  liveNodeLatencies.value = {}
+  memberProbeEpochs.clear()
+  devicePushError.value = null
+  deviceSavedNotice.value = null
+  customRuleError.value = null
+  copyProxyEnvCopied.value = false
+  if (!aid) return
+  const tid = tenantId.value
+  if (!tid) return
+  // Wait for topology validation if topology for this tenant hasn't arrived yet; loadAll() will hydrate it.
+  if (vpnStore.activeTenantId !== tid || !vpnStore.topology) return
+  void loadSelectedDevice(tid, aid, tenantGeneration)
+})
+
+watch(
+  () => route.query?.device,
+  () => {
+    const fromQuery = queryDeviceFromRoute()
+    if (fromQuery === selectedDeviceId.value) return
+    if (
+      !fromQuery ||
+      !vpnStore.topology ||
+      vpnStore.manageableGateways.some((g) => g.agent_id === fromQuery)
+    ) {
+      selectedDeviceId.value = fromQuery
+    }
+  },
+)
+
 watch(
   tenantId,
   (tid) => {
     tenantGeneration += 1
+    probeGeneration += 1
+    devicePollGeneration += 1
+    devicePollConsecutiveErrors = 0
+    clearDevicePollTimer()
     draftEditSeq = 0
     saveSeq = 0
     pendingSaveTarget = null
+    deviceSaveSeqById.clear()
+    pendingDevicePatches.clear()
+    pendingDeviceSaves.clear()
+    deviceActiveSaveLoopById.clear()
+    hydratedDeviceIds.clear()
+    for (const key of Object.keys(deviceLoadErrorById)) {
+      delete deviceLoadErrorById[key]
+    }
+    for (const key of Object.keys(deviceDnsPortDirty)) {
+      delete deviceDnsPortDirty[key]
+    }
+    for (const key of Object.keys(deviceDraftsById)) {
+      delete deviceDraftsById[key]
+    }
+    for (const key of Object.keys(devicePushInFlight)) {
+      delete devicePushInFlight[key]
+    }
+    devicePushError.value = null
+    deviceSavedNotice.value = null
+    copyProxyEnvCopied.value = false
+    selectedDeviceId.value = queryDeviceFromRoute()
     probingAll.value = false
     activeBatchCount.value = 0
     testingNodeMap.value = {}
@@ -4002,6 +6109,7 @@ watch(
       delete updatingProviders[key]
     }
     quickSelectedGroupName.value = GROUP_NODE_SELECT
+    proxiesTabVisited.value = activeTab.value === 'proxies'
     throughputSamples.value = []
     lastThroughputSource = 'none'
     resetSiteChecks()
@@ -4016,10 +6124,28 @@ watch(
   { immediate: true },
 )
 
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+  }
+})
+
 onUnmounted(() => {
   isUnmounted = true
   tenantGeneration += 1
+  probeGeneration += 1
+  devicePollGeneration += 1
   pendingSaveTarget = null
+  pendingDeviceSaves.clear()
+  pendingDevicePatches.clear()
+  clearDevicePollTimer()
+  if (copyProxyEnvTimer !== null) {
+    clearTimeout(copyProxyEnvTimer)
+    copyProxyEnvTimer = null
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
+  }
   resetSiteChecks()
 })
 </script>
@@ -5214,6 +7340,160 @@ onUnmounted(() => {
 
 .min-width-0 {
   min-width: 0;
+}
+
+/* ── Unified Target Device Switcher & Remote Control Surface ── */
+.vpn-device-switcher-wrap {
+  min-width: 240px;
+  max-width: 340px;
+}
+
+.vpn-device-switcher :deep(.v-field) {
+  border-radius: 10px;
+  font-size: 0.82rem;
+}
+
+.vpn-device-selection {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+}
+
+.vpn-device-selection-name {
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.vpn-device-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.vpn-device-dot--online {
+  background: rgb(var(--v-theme-success));
+  box-shadow: 0 0 0 2px rgba(var(--v-theme-success), 0.2);
+}
+
+.vpn-device-dot--offline {
+  background: rgba(var(--v-theme-on-surface), 0.34);
+}
+
+.vpn-device-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.vpn-device-mode-pill--on {
+  background: rgba(var(--v-theme-success), 0.12);
+  color: rgb(var(--v-theme-success));
+}
+
+.vpn-device-mode-pill--off {
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-device-hero-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.vpn-device-hero-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.vpn-device-hero-name {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+}
+
+.vpn-device-control-block {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px;
+  border-radius: var(--mh-radius, 10px);
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.018);
+}
+
+.vpn-device-control-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.84);
+}
+
+.vpn-device-env-strip {
+  padding: 12px 14px;
+  border-radius: var(--mh-radius, 10px);
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.025);
+}
+
+.vpn-device-env-code {
+  display: block;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: rgba(var(--v-theme-on-surface), 0.84);
+  word-break: break-all;
+  user-select: all;
+}
+
+.vpn-device-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--v-theme-primary), 0.24);
+  background: rgba(var(--v-theme-primary), 0.055);
+}
+
+.vpn-device-settings-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(var(--v-theme-primary), 0.26);
+  background: rgba(var(--v-theme-primary), 0.055);
+}
+
+.vpn-device-controls-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+  user-select: none;
+}
+
+@media (max-width: 599.98px) {
+  .vpn-device-switcher-wrap {
+    width: 100%;
+    max-width: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -983,6 +983,9 @@ function checkPureHelpers() {
     'Selection chain must terminate safely on cycles',
   );
 
+  assert.equal(vpnMod.DEFAULT_LATENCY_TEST_URL, 'https://cp.cloudflare.com/generate_204', 'Default latency test URL must use HTTPS Cloudflare 204 endpoint');
+  assert.equal(vpnMod.DEFAULT_EXPANDED_GROUP_LIMIT, 1, 'Default expanded group limit must be 1 (primary selector only)');
+
   const defExpanded = vpnMod.computeDefaultExpandedGroups([
     { name: vpnMod.GROUP_NODE_SELECT, kind: 'select' },
     { name: vpnMod.GROUP_AUTO_SELECT, kind: 'url_test' },
@@ -996,10 +999,10 @@ function checkPureHelpers() {
     { name: 'Anthropic · Claude', category: 'ai', kind: 'select' },
     { name: vpnMod.GROUP_FINAL, category: 'base', kind: 'select' },
   ]);
-  assert.equal(Object.keys(defExpanded).length, vpnMod.DEFAULT_EXPANDED_GROUP_LIMIT, 'Default expansion caps at 8 Meta + Country groups');
+  assert.equal(Object.keys(defExpanded).length, vpnMod.DEFAULT_EXPANDED_GROUP_LIMIT, 'Default expansion caps at 1 primary group');
   assert.equal(defExpanded[vpnMod.GROUP_NODE_SELECT], true);
-  assert.equal(defExpanded['🇺🇸 美国'], true);
-  assert.equal(defExpanded['🇬🇧 英国'], undefined, '9th group beyond cap starts collapsed');
+  assert.equal(defExpanded[vpnMod.GROUP_AUTO_SELECT], undefined, 'Secondary meta group starts collapsed by default');
+  assert.equal(defExpanded['🇭🇰 香港'], undefined, 'Region group starts collapsed by default');
   assert.equal(defExpanded['Anthropic · Claude'], undefined, 'Business group starts collapsed by default');
   assert.equal(defExpanded[vpnMod.GROUP_FINAL], undefined, 'Catch-all group starts collapsed by default');
 
@@ -3692,7 +3695,8 @@ async function checkClashVergeAsyncDelayStreamingAndImmediateGroupSelect() {
     assert.equal(findElements(pill, (el) => el.classList.contains('clash-rtt-spinner')).length, 1);
   }
   assert.ok(probeCalls.every((c) => !vpnMod.isPresetProxyName(c.proxy)), 'Batch probe must NEVER probe preset proxies');
-  assert.ok(probeCalls.every((c) => c.url === vpnMod.DEFAULT_LATENCY_TEST_URL && c.timeoutMs === 5000), 'Probe must pass default CVR url & timeoutMs');
+  assert.equal(vpnMod.DEFAULT_LATENCY_TEST_URL, 'https://cp.cloudflare.com/generate_204');
+  assert.ok(probeCalls.every((c) => c.url === 'https://cp.cloudflare.com/generate_204' && c.timeoutMs === 5000), 'Probe must pass default HTTPS Cloudflare 204 url & timeoutMs');
   assert.equal(h.byId.get('vpn-groups-grid').replaceCount, replaceCountBeforeBatch, 'Starting batch must update spinners in-place with ZERO grid teardown');
 
   // Resolve node-a FIRST (10ms) while node-b is STILL unresolved!
@@ -4434,15 +4438,15 @@ async function checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin(
   }
   assert.deepEqual(interleavedOrder, expectedRouterOrder, 'Interleaved masonry columns must match exact router order');
 
-  // Default expanded groups: top 8 Meta + Country groups open; Business & Catch-all collapsed!
-  for (const name of expectedRouterOrder.slice(0, 8)) {
+  // Default expanded groups: ONLY primary selector (🚀 节点选择) starts open; all other groups start collapsed with dot strips!
+  const mainDefaultCard = groupCards.find((x) => x.dataset.vpnGroupName === vpnMod.GROUP_NODE_SELECT);
+  assert.ok(mainDefaultCard.classList.contains('is-open'), 'Primary selector group 🚀 节点选择 must expand by default');
+  for (const name of expectedRouterOrder.slice(1)) {
     const c = groupCards.find((x) => x.dataset.vpnGroupName === name);
-    assert.ok(c.classList.contains('is-open'), `Top Meta/Country group ${name} must expand by default`);
+    assert.equal(c.classList.contains('is-open'), false, `Non-primary group ${name} must start collapsed by default`);
   }
   const anthropicCard = groupCards.find((c) => c.dataset.vpnGroupName === 'Anthropic · Claude');
   const finalCard = groupCards.find((c) => c.dataset.vpnGroupName === vpnMod.GROUP_FINAL);
-  assert.equal(anthropicCard.classList.contains('is-open'), false, 'Business group must start collapsed');
-  assert.equal(finalCard.classList.contains('is-open'), false, 'Catch-all group must start collapsed');
 
   // Row 2 nested selection chain: 🐟 漏网之鱼 -> 🚀 节点选择 -> 📍 fast-jp!
   const finalChain = findElements(finalCard, (el) => el.classList.contains('clash-group-chain'))[0];
@@ -4695,6 +4699,318 @@ async function checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin(
   assert.equal(h.clock.activeCount(), 0, 'Leaving VPN view must leave zero active timers');
 }
 
+async function checkHttpsDefaultLatencyUrlMigrationAndTabSwitchDomReuse() {
+  // 1. Legacy auto-saved http://cp.cloudflare.com/generate_204 in localStorage migrates cleanly to HTTPS
+  //    while preserving other saved client prefs (e.g. tun_mtu).
+  const migratedProbeCalls = [];
+  let liveRttMs = 45;
+  const h = createHarness({
+    initialView: 'vpn',
+    initialStorage: {
+      mh_vpn_client_prefs: JSON.stringify({
+        tun_mtu: 1420,
+        latency_test_url: 'http://cp.cloudflare.com/generate_204',
+        latency_timeout_ms: 5000,
+      }),
+    },
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_status') {
+        return {
+          running: true,
+          gateway_mode: 'proxy',
+          route_mode: 'rule',
+          listen_addr: '127.0.0.1:7890',
+          template_preset: 'xboard',
+          template_sha256: 'abc12345deadbeef',
+          applied_rev: 2,
+          apply_state: 'applied',
+          active_paths: [{ target: 'tokyo-home', rtt_ms: liveRttMs }],
+          group_selections: { [vpnMod.GROUP_NODE_SELECT]: '📍 tokyo-home' },
+        };
+      }
+      if (cmd === 'cmd_vpn_topology') {
+        return {
+          is_admin: false,
+          exits: [
+            { node_id: 'ex-jp', name: 'tokyo-home', region: 'jp', online: true, endpoints: [{ protocol: 'vless_reality' }] },
+            { node_id: 'ex-sg', name: 'sg-edge', region: 'sg', online: true, endpoints: [{ protocol: 'hysteria2' }] },
+          ],
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'xboard',
+            group_selections: { [vpnMod.GROUP_NODE_SELECT]: '📍 tokyo-home' },
+            custom_rules: [],
+            cn_bypass: true,
+            adblock_enabled: true,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 2,
+          },
+        };
+      }
+      if (cmd === 'cmd_vpn_templates') {
+        return { templates: [{ id: 'xboard', name: 'Smart Groups', sha256: 'abc12345deadbeef', group_count: 3, rule_count: 2 }] };
+      }
+      if (cmd === 'cmd_vpn_template_get') {
+        return {
+          id: 'xboard',
+          name: 'Smart Groups',
+          sha256: 'abc12345deadbeef',
+          groups: [
+            { name: vpnMod.GROUP_NODE_SELECT, kind: 'select', category: 'meta', editable: true, options: ['📍 tokyo-home', '📍 sg-edge', 'DIRECT'] },
+            { name: vpnMod.GROUP_AUTO_SELECT, kind: 'url_test', category: 'meta', editable: false, options: ['📍 tokyo-home', '📍 sg-edge'] },
+            { name: 'Anthropic · Claude', kind: 'select', category: 'ai', editable: true, options: [vpnMod.GROUP_NODE_SELECT, '📍 tokyo-home', 'DIRECT'] },
+          ],
+          rules: ['MATCH,🚀 节点选择'],
+        };
+      }
+      if (cmd === 'cmd_vpn_probe') {
+        migratedProbeCalls.push(args);
+        return [{ target: args.proxy || '📍 tokyo-home', ok: true, rtt_ms: 33 }];
+      }
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+
+  assert.equal(h.api.getDraft('local').latency_test_url, 'https://cp.cloudflare.com/generate_204', 'Legacy HTTP default in localStorage must migrate to HTTPS');
+  assert.equal(h.api.getDraft('local').tun_mtu, 1420, 'Migration must preserve other persisted client prefs');
+  const persistedAfterMigrate = JSON.parse(h.localStorage.getItem('mh_vpn_client_prefs'));
+  assert.equal(persistedAfterMigrate.latency_test_url, 'https://cp.cloudflare.com/generate_204', 'Persisted localStorage prefs must be upgraded to HTTPS');
+  assert.equal(persistedAfterMigrate.tun_mtu, 1420);
+
+  // Switch to Proxies tab and trigger a single-node probe -> verifies migrated HTTPS URL is sent over IPC.
+  h.api.switchTab('proxies');
+  await flushMicrotasks();
+  await h.api.runSingleNodeProbe(vpnMod.GROUP_NODE_SELECT, '📍 tokyo-home');
+  assert.equal(migratedProbeCalls.length, 1);
+  assert.equal(migratedProbeCalls[0].url, 'https://cp.cloudflare.com/generate_204');
+
+  // 2. Switching away from Proxies and back (and unchanged 5s polls) MUST reuse exact DOM group cards with ZERO replaceChildren()!
+  const grid = h.byId.get('vpn-groups-grid');
+  const cardsBefore = findElements(grid, (el) => el.classList.contains('clash-group-card'));
+  assert.ok(cardsBefore.length >= 3, 'Expected visible policy group cards');
+  assert.equal(cardsBefore.filter((c) => c.classList.contains('is-open')).length, 1, 'Only primary selector card expands by default');
+  const replaceCountBefore = grid.replaceCount;
+
+  h.api.switchTab('home');
+  h.api.switchTab('proxies');
+  const cardsAfterSwitch = findElements(grid, (el) => el.classList.contains('clash-group-card'));
+  assert.equal(grid.replaceCount, replaceCountBefore, 'Tab switch Home -> Proxies with unchanged state must NOT rebuild DOM');
+  assert.equal(cardsAfterSwitch.length, cardsBefore.length);
+  for (let i = 0; i < cardsBefore.length; i += 1) {
+    assert.strictEqual(cardsAfterSwitch[i], cardsBefore[i], `Card ${i} must be the exact reused DOM element`);
+  }
+
+  // Simulated 5s poll that only updates live RTT in localStatus MUST also skip rebuild AND update pill in-place!
+  liveRttMs = 79;
+  h.clock.advance(5000);
+  await flushMicrotasks();
+  assert.equal(grid.replaceCount, replaceCountBefore, 'Unchanged 5s status poll must NOT rebuild Proxies DOM');
+  const pillAfterPoll = findElements(grid, (el) => el.classList.contains('clash-rtt-pill') && el.dataset.vpnNodePing === '📍 tokyo-home')[0];
+  assert.equal(pillAfterPoll.textContent, '79 ms', 'Live RTT from 5s poll must still patch existing pill in-place');
+
+  // Language change MUST invalidate structural cache and rebuild cards cleanly.
+  h.doc.dispatch('meshharbor:lang', 'zh');
+  assert.equal(grid.replaceCount, replaceCountBefore + 1, 'Language change must invalidate render cache and rebuild');
+
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0);
+
+  // 3. Explicit custom latency_test_url in localStorage MUST NOT be clobbered by migration!
+  const customProbeCalls = [];
+  const hCustom = createHarness({
+    initialView: 'vpn',
+    initialStorage: {
+      mh_vpn_client_prefs: JSON.stringify({
+        latency_test_url: 'https://www.gstatic.com/generate_204',
+        latency_timeout_ms: 4000,
+      }),
+    },
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_status') {
+        return { running: true, gateway_mode: 'proxy', route_mode: 'rule', template_preset: 'none', applied_rev: 1, apply_state: 'applied' };
+      }
+      if (cmd === 'cmd_vpn_topology') {
+        return {
+          is_admin: false,
+          exits: [{ node_id: 'ex-jp', name: 'tokyo-home', region: 'jp', online: true }],
+          profile: { route_mode: 'rule', template_preset: 'none', group_selections: {}, custom_rules: [], cn_bypass: true, adblock_enabled: true, ipv6_policy: 'prefer_ipv4', revision: 1 },
+        };
+      }
+      if (cmd === 'cmd_vpn_templates') return { templates: [] };
+      if (cmd === 'cmd_vpn_probe') {
+        customProbeCalls.push(args);
+        return [{ target: args.proxy || '📍 tokyo-home', ok: true, rtt_ms: 28 }];
+      }
+      return {};
+    },
+  });
+
+  await hCustom.api.refreshLive(true);
+  await flushMicrotasks();
+  assert.equal(hCustom.api.getDraft('local').latency_test_url, 'https://www.gstatic.com/generate_204', 'Custom latency_test_url in localStorage must be preserved');
+  assert.equal(JSON.parse(hCustom.localStorage.getItem('mh_vpn_client_prefs')).latency_test_url, 'https://www.gstatic.com/generate_204');
+  await hCustom.api.runSingleNodeProbe(vpnMod.GROUP_NODE_SELECT, '📍 tokyo-home');
+  assert.equal(customProbeCalls.length, 1);
+  assert.equal(customProbeCalls[0].url, 'https://www.gstatic.com/generate_204');
+  assert.equal(customProbeCalls[0].timeoutMs, 4000);
+
+  hCustom.setView('overview');
+  assert.equal(hCustom.clock.activeCount(), 0);
+}
+
+async function checkDelayTestingNotStuckAcrossTabSwitchWhenRttUnchanged() {
+  // Finding #10 regression: 33 ms -> retest (DELAY_TESTING spinner) -> switch to Home
+  // -> retest resolves with identical 33 ms while on Home -> return to Proxies ->
+  // MUST diff cleanly against recorded DELAY_TESTING snapshot and repaint 33 ms (never stuck in testing!).
+  let resolveSecondProbe = null;
+  let probeCallCount = 0;
+  const h = createHarness({
+    initialView: 'vpn',
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_status') {
+        return {
+          running: true,
+          gateway_mode: 'proxy',
+          route_mode: 'rule',
+          template_preset: 'xboard',
+          applied_rev: 1,
+          apply_state: 'applied',
+          groups: [
+            {
+              name: vpnMod.GROUP_NODE_SELECT,
+              type: 'select',
+              selected: '📍 tokyo-home',
+              members: [
+                { name: '📍 tokyo-home', rtt_ms: 33 },
+                { name: '📍 sg-edge', rtt_ms: 60 },
+              ],
+            },
+          ],
+        };
+      }
+      if (cmd === 'cmd_vpn_topology') {
+        return {
+          is_admin: false,
+          exits: [
+            { node_id: 'ex-jp', name: 'tokyo-home', region: 'jp', online: true },
+            { node_id: 'ex-sg', name: 'sg-edge', region: 'sg', online: true },
+          ],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['ex-jp'], online_count: 1 },
+            { region: 'SG', label: '🇸🇬 新加坡', exit_node_ids: ['ex-sg'], online_count: 1 },
+          ],
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'xboard',
+            group_selections: { [vpnMod.GROUP_NODE_SELECT]: '📍 tokyo-home' },
+            custom_rules: [],
+            cn_bypass: true,
+            adblock_enabled: true,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 1,
+          },
+        };
+      }
+      if (cmd === 'cmd_vpn_templates') {
+        return { templates: [{ id: 'xboard', name: 'Smart Groups', sha256: 'sha-retest', group_count: 2, rule_count: 1 }] };
+      }
+      if (cmd === 'cmd_vpn_template_get') {
+        return {
+          id: 'xboard',
+          name: 'Smart Groups',
+          sha256: 'sha-retest',
+          groups: [
+            { name: vpnMod.GROUP_NODE_SELECT, kind: 'select', category: 'meta', editable: true, options: ['📍 tokyo-home', '📍 sg-edge', 'DIRECT'] },
+            { name: vpnMod.GROUP_AUTO_SELECT, kind: 'url_test', category: 'meta', editable: false, options: ['📍 tokyo-home', '📍 sg-edge'] },
+          ],
+          rules: ['MATCH,🚀 节点选择'],
+        };
+      }
+      if (cmd === 'cmd_vpn_probe') {
+        probeCallCount += 1;
+        if (probeCallCount === 1) {
+          return [{ target: args.proxy || '📍 tokyo-home', ok: true, rtt_ms: 33 }];
+        }
+        return new Promise((resolve) => {
+          resolveSecondProbe = resolve;
+        });
+      }
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+
+  h.api.switchTab('proxies');
+  await flushMicrotasks();
+
+  // 1. First probe establishes 33 ms on visible Proxies tab.
+  await h.api.runSingleNodeProbe(vpnMod.GROUP_NODE_SELECT, '📍 tokyo-home');
+  await flushMicrotasks();
+
+  const grid = h.byId.get('vpn-groups-grid');
+  const getTokyoPill = () =>
+    findElements(grid, (el) => el.classList.contains('clash-rtt-pill') && el.dataset.vpnNodePing === '📍 tokyo-home')[0];
+  const getTokyoDot = () =>
+    findElements(grid, (el) => el.classList.contains('clash-status-dot') && el.dataset.vpnNodeName === '📍 tokyo-home')[0];
+  const getMainHeaderRtt = () => {
+    const mainCard = findElements(grid, (el) => el.dataset.vpnGroupName === vpnMod.GROUP_NODE_SELECT)[0];
+    return findElements(mainCard, (el) => el.classList.contains('clash-rtt') && !el.classList.contains('clash-rtt-pill'))[0];
+  };
+
+  const pillBefore = getTokyoPill();
+  assert.ok(pillBefore, 'Expected tokyo-home latency pill');
+  assert.equal(pillBefore.dataset.delayState, 'measured');
+  assert.equal(pillBefore.textContent, '33 ms');
+  const replaceCountBefore = grid.replaceCount;
+
+  // 2. Start retest -> visible pill, dot, and header RTT immediately enter DELAY_TESTING spinner state.
+  const retestPromise = h.api.runSingleNodeProbe(vpnMod.GROUP_NODE_SELECT, '📍 tokyo-home');
+  await flushMicrotasks();
+  assert.equal(pillBefore.dataset.delayState, 'testing', 'Pill must show testing spinner while retest is in flight');
+  const headerRtt = getMainHeaderRtt();
+  if (headerRtt) {
+    assert.equal(headerRtt.dataset.delayState, 'testing', 'Header RTT must show testing spinner while retest is in flight');
+  }
+  const dot = getTokyoDot();
+  if (dot) {
+    assert.equal(dot.dataset.delayState, 'testing', 'Status dot must show testing state while retest is in flight');
+  }
+
+  // 3. Switch away to Home while retest is still pending.
+  h.api.switchTab('home');
+  await flushMicrotasks();
+
+  // 4. Retest completes on Home with the EXACT same 33 ms value!
+  assert.ok(typeof resolveSecondProbe === 'function', 'Expected deferred second probe resolver');
+  resolveSecondProbe([{ target: '📍 tokyo-home', ok: true, rtt_ms: 33 }]);
+  await retestPromise;
+  await flushMicrotasks();
+
+  // 5. Return to Proxies -> DOM card reused AND pill/dot/header RTT repaint cleanly to 33 ms (NOT stuck in testing!).
+  h.api.switchTab('proxies');
+  await flushMicrotasks();
+  assert.equal(grid.replaceCount, replaceCountBefore, 'Returning to Proxies must reuse existing group cards');
+  const pillAfter = getTokyoPill();
+  assert.strictEqual(pillAfter, pillBefore, 'Exact pill DOM node should be reused');
+  assert.equal(pillAfter.dataset.delayState, 'measured', 'Pill must NOT remain stuck in testing after returning with identical 33 ms RTT');
+  assert.equal(pillAfter.textContent, '33 ms', 'Pill must repaint 33 ms');
+  if (headerRtt) {
+    assert.equal(headerRtt.dataset.delayState, 'measured', 'Header RTT must NOT remain stuck in testing');
+    assert.equal(headerRtt.textContent, '33 ms');
+  }
+  if (dot) {
+    assert.equal(dot.dataset.delayState, 'measured', 'Status dot must NOT remain stuck in testing');
+  }
+
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0);
+}
+
 async function main() {
   checkStaticContracts();
   checkPureHelpers();
@@ -4712,6 +5028,8 @@ async function main() {
   await checkClashVergeAsyncDelayStreamingAndImmediateGroupSelect();
   await checkSerializedProfileSyncConflictRebaseAndPerTargetProbeGenerations();
   await checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin();
+  await checkHttpsDefaultLatencyUrlMigrationAndTabSwitchDomReuse();
+  await checkDelayTestingNotStuckAcrossTabSwitchWhenRttUnchanged();
   console.log('vpn-view.cjs: all assertions passed');
 }
 

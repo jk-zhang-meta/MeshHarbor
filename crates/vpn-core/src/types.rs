@@ -42,6 +42,16 @@ pub trait OverlayTcpDialer: Send + Sync + 'static {
     }
 
     async fn dial_overlay_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<OutboundStream>;
+
+    /// Open a lightweight overlay TCP stream for short-lived latency and
+    /// reachability probes (e.g., 32 KiB RX + 32 KiB TX netstack sockets).
+    async fn dial_overlay_tcp_probe(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<OutboundStream> {
+        self.dial_overlay_tcp(addr, timeout).await
+    }
 }
 
 /// Typed error indicating that the local HarborFabric (`fabricd`) carrier quota is

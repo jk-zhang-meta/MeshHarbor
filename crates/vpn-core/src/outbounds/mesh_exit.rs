@@ -270,12 +270,18 @@ impl MeshExitOutbound {
         ))
     }
 
-    async fn dial_mhvf_endpoint(&self, addr: SocketAddr) -> Result<OutboundStream> {
+    async fn dial_mhvf_endpoint(&self, addr: SocketAddr, is_probe: bool) -> Result<OutboundStream> {
         if let Some(dialer) = self.overlay.overlay_tcp_dialer() {
             if dialer.handles_addr(addr) {
-                return dialer
-                    .dial_overlay_tcp(addr, OVERLAY_MHVF_DIAL_TIMEOUT)
-                    .await;
+                return if is_probe {
+                    dialer
+                        .dial_overlay_tcp_probe(addr, OVERLAY_MHVF_DIAL_TIMEOUT)
+                        .await
+                } else {
+                    dialer
+                        .dial_overlay_tcp(addr, OVERLAY_MHVF_DIAL_TIMEOUT)
+                        .await
+                };
             }
         }
         if is_mesh_overlay_ip(addr.ip()) && !self.overlay.overlay_tcp_reachable() {
@@ -296,13 +302,14 @@ impl MeshExitOutbound {
         &self,
         mode: &MeshFlowRouteMode,
         is_udp: bool,
+        is_probe: bool,
         user_token: [u8; 32],
         cred_rev: u64,
         target: &TargetAddr,
     ) -> Result<(OutboundStream, MhvfRequest)> {
         match mode {
             MeshFlowRouteMode::DirectExit { exit_addr } => {
-                let stream = self.dial_mhvf_endpoint(*exit_addr).await?;
+                let stream = self.dial_mhvf_endpoint(*exit_addr, is_probe).await?;
                 let req = MhvfRequest {
                     cmd: if is_udp {
                         MhvfCmd::UdpAssoc
@@ -321,7 +328,7 @@ impl MeshExitOutbound {
                 entry_addr,
                 target_exit_id,
             } => {
-                let stream = self.dial_mhvf_endpoint(*entry_addr).await?;
+                let stream = self.dial_mhvf_endpoint(*entry_addr, is_probe).await?;
                 let req = MhvfRequest {
                     cmd: if is_udp {
                         MhvfCmd::TransitUdp
@@ -342,9 +349,12 @@ impl MeshExitOutbound {
             } => {
                 // Dial the Exit's MHVF1 server THROUGH the Entry outbound (VLESS-REALITY / Hy2 / SS2022)
                 // so Exit performs the second layer of RBAC on user_token + cred_rev!
-                let stream = entry_outbound
-                    .dial_tcp(&TargetAddr::Socket(*exit_overlay_addr))
-                    .await?;
+                let exit_target = TargetAddr::Socket(*exit_overlay_addr);
+                let stream = if is_probe {
+                    entry_outbound.dial_tcp_probe(&exit_target).await?
+                } else {
+                    entry_outbound.dial_tcp(&exit_target).await?
+                };
                 let req = MhvfRequest {
                     cmd: if is_udp {
                         MhvfCmd::UdpAssoc
@@ -367,8 +377,12 @@ impl MeshExitOutbound {
                 target_exit_id,
             } => {
                 let stream = match entry_outbound {
+                    Some(ob) if is_probe => {
+                        ob.dial_tcp_probe(&TargetAddr::Socket(*hop0_overlay_addr))
+                            .await?
+                    }
                     Some(ob) => ob.dial_tcp(&TargetAddr::Socket(*hop0_overlay_addr)).await?,
-                    None => self.dial_mhvf_endpoint(*hop0_overlay_addr).await?,
+                    None => self.dial_mhvf_endpoint(*hop0_overlay_addr, is_probe).await?,
                 };
                 let req = MhvfRequest {
                     cmd: if is_udp {
@@ -433,7 +447,15 @@ impl Outbound for MeshExitOutbound {
     async fn dial_tcp(&self, target: &TargetAddr) -> Result<OutboundStream> {
         let (mode, user_token, cred_rev) = self.resolve_mhvf_dial_params()?;
         let (stream, req) = self
-            .open_mhvf_transport(&mode, false, user_token, cred_rev, target)
+            .open_mhvf_transport(&mode, false, false, user_token, cred_rev, target)
+            .await?;
+        mhvf_client_handshake_tcp(stream, &req).await
+    }
+
+    async fn dial_tcp_probe(&self, target: &TargetAddr) -> Result<OutboundStream> {
+        let (mode, user_token, cred_rev) = self.resolve_mhvf_dial_params()?;
+        let (stream, req) = self
+            .open_mhvf_transport(&mode, false, true, user_token, cred_rev, target)
             .await?;
         mhvf_client_handshake_tcp(stream, &req).await
     }
@@ -441,7 +463,7 @@ impl Outbound for MeshExitOutbound {
     async fn dial_udp(&self, target: &TargetAddr) -> Result<Box<dyn OutboundUdpSocket>> {
         let (mode, user_token, cred_rev) = self.resolve_mhvf_dial_params()?;
         let (stream, req) = self
-            .open_mhvf_transport(&mode, true, user_token, cred_rev, target)
+            .open_mhvf_transport(&mode, true, false, user_token, cred_rev, target)
             .await?;
         mhvf_client_handshake_udp(stream, &req).await
     }
@@ -510,5 +532,100 @@ mod tests {
 
         overlay.exits.lock().clear();
         assert!(ob.forward_l3_packet(&[0x45, 0x00, 0x00, 0x14]).is_err());
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_probe_uses_overlay_probe_dialer_instead_of_full_dial() {
+        use crate::types::OverlayTcpDialer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingOverlayDialer {
+            full_calls: AtomicUsize,
+            probe_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl OverlayTcpDialer for CountingOverlayDialer {
+            async fn dial_overlay_tcp(
+                &self,
+                _addr: SocketAddr,
+                _timeout: Duration,
+            ) -> Result<OutboundStream> {
+                self.full_calls.fetch_add(1, Ordering::SeqCst);
+                bail!("mock full dial")
+            }
+
+            async fn dial_overlay_tcp_probe(
+                &self,
+                _addr: SocketAddr,
+                _timeout: Duration,
+            ) -> Result<OutboundStream> {
+                self.probe_calls.fetch_add(1, Ordering::SeqCst);
+                bail!("mock probe dial")
+            }
+        }
+
+        struct OverlayWithDialer {
+            dialer: Arc<CountingOverlayDialer>,
+            exit: ExitNodeCandidate,
+        }
+
+        impl OverlayBridge for OverlayWithDialer {
+            fn send_overlay_packet(&self, _packet: &[u8], _exit_node_selector: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![self.exit.clone()]
+            }
+            fn overlay_tcp_dialer(&self) -> Option<Arc<dyn OverlayTcpDialer>> {
+                Some(self.dialer.clone())
+            }
+        }
+
+        let dialer = Arc::new(CountingOverlayDialer {
+            full_calls: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+        });
+        let overlay = Arc::new(OverlayWithDialer {
+            dialer: Arc::clone(&dialer),
+            exit: ExitNodeCandidate {
+                node_id: "exit-probe".to_string(),
+                name: "Probe Exit".to_string(),
+                overlay_ip: "100.64.0.99".to_string(),
+                online: true,
+                rtt_ms: None,
+            },
+        });
+        let ob = MeshExitOutbound::with_flow_config(
+            "Probe Exit".to_string(),
+            Some("exit-probe".to_string()),
+            overlay,
+            Arc::new(NoopSocketBinder),
+            vec![],
+            Some(MeshFlowDialConfig {
+                mode: MeshFlowRouteMode::DirectExit {
+                    exit_addr: "100.64.0.99:18443".parse().unwrap(),
+                },
+                user_token: Some([0x11u8; 32]),
+                cred_rev: 1,
+                supports_ipv6: false,
+                prefer_flow_mode: true,
+            }),
+        );
+
+        let dst = TargetAddr::Domain("cp.cloudflare.com".into(), 443);
+        let _ = ob.dial_tcp_probe(&dst).await;
+        assert_eq!(dialer.probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dialer.full_calls.load(Ordering::SeqCst), 0);
+
+        let _ = ob.dial_tcp(&dst).await;
+        assert_eq!(dialer.probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dialer.full_calls.load(Ordering::SeqCst), 1);
     }
 }

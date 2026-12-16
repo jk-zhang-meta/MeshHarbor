@@ -3618,8 +3618,12 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     }
 
     const vm = w.vm as unknown as { activeTab: string }
+    // Proxies tab panel is lazy-mounted on first visit (never mounted while staying on Home).
+    expect(w.find('[data-testid="vpn-proxies-tab-panel"]').exists()).toBe(false)
+
     vm.activeTab = 'proxies'
     await flushPromises()
+    expect(w.find('[data-testid="vpn-proxies-tab-panel"]').exists()).toBe(true)
 
     // Collapsed Anthropic · Claude group renders Yacd-meta latency dot strip
     const claudeGroup = w.find('[data-testid="vpn-proxy-group-Anthropic · Claude"]')
@@ -3736,8 +3740,12 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     }
 
     const vm = w.vm as unknown as { activeTab: string }
+    // Proxies tab panel is lazy-mounted on first visit (never mounted while staying on Home).
+    expect(w.find('[data-testid="vpn-proxies-tab-panel"]').exists()).toBe(false)
+
     vm.activeTab = 'proxies'
     await flushPromises()
+    expect(w.find('[data-testid="vpn-proxies-tab-panel"]').exists()).toBe(true)
 
     // 1. Default 2-column independent masonry container with even/odd group distribution across 2 columns
     const masonry = w.find('[data-testid="vpn-proxy-group-masonry"]')
@@ -3761,7 +3769,7 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(col1Groups[0]).toBe(GROUP_AUTO_SELECT)
     expect(col1Groups[1]).toBe(GROUP_LOAD_BALANCE)
 
-    // 2. Top Meta + Country groups are expanded by default while business groups stay collapsed
+    // 2. Only the primary selector group (🚀 节点选择) is expanded by default; all other groups start collapsed with dot strips
     const findByTestId = (id: string) => {
       const hit = w.findAll('[data-testid]').find((el) => el.attributes('data-testid') === id)
       expect(hit, `expected element with data-testid="${id}"`).toBeDefined()
@@ -3772,8 +3780,8 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     const jpGroup = findByTestId('vpn-proxy-group-🇯🇵 日本')
     const claudeGroup = findByTestId('vpn-proxy-group-Anthropic · Claude')
     expect(mainGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
-    expect(autoGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
-    expect(jpGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
+    expect(autoGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(false)
+    expect(jpGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(false)
     expect(claudeGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(false)
 
     // 3. Exact 2-Row Header: Row 1 shows Clash kind badge (`Selector` / `URLTest`), live selected leaf latency (`74 ms`), and up/down chevron;
@@ -3823,6 +3831,19 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     await flushPromises()
     expect(w.find('[data-testid="vpn-proxy-group-masonry"]').attributes('data-group-columns')).toBe('2')
     expect(w.findAll('[data-testid="vpn-proxy-group-col"]')).toHaveLength(2)
+
+    // 6. Switching away from Proxies and back keeps VpnTemplateGroupsCard mounted via v-show (reusing exact DOM nodes)
+    const mainCardElBeforeSwitch = findByTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`).element
+    vm.activeTab = 'home'
+    await flushPromises()
+    const proxiesPanelHidden = w.find('[data-testid="vpn-proxies-tab-panel"]')
+    expect(proxiesPanelHidden.exists()).toBe(true)
+    expect((proxiesPanelHidden.element as HTMLElement).style.display).toBe('none')
+
+    vm.activeTab = 'proxies'
+    await flushPromises()
+    expect((w.find('[data-testid="vpn-proxies-tab-panel"]').element as HTMLElement).style.display).not.toBe('none')
+    expect(findByTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`).element).toBe(mainCardElBeforeSwitch)
   })
 
   it('renders ShellCrash Yacd-meta Rules + Rule Providers two-tab layout with search, add/delete, per-provider update, and empty fallback', async () => {
@@ -4118,5 +4139,1162 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     await w.find('[data-testid="vpn-admin-node-drawer-close"]').trigger('click')
     await flushPromises()
     expect(w.find('[data-testid="vpn-admin-node-drawer"]').exists()).toBe(false)
+  })
+
+  it('supports unified Web UI remote VPN control for headless devices (switcher, Start/Stop, Proxies/Rules/Settings auto-push, strict per-device probe, 5s convergence poll, and v-show reuse)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    })
+
+    let headlessDesiredRev = 0
+    let headlessAppliedRev = 0
+    let headlessApplyState: 'pending' | 'applied' | 'failed' = 'pending'
+    let headlessFetchCount = 0
+    let headlessEnabled = false
+    let headlessMode: 'off' | 'proxy' | 'tun' | 'router_mix' = 'off'
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            {
+              node_id: 'exit-jp',
+              agent_id: 'a-jp',
+              name: 'jp-tokyo-01',
+              overlay_ip: '100.64.0.10',
+              role: 'exit',
+              region: 'JP',
+              region_label: '🇯🇵 日本',
+              online: true,
+              endpoints: [{ protocol: 'vless_reality', port: 443 }],
+            },
+            {
+              node_id: 'exit-sg',
+              agent_id: 'a-sg',
+              name: 'sg-edge-02',
+              overlay_ip: '100.64.0.11',
+              role: 'exit',
+              region: 'SG',
+              region_label: '🇸🇬 新加坡',
+              online: true,
+              endpoints: [{ protocol: 'hysteria2', port: 8443 }],
+            },
+          ],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['exit-jp'], online_count: 1 },
+            { region: 'SG', label: '🇸🇬 新加坡', exit_node_ids: ['exit-sg'], online_count: 1 },
+          ],
+          manageable_gateways: [
+            {
+              agent_id: 'gw-router',
+              name: 'openwrt-router',
+              online: true,
+              enabled: true,
+              gateway_mode: 'router_mix',
+              desired_rev: 4,
+              applied_rev: 4,
+              apply_state: 'applied',
+              firewall_backend: 'nftables',
+              gateway_modes: ['off', 'proxy', 'tun', 'router_mix'],
+            },
+            {
+              agent_id: 'headless-srv',
+              name: 'ubuntu-gpu-headless',
+              online: true,
+              enabled: false,
+              gateway_mode: 'off',
+              desired_rev: 0,
+              applied_rev: 0,
+              apply_state: 'pending',
+              firewall_backend: null,
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+            {
+              agent_id: 'wsl-offline',
+              name: 'win-wsl-box',
+              online: false,
+              enabled: false,
+              gateway_mode: 'off',
+              desired_rev: 0,
+              applied_rev: 0,
+              apply_state: 'pending',
+              firewall_backend: null,
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_B}/vpn/topology`) {
+        return mkTopology({ tenant_id: TENANT_B, manageable_gateways: [], profile: null })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/headless-srv`) {
+        headlessFetchCount += 1
+        // Simulate agent converging on subsequent 5s poll after a push
+        if (headlessDesiredRev > 0 && headlessFetchCount >= 2) {
+          headlessAppliedRev = headlessDesiredRev
+          headlessApplyState = 'applied'
+        }
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-srv',
+          agent_name: 'ubuntu-gpu-headless',
+          online: true,
+          enabled: headlessEnabled,
+          gateway_mode: headlessMode,
+          route_mode: 'rule',
+          template_preset: 'xboard',
+          group_selections: { [GROUP_NODE_SELECT]: '📍 jp-tokyo-01' },
+          custom_rules: ['DOMAIN-SUFFIX,corp.local,DIRECT'],
+          desired_rev: headlessDesiredRev,
+          applied_rev: headlessAppliedRev,
+          apply_state: headlessApplyState,
+          allow_lan_proxy: false,
+          dns_port: 5353,
+          live_caps: {
+            protocol_version: 1,
+            client: true,
+            gateway: false,
+            gateway_modes: ['off', 'proxy', 'tun'],
+          },
+          active_paths: [
+            {
+              group: GROUP_NODE_SELECT,
+              target: 'jp-tokyo-01',
+              exit_node_id: 'exit-jp',
+              entry_node_id: 'entry-gz',
+              entry_name: 'po0-gz',
+              transport: 'vless_reality',
+              rtt_ms: 68,
+              healthy: true,
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/gw-router`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'gw-router',
+          agent_name: 'openwrt-router',
+          online: true,
+          enabled: true,
+          gateway_mode: 'router_mix',
+          live_caps: {
+            protocol_version: 1,
+            client: true,
+            gateway: true,
+            firewall_backend: 'nftables',
+            gateway_modes: ['off', 'proxy', 'tun', 'router_mix'],
+          },
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/wsl-offline`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'wsl-offline',
+          agent_name: 'win-wsl-box',
+          online: false,
+          enabled: false,
+          gateway_mode: 'off',
+          desired_rev: 0,
+          applied_rev: 0,
+          apply_state: 'pending',
+          active_paths: [],
+          live_caps: {
+            protocol_version: 1,
+            client: true,
+            gateway: false,
+            gateway_modes: ['off', 'proxy', 'tun'],
+          },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    mockApi.put.mockImplementation(async (url: string, body: unknown) => {
+      const req = body as Record<string, unknown>
+      if (url === `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`) {
+        headlessDesiredRev += 1
+        headlessApplyState = 'pending'
+        headlessEnabled = Boolean(req.enabled)
+        headlessMode = req.gateway_mode as 'off' | 'proxy' | 'tun' | 'router_mix'
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-srv',
+          agent_name: 'ubuntu-gpu-headless',
+          online: true,
+          enabled: headlessEnabled,
+          gateway_mode: headlessMode,
+          route_mode: req.route_mode as 'rule' | 'global' | 'direct',
+          template_preset: String(req.template_preset || 'xboard'),
+          group_selections: (req.group_selections as Record<string, string>) ?? {},
+          custom_rules: (req.custom_rules as string[]) ?? [],
+          lan_fail_policy: (req.lan_fail_policy as 'availability_first' | 'strict_vpn') ?? 'availability_first',
+          cn_bypass: Boolean(req.cn_bypass),
+          ipv6_redir: Boolean(req.ipv6_redir),
+          adblock_enabled: Boolean(req.adblock_enabled),
+          dns_port: Number(req.dns_port) || 5353,
+          allow_lan_proxy: Boolean(req.allow_lan_proxy),
+          desired_rev: headlessDesiredRev,
+          applied_rev: headlessAppliedRev,
+          apply_state: headlessApplyState,
+          live_caps: {
+            protocol_version: 1,
+            client: true,
+            gateway: false,
+            gateway_modes: ['off', 'proxy', 'tun'],
+          },
+        })
+      }
+      return { ...req, revision: 3 }
+    })
+
+    const { wrapper: w, router } = await mountVpnView(TENANT_A)
+    const store = useVpnStore()
+    // Seed a different RTT on gw-router to verify zero cross-device latency bleed!
+    store.gatewayProbesById['gw-router'] = {
+      request_id: 'router-probe',
+      results: [{ target_id: '📍 sg-edge-02', ok: true, rtt_ms: 19 }],
+    }
+
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
+      selectedDeviceId: string
+      targetDeviceItems: Array<{ value: string; title: string; statusTag: string }>
+      onSelectTargetDevice: (id: string) => void
+      onSelectedDeviceSettingChange: (patch: Record<string, unknown>) => void
+    }
+
+    // 1. Top Target Device Switcher is visible and lists Account Default + router + headless client devices
+    expect(w.find('[data-testid="vpn-device-switcher"]').exists()).toBe(true)
+    expect(vm.targetDeviceItems.map((i) => i.value)).toEqual([
+      '',
+      'gw-router',
+      'headless-srv',
+      'wsl-offline',
+    ])
+    expect(vm.targetDeviceItems[1].statusTag).toBe('ON · ROUTER')
+    expect(vm.targetDeviceItems[2].statusTag).toBe('OFF')
+
+    // Select headless Linux client device -> URL query syncs + immediate fetchGateway + dedicated Home panel
+    vm.onSelectTargetDevice('headless-srv')
+    await flushPromises()
+    expect(router.currentRoute.value.query.device).toBe('headless-srv')
+    expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TENANT_A}/vpn/gateway/headless-srv`)
+    expect(w.find('[data-testid="vpn-device-home-panel"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-home-name"]').text()).toBe('ubuntu-gpu-headless')
+    // Headless client hides Router Mix toggle!
+    expect(w.find('[data-testid="vpn-device-mode-proxy"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-mode-tun"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-mode-router-mix"]').exists()).toBe(false)
+    // Active Paths card renders resolved Exit + Entry + transport + RTT
+    const pathRow = w.find('[data-testid="vpn-device-active-path-row"]')
+    expect(pathRow.exists()).toBe(true)
+    expect(pathRow.text()).toContain('jp-tokyo-01')
+    expect(pathRow.text()).toContain('po0-gz')
+    expect(pathRow.text()).toContain('68 ms')
+
+    // 1-click Copy Proxy Env copies exact headless shell exports
+    await w.find('[data-testid="vpn-device-copy-proxy-env-btn"]').trigger('click')
+    await flushPromises()
+    expect(writeTextMock).toHaveBeenCalledWith(
+      'export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 all_proxy=socks5h://127.0.0.1:7890',
+    )
+
+    // 2. One-click Start VPN from OFF -> defaults gateway_mode to 'proxy', pushes PUT /vpn/gateway/headless-srv/config,
+    //    and 5s visibility-aware poll converges Syncing -> Applied!
+    vi.useFakeTimers()
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-device-power-btn"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`,
+      expect.objectContaining({
+        enabled: true,
+        gateway_mode: 'proxy',
+      }),
+    )
+    expect(w.find('[data-testid="vpn-device-convergence-pill"]').text()).toContain('Syncing rev 0/1')
+
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(w.find('[data-testid="vpn-device-convergence-pill"]').text()).toContain('Applied')
+
+    // Stop VPN toggles enabled=false cleanly
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-device-power-btn"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`,
+      expect.objectContaining({
+        enabled: false,
+      }),
+    )
+    vi.useRealTimers()
+
+    // 3. Proxies tab in Device mode: node selection auto-pushes to PUT /vpn/gateway/headless-srv/config,
+    //    probe strictly targets POST /vpn/gateway/headless-srv/probe (NEVER gw-router!), AND v-show DOM reuse passes!
+    vm.activeTab = 'proxies'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-proxies-banner"]').text()).toContain('ubuntu-gpu-headless')
+
+    const findByTestId = (id: string) => {
+      const hit = w.findAll('[data-testid]').find((el) => el.attributes('data-testid') === id)
+      expect(hit, `expected element with data-testid="${id}"`).toBeDefined()
+      return hit!
+    }
+    const mainGroup = () => findByTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`)
+    const sgCard = () =>
+      mainGroup()
+        .findAll('[data-testid="vpn-proxy-node-card"]')
+        .find((el) => el.attributes('data-node-name') === '📍 sg-edge-02')!
+
+    // Must NOT leak gw-router's 19ms RTT into headless-srv!
+    expect(sgCard().find('[data-testid="vpn-node-rtt-btn"]').text()).not.toContain('19 ms')
+
+    // Click node card -> pushes PUT /vpn/gateway/headless-srv/config (NOT /vpn/profile!)
+    mockApi.put.mockClear()
+    await sgCard().trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`,
+      expect.objectContaining({
+        group_selections: expect.objectContaining({
+          [GROUP_NODE_SELECT]: '📍 sg-edge-02',
+        }),
+      }),
+    )
+    expect(mockApi.put).not.toHaveBeenCalledWith(`/tenant/${TENANT_A}/vpn/profile`, expect.anything())
+
+    // Single-node probe -> strictly invokes POST /vpn/gateway/headless-srv/probe and renders headless RTT (94 ms)!
+    mockApi.post.mockClear()
+    mockApi.post.mockResolvedValueOnce({
+      request_id: 'probe-headless-1',
+      results: [{ target_id: '📍 sg-edge-02', ok: true, rtt_ms: 94 }],
+    })
+    await sgCard().find('[data-testid="vpn-node-rtt-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.post).toHaveBeenCalledTimes(1)
+    expect(mockApi.post).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/probe`,
+      { group_or_exits: ['proxy:📍 sg-edge-02'], timeout_ms: 5000 },
+    )
+    expect(sgCard().find('[data-testid="vpn-node-rtt-btn"]').text()).toContain('94 ms')
+
+    // v-show DOM reuse check across tab switch while in Device mode
+    const mainCardElBefore = mainGroup().element
+    vm.activeTab = 'rules'
+    await flushPromises()
+    expect((w.find('[data-testid="vpn-proxies-tab-panel"]').element as HTMLElement).style.display).toBe('none')
+
+    // 4. Rules tab in Device mode: reads device custom_rules & auto-pushes add/remove to headless-srv
+    expect(w.find('[data-testid="vpn-device-rules-banner"]').text()).toContain('ubuntu-gpu-headless')
+    expect(w.find('[data-testid="vpn-rules-table"]').text()).toContain('corp.local')
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-rules-add-toggle-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="vpn-custom-rule-input"] input').setValue('DOMAIN,headless.internal,DIRECT')
+    await w.find('[data-testid="vpn-custom-rule-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`,
+      expect.objectContaining({
+        custom_rules: expect.arrayContaining(['DOMAIN,headless.internal,DIRECT', 'DOMAIN-SUFFIX,corp.local,DIRECT']),
+      }),
+    )
+
+    // 5. Settings tab in Device mode: clear banner naming device, hides redundant VpnGatewayTab & hides lan_fail_policy for headless client, pushes setting changes
+    vm.activeTab = 'settings'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-settings-banner"]').text()).toContain('ubuntu-gpu-headless')
+    expect(w.find('[data-testid="vpn-settings-gateways-card"]').exists()).toBe(false)
+    expect(w.find('[data-testid="vpn-device-setting-lan-fail-policy-row"]').exists()).toBe(false)
+    mockApi.put.mockClear()
+    vm.onSelectedDeviceSettingChange({ allow_lan_proxy: true })
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`,
+      expect.objectContaining({
+        allow_lan_proxy: true,
+      }),
+    )
+
+    // Switching back to Proxies preserves exact v-show DOM element!
+    vm.activeTab = 'proxies'
+    await flushPromises()
+    expect(mainGroup().element).toBe(mainCardElBefore)
+
+    // 6. Router device DOES show Router Mix in Home and lan_fail_policy in Settings
+    vm.onSelectTargetDevice('gw-router')
+    vm.activeTab = 'home'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-mode-router-mix"]').exists()).toBe(true)
+    vm.activeTab = 'settings'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-setting-lan-fail-policy-row"]').exists()).toBe(true)
+
+    // 7. Offline device disables Test All and NEVER falls back to probing gw-router!
+    vm.onSelectTargetDevice('wsl-offline')
+    vm.activeTab = 'home'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-offline-alert"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-home-test-all-btn"]').attributes('disabled')).toBeDefined()
+    mockApi.post.mockClear()
+    await w.find('[data-testid="vpn-device-home-test-all-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.post).not.toHaveBeenCalled()
+
+    // 8. Tenant switch cleanly resets selectedDeviceId back to '' (Account Default)
+    await router.push(`/tenant/${TENANT_B}/vpn`)
+    await flushPromises()
+    expect(vm.selectedDeviceId).toBe('')
+  })
+
+  it('blocks device saves and disables controls before full GET hydration completes or after GET failure (#1)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let resolveGatewayGet!: (gw: VpnGatewayStatusResponse) => void
+    let rejectGatewayGet!: (err: Error) => void
+    let gwCallCount = 0
+
+    mockApi.get.mockImplementation((path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return Promise.resolve(
+          mkTopology({
+            tenant_id: TENANT_A,
+            manageable_gateways: [
+              {
+                agent_id: 'headless-srv',
+                name: 'ubuntu-gpu-headless',
+                online: true,
+                enabled: true,
+                gateway_mode: 'proxy',
+                desired_rev: 5,
+                applied_rev: 5,
+                apply_state: 'applied',
+                firewall_backend: null,
+                gateway_modes: ['off', 'proxy', 'tun'],
+              },
+            ],
+          }),
+        )
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/headless-srv`) {
+        gwCallCount += 1
+        if (gwCallCount === 1) {
+          return new Promise<VpnGatewayStatusResponse>((resolve, reject) => {
+            resolveGatewayGet = resolve
+            rejectGatewayGet = reject
+          })
+        }
+        return Promise.resolve(
+          mkGatewayStatus({
+            tenant_id: TENANT_A,
+            agent_id: 'headless-srv',
+            agent_name: 'ubuntu-gpu-headless',
+            online: true,
+            enabled: true,
+            gateway_mode: 'proxy',
+            route_mode: 'global',
+            desired_rev: 5,
+            applied_rev: 5,
+            apply_state: 'applied',
+            custom_rules: ['DOMAIN,existing.internal,DIRECT'],
+            dns_port: 5359,
+            live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+          }),
+        )
+      }
+      if (path.endsWith('/vpn/templates')) return Promise.resolve({ templates: [] })
+      if (path.includes('/vpn/templates/')) return Promise.resolve(xboardTpl)
+      return Promise.resolve({})
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
+      onSelectTargetDevice: (id: string) => void
+      saveDeviceConfig: (id: string, patch?: Record<string, unknown>) => Promise<void>
+      onToggleSelectedDevicePower: () => void
+      onSelectedDeviceSettingChange: (patch: Record<string, unknown>) => void
+      onRouteModeChange: (mode: 'rule' | 'global' | 'direct') => void
+      onGroupSelectionsChange: (sel: Record<string, string>) => void
+    }
+
+    // Select device while GET /vpn/gateway/headless-srv is still pending
+    vm.onSelectTargetDevice('headless-srv')
+    await flushPromises()
+
+    // Home: power button disabled, loading hint visible, NO summary-derived PUT allowed!
+    expect(w.find('[data-testid="vpn-device-hydrating-state"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-power-btn"]').attributes('disabled')).toBeDefined()
+
+    // Programmatic mutation attempts & direct saveDeviceConfig MUST abort before hydration!
+    mockApi.put.mockClear()
+    vm.onToggleSelectedDevicePower()
+    vm.onSelectedDeviceSettingChange({ allow_lan_proxy: true })
+    vm.onRouteModeChange('direct')
+    vm.onGroupSelectionsChange({ [GROUP_NODE_SELECT]: 'DIRECT' })
+    await vm.saveDeviceConfig('headless-srv', { allow_lan_proxy: true })
+    await flushPromises()
+    expect(mockApi.put).not.toHaveBeenCalled()
+
+    // Proxies, Rules, Settings also disable mutations before hydration
+    vm.activeTab = 'proxies'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-proxies-guard"]').attributes('aria-disabled')).toBe('true')
+    vm.activeTab = 'rules'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-rules-add-toggle-btn"]').attributes('disabled')).toBeDefined()
+    vm.activeTab = 'settings'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-settings-save-btn"]').attributes('disabled')).toBeDefined()
+
+    // Now fail initial GET -> Retry button appears, controls stay disabled, PUT still blocked!
+    vm.activeTab = 'home'
+    await flushPromises()
+    rejectGatewayGet(new Error('503 gateway unavailable'))
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-load-error"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-retry-load-btn"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-power-btn"]').attributes('disabled')).toBeDefined()
+    await vm.saveDeviceConfig('headless-srv', { enabled: false })
+    expect(mockApi.put).not.toHaveBeenCalled()
+
+    // Click Retry -> GET #2 succeeds -> controls unlock and authoritative draft is hydrated!
+    await w.find('[data-testid="vpn-device-retry-load-btn"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-load-error"]').exists()).toBe(false)
+    expect(w.find('[data-testid="vpn-device-power-btn"]').attributes('disabled')).toBeUndefined()
+    void resolveGatewayGet
+  })
+
+  it('delta-merges ONLY locally modified fields on 409 conflict and surfaces clear conflict banner on double 409 (#2)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let getCount = 0
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          manageable_gateways: [
+            {
+              agent_id: 'headless-srv',
+              name: 'ubuntu-gpu-headless',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 1,
+              applied_rev: 1,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/headless-srv`) {
+        getCount += 1
+        if (getCount === 1) {
+          return mkGatewayStatus({
+            tenant_id: TENANT_A,
+            agent_id: 'headless-srv',
+            agent_name: 'ubuntu-gpu-headless',
+            online: true,
+            enabled: true,
+            gateway_mode: 'proxy',
+            route_mode: 'rule',
+            allow_lan_proxy: false,
+            cn_bypass: true,
+            adblock_enabled: false,
+            dns_port: 5353,
+            group_selections: {
+              [GROUP_NODE_SELECT]: '📍 jp-tokyo-01',
+              'Anthropic · Claude': '📍 jp-tokyo-01',
+            },
+            custom_rules: ['DOMAIN,a.local,DIRECT'],
+            desired_rev: 1,
+            applied_rev: 1,
+            apply_state: 'applied',
+            live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+          })
+        }
+        // Concurrent operator changed route_mode -> 'global', cn_bypass -> false, dns_port -> 5355,
+        // and Anthropic · Claude -> 'DIRECT' at rev 2!
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-srv',
+          agent_name: 'ubuntu-gpu-headless',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          route_mode: 'global',
+          allow_lan_proxy: false,
+          cn_bypass: false,
+          adblock_enabled: false,
+          dns_port: 5355,
+          group_selections: {
+            [GROUP_NODE_SELECT]: '📍 jp-tokyo-01',
+            'Anthropic · Claude': 'DIRECT',
+          },
+          custom_rules: ['DOMAIN,a.local,DIRECT', 'DOMAIN,remote.local,DIRECT'],
+          desired_rev: 2,
+          applied_rev: 2,
+          apply_state: 'applied',
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    // First PUT conflicts (409), retry PUT succeeds (rev 3)
+    mockApi.put
+      .mockRejectedValueOnce(Object.assign(new Error('revision conflict'), { status: 409 }))
+      .mockImplementationOnce(async (_url: string, body: unknown) => {
+        const req = body as Record<string, unknown>
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-srv',
+          agent_name: 'ubuntu-gpu-headless',
+          online: true,
+          enabled: Boolean(req.enabled),
+          gateway_mode: req.gateway_mode as 'proxy',
+          route_mode: req.route_mode as 'global',
+          allow_lan_proxy: Boolean(req.allow_lan_proxy),
+          cn_bypass: Boolean(req.cn_bypass),
+          adblock_enabled: Boolean(req.adblock_enabled),
+          dns_port: Number(req.dns_port),
+          group_selections: req.group_selections as Record<string, string>,
+          custom_rules: req.custom_rules as string[],
+          desired_rev: 3,
+          applied_rev: 2,
+          apply_state: 'pending',
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      onSelectTargetDevice: (id: string) => void
+      onSelectedDeviceSettingChange: (patch: Record<string, unknown>) => void
+      selectedDeviceDraft: {
+        allow_lan_proxy: boolean
+        route_mode: string
+        cn_bypass: boolean
+        dns_port: number
+        group_selections: Record<string, string>
+      } | null
+    }
+
+    vm.onSelectTargetDevice('headless-srv')
+    await flushPromises()
+    expect(getCount).toBe(1)
+
+    // Local user changes ONLY allow_lan_proxy -> true
+    mockApi.put.mockClear()
+    vm.onSelectedDeviceSettingChange({ allow_lan_proxy: true })
+    await flushPromises()
+
+    expect(mockApi.put).toHaveBeenCalledTimes(2)
+    expect(mockApi.put).toHaveBeenNthCalledWith(
+      2,
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`,
+      expect.objectContaining({
+        expected_desired_rev: 2,
+        allow_lan_proxy: true, // local delta applied!
+        route_mode: 'global', // concurrent operator change preserved!
+        cn_bypass: false, // concurrent operator change preserved!
+        dns_port: 5355, // concurrent operator change preserved!
+        group_selections: {
+          [GROUP_NODE_SELECT]: '📍 jp-tokyo-01',
+          'Anthropic · Claude': 'DIRECT',
+        },
+      }),
+    )
+
+    // Double 409 conflict -> stops after 1 retry, surfaces clear conflict banner, and restores authoritative server draft!
+    mockApi.put.mockClear()
+    mockApi.put
+      .mockRejectedValueOnce(Object.assign(new Error('conflict 1'), { status: 409 }))
+      .mockRejectedValueOnce(Object.assign(new Error('conflict 2'), { status: 409 }))
+
+    vm.onSelectedDeviceSettingChange({ adblock_enabled: true })
+    await flushPromises()
+
+    expect(mockApi.put).toHaveBeenCalledTimes(2)
+    expect(w.find('[data-testid="vpn-device-apply-error"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-apply-error"]').text().toLowerCase()).toContain('concurrently')
+    // Restored to authoritative server draft fetched on 409 (allow_lan_proxy: false, adblock_enabled: false)
+    expect(vm.selectedDeviceDraft?.allow_lan_proxy).toBe(false)
+  })
+
+  it('clears queued device saves on PUT failure and restores authoritative draft so future polls still hydrate (#4)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let rejectFirstPut!: (err: Error) => void
+    let serverCnBypass = true
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          manageable_gateways: [
+            {
+              agent_id: 'headless-srv',
+              name: 'ubuntu-gpu-headless',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 2,
+              applied_rev: 2,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/headless-srv`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-srv',
+          agent_name: 'ubuntu-gpu-headless',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          allow_lan_proxy: false,
+          cn_bypass: serverCnBypass,
+          desired_rev: 2,
+          applied_rev: 2,
+          apply_state: 'applied',
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    mockApi.put.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectFirstPut = reject
+        }),
+    )
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      onSelectTargetDevice: (id: string) => void
+      onSelectedDeviceSettingChange: (patch: Record<string, unknown>) => void
+      selectedDeviceDraft: { allow_lan_proxy: boolean; cn_bypass: boolean } | null
+    }
+
+    vi.useFakeTimers()
+    vm.onSelectTargetDevice('headless-srv')
+    await vi.advanceTimersByTimeAsync(0)
+
+    // Queue Edit #1 (in-flight) and Edit #2 (queued while #1 is in-flight)
+    vm.onSelectedDeviceSettingChange({ allow_lan_proxy: true })
+    await vi.advanceTimersByTimeAsync(0)
+    vm.onSelectedDeviceSettingChange({ cn_bypass: false })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mockApi.put).toHaveBeenCalledTimes(1)
+
+    // Edit #1 fails terminally with HTTP 500 -> MUST clear queued Edit #2, surface error, and restore authoritative draft!
+    rejectFirstPut(Object.assign(new Error('500 internal error'), { status: 500 }))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(mockApi.put).toHaveBeenCalledTimes(1)
+    expect(w.find('[data-testid="vpn-device-apply-error"]').text()).toContain('500 internal error')
+    expect(vm.selectedDeviceDraft?.allow_lan_proxy).toBe(false)
+    expect(vm.selectedDeviceDraft?.cn_bypass).toBe(true)
+
+    // Subsequent background 5s poll MUST still hydrate cleanly (NOT permanently locked out by stranded queue!)
+    serverCnBypass = false
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(vm.selectedDeviceDraft?.cn_bypass).toBe(false)
+    vi.useRealTimers()
+  })
+
+  it('normalizes router_mix -> off when stopping a device that lost router_mix capability, hides ipv6_redir toggle while preserving payload value, and displays reported/default proxy port (#3, #8, #16)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    })
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          manageable_gateways: [
+            {
+              agent_id: 'downgraded-box',
+              name: 'downgraded-router',
+              online: true,
+              enabled: true,
+              gateway_mode: 'router_mix',
+              desired_rev: 3,
+              applied_rev: 3,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/downgraded-box`) {
+        return {
+          ...mkGatewayStatus({
+            tenant_id: TENANT_A,
+            agent_id: 'downgraded-box',
+            agent_name: 'downgraded-router',
+            online: true,
+            enabled: true,
+            gateway_mode: 'router_mix',
+            ipv6_redir: true,
+            desired_rev: 3,
+            applied_rev: 3,
+            apply_state: 'applied',
+            live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+          }),
+          listen_addr: '127.0.0.1:8890',
+        }
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    mockApi.put.mockImplementation(async (_url: string, body: unknown) => {
+      const req = body as Record<string, unknown>
+      return mkGatewayStatus({
+        tenant_id: TENANT_A,
+        agent_id: 'downgraded-box',
+        agent_name: 'downgraded-router',
+        online: true,
+        enabled: Boolean(req.enabled),
+        gateway_mode: req.gateway_mode as 'off',
+        ipv6_redir: Boolean(req.ipv6_redir),
+        desired_rev: 4,
+        applied_rev: 4,
+        apply_state: 'applied',
+        live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+      })
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'settings'
+      onSelectTargetDevice: (id: string) => void
+    }
+
+    vm.onSelectTargetDevice('downgraded-box')
+    await flushPromises()
+
+    // #16: Reported listen_addr port (8890) is rendered and copied (and fallback hint is hidden!)
+    expect(w.find('[data-testid="vpn-device-proxy-env-cmd"]').text()).toContain('127.0.0.1:8890')
+    expect(w.find('[data-testid="vpn-device-proxy-env-default-hint"]').exists()).toBe(false)
+    await w.find('[data-testid="vpn-device-copy-proxy-env-btn"]').trigger('click')
+    await flushPromises()
+    expect(writeTextMock).toHaveBeenCalledWith(
+      'export http_proxy=http://127.0.0.1:8890 https_proxy=http://127.0.0.1:8890 all_proxy=socks5h://127.0.0.1:8890',
+    )
+
+    // #8: Settings hides unapplied ipv6_redir toggle!
+    vm.activeTab = 'settings'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-setting-ipv6-redir"]').exists()).toBe(false)
+
+    // #3 + #8: Stopping VPN normalizes stale router_mix -> 'off' AND preserves ipv6_redir: true unchanged!
+    vm.activeTab = 'home'
+    await flushPromises()
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-device-power-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/downgraded-box/config`,
+      expect.objectContaining({
+        enabled: false,
+        gateway_mode: 'off',
+        ipv6_redir: true,
+      }),
+    )
+  })
+
+  it('shows Router Mix for legacy routers with gateway:true and empty gateway_modes (#12)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          manageable_gateways: [
+            {
+              agent_id: 'legacy-router',
+              name: 'openwrt-legacy',
+              online: true,
+              enabled: true,
+              gateway_mode: 'router_mix',
+              desired_rev: 2,
+              applied_rev: 2,
+              apply_state: 'applied',
+              gateway_modes: [],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/legacy-router`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'legacy-router',
+          agent_name: 'openwrt-legacy',
+          online: true,
+          enabled: true,
+          gateway_mode: 'router_mix',
+          desired_rev: 2,
+          applied_rev: 2,
+          apply_state: 'applied',
+          live_caps: {
+            protocol_version: 1,
+            client: true,
+            gateway: true,
+            gateway_modes: [],
+          },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'settings'
+      onSelectTargetDevice: (id: string) => void
+    }
+
+    vm.onSelectTargetDevice('legacy-router')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-mode-router-mix"]').exists()).toBe(true)
+
+    vm.activeTab = 'settings'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-setting-lan-fail-policy-row"]').exists()).toBe(true)
+  })
+
+  it('does not perpetually poll never-configured devices (desired_rev === 0) and backs off cleanly on transient poll failure (#9, #13)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let idleGetCalls = 0
+    let activeGetCalls = 0
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          manageable_gateways: [
+            {
+              agent_id: 'never-configured',
+              name: 'idle-headless',
+              online: false,
+              enabled: false,
+              gateway_mode: 'off',
+              desired_rev: 0,
+              applied_rev: 0,
+              apply_state: 'pending',
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+            {
+              agent_id: 'syncing-dev',
+              name: 'syncing-headless',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 2,
+              applied_rev: 1,
+              apply_state: 'pending',
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/never-configured`) {
+        idleGetCalls += 1
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'never-configured',
+          agent_name: 'idle-headless',
+          online: false,
+          enabled: false,
+          gateway_mode: 'off',
+          desired_rev: 0,
+          applied_rev: 0,
+          apply_state: 'pending',
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/syncing-dev`) {
+        activeGetCalls += 1
+        // Call 1: initial load (pending). Calls 2 & 3: transient failures. Call 4: converges!
+        if (activeGetCalls === 2 || activeGetCalls === 3) {
+          throw new Error('transient 502')
+        }
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'syncing-dev',
+          agent_name: 'syncing-headless',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          desired_rev: 2,
+          applied_rev: activeGetCalls >= 4 ? 2 : 1,
+          apply_state: activeGetCalls >= 4 ? 'applied' : 'pending',
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as { onSelectTargetDevice: (id: string) => void }
+
+    vi.useFakeTimers()
+    // #13: Never-configured device (desired_rev === 0) MUST NOT poll after initial load!
+    vm.onSelectTargetDevice('never-configured')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(idleGetCalls).toBe(1)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(idleGetCalls).toBe(1)
+
+    // #9: Active syncing device retries with bounded backoff (5s -> err -> 10s -> err -> 20s -> ok -> resets to 5s!)
+    vm.onSelectTargetDevice('syncing-dev')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(activeGetCalls).toBe(1)
+
+    // First poll at 5s fails (call #2) -> reschedules at 10s
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(activeGetCalls).toBe(2)
+    await vi.advanceTimersByTimeAsync(5000) // only 5s elapsed since err; must NOT have fired yet!
+    expect(activeGetCalls).toBe(2)
+
+    // At +10s total since err #1 -> fires call #3 (fails again) -> reschedules at 20s
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(activeGetCalls).toBe(3)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(activeGetCalls).toBe(3)
+
+    // At +20s total since err #2 -> fires call #4 (succeeds & converges!) -> resets backoff back to 5s!
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(activeGetCalls).toBe(4)
+    expect(w.find('[data-testid="vpn-device-convergence-pill"]').text()).toContain('Applied')
+
+    // Next normal poll fires at 5s (since enabled && online)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(activeGetCalls).toBe(5)
+    vi.useRealTimers()
+  })
+
+  it('protects unfinished dirty DNS port input from background polling overwrite until committed (#14)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let serverDnsPort = 5353
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          manageable_gateways: [
+            {
+              agent_id: 'headless-srv',
+              name: 'ubuntu-gpu-headless',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 2,
+              applied_rev: 2,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy', 'tun'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/headless-srv`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-srv',
+          agent_name: 'ubuntu-gpu-headless',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          dns_port: serverDnsPort,
+          desired_rev: 2,
+          applied_rev: 2,
+          apply_state: 'applied',
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    mockApi.put.mockImplementation(async (_url: string, body: unknown) => {
+      const req = body as Record<string, unknown>
+      serverDnsPort = Number(req.dns_port) || 5353
+      return mkGatewayStatus({
+        tenant_id: TENANT_A,
+        agent_id: 'headless-srv',
+        agent_name: 'ubuntu-gpu-headless',
+        online: true,
+        enabled: true,
+        gateway_mode: 'proxy',
+        dns_port: serverDnsPort,
+        desired_rev: 3,
+        applied_rev: 3,
+        apply_state: 'applied',
+        live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+      })
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'settings'
+      onSelectTargetDevice: (id: string) => void
+      onSelectedDeviceDnsPortInput: (raw: string | number) => void
+      onSelectedDeviceDnsPortCommit: () => void
+      selectedDeviceDraft: { dns_port: number } | null
+    }
+
+    vi.useFakeTimers()
+    vm.onSelectTargetDevice('headless-srv')
+    vm.activeTab = 'settings'
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vm.selectedDeviceDraft?.dns_port).toBe(5353)
+
+    // User starts typing a new DNS port (unfinished, not yet blurred/committed)
+    vm.onSelectedDeviceDnsPortInput('5399')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vm.selectedDeviceDraft?.dns_port).toBe(5399)
+
+    // Background 5s poll arrives returning server dns_port=5353 -> MUST NOT overwrite 5399!
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(vm.selectedDeviceDraft?.dns_port).toBe(5399)
+
+    // User commits (blur / Enter) -> pushes dns_port: 5399 and clears dirty flag!
+    mockApi.put.mockClear()
+    vm.onSelectedDeviceDnsPortCommit()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-srv/config`,
+      expect.objectContaining({ dns_port: 5399 }),
+    )
+
+    // After commit, subsequent background poll updates dns_port cleanly again
+    serverDnsPort = 5400
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(vm.selectedDeviceDraft?.dns_port).toBe(5400)
+    vi.useRealTimers()
   })
 })

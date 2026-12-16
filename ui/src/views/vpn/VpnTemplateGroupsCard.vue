@@ -740,7 +740,7 @@ type ColumnLayout = 'auto' | '2' | '3' | '4'
 type GroupColumnLayout = '2' | '1'
 type CardDensity = 'basic' | 'detail'
 
-const DEFAULT_EXPAND_LIMIT = 8
+const DEFAULT_EXPAND_LIMIT = 1
 const GROUP_LAYOUT_STORAGE_KEY = 'mh_vpn_proxy_group_layout'
 
 function readStoredGroupColumns(): GroupColumnLayout {
@@ -819,7 +819,7 @@ function setNodeCardRef(
   }
 }
 
-// Default expanded: top Meta + Country groups (up to DEFAULT_EXPAND_LIMIT) for a balanced 2-column masonry.
+// Default expanded: primary selector group only (up to DEFAULT_EXPAND_LIMIT) so initial render stays crisp & fast.
 const expandedGroups = ref<Record<string, boolean>>({
   [GROUP_NODE_SELECT]: true,
 })
@@ -950,14 +950,18 @@ const allExpanded = computed(() => {
 
 function defaultExpandedNames(groups: readonly ResolvedTemplateGroup[]): string[] {
   const names: string[] = []
+  if (groups.some((g) => g.name === GROUP_NODE_SELECT) && names.length < DEFAULT_EXPAND_LIMIT) {
+    names.push(GROUP_NODE_SELECT)
+  }
   for (const g of groups) {
     if (names.length >= DEFAULT_EXPAND_LIMIT) break
+    if (names.includes(g.name)) continue
     if (g.category === 'meta' || g.category === 'region') {
       names.push(g.name)
     }
   }
-  if (!names.includes(GROUP_NODE_SELECT) && groups.some((g) => g.name === GROUP_NODE_SELECT)) {
-    names.unshift(GROUP_NODE_SELECT)
+  if (names.length === 0 && groups.length > 0 && groups[0]?.name) {
+    names.push(groups[0].name)
   }
   return names
 }
@@ -1473,6 +1477,9 @@ function removeRule(idx: number) {
   border-radius: 11px;
   background: rgb(var(--v-theme-surface));
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+  contain: layout style;
   transition: border-color 140ms ease;
 }
 

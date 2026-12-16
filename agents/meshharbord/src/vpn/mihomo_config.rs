@@ -2591,7 +2591,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_yaml_uses_plain_http_cloudflare_204_with_unified_delay() {
+    fn rendered_yaml_uses_https_cloudflare_204_with_unified_delay() {
         let topo = sample_topo();
         let rendered = render_mihomo_config(&MihomoConfigInput {
             gateway_mode: "proxy",
@@ -2619,8 +2619,8 @@ mod tests {
         assert!(
             rendered
                 .yaml
-                .contains("url: \"http://cp.cloudflare.com/generate_204\""),
-            "expected plain HTTP Cloudflare 204 test URL in rendered YAML"
+                .contains("url: \"https://cp.cloudflare.com/generate_204\""),
+            "expected HTTPS Cloudflare 204 test URL in rendered YAML"
         );
         assert!(
             !rendered.yaml.contains("https://www.gstatic.com/generate_204"),

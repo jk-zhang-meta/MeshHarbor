@@ -176,6 +176,27 @@ mod runtime {
                 .with_context(|| format!("overlay netstack TCP connect({addr}) failed"))?;
             Ok(Box::new(stream))
         }
+
+        async fn dial_overlay_tcp_probe(
+            &self,
+            addr: SocketAddr,
+            timeout: Duration,
+        ) -> Result<OutboundStream> {
+            let handle = self
+                .handle_rx
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow!("overlay userspace netstack is not active yet"))?;
+            let stream = tokio::time::timeout(timeout, handle.connect_lightweight(addr))
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "overlay netstack probe TCP connect({addr}) timed out after {timeout:?}"
+                    )
+                })?
+                .with_context(|| format!("overlay netstack probe TCP connect({addr}) failed"))?;
+            Ok(Box::new(stream))
+        }
     }
 
     #[cfg(feature = "vpn-ingress")]
@@ -8917,7 +8938,7 @@ mod runtime {
                     m.local_probe_with_options(
                         GROUP_NODE_SELECT,
                         Some(name),
-                        Some("http://cp.cloudflare.com/generate_204"),
+                        Some("https://cp.cloudflare.com/generate_204"),
                         Some(3_000),
                     )
                     .await
@@ -9259,7 +9280,7 @@ mod runtime {
                 .local_probe_with_options(
                     GROUP_NODE_SELECT,
                     Some("📍 houston-chentao"),
-                    Some("http://cp.cloudflare.com/generate_204"),
+                    Some("https://cp.cloudflare.com/generate_204"),
                     Some(3_000),
                 )
                 .await
