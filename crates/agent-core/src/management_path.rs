@@ -263,6 +263,9 @@ static PUSHED_BY_CENTRE: RwLock<BTreeMap<String, Pushed>> = RwLock::new(BTreeMap
 
 /// How many control sockets in a row fell to the direct path as a last resort.
 static LAST_RESORT_RUN: AtomicU32 = AtomicU32::new(0);
+/// How many control sockets in a row landed on an entry while direct was allowed (e.g. direct
+/// route packet loss), backing off [`direct_retry_after`] from 2 min up to 30 min.
+static DIRECT_FALLBACK_RUN: AtomicU32 = AtomicU32::new(0);
 
 /// Record the device config's centre URL and owner-configured local entries so every native
 /// HTTP/WS client in this process follows the management path ladder.
@@ -406,6 +409,11 @@ pub fn note_connected(host: &str, c: Candidate, last_resort: bool) {
     } else {
         LAST_RESORT_RUN.store(0, Ordering::Relaxed);
     }
+    if matches!(c, Candidate::Entry(_)) && load_effective(host).direct {
+        DIRECT_FALLBACK_RUN.fetch_add(1, Ordering::Relaxed);
+    } else {
+        DIRECT_FALLBACK_RUN.store(0, Ordering::Relaxed);
+    }
 }
 
 /// A socket on the direct path as a last resort looks for a working entry again after this
@@ -416,6 +424,21 @@ pub fn entry_retry_after() -> Option<Duration> {
         return None;
     }
     Some(retry_delay(LAST_RESORT_RUN.load(Ordering::Relaxed)))
+}
+
+/// A socket riding a valid entry while the centre allows direct (e.g. after direct packet loss)
+/// checks slowly in the background whether direct has recovered before switching back.
+/// Uses the same 2 min → 30 min backoff as [`entry_retry_after`] so a direct path whose health
+/// probe answers yet cannot carry `/ws` cannot flap. `None` when not on an entry or when the
+/// zone forbids direct.
+pub fn direct_retry_after(local: &[String], centre: &str) -> Option<Duration> {
+    if disabled() || !matches!(last_connected(), Some((Candidate::Entry(_), _))) {
+        return None;
+    }
+    if entries_only(local, centre) {
+        return None;
+    }
+    Some(retry_delay(DIRECT_FALLBACK_RUN.load(Ordering::Relaxed)))
 }
 
 /// 2 min after the first last resort, doubling with each one in a row, at most 30 min: an entry
@@ -430,11 +453,15 @@ pub fn last_connected() -> Option<(Candidate, bool)> {
     *LAST.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A newly pushed path asks the live socket to move:
+/// A newly pushed path asks the live socket to move immediately:
 /// - on direct by choice (not as a last resort), and the zone now forbids direct while it has
 ///   entries to use; OR
-/// - on an entry, and the zone now allows direct (e.g. promoted to gateway, pinned to centre
-///   zone, or zones removed) or removed that entry from its plan.
+/// - on an entry, and that entry was removed/revoked from the updated plan.
+///
+/// Being on a still-authorized entry while `pushed.direct == true` (`!last_resort`) never tears
+/// down the live socket blindly: direct may be unreachable (e.g. packet-loss fallback), so
+/// callers probe direct non-disruptively via [`should_probe_direct_now`] / [`direct_retry_after`]
+/// and switch only after direct answers.
 pub fn should_move(pushed: &Pushed, local: &[String]) -> bool {
     if disabled() {
         return false;
@@ -442,7 +469,7 @@ pub fn should_move(pushed: &Pushed, local: &[String]) -> bool {
     let (order, last_resort) = plan(pushed, local, None);
     match last_connected() {
         Some((Candidate::Direct, false)) => last_resort && order.len() > 1,
-        Some((Candidate::Entry(cur), _)) => !last_resort || !order.contains(&Candidate::Entry(cur)),
+        Some((Candidate::Entry(cur), _)) => !order.contains(&Candidate::Entry(cur)),
         _ => false,
     }
 }
@@ -459,6 +486,24 @@ pub fn should_probe_entries_now(prev: &Pushed, next: &Pushed, local: &[String]) 
     }
     let (order, last_resort) = plan(next, local, None);
     last_resort && order.iter().any(|c| matches!(c, Candidate::Entry(_)))
+}
+
+/// Symmetric to [`should_probe_entries_now`]: while on a still-valid management entry, if a
+/// fresh push newly allows direct (`!prev.direct && next.direct`, e.g. promoted to gateway or
+/// pinned to the centre zone), probe direct non-disruptively right away rather than blindly
+/// tearing down the live entry socket.
+pub fn should_probe_direct_now(prev: &Pushed, next: &Pushed, local: &[String]) -> bool {
+    if disabled() {
+        return false;
+    }
+    let Some((Candidate::Entry(cur), _)) = last_connected() else {
+        return false;
+    };
+    if prev.direct || !next.direct {
+        return false;
+    }
+    let (order, last_resort) = plan(next, local, None);
+    !last_resort && order.contains(&Candidate::Entry(cur))
 }
 
 /// The control socket connected to the centre at `host`, through `via` (`None` = directly).
@@ -629,6 +674,9 @@ pub(crate) fn resolver() -> Arc<ManagementPathResolver> {
 mod tests {
     use super::*;
 
+    /// Serializes unit tests that mutate process-global `ROUTE` / `LAST` / `PUSHED_BY_CENTRE`.
+    static GLOBAL_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_last_resort_looks_for_an_entry_again_backing_off_to_half_an_hour() {
         let secs: Vec<u64> = [0, 1, 2, 3, 4, 5, 9]
@@ -688,6 +736,7 @@ mod tests {
 
     #[test]
     fn the_route_applies_only_to_the_centres_host() {
+        let _guard = GLOBAL_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_route(
             "Centre.Example",
             Some("198.51.100.1:18443".parse().unwrap()),
@@ -760,18 +809,32 @@ mod tests {
 
     #[test]
     fn fr134_should_move_and_immediate_probe_handle_all_transitions() {
+        let _guard = GLOBAL_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // On direct by choice -> pushed strict entries asks to move.
         note_connected("centre-move.invalid", Candidate::Direct, false);
         assert!(should_move(&p(false, &["198.51.100.1:18443"]), &[]));
         assert!(!should_move(&p(true, &["198.51.100.1:18443"]), &[]));
 
-        // On an entry -> stays when still in plan; moves when direct becomes allowed (promoted
-        // to gateway / pinned to centre zone) or when the current entry is removed.
+        // On an entry -> stays when still in plan (even when direct becomes allowed, probing
+        // direct non-disruptively instead of blindly severing); moves immediately when the active
+        // entry is removed/revoked from the plan.
         let e1: SocketAddr = "198.51.100.1:18443".parse().unwrap();
         note_connected("centre-move.invalid", Candidate::Entry(e1), false);
         assert!(!should_move(&p(false, &["198.51.100.1:18443"]), &[]));
-        assert!(should_move(&p(true, &["198.51.100.1:18443"]), &[]));
+        assert!(!should_move(&p(true, &["198.51.100.1:18443"]), &[]));
+        assert!(should_probe_direct_now(
+            &p(false, &["198.51.100.1:18443"]),
+            &p(true, &["198.51.100.1:18443"]),
+            &[],
+        ));
+        assert!(!should_probe_direct_now(
+            &p(true, &["198.51.100.1:18443"]),
+            &p(true, &["198.51.100.1:18443"]),
+            &[],
+        ));
         assert!(should_move(&p(false, &["198.51.100.2:18443"]), &[]));
+        assert!(should_move(&p(true, &["198.51.100.2:18443"]), &[]));
+        assert!(should_move(&p(true, &[]), &[]));
 
         // On last-resort direct -> does not blindly disconnect, but triggers immediate probe
         // when a fresh push brings new entries.
@@ -787,11 +850,94 @@ mod tests {
             &p(false, &["198.51.100.2:18443"]),
             &[],
         ));
+        assert!(!should_probe_direct_now(
+            &p(false, &["198.51.100.2:18443"]),
+            &p(true, &["198.51.100.2:18443"]),
+            &[],
+        ));
         set_route("centre-move.invalid", None);
+    }
+
+    /// Regression test for the live `RuVDS(FRA)` infinite reconnect death loop:
+    /// direct route has 100% packet loss, agent cleanly falls back to authorized entry `po0-hk`,
+    /// server pushes `ManagementPath { direct: true, entries: [po0-hk] }`. The agent MUST stay
+    /// on the working `po0-hk` entry instead of blindly tearing it down, MUST move immediately if
+    /// `po0-hk` is removed/revoked, and MUST probe direct non-disruptively when `direct` flips
+    /// `false -> true`.
+    #[test]
+    fn ruvds_fra_valid_entry_with_direct_true_never_loops_and_probes_safely() {
+        let _guard = GLOBAL_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let centre = "centre-ruvds-fra.invalid";
+        let po0_hk_str = "101.32.177.214:18443";
+        let other_entry_str = "198.51.100.99:18443";
+        let po0_hk: SocketAddr = po0_hk_str.parse().unwrap();
+
+        // 1. Direct allowed with `po0-hk` in plan; direct timed out so agent connected via `po0-hk`.
+        let direct_with_po0 = p(true, &[po0_hk_str]);
+        note_pushed(centre, &direct_with_po0);
+        note_connected(centre, Candidate::Direct, false);
+        note_connected(centre, Candidate::Entry(po0_hk), false);
+
+        // Server re-pushes `direct=true, entries=[po0-hk]`: MUST NOT tear down or re-probe immediately.
+        assert!(!should_move(&direct_with_po0, &[]));
+        assert!(!should_probe_direct_now(
+            &direct_with_po0,
+            &direct_with_po0,
+            &[],
+        ));
+
+        // Background direct retry is armed (2 min) and backs off on consecutive direct-allowed
+        // entry fallbacks, clearing once direct connects or when the zone switches to strict.
+        assert_eq!(
+            direct_retry_after(&[], centre),
+            Some(Duration::from_secs(120))
+        );
+        note_connected(centre, Candidate::Entry(po0_hk), false);
+        assert_eq!(
+            direct_retry_after(&[], centre),
+            Some(Duration::from_secs(240))
+        );
+
+        // 2. `po0-hk` removed/revoked from plan (`direct=true, entries=[other-entry]`): MUST move!
+        let revoked = p(true, &[other_entry_str]);
+        assert!(should_move(&revoked, &[]));
+        assert!(!should_probe_direct_now(
+            &p(false, &[po0_hk_str]),
+            &revoked,
+            &[],
+        ));
+
+        // 3. Strict zone (`prev.direct == false`) flips to `pushed.direct == true` while on valid
+        //    `po0-hk`: MUST NOT blindly sever; MUST request a non-disruptive direct probe first,
+        //    and arm periodic `direct_retry_after` once the new policy is noted (disarming again if
+        //    strict mode returns).
+        let strict_with_po0 = p(false, &[po0_hk_str]);
+        note_pushed(centre, &strict_with_po0);
+        note_connected(centre, Candidate::Entry(po0_hk), false);
+        assert_eq!(direct_retry_after(&[], centre), None);
+        assert!(!should_move(&direct_with_po0, &[]));
+        assert!(should_probe_direct_now(
+            &strict_with_po0,
+            &direct_with_po0,
+            &[],
+        ));
+        note_pushed(centre, &direct_with_po0);
+        assert_eq!(
+            direct_retry_after(&[], centre),
+            Some(Duration::from_secs(120))
+        );
+        note_pushed(centre, &strict_with_po0);
+        assert_eq!(direct_retry_after(&[], centre), None);
+
+        // Direct connect clears fallback retry state.
+        note_connected(centre, Candidate::Direct, false);
+        assert_eq!(direct_retry_after(&[], centre), None);
+        set_route(centre, None);
     }
 
     #[test]
     fn http_candidates_scope_entries_to_known_centres_and_prioritise_active_route() {
+        let _guard = GLOBAL_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let e1: SocketAddr = "198.51.100.11:18443".parse().unwrap();
         let e2: SocketAddr = "198.51.100.12:18443".parse().unwrap();
         let centre = "centre-http-cands.invalid";

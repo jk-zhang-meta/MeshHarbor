@@ -303,9 +303,17 @@ function checkStaticContracts() {
     'vpn-btn-sync-core',
     'vpn-btn-update-geo',
     'vpn-log-level',
+    'vpn-device-scopes-card',
+    'vpn-device-scopes-count',
+    'vpn-device-scopes-list',
   ]) {
     assert.ok(settingsHtml.includes(`id="${localId}"`), `Settings panel missing local control #${localId}`);
   }
+  assert.doesNotMatch(
+    settingsHtml,
+    /id="vpn-device-scopes-card"[^>]*data-vpn-admin-only/,
+    '#vpn-device-scopes-card must NOT be admin-only',
+  );
   for (const forbidden of [
     'vpn.templates.title',
     'vpn-templates-list',
@@ -367,6 +375,7 @@ function checkStaticContracts() {
     'cmd_vpn_templates',
     'cmd_vpn_template_get',
     'cmd_vpn_profile_save',
+    'cmd_vpn_device_exit_scope_save',
     'cmd_vpn_admin_nodes',
     'cmd_vpn_admin_node_update',
     'cmd_vpn_admin_node_calibrate_quota',
@@ -386,6 +395,15 @@ function checkStaticContracts() {
   assert.ok(
     commandsRs.includes('/admin/nodes/{nid}/calibrate-quota'),
     'commands.rs cmd_vpn_admin_node_calibrate_quota must hit /admin/nodes/{nid}/calibrate-quota',
+  );
+  assert.ok(
+    commandsRs.includes('/gateway/{aid}/exit-scope'),
+    'commands.rs cmd_vpn_device_exit_scope_save must hit /gateway/{aid}/exit-scope',
+  );
+  assert.ok(
+    commandsRs.includes('validate_vpn_oid(&agent_id, "agent_id")') &&
+      commandsRs.includes('validate_vpn_oid(&raw, "exit_node_id")'),
+    'commands.rs cmd_vpn_device_exit_scope_save must validate agent_id and every exit_node_id via validate_vpn_oid',
   );
   assert.equal(i18nMod.MESSAGES.en['vpn.groups.quotaFull'], 'Quota full');
   assert.equal(i18nMod.MESSAGES['zh-CN']['vpn.groups.quotaFull'], '流量已满');
@@ -434,6 +452,7 @@ function checkStaticContracts() {
   assert.match(cssSrc, /\.vpn-drawer-backdrop\s*\{/);
   assert.match(cssSrc, /\.vpn-drawer-panel\s*\{/);
   assert.match(cssSrc, /\.vpn-admin-cap-section\s*\{/);
+  assert.match(cssSrc, /\.vpn-exit-chip\s*\{/);
   assert.ok(!cssSrc.includes('.vpn-hero-identity'), 'dead .vpn-hero-identity CSS must be removed');
   assert.ok(!cssSrc.includes('.vpn-target-bar'), 'dead .vpn-target-bar CSS must be removed');
   assert.ok(!cssSrc.includes('.vpn-summary-grid'), 'dead .vpn-summary-grid CSS must be removed');
@@ -5011,6 +5030,360 @@ async function checkDelayTestingNotStuckAcrossTabSwitchWhenRttUnchanged() {
   assert.equal(h.clock.activeCount(), 0);
 }
 
+async function checkNonAdminDeviceExitScopesInSettings() {
+  const scopeCalls = [];
+  let topoFetches = 0;
+  let serverGateways = [
+    {
+      agent_id: 'ag-mac',
+      name: 'MacBook Pro',
+      online: true,
+      enabled: true,
+      gateway_mode: 'proxy',
+      desired_rev: 2,
+      applied_rev: 2,
+      apply_state: 'applied',
+      allowed_exit_node_ids: [],
+    },
+    {
+      agent_id: 'ag-gpu',
+      name: 'Ubuntu GPU',
+      online: false,
+      enabled: false,
+      gateway_mode: 'off',
+      desired_rev: 0,
+      applied_rev: 0,
+      apply_state: 'pending',
+      allowed_exit_node_ids: ['ex-jp'],
+    },
+  ];
+
+  const h = createHarness({
+    initialView: 'vpn',
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_status') {
+        return {
+          running: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          route_mode: 'rule',
+          listen_addr: '127.0.0.1:7890',
+          allow_lan: false,
+          system_proxy: false,
+          cn_bypass: true,
+          adblock_enabled: false,
+          ipv6_policy: 'prefer_ipv4',
+          template_preset: 'none',
+          group_selections: {},
+          custom_rules: [],
+          apply_state: 'applied',
+        };
+      }
+      if (cmd === 'cmd_vpn_topology') {
+        topoFetches += 1;
+        return {
+          tenant_id: '65f000000000000000000001',
+          user_id: 'u-regular',
+          is_admin: false,
+          allow_direct_exit: false,
+          exits: [
+            {
+              node_id: 'ex-jp',
+              name: 'tokyo-home',
+              region: 'JP',
+              region_label: '🇯🇵 日本',
+              online: true,
+            },
+            {
+              node_id: 'ex-us',
+              name: 'la-edge',
+              region: 'US',
+              region_label: '🇺🇸 美国',
+              online: true,
+            },
+          ],
+          entries: [],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['ex-jp'], online_count: 1 },
+            { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['ex-us'], online_count: 1 },
+          ],
+          manageable_gateways: serverGateways.map((g) => Object.assign({}, g, {
+            allowed_exit_node_ids: (g.allowed_exit_node_ids || []).slice(),
+          })),
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'none',
+            group_selections: {},
+            custom_rules: [],
+            cn_bypass: true,
+            adblock_enabled: false,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 1,
+          },
+        };
+      }
+      if (cmd === 'cmd_vpn_device_exit_scope_save') {
+        scopeCalls.push(args);
+        const nextIds = Array.isArray(args.allowedExitNodeIds) ? args.allowedExitNodeIds.slice() : [];
+        serverGateways = serverGateways.map((g) =>
+          g.agent_id === args.agentId ? Object.assign({}, g, { allowed_exit_node_ids: nextIds.slice() }) : g,
+        );
+        const hit = serverGateways.find((g) => g.agent_id === args.agentId);
+        return {
+          agent_id: args.agentId,
+          agent_name: hit ? hit.name : args.agentId,
+          online: hit ? hit.online : false,
+          enabled: hit ? hit.enabled : false,
+          gateway_mode: hit ? hit.gateway_mode : 'off',
+          desired_rev: hit ? hit.desired_rev : 0,
+          applied_rev: hit ? hit.applied_rev : 0,
+          apply_state: hit ? hit.apply_state : 'pending',
+          allowed_exit_node_ids: nextIds,
+        };
+      }
+      if (cmd === 'cmd_vpn_templates') return { templates: [] };
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+
+  // Admin tab must stay hidden for non-admin users, while Settings renders Device Exit Scopes!
+  assert.equal(h.byId.get('vpn-tab-admin').hidden, true, 'Non-admin user must NOT see Admin tab');
+  h.api.switchTab('settings');
+  await flushMicrotasks();
+
+  const card = h.byId.get('vpn-device-scopes-card');
+  const list = h.byId.get('vpn-device-scopes-list');
+  const countEl = h.byId.get('vpn-device-scopes-count');
+  assert.equal(card.hidden, false, 'Device exit scopes card must render for non-admin with manageable_gateways');
+  assert.equal(countEl.textContent, '2');
+
+  const macPillBefore = findElements(list, (el) => el.dataset.vpnDeviceScopePill === 'ag-mac')[0];
+  const gpuPillBefore = findElements(list, (el) => el.dataset.vpnDeviceScopePill === 'ag-gpu')[0];
+  assert.ok(macPillBefore && macPillBefore.textContent.includes('All Exits'), 'ag-mac should initially inherit all exits');
+  assert.ok(gpuPillBefore && gpuPillBefore.textContent.includes('1 Exits'), 'ag-gpu should initially show 1 Exits');
+
+  // Expand ag-mac, toggle ex-jp chip, click Save & Push -> exact IPC payload + topology refresh + notice!
+  const toggleBtn = findElements(list, (el) => el.dataset.vpnDeviceToggle === 'ag-mac')[0];
+  assert.ok(toggleBtn, 'Expected Edit toggle button for ag-mac');
+  toggleBtn.click();
+  await flushMicrotasks();
+
+  const jpChip = findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-mac' && el.dataset.vpnExitId === 'ex-jp')[0];
+  const usChip = findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-mac' && el.dataset.vpnExitId === 'ex-us')[0];
+  assert.ok(jpChip && usChip, 'Expanding device must render toggleable chips for every authorized exit');
+  assert.equal(jpChip.getAttribute('aria-pressed'), 'false');
+
+  jpChip.click();
+  await flushMicrotasks();
+  assert.equal(h.api.hasDirtyDrafts(), true, 'Unsaved device exit scope edit must mark VPN drafts dirty');
+
+  const topoBeforeSave = topoFetches;
+  const saveBtn = findElements(list, (el) => el.dataset.vpnDeviceSave === 'ag-mac')[0];
+  assert.ok(saveBtn, 'Expected Save & Push button for ag-mac');
+  saveBtn.click();
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  assert.equal(scopeCalls.length, 1, 'Save & Push must invoke cmd_vpn_device_exit_scope_save once');
+  assert.deepEqual(JSON.parse(JSON.stringify(scopeCalls[0])), { agentId: 'ag-mac', allowedExitNodeIds: ['ex-jp'] });
+  assert.ok(topoFetches > topoBeforeSave, 'Saving exit scope must trigger a fresh topology refresh');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(h.api.getState().topology.manageable_gateways.find((g) => g.agent_id === 'ag-mac').allowed_exit_node_ids)),
+    ['ex-jp'],
+  );
+  assert.equal(h.api.hasDirtyDrafts(), false, 'Dirty flag must clear after successful save');
+  assert.equal(h.byId.get('vpn-notice').hidden, false, 'Success notice must appear after saving exit scope');
+  assert.ok(h.byId.get('vpn-notice-msg').textContent.includes('MacBook Pro'));
+
+  const macPillAfterSave = findElements(list, (el) => el.dataset.vpnDeviceScopePill === 'ag-mac')[0];
+  assert.ok(macPillAfterSave && macPillAfterSave.textContent.includes('1 Exits'));
+
+  // Clicking "Inherit All (Default)" invokes cmd_vpn_device_exit_scope_save with allowedExitNodeIds: []!
+  const inheritBtn = findElements(list, (el) => el.dataset.vpnDeviceInherit === 'ag-mac')[0];
+  assert.ok(inheritBtn, 'Expected Inherit All button for ag-mac');
+  inheritBtn.click();
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  assert.equal(scopeCalls.length, 2, 'Inherit All must invoke cmd_vpn_device_exit_scope_save');
+  assert.deepEqual(JSON.parse(JSON.stringify(scopeCalls[1])), { agentId: 'ag-mac', allowedExitNodeIds: [] });
+  const macPillAfterInherit = findElements(list, (el) => el.dataset.vpnDeviceScopePill === 'ag-mac')[0];
+  assert.ok(macPillAfterInherit && macPillAfterInherit.textContent.includes('All Exits'));
+
+  // When manageable_gateways becomes empty, the card hides cleanly.
+  serverGateways = [];
+  await h.api.refreshLive(false);
+  await flushMicrotasks();
+  assert.equal(card.hidden, true, 'Device exit scopes card must hide when manageable_gateways is empty');
+
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0);
+}
+
+async function checkDeviceExitScopeGrantFilterStaleRemovalAndFailedInherit() {
+  const scopeCalls = [];
+  let failNextSave = false;
+  const STALE_ID = '65f00000000000000000dead';
+  let serverGateways = [
+    {
+      agent_id: 'ag-scoped',
+      name: 'Delegated GPU',
+      online: true,
+      enabled: true,
+      gateway_mode: 'proxy',
+      desired_rev: 3,
+      applied_rev: 3,
+      apply_state: 'applied',
+      // P2 #13: Only ex-jp is within this device's grant ceiling; ex-us must NOT be selectable!
+      grant_exit_node_ids: ['ex-jp'],
+      // P2 #14: Contains a revoked/deleted exit ID alongside nothing selectable!
+      allowed_exit_node_ids: [STALE_ID],
+    },
+  ];
+
+  const h = createHarness({
+    initialView: 'vpn',
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_status') {
+        return {
+          running: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          route_mode: 'rule',
+          listen_addr: '127.0.0.1:7890',
+          allow_lan: false,
+          system_proxy: false,
+          cn_bypass: true,
+          adblock_enabled: false,
+          ipv6_policy: 'prefer_ipv4',
+          template_preset: 'none',
+          group_selections: {},
+          custom_rules: [],
+          apply_state: 'applied',
+        };
+      }
+      if (cmd === 'cmd_vpn_topology') {
+        return {
+          tenant_id: '65f000000000000000000001',
+          user_id: 'u-admin',
+          is_admin: true,
+          allow_direct_exit: false,
+          exits: [
+            { node_id: 'ex-jp', name: 'tokyo-home', region: 'JP', region_label: '🇯🇵 日本', online: true },
+            { node_id: 'ex-us', name: 'la-edge', region: 'US', region_label: '🇺🇸 美国', online: true },
+          ],
+          entries: [],
+          regions: [],
+          manageable_gateways: serverGateways.map((g) => Object.assign({}, g, {
+            allowed_exit_node_ids: (g.allowed_exit_node_ids || []).slice(),
+            grant_exit_node_ids: (g.grant_exit_node_ids || []).slice(),
+          })),
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'none',
+            group_selections: {},
+            custom_rules: [],
+            cn_bypass: true,
+            adblock_enabled: false,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 1,
+          },
+        };
+      }
+      if (cmd === 'cmd_vpn_device_exit_scope_save') {
+        scopeCalls.push(args);
+        if (failNextSave) {
+          failNextSave = false;
+          throw new Error('500 internal error');
+        }
+        const nextIds = Array.isArray(args.allowedExitNodeIds) ? args.allowedExitNodeIds.slice() : [];
+        serverGateways = serverGateways.map((g) =>
+          g.agent_id === args.agentId ? Object.assign({}, g, { allowed_exit_node_ids: nextIds.slice() }) : g,
+        );
+        const hit = serverGateways.find((g) => g.agent_id === args.agentId);
+        return {
+          agent_id: args.agentId,
+          agent_name: hit ? hit.name : args.agentId,
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          desired_rev: 4,
+          applied_rev: 4,
+          apply_state: 'applied',
+          grant_exit_node_ids: hit ? hit.grant_exit_node_ids.slice() : [],
+          allowed_exit_node_ids: nextIds,
+        };
+      }
+      if (cmd === 'cmd_vpn_templates') return { templates: [] };
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+  h.api.switchTab('settings');
+  await flushMicrotasks();
+
+  const list = h.byId.get('vpn-device-scopes-list');
+  const toggleBtn = findElements(list, (el) => el.dataset.vpnDeviceToggle === 'ag-scoped')[0];
+  assert.ok(toggleBtn);
+  toggleBtn.click();
+  await flushMicrotasks();
+
+  // P2 #13: ex-jp is selectable, ex-us (outside grant_exit_node_ids) MUST be hidden!
+  const jpChip = findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-scoped' && el.dataset.vpnExitId === 'ex-jp')[0];
+  const usChip = findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-scoped' && el.dataset.vpnExitId === 'ex-us')[0];
+  assert.ok(jpChip, 'P2 #13: granted exit ex-jp must render');
+  assert.equal(usChip, undefined, 'P2 #13: non-granted exit ex-us must NOT render');
+
+  // P2 #14: stale ID renders as removable Unavailable (<short-id>) chip
+  const staleChip = findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-scoped' && el.dataset.vpnExitId === STALE_ID)[0];
+  assert.ok(staleChip, 'P2 #14: stale draft ID must render as a removable chip');
+  assert.equal(staleChip.dataset.vpnExitStale, '1');
+  const staleText = staleChip.children.map((c) => c.textContent || '').join('');
+  assert.ok(staleText.includes('Unavailable (65f00000…)'), 'P2 #14: stale chip must display Unavailable (<short-id>), got: ' + staleText);
+
+  // P2 #11 parity: Failed Inherit All must NOT overwrite the device's draft or pill!
+  failNextSave = true;
+  const inheritBtn = findElements(list, (el) => el.dataset.vpnDeviceInherit === 'ag-scoped')[0];
+  assert.ok(inheritBtn);
+  inheritBtn.click();
+  await flushMicrotasks();
+  await flushMicrotasks();
+  const pillAfterFail = findElements(list, (el) => el.dataset.vpnDeviceScopePill === 'ag-scoped')[0];
+  assert.ok(pillAfterFail && pillAfterFail.textContent.includes('1 Exits'), 'Failed Inherit All must preserve existing scope pill');
+  assert.ok(
+    findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-scoped' && el.dataset.vpnExitId === STALE_ID)[0],
+    'Failed Inherit All must keep stale chip visible in draft',
+  );
+
+  // P2 #14: Remove stale chip, select ex-jp, and atomically Save & Push -> saves ['ex-jp'] without Inherit All!
+  findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-scoped' && el.dataset.vpnExitId === STALE_ID)[0].click();
+  await flushMicrotasks();
+  assert.equal(
+    findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-scoped' && el.dataset.vpnExitId === STALE_ID).length,
+    0,
+    'Clicking stale chip must remove it from draft',
+  );
+  findElements(list, (el) => el.dataset.vpnDeviceChipAgent === 'ag-scoped' && el.dataset.vpnExitId === 'ex-jp')[0].click();
+  await flushMicrotasks();
+
+  const saveBtn = findElements(list, (el) => el.dataset.vpnDeviceSave === 'ag-scoped')[0];
+  saveBtn.click();
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  const lastCall = scopeCalls[scopeCalls.length - 1];
+  assert.deepEqual(JSON.parse(JSON.stringify(lastCall)), { agentId: 'ag-scoped', allowedExitNodeIds: ['ex-jp'] });
+  assert.equal(h.api.hasDirtyDrafts(), false);
+
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0);
+}
+
 async function main() {
   checkStaticContracts();
   checkPureHelpers();
@@ -5030,6 +5403,8 @@ async function main() {
   await checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin();
   await checkHttpsDefaultLatencyUrlMigrationAndTabSwitchDomReuse();
   await checkDelayTestingNotStuckAcrossTabSwitchWhenRttUnchanged();
+  await checkNonAdminDeviceExitScopesInSettings();
+  await checkDeviceExitScopeGrantFilterStaleRemovalAndFailedInherit();
   console.log('vpn-view.cjs: all assertions passed');
 }
 

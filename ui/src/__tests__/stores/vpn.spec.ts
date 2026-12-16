@@ -5297,4 +5297,703 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(vm.selectedDeviceDraft?.dns_port).toBe(5400)
     vi.useRealTimers()
   })
+
+  it('saves per-device allowed_exit_node_ids via non-disruptive PUT /exit-scope (even at desired_rev === 0) without calling PUT /config', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let serverAllowedExits: string[] = []
+
+    const multiExitTopology = () =>
+      mkTopology({
+        tenant_id: TENANT_A,
+        exits: [
+          {
+            node_id: 'exit-jp',
+            agent_id: 'a-jp',
+            name: 'jp-tokyo-01',
+            overlay_ip: '100.64.0.10',
+            role: 'exit',
+            region: 'JP',
+            region_label: '🇯🇵 日本',
+            online: true,
+            endpoints: [],
+          },
+          {
+            node_id: 'exit-us',
+            agent_id: 'a-us',
+            name: 'us-lax-01',
+            overlay_ip: '100.64.0.11',
+            role: 'exit',
+            region: 'US',
+            region_label: '🇺🇸 美国',
+            online: true,
+            endpoints: [],
+          },
+        ],
+        regions: [
+          { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['exit-jp'], online_count: 1 },
+          { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['exit-us'], online_count: 1 },
+        ],
+        manageable_gateways: [
+          {
+            agent_id: 'headless-fresh',
+            name: 'ubuntu-gpu-fresh',
+            online: true,
+            enabled: false,
+            gateway_mode: 'off',
+            desired_rev: 0,
+            applied_rev: 0,
+            apply_state: 'pending',
+            gateway_modes: ['off', 'proxy', 'tun'],
+            allowed_exit_node_ids: [...serverAllowedExits],
+          },
+        ],
+      })
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) return multiExitTopology()
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/headless-fresh`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-fresh',
+          agent_name: 'ubuntu-gpu-fresh',
+          online: true,
+          enabled: false,
+          gateway_mode: 'off',
+          desired_rev: 0,
+          applied_rev: 0,
+          apply_state: 'pending',
+          allowed_exit_node_ids: [...serverAllowedExits],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    mockApi.put.mockImplementation(async (url: string, body: unknown) => {
+      if (url === `/tenant/${TENANT_A}/vpn/gateway/headless-fresh/exit-scope`) {
+        const req = body as { allowed_exit_node_ids: string[] }
+        serverAllowedExits = [...req.allowed_exit_node_ids]
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'headless-fresh',
+          agent_name: 'ubuntu-gpu-fresh',
+          online: true,
+          enabled: false,
+          gateway_mode: 'off',
+          desired_rev: 0,
+          applied_rev: 0,
+          apply_state: 'pending',
+          allowed_exit_node_ids: [...serverAllowedExits],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      throw new Error(`Unexpected PUT ${url}`)
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vpnStore = useVpnStore()
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'proxies' | 'settings'
+      onSelectTargetDevice: (id: string) => void
+    }
+
+    vm.onSelectTargetDevice('headless-fresh')
+    await flushPromises()
+
+    // Home card renders and initially inherits all exits
+    expect(w.find('[data-testid="vpn-device-exit-scope-card"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-exit-scope-pill"]').text()).toContain('All Exits')
+
+    // Select only exit-jp and apply -> sends PUT /exit-scope ONLY (NEVER PUT /config!)
+    await w.find('[data-testid="vpn-device-exit-scope-chip-exit-jp"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="vpn-device-exit-scope-apply-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockApi.put).toHaveBeenCalledTimes(1)
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-fresh/exit-scope`,
+      { allowed_exit_node_ids: ['exit-jp'] },
+    )
+    expect(vpnStore.gatewaysById['headless-fresh']?.allowed_exit_node_ids).toEqual(['exit-jp'])
+    expect(vpnStore.manageableGateways[0]?.allowed_exit_node_ids).toEqual(['exit-jp'])
+    expect(w.find('[data-testid="vpn-device-exit-scope-pill"]').text()).toContain('1 Exits')
+
+    // Settings tab also exposes Allowed Exit Nodes and 1-click Inherit All resets via PUT /exit-scope
+    vm.activeTab = 'settings'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-settings-exit-scope-card"]').exists()).toBe(true)
+
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-device-settings-exit-scope-inherit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockApi.put).toHaveBeenCalledTimes(1)
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/headless-fresh/exit-scope`,
+      { allowed_exit_node_ids: [] },
+    )
+    expect(vpnStore.gatewaysById['headless-fresh']?.allowed_exit_node_ids).toEqual([])
+    expect(vpnStore.manageableGateways[0]?.allowed_exit_node_ids).toEqual([])
+  })
+
+  it('auto-adapts Proxies tab exits and prunes empty country regions to the selected device allowed_exit_node_ids', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let scopedExits = ['exit-jp']
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            {
+              node_id: 'exit-jp',
+              agent_id: 'a-jp',
+              name: 'jp-tokyo-01',
+              overlay_ip: '100.64.0.10',
+              role: 'exit',
+              region: 'JP',
+              region_label: '🇯🇵 日本',
+              online: true,
+              endpoints: [],
+            },
+            {
+              node_id: 'exit-us',
+              agent_id: 'a-us',
+              name: 'us-lax-01',
+              overlay_ip: '100.64.0.11',
+              role: 'exit',
+              region: 'US',
+              region_label: '🇺🇸 美国',
+              online: true,
+              endpoints: [],
+            },
+          ],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['exit-jp'], online_count: 1 },
+            { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['exit-us'], online_count: 1 },
+          ],
+          manageable_gateways: [
+            {
+              agent_id: 'scoped-dev',
+              name: 'edge-jp-only',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 3,
+              applied_rev: 3,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy', 'tun'],
+              allowed_exit_node_ids: [...scopedExits],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/scoped-dev`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'scoped-dev',
+          agent_name: 'edge-jp-only',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          desired_rev: 3,
+          applied_rev: 3,
+          apply_state: 'applied',
+          allowed_exit_node_ids: [...scopedExits],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    mockApi.put.mockImplementation(async (url: string, body: unknown) => {
+      if (url === `/tenant/${TENANT_A}/vpn/gateway/scoped-dev/exit-scope`) {
+        const req = body as { allowed_exit_node_ids: string[] }
+        scopedExits = [...req.allowed_exit_node_ids]
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'scoped-dev',
+          agent_name: 'edge-jp-only',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          desired_rev: 3,
+          applied_rev: 3,
+          apply_state: 'applied',
+          allowed_exit_node_ids: [...scopedExits],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      throw new Error(`Unexpected PUT ${url}`)
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'proxies' | 'settings'
+      onSelectTargetDevice: (id: string) => void
+    }
+
+    const hasTestId = (id: string) =>
+      w.findAll('[data-testid]').some((el) => el.attributes('data-testid') === id)
+    const findTestId = (id: string) => {
+      const hit = w.findAll('[data-testid]').find((el) => el.attributes('data-testid') === id)
+      expect(hit, `expected element with data-testid="${id}"`).toBeDefined()
+      return hit!
+    }
+
+    // Account Default mode shows BOTH JP and US region groups & exits
+    vm.activeTab = 'proxies'
+    await flushPromises()
+    expect(hasTestId('vpn-proxy-group-🇯🇵 日本')).toBe(true)
+    expect(hasTestId('vpn-proxy-group-🇺🇸 美国')).toBe(true)
+    const mainGroupAll = findTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`).text()
+    expect(mainGroupAll).toContain('jp-tokyo-01')
+    expect(mainGroupAll).toContain('us-lax-01')
+
+    // Select scoped-dev (allowed_exit_node_ids: ['exit-jp']) -> US group pruned & us-lax-01 hidden!
+    vm.onSelectTargetDevice('scoped-dev')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-proxies-scope-pill"]').exists()).toBe(true)
+    expect(hasTestId('vpn-proxy-group-🇯🇵 日本')).toBe(true)
+    expect(hasTestId('vpn-proxy-group-🇺🇸 美国')).toBe(false)
+    const mainGroupScoped = findTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`).text()
+    expect(mainGroupScoped).toContain('jp-tokyo-01')
+    expect(mainGroupScoped).not.toContain('us-lax-01')
+
+    // Restoring Inherit All immediately restores US group & us-lax-01 in Proxies preview!
+    vm.activeTab = 'home'
+    await flushPromises()
+    await w.find('[data-testid="vpn-device-exit-scope-inherit-btn"]').trigger('click')
+    await flushPromises()
+
+    vm.activeTab = 'proxies'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-proxies-scope-pill"]').exists()).toBe(false)
+    expect(hasTestId('vpn-proxy-group-🇯🇵 日本')).toBe(true)
+    expect(hasTestId('vpn-proxy-group-🇺🇸 美国')).toBe(true)
+    const mainGroupRestored = findTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`).text()
+    expect(mainGroupRestored).toContain('us-lax-01')
+  })
+
+  it('preserves unsaved exit-scope draft across unrelated gateway config saves and failures (P2 #10)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    let serverCnBypass = true
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            {
+              node_id: 'exit-jp',
+              agent_id: 'a-jp',
+              name: 'jp-tokyo-01',
+              overlay_ip: '100.64.0.10',
+              role: 'exit',
+              region: 'JP',
+              region_label: '🇯🇵 日本',
+              online: true,
+              endpoints: [],
+            },
+            {
+              node_id: 'exit-us',
+              agent_id: 'a-us',
+              name: 'us-lax-01',
+              overlay_ip: '100.64.0.11',
+              role: 'exit',
+              region: 'US',
+              region_label: '🇺🇸 美国',
+              online: true,
+              endpoints: [],
+            },
+          ],
+          manageable_gateways: [
+            {
+              agent_id: 'dev-p210',
+              name: 'studio-node',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 2,
+              applied_rev: 2,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy', 'tun'],
+              allowed_exit_node_ids: ['exit-jp'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/dev-p210`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'dev-p210',
+          agent_name: 'studio-node',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          cn_bypass: serverCnBypass,
+          desired_rev: 2,
+          applied_rev: 2,
+          apply_state: 'applied',
+          allowed_exit_node_ids: ['exit-jp'],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    let failConfigPut = false
+    mockApi.put.mockImplementation(async (url: string, body: unknown) => {
+      if (url === `/tenant/${TENANT_A}/vpn/gateway/dev-p210/config`) {
+        if (failConfigPut) {
+          throw new Error('transient gateway config error')
+        }
+        const req = body as { cn_bypass: boolean }
+        serverCnBypass = req.cn_bypass
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'dev-p210',
+          agent_name: 'studio-node',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          cn_bypass: serverCnBypass,
+          desired_rev: 3,
+          applied_rev: 3,
+          apply_state: 'applied',
+          allowed_exit_node_ids: ['exit-jp'],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy', 'tun'] },
+        })
+      }
+      throw new Error(`Unexpected PUT ${url}`)
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      onSelectTargetDevice: (id: string) => void
+      onSelectedDeviceSettingChange: (patch: { cn_bypass?: boolean }) => void
+    }
+    vm.onSelectTargetDevice('dev-p210')
+    await flushPromises()
+
+    // User toggles exit-us (unsaved draft now has ['exit-jp', 'exit-us'], dirty = true)
+    await w.find('[data-testid="vpn-device-exit-scope-chip-exit-us"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-exit-scope-pill"]').text()).toContain('2 Exits')
+    expect(w.find('[data-testid="vpn-device-exit-scope-unsaved-pill"]').exists()).toBe(true)
+
+    // Save an unrelated gateway setting (cn_bypass) -> calls hydrateDeviceDraft(saved, true)
+    vm.onSelectedDeviceSettingChange({ cn_bypass: false })
+    await flushPromises()
+    // Unsaved exit-scope edits MUST NOT be clobbered!
+    expect(w.find('[data-testid="vpn-device-exit-scope-pill"]').text()).toContain('2 Exits')
+    expect(w.find('[data-testid="vpn-device-exit-scope-unsaved-pill"]').exists()).toBe(true)
+
+    // Failing an unrelated gateway setting -> calls hydrateDeviceDraft(authoritativeGw, true)
+    failConfigPut = true
+    vm.onSelectedDeviceSettingChange({ cn_bypass: true })
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-exit-scope-pill"]').text()).toContain('2 Exits')
+    expect(w.find('[data-testid="vpn-device-exit-scope-unsaved-pill"]').exists()).toBe(true)
+  })
+
+  it('keeps server restriction intact in editor when Inherit All PUT fails (P2 #11)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            {
+              node_id: 'exit-jp',
+              agent_id: 'a-jp',
+              name: 'jp-tokyo-01',
+              overlay_ip: '100.64.0.10',
+              role: 'exit',
+              region: 'JP',
+              region_label: '🇯🇵 日本',
+              online: true,
+              endpoints: [],
+            },
+          ],
+          manageable_gateways: [
+            {
+              agent_id: 'dev-p211',
+              name: 'edge-restricted',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 2,
+              applied_rev: 2,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy'],
+              allowed_exit_node_ids: ['exit-jp'],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/dev-p211`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'dev-p211',
+          agent_name: 'edge-restricted',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          desired_rev: 2,
+          applied_rev: 2,
+          apply_state: 'applied',
+          allowed_exit_node_ids: ['exit-jp'],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+
+    mockApi.put.mockRejectedValueOnce(new Error('500 server failure'))
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as { onSelectTargetDevice: (id: string) => void }
+    vm.onSelectTargetDevice('dev-p211')
+    await flushPromises()
+
+    expect(w.find('[data-testid="vpn-device-exit-scope-pill"]').text()).toContain('1 Exits')
+    await w.find('[data-testid="vpn-device-exit-scope-inherit-btn"]').trigger('click')
+    await flushPromises()
+
+    // Error must surface AND editor must STILL reflect server's ['exit-jp'] restriction (NOT All Exits)!
+    expect(w.find('[data-testid="vpn-device-exit-scope-error"]').text()).toContain('500 server failure')
+    expect(w.find('[data-testid="vpn-device-exit-scope-pill"]').text()).toContain('1 Exits')
+    expect(
+      w.find('[data-testid="vpn-device-exit-scope-chip-exit-jp"]').attributes('aria-pressed'),
+    ).toBe('true')
+  })
+
+  it('discards stale fetchGateway responses after saveDeviceExitScope / saveGatewayConfig via gatewayMutationGen (P2 #12)', async () => {
+    const store = useVpnStore()
+    mockApi.get.mockResolvedValueOnce(
+      mkTopology({
+        manageable_gateways: [
+          {
+            agent_id: 'gw-race',
+            name: 'race-box',
+            online: true,
+            enabled: true,
+            gateway_mode: 'proxy',
+            desired_rev: 4,
+            applied_rev: 4,
+            apply_state: 'applied',
+            allowed_exit_node_ids: ['exit-jp'],
+          },
+        ],
+      }),
+    )
+    await store.fetchTopology(TENANT_ID)
+
+    // Start an in-flight GET that will resolve LATE with stale allowed_exit_node_ids: ['exit-jp']
+    let resolveStaleGet!: (val: VpnGatewayStatusResponse) => void
+    mockApi.get.mockImplementationOnce(
+      () =>
+        new Promise<VpnGatewayStatusResponse>((resolve) => {
+          resolveStaleGet = resolve
+        }),
+    )
+    const staleGetPromise = store.fetchGateway(TENANT_ID, 'gw-race')
+
+    // Meanwhile, saveDeviceExitScope completes with allowed_exit_node_ids: [] (Inherit All)
+    mockApi.put.mockResolvedValueOnce(
+      mkGatewayStatus({
+        agent_id: 'gw-race',
+        agent_name: 'race-box',
+        desired_rev: 5,
+        applied_rev: 5,
+        apply_state: 'applied',
+        allowed_exit_node_ids: [],
+      }),
+    )
+    await store.saveDeviceExitScope(TENANT_ID, 'gw-race', [])
+    expect(store.gatewaysById['gw-race']?.allowed_exit_node_ids).toEqual([])
+    expect(store.manageableGateways[0]?.allowed_exit_node_ids).toEqual([])
+    expect(store.gatewayMutationGen['gw-race']).toBeGreaterThan(0)
+
+    // Now the stale GET resolves with old ['exit-jp'] -> MUST be discarded!
+    resolveStaleGet(
+      mkGatewayStatus({
+        agent_id: 'gw-race',
+        agent_name: 'race-box',
+        desired_rev: 4,
+        applied_rev: 4,
+        apply_state: 'applied',
+        allowed_exit_node_ids: ['exit-jp'],
+      }),
+    )
+    await staleGetPromise
+
+    expect(store.gatewaysById['gw-race']?.allowed_exit_node_ids).toEqual([])
+    expect(store.gatewaysById['gw-race']?.desired_rev).toBe(5)
+    expect(store.manageableGateways[0]?.allowed_exit_node_ids).toEqual([])
+    expect(store.manageableGateways[0]?.desired_rev).toBe(5)
+
+    // reset() clears gatewayMutationGen cleanly
+    store.reset()
+    expect(store.gatewayMutationGen).toEqual({})
+  })
+
+  it('restricts selectable chips to grant_exit_node_ids (P2 #13) and renders removable chips for unavailable stale IDs (P2 #14)', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    const STALE_ID = '65f00000000000000000dead'
+    let serverAllowed = [STALE_ID]
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          is_admin: true,
+          exits: [
+            {
+              node_id: 'exit-jp',
+              agent_id: 'a-jp',
+              name: 'jp-tokyo-01',
+              overlay_ip: '100.64.0.10',
+              role: 'exit',
+              region: 'JP',
+              region_label: '🇯🇵 日本',
+              online: true,
+              endpoints: [],
+            },
+            {
+              node_id: 'exit-us',
+              agent_id: 'a-us',
+              name: 'us-lax-01',
+              overlay_ip: '100.64.0.11',
+              role: 'exit',
+              region: 'US',
+              region_label: '🇺🇸 美国',
+              online: true,
+              endpoints: [],
+            },
+          ],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['exit-jp'], online_count: 1 },
+            { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['exit-us'], online_count: 1 },
+          ],
+          manageable_gateways: [
+            {
+              agent_id: 'dev-grant-stale',
+              name: 'delegated-gpu',
+              online: true,
+              enabled: true,
+              gateway_mode: 'proxy',
+              desired_rev: 3,
+              applied_rev: 3,
+              apply_state: 'applied',
+              gateway_modes: ['off', 'proxy'],
+              grant_exit_node_ids: ['exit-jp'],
+              allowed_exit_node_ids: [...serverAllowed],
+            },
+          ],
+        })
+      }
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/dev-grant-stale`) {
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'dev-grant-stale',
+          agent_name: 'delegated-gpu',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          desired_rev: 3,
+          applied_rev: 3,
+          apply_state: 'applied',
+          grant_exit_node_ids: ['exit-jp'],
+          allowed_exit_node_ids: [...serverAllowed],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy'] },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      if (path.includes('/vpn/admin/')) return { nodes: [], members: [], policies: [] }
+      return {}
+    })
+
+    mockApi.put.mockImplementation(async (url: string, body: unknown) => {
+      if (url === `/tenant/${TENANT_A}/vpn/gateway/dev-grant-stale/exit-scope`) {
+        const req = body as { allowed_exit_node_ids: string[] }
+        serverAllowed = [...req.allowed_exit_node_ids]
+        return mkGatewayStatus({
+          tenant_id: TENANT_A,
+          agent_id: 'dev-grant-stale',
+          agent_name: 'delegated-gpu',
+          online: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          desired_rev: 4,
+          applied_rev: 4,
+          apply_state: 'applied',
+          grant_exit_node_ids: ['exit-jp'],
+          allowed_exit_node_ids: [...serverAllowed],
+          live_caps: { client: true, gateway: false, gateway_modes: ['off', 'proxy'] },
+        })
+      }
+      throw new Error(`Unexpected PUT ${url}`)
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'settings'
+      onSelectTargetDevice: (id: string) => void
+    }
+    vm.onSelectTargetDevice('dev-grant-stale')
+    await flushPromises()
+
+    // P2 #13: Only grant_exit_node_ids ('exit-jp') is selectable; 'exit-us' MUST NOT appear!
+    expect(w.find('[data-testid="vpn-device-exit-scope-chip-exit-jp"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-exit-scope-chip-exit-us"]').exists()).toBe(false)
+
+    // P2 #14: Stale ID renders as a removable Unavailable (<short-id>) chip in Home AND Settings!
+    const staleChip = w.find(`[data-testid="vpn-device-exit-scope-stale-chip-${STALE_ID}"]`)
+    expect(staleChip.exists()).toBe(true)
+    expect(staleChip.text()).toContain('Unavailable (65f00000…)')
+
+    vm.activeTab = 'settings'
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-device-settings-exit-chip-exit-jp"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-device-settings-exit-chip-exit-us"]').exists()).toBe(false)
+    expect(w.find(`[data-testid="vpn-device-settings-exit-stale-chip-${STALE_ID}"]`).exists()).toBe(
+      true,
+    )
+
+    // Click stale chip to uncheck it, select exit-jp, and atomically Apply Scope -> ['exit-jp'] without Inherit All!
+    vm.activeTab = 'home'
+    await flushPromises()
+    await w.find(`[data-testid="vpn-device-exit-scope-stale-chip-${STALE_ID}"]`).trigger('click')
+    await flushPromises()
+    expect(w.find(`[data-testid="vpn-device-exit-scope-stale-chip-${STALE_ID}"]`).exists()).toBe(
+      false,
+    )
+    await w.find('[data-testid="vpn-device-exit-scope-chip-exit-jp"]').trigger('click')
+    await flushPromises()
+
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-device-exit-scope-apply-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockApi.put).toHaveBeenCalledTimes(1)
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/dev-grant-stale/exit-scope`,
+      { allowed_exit_node_ids: ['exit-jp'] },
+    )
+    expect(useVpnStore().gatewaysById['dev-grant-stale']?.grant_exit_node_ids).toEqual(['exit-jp'])
+    expect(useVpnStore().manageableGateways[0]?.grant_exit_node_ids).toEqual(['exit-jp'])
+  })
 })

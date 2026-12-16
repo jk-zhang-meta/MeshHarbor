@@ -7963,6 +7963,13 @@ pub struct VpnManageableGatewaySummary {
     pub firewall_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gateway_modes: Vec<String>,
+    /// Optional per-device Exit node ID allowlist (`empty` = inherit full account grant).
+    #[serde(default)]
+    pub allowed_exit_node_ids: Vec<String>,
+    /// Entitlement user's grant-authorized Exit node IDs (`empty` = unrestricted/admin
+    /// so clients show all exits; non-empty = restricted grant subset).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_exit_node_ids: Vec<String>,
 }
 
 /// Wire representation of a user's Smart Mesh VPN routing template profile.
@@ -8128,6 +8135,11 @@ pub struct VpnTopologyPayload {
     /// Lightweight summary catalog of server-hosted templates selectable by this tenant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_templates: Vec<VpnTemplateSummaryWire>,
+    /// Monotonic per-device scope revision (`vpn_gateway_configs.updated_at` in Unix ms,
+    /// or `0` when no per-device gateway config row exists yet) so out-of-order concurrent
+    /// scope pushes cannot overwrite a newer exit allowlist on the agent.
+    #[serde(default)]
+    pub scope_rev: u64,
 }
 
 /// One authorized account entry pushed inside [`VpnNodeAuthTablePayload`].
@@ -8368,6 +8380,10 @@ pub struct VpnGatewayConfigPayload {
     pub dns_port: u16,
     pub allow_lan_proxy: bool,
     pub entitlement_user_id: String,
+    /// Monotonic per-device scope revision (`vpn_gateway_configs.updated_at` in Unix ms,
+    /// or `0` when unavailable) so same-`desired_rev` scope updates stay ordered.
+    #[serde(default)]
+    pub scope_rev: u64,
     /// Topology & credentials resolved strictly under `entitlement_user_id`.
     pub topology: VpnTopologyPayload,
 }

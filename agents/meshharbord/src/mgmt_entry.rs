@@ -815,6 +815,63 @@ pub async fn first_reachable_entry(local: &[String], centre: &str) -> Option<Soc
     None
 }
 
+/// Device side: non-disruptive live direct reachability probe to the centre (`server_url`).
+///
+/// Explicitly bypasses the active management entry route (`Candidate::Direct` + `ctl_dns`) and
+/// any system HTTP proxy opt-in (`http_client::builder_with(false)`, matching `ws_connect`'s
+/// direct TCP dial), and verifies TCP, TLS (with real SNI and certificate validation), and a
+/// direct non-redirected `2xx` HTTP response from `{server_url}/health` before callers ever
+/// consider leaving a healthy entry.
+pub async fn direct_centre_reachable(server_url: &str, timeout: Duration) -> bool {
+    let Ok(mut parsed) = reqwest::Url::parse(server_url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).to_string())
+    else {
+        return false;
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    let base_path = parsed.path().trim_end_matches('/').to_string();
+    parsed.set_path(&format!("{base_path}/health"));
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+
+    let builder = meshharbor_node_core::management_path::route_http_candidate(
+        meshharbor_node_core::http_client::builder_with(false)
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none()),
+        &host,
+        meshharbor_node_core::management_path::Candidate::Direct,
+    );
+    let builder = if host.parse::<IpAddr>().is_err() {
+        let hostport = tunnel_core::ctl_dns::hostport(&host, port);
+        let addrs = tokio::time::timeout(timeout, tunnel_core::ctl_dns::resolve(&hostport))
+            .await
+            .unwrap_or_default();
+        if addrs.is_empty() {
+            builder
+        } else {
+            builder.resolve_to_addrs(&host, &addrs)
+        }
+    } else {
+        builder
+    };
+    let Ok(client) = builder.build() else {
+        return false;
+    };
+    match client.get(parsed).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
 /// Device side: ask `entry` for an attestation of this device's address over an already-connected
 /// TCP stream (used by FR-138 physical-path egress probes so the attestation travels over the
 /// same physical-bound uplink).
@@ -1347,5 +1404,73 @@ mod tests {
         let _ = uds_task.await;
         centre_task.abort();
         stop();
+    }
+
+    #[tokio::test]
+    async fn direct_centre_reachable_bypasses_active_entry_route() {
+        use meshharbor_node_core::management_path as mp;
+        let _guard = GLOBAL_ENTRY_TEST_LOCK.lock().await;
+
+        async fn spawn_health_ok() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf).await;
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    });
+                }
+            });
+            (addr, handle)
+        }
+
+        // Dead direct port paired with a live active entry route: direct probe MUST return false
+        // (proving it does not ride the active management entry).
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let (live_entry_addr, live_entry_task) = spawn_health_ok().await;
+
+        let dead_host = format!("direct-probe-dead-{}.invalid", dead_addr.port());
+        tunnel_core::ctl_dns::remember(
+            &tunnel_core::ctl_dns::hostport(&dead_host, dead_addr.port()),
+            &[dead_addr],
+        );
+        mp::note_connected(&dead_host, mp::Candidate::Entry(live_entry_addr), false);
+        assert!(
+            !direct_centre_reachable(
+                &format!("http://{dead_host}:{}/meshharbor", dead_addr.port()),
+                Duration::from_secs(2),
+            )
+            .await,
+            "direct probe must fail when direct centre is unreachable even if active entry is live"
+        );
+
+        // Live direct centre paired with a dead active entry route: direct probe MUST return true.
+        let (live_direct_addr, live_direct_task) = spawn_health_ok().await;
+        let live_host = format!("direct-probe-live-{}.invalid", live_direct_addr.port());
+        tunnel_core::ctl_dns::remember(
+            &tunnel_core::ctl_dns::hostport(&live_host, live_direct_addr.port()),
+            &[live_direct_addr],
+        );
+        mp::note_connected(&live_host, mp::Candidate::Entry(dead_addr), false);
+        assert!(
+            direct_centre_reachable(
+                &format!("http://{live_host}:{}/meshharbor", live_direct_addr.port()),
+                Duration::from_secs(2),
+            )
+            .await,
+            "direct probe must succeed when direct centre /health answers 200 OK"
+        );
+
+        mp::set_route(&live_host, None);
+        live_entry_task.abort();
+        live_direct_task.abort();
     }
 }

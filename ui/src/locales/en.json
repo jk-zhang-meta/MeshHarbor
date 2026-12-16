@@ -1479,7 +1479,20 @@
         "loadFailedHint": "Failed to load device configuration. Retry before making changes.",
         "retryLoad": "Retry",
         "conflictError": "Configuration was updated concurrently in another session. Latest server state has been restored — please try again.",
-        "proxyEnvDefaultPortHint": "Default port {port} (adjust if customized on device)"
+        "proxyEnvDefaultPortHint": "Default port {port} (adjust if customized on device)",
+        "exitScopeTitle": "Allowed Exit Nodes",
+        "exitScopeSub": "Limit which exit nodes this device can reach. Proxies and the remote device template auto-adapt immediately without restarting VPN.",
+        "exitScopeInheritAll": "Inherit All",
+        "exitScopeApply": "Apply Scope",
+        "exitScopeAllBadge": "All Exits (Inherit)",
+        "exitScopeCountBadge": "{count} Exits",
+        "exitScopeScopedPill": "Scoped: {count} Exits",
+        "exitScopeUnsaved": "Unsaved",
+        "exitScopeNoExits": "No authorized exit nodes available for this account.",
+        "exitScopeSavedInherit": "Restored to inherit all account exit nodes. Template auto-adapted.",
+        "exitScopeSavedCount": "Allowed exit scope updated to {count} node(s). Template auto-adapted.",
+        "exitScopeUnavailable": "Unavailable ({id})",
+        "exitScopeUnavailableTip": "Click to remove unavailable exit node ({id})"
       },
       "state": {
         "pending": "Pending",

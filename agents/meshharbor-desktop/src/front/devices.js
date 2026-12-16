@@ -128,13 +128,15 @@
     sort: null, // a server sort key, or null = online first, then name
     dir: 'asc',
     presence: '', // '' | 'online' | 'offline' | 'stale' | 'unhealthy'
-    access: '', // '' | 'owned' | 'invited' | 'ephemeral'
+    access: '', // '' | 'owned' | 'invited' | 'ephemeral' | 'shared'
     os: '', // '' | 'linux' | 'windows' | 'macos' | 'android' | 'ios'
     role: '', // '' | 'vpn' | 'gpu' | 'relay'
     link: '', // '' | 'direct' | 'relay' | 'tunnel' | 'blocked' (local peer link filter)
     mode: 'server', // 'server' | 'legacy'
     vizMode: 'globe', // 'globe' | 'mesh'
     lastPage: null, // the last GOOD page for this org + query
+    sharedRows: [], // cross-tenant received shared devices (primary org only)
+    seenOrgIds: new Set(), // org device IDs seen across pages for current query
     lastGoodAt: 0,
     lastAskAt: 0,
     error: null, // {code, message, status} of the last failed ask
@@ -154,15 +156,18 @@
 
   function buildDevicesQueryPayload(stateObj, org) {
     const s = stateObj || st;
+    // 'shared' is resolved client-side from received cross-tenant grants;
+    // /api/agent/self/devices only accepts owned | invited | ephemeral.
+    const access = s.access && s.access !== 'shared' ? s.access : null;
     return {
       org: org === undefined ? orgArg() : org,
-      page: s.page,
+      page: s.access === 'shared' ? 1 : s.page,
       perPage: s.perPage,
       q: s.q || null,
       sort: s.sort,
       dir: s.sort ? s.dir : null,
       presence: s.presence || null,
-      access: s.access || null,
+      access,
       os: s.os || null,
       role: s.role || null,
       tag: null,
@@ -192,9 +197,11 @@
     if (f.access) {
       const invited = Boolean(row.invite);
       const ephemeral = Boolean(row.ephemeral);
-      if (f.access === 'owned' && (invited || ephemeral)) return false;
-      if (f.access === 'invited' && !invited) return false;
-      if (f.access === 'ephemeral' && !ephemeral) return false;
+      const shared = Boolean(row.shared);
+      if (f.access === 'shared' && !shared) return false;
+      if (f.access === 'owned' && (invited || ephemeral || shared)) return false;
+      if (f.access === 'invited' && (!invited || shared)) return false;
+      if (f.access === 'ephemeral' && (!ephemeral || shared)) return false;
     }
     if (f.os && String(row.os || '').toLowerCase() !== String(f.os).toLowerCase()) {
       return false;
@@ -208,6 +215,149 @@
       if (f.role === 'relay' && !row.is_relay) return false;
     }
     return true;
+  }
+
+  function hasActionableSharePermissions(rowOrPerms) {
+    const p =
+      rowOrPerms && typeof rowOrPerms === 'object'
+        ? rowOrPerms.share_permissions && typeof rowOrPerms.share_permissions === 'object'
+          ? rowOrPerms.share_permissions
+          : rowOrPerms
+        : {};
+    // Remote viewer launch (`native_session.rs::verify_share_remote_target`) strictly requires DesktopView.
+    return Boolean(p && p.desktop_view);
+  }
+
+  function isLiveSharedRow(row, nowMs) {
+    if (!row || typeof row !== 'object') return false;
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const exp = Number(row.share_expires_at_ms);
+    return Number.isFinite(exp) && exp > now;
+  }
+
+  function liveSharedRows(rows, nowMs) {
+    return (Array.isArray(rows) ? rows : []).filter((r) => isLiveSharedRow(r, nowMs));
+  }
+
+  function shareGrantRank(item) {
+    const p = (item && item.permissions) || {};
+    return (
+      (p.desktop_control ? 16 : 0) +
+      (p.desktop_view ? 8 : 0) +
+      (p.ssh ? 4 : 0) +
+      (p.files_write ? 2 : 0) +
+      (p.files_read ? 1 : 0)
+    );
+  }
+
+  function normalizeSharedDevices(items, nowMs) {
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const bestByDevice = new Map();
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.revoked_at_ms != null) continue;
+      const expiresAt = Number(item.expires_at_ms);
+      if (!Number.isFinite(expiresAt) || expiresAt <= now) continue;
+      if (item.device_deleted) continue;
+      if (!isHex24(item.id) || !isHex24(item.device_id)) continue;
+      const devId = String(item.device_id).toLowerCase();
+      const prev = bestByDevice.get(devId);
+      if (!prev) {
+        bestByDevice.set(devId, item);
+        continue;
+      }
+      const rankDiff = shareGrantRank(item) - shareGrantRank(prev);
+      const expDiff = expiresAt - Number(prev.expires_at_ms);
+      if (rankDiff > 0 || (rankDiff === 0 && (expDiff > 0 || (expDiff === 0 && String(item.id) < String(prev.id))))) {
+        bestByDevice.set(devId, item);
+      }
+    }
+    const out = [];
+    for (const [devId, item] of bestByDevice) {
+      const rawPres = String(item.device_presence || '').toLowerCase();
+      const presence = rawPres === 'online' || rawPres === 'stale' || rawPres === 'offline' ? rawPres : 'offline';
+      const perms = item.permissions && typeof item.permissions === 'object' ? item.permissions : {};
+      out.push({
+        kind: 'agent',
+        id: devId,
+        name: item.device_name || shortId(devId),
+        display_name: item.device_display_name || null,
+        os: item.device_os || '',
+        version: item.device_version || '',
+        presence,
+        is_online: presence === 'online',
+        last_seen_at: item.device_last_seen_at || '',
+        tags: [],
+        reachable: presence === 'online',
+        is_self: false,
+        shared: true,
+        share_id: String(item.id).toLowerCase(),
+        share_expires_at_ms: Number(item.expires_at_ms),
+        share_owner: item.owner_username || null,
+        share_permissions: {
+          desktop_view: Boolean(perms.desktop_view),
+          desktop_control: Boolean(perms.desktop_control),
+          ssh: Boolean(perms.ssh),
+          files_read: Boolean(perms.files_read),
+          files_write: Boolean(perms.files_write),
+        },
+        share_ssh_account: item.ssh_account || null,
+        gpu_server: Boolean(item.gpu_server),
+      });
+    }
+    return out;
+  }
+
+  function dedupeSharedAgainstOrg(sharedRows, orgItems, seenOrgIds) {
+    const orgIds = new Set();
+    for (const r of Array.isArray(orgItems) ? orgItems : []) {
+      if (r && r.id) orgIds.add(String(r.id).toLowerCase());
+    }
+    if (seenOrgIds) {
+      for (const id of seenOrgIds) {
+        if (id) orgIds.add(String(id).toLowerCase());
+      }
+    }
+    return (Array.isArray(sharedRows) ? sharedRows : []).filter(
+      (r) => r && r.id && !orgIds.has(String(r.id).toLowerCase()),
+    );
+  }
+
+  function sharedRowMatchesQuery(row, rawQ) {
+    const q = String(rawQ || '').trim().toLowerCase();
+    if (!q) return true;
+    const hay = [row.display_name, row.name, row.id, row.os, row.share_owner, row.version]
+      .filter(Boolean)
+      .map((v) => String(v).toLowerCase());
+    return hay.some((v) => v.includes(q));
+  }
+
+  function filteredSharedRows(sharedRows, orgItems, filters, peerForFn, nowMs, seenOrgIds) {
+    const f = filters || st;
+    const org = f.org !== undefined ? f.org : st.org;
+    if (!isPrimary(org)) return [];
+    if (f.access && f.access !== 'shared') return [];
+    const live = liveSharedRows(sharedRows, nowMs);
+    const deduped = dedupeSharedAgainstOrg(live, orgItems, seenOrgIds);
+    return deduped.filter((row) => {
+      if (!sharedRowMatchesQuery(row, f.q)) return false;
+      if (!rowMatchesServerFilters(row, f)) return false;
+      if (f.link && !rowMatchesLinkFilter(row, f.link, peerForFn)) return false;
+      return true;
+    });
+  }
+
+  function sharedTooltip(row) {
+    const p = (row && row.share_permissions) || {};
+    const caps = [];
+    if (p.desktop_control || p.desktop_view) caps.push(t('dv.share.capDesktop', null, 'Desktop'));
+    if (p.ssh) caps.push(t('dv.share.capSsh', null, 'SSH'));
+    if (p.files_read || p.files_write) caps.push(t('dv.share.capFiles', null, 'Files'));
+    const capsText = caps.length ? caps.join(' · ') : t('dv.share.capNone', null, 'Limited');
+    if (row && row.share_owner) {
+      return t('dv.chip.sharedTip', { owner: row.share_owner, caps: capsText }, 'Shared by ' + row.share_owner + ' · ' + capsText);
+    }
+    return t('dv.chip.sharedTipNoOwner', { caps: capsText }, 'Shared device · ' + capsText);
   }
 
   function filterRowsLocally(rows, filters, peerForFn, includeServerDims) {
@@ -726,17 +876,25 @@
       build(td) {
         const s = {
           agentId: null,
+          shareId: null,
+          shareExpiresAtMs: null,
         };
 
         const btn = el('button', 'sm', t('dv.action.connect', null, 'Connect'));
         btn.type = 'button';
         btn.title = t('dv.action.connectTip', null, 'Remote control (does not lock the remote screen)');
         btn.addEventListener('click', async () => {
-          if (!s.agentId || !isPersonalReady()) return;
+          if ((!s.agentId && !s.shareId) || !isPersonalReady()) return;
+          if (s.shareId && !(Number.isFinite(s.shareExpiresAtMs) && s.shareExpiresAtMs > Date.now())) {
+            paint();
+            return;
+          }
           const epoch = epochNow();
           btn.disabled = true;
           try {
-            const where = await invoke('cmd_open_remote', { agentId: s.agentId, org: orgArg() });
+            const where = s.shareId
+              ? await invoke('cmd_open_shared_remote', { shareId: s.shareId })
+              : await invoke('cmd_open_remote', { agentId: s.agentId, org: orgArg() });
             if (!isPersonalReady() || epoch !== epochNow()) return;
             btn.classList.remove('is-error');
             st.viewerNote = viewerNoteFor(where);
@@ -748,7 +906,7 @@
             }
           } catch (err) {
             if (!isPersonalReady() || epoch !== epochNow()) return;
-            btn.title = formatErr(err, 'open_remote');
+            btn.title = formatErr(err, s.shareId ? 'open_shared_remote' : 'open_remote');
             btn.classList.add('is-error');
             st.viewerNote = null;
           } finally {
@@ -761,10 +919,31 @@
         return s;
       },
       update(s, row) {
+        const prevAgent = s.agentId;
+        const prevShare = s.shareId;
         // Agents only (a tunnel client has no screen), never this device.
-        const ok = row.kind === 'agent' && !row.is_self && isHex24(row.id);
-        s.agentId = ok ? row.id : null;
-        s.btn.hidden = !ok;
+        if (row.shared) {
+          const ok =
+            row.kind === 'agent' &&
+            !row.is_self &&
+            isHex24(row.share_id) &&
+            isLiveSharedRow(row) &&
+            hasActionableSharePermissions(row);
+          s.shareId = ok ? row.share_id : null;
+          s.shareExpiresAtMs = ok ? Number(row.share_expires_at_ms) : null;
+          s.agentId = ok && isHex24(row.id) ? row.id : null;
+          s.btn.hidden = !ok;
+        } else {
+          const ok = row.kind === 'agent' && !row.is_self && isHex24(row.id);
+          s.shareId = null;
+          s.shareExpiresAtMs = null;
+          s.agentId = ok ? row.id : null;
+          s.btn.hidden = !ok;
+        }
+        if (s.agentId !== prevAgent || s.shareId !== prevShare) {
+          s.btn.classList.remove('is-error');
+          s.btn.title = t('dv.action.connectTip', null, 'Remote control (does not lock the remote screen)');
+        }
       },
     },
     {
@@ -877,16 +1056,38 @@
         s.sub.hidden = !showSub;
         const zone = formatDeviceZone(row);
         const lang = window.MeshHarborI18n ? window.MeshHarborI18n.getLang() : 'en';
+        const sp = row.shared && row.share_permissions ? row.share_permissions : null;
+        const shareKey = row.shared
+          ? 'sh:' +
+            (row.share_id || '') +
+            ':' +
+            (row.share_owner || '') +
+            ':' +
+            (sp
+              ? (sp.desktop_view ? 'v' : '') +
+                (sp.desktop_control ? 'c' : '') +
+                (sp.ssh ? 's' : '') +
+                (sp.files_read ? 'r' : '') +
+                (sp.files_write ? 'w' : '')
+              : '') +
+            '|'
+          : '';
         const chipKey =
           lang +
           '|' +
           (row.is_self ? 's' : '') +
           (row.ephemeral ? 'e' : '') +
+          shareKey +
           (row.invite ? 'i:' + row.invite.joined_at + '/' + row.invite.access_until + '|' : '') +
           (zone.hasZone ? (zone.pinned ? 'zp:' : 'za:') + zone.zoneLabel : '');
         if (chipKey !== s.chipKey) {
           const chips = [];
           if (row.is_self) chips.push(el('span', 'chip chip-self', t('dv.chip.thisDevice', null, 'this device')));
+          if (row.shared) {
+            const c = el('span', 'chip chip-shared', t('dv.chip.shared', null, 'Shared'));
+            c.title = sharedTooltip(row);
+            chips.push(c);
+          }
           if (row.ephemeral) {
             const c = el('span', 'chip chip-warn', t('dv.chip.ephemeral', null, 'ephemeral'));
             c.title = t('dv.chip.ephemeralTip', null, 'Removes itself after inactivity or on a clean shutdown; removal is final');
@@ -960,6 +1161,27 @@
           s.badge.hidden = true;
           setText(s.rtt, '');
           setText(s.note, t('dv.chip.thisDevice', null, 'this device'));
+          return;
+        }
+        if (row.shared) {
+          s.badge.hidden = false;
+          setText(s.rtt, '');
+          if (s.rtt && s.rtt.classList) s.rtt.classList.remove('is-probing');
+          if (row.presence === 'online') {
+            setClass(s.badge, 'badge badge-shared');
+            setText(s.badge, t('dv.conn.shared', null, 'Shared'));
+            s.badge.title = t('dv.conn.sharedOnlineTip', null, 'Reachable via shared remote session');
+          } else if (row.presence === 'stale') {
+            setClass(s.badge, 'badge badge-tunnel');
+            setText(s.badge, presenceLabel('stale'));
+            s.badge.title = t('dv.conn.sharedOfflineTip', null, 'Shared device is not currently reachable');
+          } else {
+            setClass(s.badge, 'badge badge-offline');
+            setText(s.badge, connLabel('offline'));
+            s.badge.title = t('dv.conn.sharedOfflineTip', null, 'Shared device is not currently reachable');
+          }
+          setText(s.note, '');
+          s.note.title = '';
           return;
         }
         const p = ctx.peerFor(row);
@@ -1410,16 +1632,26 @@
     clearTimeout(st.timer);
     st.timer = null;
     const org = st.org;
+    const isPrimaryOrg = isPrimary(org);
     const mine = ++st.seq;
     const epoch = get ? get('authEpoch') : 0;
     st.inFlight += 1;
     if (opts && opts.loading) $('dv-grid').classList.add('is-loading');
-    let page = null;
-    let failure = null;
+    const devicesPromise = invoke('cmd_devices', buildDevicesQueryPayload(st, orgArg())).then(
+      (res) => ({ ok: true, res }),
+      (err) => ({ ok: false, err }),
+    );
+    const sharesPromise =
+      isPersonalReady() && isPrimaryOrg
+        ? invoke('cmd_received_device_shares').then(
+            (res) => ({ ok: true, res }),
+            () => ({ ok: false, res: null }),
+          )
+        : Promise.resolve({ ok: false, res: null });
+    let devOutcome = null;
+    let sharesOutcome = null;
     try {
-      page = await invoke('cmd_devices', buildDevicesQueryPayload(st, orgArg()));
-    } catch (err) {
-      failure = parseFailure(err);
+      [devOutcome, sharesOutcome] = await Promise.all([devicesPromise, sharesPromise]);
     } finally {
       st.inFlight -= 1;
       if (st.inFlight === 0) $('dv-grid').classList.remove('is-loading');
@@ -1428,10 +1660,43 @@
     if (!isPersonalReady() || (get && get('authEpoch') !== epoch) || org !== st.org || mine < st.applied) return;
     st.applied = mine;
     st.lastAskAt = Date.now();
+    if (!isPrimaryOrg) {
+      st.sharedRows = [];
+    } else if (sharesOutcome && sharesOutcome.ok) {
+      const shareItems = sharesOutcome.res && Array.isArray(sharesOutcome.res.items) ? sharesOutcome.res.items : [];
+      st.sharedRows = normalizeSharedDevices(shareItems);
+    } else {
+      // Never retain stale/possibly revoked/expired shared rows across failed refreshes.
+      st.sharedRows = [];
+    }
+    const page = devOutcome && devOutcome.ok ? devOutcome.res : null;
+    const failure = devOutcome && !devOutcome.ok ? parseFailure(devOutcome.err) : null;
     if (page) {
-      // The list shrank under a later page (a search, a removal): step back.
-      if ((page.items || []).length === 0 && page.total > 0 && st.page > 1) {
-        st.page = Math.max(1, Number(page.total_pages) || 1);
+      const pagePerPage = Number(page.per_page) || st.perPage;
+      const pageTotal = Number(page.total) || 0;
+      if (pageTotal <= pagePerPage && (Number(page.page) || 1) === 1) {
+        st.seenOrgIds.clear();
+      }
+      for (const item of page.items || []) {
+        if (item && item.id) st.seenOrgIds.add(String(item.id).toLowerCase());
+      }
+      const extraSharedCount =
+        !st.access && isPrimaryOrg
+          ? filteredSharedRows(
+              st.sharedRows,
+              page.items || [],
+              st,
+              liveContext().peerFor,
+              undefined,
+              st.seenOrgIds,
+            ).length
+          : 0;
+      const effectiveTotal = pageTotal + extraSharedCount;
+      const effectiveTotalPages = Math.max(1, Math.ceil(effectiveTotal / pagePerPage));
+      // The list shrank under a later page (a search, a removal): step back,
+      // while still allowing trailing shared-only pages after orgTotalPages.
+      if (st.access !== 'shared' && effectiveTotal > 0 && st.page > effectiveTotalPages && st.page > 1) {
+        st.page = effectiveTotalPages;
         void refresh({ force: true });
         return;
       }
@@ -1443,7 +1708,7 @@
     } else {
       st.error = failure;
       st.failures += 1;
-      if (LEGACY[failure.code]) {
+      if (failure && LEGACY[failure.code]) {
         st.mode = 'legacy';
         st.lastPage = null;
       }
@@ -1540,6 +1805,21 @@
     }
   }
 
+  function sortDeviceRows(rows, sortKey, dir) {
+    const out = rows.slice();
+    out.sort((a, b) => {
+      let o;
+      if (!sortKey) {
+        o = (PRESENCE_RANK[a.presence] ?? 3) - (PRESENCE_RANK[b.presence] ?? 3) || localCompare(a, b, 'name');
+      } else {
+        o = localCompare(a, b, sortKey);
+        if (dir === 'desc') o = -o;
+      }
+      return o || String(a.id).localeCompare(String(b.id));
+    });
+    return out;
+  }
+
   /** Search + sort + page the fallback rows here, by the server's rules. */
   function localQuery(rows) {
     const q = st.q.trim().toLowerCase();
@@ -1547,6 +1827,8 @@
       [
         r.name,
         r.display_name,
+        r.id,
+        r.share_owner,
         r.os,
         r.version,
         r.overlay_ip,
@@ -1570,25 +1852,34 @@
       liveContext().peerFor,
       true,
     );
-    out.sort((a, b) => {
-      let o;
-      if (!st.sort) {
-        o = (PRESENCE_RANK[a.presence] ?? 3) - (PRESENCE_RANK[b.presence] ?? 3) || localCompare(a, b, 'name');
-      } else {
-        o = localCompare(a, b, st.sort);
-        if (st.dir === 'desc') o = -o;
-      }
-      return o || String(a.id).localeCompare(String(b.id));
-    });
-    return out;
+    return sortDeviceRows(out, st.sort, st.dir);
   }
 
   function currentRows(dv) {
     if (st.mode === 'server' && st.lastPage) {
       const p = st.lastPage;
       const rawRows = p.items || [];
+      const ctx = liveContext();
+      const extraShared = filteredSharedRows(st.sharedRows, rawRows, st, ctx.peerFor, undefined, st.seenOrgIds);
+      if (st.access === 'shared') {
+        const sortedShared = sortDeviceRows(extraShared, st.sort, st.dir);
+        const totalPages = Math.max(1, Math.ceil(sortedShared.length / st.perPage));
+        const page = Math.min(Math.max(1, st.page), totalPages);
+        st.page = page;
+        const start = (page - 1) * st.perPage;
+        return {
+          rows: sortedShared.slice(start, start + st.perPage),
+          total: sortedShared.length,
+          page,
+          totalPages,
+          perPage: st.perPage,
+          source: 'server',
+          envelope: p,
+          filteredLocally: true,
+          sharedOnly: true,
+        };
+      }
       if (st.link) {
-        const ctx = liveContext();
         const filtered = filterRowsLocally(rawRows, st, ctx.peerFor, false);
         const totalPages = Math.max(1, Number(p.total_pages) || 1);
         return {
@@ -1602,12 +1893,49 @@
           filteredLocally: true,
         };
       }
+      const baseTotal = Number(p.total) || 0;
+      const perPage = Number(p.per_page) || st.perPage;
+      const orgTotalPages = baseTotal > 0 ? Math.max(1, Math.ceil(baseTotal / perPage)) : 0;
+      if (!st.access && extraShared.length > 0) {
+        const sortedShared = sortDeviceRows(extraShared, st.sort, st.dir);
+        const mergedTotal = baseTotal + sortedShared.length;
+        const mergedTotalPages = Math.max(1, Math.ceil(mergedTotal / perPage));
+        const pageNum = Math.min(Math.max(1, st.page), mergedTotalPages);
+        st.page = pageNum;
+        let mergedRows;
+        if (baseTotal === 0) {
+          const start = (pageNum - 1) * perPage;
+          mergedRows = sortedShared.slice(start, start + perPage);
+        } else if (orgTotalPages === 1 && rawRows.length + sortedShared.length <= perPage) {
+          mergedRows = sortDeviceRows(rawRows.concat(sortedShared), st.sort, st.dir);
+        } else if (pageNum < orgTotalPages) {
+          mergedRows = rawRows;
+        } else if (pageNum === orgTotalPages) {
+          const remainingSlots = Math.max(0, perPage - rawRows.length);
+          mergedRows = remainingSlots > 0 ? rawRows.concat(sortedShared.slice(0, remainingSlots)) : rawRows;
+        } else {
+          const orgLastPageLen = baseTotal - (orgTotalPages - 1) * perPage;
+          const sharedOnOrgLastPage = Math.max(0, perPage - orgLastPageLen);
+          const sharedStart = sharedOnOrgLastPage + (pageNum - orgTotalPages - 1) * perPage;
+          mergedRows = sortedShared.slice(sharedStart, sharedStart + perPage);
+        }
+        return {
+          rows: mergedRows,
+          total: mergedTotal,
+          page: pageNum,
+          totalPages: mergedTotalPages,
+          perPage,
+          source: 'server',
+          envelope: p,
+        };
+      }
+      const pageNum = Number(p.page) || st.page;
       return {
         rows: rawRows,
-        total: Number(p.total) || 0,
-        page: Number(p.page) || st.page,
+        total: baseTotal,
+        page: pageNum,
         totalPages: Math.max(1, Number(p.total_pages) || 1),
-        perPage: Number(p.per_page) || st.perPage,
+        perPage,
         source: 'server',
         envelope: p,
       };
@@ -1617,7 +1945,13 @@
     if (st.mode === 'server' && !st.error) {
       return { rows: [], total: 0, page: 1, totalPages: 1, perPage: st.perPage, source: 'loading' };
     }
-    const all = localQuery(legacyRows(dv));
+    const baseLegacy = legacyRows(dv);
+    const activeSharedLegacy = liveSharedRows(st.sharedRows);
+    const mergedLegacy =
+      isPrimary(st.org) && activeSharedLegacy.length > 0
+        ? baseLegacy.concat(dedupeSharedAgainstOrg(activeSharedLegacy, baseLegacy))
+        : baseLegacy;
+    const all = localQuery(mergedLegacy);
     const totalPages = Math.max(1, Math.ceil(all.length / st.perPage));
     const page = Math.min(Math.max(1, st.page), totalPages);
     st.page = page; // a search that shrank the list must not strand the pager
@@ -1633,7 +1967,8 @@
   }
 
   /** Why a server list is short, from its envelope. */
-  function overlayNote(p, searched) {
+  function overlayNote(p, searched, effectiveTotal) {
+    const total = effectiveTotal != null ? effectiveTotal : Number(p.total) || 0;
     switch (p.overlay) {
       case 'no_node':
         return t(
@@ -1647,16 +1982,16 @@
         return t('dv.note.unavailable', null, 'This server has no private-network module, so only this device is listed.');
       default:
         if (searched) {
-          return (Number(p.total) || 0) === 0
+          return total === 0
             ? t('dv.note.noSearchMatch', { q: st.q.trim() }, 'No devices match “' + st.q.trim() + '”.')
             : null;
         }
         if (hasActiveFilters()) {
-          return (Number(p.total) || 0) === 0
+          return total === 0
             ? t('dv.note.noFilterMatch', null, 'No devices match the active filters.')
             : null;
         }
-        if ((Number(p.total) || 0) > 1) return null;
+        if (total > 1) return null;
         return p.acl_mode === 'enforce'
           ? t('dv.note.aclEmpty', null, 'Your organization’s access rules (ACL enforce) let this device see no other device.')
           : t('dv.note.noOthers', null, 'No other devices are on your private network yet.');
@@ -1694,10 +2029,19 @@
           ' to see every device your private network lets it see.',
       );
     } else if (v.source === 'server') {
-      note =
-        v.filteredLocally && v.rows.length === 0
-          ? t('dv.note.noFilterMatch', null, 'No devices match the active filters.')
-          : overlayNote(v.envelope, searched);
+      if (v.sharedOnly) {
+        note =
+          v.rows.length === 0
+            ? searched
+              ? t('dv.note.noSearchMatch', { q: st.q.trim() }, 'No devices match “' + st.q.trim() + '”.')
+              : t('dv.note.noFilterMatch', null, 'No devices match the active filters.')
+            : null;
+      } else {
+        note =
+          v.filteredLocally && v.rows.length === 0
+            ? t('dv.note.noFilterMatch', null, 'No devices match the active filters.')
+            : overlayNote(v.envelope, searched, v.total);
+      }
       if (st.error) {
         warn = t(
           'dv.note.stale',
@@ -1909,6 +2253,8 @@
     mesh.applied = ++mesh.seq;
     mapFeed.applied = ++mapFeed.seq;
     st.lastPage = null;
+    st.sharedRows = [];
+    st.seenOrgIds.clear();
     st.lastGoodAt = 0;
     st.lastAskAt = 0;
     st.error = null;
@@ -2021,6 +2367,9 @@
     }
     hide($('devices-unavailable'));
     show($('devices-content'));
+    if (st.sharedRows.length > 0) {
+      st.sharedRows = liveSharedRows(st.sharedRows);
+    }
     paintOrgs(dv);
     paintFilterControls();
     const v = currentRows(dv);
@@ -2218,6 +2567,8 @@
     st.org = label;
     st.page = 1;
     st.lastPage = null;
+    st.sharedRows = [];
+    st.seenOrgIds.clear();
     st.error = null;
     st.failures = 0;
     st.mode = 'server';
@@ -2240,7 +2591,10 @@
 
   /** A person changed the question: page 1 (unless paging), ask at once. */
   function requery(resetPage) {
-    if (resetPage) st.page = 1;
+    if (resetPage) {
+      st.page = 1;
+      st.seenOrgIds.clear();
+    }
     grid.setSort(st.sort, st.dir);
     paint(); // the fallback rows re-query locally; a server page stays until the answer
     void refresh({ force: true, loading: true });
@@ -2248,12 +2602,39 @@
 
   function paintFilterControls() {
     const facets = st.lastPage && st.lastPage.facets ? st.lastPage.facets : null;
+    const dedupedShared = isPrimary(st.org)
+      ? dedupeSharedAgainstOrg(
+          liveSharedRows(st.sharedRows),
+          (st.lastPage && st.lastPage.items) || [],
+          st.seenOrgIds,
+        ).filter((r) => sharedRowMatchesQuery(r, st.q))
+      : [];
+    const sharedTotal = dedupedShared.length;
+    const sharedOnline = dedupedShared.filter((r) => r.presence === 'online').length;
+    const sharedOffline = dedupedShared.filter((r) => r.presence === 'offline').length;
     const pillLabels = {
-      all: { key: 'dv.filters.all', fallback: 'All', count: facets ? facets.total : null },
-      online: { key: 'dv.filters.online', fallback: 'Online', count: facets ? facets.online : null },
-      offline: { key: 'dv.filters.offline', fallback: 'Offline', count: facets ? facets.offline : null },
+      all: {
+        key: 'dv.filters.all',
+        fallback: 'All',
+        count: facets ? facets.total + sharedTotal : sharedTotal > 0 ? sharedTotal : null,
+      },
+      online: {
+        key: 'dv.filters.online',
+        fallback: 'Online',
+        count: facets ? facets.online + sharedOnline : sharedTotal > 0 ? sharedOnline : null,
+      },
+      offline: {
+        key: 'dv.filters.offline',
+        fallback: 'Offline',
+        count: facets ? facets.offline + sharedOffline : sharedTotal > 0 ? sharedOffline : null,
+      },
       owned: { key: 'dv.filters.owned', fallback: 'Owned', count: facets ? facets.owned : null },
       invited: { key: 'dv.filters.invited', fallback: 'Invited', count: facets ? facets.invited : null },
+      shared: {
+        key: 'dv.filters.shared',
+        fallback: 'Shared',
+        count: facets || sharedTotal > 0 ? sharedTotal : null,
+      },
     };
     const isAllPill = !st.presence && !st.access;
     const pillsRoot = $('dv-filter-pills');
@@ -2268,7 +2649,8 @@
         (kind === 'online' && st.presence === 'online') ||
         (kind === 'offline' && st.presence === 'offline') ||
         (kind === 'owned' && st.access === 'owned') ||
-        (kind === 'invited' && st.access === 'invited');
+        (kind === 'invited' && st.access === 'invited') ||
+        (kind === 'shared' && st.access === 'shared');
       if (btn.classList) btn.classList.toggle('is-active', isActive);
       btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
       const spec = pillLabels[kind];
@@ -2341,7 +2723,7 @@
           st.access = '';
         } else if (kind === 'online' || kind === 'offline') {
           st.presence = st.presence === kind ? '' : kind;
-        } else if (kind === 'owned' || kind === 'invited') {
+        } else if (kind === 'owned' || kind === 'invited' || kind === 'shared') {
           st.access = st.access === kind ? '' : kind;
         }
         paintFilterControls();
@@ -2543,7 +2925,9 @@
         return;
       }
       paintOrgs(dv);
-      if (st.link) {
+      if (st.sharedRows.some((r) => !isLiveSharedRow(r))) {
+        paint();
+      } else if (st.link) {
         const v = currentRows(dv);
         grid.render(v.rows);
         paintPager(v);
@@ -2623,6 +3007,12 @@
     buildDevicesQueryPayload,
     rowMatchesLinkFilter,
     filterRowsLocally,
+    normalizeSharedDevices,
+    isLiveSharedRow,
+    dedupeSharedAgainstOrg,
+    filteredSharedRows,
+    hasActionableSharePermissions,
+    sharedTooltip,
     resetFilters,
     getFilterState: () => ({
       presence: st.presence,

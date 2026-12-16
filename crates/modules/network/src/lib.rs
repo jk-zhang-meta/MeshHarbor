@@ -789,6 +789,10 @@ impl Module for NetworkState {
                 put(routes::vpn::put_gateway_config),
             )
             .route(
+                "/gateway/{agent_id}/exit-scope",
+                put(routes::vpn::put_gateway_exit_scope),
+            )
+            .route(
                 "/gateway/{agent_id}/probe",
                 post(routes::vpn::probe_gateway),
             );

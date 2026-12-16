@@ -238,6 +238,8 @@ export interface VpnManageableGatewaySummary {
   apply_state: VpnGatewayApplyState
   firewall_backend?: string | null
   gateway_modes?: string[]
+  allowed_exit_node_ids?: string[]
+  grant_exit_node_ids?: string[]
 }
 
 export interface VpnUserProfileWire {
@@ -361,6 +363,8 @@ export interface VpnTopologyPayload {
   tls_fallback_enabled?: boolean | null
   live_connections?: VpnLiveConnection[]
   rule_providers?: Record<string, VpnRuleProviderEntry> | null
+  allowed_exit_node_ids?: string[]
+  grant_exit_node_ids?: string[]
 }
 
 export interface PutVpnProfileRequest {
@@ -636,6 +640,8 @@ export interface VpnGatewayStatusResponse {
   tls_fallback_enabled?: boolean | null
   live_connections?: VpnLiveConnection[]
   rule_providers?: Record<string, VpnRuleProviderEntry> | null
+  allowed_exit_node_ids?: string[]
+  grant_exit_node_ids?: string[]
 }
 
 export interface PutVpnGatewayConfigRequest {
@@ -653,6 +659,11 @@ export interface PutVpnGatewayConfigRequest {
   dns_port: number
   allow_lan_proxy: boolean
   entitlement_user_id?: string | null
+  allowed_exit_node_ids?: string[]
+}
+
+export interface PutVpnDeviceExitScopeRequest {
+  allowed_exit_node_ids: string[]
 }
 
 export interface ProbeVpnGatewayRequest {
@@ -2391,6 +2402,20 @@ export const vpnApi = {
     )
   },
 
+  putDeviceExitScope(
+    tenantId: string,
+    agentId: string,
+    allowedExitNodeIds: string[],
+  ): Promise<VpnGatewayStatusResponse> {
+    const body: PutVpnDeviceExitScopeRequest = {
+      allowed_exit_node_ids: allowedExitNodeIds,
+    }
+    return api.put<VpnGatewayStatusResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/gateway/${encodeURIComponent(agentId)}/exit-scope`,
+      body,
+    )
+  },
+
   probeGateway(
     tenantId: string,
     agentId: string,
@@ -2429,4 +2454,12 @@ export function calibrateVpnNodeQuota(
   payload: CalibrateVpnNodeQuotaRequest,
 ): Promise<VpnAdminNodeView> {
   return vpnApi.calibrateNodeQuota(tenantId, nodeId, payload)
+}
+
+export function putVpnDeviceExitScope(
+  tenantId: string,
+  agentId: string,
+  allowedExitNodeIds: string[],
+): Promise<VpnGatewayStatusResponse> {
+  return vpnApi.putDeviceExitScope(tenantId, agentId, allowedExitNodeIds)
 }

@@ -1479,7 +1479,20 @@
         "loadFailedHint": "加载设备配置失败，请重试成功后再进行修改。",
         "retryLoad": "重试",
         "conflictError": "该设备配置已在其他会话中被同时修改，已恢复最新服务端状态，请重新操作。",
-        "proxyEnvDefaultPortHint": "默认端口 {port}（如设备已自定义监听端口请相应调整）"
+        "proxyEnvDefaultPortHint": "默认端口 {port}（如设备已自定义监听端口请相应调整）",
+        "exitScopeTitle": "允许访问的落地节点",
+        "exitScopeSub": "限定该设备可访问的落地节点；保存后远程设备模板与代理视图将自动适配，无需重启 VPN。",
+        "exitScopeInheritAll": "继承全部",
+        "exitScopeApply": "应用范围",
+        "exitScopeAllBadge": "全部节点（继承账号）",
+        "exitScopeCountBadge": "{count} 个落地节点",
+        "exitScopeScopedPill": "已限定：{count} 个落地节点",
+        "exitScopeUnsaved": "未保存",
+        "exitScopeNoExits": "当前账号暂无可用落地节点。",
+        "exitScopeSavedInherit": "已恢复继承账号全部落地节点，模板已自动适配。",
+        "exitScopeSavedCount": "已更新为 {count} 个允许落地节点，模板已自动适配。",
+        "exitScopeUnavailable": "已失效 ({id})",
+        "exitScopeUnavailableTip": "点击移除已失效落地节点（{id}）"
       },
       "state": {
         "pending": "待同步",

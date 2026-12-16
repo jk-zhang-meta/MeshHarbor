@@ -2246,6 +2246,7 @@ pub fn build_topology_payload_pure_with_carrier(
             template_id: None,
             template_sha256: None,
             available_templates: Vec::new(),
+            scope_rev: 0,
         };
     }
 
@@ -2430,6 +2431,7 @@ pub fn build_topology_payload_pure_with_carrier(
         template_id: None,
         template_sha256: None,
         available_templates: Vec::new(),
+        scope_rev: 0,
     }
 }
 
@@ -2955,10 +2957,484 @@ pub fn build_node_auth_table_pure_with_carrier(
 /// Whether the server should push `ServerMsg::VpnGatewayConfig` when a router
 /// gateway agent connects (first connect or pending convergence).
 pub fn should_reconcile_gateway_on_connect(cfg: &VpnGatewayConfig, is_first_connect: bool) -> bool {
-    cfg.desired_rev > 0
+    should_push_gateway_config(cfg)
         && (is_first_connect
             || cfg.applied_rev < cfg.desired_rev
             || cfg.apply_state != VpnGatewayApplyStateDb::Applied)
+}
+
+/// Whether a [`VpnGatewayConfig`] row represents an active declarative gateway
+/// configuration that may emit `ServerMsg::VpnGatewayConfig` (`desired_rev > 0`).
+///
+/// When `desired_rev == 0`, the row ONLY stores non-disruptive per-device
+/// metadata (such as `allowed_exit_node_ids`) for a locally-managed client
+/// device; the server MUST emit `ServerMsg::VpnTopology` ONLY so the device's
+/// locally running VPN state is NEVER overwritten or stopped.
+pub fn should_push_gateway_config(cfg: &VpnGatewayConfig) -> bool {
+    cfg.desired_rev > 0
+}
+
+fn canonical_region_group_name(region_code: &str) -> String {
+    match region_code.trim().to_ascii_uppercase().as_str() {
+        "HK" => "🇭🇰 香港".to_string(),
+        "TW" => "🇹🇼 台湾".to_string(),
+        "JP" => "🇯🇵 日本".to_string(),
+        "KR" => "🇰🇷 韩国".to_string(),
+        "SG" => "🇸🇬 新加坡".to_string(),
+        "US" => "🇺🇸 美国".to_string(),
+        "CA" => "🇨🇦 加拿大".to_string(),
+        "GB" | "UK" => "🇬🇧 英国".to_string(),
+        "DE" => "🇩🇪 德国".to_string(),
+        "FR" => "🇫🇷 法国".to_string(),
+        "NL" => "🇳🇱 荷兰".to_string(),
+        "ES" => "🇪🇸 西班牙".to_string(),
+        "IT" => "🇮🇹 意大利".to_string(),
+        "CH" => "🇨🇭 瑞士".to_string(),
+        "SE" => "🇸🇪 瑞典".to_string(),
+        "FI" => "🇫🇮 芬兰".to_string(),
+        "RU" => "🇷🇺 俄罗斯".to_string(),
+        "TR" => "🇹🇷 土耳其".to_string(),
+        "AE" => "🇦🇪 阿联酋".to_string(),
+        "IN" => "🇮🇳 印度".to_string(),
+        "PH" => "🇵🇭 菲律宾".to_string(),
+        "MY" => "🇲🇾 马来西亚".to_string(),
+        "ID" => "🇮🇩 印尼".to_string(),
+        "TH" => "🇹🇭 泰国".to_string(),
+        "VN" => "🇻🇳 越南".to_string(),
+        "AU" => "🇦🇺 澳大利亚".to_string(),
+        "NZ" => "🇳🇿 新西兰".to_string(),
+        "BR" => "🇧🇷 巴西".to_string(),
+        "AR" => "🇦🇷 阿根廷".to_string(),
+        "ZA" => "🇿🇦 南非".to_string(),
+        "EG" => "🇪🇬 埃及".to_string(),
+        "" | "OTHER" => "🌍 其它地区".to_string(),
+        other => format!("🌍 {other}"),
+    }
+}
+
+fn split_name_prefix_and_paren(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim().trim_start_matches("📍").trim();
+    if let Some(idx) = trimmed.find(['(', '（']) {
+        let prefix = trimmed[..idx].trim();
+        let rest = &trimmed[idx..];
+        let inner = rest
+            .strip_prefix('(')
+            .or_else(|| rest.strip_prefix('（'))
+            .unwrap_or(rest);
+        let paren = inner
+            .split([')', '）'])
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        (prefix, paren)
+    } else {
+        (trimmed, None)
+    }
+}
+
+fn ascii_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+}
+
+fn compact_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn match_city_segment(segment: &str) -> Option<&'static str> {
+    if segment.is_empty() {
+        return None;
+    }
+
+    let cjk_cities: &[(&str, &[&str])] = &[
+        ("HongKong", &["香港", "九龙", "中环", "新界"]),
+        ("Taipei", &["台北"]),
+        ("Tokyo", &["東京", "东京"]),
+        ("Osaka", &["大阪"]),
+        ("Seoul", &["首尔"]),
+        ("Singapore", &["新加坡", "狮城"]),
+        ("LosAngeles", &["洛杉矶"]),
+        ("Houston", &["休斯顿", "休士顿"]),
+        ("SanJose", &["圣何塞"]),
+        ("Seattle", &["西雅图"]),
+        ("NewYork", &["纽约"]),
+        ("Dallas", &["达拉斯"]),
+        ("Miami", &["迈阿密"]),
+        ("Phoenix", &["凤凰城"]),
+        ("Ashburn", &["阿什本"]),
+        ("Toronto", &["多伦多"]),
+        ("Montreal", &["蒙特利尔"]),
+        ("Vancouver", &["温哥华"]),
+        ("London", &["伦敦"]),
+        ("Frankfurt", &["法兰克福"]),
+        ("Berlin", &["柏林"]),
+        ("Munich", &["慕尼黑"]),
+        ("Paris", &["巴黎"]),
+        ("Amsterdam", &["阿姆斯特丹"]),
+        ("Sydney", &["悉尼"]),
+        ("Melbourne", &["墨尔本"]),
+        ("Zurich", &["苏黎世"]),
+        ("Moscow", &["莫斯科"]),
+        ("Dubai", &["迪拜"]),
+        ("Bangkok", &["曼谷"]),
+        ("Auckland", &["奥克兰"]),
+    ];
+    for &(city, needles) in cjk_cities {
+        if needles.iter().any(|n| segment.contains(n)) {
+            return Some(city);
+        }
+    }
+
+    let compact = compact_alnum_lower(segment);
+    let compact_cities: &[(&str, &[&str])] = &[
+        ("HongKong", &["hongkong"]),
+        ("LosAngeles", &["losangeles"]),
+        ("SanJose", &["sanjose"]),
+        ("NewYork", &["newyork"]),
+        ("KualaLumpur", &["kualalumpur"]),
+        ("SaoPaulo", &["saopaulo"]),
+        ("BuenosAires", &["buenosaires"]),
+        ("CapeTown", &["capetown"]),
+    ];
+    for &(city, needles) in compact_cities {
+        if needles.iter().any(|n| compact.contains(n)) {
+            return Some(city);
+        }
+    }
+
+    for tok in ascii_tokens(segment) {
+        let matched = match tok.as_str() {
+            "hk" | "hkg" | "hongkong" => Some("HongKong"),
+            "tpe" | "taipei" => Some("Taipei"),
+            "tyo" | "tokyo" | "nrt" | "hnd" => Some("Tokyo"),
+            "osa" | "osaka" | "kix" => Some("Osaka"),
+            "sel" | "icn" | "seoul" => Some("Seoul"),
+            "sg" | "sgp" | "sin" | "singapore" => Some("Singapore"),
+            "la" | "lax" | "losangeles" => Some("LosAngeles"),
+            "houston" | "huston" | "iah" | "hou" => Some("Houston"),
+            "sjc" | "sanjose" => Some("SanJose"),
+            "sea" | "seattle" => Some("Seattle"),
+            "nyc" | "jfk" | "ewr" | "newyork" => Some("NewYork"),
+            "dfw" | "dallas" => Some("Dallas"),
+            "mia" | "miami" => Some("Miami"),
+            "ord" | "chicago" => Some("Chicago"),
+            "phx" | "phoenix" => Some("Phoenix"),
+            "iad" | "ashburn" => Some("Ashburn"),
+            "sfo" => Some("SanFrancisco"),
+            "yyz" | "toronto" => Some("Toronto"),
+            "yul" | "montreal" => Some("Montreal"),
+            "yvr" | "vancouver" => Some("Vancouver"),
+            "lon" | "lhr" | "london" => Some("London"),
+            "fra" | "frankfurt" => Some("Frankfurt"),
+            "ber" | "berlin" => Some("Berlin"),
+            "muc" | "munich" => Some("Munich"),
+            "par" | "cdg" | "paris" => Some("Paris"),
+            "ams" | "amsterdam" => Some("Amsterdam"),
+            "syd" | "sydney" => Some("Sydney"),
+            "mel" | "melbourne" => Some("Melbourne"),
+            "bne" | "brisbane" => Some("Brisbane"),
+            "zrh" | "zurich" => Some("Zurich"),
+            "arn" | "stockholm" => Some("Stockholm"),
+            "hel" | "helsinki" => Some("Helsinki"),
+            "mow" | "svo" | "moscow" => Some("Moscow"),
+            "ist" | "istanbul" => Some("Istanbul"),
+            "dxb" | "dubai" => Some("Dubai"),
+            "bom" | "mumbai" => Some("Mumbai"),
+            "mnl" | "manila" => Some("Manila"),
+            "kul" => Some("KualaLumpur"),
+            "cgk" | "jakarta" => Some("Jakarta"),
+            "bkk" | "bangkok" => Some("Bangkok"),
+            "akl" | "auckland" => Some("Auckland"),
+            "jnb" | "johannesburg" => Some("Johannesburg"),
+            "cai" | "cairo" => Some("Cairo"),
+            _ => None,
+        };
+        if matched.is_some() {
+            return matched;
+        }
+    }
+    None
+}
+
+/// Canonical city group name inference matching `meshharbor_vpn_core::templates::infer_exit_city_name`.
+fn infer_exit_city_name(exit_name: &str) -> Option<String> {
+    let (prefix, paren) = split_name_prefix_and_paren(exit_name);
+    if let Some(city) = match_city_segment(prefix) {
+        return Some(city.to_string());
+    }
+    if let Some(inner) = paren
+        && let Some(city) = match_city_segment(inner)
+    {
+        return Some(city.to_string());
+    }
+    None
+}
+
+struct RemovedExitScope {
+    removed_exit_ids: HashSet<String>,
+    removed_exit_names: HashSet<String>,
+    kept_exit_names: HashSet<String>,
+    removed_city_names: HashSet<String>,
+    kept_city_names: HashSet<String>,
+    removed_region_targets: HashSet<String>,
+    removed_region_codes_upper: HashSet<String>,
+    kept_region_codes_upper: HashSet<String>,
+    kept_region_labels: HashSet<String>,
+}
+
+impl RemovedExitScope {
+    fn is_removed_target(&self, raw_target: &str) -> bool {
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.removed_exit_ids.contains(trimmed) {
+            return true;
+        }
+        if self.removed_exit_names.contains(trimmed) && !self.kept_exit_names.contains(trimmed) {
+            return true;
+        }
+        if let Some(stripped) = trimmed.strip_prefix("📍").map(str::trim)
+            && !stripped.is_empty()
+        {
+            if self.removed_exit_names.contains(stripped)
+                && !self.kept_exit_names.contains(stripped)
+                && !self.kept_city_names.contains(stripped)
+            {
+                return true;
+            }
+            if self.removed_city_names.contains(stripped)
+                && !self.kept_city_names.contains(stripped)
+                && !self.kept_exit_names.contains(stripped)
+            {
+                return true;
+            }
+        }
+        if self.removed_region_targets.contains(trimmed)
+            && !self.kept_region_labels.contains(trimmed)
+        {
+            return true;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if self.removed_region_codes_upper.contains(&upper)
+            && !self.kept_region_codes_upper.contains(&upper)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn prune_selections(&self, selections: &mut BTreeMap<String, String>) {
+        selections.retain(|_, target| !self.is_removed_target(target));
+    }
+}
+
+fn apply_device_exit_scope_inner(
+    topo: &mut VpnTopologyPayload,
+    allowed_exit_node_ids: &[ObjectId],
+) -> Option<RemovedExitScope> {
+    if allowed_exit_node_ids.is_empty() {
+        return None;
+    }
+
+    let allowed_hex: HashSet<String> = allowed_exit_node_ids.iter().map(|id| id.to_hex()).collect();
+
+    let mut removed_exit_ids = HashSet::new();
+    let mut removed_exit_names = HashSet::new();
+    let mut kept_exit_names = HashSet::new();
+    let mut removed_city_names = HashSet::new();
+    let mut kept_city_names = HashSet::new();
+    let mut removed_exit_regions: Vec<(String, Option<String>)> = Vec::new();
+
+    for exit in &topo.exits {
+        if allowed_hex.contains(&exit.node_id) {
+            kept_exit_names.insert(exit.name.trim().to_string());
+            if let Some(city) = infer_exit_city_name(&exit.name) {
+                kept_city_names.insert(city);
+            }
+        } else {
+            removed_exit_ids.insert(exit.node_id.clone());
+            removed_exit_names.insert(exit.name.trim().to_string());
+            if let Some(city) = infer_exit_city_name(&exit.name) {
+                removed_city_names.insert(city);
+            }
+            if let Some(code) = exit
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                removed_exit_regions.push((
+                    code.to_string(),
+                    exit.region_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                ));
+            }
+        }
+    }
+
+    topo.exits.retain(|exit| allowed_hex.contains(&exit.node_id));
+
+    let online_by_exit_id: HashMap<String, bool> = topo
+        .exits
+        .iter()
+        .map(|exit| (exit.node_id.clone(), exit.online))
+        .collect();
+
+    let orig_regions: Vec<(String, String)> = topo
+        .regions
+        .iter()
+        .map(|r| (r.region.clone(), r.label.clone()))
+        .collect();
+
+    for region in &mut topo.regions {
+        region
+            .exit_node_ids
+            .retain(|id| online_by_exit_id.contains_key(id));
+        region.online_count = region
+            .exit_node_ids
+            .iter()
+            .filter(|id| online_by_exit_id.get(*id).copied().unwrap_or(false))
+            .count();
+    }
+    topo.regions.retain(|region| !region.exit_node_ids.is_empty());
+
+    let mut kept_region_codes_upper = HashSet::new();
+    let mut kept_region_labels = HashSet::new();
+    for region in &topo.regions {
+        let code_upper = region.region.trim().to_ascii_uppercase();
+        if !code_upper.is_empty() {
+            kept_region_labels.insert(canonical_region_group_name(&code_upper));
+            kept_region_codes_upper.insert(code_upper);
+        }
+        let lbl = region.label.trim();
+        if !lbl.is_empty() {
+            kept_region_labels.insert(lbl.to_string());
+        }
+    }
+    for exit in &topo.exits {
+        if let Some(code) = exit
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let code_upper = code.to_ascii_uppercase();
+            kept_region_labels.insert(canonical_region_group_name(&code_upper));
+            kept_region_codes_upper.insert(code_upper);
+        }
+        if let Some(lbl) = exit
+            .region_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            kept_region_labels.insert(lbl.to_string());
+        }
+    }
+
+    let mut removed_region_codes_upper = HashSet::new();
+    let mut removed_region_targets = HashSet::new();
+    for (orig_code, orig_label) in orig_regions {
+        let code_upper = orig_code.trim().to_ascii_uppercase();
+        if !code_upper.is_empty() && !kept_region_codes_upper.contains(&code_upper) {
+            removed_region_codes_upper.insert(code_upper.clone());
+            removed_region_targets.insert(orig_code.trim().to_string());
+            removed_region_targets.insert(canonical_region_group_name(&code_upper));
+            let lbl = orig_label.trim();
+            if !lbl.is_empty() {
+                removed_region_targets.insert(lbl.to_string());
+            }
+        }
+    }
+    for (code, opt_label) in removed_exit_regions {
+        let code_upper = code.to_ascii_uppercase();
+        if !kept_region_codes_upper.contains(&code_upper) {
+            removed_region_codes_upper.insert(code_upper.clone());
+            removed_region_targets.insert(code);
+            removed_region_targets.insert(canonical_region_group_name(&code_upper));
+            if let Some(lbl) = opt_label {
+                removed_region_targets.insert(lbl);
+            }
+        }
+    }
+
+    topo.transit_policies.retain(|policy| {
+        policy
+            .target_exit_node_id
+            .as_deref()
+            .is_none_or(|id| online_by_exit_id.contains_key(id))
+    });
+
+    let scope = RemovedExitScope {
+        removed_exit_ids,
+        removed_exit_names,
+        kept_exit_names,
+        removed_city_names,
+        kept_city_names,
+        removed_region_targets,
+        removed_region_codes_upper,
+        kept_region_codes_upper,
+        kept_region_labels,
+    };
+
+    if let Some(ref mut profile) = topo.profile {
+        scope.prune_selections(&mut profile.group_selections);
+    }
+
+    Some(scope)
+}
+
+/// Apply optional per-device Exit node allowlist scoping (`allowed_exit_node_ids`)
+/// onto a user-authorized [`VpnTopologyPayload`].
+///
+/// - When `allowed_exit_node_ids` is empty: no-op (inherits full account grant).
+/// - When non-empty:
+///   1. Retains ONLY `topo.exits` whose `node_id` is in `allowed_exit_node_ids`.
+///   2. Filters each `VpnRegionGroup`'s `exit_node_ids` & `online_count` to match
+///      remaining exits and removes regions with 0 remaining exits.
+///   3. Prunes exit-targeted `topo.transit_policies` for removed exits.
+///   4. Prunes `topo.profile.group_selections` entries pointing at removed exits
+///      (`📍 <removed>`, `<removed>`, or exit ID) or removed regions so templates
+///      cleanly fall back to remaining authorized exits.
+pub fn apply_device_exit_scope(
+    topo: &mut VpnTopologyPayload,
+    allowed_exit_node_ids: &[ObjectId],
+) {
+    let _ = apply_device_exit_scope_inner(topo, allowed_exit_node_ids);
+}
+
+/// Derive a strictly monotonic `scope_rev` (Unix ms) from a persisted
+/// [`VpnGatewayConfig`]'s `updated_at` timestamp.
+pub fn gateway_config_scope_rev(cfg: &VpnGatewayConfig) -> u64 {
+    cfg.updated_at.timestamp_millis().max(0) as u64
+}
+
+/// Prepare a `ServerMsg::VpnTopology` payload for a scope-only (`desired_rev == 0`)
+/// per-device update:
+/// - Applies `cfg.allowed_exit_node_ids` (if `cfg` is present),
+/// - Stamps `topo.scope_rev` monotonically from `cfg.updated_at`,
+/// - Clears `topo.profile = None` so an exit-scope edit NEVER overwrites the
+///   agent's locally configured routing mode, template, custom rules, or bypasses.
+pub fn prepare_scope_only_topology_push(
+    topo: &mut VpnTopologyPayload,
+    cfg: Option<&VpnGatewayConfig>,
+) {
+    if let Some(c) = cfg {
+        apply_device_exit_scope(topo, &c.allowed_exit_node_ids);
+        topo.scope_rev = gateway_config_scope_rev(c);
+    } else {
+        topo.scope_rev = 0;
+    }
+    topo.profile = None;
 }
 
 /// Pure monotonic guard checking whether an incoming `applied_rev` status may
@@ -3092,6 +3568,126 @@ pub async fn resolve_effective_vpn_tenant(
     Ok(EffectiveVpnTenant::Local {
         tenant_id: own_tenant_id,
     })
+}
+
+/// Resolve the exact set of active, permanent, approved Exit node IDs that
+/// `entitlement_user_id` is authorized to use in `tenant_id` (including
+/// cross-tenant VPN hub grants when applicable).
+pub async fn resolve_entitlement_allowed_exit_ids(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    entitlement_user_id: ObjectId,
+) -> Result<HashSet<ObjectId>, ApiError> {
+    let eff_tenant = resolve_effective_vpn_tenant(state, tenant_id, entitlement_user_id).await?;
+    match eff_tenant {
+        EffectiveVpnTenant::HubGrant {
+            hub_tenant_id,
+            grant,
+        } => {
+            let live_nodes = state.vpn.list_live_nodes_for_tenant(hub_tenant_id).await?;
+            let temp_agents =
+                collect_temporary_agent_ids(state, hub_tenant_id, &live_nodes).await;
+            let eff = resolve_effective_entitlements(
+                false,
+                false,
+                Some(&grant),
+                &live_nodes,
+                &temp_agents,
+            );
+            Ok(eff.allowed_exit_ids)
+        }
+        EffectiveVpnTenant::Local { tenant_id: tid } => {
+            let ent_is_admin = match resolve_member_vpn_admin(state, tid, entitlement_user_id).await
+            {
+                Ok((_, _, is_admin)) => is_admin,
+                Err(ApiError::NotAMember | ApiError::NotFound(_)) => {
+                    return Ok(HashSet::new());
+                }
+                Err(e) => return Err(e),
+            };
+            let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
+            let temp_agents = collect_temporary_agent_ids(state, tid, &live_nodes).await;
+            let grant = state.vpn.find_grant(tid, entitlement_user_id).await?;
+            let eff = resolve_effective_entitlements(
+                ent_is_admin,
+                false,
+                grant.as_ref(),
+                &live_nodes,
+                &temp_agents,
+            );
+            Ok(eff.allowed_exit_ids)
+        }
+    }
+}
+
+/// Resolve the entitlement user's grant-authorized Exit node hex IDs for UI
+/// device-scope editors (`VpnManageableGatewaySummary.grant_exit_node_ids` and
+/// `VpnGatewayStatusResponse.grant_exit_node_ids`).
+///
+/// - Returns an empty `Vec` when the entitlement user is an unrestricted VPN
+///   admin (so Desktop/Web clients display all exits).
+/// - Returns a sorted non-empty list of authorized Exit node hex IDs when the
+///   entitlement user has a restricted local or cross-tenant hub grant.
+pub async fn resolve_entitlement_grant_exit_node_ids(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    entitlement_user_id: ObjectId,
+) -> Result<Vec<String>, ApiError> {
+    let eff_tenant = resolve_effective_vpn_tenant(state, tenant_id, entitlement_user_id).await?;
+    match eff_tenant {
+        EffectiveVpnTenant::HubGrant {
+            hub_tenant_id,
+            grant,
+        } => {
+            let live_nodes = state.vpn.list_live_nodes_for_tenant(hub_tenant_id).await?;
+            let temp_agents =
+                collect_temporary_agent_ids(state, hub_tenant_id, &live_nodes).await;
+            let eff = resolve_effective_entitlements(
+                false,
+                false,
+                Some(&grant),
+                &live_nodes,
+                &temp_agents,
+            );
+            let mut ids: Vec<String> = eff
+                .allowed_exit_ids
+                .into_iter()
+                .map(|id| id.to_hex())
+                .collect();
+            ids.sort();
+            Ok(ids)
+        }
+        EffectiveVpnTenant::Local { tenant_id: tid } => {
+            let ent_is_admin = match resolve_member_vpn_admin(state, tid, entitlement_user_id).await
+            {
+                Ok((_, _, is_admin)) => is_admin,
+                Err(ApiError::NotAMember | ApiError::NotFound(_)) => {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e),
+            };
+            if ent_is_admin {
+                return Ok(Vec::new());
+            }
+            let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
+            let temp_agents = collect_temporary_agent_ids(state, tid, &live_nodes).await;
+            let grant = state.vpn.find_grant(tid, entitlement_user_id).await?;
+            let eff = resolve_effective_entitlements(
+                false,
+                false,
+                grant.as_ref(),
+                &live_nodes,
+                &temp_agents,
+            );
+            let mut ids: Vec<String> = eff
+                .allowed_exit_ids
+                .into_iter()
+                .map(|id| id.to_hex())
+                .collect();
+            ids.sort();
+            Ok(ids)
+        }
+    }
 }
 
 /// Look up `personal_access_owner_id` for an agent (preferring its live
@@ -3453,6 +4049,7 @@ fn build_manageable_gateways_pure(
     cfg_by_agent: &HashMap<ObjectId, VpnGatewayConfig>,
     personal_owner_by_agent: &HashMap<ObjectId, Option<ObjectId>>,
     live_online_agents: &HashSet<ObjectId>,
+    grant_exit_node_ids_by_user: &HashMap<ObjectId, Vec<String>>,
 ) -> Vec<VpnManageableGatewaySummary> {
     let mut out = Vec::new();
     for a in active_agents {
@@ -3482,6 +4079,11 @@ fn build_manageable_gateways_pure(
         let live_caps = cfg
             .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
             .or_else(|| caps.cloned());
+        let entitlement_uid = cfg.map(|c| c.entitlement_user_id).unwrap_or(a.owner_user_id);
+        let grant_exit_node_ids = grant_exit_node_ids_by_user
+            .get(&entitlement_uid)
+            .cloned()
+            .unwrap_or_default();
         out.push(VpnManageableGatewaySummary {
             agent_id: aid.to_hex(),
             name: a.display_name.clone().unwrap_or_else(|| a.name.clone()),
@@ -3497,6 +4099,15 @@ fn build_manageable_gateways_pure(
                 .unwrap_or(VpnGatewayApplyState::Pending),
             firewall_backend: live_caps.as_ref().and_then(|c| c.firewall_backend.clone()),
             gateway_modes: live_caps.map(|c| c.gateway_modes).unwrap_or_default(),
+            allowed_exit_node_ids: cfg
+                .map(|c| {
+                    c.allowed_exit_node_ids
+                        .iter()
+                        .map(|id| id.to_hex())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            grant_exit_node_ids,
         });
     }
     sort_manageable_gateways(&mut out);
@@ -3517,11 +4128,17 @@ async fn build_manageable_gateways_list(
     let Some(tenant_id) = tenant.id else {
         return Vec::new();
     };
-    let configs = state
-        .vpn
-        .list_gateway_configs(tenant_id)
-        .await
-        .unwrap_or_default();
+    let configs = match state.vpn.list_gateway_configs(tenant_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: omitting manageable gateways because loading vpn_gateway_configs failed"
+            );
+            return Vec::new();
+        }
+    };
     let cfg_by_agent: HashMap<ObjectId, VpnGatewayConfig> =
         configs.into_iter().map(|c| (c.agent_id, c)).collect();
     let node_by_agent: HashMap<ObjectId, &OverlayNode> = live_nodes
@@ -3534,6 +4151,7 @@ async fn build_manageable_gateways_list(
 
     let mut personal_owner_by_agent = HashMap::new();
     let mut live_online_agents = HashSet::new();
+    let mut entitlement_uids = HashSet::new();
     for a in active_agents {
         let Some(aid) = a.id else { continue };
         if temp_agents.contains(&aid) {
@@ -3551,6 +4169,83 @@ async fn build_manageable_gateways_list(
         if state.fleet.rc_hub.is_agent_online(aid) {
             live_online_agents.insert(aid);
         }
+        if can_manage_vpn_gateway(
+            tenant.owner_id,
+            caller_user_id,
+            perms,
+            a.owner_user_id,
+            personal_owner,
+            false,
+        ) {
+            let ent_uid = cfg.map(|c| c.entitlement_user_id).unwrap_or(a.owner_user_id);
+            entitlement_uids.insert(ent_uid);
+        }
+    }
+
+    let own_has_active_vpn_nodes = live_nodes.iter().any(|n| {
+        n.deleted_at.is_none()
+            && !is_node_temporary(n, temp_agents)
+            && n.vpn_role.is_active()
+    });
+    let mut grant_exit_node_ids_by_user: HashMap<ObjectId, Vec<String>> = HashMap::new();
+    if !entitlement_uids.is_empty() {
+        if own_has_active_vpn_nodes {
+            let grants_by_user: HashMap<ObjectId, VpnUserGrant> = match state
+                .vpn
+                .list_grants(tenant_id)
+                .await
+            {
+                Ok(gs) => gs.into_iter().map(|g| (g.user_id, g)).collect(),
+                Err(e) => {
+                    warn!(
+                        tenant = %tenant_id,
+                        error = %e,
+                        "vpn: failed to load grants while resolving manageable gateway scopes"
+                    );
+                    HashMap::new()
+                }
+            };
+            for ent_uid in entitlement_uids {
+                let is_admin = match resolve_member_vpn_admin(state, tenant_id, ent_uid).await {
+                    Ok((_, _, admin)) => admin,
+                    Err(_) => continue,
+                };
+                if is_admin {
+                    grant_exit_node_ids_by_user.insert(ent_uid, Vec::new());
+                    continue;
+                }
+                let eff = resolve_effective_entitlements(
+                    false,
+                    false,
+                    grants_by_user.get(&ent_uid),
+                    live_nodes,
+                    temp_agents,
+                );
+                let mut ids: Vec<String> = eff
+                    .allowed_exit_ids
+                    .into_iter()
+                    .map(|id| id.to_hex())
+                    .collect();
+                ids.sort();
+                grant_exit_node_ids_by_user.insert(ent_uid, ids);
+            }
+        } else {
+            for ent_uid in entitlement_uids {
+                match resolve_entitlement_grant_exit_node_ids(state, tenant_id, ent_uid).await {
+                    Ok(ids) => {
+                        grant_exit_node_ids_by_user.insert(ent_uid, ids);
+                    }
+                    Err(e) => {
+                        warn!(
+                            tenant = %tenant_id,
+                            user = %ent_uid,
+                            error = %e,
+                            "vpn: failed to resolve entitlement grant exit scope for manageable gateway"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     build_manageable_gateways_pure(
@@ -3563,6 +4258,7 @@ async fn build_manageable_gateways_list(
         &cfg_by_agent,
         &personal_owner_by_agent,
         &live_online_agents,
+        &grant_exit_node_ids_by_user,
     )
 }
 
@@ -3595,7 +4291,7 @@ pub async fn build_gateway_config_payload(
                 .or_else(|| normalize_region_code(n.vpn_region.as_deref()))
         }),
     };
-    let topology = match build_topology_for_user_with_template(
+    let mut topology = match build_topology_for_user_with_template(
         state,
         tenant_id,
         cfg.entitlement_user_id,
@@ -3628,10 +4324,20 @@ pub async fn build_gateway_config_payload(
                 template_id: None,
                 template_sha256: None,
                 available_templates: Vec::new(),
+                scope_rev: 0,
             }
         }
         Err(e) => return Err(e),
     };
+
+    let mut group_selections = cfg.group_selections.clone();
+    if let Some(removed_scope) =
+        apply_device_exit_scope_inner(&mut topology, &cfg.allowed_exit_node_ids)
+    {
+        removed_scope.prune_selections(&mut group_selections);
+    }
+    let scope_rev = gateway_config_scope_rev(cfg);
+    topology.scope_rev = scope_rev;
 
     Ok(VpnGatewayConfigPayload {
         tenant_id: tenant_id.to_hex(),
@@ -3642,7 +4348,7 @@ pub async fn build_gateway_config_payload(
         route_mode: route_mode_to_wire(cfg.route_mode),
         template_preset: meshharbor_db::models::vpn::validate_template_id(&cfg.template_preset)
             .unwrap_or_else(|_| cfg.template_preset.clone()),
-        group_selections: cfg.group_selections.clone(),
+        group_selections,
         custom_rules: cfg.custom_rules.clone(),
         lan_fail_policy: lan_fail_policy_to_wire(cfg.lan_fail_policy),
         cn_bypass: cfg.cn_bypass,
@@ -3651,6 +4357,7 @@ pub async fn build_gateway_config_payload(
         dns_port: cfg.dns_port,
         allow_lan_proxy: cfg.allow_lan_proxy,
         entitlement_user_id: cfg.entitlement_user_id.to_hex(),
+        scope_rev,
         topology,
     })
 }
@@ -3926,83 +4633,114 @@ pub async fn push_topology_for_users_local(
         .rc_hub
         .connected_vpn_agents_in_tenant(tenant_id);
     if !connected.is_empty() {
-        let gw_configs = state
-            .vpn
-            .list_gateway_configs(tenant_id)
-            .await
-            .unwrap_or_default();
-        let gw_by_agent: HashMap<ObjectId, VpnGatewayConfig> =
-            gw_configs.into_iter().map(|c| (c.agent_id, c)).collect();
-
-        for (agent_id, caps) in connected {
-            if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                continue;
-            }
-            let node = state
-                .overlay_nodes
-                .find_live_by_agent(tenant_id, agent_id)
-                .await
-                .ok()
-                .flatten();
-            if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
-                continue;
-            }
-
-            if let Some(cfg) = gw_by_agent.get(&agent_id) {
-                if affected_users.is_none_or(|f| f.contains(&cfg.entitlement_user_id))
-                    && let Ok(payload) = build_gateway_config_payload(state, tenant_id, cfg).await
-                {
-                    let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                        agent_id,
-                        tenant_id,
-                        ServerMsg::VpnGatewayConfig {
-                            payload: Box::new(payload),
-                        },
-                    );
-                }
-                continue;
-            }
-
-            if !caps.client {
-                continue;
-            }
-
-            let Ok(agent) = state
-                .fleet
-                .agents
-                .find_live_in_tenant(tenant_id, agent_id)
-                .await
-            else {
-                continue;
-            };
-            if affected_users.is_some_and(|f| !f.contains(&agent.owner_user_id)) {
-                continue;
-            }
-            let client_region_code =
-                resolve_agent_client_region_code(state, tenant_id, &agent, node.as_ref(), None)
-                    .await;
-            if let Ok(topo) = build_topology_for_user(
-                state,
-                tenant_id,
-                agent.owner_user_id,
-                false,
-                false,
-                client_region_code,
-            )
-            .await
-            {
-                let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                    agent_id,
-                    tenant_id,
-                    ServerMsg::VpnTopology {
-                        payload: Box::new(topo),
-                    },
+        match state.vpn.list_gateway_configs(tenant_id).await {
+            Err(e) => {
+                warn!(
+                    tenant = %tenant_id,
+                    error = %e,
+                    "vpn: skipping same-tenant topology push because loading vpn_gateway_configs failed"
                 );
+            }
+            Ok(gw_configs) => {
+                let gw_by_agent: HashMap<ObjectId, VpnGatewayConfig> =
+                    gw_configs.into_iter().map(|c| (c.agent_id, c)).collect();
+
+                for (agent_id, caps) in connected {
+                    if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let node = state
+                        .overlay_nodes
+                        .find_live_by_agent(tenant_id, agent_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+                        continue;
+                    }
+
+                    let gw_cfg = gw_by_agent.get(&agent_id);
+                    if let Some(cfg) = gw_cfg
+                        && should_push_gateway_config(cfg)
+                    {
+                        if affected_users.is_none_or(|f| f.contains(&cfg.entitlement_user_id))
+                            && let Ok(payload) =
+                                build_gateway_config_payload(state, tenant_id, cfg).await
+                        {
+                            let mut topo_only = payload.topology.clone();
+                            topo_only.profile = None;
+                            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                                agent_id,
+                                tenant_id,
+                                ServerMsg::VpnTopology {
+                                    payload: Box::new(topo_only),
+                                },
+                            );
+                            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                                agent_id,
+                                tenant_id,
+                                ServerMsg::VpnGatewayConfig {
+                                    payload: Box::new(payload),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+
+                    if !caps.client {
+                        continue;
+                    }
+
+                    let Ok(agent) = state
+                        .fleet
+                        .agents
+                        .find_live_in_tenant(tenant_id, agent_id)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let entitlement_uid = gw_cfg
+                        .map(|c| c.entitlement_user_id)
+                        .unwrap_or(agent.owner_user_id);
+                    if affected_users.is_some_and(|f| !f.contains(&entitlement_uid)) {
+                        continue;
+                    }
+                    let client_region_code = resolve_agent_client_region_code(
+                        state,
+                        tenant_id,
+                        &agent,
+                        node.as_ref(),
+                        None,
+                    )
+                    .await;
+                    if let Ok(mut topo) = build_topology_for_user(
+                        state,
+                        tenant_id,
+                        entitlement_uid,
+                        false,
+                        false,
+                        client_region_code,
+                    )
+                    .await
+                    {
+                        if let Some(cfg) = gw_cfg {
+                            apply_device_exit_scope(&mut topo, &cfg.allowed_exit_node_ids);
+                            topo.scope_rev = gateway_config_scope_rev(cfg);
+                        }
+                        let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                            agent_id,
+                            tenant_id,
+                            ServerMsg::VpnTopology {
+                                payload: Box::new(topo),
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -4077,10 +4815,33 @@ pub async fn push_topology_for_users_local(
             continue;
         }
 
-        if let Ok(Some(cfg)) = state.vpn.find_gateway_config(agent_tid, agent_id).await {
+        let gw_cfg = match state.vpn.find_gateway_config(agent_tid, agent_id).await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                warn!(
+                    tenant = %agent_tid,
+                    agent = %agent_id,
+                    error = %e,
+                    "vpn: skipping cross-tenant topology push because loading vpn_gateway_config failed"
+                );
+                continue;
+            }
+        };
+        if let Some(ref cfg) = gw_cfg
+            && should_push_gateway_config(cfg)
+        {
             if cross_tenant_targets.contains(&cfg.entitlement_user_id)
-                && let Ok(payload) = build_gateway_config_payload(state, agent_tid, &cfg).await
+                && let Ok(payload) = build_gateway_config_payload(state, agent_tid, cfg).await
             {
+                let mut topo_only = payload.topology.clone();
+                topo_only.profile = None;
+                let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                    agent_id,
+                    agent_tid,
+                    ServerMsg::VpnTopology {
+                        payload: Box::new(topo_only),
+                    },
+                );
                 let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
                     agent_id,
                     agent_tid,
@@ -4092,21 +4853,29 @@ pub async fn push_topology_for_users_local(
             continue;
         }
 
-        if !caps.client || !cross_tenant_targets.contains(&agent.owner_user_id) {
+        let entitlement_uid = gw_cfg
+            .as_ref()
+            .map(|c| c.entitlement_user_id)
+            .unwrap_or(agent.owner_user_id);
+        if !caps.client || !cross_tenant_targets.contains(&entitlement_uid) {
             continue;
         }
         let client_region_code =
             resolve_agent_client_region_code(state, agent_tid, agent, node.as_ref(), None).await;
-        if let Ok(topo) = build_topology_for_user(
+        if let Ok(mut topo) = build_topology_for_user(
             state,
             agent_tid,
-            agent.owner_user_id,
+            entitlement_uid,
             false,
             false,
             client_region_code,
         )
         .await
         {
+            if let Some(ref cfg) = gw_cfg {
+                apply_device_exit_scope(&mut topo, &cfg.allowed_exit_node_ids);
+                topo.scope_rev = gateway_config_scope_rev(cfg);
+            }
             let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
                 agent_id,
                 agent_tid,
@@ -4118,20 +4887,120 @@ pub async fn push_topology_for_users_local(
     }
 }
 
-/// Push the latest declarative [`VpnGatewayConfig`] to one locally-connected
-/// VPN-capable gateway agent.
+/// Push a fresh scoped `ServerMsg::VpnTopology` to one locally-connected agent
+/// without touching its declarative gateway config or running VPN state.
+pub async fn push_vpn_topology_to_agent(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    cfg: Option<&VpnGatewayConfig>,
+) -> bool {
+    let Ok(agent) = state
+        .fleet
+        .agents
+        .find_live_in_tenant(tenant_id, agent_id)
+        .await
+    else {
+        return false;
+    };
+    if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return false;
+    }
+    let node = state
+        .overlay_nodes
+        .find_live_by_agent(tenant_id, agent_id)
+        .await
+        .ok()
+        .flatten();
+    if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+        return false;
+    }
+    let client_region_code =
+        resolve_agent_client_region_code(state, tenant_id, &agent, node.as_ref(), None).await;
+    let entitlement_uid = cfg
+        .map(|c| c.entitlement_user_id)
+        .unwrap_or(agent.owner_user_id);
+    let template_override = cfg
+        .filter(|c| should_push_gateway_config(c))
+        .map(|c| c.template_preset.as_str());
+    let Ok(mut topo) = build_topology_for_user_with_template(
+        state,
+        tenant_id,
+        entitlement_uid,
+        false,
+        false,
+        client_region_code,
+        template_override,
+    )
+    .await
+    else {
+        return false;
+    };
+    prepare_scope_only_topology_push(&mut topo, cfg);
+    state
+        .fleet
+        .rc_hub
+        .send_vpn_to_agent_in_tenant(
+            agent_id,
+            tenant_id,
+            ServerMsg::VpnTopology {
+                payload: Box::new(topo),
+            },
+        )
+        .is_ok()
+}
+
+/// Push the latest per-device VPN update to one locally-connected agent.
+///
+/// - When `cfg.desired_rev == 0`: pushes `ServerMsg::VpnTopology` ONLY (scoped
+///   by `cfg.allowed_exit_node_ids`, with `profile: None`) so locally-running
+///   VPN clients are NEVER disrupted or overwritten.
+/// - When `cfg.desired_rev > 0`: pushes BOTH scoped `ServerMsg::VpnTopology`
+///   (with `profile: None` so concurrent WS delivery never overwrites gateway
+///   settings) AND `ServerMsg::VpnGatewayConfig`.
 pub async fn push_gateway_config_local(
     state: &NetworkState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
 ) -> bool {
-    let Ok(Some(cfg)) = state.vpn.find_gateway_config(tenant_id, agent_id).await else {
-        return false;
+    let cfg = match state.vpn.find_gateway_config(tenant_id, agent_id).await {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return false,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                agent = %agent_id,
+                error = %e,
+                "vpn: skipping gateway config push because loading vpn_gateway_config failed"
+            );
+            return false;
+        }
     };
+    if !should_push_gateway_config(&cfg) {
+        return push_vpn_topology_to_agent(state, tenant_id, agent_id, Some(&cfg)).await;
+    }
     let Ok(payload) = build_gateway_config_payload(state, tenant_id, &cfg).await else {
         return false;
     };
-    state
+    let mut topo_only = payload.topology.clone();
+    topo_only.profile = None;
+    let topo_ok = state
+        .fleet
+        .rc_hub
+        .send_vpn_to_agent_in_tenant(
+            agent_id,
+            tenant_id,
+            ServerMsg::VpnTopology {
+                payload: Box::new(topo_only),
+            },
+        )
+        .is_ok();
+    let gw_ok = state
         .fleet
         .rc_hub
         .send_vpn_to_agent_in_tenant(
@@ -4141,7 +5010,8 @@ pub async fn push_gateway_config_local(
                 payload: Box::new(payload),
             },
         )
-        .is_ok()
+        .is_ok();
+    topo_ok || gw_ok
 }
 
 /// Push a revisioned empty `ServerMsg::VpnNodeAuthTable` (`role = None`) to a
@@ -4436,10 +5306,24 @@ pub async fn reconcile_agent_on_connect(
         push_demoted_node_auth_table_local(state, tenant_id, nid, agent_id, revision);
     }
 
-    // 2. Remote router gateway declarative reconciliation (first connect or lag).
-    if let Ok(Some(cfg)) = state.vpn.find_gateway_config(tenant_id, agent_id).await {
-        if should_reconcile_gateway_on_connect(&cfg, true)
-            && let Ok(payload) = build_gateway_config_payload(state, tenant_id, &cfg).await
+    // 2. Remote router gateway declarative reconciliation (ONLY when `desired_rev > 0`).
+    let gw_cfg = match state.vpn.find_gateway_config(tenant_id, agent_id).await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                agent = %agent_id,
+                error = %e,
+                "vpn: skipping topology/gateway reconcile on connect because loading vpn_gateway_config failed"
+            );
+            return;
+        }
+    };
+    if let Some(ref cfg) = gw_cfg
+        && should_push_gateway_config(cfg)
+    {
+        if should_reconcile_gateway_on_connect(cfg, true)
+            && let Ok(payload) = build_gateway_config_payload(state, tenant_id, cfg).await
         {
             info!(
                 tenant = %tenant_id,
@@ -4459,20 +5343,29 @@ pub async fn reconcile_agent_on_connect(
         return;
     }
 
-    // 3. Regular VPN client topology push on connect.
+    // 3. Regular VPN client topology push on connect (applying any `desired_rev == 0`
+    //    per-device `allowed_exit_node_ids` scope without touching local VPN runtime state).
     if vpn_caps.client {
         let client_region_code =
             resolve_agent_client_region_code(state, tenant_id, &agent, node.as_ref(), None).await;
-        if let Ok(topo) = build_topology_for_user(
+        let entitlement_uid = gw_cfg
+            .as_ref()
+            .map(|c| c.entitlement_user_id)
+            .unwrap_or(agent.owner_user_id);
+        if let Ok(mut topo) = build_topology_for_user(
             state,
             tenant_id,
-            agent.owner_user_id,
+            entitlement_uid,
             false,
             false,
             client_region_code,
         )
         .await
         {
+            if let Some(ref cfg) = gw_cfg {
+                apply_device_exit_scope(&mut topo, &cfg.allowed_exit_node_ids);
+                topo.scope_rev = gateway_config_scope_rev(cfg);
+            }
             let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
                 agent_id,
                 tenant_id,
@@ -5424,6 +6317,7 @@ mod tests {
             dns_port: 5353,
             allow_lan_proxy: true,
             entitlement_user_id: owner,
+            allowed_exit_node_ids: vec![],
             applied_rev: 2,
             apply_state: VpnGatewayApplyStateDb::Pending,
             apply_error: None,
@@ -5572,6 +6466,7 @@ mod tests {
             dns_port: 5353,
             allow_lan_proxy: false,
             entitlement_user_id: user_a,
+            allowed_exit_node_ids: vec![],
             applied_rev: 2,
             apply_state: VpnGatewayApplyStateDb::Applied,
             apply_error: None,
@@ -5619,6 +6514,7 @@ mod tests {
             &cfg_by_agent,
             &personal_owners,
             &HashSet::new(),
+            &HashMap::new(),
         );
         let owner_names: Vec<&str> = owner_list.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(
@@ -5637,6 +6533,7 @@ mod tests {
             &cfg_by_agent,
             &personal_owners,
             &HashSet::new(),
+            &HashMap::new(),
         );
         assert!(other_list.is_empty());
 
@@ -5651,6 +6548,7 @@ mod tests {
             &cfg_by_agent,
             &personal_owners,
             &HashSet::new(),
+            &HashMap::new(),
         );
         let admin_names: Vec<&str> = admin_list.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(
@@ -6645,6 +7543,7 @@ mod tests {
             template_id: None,
             template_sha256: None,
             available_templates: vec![],
+            scope_rev: 0,
         };
 
         // 1. Gateway override selects gateway's own template (`corp-edge`), NOT the entitlement user's `xboard`.
@@ -7903,5 +8802,609 @@ mod tests {
             now_ms,
         );
         assert_eq!(picked_with_temp.map(|g| g.tenant_id), Some(hub_tid));
+    }
+
+    #[test]
+    fn apply_device_exit_scope_filters_exits_regions_policies_and_stale_selections() {
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let hk_1 = ObjectId::new();
+        let hk_2 = ObjectId::new();
+        let jp_1 = ObjectId::new();
+        let us_1 = ObjectId::new();
+        let unauthorized_exit = ObjectId::new();
+
+        let mk_exit = |id: ObjectId, name: &str, region: &str, label: &str, online: bool| {
+            VpnTopologyNode {
+                node_id: id.to_hex(),
+                agent_id: Some(ObjectId::new().to_hex()),
+                name: name.to_string(),
+                overlay_ip: "100.64.0.10".to_string(),
+                role: VpnNodeRole::Exit,
+                region: Some(region.to_string()),
+                region_label: Some(label.to_string()),
+                public_host: Some("1.2.3.4".to_string()),
+                flow_port: Some(443),
+                endpoints: vec![],
+                online,
+                supports_udp: true,
+                supports_ipv6: false,
+                traffic_multiplier: 1.0,
+                schedule_hint: None,
+            }
+        };
+
+        let mut selections = BTreeMap::new();
+        selections.insert("🚀 节点选择".to_string(), "🇭🇰 香港".to_string());
+        selections.insert("🤖 OpenAI".to_string(), "📍 US-01".to_string());
+        selections.insert("🎬 Streaming".to_string(), "📍 HK-01".to_string());
+        selections.insert("🧪 PlainName".to_string(), "HK-02".to_string());
+        selections.insert("🧭 KeptExit".to_string(), "📍 JP-01".to_string());
+        selections.insert("🌏 KeptRegion".to_string(), "🇯🇵 日本".to_string());
+        selections.insert("🎯 Direct".to_string(), "DIRECT".to_string());
+
+        let base_topo = VpnTopologyPayload {
+            tenant_id: tid.to_hex(),
+            user_id: uid.to_hex(),
+            is_admin: false,
+            allow_direct_exit: true,
+            exits: vec![
+                mk_exit(hk_1, "HK-01", "HK", "🇭🇰 香港", true),
+                mk_exit(hk_2, "HK-02", "HK", "🇭🇰 香港", false),
+                mk_exit(jp_1, "JP-01", "JP", "🇯🇵 日本", true),
+                mk_exit(us_1, "US-01", "US", "🇺🇸 美国", true),
+            ],
+            entries: vec![],
+            regions: vec![
+                VpnRegionGroup {
+                    region: "HK".to_string(),
+                    label: "🇭🇰 香港".to_string(),
+                    exit_node_ids: vec![hk_1.to_hex(), hk_2.to_hex()],
+                    online_count: 1,
+                },
+                VpnRegionGroup {
+                    region: "JP".to_string(),
+                    label: "🇯🇵 日本".to_string(),
+                    exit_node_ids: vec![jp_1.to_hex()],
+                    online_count: 1,
+                },
+                VpnRegionGroup {
+                    region: "US".to_string(),
+                    label: "🇺🇸 美国".to_string(),
+                    exit_node_ids: vec![us_1.to_hex()],
+                    online_count: 1,
+                },
+            ],
+            transit_policies: vec![
+                VpnTransitPolicyWire {
+                    id: ObjectId::new().to_hex(),
+                    target_exit_node_id: Some(us_1.to_hex()),
+                    target_user_id: None,
+                    mode: VpnTransitMode::Auto,
+                    pinned_entry_node_ids: vec![],
+                    protocol_order: vec![],
+                    forbid_direct_udp: false,
+                    transit_chains: vec![],
+                    fallback_to_auto: true,
+                    revision: 1,
+                },
+                VpnTransitPolicyWire {
+                    id: ObjectId::new().to_hex(),
+                    target_exit_node_id: Some(jp_1.to_hex()),
+                    target_user_id: None,
+                    mode: VpnTransitMode::Auto,
+                    pinned_entry_node_ids: vec![],
+                    protocol_order: vec![],
+                    forbid_direct_udp: false,
+                    transit_chains: vec![],
+                    fallback_to_auto: true,
+                    revision: 1,
+                },
+                VpnTransitPolicyWire {
+                    id: ObjectId::new().to_hex(),
+                    target_exit_node_id: None,
+                    target_user_id: None,
+                    mode: VpnTransitMode::Auto,
+                    pinned_entry_node_ids: vec![],
+                    protocol_order: vec![],
+                    forbid_direct_udp: false,
+                    transit_chains: vec![],
+                    fallback_to_auto: true,
+                    revision: 1,
+                },
+            ],
+            user_vpn_token: "tok".to_string(),
+            credential_rev: 1,
+            expires_at_ms: 9999,
+            profile: Some(VpnUserProfileWire {
+                route_mode: VpnRouteMode::Rule,
+                template_preset: "xboard".to_string(),
+                group_selections: selections,
+                custom_rules: vec![],
+                adblock_enabled: false,
+                cn_bypass: true,
+                ipv6_policy: "prefer_ipv4".to_string(),
+                revision: 1,
+            }),
+            manageable_gateways: vec![],
+            usage: None,
+            client_region_code: Some("CN".to_string()),
+            template_id: Some("xboard".to_string()),
+            template_sha256: None,
+            available_templates: vec![],
+            scope_rev: 0,
+        };
+
+        // 1. Empty allowlist is an exact no-op (inherits full account grant).
+        let mut noop = base_topo.clone();
+        apply_device_exit_scope(&mut noop, &[]);
+        assert_eq!(noop, base_topo);
+
+        // 2. Partial region scope: keep `hk_1` (online) + `jp_1` (online), drop `hk_2` & `us_1`,
+        //    and verify an unauthorized ID outside `topo.exits` cannot expand exits.
+        let mut partial = base_topo.clone();
+        apply_device_exit_scope(&mut partial, &[hk_1, jp_1, unauthorized_exit]);
+        let kept_ids: Vec<&str> = partial.exits.iter().map(|e| e.node_id.as_str()).collect();
+        assert_eq!(kept_ids, vec![hk_1.to_hex().as_str(), jp_1.to_hex().as_str()]);
+        // HK survives with 1 exit (online_count = 1), JP survives with 1 exit, US is pruned.
+        assert_eq!(partial.regions.len(), 2);
+        let hk_region = partial.regions.iter().find(|r| r.region == "HK").unwrap();
+        assert_eq!(hk_region.exit_node_ids, vec![hk_1.to_hex()]);
+        assert_eq!(hk_region.online_count, 1);
+        let jp_region = partial.regions.iter().find(|r| r.region == "JP").unwrap();
+        assert_eq!(jp_region.exit_node_ids, vec![jp_1.to_hex()]);
+        assert_eq!(jp_region.online_count, 1);
+        assert!(partial.regions.iter().all(|r| r.region != "US"));
+        // US-targeted policy pruned; JP-targeted and global policies kept.
+        assert_eq!(partial.transit_policies.len(), 2);
+        let sel = &partial.profile.as_ref().unwrap().group_selections;
+        assert_eq!(sel.get("🚀 节点选择").map(String::as_str), Some("🇭🇰 香港"));
+        assert!(!sel.contains_key("🤖 OpenAI"), "removed exit 📍 US-01 must be pruned");
+        assert_eq!(sel.get("🎬 Streaming").map(String::as_str), Some("📍 HK-01"));
+        assert!(!sel.contains_key("🧪 PlainName"), "removed exit plain name HK-02 must be pruned");
+        assert_eq!(sel.get("🧭 KeptExit").map(String::as_str), Some("📍 JP-01"));
+        assert_eq!(sel.get("🌏 KeptRegion").map(String::as_str), Some("🇯🇵 日本"));
+        assert_eq!(sel.get("🎯 Direct").map(String::as_str), Some("DIRECT"));
+
+        // 3. Remove ALL HK exits (keep only `jp_1`): HK region & `🇭🇰 香港` selection are pruned!
+        let mut jp_only = base_topo.clone();
+        apply_device_exit_scope(&mut jp_only, &[jp_1]);
+        assert_eq!(jp_only.exits.len(), 1);
+        assert_eq!(jp_only.regions.len(), 1);
+        assert_eq!(jp_only.regions[0].region, "JP");
+        let sel_jp = &jp_only.profile.as_ref().unwrap().group_selections;
+        assert!(!sel_jp.contains_key("🚀 节点选择"), "removed region 🇭🇰 香港 must be pruned");
+        assert!(!sel_jp.contains_key("🤖 OpenAI"));
+        assert!(!sel_jp.contains_key("🎬 Streaming"));
+        assert!(!sel_jp.contains_key("🧪 PlainName"));
+        assert_eq!(sel_jp.get("🧭 KeptExit").map(String::as_str), Some("📍 JP-01"));
+        assert_eq!(sel_jp.get("🌏 KeptRegion").map(String::as_str), Some("🇯🇵 日本"));
+        assert_eq!(sel_jp.get("🎯 Direct").map(String::as_str), Some("DIRECT"));
+
+        // 4. Keep only offline `hk_2`: HK region survives with `online_count == 0`.
+        let mut offline_only = base_topo;
+        apply_device_exit_scope(&mut offline_only, &[hk_2]);
+        assert_eq!(offline_only.regions.len(), 1);
+        assert_eq!(offline_only.regions[0].region, "HK");
+        assert_eq!(offline_only.regions[0].exit_node_ids, vec![hk_2.to_hex()]);
+        assert_eq!(offline_only.regions[0].online_count, 0);
+    }
+
+    #[test]
+    fn desired_rev_zero_config_never_emits_gateway_config_overwrite() {
+        let owner = ObjectId::new();
+        let exit_a = ObjectId::new();
+        let mut cfg = VpnGatewayConfig {
+            id: Some(ObjectId::new()),
+            tenant_id: ObjectId::new(),
+            agent_id: ObjectId::new(),
+            desired_rev: 0,
+            enabled: false,
+            gateway_mode: VpnGatewayModeDb::Off,
+            route_mode: VpnRouteModeDb::Rule,
+            template_preset: "xboard".into(),
+            group_selections: BTreeMap::new(),
+            custom_rules: vec![],
+            lan_fail_policy: VpnLanFailPolicyDb::AvailabilityFirst,
+            cn_bypass: true,
+            ipv6_redir: false,
+            adblock_enabled: false,
+            dns_port: 5353,
+            allow_lan_proxy: false,
+            entitlement_user_id: owner,
+            allowed_exit_node_ids: vec![exit_a],
+            applied_rev: 0,
+            apply_state: VpnGatewayApplyStateDb::Pending,
+            apply_error: None,
+            applied_at: None,
+            active_paths: vec![],
+            live_caps: None,
+            updated_by: owner,
+            updated_at: now_ms_truncated(),
+        };
+
+        assert!(!should_push_gateway_config(&cfg));
+        assert!(!should_reconcile_gateway_on_connect(&cfg, true));
+        assert!(!should_reconcile_gateway_on_connect(&cfg, false));
+
+        cfg.desired_rev = 1;
+        assert!(should_push_gateway_config(&cfg));
+        assert!(should_reconcile_gateway_on_connect(&cfg, true));
+    }
+
+    #[test]
+    fn build_manageable_gateways_pure_surfaces_allowed_exit_node_ids() {
+        let tid = ObjectId::new();
+        let owner = ObjectId::new();
+        let aid_scoped = ObjectId::new();
+        let aid_default = ObjectId::new();
+        let exit_a = ObjectId::new();
+        let exit_b = ObjectId::new();
+        let now = now_ms_truncated();
+
+        let mk_agent = |id: ObjectId, name: &str| -> Agent {
+            let mut a: Agent = serde_json::from_value(serde_json::json!({
+                "_id": id,
+                "tenant_id": tid,
+                "owner_user_id": owner,
+                "name": name,
+                "machine_id": format!("mach-{name}"),
+                "os": "macos",
+                "agent_version": "7.0.0",
+                "agent_token_hash": "hash",
+                "status": "online",
+                "last_seen_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }))
+            .expect("agent fixture");
+            a.id = Some(id);
+            a
+        };
+
+        let agents = vec![
+            mk_agent(aid_scoped, "MacBook-Pro"),
+            mk_agent(aid_default, "Algorithm"),
+        ];
+        let client_caps = VpnCaps {
+            protocol_version: 1,
+            client: true,
+            gateway: false,
+            ..Default::default()
+        };
+        let mut caps_by_agent = HashMap::new();
+        caps_by_agent.insert(aid_scoped, client_caps.clone());
+        caps_by_agent.insert(aid_default, client_caps);
+
+        // `desired_rev == 0` scope-only row on MacBook-Pro.
+        let mut cfg_by_agent = HashMap::new();
+        cfg_by_agent.insert(
+            aid_scoped,
+            VpnGatewayConfig {
+                id: Some(ObjectId::new()),
+                tenant_id: tid,
+                agent_id: aid_scoped,
+                desired_rev: 0,
+                enabled: false,
+                gateway_mode: VpnGatewayModeDb::Off,
+                route_mode: VpnRouteModeDb::Rule,
+                template_preset: "xboard".into(),
+                group_selections: BTreeMap::new(),
+                custom_rules: vec![],
+                lan_fail_policy: VpnLanFailPolicyDb::AvailabilityFirst,
+                cn_bypass: true,
+                ipv6_redir: false,
+                adblock_enabled: false,
+                dns_port: 5353,
+                allow_lan_proxy: false,
+                entitlement_user_id: owner,
+                allowed_exit_node_ids: vec![exit_a, exit_b],
+                applied_rev: 0,
+                apply_state: VpnGatewayApplyStateDb::Pending,
+                apply_error: None,
+                applied_at: None,
+                active_paths: vec![],
+                live_caps: None,
+                updated_by: owner,
+                updated_at: now,
+            },
+        );
+
+        let mut personal_owners = HashMap::new();
+        personal_owners.insert(aid_scoped, Some(owner));
+        personal_owners.insert(aid_default, Some(owner));
+
+        let mut grant_exits_by_user = HashMap::new();
+        grant_exits_by_user.insert(owner, vec![exit_a.to_hex(), exit_b.to_hex()]);
+
+        let list = build_manageable_gateways_pure(
+            owner,
+            owner,
+            permissions::ADMINISTRATOR,
+            &agents,
+            &HashSet::new(),
+            &caps_by_agent,
+            &cfg_by_agent,
+            &personal_owners,
+            &HashSet::new(),
+            &grant_exits_by_user,
+        );
+        let mac = list.iter().find(|g| g.agent_id == aid_scoped.to_hex()).unwrap();
+        assert_eq!(mac.desired_rev, 0);
+        assert_eq!(
+            mac.allowed_exit_node_ids,
+            vec![exit_a.to_hex(), exit_b.to_hex()]
+        );
+        assert_eq!(
+            mac.grant_exit_node_ids,
+            vec![exit_a.to_hex(), exit_b.to_hex()]
+        );
+        let algo = list.iter().find(|g| g.agent_id == aid_default.to_hex()).unwrap();
+        assert!(algo.allowed_exit_node_ids.is_empty());
+        assert_eq!(
+            algo.grant_exit_node_ids,
+            vec![exit_a.to_hex(), exit_b.to_hex()]
+        );
+
+        // Unrestricted/admin entitlement user has empty `grant_exit_node_ids` omitted on wire.
+        let unrestricted = build_manageable_gateways_pure(
+            owner,
+            owner,
+            permissions::ADMINISTRATOR,
+            &agents,
+            &HashSet::new(),
+            &caps_by_agent,
+            &cfg_by_agent,
+            &personal_owners,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        let algo_unrestricted = unrestricted
+            .iter()
+            .find(|g| g.agent_id == aid_default.to_hex())
+            .unwrap();
+        assert!(algo_unrestricted.grant_exit_node_ids.is_empty());
+        let wire = serde_json::to_value(algo_unrestricted).unwrap();
+        assert!(wire.get("grant_exit_node_ids").is_none());
+    }
+
+    #[test]
+    fn apply_device_exit_scope_prunes_city_groups_when_last_city_exit_removed_and_matches_vpn_core() {
+        // 1. Parity check with `meshharbor_vpn_core::templates::infer_exit_city_name`.
+        for sample in [
+            "JP-Tokyo-01",
+            "V.PS(TYO)",
+            "Tokyo(Home)",
+            "Hyonix(LA)",
+            "RuVDS(FRA)",
+            "Isvoro(HK)",
+            "Houston(沪日IPLC)",
+            "LegendVPS(SG)",
+            "台北-01",
+            "法兰克福(01)",
+            "RandomNode-01",
+        ] {
+            assert_eq!(
+                infer_exit_city_name(sample),
+                meshharbor_vpn_core::templates::infer_exit_city_name(sample),
+                "city inference parity mismatch for {sample}"
+            );
+        }
+
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let tyo_1 = ObjectId::new();
+        let tyo_2 = ObjectId::new();
+        let osa_1 = ObjectId::new();
+        let fra_1 = ObjectId::new();
+
+        let mk_exit = |id: ObjectId, name: &str, region: &str, label: &str| VpnTopologyNode {
+            node_id: id.to_hex(),
+            agent_id: Some(ObjectId::new().to_hex()),
+            name: name.to_string(),
+            overlay_ip: "100.64.0.10".to_string(),
+            role: VpnNodeRole::Exit,
+            region: Some(region.to_string()),
+            region_label: Some(label.to_string()),
+            public_host: Some("1.2.3.4".to_string()),
+            flow_port: Some(443),
+            endpoints: vec![],
+            online: true,
+            supports_udp: true,
+            supports_ipv6: false,
+            traffic_multiplier: 1.0,
+            schedule_hint: None,
+        };
+
+        let mut selections = BTreeMap::new();
+        selections.insert("🚀 节点选择".to_string(), "📍 Tokyo".to_string());
+        selections.insert("🤖 OpenAI".to_string(), "📍 Frankfurt".to_string());
+        selections.insert("🎬 Streaming".to_string(), "📍 Osaka".to_string());
+        selections.insert("🧪 ExactExit".to_string(), "📍 JP-Tokyo-01".to_string());
+        selections.insert("🎯 Direct".to_string(), "DIRECT".to_string());
+
+        let base_topo = VpnTopologyPayload {
+            tenant_id: tid.to_hex(),
+            user_id: uid.to_hex(),
+            is_admin: false,
+            allow_direct_exit: true,
+            exits: vec![
+                mk_exit(tyo_1, "JP-Tokyo-01", "JP", "🇯🇵 日本"),
+                mk_exit(tyo_2, "V.PS(TYO)", "JP", "🇯🇵 日本"),
+                mk_exit(osa_1, "JP-Osaka-01", "JP", "🇯🇵 日本"),
+                mk_exit(fra_1, "RuVDS(FRA)", "DE", "🇩🇪 德国"),
+            ],
+            entries: vec![],
+            regions: vec![
+                VpnRegionGroup {
+                    region: "JP".to_string(),
+                    label: "🇯🇵 日本".to_string(),
+                    exit_node_ids: vec![tyo_1.to_hex(), tyo_2.to_hex(), osa_1.to_hex()],
+                    online_count: 3,
+                },
+                VpnRegionGroup {
+                    region: "DE".to_string(),
+                    label: "🇩🇪 德国".to_string(),
+                    exit_node_ids: vec![fra_1.to_hex()],
+                    online_count: 1,
+                },
+            ],
+            transit_policies: vec![],
+            user_vpn_token: "tok".to_string(),
+            credential_rev: 1,
+            expires_at_ms: 9999,
+            profile: Some(VpnUserProfileWire {
+                route_mode: VpnRouteMode::Rule,
+                template_preset: "xboard".to_string(),
+                group_selections: selections,
+                custom_rules: vec![],
+                adblock_enabled: false,
+                cn_bypass: true,
+                ipv6_policy: "prefer_ipv4".to_string(),
+                revision: 1,
+            }),
+            manageable_gateways: vec![],
+            usage: None,
+            client_region_code: Some("CN".to_string()),
+            template_id: Some("xboard".to_string()),
+            template_sha256: None,
+            available_templates: vec![],
+            scope_rev: 0,
+        };
+
+        // 2. Remove `JP-Tokyo-01` and `RuVDS(FRA)` while keeping `V.PS(TYO)` and `JP-Osaka-01`:
+        //    `📍 Tokyo` MUST be KEPT (V.PS(TYO) is still in Tokyo!), `📍 JP-Tokyo-01` and `📍 Frankfurt` MUST be PRUNED!
+        let mut partial = base_topo.clone();
+        apply_device_exit_scope(&mut partial, &[tyo_2, osa_1]);
+        let sel_partial = &partial.profile.as_ref().unwrap().group_selections;
+        assert_eq!(sel_partial.get("🚀 节点选择").map(String::as_str), Some("📍 Tokyo"));
+        assert_eq!(sel_partial.get("🎬 Streaming").map(String::as_str), Some("📍 Osaka"));
+        assert!(!sel_partial.contains_key("🤖 OpenAI"), "removed last Frankfurt exit must prune 📍 Frankfurt");
+        assert!(!sel_partial.contains_key("🧪 ExactExit"), "removed exit 📍 JP-Tokyo-01 must be pruned");
+        assert_eq!(sel_partial.get("🎯 Direct").map(String::as_str), Some("DIRECT"));
+
+        // 3. Remove ALL Tokyo exits (keep only `JP-Osaka-01`):
+        //    `📍 Tokyo` MUST be PRUNED even though JP region still exists via Osaka!
+        let mut osaka_only = base_topo;
+        apply_device_exit_scope(&mut osaka_only, &[osa_1]);
+        let sel_osaka = &osaka_only.profile.as_ref().unwrap().group_selections;
+        assert!(!sel_osaka.contains_key("🚀 节点选择"), "removing last Tokyo exit must prune 📍 Tokyo");
+        assert!(!sel_osaka.contains_key("🤖 OpenAI"));
+        assert_eq!(sel_osaka.get("🎬 Streaming").map(String::as_str), Some("📍 Osaka"));
+        assert_eq!(sel_osaka.get("🎯 Direct").map(String::as_str), Some("DIRECT"));
+    }
+
+    #[test]
+    fn scope_only_topology_push_clears_profile_and_stamps_scope_rev() {
+        let tid = ObjectId::new();
+        let aid = ObjectId::new();
+        let uid = ObjectId::new();
+        let hk_1 = ObjectId::new();
+        let us_1 = ObjectId::new();
+        let updated_at = meshharbor_id::from_millis(1_760_000_123_456);
+
+        let cfg = VpnGatewayConfig {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            agent_id: aid,
+            desired_rev: 0,
+            enabled: false,
+            gateway_mode: VpnGatewayModeDb::Off,
+            route_mode: VpnRouteModeDb::Rule,
+            template_preset: "xboard".into(),
+            group_selections: BTreeMap::new(),
+            custom_rules: vec![],
+            lan_fail_policy: VpnLanFailPolicyDb::AvailabilityFirst,
+            cn_bypass: true,
+            ipv6_redir: false,
+            adblock_enabled: false,
+            dns_port: 5353,
+            allow_lan_proxy: false,
+            entitlement_user_id: uid,
+            allowed_exit_node_ids: vec![hk_1],
+            applied_rev: 0,
+            apply_state: VpnGatewayApplyStateDb::Pending,
+            apply_error: None,
+            applied_at: None,
+            active_paths: vec![],
+            live_caps: None,
+            updated_by: uid,
+            updated_at,
+        };
+
+        let mut topo = VpnTopologyPayload {
+            tenant_id: tid.to_hex(),
+            user_id: uid.to_hex(),
+            is_admin: false,
+            allow_direct_exit: true,
+            exits: vec![
+                VpnTopologyNode {
+                    node_id: hk_1.to_hex(),
+                    agent_id: None,
+                    name: "HK-01".into(),
+                    overlay_ip: "100.64.0.10".into(),
+                    role: VpnNodeRole::Exit,
+                    region: Some("HK".into()),
+                    region_label: Some("🇭🇰 香港".into()),
+                    public_host: None,
+                    flow_port: Some(443),
+                    endpoints: vec![],
+                    online: true,
+                    supports_udp: true,
+                    supports_ipv6: false,
+                    traffic_multiplier: 1.0,
+                    schedule_hint: None,
+                },
+                VpnTopologyNode {
+                    node_id: us_1.to_hex(),
+                    agent_id: None,
+                    name: "US-01".into(),
+                    overlay_ip: "100.64.0.11".into(),
+                    role: VpnNodeRole::Exit,
+                    region: Some("US".into()),
+                    region_label: Some("🇺🇸 美国".into()),
+                    public_host: None,
+                    flow_port: Some(443),
+                    endpoints: vec![],
+                    online: true,
+                    supports_udp: true,
+                    supports_ipv6: false,
+                    traffic_multiplier: 1.0,
+                    schedule_hint: None,
+                },
+            ],
+            entries: vec![],
+            regions: vec![],
+            transit_policies: vec![],
+            user_vpn_token: "tok".into(),
+            credential_rev: 1,
+            expires_at_ms: 9999,
+            profile: Some(VpnUserProfileWire {
+                route_mode: VpnRouteMode::Global,
+                template_preset: "none".into(),
+                group_selections: BTreeMap::new(),
+                custom_rules: vec!["DOMAIN-SUFFIX,example.com,DIRECT".into()],
+                adblock_enabled: true,
+                cn_bypass: false,
+                ipv6_policy: "prefer_ipv6".into(),
+                revision: 5,
+            }),
+            manageable_gateways: vec![],
+            usage: None,
+            client_region_code: None,
+            template_id: Some("xboard".into()),
+            template_sha256: None,
+            available_templates: vec![],
+            scope_rev: 0,
+        };
+
+        prepare_scope_only_topology_push(&mut topo, Some(&cfg));
+        assert!(
+            topo.profile.is_none(),
+            "desired_rev == 0 scope-only topology push MUST clear topo.profile"
+        );
+        assert_eq!(topo.scope_rev, 1_760_000_123_456);
+        assert_eq!(topo.exits.len(), 1);
+        assert_eq!(topo.exits[0].node_id, hk_1.to_hex());
     }
 }

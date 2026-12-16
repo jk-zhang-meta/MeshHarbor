@@ -73,7 +73,8 @@ mod runtime {
     use meshharbor_vpn_core::rules::Rule;
     use meshharbor_vpn_core::templates::{
         DEFAULT_TEMPLATE_ID, GROUP_DOMESTIC, GROUP_NODE_SELECT, NONE_TEMPLATE_ID, TemplatePreset,
-        VpnTemplatePayload, validate_template_id,
+        VpnTemplatePayload, infer_exit_city_name, is_regional_flag_group, region_group_name,
+        resolve_exit_region_group, validate_template_id,
     };
     use meshharbor_vpn_core::topology::{
         AdminTransitPolicy, NodeScheduleHint, ScopedTransitPolicy,
@@ -547,6 +548,7 @@ mod runtime {
         listen_addr: Option<String>,
         applied_rev: u64,
         latest_desired_rev: u64,
+        last_scope_rev: u64,
         apply_state: String,
         apply_error: Option<String>,
         last_error: Option<String>,
@@ -1014,6 +1016,7 @@ mod runtime {
                     listen_addr: None,
                     applied_rev: 0,
                     latest_desired_rev: 0,
+                    last_scope_rev: 0,
                     apply_state: "idle".to_string(),
                     apply_error: None,
                     last_error: None,
@@ -1460,6 +1463,19 @@ mod runtime {
             payload: VpnTopologyPayload,
             apply_engine_now: bool,
         ) -> Result<()> {
+            let incoming_scope_rev = payload.scope_rev;
+            {
+                let st = self.state.lock().await;
+                if incoming_scope_rev > 0 && incoming_scope_rev < st.last_scope_rev {
+                    tracing::info!(
+                        incoming_scope_rev,
+                        last_scope_rev = st.last_scope_rev,
+                        "vpn: ignoring stale out-of-order VpnTopology scope_rev"
+                    );
+                    return Ok(());
+                }
+            }
+
             let snapshot =
                 convert_topology_payload(&payload, self.server_host.as_deref());
 
@@ -1472,9 +1488,11 @@ mod runtime {
                 expected_sha,
                 preset,
                 mut start_cfg,
+                selections_pruned,
             ) = {
                 let st = self.state.lock().await;
                 let mut next_cfg = st.cfg.clone();
+                let mut selections_pruned = false;
                 // Adopt server-synced user profile defaults when present.
                 if let Some(ref prof) = payload.profile {
                     next_cfg.route_mode = route_mode_wire_to_str(prof.route_mode).to_string();
@@ -1490,6 +1508,17 @@ mod runtime {
                     if !prof.ipv6_policy.is_empty() {
                         next_cfg.ipv6_policy = normalize_ipv6_policy(&prof.ipv6_policy);
                     }
+                } else {
+                    // Scope-only topology push (`profile: None`): preserve all locally configured
+                    // routing/template/rule settings, but prune stale local `group_selections`
+                    // pointing to exits, city groups, or regions absent from the new scope.
+                    selections_pruned = prune_stale_local_group_selections(
+                        &mut next_cfg.group_selections,
+                        st.topology.as_ref(),
+                        &snapshot,
+                        &payload,
+                        next_cfg.template_preset == NONE_TEMPLATE_ID,
+                    );
                 }
                 let mut next_digests = st.staged_template_digests.clone();
                 // P1-2: Preserve `template_sha256` alongside `template_id` during topology staging
@@ -1548,6 +1577,7 @@ mod runtime {
                     exp_sha,
                     preset,
                     start_cfg,
+                    selections_pruned,
                 )
             };
 
@@ -1558,11 +1588,13 @@ mod runtime {
                     st.cfg = next_cfg;
                     st.staged_template_digests = next_digests;
                     st.topology = Some(snapshot);
+                    st.last_scope_rev = st.last_scope_rev.max(incoming_scope_rev);
                 }
                 tracing::info!(
                     exits = payload.exits.len(),
                     entries = payload.entries.len(),
                     cred_rev = payload.credential_rev,
+                    scope_rev = incoming_scope_rev,
                     "vpn: staged topology snapshot (gateway off; skipped engine compile)"
                 );
                 return Ok(());
@@ -1592,11 +1624,16 @@ mod runtime {
             };
 
             self.bridge.update_from_topology(&snapshot);
-            {
+            let cfg_to_persist = {
                 let mut st = self.state.lock().await;
                 st.cfg = next_cfg;
                 st.staged_template_digests = next_digests;
                 st.topology = Some(snapshot.clone());
+                st.last_scope_rev = st.last_scope_rev.max(incoming_scope_rev);
+                selections_pruned.then(|| st.cfg.clone())
+            };
+            if let Some(cfg_pruned) = cfg_to_persist {
+                self.persist_gateway_config(&cfg_pruned).await;
             }
 
             // Single-pass base config + topology apply (ZERO double-apply, ZERO spurious Fake-IP reset!).
@@ -2775,6 +2812,7 @@ mod runtime {
         pub async fn handle_gateway_config(&self, payload: VpnGatewayConfigPayload) -> ClientMsg {
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let desired_rev = payload.desired_rev;
+            let incoming_scope_rev = payload.scope_rev.max(payload.topology.scope_rev);
 
             {
                 let mut st = self.state.lock().await;
@@ -2783,6 +2821,17 @@ mod runtime {
                         desired_rev,
                         latest_desired_rev = st.latest_desired_rev,
                         "vpn: ignoring stale VpnGatewayConfig revision"
+                    );
+                    drop(st);
+                    return self.build_server_gateway_status().await;
+                }
+                if incoming_scope_rev > 0 && incoming_scope_rev < st.last_scope_rev {
+                    tracing::info!(
+                        desired_rev,
+                        applied_rev = st.applied_rev,
+                        incoming_scope_rev,
+                        last_scope_rev = st.last_scope_rev,
+                        "vpn: ignoring stale out-of-order VpnGatewayConfig scope_rev"
                     );
                     drop(st);
                     return self.build_server_gateway_status().await;
@@ -2836,6 +2885,7 @@ mod runtime {
                 st.cfg.allow_lan = payload.allow_lan_proxy;
                 st.cfg.lan_fail_policy =
                     lan_fail_policy_wire_to_str(payload.lan_fail_policy).to_string();
+                st.last_scope_rev = st.last_scope_rev.max(incoming_scope_rev);
             }
 
             // 3. Reconcile data-plane proxy / DNS / OpenWrt firewall rules.
@@ -4966,6 +5016,141 @@ mod runtime {
 
     // ─────────────────────── Pure Helpers ───────────────────────
 
+    /// Prune locally persisted `group_selections` targeting exits, city groups (`📍 <City>`),
+    /// or region groups (`🇭🇰 香港`, `🇺🇸 美国`, `🌍 ...`, or previous region labels/codes) that
+    /// are no longer present in the newly scoped topology snapshot when `payload.profile` is `None`.
+    /// Returns `true` if at least one stale entry was removed.
+    fn prune_stale_local_group_selections(
+        selections: &mut BTreeMap<String, String>,
+        prev_topology: Option<&VpnTopologySnapshot>,
+        new_topology: &VpnTopologySnapshot,
+        payload: &VpnTopologyPayload,
+        is_none_template: bool,
+    ) -> bool {
+        if selections.is_empty() {
+            return false;
+        }
+        let mut kept_exit_ids: HashSet<&str> = HashSet::new();
+        let mut kept_exit_names: HashSet<&str> = HashSet::new();
+        let mut kept_pin_targets: HashSet<String> = HashSet::new();
+        let mut kept_region_targets: HashSet<String> = HashSet::new();
+        let mut kept_region_codes_upper: HashSet<String> = HashSet::new();
+
+        for exit in &new_topology.visible_exits {
+            let nid = exit.node_id.trim();
+            if !nid.is_empty() {
+                kept_exit_ids.insert(nid);
+            }
+            let ename = exit.name.trim();
+            if !ename.is_empty() {
+                kept_exit_names.insert(ename);
+                kept_pin_targets.insert(format!("📍 {ename}"));
+            }
+            if !is_none_template
+                && let Some(city) = infer_exit_city_name(&exit.name)
+            {
+                kept_pin_targets.insert(format!("📍 {city}"));
+            }
+            let resolved_region = resolve_exit_region_group(
+                &exit.name,
+                &exit.region_code,
+                exit.region_label.as_deref(),
+            );
+            kept_region_targets.insert(resolved_region);
+            let code = exit.region_code.trim();
+            if !code.is_empty() {
+                kept_region_targets.insert(region_group_name(code, None));
+                kept_region_codes_upper.insert(code.to_ascii_uppercase());
+            }
+            if let Some(lbl) = exit
+                .region_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                kept_region_targets.insert(lbl.to_string());
+            }
+        }
+        for r in &payload.regions {
+            let code = r.region.trim();
+            if !code.is_empty() {
+                kept_region_targets.insert(region_group_name(code, None));
+                kept_region_codes_upper.insert(code.to_ascii_uppercase());
+            }
+            let lbl = r.label.trim();
+            if !lbl.is_empty() {
+                kept_region_targets.insert(lbl.to_string());
+            }
+        }
+
+        let mut prev_exit_ids: HashSet<&str> = HashSet::new();
+        let mut prev_exit_names: HashSet<&str> = HashSet::new();
+        let mut prev_region_labels: HashSet<&str> = HashSet::new();
+        let mut prev_region_codes_upper: HashSet<String> = HashSet::new();
+        if let Some(prev) = prev_topology {
+            for exit in &prev.visible_exits {
+                let nid = exit.node_id.trim();
+                if !nid.is_empty() {
+                    prev_exit_ids.insert(nid);
+                }
+                let ename = exit.name.trim();
+                if !ename.is_empty() {
+                    prev_exit_names.insert(ename);
+                }
+                let code = exit.region_code.trim();
+                if !code.is_empty() {
+                    prev_region_codes_upper.insert(code.to_ascii_uppercase());
+                }
+                if let Some(lbl) = exit
+                    .region_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    prev_region_labels.insert(lbl);
+                }
+            }
+        }
+
+        let before = selections.len();
+        selections.retain(|_, raw_target| {
+            let trimmed = raw_target.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            if let Some(stripped) = trimmed.strip_prefix("📍").map(str::trim) {
+                let normalized = format!("📍 {stripped}");
+                return !stripped.is_empty() && kept_pin_targets.contains(&normalized);
+            }
+            if is_regional_flag_group(trimmed) || trimmed.starts_with("🌍") {
+                return kept_region_targets.contains(trimmed);
+            }
+            if prev_exit_ids.contains(trimmed) && !kept_exit_ids.contains(trimmed) {
+                return false;
+            }
+            if prev_exit_names.contains(trimmed) && !kept_exit_names.contains(trimmed) {
+                return false;
+            }
+            if prev_region_labels.contains(trimmed) && !kept_region_targets.contains(trimmed) {
+                return false;
+            }
+            let upper = trimmed.to_ascii_uppercase();
+            if prev_region_codes_upper.contains(&upper)
+                && !kept_region_codes_upper.contains(&upper)
+            {
+                return false;
+            }
+            if trimmed.len() == 24
+                && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                && !kept_exit_ids.contains(trimmed)
+            {
+                return false;
+            }
+            true
+        });
+        selections.len() != before
+    }
+
     fn resolve_vpn_data_dir(config_persist: Option<&(PathBuf, WriteLock)>) -> PathBuf {
         if let Some((cfg_path, _)) = config_persist
             && let Some(parent) = cfg_path.parent()
@@ -6147,6 +6332,7 @@ mod runtime {
                 template_id: None,
                 template_sha256: None,
                 available_templates: vec![],
+                scope_rev: 0,
             }
         }
 
@@ -6245,6 +6431,7 @@ mod runtime {
                     dns_port: 1053,
                     allow_lan_proxy: false,
                     entitlement_user_id: "uid1".into(),
+                    scope_rev: 0,
                     topology: sample_topology(),
                 })
                 .await;
@@ -9682,6 +9869,234 @@ mod runtime {
             );
 
             srv.abort();
+        }
+
+        #[tokio::test]
+        async fn p1_4_stale_scope_rev_rejected_on_topology_and_gateway_config() {
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+
+            let mut exit_jp = sample_topology().exits.remove(0);
+            exit_jp.node_id = "exit-jp-1".into();
+            exit_jp.name = "JP-Tokyo-01".into();
+            exit_jp.region = Some("JP".into());
+            exit_jp.overlay_ip = "100.64.0.11".into();
+
+            // 1. Newer topology push (`scope_rev = 200`, HK only) arrives first -> accepted.
+            let mut topo_new = sample_topology();
+            topo_new.scope_rev = 200;
+            mgr.handle_topology(topo_new.clone()).await.unwrap();
+            {
+                let st = mgr.state.lock().await;
+                assert_eq!(st.last_scope_rev, 200);
+                let exits: Vec<&str> = st
+                    .topology
+                    .as_ref()
+                    .unwrap()
+                    .visible_exits
+                    .iter()
+                    .map(|e| e.node_id.as_str())
+                    .collect();
+                assert_eq!(exits, vec!["exit-hk-1"]);
+            }
+
+            // 2. Stale out-of-order topology push (`scope_rev = 150`, HK + JP) -> MUST be ignored!
+            let mut topo_stale = sample_topology();
+            topo_stale.exits.push(exit_jp.clone());
+            topo_stale.scope_rev = 150;
+            mgr.handle_topology(topo_stale.clone()).await.unwrap();
+            {
+                let st = mgr.state.lock().await;
+                assert_eq!(st.last_scope_rev, 200);
+                let exits: Vec<&str> = st
+                    .topology
+                    .as_ref()
+                    .unwrap()
+                    .visible_exits
+                    .iter()
+                    .map(|e| e.node_id.as_str())
+                    .collect();
+                assert_eq!(
+                    exits,
+                    vec!["exit-hk-1"],
+                    "stale scope_rev=150 VpnTopology MUST NOT overwrite newer scope_rev=200"
+                );
+            }
+
+            // 3. Gateway config at `desired_rev = 5, scope_rev = 210` (HK only) -> accepted.
+            let mut gw_topo_210 = sample_topology();
+            gw_topo_210.scope_rev = 210;
+            let reply = mgr
+                .handle_gateway_config(VpnGatewayConfigPayload {
+                    tenant_id: "tid1".into(),
+                    agent_id: "aid1".into(),
+                    desired_rev: 5,
+                    enabled: false,
+                    gateway_mode: VpnGatewayMode::Off,
+                    route_mode: VpnRouteMode::Rule,
+                    template_preset: "none".into(),
+                    group_selections: BTreeMap::new(),
+                    custom_rules: vec![],
+                    lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                    cn_bypass: true,
+                    ipv6_redir: false,
+                    adblock_enabled: false,
+                    dns_port: 1053,
+                    allow_lan_proxy: false,
+                    entitlement_user_id: "uid1".into(),
+                    scope_rev: 210,
+                    topology: gw_topo_210,
+                })
+                .await;
+            assert!(matches!(
+                reply,
+                ClientMsg::VpnGatewayStatus { applied_rev: 5, .. }
+            ));
+
+            // 4. Stale same-`desired_rev` gateway config (`desired_rev = 5, scope_rev = 205`, HK + JP) -> MUST be ignored!
+            let mut gw_topo_205 = sample_topology();
+            gw_topo_205.exits.push(exit_jp.clone());
+            gw_topo_205.scope_rev = 205;
+            let _ = mgr
+                .handle_gateway_config(VpnGatewayConfigPayload {
+                    tenant_id: "tid1".into(),
+                    agent_id: "aid1".into(),
+                    desired_rev: 5,
+                    enabled: false,
+                    gateway_mode: VpnGatewayMode::Off,
+                    route_mode: VpnRouteMode::Global,
+                    template_preset: "none".into(),
+                    group_selections: BTreeMap::new(),
+                    custom_rules: vec![],
+                    lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                    cn_bypass: false,
+                    ipv6_redir: false,
+                    adblock_enabled: false,
+                    dns_port: 1053,
+                    allow_lan_proxy: false,
+                    entitlement_user_id: "uid1".into(),
+                    scope_rev: 205,
+                    topology: gw_topo_205,
+                })
+                .await;
+            {
+                let st = mgr.state.lock().await;
+                assert_eq!(st.last_scope_rev, 210);
+                assert_eq!(st.cfg.route_mode, "rule");
+                let exits: Vec<&str> = st
+                    .topology
+                    .as_ref()
+                    .unwrap()
+                    .visible_exits
+                    .iter()
+                    .map(|e| e.node_id.as_str())
+                    .collect();
+                assert_eq!(
+                    exits,
+                    vec!["exit-hk-1"],
+                    "stale scope_rev=205 VpnGatewayConfig MUST NOT overwrite newer scope_rev=210"
+                );
+            }
+
+            // 5. Strictly newer same-`desired_rev` gateway config (`desired_rev = 5, scope_rev = 215`, HK + JP) -> accepted!
+            let mut gw_topo_215 = sample_topology();
+            gw_topo_215.exits.push(exit_jp);
+            gw_topo_215.scope_rev = 215;
+            let _ = mgr
+                .handle_gateway_config(VpnGatewayConfigPayload {
+                    tenant_id: "tid1".into(),
+                    agent_id: "aid1".into(),
+                    desired_rev: 5,
+                    enabled: false,
+                    gateway_mode: VpnGatewayMode::Off,
+                    route_mode: VpnRouteMode::Rule,
+                    template_preset: "none".into(),
+                    group_selections: BTreeMap::new(),
+                    custom_rules: vec![],
+                    lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                    cn_bypass: true,
+                    ipv6_redir: false,
+                    adblock_enabled: false,
+                    dns_port: 1053,
+                    allow_lan_proxy: false,
+                    entitlement_user_id: "uid1".into(),
+                    scope_rev: 215,
+                    topology: gw_topo_215,
+                })
+                .await;
+            {
+                let st = mgr.state.lock().await;
+                assert_eq!(st.last_scope_rev, 215);
+                assert_eq!(st.topology.as_ref().unwrap().visible_exits.len(), 2);
+            }
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn p1_3_scope_only_topology_preserves_local_settings_and_prunes_removed_selections() {
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_route_mode = "global".into();
+            cfg.vpn_template_preset = "xboard".into();
+            cfg.vpn_cn_bypass = false;
+            cfg.vpn_adblock = true;
+            cfg.vpn_custom_rules = vec!["DOMAIN-SUFFIX,local.example,DIRECT".into()];
+            cfg.vpn_group_selections
+                .insert("🚀 节点选择".into(), "📍 Tokyo".into());
+            cfg.vpn_group_selections
+                .insert("🤖 OpenAI".into(), "📍 US-01".into());
+            cfg.vpn_group_selections
+                .insert("🎬 Streaming".into(), "🇺🇸 美国".into());
+            cfg.vpn_group_selections
+                .insert("🧭 KeptExit".into(), "📍 HK-BGP-01".into());
+            cfg.vpn_group_selections
+                .insert("🌏 KeptRegion".into(), "🇭🇰 香港".into());
+            cfg.vpn_group_selections
+                .insert("🎯 Direct".into(), "DIRECT".into());
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+
+            // Scope-only topology (`profile: None`) with ONLY HK-BGP-01 retained.
+            let mut scoped = sample_topology();
+            scoped.profile = None;
+            scoped.scope_rev = 300;
+            mgr.handle_topology(scoped).await.unwrap();
+
+            let st = mgr.state.lock().await;
+            // Local routing/template/custom rules/bypasses MUST remain intact.
+            assert_eq!(st.cfg.route_mode, "global");
+            assert_eq!(st.cfg.template_preset, "xboard");
+            assert!(!st.cfg.cn_bypass);
+            assert!(st.cfg.adblock_enabled);
+            assert_eq!(
+                st.cfg.custom_rules,
+                vec!["DOMAIN-SUFFIX,local.example,DIRECT".to_string()]
+            );
+            // Removed exit / city / region local selections MUST be pruned, while retained ones stay.
+            assert!(!st.cfg.group_selections.contains_key("🚀 节点选择"));
+            assert!(!st.cfg.group_selections.contains_key("🤖 OpenAI"));
+            assert!(!st.cfg.group_selections.contains_key("🎬 Streaming"));
+            assert_eq!(
+                st.cfg.group_selections.get("🧭 KeptExit").map(String::as_str),
+                Some("📍 HK-BGP-01")
+            );
+            assert_eq!(
+                st.cfg.group_selections.get("🌏 KeptRegion").map(String::as_str),
+                Some("🇭🇰 香港")
+            );
+            assert_eq!(
+                st.cfg.group_selections.get("🎯 Direct").map(String::as_str),
+                Some("DIRECT")
+            );
+            drop(st);
+
+            mgr.shutdown().await;
         }
     }
 }

@@ -9,6 +9,7 @@
 //! - `GET  /api/tenant/{tenant_id}/vpn/admin/transit-policies` & `PUT /api/tenant/{tenant_id}/vpn/admin/transit-policies`
 //! - `GET  /api/tenant/{tenant_id}/vpn/gateway/{agent_id}`
 //! - `PUT  /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/config`
+//! - `PUT  /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/exit-scope`
 //! - `POST /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/probe`
 //! - `GET  /api/agent/self/vpn/topology`
 
@@ -51,18 +52,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::NetworkState;
 use crate::vpn::{
-    active_device_count_for_user, active_path_to_wire, apply_state_to_wire, build_caps_map,
-    build_topology_for_user, build_topology_for_user_with_template,
-    calibrate_node_carrier_usage_coordinated, can_manage_vpn_gateway, clear_carrier_demotion_grace,
-    clear_exit_demotion_grace, gateway_mode_to_db, gateway_mode_to_wire,
-    get_gateway_live_telemetry, is_eligible_cross_tenant_vpn_user, is_remote_vpn_manageable,
-    is_vpn_admin, lan_fail_policy_to_db, lan_fail_policy_to_wire, lookup_agent_personal_owner,
+    active_device_count_for_user, active_path_to_wire, apply_device_exit_scope,
+    apply_state_to_wire, build_caps_map, build_topology_for_user,
+    build_topology_for_user_with_template, calibrate_node_carrier_usage_coordinated,
+    can_manage_vpn_gateway, clear_carrier_demotion_grace, clear_exit_demotion_grace,
+    gateway_config_scope_rev, gateway_mode_to_db, gateway_mode_to_wire, get_gateway_live_telemetry,
+    is_eligible_cross_tenant_vpn_user, is_remote_vpn_manageable, is_vpn_admin,
+    lan_fail_policy_to_db, lan_fail_policy_to_wire, lookup_agent_personal_owner,
     node_carrier_config, node_carrier_telemetry, node_supports_chain_exit,
     node_supports_chain_intermediate, normalize_region_code, notify_vpn_sync, now_unix_ms,
     profile_to_wire, push_demoted_node_auth_table_cluster, record_carrier_demotion_grace,
     record_exit_demotion_grace, resolve_agent_client_region_code, resolve_effective_vpn_tenant,
-    resolve_member_vpn_admin, route_mode_to_db, route_mode_to_wire, supports_router_mix,
-    transit_chain_to_wire, transit_mode_to_db, transit_mode_to_wire, vpn_caps_to_wire,
+    resolve_entitlement_allowed_exit_ids, resolve_entitlement_grant_exit_node_ids,
+    resolve_member_vpn_admin, route_mode_to_db, route_mode_to_wire, should_push_gateway_config,
+    supports_router_mix, transit_chain_to_wire, transit_mode_to_db, transit_mode_to_wire,
+    vpn_caps_to_wire,
 };
 
 fn parse_oid(raw: &str, label: &str) -> Result<ObjectId, ApiError> {
@@ -190,15 +194,20 @@ pub async fn get_agent_self_topology(
         ));
     }
 
-    // If this agent is configured as a router gateway, resolve topology under
-    // its bound persistent `entitlement_user_id` AND emit the gateway's own
-    // selected `template_id`/`template_sha256` (NOT the entitlement user's).
+    // If this agent has a declarative router gateway config (`desired_rev > 0`),
+    // resolve topology under its bound `entitlement_user_id` AND emit the
+    // gateway's own selected `template_id`/`template_sha256`. When `desired_rev == 0`
+    // (per-device `allowed_exit_node_ids` scope only), preserve the user's own
+    // profile template preset while still applying `allowed_exit_node_ids` below.
     let gw_cfg = state
         .vpn
         .find_gateway_config(auth_agent.tenant_id, auth_agent.agent_id)
         .await?;
     let (entitlement_uid, template_override) = match gw_cfg.as_ref() {
-        Some(cfg) => (cfg.entitlement_user_id, Some(cfg.template_preset.as_str())),
+        Some(cfg) if should_push_gateway_config(cfg) => {
+            (cfg.entitlement_user_id, Some(cfg.template_preset.as_str()))
+        }
+        Some(cfg) => (cfg.entitlement_user_id, None),
         None => (auth_agent.agent.owner_user_id, None),
     };
 
@@ -212,7 +221,7 @@ pub async fn get_agent_self_topology(
     )
     .await;
 
-    let payload = match build_topology_for_user_with_template(
+    let mut payload = match build_topology_for_user_with_template(
         &state,
         auth_agent.tenant_id,
         entitlement_uid,
@@ -243,9 +252,14 @@ pub async fn get_agent_self_topology(
             template_id: None,
             template_sha256: None,
             available_templates: Vec::new(),
+            scope_rev: 0,
         },
         Err(e) => return Err(e),
     };
+    if let Some(ref cfg) = gw_cfg {
+        apply_device_exit_scope(&mut payload, &cfg.allowed_exit_node_ids);
+        payload.scope_rev = gateway_config_scope_rev(cfg);
+    }
     Ok(Json(payload))
 }
 
@@ -1711,6 +1725,10 @@ pub struct VpnGatewayStatusResponse {
     pub dns_port: u16,
     pub allow_lan_proxy: bool,
     pub entitlement_user_id: String,
+    #[serde(default)]
+    pub allowed_exit_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_exit_node_ids: Vec<String>,
     pub applied_rev: u64,
     pub apply_state: VpnGatewayApplyState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1767,6 +1785,18 @@ pub struct PutVpnGatewayConfigRequest {
     /// Non-admin personal-device owners may only bind their own `user_id`.
     #[serde(default)]
     pub entitlement_user_id: Option<String>,
+    /// Optional per-device Exit node allowlist subset (`None` = preserve existing;
+    /// `Some([])` = inherit full entitlement user grant; `Some([...])` = strict
+    /// subset of the entitlement user's approved Exits).
+    #[serde(default)]
+    pub allowed_exit_node_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutVpnDeviceExitScopeRequest {
+    #[serde(default)]
+    pub allowed_exit_node_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1825,6 +1855,7 @@ fn gateway_status_response(
     tenant_id: ObjectId,
     agent: &Agent,
     cfg: Option<VpnGatewayConfig>,
+    grant_exit_node_ids: Vec<String>,
 ) -> VpnGatewayStatusResponse {
     let aid = agent.id.unwrap_or_else(ObjectId::new);
     let online =
@@ -1864,6 +1895,12 @@ fn gateway_status_response(
             dns_port: c.dns_port,
             allow_lan_proxy: c.allow_lan_proxy,
             entitlement_user_id: c.entitlement_user_id.to_hex(),
+            allowed_exit_node_ids: c
+                .allowed_exit_node_ids
+                .into_iter()
+                .map(|id| id.to_hex())
+                .collect(),
+            grant_exit_node_ids,
             applied_rev: c.applied_rev,
             apply_state: apply_state_to_wire(c.apply_state),
             apply_error: c.apply_error,
@@ -1896,6 +1933,8 @@ fn gateway_status_response(
             dns_port: DEFAULT_GATEWAY_DNS_PORT,
             allow_lan_proxy: false,
             entitlement_user_id: agent.owner_user_id.to_hex(),
+            allowed_exit_node_ids: Vec::new(),
+            grant_exit_node_ids,
             applied_rev: 0,
             apply_state: VpnGatewayApplyState::Pending,
             apply_error: None,
@@ -1923,7 +1962,19 @@ pub async fn get_gateway(
     let (_tenant, agent, _is_admin) =
         authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
     let cfg = state.vpn.find_gateway_config(tid, aid).await?;
-    Ok(Json(gateway_status_response(&state, tid, &agent, cfg)))
+    let entitlement_uid = cfg
+        .as_ref()
+        .map(|c| c.entitlement_user_id)
+        .unwrap_or(agent.owner_user_id);
+    let grant_exit_node_ids =
+        resolve_entitlement_grant_exit_node_ids(&state, tid, entitlement_uid).await?;
+    Ok(Json(gateway_status_response(
+        &state,
+        tid,
+        &agent,
+        cfg,
+        grant_exit_node_ids,
+    )))
 }
 
 /// Normalize and validate `gateway_mode` against the target device's advertised
@@ -1952,6 +2003,117 @@ fn normalize_and_validate_gateway_mode(
         ));
     }
     Ok(gateway_mode)
+}
+
+fn validate_parsed_device_exit_scope(
+    parsed_ids: Vec<ObjectId>,
+    entitlement_allowed_exits: &HashSet<ObjectId>,
+) -> Result<Vec<ObjectId>, ApiError> {
+    for oid in &parsed_ids {
+        if !entitlement_allowed_exits.contains(oid) {
+            return Err(ApiError::Forbidden(format!(
+                "Exit node {} is not an approved exit node authorized for this device's account",
+                oid.to_hex()
+            )));
+        }
+    }
+    Ok(parsed_ids)
+}
+
+/// Parse, deduplicate, and strictly validate requested per-device Exit node IDs
+/// against the entitlement user's authorized Exit grant (fail-closed: invalid
+/// hex -> 400, any unauthorized or non-exit node -> 403).
+#[cfg(test)]
+pub(crate) fn validate_device_exit_scope(
+    raw_ids: &[String],
+    entitlement_allowed_exits: &HashSet<ObjectId>,
+) -> Result<Vec<ObjectId>, ApiError> {
+    let parsed = parse_oid_list(raw_ids, "allowed_exit_node_ids")?;
+    validate_parsed_device_exit_scope(parsed, entitlement_allowed_exits)
+}
+
+/// `PUT /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/exit-scope`
+///
+/// Non-disruptively configure per-device allowed Exit nodes (`allowed_exit_node_ids`)
+/// without incrementing `desired_rev` or interrupting a locally running VPN session.
+pub async fn put_gateway_exit_scope(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+    Json(body): Json<PutVpnDeviceExitScopeRequest>,
+) -> Result<Json<VpnGatewayStatusResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (_tenant, agent, _is_admin) =
+        authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+
+    let existing = state.vpn.find_gateway_config(tid, aid).await?;
+    let effective_caps = state
+        .fleet
+        .rc_hub
+        .agent_vpn_caps(aid)
+        .or_else(|| agent.capabilities.vpn.clone())
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
+        });
+    if !is_remote_vpn_manageable(effective_caps.as_ref(), existing.is_some()) {
+        return Err(ApiError::Conflict(
+            "Target agent does not advertise VPN client or gateway capability".to_string(),
+        ));
+    }
+
+    let parsed_exit_ids = parse_oid_list(&body.allowed_exit_node_ids, "allowed_exit_node_ids")?;
+    let entitlement_user_id = existing
+        .as_ref()
+        .map(|c| c.entitlement_user_id)
+        .unwrap_or(agent.owner_user_id);
+
+    let allowed_exit_node_ids = if parsed_exit_ids.is_empty() {
+        Vec::new()
+    } else {
+        let entitlement_allowed =
+            resolve_entitlement_allowed_exit_ids(&state, tid, entitlement_user_id).await?;
+        validate_parsed_device_exit_scope(parsed_exit_ids, &entitlement_allowed)?
+    };
+
+    let saved = state
+        .vpn
+        .upsert_gateway_exit_scope(
+            tid,
+            aid,
+            entitlement_user_id,
+            allowed_exit_node_ids,
+            auth.user_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            ApiError::Conflict(
+                "Gateway entitlement account changed; reload and retry".to_string(),
+            )
+        })?;
+
+    // Hydrate Hub VPN caps from the live agent row if hello reconciliation is still racing.
+    if state.fleet.rc_hub.agent_vpn_caps(aid).is_none()
+        && let Some(caps) = agent.capabilities.vpn.clone()
+    {
+        state.fleet.rc_hub.set_agent_vpn_caps(aid, Some(caps));
+    }
+
+    // Immediately push fresh scoped topology (and gateway config ONLY if `desired_rev > 0`)
+    // on this pod AND broadcast cross-pod Redis `vpn_sync`.
+    notify_vpn_sync(&state, tid, "gateway", None, Some(aid)).await;
+
+    let grant_exit_node_ids =
+        resolve_entitlement_grant_exit_node_ids(&state, tid, saved.entitlement_user_id).await?;
+    Ok(Json(gateway_status_response(
+        &state,
+        tid,
+        &agent,
+        Some(saved),
+        grant_exit_node_ids,
+    )))
 }
 
 /// `PUT /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/config`
@@ -2038,6 +2200,19 @@ pub async fn put_gateway_config(
         .tenant_id();
     let template_preset =
         resolve_allowed_template_preset(&state, effective_tid, &body.template_preset).await?;
+    let allowed_exit_node_ids = match body.allowed_exit_node_ids.as_deref() {
+        None => None,
+        Some([]) => Some(Vec::new()),
+        Some(raw_ids) => {
+            let parsed = parse_oid_list(raw_ids, "allowed_exit_node_ids")?;
+            let entitlement_allowed =
+                resolve_entitlement_allowed_exit_ids(&state, tid, entitlement_user_id).await?;
+            Some(validate_parsed_device_exit_scope(
+                parsed,
+                &entitlement_allowed,
+            )?)
+        }
+    };
 
     let saved = state
         .vpn
@@ -2059,6 +2234,7 @@ pub async fn put_gateway_config(
                 dns_port: body.dns_port,
                 allow_lan_proxy: body.allow_lan_proxy,
                 entitlement_user_id,
+                allowed_exit_node_ids,
             },
             auth.user_id,
         )
@@ -2079,11 +2255,14 @@ pub async fn put_gateway_config(
     // Push live to the remote VPN device/gateway on this pod AND broadcast cross-pod `vpn_sync`.
     notify_vpn_sync(&state, tid, "gateway", None, Some(aid)).await;
 
+    let grant_exit_node_ids =
+        resolve_entitlement_grant_exit_node_ids(&state, tid, saved.entitlement_user_id).await?;
     Ok(Json(gateway_status_response(
         &state,
         tid,
         &agent,
         Some(saved),
+        grant_exit_node_ids,
     )))
 }
 
@@ -3055,5 +3234,58 @@ mod tests {
             .unwrap(),
             VpnGatewayMode::RouterMix
         );
+    }
+
+    #[test]
+    fn validate_device_exit_scope_enforces_account_grant_and_deduplicates() {
+        let exit_hk = ObjectId::new();
+        let exit_jp = ObjectId::new();
+        let exit_ungranted = ObjectId::new();
+        let allowed: HashSet<ObjectId> = [exit_hk, exit_jp].into_iter().collect();
+
+        // 1. Empty slice inherits full account grant cleanly.
+        assert_eq!(
+            validate_device_exit_scope(&[], &allowed).expect("empty scope allowed"),
+            Vec::<ObjectId>::new()
+        );
+
+        // 2. Valid IDs are deduplicated preserving first-seen order.
+        let deduped = validate_device_exit_scope(
+            &[
+                exit_jp.to_hex(),
+                exit_hk.to_hex(),
+                exit_jp.to_hex(),
+            ],
+            &allowed,
+        )
+        .expect("authorized exits accepted");
+        assert_eq!(deduped, vec![exit_jp, exit_hk]);
+
+        // 3. Invalid hex ID fails closed with 400 BadRequest.
+        assert!(matches!(
+            validate_device_exit_scope(&["not-a-valid-oid".to_string()], &allowed),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        // 4. Unauthorized / ungranted exit fails closed with 403 Forbidden (cannot expand grant!).
+        assert!(matches!(
+            validate_device_exit_scope(&[exit_hk.to_hex(), exit_ungranted.to_hex()], &allowed),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 5. Request DTO contract: PutVpnDeviceExitScopeRequest defaults empty & denies unknown fields.
+        let default_req: PutVpnDeviceExitScopeRequest =
+            serde_json::from_str("{}").expect("empty body defaults allowed_exit_node_ids");
+        assert!(default_req.allowed_exit_node_ids.is_empty());
+        assert!(serde_json::from_str::<PutVpnDeviceExitScopeRequest>(r#"{"enabled":false}"#).is_err());
+
+        // 6. PutVpnGatewayConfigRequest distinguishes omitted (`None`) vs explicit empty (`Some([])`).
+        let omitted: PutVpnGatewayConfigRequest =
+            serde_json::from_str(r#"{"enabled":true}"#).expect("omitted scope deserializes");
+        assert_eq!(omitted.allowed_exit_node_ids, None);
+        let cleared: PutVpnGatewayConfigRequest =
+            serde_json::from_str(r#"{"enabled":true,"allowed_exit_node_ids":[]}"#)
+                .expect("explicit empty scope deserializes");
+        assert_eq!(cleared.allowed_exit_node_ids, Some(Vec::new()));
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Single-device share management, not a tenant invitation or service session.
+use crate::state::AppState;
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -10,7 +11,7 @@ use meshharbor_db::models::{
     DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions, User,
     device_share::valid_share_account,
 };
-use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
+use meshharbor_id::{DateTimeExt, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_remote_control::models::{AgentStatus, OsKind};
 use meshharbor_services::dao::{
     agent::AgentDao,
@@ -75,6 +76,18 @@ pub struct ShareView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_presence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_last_seen_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient_username: Option<String>,
@@ -101,6 +114,12 @@ impl From<DeviceShareGrant> for ShareView {
             revision: g.revision,
             ssh_account: g.ssh_account,
             device_name: None,
+            device_display_name: None,
+            device_os: None,
+            device_version: None,
+            device_presence: None,
+            device_last_seen_at: None,
+            device_deleted: false,
             owner_username: None,
             recipient_username: None,
             gpu_server: false,
@@ -111,13 +130,111 @@ impl From<DeviceShareGrant> for ShareView {
 }
 struct SharedAgentBrief {
     name: String,
+    display_name: Option<String>,
+    os: String,
+    agent_version: String,
+    status: String,
+    last_seen_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
     gpu_server: bool,
     gpu_inventory: Option<meshharbor_remote_control::gpu::GpuInventory>,
 }
 
-/// Attach device, GPU metadata, and account names to share records in batched reads.
-async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareView>, ApiError> {
+/// Three-state presence (`"online"` | `"stale"` | `"offline"`) aligned with
+/// `crates/modules/fleet/src/agent.rs::derive_agent_presence`.
+fn derive_shared_presence(
+    hub_online: bool,
+    redis_fresh: bool,
+    status: &str,
+    last_seen_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> &'static str {
+    if status.eq_ignore_ascii_case("quarantined") {
+        return "offline";
+    }
+    let recently_seen = status.eq_ignore_ascii_case("online") && {
+        let age_ms = now.timestamp_millis() - last_seen_at.timestamp_millis();
+        age_ms < 90_000
+    };
+    if hub_online || redis_fresh {
+        "online"
+    } else if recently_seen {
+        "stale"
+    } else {
+        "offline"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_share_view_at(
+    g: DeviceShareGrant,
+    agent_map: &HashMap<ObjectId, SharedAgentBrief>,
+    authorized_live_grants: &HashMap<ObjectId, DateTime<Utc>>,
+    hub_online: bool,
+    redis_fresh: &HashSet<ObjectId>,
+    gpu_summaries: &HashMap<ObjectId, ShareGpuSummary>,
+    usernames: &HashMap<ObjectId, String>,
+    emit_now: DateTime<Utc>,
+) -> ShareView {
+    let gid = g.id;
+    let (device, owner, recipient) = (g.device_id, g.owner_user_id, g.recipient_user_id);
+    let mut view = ShareView::from(g);
+    if let Some(a) = agent_map.get(&device) {
+        view.device_name = Some(a.name.clone());
+        view.device_deleted = a.deleted_at.is_some();
+        // Only attach live device metadata, presence, and GPU inventory/summary
+        // while the grant is still strictly before its effective expiry at emit time.
+        if gid.is_some_and(|id| {
+            authorized_live_grants
+                .get(&id)
+                .is_some_and(|exp| *exp > emit_now)
+        }) {
+            view.device_display_name = a
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if !a.os.trim().is_empty() {
+                view.device_os = Some(a.os.clone());
+            }
+            if !a.agent_version.trim().is_empty() {
+                view.device_version = Some(a.agent_version.clone());
+            }
+            let presence = derive_shared_presence(
+                hub_online,
+                redis_fresh.contains(&device),
+                &a.status,
+                a.last_seen_at,
+                emit_now,
+            );
+            view.device_presence = Some(presence.to_string());
+            view.device_last_seen_at = Some(a.last_seen_at.to_rfc3339_utc());
+            if a.gpu_server {
+                view.gpu_server = true;
+                view.gpu_inventory = a.gpu_inventory.clone();
+                view.gpu_summary = gpu_summaries.get(&device).cloned().or_else(|| {
+                    a.gpu_inventory.as_ref().map(|inv| ShareGpuSummary {
+                        gpu_total: inv.gpus.len(),
+                        gpu_free: 0,
+                        status: inv.status,
+                    })
+                });
+            }
+        }
+    }
+    view.owner_username = usernames.get(&owner).cloned();
+    view.recipient_username = usernames.get(&recipient).cloned();
+    view
+}
+
+/// Attach device, presence, GPU metadata, and account names to share records in batched reads.
+async fn named(
+    state: &AppState,
+    grants: Vec<DeviceShareGrant>,
+) -> Result<Vec<ShareView>, ApiError> {
+    let core = &state.core;
+    let fleet = state.modules.fleet.as_ref();
     let devices: Vec<ObjectId> = grants
         .iter()
         .map(|g| g.device_id)
@@ -133,7 +250,8 @@ async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareVi
     let mut agent_map: HashMap<ObjectId, SharedAgentBrief> = HashMap::new();
     if !devices.is_empty() {
         let rows = sqlx::query(
-            "SELECT id, name, deleted_at, gpu_server, gpu_inventory \
+            "SELECT id, name, display_name, os, agent_version, status, last_seen_at, deleted_at, \
+                    gpu_server, gpu_inventory \
              FROM agents WHERE id = ANY($1)",
         )
         .bind(&devices)
@@ -148,6 +266,11 @@ async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareVi
                 id,
                 SharedAgentBrief {
                     name: r.try_get("name").map_err(map_pg_err)?,
+                    display_name: r.try_get("display_name").map_err(map_pg_err)?,
+                    os: r.try_get("os").map_err(map_pg_err)?,
+                    agent_version: r.try_get("agent_version").map_err(map_pg_err)?,
+                    status: r.try_get("status").map_err(map_pg_err)?,
+                    last_seen_at: r.try_get("last_seen_at").map_err(map_pg_err)?,
                     deleted_at: r.try_get("deleted_at").map_err(map_pg_err)?,
                     gpu_server: r.try_get("gpu_server").map_err(map_pg_err)?,
                     gpu_inventory: inv_json.and_then(|v| serde_json::from_value(v).ok()),
@@ -155,10 +278,62 @@ async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareVi
             );
         }
     }
-    let gpu_device_ids: Vec<ObjectId> = agent_map
+    let now = now_ms_truncated();
+    // Enforce the full device-share policy for every live non-deleted grant so
+    // revoked, expired, quarantined, archived-org, removed-owner, or unapproved
+    // recipient grants never expose live device metadata, presence, or GPU state.
+    let mut authorized_live_grants: HashMap<ObjectId, DateTime<Utc>> = HashMap::new();
+    for g in &grants {
+        if g.live_at(now)
+            && let Some(gid) = g.id
+            && agent_map
+                .get(&g.device_id)
+                .is_some_and(|a| a.deleted_at.is_none())
+            && let Ok(access) = meshharbor_core::device_share::authorize_metadata_view(
+                core,
+                g.recipient_user_id,
+                g.device_id,
+                Some(gid),
+            )
+            .await
+        {
+            authorized_live_grants.insert(gid, access.effective_expires_at);
+        }
+    }
+    let live_device_ids: Vec<ObjectId> = grants
         .iter()
-        .filter(|(_, a)| a.gpu_server)
-        .map(|(id, _)| *id)
+        .filter(|g| {
+            g.id.is_some_and(|id| authorized_live_grants.contains_key(&id))
+        })
+        .map(|g| g.device_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let redis_fresh: HashSet<ObjectId> = if !live_device_ids.is_empty()
+        && let Some(redis) = &core.redis_pubsub
+    {
+        let hexes: Vec<String> = live_device_ids.iter().map(|i| i.to_hex()).collect();
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            redis.agent_presence_get_many(&hexes),
+        )
+        .await
+        {
+            Ok(Ok(vals)) => live_device_ids
+                .iter()
+                .copied()
+                .zip(vals)
+                .filter_map(|(id, v)| v.map(|_| id))
+                .collect(),
+            _ => HashSet::new(),
+        }
+    } else {
+        HashSet::new()
+    };
+    let gpu_device_ids: Vec<ObjectId> = live_device_ids
+        .iter()
+        .copied()
+        .filter(|id| agent_map.get(id).is_some_and(|a| a.gpu_server))
         .collect();
     let mut gpu_summaries: HashMap<ObjectId, ShareGpuSummary> = HashMap::new();
     if !gpu_device_ids.is_empty()
@@ -207,55 +382,21 @@ async fn named(core: &Core, grants: Vec<DeviceShareGrant>) -> Result<Vec<ShareVi
             .filter_map(|u| u.id.map(|id| (id, u.username)))
             .collect()
     };
-    let now = now_ms_truncated();
-    // Enforce the full device-share policy for every live GPU grant so
-    // quarantined devices, archived orgs, removed owners, or unapproved
-    // recipients never see live GPU inventory/summaries on `ShareView`.
-    let mut authorized_gpu_grants: std::collections::HashSet<ObjectId> =
-        std::collections::HashSet::new();
-    for g in &grants {
-        if g.live_at(now)
-            && let Some(gid) = g.id
-            && agent_map
-                .get(&g.device_id)
-                .is_some_and(|a| a.deleted_at.is_none() && a.gpu_server)
-            && meshharbor_core::device_share::authorize_metadata_view(
-                core,
-                g.recipient_user_id,
-                g.device_id,
-                Some(gid),
-            )
-            .await
-            .is_ok()
-        {
-            authorized_gpu_grants.insert(gid);
-        }
-    }
     Ok(grants
         .into_iter()
         .map(|g| {
-            let gid = g.id;
-            let (device, owner, recipient) = (g.device_id, g.owner_user_id, g.recipient_user_id);
-            let mut view = ShareView::from(g);
-            if let Some(a) = agent_map.get(&device) {
-                view.device_name = Some(a.name.clone());
-                // Only attach live GPU inventory & summary while the grant is
-                // live and passes the full device-share policy check.
-                if gid.is_some_and(|id| authorized_gpu_grants.contains(&id)) && a.gpu_server {
-                    view.gpu_server = true;
-                    view.gpu_inventory = a.gpu_inventory.clone();
-                    view.gpu_summary = gpu_summaries.get(&device).cloned().or_else(|| {
-                        a.gpu_inventory.as_ref().map(|inv| ShareGpuSummary {
-                            gpu_total: inv.gpus.len(),
-                            gpu_free: 0,
-                            status: inv.status,
-                        })
-                    });
-                }
-            }
-            view.owner_username = usernames.get(&owner).cloned();
-            view.recipient_username = usernames.get(&recipient).cloned();
-            view
+            let hub_online = fleet.is_some_and(|f| f.rc_hub.is_agent_online(g.device_id));
+            let emit_now = now_ms_truncated();
+            build_share_view_at(
+                g,
+                &agent_map,
+                &authorized_live_grants,
+                hub_online,
+                &redis_fresh,
+                &gpu_summaries,
+                &usernames,
+                emit_now,
+            )
         })
         .collect())
 }
@@ -402,11 +543,12 @@ fn ensure_share_still_live(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Res
 }
 
 pub async fn create(
-    State(core): State<Core>,
+    State(state): State<AppState>,
     auth: AuthUser,
     Json(mut body): Json<CreateShare>,
 ) -> Result<Json<ShareView>, ApiError> {
-    meshharbor_core::device_share::require_enabled(&core)?;
+    let core = &state.core;
+    meshharbor_core::device_share::require_enabled(core)?;
     validate(&mut body)?;
     let device = oid(&body.device_id)?;
     let named_login = match (body.recipient_user_id.is_empty(), body.recipient.as_deref()) {
@@ -448,7 +590,7 @@ pub async fn create(
     account_rule_for_os(agent.os, &body.permissions, body.ssh_account.as_deref())
         .map_err(|m| ApiError::BadRequest(m.into()))?;
     let owner = core.users.find_by_id(auth.user_id).await?;
-    meshharbor_core::admission::require_user(&core, &owner, None)?;
+    meshharbor_core::admission::require_user(core, &owner, None)?;
     if !owner.is_verified {
         return Err(ApiError::Forbidden("Device owner must verify email".into()));
     }
@@ -459,7 +601,7 @@ pub async fn create(
             id
         }
         (None, Some(login)) => {
-            let user = named_recipient(&core, &login).await?;
+            let user = named_recipient(core, &login).await?;
             let id = user
                 .id
                 .ok_or_else(|| ApiError::Internal("recipient row without an id".into()))?;
@@ -490,7 +632,7 @@ pub async fn create(
     let now = now_ms_truncated();
     let mut expires_at = from_millis(expires_at_ms(&body, now.timestamp_millis())?);
     if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
-        &core,
+        core,
         device,
         agent.tenant_id,
         auth.user_id,
@@ -520,7 +662,7 @@ pub async fn create(
     let dao = DeviceShareDao::new(&core.db);
     let id = dao.insert(&grant).await?;
     let stored = dao.find_by_id(id).await?;
-    Ok(Json(named(&core, vec![stored]).await?.remove(0)))
+    Ok(Json(named(&state, vec![stored]).await?.remove(0)))
 }
 #[derive(Deserialize, Default)]
 pub struct ShareListQuery {
@@ -535,11 +677,12 @@ pub struct SharePage {
     pub total: u64,
 }
 pub async fn list(
-    State(core): State<Core>,
+    State(state): State<AppState>,
     auth: AuthUser,
     Query(query): Query<ShareListQuery>,
 ) -> Result<Json<SharePage>, ApiError> {
-    meshharbor_core::device_share::require_enabled(&core)?;
+    let core = &state.core;
+    meshharbor_core::device_share::require_enabled(core)?;
     let is_sent = match query.direction.as_deref().unwrap_or("received") {
         "received" => false,
         "sent" => true,
@@ -569,7 +712,7 @@ pub async fn list(
         dao.list_for_recipient(auth.user_id, &params).await?
     };
     Ok(Json(SharePage {
-        items: named(&core, result.items).await?,
+        items: named(&state, result.items).await?,
         page,
         total: result.total,
     }))
@@ -774,5 +917,189 @@ mod tests {
         assert!(ensure_share_still_live(from_millis(9_999), t).is_err());
         assert!(ensure_share_still_live(from_millis(10_000), t).is_err());
         assert!(ensure_share_still_live(from_millis(10_001), t).is_ok());
+    }
+
+    #[test]
+    fn share_view_defaults_omit_optional_device_metadata() {
+        let grant = DeviceShareGrant {
+            id: Some(ObjectId::new()),
+            device_id: ObjectId::new(),
+            tenant_id: ObjectId::new(),
+            owner_user_id: ObjectId::new(),
+            recipient_user_id: ObjectId::new(),
+            permissions: DeviceSharePermissions {
+                desktop_view: true,
+                desktop_control: true,
+                ..Default::default()
+            },
+            tcp_ports: vec![],
+            created_at: from_millis(1_000),
+            expires_at: from_millis(10_000),
+            revoked_at: None,
+            revision: 0,
+            ssh_account: None,
+        };
+        let view = ShareView::from(grant);
+        assert!(view.device_display_name.is_none());
+        assert!(view.device_os.is_none());
+        assert!(view.device_version.is_none());
+        assert!(view.device_presence.is_none());
+        assert!(view.device_last_seen_at.is_none());
+        assert!(!view.device_deleted);
+        let serialized = serde_json::to_value(&view).unwrap();
+        for omitted in [
+            "device_display_name",
+            "device_os",
+            "device_version",
+            "device_presence",
+            "device_last_seen_at",
+            "device_deleted",
+        ] {
+            assert!(
+                serialized.get(omitted).is_none(),
+                "{omitted} must be omitted when absent/false"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_shared_presence_matches_fleet_semantics() {
+        let now = from_millis(1_000_000);
+        let recent = from_millis(1_000_000 - 30_000);
+        let stale_boundary = from_millis(1_000_000 - 90_000);
+        let old = from_millis(1_000_000 - 300_000);
+
+        assert_eq!(
+            derive_shared_presence(true, false, "offline", old, now),
+            "online"
+        );
+        assert_eq!(
+            derive_shared_presence(false, true, "offline", old, now),
+            "online"
+        );
+        assert_eq!(
+            derive_shared_presence(false, false, "online", recent, now),
+            "stale"
+        );
+        assert_eq!(
+            derive_shared_presence(false, false, "online", stale_boundary, now),
+            "offline"
+        );
+        assert_eq!(
+            derive_shared_presence(false, false, "offline", recent, now),
+            "offline"
+        );
+        assert_eq!(
+            derive_shared_presence(true, true, "quarantined", recent, now),
+            "offline"
+        );
+    }
+
+    #[test]
+    fn freshly_expired_authorized_grant_omits_live_device_metadata() {
+        let gid = ObjectId::new();
+        let device_id = ObjectId::new();
+        let owner_id = ObjectId::new();
+        let recipient_id = ObjectId::new();
+        let effective_exp = from_millis(1_000_500);
+
+        let mk_grant = || DeviceShareGrant {
+            id: Some(gid),
+            device_id,
+            tenant_id: ObjectId::new(),
+            owner_user_id: owner_id,
+            recipient_user_id: recipient_id,
+            permissions: DeviceSharePermissions {
+                desktop_view: true,
+                ..Default::default()
+            },
+            tcp_ports: vec![],
+            created_at: from_millis(1_000_000),
+            expires_at: from_millis(2_000_000),
+            revoked_at: None,
+            revision: 0,
+            ssh_account: None,
+        };
+
+        let mut agent_map = HashMap::new();
+        agent_map.insert(
+            device_id,
+            SharedAgentBrief {
+                name: "gpu-node-01".into(),
+                display_name: Some("Lab GPU Box".into()),
+                os: "linux".into(),
+                agent_version: "7.5.0".into(),
+                status: "online".into(),
+                last_seen_at: from_millis(1_000_400),
+                deleted_at: None,
+                gpu_server: true,
+                gpu_inventory: None,
+            },
+        );
+        let mut authorized_live_grants = HashMap::new();
+        authorized_live_grants.insert(gid, effective_exp);
+
+        let mut redis_fresh = HashSet::new();
+        redis_fresh.insert(device_id);
+
+        let mut gpu_summaries = HashMap::new();
+        gpu_summaries.insert(
+            device_id,
+            ShareGpuSummary {
+                gpu_total: 4,
+                gpu_free: 2,
+                status: meshharbor_remote_control::gpu::GpuHostStatus::Ok,
+            },
+        );
+
+        let mut usernames = HashMap::new();
+        usernames.insert(owner_id, "alice".into());
+        usernames.insert(recipient_id, "bob".into());
+
+        // 1. Before effective expiry (`emit_now < effective_exp`): live metadata is included.
+        let live_view = build_share_view_at(
+            mk_grant(),
+            &agent_map,
+            &authorized_live_grants,
+            true,
+            &redis_fresh,
+            &gpu_summaries,
+            &usernames,
+            from_millis(1_000_499),
+        );
+        assert_eq!(live_view.device_name.as_deref(), Some("gpu-node-01"));
+        assert_eq!(live_view.device_display_name.as_deref(), Some("Lab GPU Box"));
+        assert_eq!(live_view.device_os.as_deref(), Some("linux"));
+        assert_eq!(live_view.device_version.as_deref(), Some("7.5.0"));
+        assert_eq!(live_view.device_presence.as_deref(), Some("online"));
+        assert!(live_view.device_last_seen_at.is_some());
+        assert!(live_view.gpu_server);
+        assert!(live_view.gpu_summary.is_some());
+
+        // 2. At exact boundary (`emit_now == effective_exp`) AND after (`emit_now > effective_exp`):
+        //    all live device metadata, presence, and GPU state MUST be omitted.
+        for expired_now in [from_millis(1_000_500), from_millis(1_000_501)] {
+            let expired_view = build_share_view_at(
+                mk_grant(),
+                &agent_map,
+                &authorized_live_grants,
+                true,
+                &redis_fresh,
+                &gpu_summaries,
+                &usernames,
+                expired_now,
+            );
+            assert_eq!(expired_view.device_name.as_deref(), Some("gpu-node-01"));
+            assert_eq!(expired_view.owner_username.as_deref(), Some("alice"));
+            assert_eq!(expired_view.recipient_username.as_deref(), Some("bob"));
+            assert!(expired_view.device_display_name.is_none());
+            assert!(expired_view.device_os.is_none());
+            assert!(expired_view.device_version.is_none());
+            assert!(expired_view.device_presence.is_none());
+            assert!(expired_view.device_last_seen_at.is_none());
+            assert!(!expired_view.gpu_server);
+            assert!(expired_view.gpu_inventory.is_none());
+            assert!(expired_view.gpu_summary.is_none());
+        }
     }
 }

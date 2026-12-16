@@ -13056,6 +13056,7 @@ mod ice_zone_gate_tests {
                 dns_port: 5353,
                 allow_lan_proxy: false,
                 entitlement_user_id: owner.to_hex(),
+                scope_rev: 0,
                 topology: VpnTopologyPayload {
                     tenant_id: tenant.to_hex(),
                     user_id: owner.to_hex(),
@@ -13075,6 +13076,7 @@ mod ice_zone_gate_tests {
                     template_id: None,
                     template_sha256: None,
                     available_templates: vec![],
+                    scope_rev: 0,
                 },
             }),
         };

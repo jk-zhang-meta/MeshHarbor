@@ -12049,6 +12049,7 @@ mod fr130_wire_tests {
             template_id: None,
             template_sha256: None,
             available_templates: vec![],
+            scope_rev: 0,
         };
         let topo_msg = ServerMsg::VpnTopology {
             payload: Box::new(topo_payload.clone()),
@@ -12134,6 +12135,7 @@ mod fr130_wire_tests {
                 dns_port: 5353,
                 allow_lan_proxy: true,
                 entitlement_user_id: "u1".into(),
+                scope_rev: 0,
                 topology: topo_payload,
             }),
         };

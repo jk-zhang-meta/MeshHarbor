@@ -1440,6 +1440,7 @@ CREATE TABLE IF NOT EXISTS vpn_gateway_configs (
     dns_port INTEGER NOT NULL DEFAULT 5353,
     allow_lan_proxy BOOLEAN NOT NULL DEFAULT FALSE,
     entitlement_user_id TEXT NOT NULL,
+    allowed_exit_node_ids TEXT[] NOT NULL DEFAULT '{}',
     applied_rev BIGINT NOT NULL DEFAULT 0,
     apply_state TEXT NOT NULL DEFAULT 'pending',
     apply_error TEXT,
@@ -1449,6 +1450,8 @@ CREATE TABLE IF NOT EXISTS vpn_gateway_configs (
     updated_by TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE vpn_gateway_configs
+    ADD COLUMN IF NOT EXISTS allowed_exit_node_ids TEXT[] NOT NULL DEFAULT '{}';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_vpn_gateway_configs_tenant_agent
     ON vpn_gateway_configs (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_vpn_gateway_configs_tenant_entitlement

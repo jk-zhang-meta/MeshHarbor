@@ -538,6 +538,141 @@
             </template>
           </section>
 
+          <!-- Allowed Exit Nodes Scope Card (Non-disruptive per-device exit scoping) -->
+          <section class="vpn-surface vpn-device-exit-scope-card" data-testid="vpn-device-exit-scope-card">
+            <div class="vpn-card-head">
+              <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+                <v-icon size="18" color="primary" class="flex-shrink-0">mdi-earth</v-icon>
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.device.exitScopeTitle') }}
+                </h2>
+                <v-chip
+                  size="x-small"
+                  variant="tonal"
+                  :color="selectedDeviceExitScopeDraftIds.length ? 'primary' : 'default'"
+                  class="mh-tabular"
+                  data-testid="vpn-device-exit-scope-pill"
+                >
+                  {{ selectedDeviceExitScopeSummaryLabel }}
+                </v-chip>
+                <v-chip
+                  v-if="selectedDeviceExitScopeDirty"
+                  size="x-small"
+                  variant="tonal"
+                  color="warning"
+                  data-testid="vpn-device-exit-scope-unsaved-pill"
+                >
+                  {{ t('mh.vpn.device.exitScopeUnsaved') }}
+                </v-chip>
+              </div>
+              <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+                <v-btn
+                  size="x-small"
+                  variant="outlined"
+                  prepend-icon="mdi-earth"
+                  :disabled="
+                    !isSelectedDeviceHydrated ||
+                    selectedDeviceExitScopeSaving ||
+                    (selectedDeviceSavedExitScopeIds.length === 0 && !selectedDeviceExitScopeDirty)
+                  "
+                  data-testid="vpn-device-exit-scope-inherit-btn"
+                  @click="inheritAllSelectedDeviceExits"
+                >
+                  {{ t('mh.vpn.device.exitScopeInheritAll') }}
+                </v-btn>
+                <v-btn
+                  size="x-small"
+                  color="primary"
+                  variant="flat"
+                  prepend-icon="mdi-check"
+                  :loading="selectedDeviceExitScopeSaving"
+                  :disabled="!isSelectedDeviceHydrated || !selectedDeviceExitScopeDirty"
+                  data-testid="vpn-device-exit-scope-apply-btn"
+                  @click="applySelectedDeviceExitScope()"
+                >
+                  {{ t('mh.vpn.device.exitScopeApply') }}
+                </v-btn>
+              </div>
+            </div>
+
+            <p class="vpn-card-hint mb-3">
+              {{ t('mh.vpn.device.exitScopeSub') }}
+            </p>
+
+            <v-alert
+              v-if="selectedDeviceExitScopeError"
+              type="error"
+              variant="tonal"
+              density="compact"
+              class="mb-3"
+              data-testid="vpn-device-exit-scope-error"
+            >
+              {{ selectedDeviceExitScopeError }}
+            </v-alert>
+
+            <v-alert
+              v-else-if="selectedDeviceExitScopeNotice"
+              type="success"
+              variant="tonal"
+              density="compact"
+              class="mb-3"
+              data-testid="vpn-device-exit-scope-notice"
+            >
+              {{ selectedDeviceExitScopeNotice }}
+            </v-alert>
+
+            <div
+              v-if="selectedDeviceSelectableExits.length || selectedDeviceStaleExitIds.length"
+              class="vpn-device-exit-chips"
+              data-testid="vpn-device-exit-scope-chips"
+            >
+              <button
+                v-for="exit in selectedDeviceSelectableExits"
+                :key="exit.node_id"
+                type="button"
+                class="vpn-device-exit-chip"
+                :class="{ 'vpn-device-exit-chip--selected': isExitSelectedInDraft(exit.node_id) }"
+                :aria-pressed="isExitSelectedInDraft(exit.node_id)"
+                :disabled="!isSelectedDeviceHydrated || selectedDeviceExitScopeSaving"
+                :data-testid="`vpn-device-exit-scope-chip-${exit.node_id}`"
+                @click="toggleSelectedDeviceExitScope(exit.node_id)"
+              >
+                <span
+                  class="vpn-device-dot"
+                  :class="exit.online ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
+                  aria-hidden="true"
+                />
+                <span class="vpn-device-exit-chip__name">{{ exit.name }}</span>
+                <span
+                  v-if="exit.region || exit.region_label"
+                  class="vpn-device-exit-chip__region"
+                >
+                  {{ regionLabelForCode(exit.region, exit.region_label) }}
+                </span>
+              </button>
+              <button
+                v-for="staleId in selectedDeviceStaleExitIds"
+                :key="`stale-${staleId}`"
+                type="button"
+                class="vpn-device-exit-chip vpn-device-exit-chip--selected vpn-device-exit-chip--stale"
+                :aria-pressed="true"
+                :disabled="!isSelectedDeviceHydrated || selectedDeviceExitScopeSaving"
+                :title="t('mh.vpn.device.exitScopeUnavailableTip', { id: staleId })"
+                :data-testid="`vpn-device-exit-scope-stale-chip-${staleId}`"
+                @click="toggleSelectedDeviceExitScope(staleId)"
+              >
+                <span class="vpn-device-dot vpn-device-dot--offline" aria-hidden="true" />
+                <span class="vpn-device-exit-chip__name">
+                  {{ t('mh.vpn.device.exitScopeUnavailable', { id: formatShortExitId(staleId) }) }}
+                </span>
+                <span class="vpn-device-exit-chip__remove" aria-hidden="true">×</span>
+              </button>
+            </div>
+            <div v-else class="text-body-2 text-medium-emphasis py-2">
+              {{ t('mh.vpn.device.exitScopeNoExits') }}
+            </div>
+          </section>
+
           <!-- Live Active Paths for Selected Device -->
           <section class="vpn-surface" data-testid="vpn-device-active-paths-card">
             <div class="vpn-card-head">
@@ -2141,6 +2276,128 @@
                   </div>
                 </div>
               </div>
+
+              <!-- Group 3: Allowed Exit Nodes (Non-disruptive per-device exit scope) -->
+              <div
+                class="vpn-settings-group-block mt-5"
+                data-testid="vpn-device-settings-exit-scope-card"
+              >
+                <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+                  <div class="d-flex align-center flex-wrap ga-2">
+                    <h3 class="vpn-settings-group-label">
+                      {{ t('mh.vpn.device.exitScopeTitle') }}
+                    </h3>
+                    <v-chip
+                      size="x-small"
+                      variant="tonal"
+                      :color="selectedDeviceExitScopeDraftIds.length ? 'primary' : 'default'"
+                      class="mh-tabular"
+                    >
+                      {{ selectedDeviceExitScopeSummaryLabel }}
+                    </v-chip>
+                  </div>
+                  <div class="d-flex align-center flex-wrap ga-2">
+                    <v-btn
+                      size="x-small"
+                      variant="outlined"
+                      prepend-icon="mdi-earth"
+                      :disabled="
+                        !isSelectedDeviceHydrated ||
+                        selectedDeviceExitScopeSaving ||
+                        (selectedDeviceSavedExitScopeIds.length === 0 && !selectedDeviceExitScopeDirty)
+                      "
+                      data-testid="vpn-device-settings-exit-scope-inherit-btn"
+                      @click="inheritAllSelectedDeviceExits"
+                    >
+                      {{ t('mh.vpn.device.exitScopeInheritAll') }}
+                    </v-btn>
+                    <v-btn
+                      size="x-small"
+                      color="primary"
+                      variant="flat"
+                      prepend-icon="mdi-check"
+                      :loading="selectedDeviceExitScopeSaving"
+                      :disabled="!isSelectedDeviceHydrated || !selectedDeviceExitScopeDirty"
+                      data-testid="vpn-device-settings-exit-scope-apply-btn"
+                      @click="applySelectedDeviceExitScope()"
+                    >
+                      {{ t('mh.vpn.device.exitScopeApply') }}
+                    </v-btn>
+                  </div>
+                </div>
+                <div class="vpn-settings-group pa-4">
+                  <p class="vpn-setting-desc mt-0 mb-3">
+                    {{ t('mh.vpn.device.exitScopeSub') }}
+                  </p>
+                  <v-alert
+                    v-if="selectedDeviceExitScopeError"
+                    type="error"
+                    variant="tonal"
+                    density="compact"
+                    class="mb-3"
+                  >
+                    {{ selectedDeviceExitScopeError }}
+                  </v-alert>
+                  <v-alert
+                    v-else-if="selectedDeviceExitScopeNotice"
+                    type="success"
+                    variant="tonal"
+                    density="compact"
+                    class="mb-3"
+                  >
+                    {{ selectedDeviceExitScopeNotice }}
+                  </v-alert>
+                  <div
+                    v-if="selectedDeviceSelectableExits.length || selectedDeviceStaleExitIds.length"
+                    class="vpn-device-exit-chips"
+                  >
+                    <button
+                      v-for="exit in selectedDeviceSelectableExits"
+                      :key="exit.node_id"
+                      type="button"
+                      class="vpn-device-exit-chip"
+                      :class="{ 'vpn-device-exit-chip--selected': isExitSelectedInDraft(exit.node_id) }"
+                      :aria-pressed="isExitSelectedInDraft(exit.node_id)"
+                      :disabled="!isSelectedDeviceHydrated || selectedDeviceExitScopeSaving"
+                      :data-testid="`vpn-device-settings-exit-chip-${exit.node_id}`"
+                      @click="toggleSelectedDeviceExitScope(exit.node_id)"
+                    >
+                      <span
+                        class="vpn-device-dot"
+                        :class="exit.online ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
+                        aria-hidden="true"
+                      />
+                      <span class="vpn-device-exit-chip__name">{{ exit.name }}</span>
+                      <span
+                        v-if="exit.region || exit.region_label"
+                        class="vpn-device-exit-chip__region"
+                      >
+                        {{ regionLabelForCode(exit.region, exit.region_label) }}
+                      </span>
+                    </button>
+                    <button
+                      v-for="staleId in selectedDeviceStaleExitIds"
+                      :key="`settings-stale-${staleId}`"
+                      type="button"
+                      class="vpn-device-exit-chip vpn-device-exit-chip--selected vpn-device-exit-chip--stale"
+                      :aria-pressed="true"
+                      :disabled="!isSelectedDeviceHydrated || selectedDeviceExitScopeSaving"
+                      :title="t('mh.vpn.device.exitScopeUnavailableTip', { id: staleId })"
+                      :data-testid="`vpn-device-settings-exit-stale-chip-${staleId}`"
+                      @click="toggleSelectedDeviceExitScope(staleId)"
+                    >
+                      <span class="vpn-device-dot vpn-device-dot--offline" aria-hidden="true" />
+                      <span class="vpn-device-exit-chip__name">
+                        {{ t('mh.vpn.device.exitScopeUnavailable', { id: formatShortExitId(staleId) }) }}
+                      </span>
+                      <span class="vpn-device-exit-chip__remove" aria-hidden="true">×</span>
+                    </button>
+                  </div>
+                  <div v-else class="text-body-2 text-medium-emphasis">
+                    {{ t('mh.vpn.device.exitScopeNoExits') }}
+                  </div>
+                </div>
+              </div>
             </template>
           </section>
         </div>
@@ -2511,6 +2768,16 @@
               {{ selectedDeviceStatusTag }}
             </span>
             <v-chip
+              v-if="selectedDeviceSavedExitScopeIds.length > 0"
+              size="x-small"
+              variant="tonal"
+              color="primary"
+              class="mh-tabular"
+              data-testid="vpn-device-proxies-scope-pill"
+            >
+              {{ t('mh.vpn.device.exitScopeScopedPill', { count: selectedDeviceSavedExitScopeIds.length }) }}
+            </v-chip>
+            <v-chip
               size="x-small"
               variant="tonal"
               :color="selectedDeviceConvergence.color"
@@ -2566,7 +2833,7 @@
         >
           <vpn-template-groups-card
             :key="tenantId"
-            :topology="vpnStore.topology"
+            :topology="effectiveDeviceProxiesTopology"
             :preset="normalizedPreset"
             :template-payload="activeTemplatePayload"
             :templates="vpnStore.templates"
@@ -2640,6 +2907,8 @@ import {
   type VpnRuleProviderEntry,
   type VpnTemplatePayload,
   type VpnTemplateSummary,
+  type VpnTopologyNode,
+  type VpnTopologyPayload,
   type VpnUserProfileWire,
 } from '@/api/vpn'
 import { useTenantStore } from '@/stores/tenant'
@@ -2874,6 +3143,11 @@ const hydratedDeviceIds = reactive(new Set<string>())
 const deviceLoadErrorById = reactive<Record<string, string | null>>({})
 const deviceDnsPortDirty = reactive<Record<string, boolean>>({})
 const deviceDraftsById = reactive<Record<string, DeviceControlDraft>>({})
+const deviceExitScopeDraftsById = reactive<Record<string, string[]>>({})
+const deviceExitScopeDirtyById = reactive<Record<string, boolean>>({})
+const deviceExitScopeSavingById = reactive<Record<string, boolean>>({})
+const deviceExitScopeErrorById = reactive<Record<string, string | null>>({})
+const deviceExitScopeNoticeById = reactive<Record<string, string | null>>({})
 const devicePushInFlight = reactive<Record<string, boolean>>({})
 const devicePushError = ref<string | null>(null)
 const deviceSavedNotice = ref<string | null>(null)
@@ -2912,6 +3186,129 @@ const selectedDeviceGateway = computed<VpnGatewayStatusResponse | null>(() =>
 const selectedDeviceDraft = computed<DeviceControlDraft | null>(() =>
   selectedDeviceId.value ? deviceDraftsById[selectedDeviceId.value] ?? null : null,
 )
+
+function normalizeExitScopeIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    const trimmed = String(item ?? '').trim()
+    if (trimmed && !out.includes(trimmed)) {
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+function sameExitScopeSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  const setB = new Set(b)
+  for (const id of a) {
+    if (!setB.has(id)) return false
+  }
+  return true
+}
+
+function formatShortExitId(id: string): string {
+  const s = String(id ?? '').trim()
+  return s.length > 10 ? `${s.slice(0, 8)}…` : s
+}
+
+const selectedDeviceSavedExitScopeIds = computed<string[]>(() => {
+  if (!isDeviceMode.value) return []
+  const gwIds = selectedDeviceGateway.value?.allowed_exit_node_ids
+  if (Array.isArray(gwIds)) return normalizeExitScopeIds(gwIds)
+  return normalizeExitScopeIds(selectedDeviceSummary.value?.allowed_exit_node_ids)
+})
+
+const selectedDeviceGrantExitIds = computed<string[]>(() => {
+  if (!isDeviceMode.value) return []
+  const gwGrant = selectedDeviceGateway.value?.grant_exit_node_ids
+  if (Array.isArray(gwGrant)) return normalizeExitScopeIds(gwGrant)
+  return normalizeExitScopeIds(selectedDeviceSummary.value?.grant_exit_node_ids)
+})
+
+const selectedDeviceSelectableExits = computed<VpnTopologyNode[]>(() => {
+  const allExits = vpnStore.exits
+  const grantIds = selectedDeviceGrantExitIds.value
+  if (grantIds.length === 0) return allExits
+  const grantSet = new Set(grantIds)
+  return allExits.filter((e) => grantSet.has(e.node_id))
+})
+
+const selectedDeviceExitScopeDraftIds = computed<string[]>(() => {
+  const aid = selectedDeviceId.value
+  if (!aid) return []
+  if (aid in deviceExitScopeDraftsById) {
+    return deviceExitScopeDraftsById[aid]
+  }
+  return selectedDeviceSavedExitScopeIds.value
+})
+
+const selectedDeviceStaleExitIds = computed<string[]>(() => {
+  const selectableSet = new Set(selectedDeviceSelectableExits.value.map((e) => e.node_id))
+  return selectedDeviceExitScopeDraftIds.value.filter((id) => !selectableSet.has(id))
+})
+
+const selectedDeviceExitScopeDirty = computed(() =>
+  Boolean(selectedDeviceId.value && deviceExitScopeDirtyById[selectedDeviceId.value]),
+)
+
+const selectedDeviceExitScopeSaving = computed(() =>
+  Boolean(
+    selectedDeviceId.value &&
+      (deviceExitScopeSavingById[selectedDeviceId.value] ||
+        vpnStore.savingDeviceExitScopeId === selectedDeviceId.value),
+  ),
+)
+
+const selectedDeviceExitScopeError = computed(() =>
+  selectedDeviceId.value ? deviceExitScopeErrorById[selectedDeviceId.value] ?? null : null,
+)
+
+const selectedDeviceExitScopeNotice = computed(() =>
+  selectedDeviceId.value ? deviceExitScopeNoticeById[selectedDeviceId.value] ?? null : null,
+)
+
+const selectedDeviceExitScopeSummaryLabel = computed(() => {
+  const count = selectedDeviceExitScopeDraftIds.value.length
+  return count === 0
+    ? t('mh.vpn.device.exitScopeAllBadge')
+    : t('mh.vpn.device.exitScopeCountBadge', { count })
+})
+
+const effectiveDeviceProxiesTopology = computed<VpnTopologyPayload | null>(() => {
+  const topo = vpnStore.topology
+  if (!topo) return null
+  if (!isDeviceMode.value) return topo
+  const grantIds = selectedDeviceGrantExitIds.value
+  const allowedIds = selectedDeviceSavedExitScopeIds.value
+  if (grantIds.length === 0 && allowedIds.length === 0) return topo
+  const grantSet = grantIds.length > 0 ? new Set(grantIds) : null
+  const allowedSet = allowedIds.length > 0 ? new Set(allowedIds) : null
+  const isEffectiveExit = (nodeId: string) =>
+    (!grantSet || grantSet.has(nodeId)) && (!allowedSet || allowedSet.has(nodeId))
+  const filteredExits = topo.exits.filter((e) => isEffectiveExit(e.node_id))
+  const onlineById = new Map(filteredExits.map((e) => [e.node_id, e.online]))
+  const filteredRegions = (topo.regions ?? [])
+    .map((r) => {
+      const nextExitIds = (r.exit_node_ids ?? []).filter((id) => isEffectiveExit(id))
+      const onlineCount = nextExitIds.reduce(
+        (acc, id) => acc + (onlineById.get(id) ? 1 : 0),
+        0,
+      )
+      return {
+        ...r,
+        exit_node_ids: nextExitIds,
+        online_count: onlineCount,
+      }
+    })
+    .filter((r) => r.exit_node_ids.length > 0)
+  return {
+    ...topo,
+    exits: filteredExits,
+    regions: filteredRegions,
+  }
+})
 
 const selectedDeviceDisplayName = computed(
   () =>
@@ -3309,7 +3706,7 @@ const routeModeLabel = computed(() => {
 
 const resolvedHomeGroups = computed<ResolvedTemplateGroup[]>(() =>
   buildVisibleTemplateGroups(
-    vpnStore.topology,
+    effectiveDeviceProxiesTopology.value,
     activeTemplatePayload.value,
     activeGroupSelections.value,
   ),
@@ -4676,6 +5073,12 @@ function snapshotDeviceFromGateway(
 }
 
 function hydrateDeviceDraft(gw: VpnGatewayStatusResponse, force = false) {
+  // P2 #10: `force` applies ONLY to the general gateway settings draft; NEVER
+  // clobber unsaved or in-flight exit-scope edits when saving/failing other settings.
+  if (!deviceExitScopeDirtyById[gw.agent_id] && !deviceExitScopeSavingById[gw.agent_id]) {
+    deviceExitScopeDraftsById[gw.agent_id] = normalizeExitScopeIds(gw.allowed_exit_node_ids)
+    deviceExitScopeDirtyById[gw.agent_id] = false
+  }
   const prev = deviceDraftsById[gw.agent_id]
   if (
     !force &&
@@ -4743,6 +5146,7 @@ function scheduleSelectedDevicePollIfNeeded(
       return
     }
     try {
+      const startMutGen = vpnStore.gatewayMutationGen[agentId] ?? 0
       const latest = await vpnStore.fetchGateway(tid, agentId)
       if (
         isUnmounted ||
@@ -4753,6 +5157,12 @@ function scheduleSelectedDevicePollIfNeeded(
         return
       }
       devicePollConsecutiveErrors = 0
+      // P2 #12: Ignore stale poll results whose generation predates a newer mutation.
+      if ((vpnStore.gatewayMutationGen[agentId] ?? 0) !== startMutGen) {
+        const authoritative = vpnStore.gatewaysById[agentId] ?? latest
+        scheduleSelectedDevicePollIfNeeded(tid, agentId, authoritative, gen, DEVICE_POLL_INTERVAL_MS)
+        return
+      }
       hydrateDeviceDraft(latest)
       hydratedDeviceIds.add(agentId)
       delete deviceLoadErrorById[agentId]
@@ -4804,17 +5214,24 @@ async function loadSelectedDevice(
   if (!tid || !agentId || !isCurrentGeneration(gen, tid)) return
   delete deviceLoadErrorById[agentId]
   try {
+    const startMutGen = vpnStore.gatewayMutationGen[agentId] ?? 0
     const gw = await vpnStore.fetchGateway(tid, agentId)
     if (!isCurrentGeneration(gen, tid)) return
-    hydrateDeviceDraft(gw)
+    const effectiveGw =
+      (vpnStore.gatewayMutationGen[agentId] ?? 0) !== startMutGen
+        ? vpnStore.gatewaysById[agentId] ?? gw
+        : gw
+    if ((vpnStore.gatewayMutationGen[agentId] ?? 0) === startMutGen || !hydratedDeviceIds.has(agentId)) {
+      hydrateDeviceDraft(effectiveGw)
+    }
     hydratedDeviceIds.add(agentId)
     delete deviceLoadErrorById[agentId]
     if (selectedDeviceId.value !== agentId) return
     devicePollConsecutiveErrors = 0
-    const effectivePreset = deviceDraftsById[agentId]?.template_preset ?? gw.template_preset
+    const effectivePreset = deviceDraftsById[agentId]?.template_preset ?? effectiveGw.template_preset
     await ensureActiveTemplateLoaded(tid, effectivePreset, false, gen)
     if (!isCurrentGeneration(gen, tid) || selectedDeviceId.value !== agentId) return
-    scheduleSelectedDevicePollIfNeeded(tid, agentId, gw, gen)
+    scheduleSelectedDevicePollIfNeeded(tid, agentId, effectiveGw, gen)
   } catch (err) {
     if (!isCurrentGeneration(gen, tid)) return
     hydratedDeviceIds.delete(agentId)
@@ -5160,6 +5577,70 @@ function pushSelectedDeviceSettingsNow() {
   mutateSelectedDeviceAndPush({ dns_port: clamped })
 }
 
+function isExitSelectedInDraft(nodeId: string): boolean {
+  return selectedDeviceExitScopeDraftIds.value.includes(nodeId)
+}
+
+function toggleSelectedDeviceExitScope(nodeId: string) {
+  const aid = selectedDeviceId.value
+  if (!aid || !hydratedDeviceIds.has(aid) || selectedDeviceExitScopeSaving.value) return
+  const current =
+    aid in deviceExitScopeDraftsById
+      ? [...deviceExitScopeDraftsById[aid]]
+      : [...selectedDeviceSavedExitScopeIds.value]
+  const next = current.includes(nodeId)
+    ? current.filter((id) => id !== nodeId)
+    : [...current, nodeId]
+  deviceExitScopeDraftsById[aid] = next
+  deviceExitScopeDirtyById[aid] = !sameExitScopeSet(next, selectedDeviceSavedExitScopeIds.value)
+  deviceExitScopeErrorById[aid] = null
+  deviceExitScopeNoticeById[aid] = null
+}
+
+async function applySelectedDeviceExitScope(explicitIds?: string[]): Promise<void> {
+  const tid = tenantId.value
+  const aid = selectedDeviceId.value
+  const gen = tenantGeneration
+  if (!tid || !aid || !hydratedDeviceIds.has(aid) || deviceExitScopeSavingById[aid]) return
+  const targetIds = normalizeExitScopeIds(
+    explicitIds !== undefined
+      ? explicitIds
+      : aid in deviceExitScopeDraftsById
+        ? deviceExitScopeDraftsById[aid]
+        : selectedDeviceSavedExitScopeIds.value,
+  )
+  // P2 #11: Do NOT overwrite `deviceExitScopeDraftsById[aid]` before the PUT
+  // succeeds so a failed Inherit All / Apply leaves the editor reflecting the
+  // existing draft/server restriction cleanly.
+  deviceExitScopeSavingById[aid] = true
+  deviceExitScopeErrorById[aid] = null
+  deviceExitScopeNoticeById[aid] = null
+  try {
+    const saved = await vpnStore.saveDeviceExitScope(tid, aid, targetIds)
+    if (!isCurrentGeneration(gen, tid)) return
+    const finalIds = normalizeExitScopeIds(
+      Array.isArray(saved.allowed_exit_node_ids) ? saved.allowed_exit_node_ids : targetIds,
+    )
+    deviceExitScopeDraftsById[aid] = finalIds
+    deviceExitScopeDirtyById[aid] = false
+    deviceExitScopeNoticeById[aid] =
+      finalIds.length === 0
+        ? t('mh.vpn.device.exitScopeSavedInherit')
+        : t('mh.vpn.device.exitScopeSavedCount', { count: finalIds.length })
+  } catch (err) {
+    if (!isCurrentGeneration(gen, tid)) return
+    deviceExitScopeErrorById[aid] = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (isCurrentGeneration(gen, tid)) {
+      deviceExitScopeSavingById[aid] = false
+    }
+  }
+}
+
+function inheritAllSelectedDeviceExits() {
+  void applySelectedDeviceExitScope([])
+}
+
 async function copyDeviceProxyEnv() {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -5414,7 +5895,7 @@ function collectProbeTargets(groupName?: string): string[] {
     }
   }
   if (!targets.length) {
-    for (const exit of vpnStore.exits) {
+    for (const exit of effectiveDeviceProxiesTopology.value?.exits ?? vpnStore.exits) {
       pushTarget(`📍 ${exit.name}`)
     }
   }
@@ -6080,6 +6561,21 @@ watch(
     }
     for (const key of Object.keys(deviceDraftsById)) {
       delete deviceDraftsById[key]
+    }
+    for (const key of Object.keys(deviceExitScopeDraftsById)) {
+      delete deviceExitScopeDraftsById[key]
+    }
+    for (const key of Object.keys(deviceExitScopeDirtyById)) {
+      delete deviceExitScopeDirtyById[key]
+    }
+    for (const key of Object.keys(deviceExitScopeSavingById)) {
+      delete deviceExitScopeSavingById[key]
+    }
+    for (const key of Object.keys(deviceExitScopeErrorById)) {
+      delete deviceExitScopeErrorById[key]
+    }
+    for (const key of Object.keys(deviceExitScopeNoticeById)) {
+      delete deviceExitScopeNoticeById[key]
     }
     for (const key of Object.keys(devicePushInFlight)) {
       delete devicePushInFlight[key]
@@ -7487,6 +7983,73 @@ onUnmounted(() => {
   opacity: 0.55;
   pointer-events: none;
   user-select: none;
+}
+
+.vpn-device-exit-scope-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.vpn-device-exit-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vpn-device-exit-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  color: rgba(var(--v-theme-on-surface), 0.88);
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.vpn-device-exit-chip:hover:not(:disabled) {
+  border-color: rgba(var(--v-theme-primary), 0.45);
+}
+
+.vpn-device-exit-chip--selected {
+  border-color: rgba(var(--v-theme-primary), 0.5);
+  background: rgba(var(--v-theme-primary), 0.1);
+  color: rgb(var(--v-theme-primary));
+}
+
+.vpn-device-exit-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.vpn-device-exit-chip__region {
+  font-size: 0.72rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-device-exit-chip--selected .vpn-device-exit-chip__region {
+  color: rgb(var(--v-theme-primary));
+  opacity: 0.85;
+}
+
+.vpn-device-exit-chip--stale {
+  border-color: rgba(var(--v-theme-warning), 0.55);
+  background: rgba(var(--v-theme-warning), 0.12);
+  color: rgb(var(--v-theme-warning));
+}
+
+.vpn-device-exit-chip__remove {
+  font-weight: 700;
+  line-height: 1;
+  opacity: 0.85;
 }
 
 @media (max-width: 599.98px) {

@@ -353,6 +353,10 @@ pub struct VpnGatewayConfig {
     pub allow_lan_proxy: bool,
     /// Account whose VPN grants/credentials persistently authorize this router gateway.
     pub entitlement_user_id: ObjectId,
+    /// Optional per-device Exit allowlist subset (`empty` = inherit full entitlement user
+    /// grant; non-empty = strict intersection `account_allowed_exits ∩ allowed_exit_node_ids`).
+    #[serde(default)]
+    pub allowed_exit_node_ids: Vec<ObjectId>,
     #[serde(default)]
     pub applied_rev: u64,
     #[serde(default)]

@@ -7874,6 +7874,155 @@ pub async fn cmd_open_remote(
     .map_err(|e| gui_text_err("open_remote", &e))
 }
 
+/// Open an authenticated remote-control viewer for a received single-device
+/// share (`{server}/device-shares/{share_id}/remote`) on the primary
+/// enrollment server. The `share_id` is strictly validated as 24 hex chars and
+/// the server origin always comes from this device's own enrollment.
+#[tauri::command]
+pub async fn cmd_open_shared_remote(
+    app: tauri::AppHandle,
+    share_id: String,
+) -> Result<WebSurface, String> {
+    let active_device_id = ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err("open_shared_remote", &e))?;
+    let sid = share_id.trim().to_ascii_lowercase();
+    if sid.len() != 24 || !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "open_shared_remote",
+            false,
+            Some("invalid share id"),
+        ));
+    }
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err("open_shared_remote", &e))?;
+    open_authenticated_web(
+        &app,
+        &server,
+        active_device_id.as_deref(),
+        meshharbor_node_core::user_session::WebTarget::DeviceShareRemote { share_id: sid },
+    )
+    .await
+    .map_err(|e| gui_text_err("open_shared_remote", &e))
+}
+
+/// Fetch cross-tenant device shares received by the signed-in user from the
+/// primary enrollment server (`GET /api/device-shares?direction=received`).
+/// Paginates through up to 20 pages (`per_page=100`) and gracefully returns an
+/// empty page when sign-out is in progress, the auth epoch changes, or the
+/// server has device sharing disabled (403/404/503) so the Devices view never
+/// breaks.
+#[tauri::command]
+pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
+    const SURFACE: &str = "received_device_shares";
+    const PER_PAGE: usize = 100;
+    const MAX_PAGES: usize = 20;
+    if is_sign_out_in_progress() {
+        return Ok(serde_json::json!({ "items": [], "total": 0 }));
+    }
+    let epoch_before = current_auth_epoch();
+    ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let client = meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+
+    let mut all_items: Vec<serde_json::Value> = Vec::new();
+    let mut total: u64 = 0;
+
+    for page in 1..=MAX_PAGES {
+        if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+            return Ok(serde_json::json!({ "items": [], "total": 0 }));
+        }
+        let mut url = vpn_endpoint_url(&server, "/api/device-shares")
+            .map_err(|e| gui_text_err(SURFACE, &e))?;
+        url.query_pairs_mut()
+            .append_pair("direction", "received")
+            .append_pair("page", &page.to_string())
+            .append_pair("per_page", &PER_PAGE.to_string());
+
+        let mut page_val: Option<serde_json::Value> = None;
+        for attempt in 0..2 {
+            if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                return Ok(serde_json::json!({ "items": [], "total": 0 }));
+            }
+            let token = vpn_user_access_token(&server, attempt > 0)
+                .await
+                .map_err(|e| gui_text_err(SURFACE, &e))?;
+            let resp = client
+                .get(url.clone())
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+            let status = resp.status();
+            if status.as_u16() == 401 && attempt == 0 {
+                continue;
+            }
+            if matches!(status.as_u16(), 403 | 404 | 503) {
+                return Ok(serde_json::json!({ "items": [], "total": 0 }));
+            }
+            if !status.is_success() {
+                let err_val = resp.json::<serde_json::Value>().await.ok();
+                let msg = err_val
+                    .as_ref()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Received device shares request failed (HTTP {})",
+                            status.as_u16()
+                        )
+                    });
+                return Err(msg);
+            }
+            if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                return Ok(serde_json::json!({ "items": [], "total": 0 }));
+            }
+            let val = resp
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+            page_val = Some(val);
+            break;
+        }
+        let Some(val) = page_val else {
+            return Err(gui_text_err(SURFACE, "Authentication failed"));
+        };
+        if let Some(t) = val.get("total").and_then(|v| v.as_u64()) {
+            total = t;
+        }
+        let page_items = val
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let fetched_len = page_items.len();
+        all_items.extend(page_items);
+        if fetched_len == 0
+            || fetched_len < PER_PAGE
+            || (total > 0 && all_items.len() as u64 >= total)
+        {
+            break;
+        }
+    }
+    if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+        return Ok(serde_json::json!({ "items": [], "total": 0 }));
+    }
+    if total == 0 {
+        total = all_items.len() as u64;
+    }
+    Ok(serde_json::json!({ "items": all_items, "total": total }))
+}
+
 /// The `(server origin, tenant id)` of the enrollment `org` names, from
 /// [`enrollment_sources`]. Either way the origin is this device's own
 /// enrollment, never the page's or a peer's.
@@ -9999,9 +10148,19 @@ fn vpn_endpoint_url(server: &str, route: &str) -> Result<reqwest::Url, String> {
 }
 
 async fn vpn_user_access_token(server: &str, force_refresh: bool) -> Result<String, String> {
+    if is_sign_out_in_progress() || auth_transition_applying() {
+        return Err("Account transition is in progress; sign in again.".to_string());
+    }
     let epoch = current_auth_epoch();
     let norm_server = server.trim().trim_end_matches('/').to_string();
     let mut cache = VPN_USER_TOKEN_CACHE.lock().await;
+    if is_sign_out_in_progress()
+        || auth_transition_applying()
+        || current_auth_epoch() != epoch
+    {
+        *cache = None;
+        return Err("Account session changed; sign in again.".to_string());
+    }
     if !force_refresh
         && let Some(entry) = cache.as_ref()
         && entry.auth_epoch == epoch
@@ -10011,18 +10170,42 @@ async fn vpn_user_access_token(server: &str, force_refresh: bool) -> Result<Stri
         return Ok(entry.access_token.clone());
     }
 
-    let profile_id = active_profile_facts().await.map(|f| f.profile_id);
-    let saved = match profile_id.as_deref() {
-        Some(pid) => crate::user_account::load_profile_vault_session(&norm_server, pid).await?,
-        None => {
-            let srv = norm_server.clone();
-            tokio::task::spawn_blocking(move || {
-                meshharbor_node_core::user_session::vault::load(&srv)
-            })
-            .await
-            .map_err(|_| "OS credential read task failed".to_string())?
-            .map_err(|e| e.to_string())?
+    // Phase 1: Serialize profile lookup + vault read under IDENTITY_LIFECYCLE_LOCK
+    // (and user_account's SESSION_OP via load_profile_vault_session) before starting
+    // the network refresh so sign-out/switch transitions cannot interleave.
+    let (profile_id, profile_generation, saved) = {
+        let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+        if is_sign_out_in_progress()
+            || auth_transition_applying()
+            || current_auth_epoch() != epoch
+        {
+            *cache = None;
+            return Err("Account session changed; sign in again.".to_string());
         }
+        let profile_facts = active_profile_facts().await;
+        if let Some(ref facts) = profile_facts
+            && (facts.transition_pending || facts.credential_state == "signed_out")
+        {
+            *cache = None;
+            return Err(
+                "Sign in to your account to manage Smart Mesh VPN settings.".to_string(),
+            );
+        }
+        let profile_id = profile_facts.as_ref().map(|f| f.profile_id.clone());
+        let profile_generation = profile_facts.as_ref().map(|f| f.generation);
+        let saved = match profile_id.as_deref() {
+            Some(pid) => crate::user_account::load_profile_vault_session(&norm_server, pid).await?,
+            None => {
+                let srv = norm_server.clone();
+                tokio::task::spawn_blocking(move || {
+                    meshharbor_node_core::user_session::vault::load(&srv)
+                })
+                .await
+                .map_err(|_| "OS credential read task failed".to_string())?
+                .map_err(|e| e.to_string())?
+            }
+        };
+        (profile_id, profile_generation, saved)
     };
     let Some(saved) = saved else {
         *cache = None;
@@ -10031,6 +10214,8 @@ async fn vpn_user_access_token(server: &str, force_refresh: bool) -> Result<Stri
         );
     };
 
+    // Phase 2: Perform network token refresh without holding IDENTITY_LIFECYCLE_LOCK
+    // so an interactive sign-out is never stalled by slow network I/O.
     let refreshed =
         meshharbor_node_core::user_session::refresh(&norm_server, &saved.refresh_token)
             .await
@@ -10047,24 +10232,61 @@ async fn vpn_user_access_token(server: &str, force_refresh: bool) -> Result<Stri
         refresh_token: refreshed.refresh_token.clone(),
         user: refreshed.user.clone(),
     };
-    let pid_save = profile_id.clone();
-    let srv_save = norm_server.clone();
-    let _ = tokio::task::spawn_blocking(move || match pid_save.as_deref() {
-        Some(pid) => meshharbor_node_core::user_session::vault::save_for_profile(
-            &srv_save, pid, &stored,
-        ),
-        None => meshharbor_node_core::user_session::vault::save(&stored),
-    })
-    .await;
-
     let ttl_secs = refreshed.expires_in.clamp(60, 3600);
     let token = refreshed.access_token;
-    *cache = Some(CachedVpnAccessToken {
-        auth_epoch: epoch,
-        server: norm_server,
-        access_token: token.clone(),
-        expires_at: Instant::now() + Duration::from_secs(ttl_secs),
-    });
+
+    // Phase 3: Re-acquire IDENTITY_LIFECYCLE_LOCK, drain SESSION_OP users, and
+    // re-verify sign-out/transition/epoch/active-profile BEFORE writing back to the
+    // OS vault so a concurrent sign-out can NEVER have its cleared vault overwritten
+    // by an in-flight background token refresh.
+    {
+        let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+        if is_sign_out_in_progress()
+            || auth_transition_applying()
+            || current_auth_epoch() != epoch
+        {
+            *cache = None;
+            return Err("Account session changed during refresh; sign in again.".to_string());
+        }
+        crate::user_account::drain_session_users().await;
+        if is_sign_out_in_progress()
+            || auth_transition_applying()
+            || current_auth_epoch() != epoch
+        {
+            *cache = None;
+            return Err("Account session changed during refresh; sign in again.".to_string());
+        }
+        if let Some(ref expected_pid) = profile_id {
+            let current_facts = active_profile_facts().await;
+            let same_active_profile = current_facts.as_ref().is_some_and(|f| {
+                f.profile_id == *expected_pid
+                    && profile_generation.is_none_or(|g| f.generation == g)
+                    && !f.transition_pending
+                    && f.credential_state != "signed_out"
+            });
+            if !same_active_profile {
+                *cache = None;
+                return Err(
+                    "Active profile changed during refresh; sign in again.".to_string(),
+                );
+            }
+        }
+        let pid_save = profile_id.clone();
+        let srv_save = norm_server.clone();
+        let _ = tokio::task::spawn_blocking(move || match pid_save.as_deref() {
+            Some(pid) => meshharbor_node_core::user_session::vault::save_for_profile(
+                &srv_save, pid, &stored,
+            ),
+            None => meshharbor_node_core::user_session::vault::save(&stored),
+        })
+        .await;
+        *cache = Some(CachedVpnAccessToken {
+            auth_epoch: epoch,
+            server: norm_server,
+            access_token: token.clone(),
+            expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+        });
+    }
     Ok(token)
 }
 
@@ -10840,6 +11062,32 @@ pub async fn cmd_vpn_profile_save(
     profile: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     vpn_api_request("vpn_profile_save", reqwest::Method::PUT, "/profile", Some(&profile)).await
+}
+
+/// Smart Mesh VPN — save per-device allowed VPN exit node scope (`PUT /vpn/gateway/{aid}/exit-scope`).
+#[tauri::command]
+pub async fn cmd_vpn_device_exit_scope_save(
+    agent_id: String,
+    allowed_exit_node_ids: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let aid = validate_vpn_oid(&agent_id, "agent_id")?;
+    let mut cleaned_ids: Vec<String> = Vec::with_capacity(allowed_exit_node_ids.len());
+    for raw in allowed_exit_node_ids {
+        let oid = validate_vpn_oid(&raw, "exit_node_id")?;
+        if !cleaned_ids.iter().any(|existing| existing.eq_ignore_ascii_case(oid)) {
+            cleaned_ids.push(oid.to_string());
+        }
+    }
+    let payload = serde_json::json!({
+        "allowed_exit_node_ids": cleaned_ids,
+    });
+    vpn_api_request(
+        "vpn_device_exit_scope_save",
+        reqwest::Method::PUT,
+        &format!("/gateway/{aid}/exit-scope"),
+        Some(&payload),
+    )
+    .await
 }
 
 /// Smart Mesh VPN (Admin) — list all permanent overlay nodes with VPN roles & protocols.

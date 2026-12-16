@@ -2351,12 +2351,93 @@ enum ConnectError {
 /// 3 s), short enough that the next path is tried within half a minute.
 const MANAGEMENT_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// Whether a WebSocket dial error is an authentication/authorization refusal from the centre
+/// (HTTP 401/403). Only auth rejections should terminate the management-path candidate walk and
+/// record the path as reached; non-auth HTTP failures (e.g. 500/502/503/504 from an edge where
+/// `/health` answered 200 but `/ws` failed) must fall through to remaining candidates without
+/// calling `management_path::note_connected` or resetting direct-fallback backoff.
+fn ws_dial_error_is_auth_rejection(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::Http(resp)
+            if matches!(resp.status().as_u16(), 401 | 403)
+    )
+}
+
+enum CandidateAttempt<T> {
+    Connected(T),
+    Failed(tokio_tungstenite::tungstenite::Error),
+    EntryUnreachable {
+        reason: String,
+        err: tokio_tungstenite::tungstenite::Error,
+    },
+    TimedOut,
+}
+
+async fn dial_plan_candidates<T, F, Fut, N>(
+    label: &str,
+    order: Vec<meshharbor_node_core::management_path::Candidate>,
+    last_resort: bool,
+    bound: Duration,
+    mut dial_one: F,
+    mut on_connected: N,
+) -> Result<Result<T, tokio_tungstenite::tungstenite::Error>, ()>
+where
+    F: FnMut(meshharbor_node_core::management_path::Candidate) -> Fut,
+    Fut: std::future::Future<Output = CandidateAttempt<T>>,
+    N: FnMut(meshharbor_node_core::management_path::Candidate, bool),
+{
+    use meshharbor_node_core::management_path as mp;
+    let last_index = order.len().saturating_sub(1);
+    let mut last: Result<Result<T, tokio_tungstenite::tungstenite::Error>, ()> = Err(());
+    for (i, c) in order.into_iter().enumerate() {
+        let has_next = i < last_index;
+        match dial_one(c).await {
+            CandidateAttempt::Connected(pair) => {
+                let as_last_resort = last_resort && c == mp::Candidate::Direct && i == last_index;
+                if as_last_resort {
+                    warn!(org = %label, "management path: every entry failed; connected to the centre directly as a last resort");
+                } else if c != mp::Candidate::Direct {
+                    info!(org = %label, path = %c, "management path: connected to the centre through an entry");
+                }
+                on_connected(c, as_last_resort);
+                return Ok(Ok(pair));
+            }
+            CandidateAttempt::Failed(e) => {
+                if ws_dial_error_is_auth_rejection(&e) {
+                    on_connected(c, false);
+                    return Ok(Err(e));
+                }
+                if has_next {
+                    warn!(org = %label, path = %c, error = %e, "management path: failed, trying the next");
+                }
+                last = Ok(Err(e));
+            }
+            CandidateAttempt::EntryUnreachable { reason, err } => {
+                if has_next {
+                    warn!(org = %label, path = %c, %reason, "management path: entry unreachable, trying the next");
+                }
+                last = Ok(Err(err));
+            }
+            CandidateAttempt::TimedOut => {
+                if has_next {
+                    warn!(org = %label, path = %c, secs = bound.as_secs(), "management path: timed out, trying the next");
+                }
+                last = Err(());
+            }
+        }
+    }
+    last
+}
+
 /// FR-128 — dial the centre along the management path (the primary org only; a secondary
 /// enrollment's centre is dialed directly): each candidate of the plan in turn, the WebSocket
 /// through an entry carrying the entry's attestation of this device's address. The shape is
 /// `timeout(connect)`'s, so the caller's refusal handling is unchanged: the last failure, or
-/// `Err(())` when the last one timed out. An HTTP answer from the centre (a 401) ends the walk:
-/// another path would only hear it again.
+/// `Err(())` when the last one timed out. An HTTP auth rejection from the centre (401/403) ends
+/// the walk: another path would only hear it again. Non-auth HTTP failures (e.g. 500/502/503/504)
+/// continue to remaining candidates without calling `note_connected` so a broken direct edge never
+/// strands the host or resets direct-fallback backoff.
 async fn dial_centre(
     ctx: &OrgCtx,
     cfg: &AgentConfig,
@@ -2380,9 +2461,7 @@ async fn dial_centre(
     let host = crate::ws_connect::host_port(url)
         .map(|(h, _)| h)
         .unwrap_or_default();
-    let pushed = mp::state_path()
-        .map(|p| mp::load(&p, &host))
-        .unwrap_or_default();
+    let pushed = mp::load_effective(&host);
     let (order, last_resort) = mp::plan(
         &pushed,
         &cfg.management_entries,
@@ -2393,71 +2472,118 @@ async fn dial_centre(
     } else {
         WS_CONNECT_TIMEOUT
     };
-    let last_index = order.len().saturating_sub(1);
-    let mut last: Result<Result<_, _>, ()> = Err(());
-    for (i, c) in order.into_iter().enumerate() {
-        let attempt = match c {
-            mp::Candidate::Direct => {
-                tokio::time::timeout(bound, crate::ws_connect::connect(url)).await
-            }
-            mp::Candidate::Entry(entry) => {
-                use crate::mgmt_entry::AttestFailure;
-                let attested = match crate::mgmt_entry::request_attestation(
-                    entry,
-                    Duration::from_secs(5),
-                )
-                .await
-                {
-                    Ok(t) => format!("{url}&entry={}", urlencode(&t)),
-                    Err(AttestFailure::Refused(reason)) => {
-                        // Still dial: the centre then gives this connection no address (and so
-                        // no zone) rather than the entry's, which is the safe way to be wrong.
-                        warn!(%entry, %reason, "management entry: no attestation; connecting without one");
-                        url.to_string()
-                    }
-                    Err(AttestFailure::Unreachable(reason)) => {
-                        if i < last_index {
-                            warn!(org = %ctx.label, path = %c, %reason, "management path: entry unreachable, trying the next");
+    dial_plan_candidates(
+        &ctx.label,
+        order,
+        last_resort,
+        bound,
+        |c| async move {
+            let attempt = match c {
+                mp::Candidate::Direct => {
+                    tokio::time::timeout(bound, crate::ws_connect::connect(url)).await
+                }
+                mp::Candidate::Entry(entry) => {
+                    use crate::mgmt_entry::AttestFailure;
+                    let attested = match crate::mgmt_entry::request_attestation(
+                        entry,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        Ok(t) => format!("{url}&entry={}", urlencode(&t)),
+                        Err(AttestFailure::Refused(reason)) => {
+                            // Still dial: the centre then gives this connection no address (and so
+                            // no zone) rather than the entry's, which is the safe way to be wrong.
+                            warn!(%entry, %reason, "management entry: no attestation; connecting without one");
+                            url.to_string()
                         }
-                        last = Ok(Err(tokio_tungstenite::tungstenite::Error::Io(
-                            std::io::Error::other(format!("entry {entry} unreachable: {reason}")),
-                        )));
-                        continue;
-                    }
-                };
-                tokio::time::timeout(bound, crate::ws_connect::connect_via(&attested, entry)).await
+                        Err(AttestFailure::Unreachable(reason)) => {
+                            let err = tokio_tungstenite::tungstenite::Error::Io(
+                                std::io::Error::other(format!(
+                                    "entry {entry} unreachable: {reason}"
+                                )),
+                            );
+                            return CandidateAttempt::EntryUnreachable { reason, err };
+                        }
+                    };
+                    tokio::time::timeout(bound, crate::ws_connect::connect_via(&attested, entry))
+                        .await
+                }
+            };
+            match attempt {
+                Ok(Ok(pair)) => CandidateAttempt::Connected(pair),
+                Ok(Err(e)) => CandidateAttempt::Failed(e),
+                Err(_) => CandidateAttempt::TimedOut,
+            }
+        },
+        |c, as_last_resort| mp::note_connected(&host, c, as_last_resort),
+    )
+    .await
+}
+
+/// Connection-scoped background driver that probes whether the centre is directly reachable while
+/// this primary control socket is riding a valid management entry.
+///
+/// - When `retry_after()` returns `Some(delay)` (entry fallback under `direct = true`), sleeps
+///   `delay` before probing and repeats on `retry_after()` until direct answers, `retry_after()`
+///   returns `None` (e.g. policy flips back to `entries_only`), or the task is aborted on
+///   connection exit.
+/// - When `retry_after()` returns `None` (started under `direct = false`), stays parked until
+///   `trigger` is notified (on a `direct: false -> true` policy transition), immediately probes
+///   once, and if that probe fails continues retrying periodically on `retry_after()` for the
+///   lifetime of the connection while `retry_after()` remains `Some(_)`.
+/// - Both `direct_back` and `trigger` are strictly scoped to the owning connection, and the
+///   spawned task is wrapped in [`AbortOnDrop`], so a slow probe from an old connection can never
+///   wake or disconnect a replacement socket.
+async fn run_direct_recovery_probe<R, P, PFut>(
+    direct_back: Arc<tokio::sync::Notify>,
+    trigger: Arc<tokio::sync::Notify>,
+    mut retry_after: R,
+    mut probe: P,
+) where
+    R: FnMut() -> Option<Duration>,
+    P: FnMut() -> PFut,
+    PFut: std::future::Future<Output = bool>,
+{
+    loop {
+        let triggered_immediately = match retry_after() {
+            Some(delay) => {
+                tokio::select! {
+                    biased;
+                    _ = trigger.notified() => true,
+                    _ = tokio::time::sleep(delay) => false,
+                }
+            }
+            None => {
+                trigger.notified().await;
+                true
             }
         };
-        match attempt {
-            Ok(Ok(pair)) => {
-                let as_last_resort = last_resort && c == mp::Candidate::Direct && i == last_index;
-                if as_last_resort {
-                    warn!(org = %ctx.label, "management path: every entry failed; connected to the centre directly as a last resort");
-                } else if c != mp::Candidate::Direct {
-                    info!(org = %ctx.label, path = %c, "management path: connected to the centre through an entry");
+
+        // Re-check policy before probing: a `direct: false` update may have arrived while
+        // sleeping or racing with the trigger.
+        if retry_after().is_none() {
+            continue;
+        }
+
+        if probe().await {
+            // Re-check policy after the async probe completes so we never wake the live entry
+            // socket if policy flipped back to `entries_only` while the probe was in flight.
+            if retry_after().is_some() {
+                if triggered_immediately {
+                    info!("management path: direct path answers after policy update");
+                } else {
+                    info!("management path: direct path to centre answers again");
                 }
-                mp::note_connected(&host, c, as_last_resort);
-                return Ok(Ok(pair));
+                direct_back.notify_one();
             }
-            Ok(Err(e)) => {
-                if matches!(e, tokio_tungstenite::tungstenite::Error::Http(_)) {
-                    mp::note_connected(&host, c, false);
-                    return Ok(Err(e));
-                }
-                if i < last_index {
-                    warn!(org = %ctx.label, path = %c, error = %e, "management path: failed, trying the next");
-                }
-                last = Ok(Err(e));
-            }
-            Err(_) => {
-                if i < last_index {
-                    warn!(org = %ctx.label, path = %c, secs = bound.as_secs(), "management path: timed out, trying the next");
-                }
-                last = Err(());
-            }
+        } else if triggered_immediately {
+            info!(
+                "management path: direct path newly allowed but currently unreachable; \
+                 staying on active entry and retrying periodically"
+            );
         }
     }
-    last
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3148,6 +3274,38 @@ async fn connect_once(
         }
         _ => None,
     };
+    // Symmetric to `_entry_probe`: a socket riding a valid entry keeps a connection-scoped direct
+    // recovery probe task alive for the lifetime of this connection. Under `direct = true`, it
+    // probes periodically on `direct_retry_after`; under `direct = false`, it stays parked until
+    // `direct_probe_trigger` fires on a `direct: false -> true` policy push, runs an immediate
+    // check, and if that fails continues retrying periodically while direct remains allowed.
+    let direct_back = std::sync::Arc::new(tokio::sync::Notify::new());
+    let direct_probe_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
+    let _direct_probe = if ctx.is_primary
+        && !ctx.unenrolled
+        && matches!(
+            meshharbor_node_core::management_path::last_connected(),
+            Some((meshharbor_node_core::management_path::Candidate::Entry(_), _))
+        ) {
+        let found = direct_back.clone();
+        let trigger = direct_probe_trigger.clone();
+        let local = cfg.management_entries.clone();
+        let server_url = cfg.server_url.clone();
+        let centre = meshharbor_node_core::management_path::centre_host(&cfg.server_url);
+        Some(AbortOnDrop(tokio::spawn(run_direct_recovery_probe(
+            found,
+            trigger,
+            move || meshharbor_node_core::management_path::direct_retry_after(&local, &centre),
+            move || {
+                let url = server_url.clone();
+                async move {
+                    crate::mgmt_entry::direct_centre_reachable(&url, Duration::from_secs(5)).await
+                }
+            },
+        ))))
+    } else {
+        None
+    };
 
     // #2551 — setup is done: from here each arm names its own stage.
     drop(setup_stage);
@@ -3175,6 +3333,20 @@ async fn connect_once(
                 ) {
                     return Err(ConnectError::Transient(anyhow::anyhow!(
                         "management path: newly pushed entry answers, moving off last-resort direct"
+                    )));
+                }
+            }
+            _ = direct_back.notified() => {
+                let centre = meshharbor_node_core::management_path::centre_host(&cfg.server_url);
+                if matches!(
+                    meshharbor_node_core::management_path::last_connected(),
+                    Some((meshharbor_node_core::management_path::Candidate::Entry(_), _))
+                ) && !meshharbor_node_core::management_path::entries_only(
+                    &cfg.management_entries,
+                    &centre,
+                ) {
+                    return Err(ConnectError::Transient(anyhow::anyhow!(
+                        "management path: direct path answers again, moving off entry"
                     )));
                 }
             }
@@ -4208,6 +4380,7 @@ async fn connect_once(
                     delegate.as_ref(),
                     delegated_out.as_ref(),
                     carrier_ready_tx,
+                    &direct_probe_trigger,
                 )
                 .await?;
                 if on_side
@@ -4368,6 +4541,7 @@ async fn connect_once(
                                 // delegated one — its replies belong here.
                                 None,
                                 carrier_ready_tx,
+                                &direct_probe_trigger,
                             )
                             .await
                             {
@@ -4730,6 +4904,8 @@ async fn handle_server_msg(
     // per-message, not per-connection, because the worker serves its own
     // sessions under its own row as well.
     carrier_ready_tx: &mpsc::Sender<meshharbor_id::ObjectId>,
+    // Connection-scoped wake for `_direct_probe` when policy flips `direct: false -> true`.
+    direct_probe_trigger: &tokio::sync::Notify,
 ) -> Result<(), ConnectError> {
     // Do not send a child through the ordinary offer's Off/Audit policy,
     // delegation, or ordinary peer construction.
@@ -7320,6 +7496,9 @@ async fn handle_server_msg(
                             crate::mgmt_entry::entry_back_notify().notify_one();
                         }
                     });
+                } else if mp::should_probe_direct_now(&prev, &pushed, &agent_cfg.management_entries)
+                {
+                    direct_probe_trigger.notify_one();
                 }
             }
         }
@@ -11426,5 +11605,286 @@ mod tests {
         assert!(!session_meta.contains_key(&sid));
 
         assert!(wire_caps.contains_key(&other));
+    }
+
+    fn ws_http_error(status: u16) -> tokio_tungstenite::tungstenite::Error {
+        let resp = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(status)
+            .body(None)
+            .unwrap();
+        tokio_tungstenite::tungstenite::Error::Http(Box::new(resp))
+    }
+
+    #[test]
+    fn ws_dial_error_is_auth_rejection_classifies_only_401_and_403() {
+        assert!(ws_dial_error_is_auth_rejection(&ws_http_error(401)));
+        assert!(ws_dial_error_is_auth_rejection(&ws_http_error(403)));
+        for non_auth in [302, 400, 404, 429, 500, 502, 503, 504] {
+            assert!(
+                !ws_dial_error_is_auth_rejection(&ws_http_error(non_auth)),
+                "HTTP {non_auth} must not be treated as auth rejection"
+            );
+        }
+        assert!(!ws_dial_error_is_auth_rejection(
+            &tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other("reset")),
+        ));
+    }
+
+    #[tokio::test]
+    async fn dial_plan_candidates_non_auth_http_falls_through_without_note_connected() {
+        use meshharbor_node_core::management_path::Candidate;
+        let entry: std::net::SocketAddr = "101.32.177.214:18443".parse().unwrap();
+
+        // Non-auth HTTP errors (500/502/503/504) on Direct must NOT call note_connected and
+        // must fall through to remaining entry candidates.
+        for status in [500u16, 502, 503, 504] {
+            let mut attempted = Vec::new();
+            let mut noted = Vec::new();
+            let res = dial_plan_candidates(
+                "primary",
+                vec![Candidate::Direct, Candidate::Entry(entry)],
+                false,
+                Duration::from_secs(5),
+                |c| {
+                    attempted.push(c);
+                    async move {
+                        match c {
+                            Candidate::Direct => CandidateAttempt::Failed(ws_http_error(status)),
+                            Candidate::Entry(_) => CandidateAttempt::Connected("entry-ok"),
+                        }
+                    }
+                },
+                |c, last_resort| noted.push((c, last_resort)),
+            )
+            .await;
+
+            assert_eq!(res.unwrap().unwrap(), "entry-ok");
+            assert_eq!(attempted, vec![Candidate::Direct, Candidate::Entry(entry)]);
+            assert_eq!(noted, vec![(Candidate::Entry(entry), false)]);
+        }
+
+        // If Direct returns 502 and the fallback Entry times out, note_connected must still never
+        // have been called for the failed Direct path.
+        let mut attempted = Vec::new();
+        let mut noted = Vec::new();
+        let res: Result<Result<&str, _>, ()> = dial_plan_candidates(
+            "primary",
+            vec![Candidate::Direct, Candidate::Entry(entry)],
+            false,
+            Duration::from_secs(5),
+            |c| {
+                attempted.push(c);
+                async move {
+                    match c {
+                        Candidate::Direct => CandidateAttempt::Failed(ws_http_error(502)),
+                        Candidate::Entry(_) => CandidateAttempt::TimedOut,
+                    }
+                }
+            },
+            |c, last_resort| noted.push((c, last_resort)),
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(attempted, vec![Candidate::Direct, Candidate::Entry(entry)]);
+        assert!(noted.is_empty());
+
+        // Auth rejections (401/403) still short-circuit the walk immediately as before.
+        for auth_status in [401u16, 403] {
+            let mut attempted = Vec::new();
+            let mut noted = Vec::new();
+            let res: Result<Result<&str, _>, ()> = dial_plan_candidates(
+                "primary",
+                vec![Candidate::Direct, Candidate::Entry(entry)],
+                false,
+                Duration::from_secs(5),
+                |c| {
+                    attempted.push(c);
+                    async move { CandidateAttempt::Failed(ws_http_error(auth_status)) }
+                },
+                |c, last_resort| noted.push((c, last_resort)),
+            )
+            .await;
+            let err = res.expect("not timeout").expect_err("auth error");
+            assert!(
+                matches!(
+                    err,
+                    tokio_tungstenite::tungstenite::Error::Http(ref r)
+                        if r.status().as_u16() == auth_status
+                ),
+                "expected HTTP {auth_status}, got {err:?}"
+            );
+            assert_eq!(attempted, vec![Candidate::Direct]);
+            assert_eq!(noted, vec![(Candidate::Direct, false)]);
+        }
+
+        // Non-auth HTTP 502 on an Entry in strict mode falls through to Direct as last resort.
+        let mut attempted = Vec::new();
+        let mut noted = Vec::new();
+        let res = dial_plan_candidates(
+            "primary",
+            vec![Candidate::Entry(entry), Candidate::Direct],
+            true,
+            Duration::from_secs(5),
+            |c| {
+                attempted.push(c);
+                async move {
+                    match c {
+                        Candidate::Entry(_) => CandidateAttempt::Failed(ws_http_error(502)),
+                        Candidate::Direct => CandidateAttempt::Connected("direct-last-resort"),
+                    }
+                }
+            },
+            |c, last_resort| noted.push((c, last_resort)),
+        )
+        .await;
+        assert_eq!(res.unwrap().unwrap(), "direct-last-resort");
+        assert_eq!(attempted, vec![Candidate::Entry(entry), Candidate::Direct]);
+        assert_eq!(noted, vec![(Candidate::Direct, true)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_recovery_probe_false_to_true_retries_periodically_and_stops_on_entries_only() {
+        use std::sync::atomic::AtomicUsize;
+
+        let direct_back = Arc::new(tokio::sync::Notify::new());
+        let trigger = Arc::new(tokio::sync::Notify::new());
+        let direct_allowed = Arc::new(AtomicBool::new(false));
+        let probe_answer = Arc::new(AtomicBool::new(false));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_done = Arc::new(tokio::sync::Notify::new());
+
+        let task = AbortOnDrop(tokio::spawn(run_direct_recovery_probe(
+            direct_back.clone(),
+            trigger.clone(),
+            {
+                let direct_allowed = direct_allowed.clone();
+                move || direct_allowed.load(Ordering::SeqCst).then_some(Duration::from_secs(120))
+            },
+            {
+                let probe_calls = probe_calls.clone();
+                let probe_answer = probe_answer.clone();
+                let probe_done = probe_done.clone();
+                move || {
+                    let probe_calls = probe_calls.clone();
+                    let probe_answer = probe_answer.clone();
+                    let probe_done = probe_done.clone();
+                    async move {
+                        probe_calls.fetch_add(1, Ordering::SeqCst);
+                        let ok = probe_answer.load(Ordering::SeqCst);
+                        probe_done.notify_one();
+                        ok
+                    }
+                }
+            },
+        )));
+
+        // Started under `direct = false`: must stay parked with zero probes.
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+        // Policy transitions `direct: false -> true`: immediate probe runs right away and fails.
+        direct_allowed.store(true, Ordering::SeqCst);
+        trigger.notify_one();
+        probe_done.notified().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // Failed initial probe MUST arm periodic `direct_retry_after` (120 s) retries.
+        tokio::time::advance(Duration::from_secs(119)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        probe_done.notified().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+
+        tokio::time::advance(Duration::from_secs(120)).await;
+        probe_done.notified().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
+
+        // Policy flips back to `entries_only` (`direct = false`): periodic probes must stop.
+        direct_allowed.store(false, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
+
+        // Policy flips `false -> true` again and direct now answers: wakes this connection's
+        // `direct_back` immediately.
+        probe_answer.store(true, Ordering::SeqCst);
+        direct_allowed.store(true, Ordering::SeqCst);
+        trigger.notify_one();
+        direct_back.notified().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 4);
+
+        // Connection exit drops `AbortOnDrop` and cleanly stops any further retries.
+        drop(task);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn direct_recovery_probe_aborts_in_flight_probe_on_connection_drop() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let direct_back_conn1 = Arc::new(tokio::sync::Notify::new());
+        let direct_back_conn2 = Arc::new(tokio::sync::Notify::new());
+        let trigger_conn1 = Arc::new(tokio::sync::Notify::new());
+        let probe_started = Arc::new(tokio::sync::Notify::new());
+        let probe_cancelled = Arc::new(AtomicBool::new(false));
+
+        let task_conn1 = AbortOnDrop(tokio::spawn(run_direct_recovery_probe(
+            direct_back_conn1.clone(),
+            trigger_conn1.clone(),
+            || Some(Duration::from_secs(120)),
+            {
+                let probe_started = probe_started.clone();
+                let probe_cancelled = probe_cancelled.clone();
+                move || {
+                    let probe_started = probe_started.clone();
+                    let probe_cancelled = probe_cancelled.clone();
+                    async move {
+                        let _cancel_guard = DropFlag(probe_cancelled);
+                        probe_started.notify_one();
+                        std::future::pending::<()>().await;
+                        true
+                    }
+                }
+            },
+        )));
+
+        // Kick off an in-flight slow probe on connection #1 and wait until it is mid-flight.
+        trigger_conn1.notify_one();
+        probe_started.notified().await;
+        assert!(!probe_cancelled.load(Ordering::SeqCst));
+
+        // Dropping connection #1's `AbortOnDrop` cancels the in-flight probe immediately and
+        // never wakes either connection #1 or a replacement connection #2.
+        drop(task_conn1);
+        for _ in 0..8 {
+            if probe_cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            probe_cancelled.load(Ordering::SeqCst),
+            "in-flight direct probe must be aborted when its connection exits"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), direct_back_conn1.notified())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), direct_back_conn2.notified())
+                .await
+                .is_err()
+        );
     }
 }

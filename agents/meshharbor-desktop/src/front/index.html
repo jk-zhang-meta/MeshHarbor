@@ -528,6 +528,7 @@
                 <button type="button" class="dv-pill" data-dv-pill="offline" aria-pressed="false" data-i18n="dv.filters.offline">Offline</button>
                 <button type="button" class="dv-pill" data-dv-pill="owned" aria-pressed="false" data-i18n="dv.filters.owned">Owned</button>
                 <button type="button" class="dv-pill" data-dv-pill="invited" aria-pressed="false" data-i18n="dv.filters.invited">Invited</button>
+                <button type="button" class="dv-pill" data-dv-pill="shared" aria-pressed="false" data-i18n="dv.filters.shared">Shared</button>
               </div>
               <div class="dv-filter-selects">
                 <select id="dv-filter-os" class="dv-filter-select" aria-label="Filter by OS" data-i18n-aria-label="dv.filters.osAria">
@@ -1506,6 +1507,18 @@
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <!-- Group 4: Account Devices · Exit Scope (shown for any account with manageable_gateways; NOT admin-only) -->
+              <div class="card vpn-settings-card vpn-device-scopes-card" id="vpn-device-scopes-card" hidden>
+                <div class="vpn-settings-card-head vpn-device-scopes-head">
+                  <div class="vpn-device-scopes-head-copy">
+                    <h3 data-i18n="vpn.deviceScopes.title">Account Devices · Exit Scope</h3>
+                    <span class="vpn-setting-desc" data-i18n="vpn.deviceScopes.sub">Restrict which exit nodes each device in your account can use. Target devices auto-adapt without restarting VPN.</span>
+                  </div>
+                  <span id="vpn-device-scopes-count" class="chip chip-muted mono">0</span>
+                </div>
+                <div id="vpn-device-scopes-list" class="vpn-settings-rows"></div>
               </div>
             </div>
           </div>

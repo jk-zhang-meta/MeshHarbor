@@ -961,6 +961,10 @@
       "methods": "PUT"
     },
     {
+      "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}/exit-scope",
+      "methods": "PUT"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}/probe",
       "methods": "POST"
     },

@@ -197,6 +197,7 @@ export const useVpnStore = defineStore('vpn', () => {
   const transitPolicies = ref<VpnAdminTransitPolicyView[]>([])
 
   const gatewaysById = ref<Record<string, VpnGatewayStatusResponse>>({})
+  const gatewayMutationGen = ref<Record<string, number>>({})
   const gatewayProbesById = ref<Record<string, VpnGatewayProbeAnswer>>({})
 
   const templates = ref<VpnTemplateSummary[]>([])
@@ -216,6 +217,7 @@ export const useVpnStore = defineStore('vpn', () => {
   const savingTransit = ref(false)
   const loadingGatewayId = ref<string | null>(null)
   const savingGatewayId = ref<string | null>(null)
+  const savingDeviceExitScopeId = ref<string | null>(null)
   const probingGatewayId = ref<string | null>(null)
   const error = ref<string | null>(null)
 
@@ -543,6 +545,7 @@ export const useVpnStore = defineStore('vpn', () => {
     adminGrants.value = []
     transitPolicies.value = []
     gatewaysById.value = {}
+    gatewayMutationGen.value = {}
     gatewayProbesById.value = {}
     templates.value = []
     templatesById.value = {
@@ -558,6 +561,7 @@ export const useVpnStore = defineStore('vpn', () => {
     savingTransit.value = false
     loadingGatewayId.value = null
     savingGatewayId.value = null
+    savingDeviceExitScopeId.value = null
     probingGatewayId.value = null
     error.value = null
     loadingTopology.value = false
@@ -1008,6 +1012,12 @@ export const useVpnStore = defineStore('vpn', () => {
     }
   }
 
+  function bumpGatewayMutationGen(agentId: string): number {
+    const next = (gatewayMutationGen.value[agentId] ?? 0) + 1
+    gatewayMutationGen.value = { ...gatewayMutationGen.value, [agentId]: next }
+    return next
+  }
+
   function syncGatewaySummary(gw: VpnGatewayStatusResponse) {
     if (!topology.value) return
     const nextList = topology.value.manageable_gateways.map((item) =>
@@ -1022,6 +1032,12 @@ export const useVpnStore = defineStore('vpn', () => {
             apply_state: gw.apply_state,
             firewall_backend: gw.live_caps?.firewall_backend ?? item.firewall_backend,
             gateway_modes: gw.live_caps?.gateway_modes ?? item.gateway_modes,
+            allowed_exit_node_ids: Array.isArray(gw.allowed_exit_node_ids)
+              ? [...gw.allowed_exit_node_ids]
+              : item.allowed_exit_node_ids,
+            grant_exit_node_ids: Array.isArray(gw.grant_exit_node_ids)
+              ? [...gw.grant_exit_node_ids]
+              : item.grant_exit_node_ids,
           }
         : item,
     )
@@ -1035,6 +1051,7 @@ export const useVpnStore = defineStore('vpn', () => {
     adoptTenantIfUnset(tenantId)
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
+    const startGen = gatewayMutationGen.value[agentId] ?? 0
     if (isActive) {
       loadingGatewayId.value = agentId
       error.value = null
@@ -1042,6 +1059,11 @@ export const useVpnStore = defineStore('vpn', () => {
     try {
       const gw = await vpnApi.getGateway(tenantId, agentId)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        // P2 #12: Discard stale GET responses if any mutation occurred for this
+        // device after the GET started (never overwrite newer state).
+        if ((gatewayMutationGen.value[agentId] ?? 0) !== startGen) {
+          return gatewaysById.value[agentId] ?? gw
+        }
         gatewaysById.value = { ...gatewaysById.value, [agentId]: gw }
         syncGatewaySummary(gw)
       }
@@ -1067,12 +1089,14 @@ export const useVpnStore = defineStore('vpn', () => {
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
     if (isActive) {
+      bumpGatewayMutationGen(agentId)
       savingGatewayId.value = agentId
       error.value = null
     }
     try {
       const gw = await vpnApi.putGatewayConfig(tenantId, agentId, req)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        bumpGatewayMutationGen(agentId)
         gatewaysById.value = { ...gatewaysById.value, [agentId]: gw }
         syncGatewaySummary(gw)
       }
@@ -1085,6 +1109,56 @@ export const useVpnStore = defineStore('vpn', () => {
     } finally {
       if (isActive && isActiveTenantEpoch(tenantId, epoch) && savingGatewayId.value === agentId) {
         savingGatewayId.value = null
+      }
+    }
+  }
+
+  async function saveDeviceExitScope(
+    tenantId: string,
+    agentId: string,
+    allowedExitNodeIds: string[],
+  ): Promise<VpnGatewayStatusResponse> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      bumpGatewayMutationGen(agentId)
+      savingDeviceExitScopeId.value = agentId
+      error.value = null
+    }
+    try {
+      const cleaned: string[] = []
+      for (const raw of allowedExitNodeIds) {
+        const trimmed = String(raw ?? '').trim()
+        if (trimmed && !cleaned.includes(trimmed)) {
+          cleaned.push(trimmed)
+        }
+      }
+      const gw = await vpnApi.putDeviceExitScope(tenantId, agentId, cleaned)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        bumpGatewayMutationGen(agentId)
+        const normalizedGw: VpnGatewayStatusResponse = {
+          ...gw,
+          allowed_exit_node_ids: Array.isArray(gw.allowed_exit_node_ids)
+            ? [...gw.allowed_exit_node_ids]
+            : cleaned,
+        }
+        gatewaysById.value = { ...gatewaysById.value, [agentId]: normalizedGw }
+        syncGatewaySummary(normalizedGw)
+      }
+      return gw
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (
+        isActive &&
+        isActiveTenantEpoch(tenantId, epoch) &&
+        savingDeviceExitScopeId.value === agentId
+      ) {
+        savingDeviceExitScopeId.value = null
       }
     }
   }
@@ -1155,6 +1229,7 @@ export const useVpnStore = defineStore('vpn', () => {
     adminGrants,
     transitPolicies,
     gatewaysById,
+    gatewayMutationGen,
     gatewayProbesById,
     templates,
     templatesById,
@@ -1170,6 +1245,7 @@ export const useVpnStore = defineStore('vpn', () => {
     savingTransit,
     loadingGatewayId,
     savingGatewayId,
+    savingDeviceExitScopeId,
     probingGatewayId,
     error,
     isAdmin,
@@ -1198,6 +1274,7 @@ export const useVpnStore = defineStore('vpn', () => {
     upsertTransitPolicy,
     fetchGateway,
     saveGatewayConfig,
+    saveDeviceExitScope,
     probeGateway,
   }
 })

@@ -13,7 +13,7 @@ use hmac::{Hmac, Mac};
 use meshharbor_db::{
     Database,
     models::vpn::{
-        DEFAULT_GATEWAY_DNS_PORT, DEFAULT_NON_ADMIN_MAX_CONCURRENT_FLOWS,
+        DEFAULT_GATEWAY_DNS_PORT, DEFAULT_NON_ADMIN_MAX_CONCURRENT_FLOWS, DEFAULT_TEMPLATE_PRESET,
         DEFAULT_TRAFFIC_RESET_DAY, MAX_TRAFFIC_MULTIPLIER, VpnActivePathRecord, VpnCapsRecord,
         VpnGatewayApplyStateDb, VpnGatewayConfig, VpnGatewayModeDb, VpnLanFailPolicyDb,
         VpnNodeCarrierUsageDoc, VpnRouteModeDb, VpnTemplateDoc, VpnTransitChainSpecDb,
@@ -495,6 +495,9 @@ pub struct VpnGatewayDesiredUpdate {
     pub dns_port: u16,
     pub allow_lan_proxy: bool,
     pub entitlement_user_id: ObjectId,
+    /// `Some(ids)` authoritatively updates `allowed_exit_node_ids` (`Some(vec![])` clears to
+    /// inherit full account grant); `None` preserves any previously persisted device exit scope.
+    pub allowed_exit_node_ids: Option<Vec<ObjectId>>,
 }
 
 /// Input specification for updating an [`OverlayNode`]'s VPN role & metadata.
@@ -560,8 +563,8 @@ const VPN_PROFILE_COLS: &str = "id, tenant_id, user_id, route_mode, template_pre
 const VPN_GATEWAY_CONFIG_COLS: &str = "id, tenant_id, agent_id, desired_rev, enabled, \
      gateway_mode, route_mode, template_preset, group_selections, custom_rules, lan_fail_policy, \
      cn_bypass, ipv6_redir, adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id, \
-     applied_rev, apply_state, apply_error, applied_at, active_paths, live_caps, updated_by, \
-     updated_at";
+     allowed_exit_node_ids, applied_rev, apply_state, apply_error, applied_at, active_paths, \
+     live_caps, updated_by, updated_at";
 
 const VPN_NODE_USAGE_COLS: &str = "id, tenant_id, node_id, period_start_ms, used_tx_bytes, \
      used_rx_bytes, used_bytes_billed, calibrated_offset_bytes, updated_at";
@@ -829,6 +832,7 @@ fn row_to_gateway_config(row: &PgRow) -> DaoResult<VpnGatewayConfig> {
         dns_port: u16::try_from(dns_port_i32).unwrap_or(DEFAULT_GATEWAY_DNS_PORT),
         allow_lan_proxy: row.try_get("allow_lan_proxy").map_err(map_pg_err)?,
         entitlement_user_id: row.try_get("entitlement_user_id").map_err(map_pg_err)?,
+        allowed_exit_node_ids: row.try_get("allowed_exit_node_ids").map_err(map_pg_err)?,
         applied_rev: applied_rev.max(0) as u64,
         apply_state: gateway_apply_state_from_str(&apply_state_str)?,
         apply_error: row.try_get("apply_error").map_err(map_pg_err)?,
@@ -2309,6 +2313,7 @@ impl VpnDao {
                          gateway_mode, route_mode, template_preset, group_selections,
                          custom_rules, lan_fail_policy, cn_bypass, ipv6_redir,
                          adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id,
+                         allowed_exit_node_ids,
                          applied_rev, apply_state, apply_error, active_paths,
                          updated_by, updated_at
                      )
@@ -2317,6 +2322,7 @@ impl VpnDao {
                          $5, $6, $7, $8,
                          $9, $10, $11, $12,
                          $13, $14, $15, $16,
+                         COALESCE($20, '{{}}'::text[]),
                          0, $17, NULL, '[]'::jsonb,
                          $18, $19
                      )
@@ -2335,10 +2341,14 @@ impl VpnDao {
                          dns_port = EXCLUDED.dns_port,
                          allow_lan_proxy = EXCLUDED.allow_lan_proxy,
                          entitlement_user_id = EXCLUDED.entitlement_user_id,
+                         allowed_exit_node_ids = COALESCE($20, vpn_gateway_configs.allowed_exit_node_ids),
                          apply_state = EXCLUDED.apply_state,
                          apply_error = NULL,
                          updated_by = EXCLUDED.updated_by,
-                         updated_at = EXCLUDED.updated_at
+                         updated_at = GREATEST(
+                             EXCLUDED.updated_at,
+                             vpn_gateway_configs.updated_at + INTERVAL '1 millisecond'
+                         )
                      RETURNING {VPN_GATEWAY_CONFIG_COLS}"
                 );
                 let row = sqlx::query(&sql)
@@ -2361,6 +2371,7 @@ impl VpnDao {
                     .bind(pending_str)
                     .bind(updated_by)
                     .bind(now)
+                    .bind(spec.allowed_exit_node_ids.as_deref())
                     .fetch_optional(self.db.pool())
                     .await
                     .map_err(map_pg_err)?;
@@ -2375,6 +2386,7 @@ impl VpnDao {
                          gateway_mode, route_mode, template_preset, group_selections,
                          custom_rules, lan_fail_policy, cn_bypass, ipv6_redir,
                          adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id,
+                         allowed_exit_node_ids,
                          applied_rev, apply_state, apply_error, active_paths,
                          updated_by, updated_at
                      )
@@ -2383,6 +2395,7 @@ impl VpnDao {
                          $5, $6, $7, $8,
                          $9, $10, $11, $12,
                          $13, $14, $15, $16,
+                         COALESCE($20, '{{}}'::text[]),
                          0, $17, NULL, '[]'::jsonb,
                          $18, $19
                      )
@@ -2401,10 +2414,14 @@ impl VpnDao {
                          dns_port = EXCLUDED.dns_port,
                          allow_lan_proxy = EXCLUDED.allow_lan_proxy,
                          entitlement_user_id = EXCLUDED.entitlement_user_id,
+                         allowed_exit_node_ids = COALESCE($20, vpn_gateway_configs.allowed_exit_node_ids),
                          apply_state = EXCLUDED.apply_state,
                          apply_error = NULL,
                          updated_by = EXCLUDED.updated_by,
-                         updated_at = EXCLUDED.updated_at
+                         updated_at = GREATEST(
+                             EXCLUDED.updated_at,
+                             vpn_gateway_configs.updated_at + INTERVAL '1 millisecond'
+                         )
                      WHERE vpn_gateway_configs.desired_rev = 0
                      RETURNING {VPN_GATEWAY_CONFIG_COLS}"
                 );
@@ -2428,6 +2445,7 @@ impl VpnDao {
                     .bind(pending_str)
                     .bind(updated_by)
                     .bind(now)
+                    .bind(spec.allowed_exit_node_ids.as_deref())
                     .fetch_optional(self.db.pool())
                     .await
                     .map_err(map_pg_err)?;
@@ -2452,10 +2470,14 @@ impl VpnDao {
                          dns_port = $14,
                          allow_lan_proxy = $15,
                          entitlement_user_id = $16,
+                         allowed_exit_node_ids = COALESCE($20, allowed_exit_node_ids),
                          apply_state = $17,
                          apply_error = NULL,
                          updated_by = $18,
-                         updated_at = $19
+                         updated_at = GREATEST(
+                             $19,
+                             vpn_gateway_configs.updated_at + INTERVAL '1 millisecond'
+                         )
                      WHERE tenant_id = $1 AND agent_id = $2 AND desired_rev = $3
                      RETURNING {VPN_GATEWAY_CONFIG_COLS}"
                 );
@@ -2479,12 +2501,79 @@ impl VpnDao {
                     .bind(pending_str)
                     .bind(updated_by)
                     .bind(now)
+                    .bind(spec.allowed_exit_node_ids.as_deref())
                     .fetch_optional(self.db.pool())
                     .await
                     .map_err(map_pg_err)?;
                 row.as_ref().map(row_to_gateway_config).transpose()
             }
         }
+    }
+
+    /// Non-disruptively update ONLY `allowed_exit_node_ids` for one device on
+    /// `vpn_gateway_configs`.
+    ///
+    /// - If a row already exists: preserves `desired_rev`, `enabled`, `gateway_mode`,
+    ///   `route_mode`, `template_preset`, `group_selections`, `custom_rules`,
+    ///   `entitlement_user_id`, etc. unchanged — updating ONLY `allowed_exit_node_ids`,
+    ///   `updated_by`, and a strictly monotonic `updated_at`, guarded by
+    ///   `entitlement_user_id = expected_entitlement_user_id`. Returns `Ok(None)` if
+    ///   a concurrent reassignment changed `entitlement_user_id` between read and write.
+    /// - If no row exists yet: creates one with `desired_rev = 0`, `enabled = FALSE`,
+    ///   `gateway_mode = 'off'`, `expected_entitlement_user_id`, and `allowed_exit_node_ids`.
+    pub async fn upsert_gateway_exit_scope(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        expected_entitlement_user_id: ObjectId,
+        allowed_exit_node_ids: Vec<ObjectId>,
+        updated_by: ObjectId,
+    ) -> DaoResult<Option<VpnGatewayConfig>> {
+        let new_id = ObjectId::new();
+        let now = meshharbor_id::now_ms_truncated();
+        let sql = format!(
+            "INSERT INTO vpn_gateway_configs (
+                 id, tenant_id, agent_id, desired_rev, enabled,
+                 gateway_mode, route_mode, template_preset, group_selections,
+                 custom_rules, lan_fail_policy, cn_bypass, ipv6_redir,
+                 adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id,
+                 allowed_exit_node_ids,
+                 applied_rev, apply_state, apply_error, active_paths,
+                 updated_by, updated_at
+             )
+             VALUES (
+                 $1, $2, $3, 0, FALSE,
+                 'off', 'rule', $4, '{{}}'::jsonb,
+                 '{{}}', 'availability_first', TRUE, FALSE,
+                 FALSE, $5, FALSE, $6,
+                 $7,
+                 0, 'pending', NULL, '[]'::jsonb,
+                 $8, $9
+             )
+             ON CONFLICT (tenant_id, agent_id) DO UPDATE SET
+                 allowed_exit_node_ids = EXCLUDED.allowed_exit_node_ids,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = GREATEST(
+                     EXCLUDED.updated_at,
+                     vpn_gateway_configs.updated_at + INTERVAL '1 millisecond'
+                 )
+             WHERE vpn_gateway_configs.entitlement_user_id = $6
+             RETURNING {VPN_GATEWAY_CONFIG_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(new_id)
+            .bind(tenant_id)
+            .bind(agent_id)
+            .bind(DEFAULT_TEMPLATE_PRESET)
+            .bind(i32::from(DEFAULT_GATEWAY_DNS_PORT))
+            .bind(expected_entitlement_user_id)
+            .bind(&allowed_exit_node_ids)
+            .bind(updated_by)
+            .bind(now)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_gateway_config).transpose()
     }
 
     /// Monotonically record an agent's reported `applied_rev`, `apply_state`,
@@ -2518,7 +2607,7 @@ impl VpnDao {
                  applied_at = $6,
                  active_paths = $7,
                  live_caps = COALESCE($8, live_caps),
-                 updated_at = $6
+                 updated_at = GREATEST($6, updated_at)
              WHERE tenant_id = $1
                AND agent_id = $2
                AND applied_rev <= $3

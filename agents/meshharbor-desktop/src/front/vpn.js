@@ -2899,6 +2899,9 @@
     for (const gd of Object.values(st.adminGrantDrafts || {})) {
       if (gd && gd.dirty) return true;
     }
+    for (const dd of Object.values(st.deviceScopeDrafts || {})) {
+      if (dd && dd.dirty) return true;
+    }
     return false;
   }
 
@@ -2998,6 +3001,9 @@
     adminNodeDrafts: Object.create(null),
     adminNodeCalibrateGb: Object.create(null),
     adminGrantDrafts: Object.create(null),
+    deviceScopeExpanded: Object.create(null),
+    deviceScopeDrafts: Object.create(null),
+    deviceScopeSaving: Object.create(null),
     transitFormDraft: defaultTransitFormDraft(),
     adminFetchSeq: 0,
     adminLoaded: false,
@@ -4665,6 +4671,302 @@
       updateGeoBtn.textContent = st.updatingGeo
         ? t('vpn.settings.updatingGeo', null, 'Updating GeoData…')
         : t('vpn.settings.updateGeo', null, 'Update GeoData');
+    }
+  }
+
+  function normalizeExitScopeIds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      const s = String(item == null ? '' : item).trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+    return out;
+  }
+
+  function sameExitScopeSet(a, b) {
+    if (a.length !== b.length) return false;
+    const setB = new Set(b);
+    for (const id of a) {
+      if (!setB.has(id)) return false;
+    }
+    return true;
+  }
+
+  function shortExitScopeId(id) {
+    const s = String(id == null ? '' : id).trim();
+    return s.length > 10 ? s.slice(0, 8) + '…' : s;
+  }
+
+  function renderDeviceExitScopes() {
+    const card = $('vpn-device-scopes-card');
+    const list = $('vpn-device-scopes-list');
+    const countEl = $('vpn-device-scopes-count');
+    if (!card || !list) return;
+
+    const gateways = Array.isArray(st.topology && st.topology.manageable_gateways)
+      ? st.topology.manageable_gateways
+      : [];
+    if (!gateways.length) {
+      card.hidden = true;
+      list.replaceChildren();
+      if (countEl) countEl.textContent = '0';
+      return;
+    }
+
+    card.hidden = false;
+    if (countEl) countEl.textContent = String(gateways.length);
+
+    const activeAgentIds = new Set(gateways.map((g) => g && g.agent_id).filter(Boolean));
+    for (const key of Object.keys(st.deviceScopeDrafts)) {
+      if (!activeAgentIds.has(key) && !st.deviceScopeSaving[key]) {
+        delete st.deviceScopeDrafts[key];
+      }
+    }
+    for (const key of Object.keys(st.deviceScopeExpanded)) {
+      if (!activeAgentIds.has(key)) {
+        delete st.deviceScopeExpanded[key];
+      }
+    }
+
+    const exits = Array.isArray(st.topology && st.topology.exits) ? st.topology.exits : [];
+    list.replaceChildren();
+
+    for (const gw of gateways) {
+      if (!gw || !gw.agent_id) continue;
+      const agentId = gw.agent_id;
+      const serverAllowed = normalizeExitScopeIds(gw.allowed_exit_node_ids);
+      const prevDraft = st.deviceScopeDrafts[agentId];
+      if (!prevDraft || (!prevDraft.dirty && !st.deviceScopeSaving[agentId])) {
+        st.deviceScopeDrafts[agentId] = {
+          allowed_exit_node_ids: serverAllowed.slice(),
+          dirty: false,
+          editRev: prevDraft ? (prevDraft.editRev || 0) : 0,
+        };
+      }
+      const draft = st.deviceScopeDrafts[agentId];
+      const isExpanded = Boolean(st.deviceScopeExpanded[agentId]);
+      const isSaving = Boolean(st.deviceScopeSaving[agentId]);
+
+      const item = document.createElement('div');
+      item.className = 'vpn-device-scope-item';
+      item.dataset.vpnDeviceScopeId = agentId;
+
+      const row = document.createElement('div');
+      row.className = 'vpn-device-scope-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'vpn-device-scope-meta';
+
+      const dot = document.createElement('span');
+      dot.className = 'dot ' + (gw.online ? 'dot-on' : 'dot-off');
+      dot.setAttribute('aria-hidden', 'true');
+      meta.appendChild(dot);
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'vpn-device-scope-name';
+      nameEl.textContent = gw.name || agentId;
+      meta.appendChild(nameEl);
+
+      const scopeIds = draft.allowed_exit_node_ids;
+      const pill = document.createElement('span');
+      pill.className =
+        'chip ' + (scopeIds.length === 0 ? 'chip-muted' : 'chip-ok') + ' vpn-device-scope-pill';
+      pill.dataset.vpnDeviceScopePill = agentId;
+      pill.textContent =
+        scopeIds.length === 0
+          ? t('vpn.deviceScopes.allExits', null, 'All Exits (Inherit)')
+          : t('vpn.deviceScopes.nExits', { count: scopeIds.length }, scopeIds.length + ' Exits');
+      meta.appendChild(pill);
+
+      if (draft.dirty) {
+        const unsaved = document.createElement('span');
+        unsaved.className = 'chip chip-warn vpn-device-scope-dirty';
+        unsaved.textContent = t('vpn.deviceScopes.unsaved', null, 'Unsaved');
+        meta.appendChild(unsaved);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'vpn-device-scope-actions';
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'secondary sm vpn-device-scope-toggle';
+      toggleBtn.dataset.vpnDeviceToggle = agentId;
+      toggleBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+      toggleBtn.textContent = isExpanded
+        ? t('vpn.deviceScopes.collapse', null, 'Collapse')
+        : t('vpn.deviceScopes.edit', null, 'Edit');
+      toggleBtn.addEventListener('click', () => {
+        st.deviceScopeExpanded[agentId] = !st.deviceScopeExpanded[agentId];
+        renderDeviceExitScopes();
+      });
+      actions.appendChild(toggleBtn);
+
+      row.append(meta, actions);
+      item.appendChild(row);
+
+      if (isExpanded) {
+        const editor = document.createElement('div');
+        editor.className = 'vpn-device-scope-editor';
+        editor.dataset.vpnDeviceEditor = agentId;
+
+        const hint = document.createElement('p');
+        hint.className = 'vpn-setting-desc vpn-device-scope-hint';
+        hint.textContent = t(
+          'vpn.deviceScopes.hint',
+          null,
+          'Select specific exit nodes below, or leave none selected to inherit all exits authorized for your account.',
+        );
+        editor.appendChild(hint);
+
+        const grantExitIds = normalizeExitScopeIds(gw.grant_exit_node_ids);
+        const grantExitSet = grantExitIds.length > 0 ? new Set(grantExitIds) : null;
+        const selectableExits = grantExitSet
+          ? exits.filter((ex) => ex && ex.node_id && grantExitSet.has(ex.node_id))
+          : exits.filter((ex) => ex && ex.node_id);
+        const selectableExitIdSet = new Set(selectableExits.map((ex) => ex.node_id));
+        const staleDraftIds = draft.allowed_exit_node_ids.filter((id) => !selectableExitIdSet.has(id));
+
+        const chipsWrap = document.createElement('div');
+        chipsWrap.className = 'vpn-device-scope-chips';
+        if (!selectableExits.length && !staleDraftIds.length) {
+          const emptyEx = document.createElement('span');
+          emptyEx.className = 'vpn-setting-desc';
+          emptyEx.textContent = t('vpn.deviceScopes.noExits', null, 'No authorized exit nodes available.');
+          chipsWrap.appendChild(emptyEx);
+        } else {
+          for (const ex of selectableExits) {
+            const selected = draft.allowed_exit_node_ids.includes(ex.node_id);
+            const chipBtn = document.createElement('button');
+            chipBtn.type = 'button';
+            chipBtn.className = 'vpn-exit-chip' + (selected ? ' is-selected' : '');
+            chipBtn.dataset.vpnDeviceChipAgent = agentId;
+            chipBtn.dataset.vpnExitId = ex.node_id;
+            chipBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+            chipBtn.disabled = isSaving;
+
+            const exDot = document.createElement('span');
+            exDot.className = 'dot ' + (ex.online ? 'dot-on' : 'dot-off');
+            exDot.setAttribute('aria-hidden', 'true');
+            chipBtn.appendChild(exDot);
+
+            const exName = document.createElement('span');
+            exName.className = 'vpn-exit-chip-name';
+            exName.textContent = ex.name || ex.node_id;
+            chipBtn.appendChild(exName);
+
+            const regText =
+              (ex.region_label && String(ex.region_label).trim()) ||
+              (ex.region ? regionLabelForCode(ex.region, ex.region_label) : '');
+            if (regText) {
+              const exReg = document.createElement('span');
+              exReg.className = 'vpn-exit-chip-region';
+              exReg.textContent = regText;
+              chipBtn.appendChild(exReg);
+            }
+
+            chipBtn.addEventListener('click', () => {
+              if (st.deviceScopeSaving[agentId]) return;
+              const cur = st.deviceScopeDrafts[agentId];
+              if (!cur) return;
+              const has = cur.allowed_exit_node_ids.includes(ex.node_id);
+              if (has) {
+                cur.allowed_exit_node_ids = cur.allowed_exit_node_ids.filter((id) => id !== ex.node_id);
+              } else {
+                cur.allowed_exit_node_ids = cur.allowed_exit_node_ids.concat(ex.node_id);
+              }
+              cur.dirty = !sameExitScopeSet(cur.allowed_exit_node_ids, serverAllowed);
+              cur.editRev = (cur.editRev || 0) + 1;
+              syncVpnDraftLease();
+              renderDeviceExitScopes();
+            });
+            chipsWrap.appendChild(chipBtn);
+          }
+
+          for (const staleId of staleDraftIds) {
+            const shortStale = shortExitScopeId(staleId);
+            const chipBtn = document.createElement('button');
+            chipBtn.type = 'button';
+            chipBtn.className = 'vpn-exit-chip is-selected is-stale';
+            chipBtn.dataset.vpnDeviceChipAgent = agentId;
+            chipBtn.dataset.vpnExitId = staleId;
+            chipBtn.dataset.vpnExitStale = '1';
+            chipBtn.setAttribute('aria-pressed', 'true');
+            chipBtn.title = t(
+              'vpn.deviceScopes.unavailableTip',
+              { id: staleId },
+              'Click to remove unavailable exit node (' + staleId + ')',
+            );
+            chipBtn.disabled = isSaving;
+
+            const exDot = document.createElement('span');
+            exDot.className = 'dot dot-off';
+            exDot.setAttribute('aria-hidden', 'true');
+            chipBtn.appendChild(exDot);
+
+            const exName = document.createElement('span');
+            exName.className = 'vpn-exit-chip-name';
+            exName.textContent = t(
+              'vpn.deviceScopes.unavailable',
+              { id: shortStale },
+              'Unavailable (' + shortStale + ')',
+            );
+            chipBtn.appendChild(exName);
+
+            const rmMark = document.createElement('span');
+            rmMark.className = 'vpn-exit-chip-remove';
+            rmMark.setAttribute('aria-hidden', 'true');
+            rmMark.textContent = '×';
+            chipBtn.appendChild(rmMark);
+
+            chipBtn.addEventListener('click', () => {
+              if (st.deviceScopeSaving[agentId]) return;
+              const cur = st.deviceScopeDrafts[agentId];
+              if (!cur) return;
+              cur.allowed_exit_node_ids = cur.allowed_exit_node_ids.filter((id) => id !== staleId);
+              cur.dirty = !sameExitScopeSet(cur.allowed_exit_node_ids, serverAllowed);
+              cur.editRev = (cur.editRev || 0) + 1;
+              syncVpnDraftLease();
+              renderDeviceExitScopes();
+            });
+            chipsWrap.appendChild(chipBtn);
+          }
+        }
+        editor.appendChild(chipsWrap);
+
+        const foot = document.createElement('div');
+        foot.className = 'vpn-device-scope-foot';
+
+        const inheritBtn = document.createElement('button');
+        inheritBtn.type = 'button';
+        inheritBtn.className = 'secondary sm';
+        inheritBtn.dataset.vpnDeviceInherit = agentId;
+        inheritBtn.disabled = isSaving;
+        inheritBtn.textContent = t('vpn.deviceScopes.inheritAll', null, 'Inherit All (Default)');
+        inheritBtn.addEventListener('click', () => {
+          void saveDeviceExitScope(agentId, []);
+        });
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'primary sm';
+        saveBtn.dataset.vpnDeviceSave = agentId;
+        saveBtn.disabled = isSaving;
+        saveBtn.textContent = isSaving
+          ? t('vpn.deviceScopes.saving', null, 'Saving…')
+          : t('vpn.deviceScopes.savePush', null, 'Save & Push');
+        saveBtn.addEventListener('click', () => {
+          const cur = st.deviceScopeDrafts[agentId];
+          const ids = cur ? cur.allowed_exit_node_ids.slice() : serverAllowed.slice();
+          void saveDeviceExitScope(agentId, ids);
+        });
+
+        foot.append(inheritBtn, saveBtn);
+        editor.appendChild(foot);
+        item.appendChild(editor);
+      }
+
+      list.appendChild(item);
     }
   }
 
@@ -8447,6 +8749,7 @@
       renderRules();
     } else if (st.tab === 'settings') {
       renderControls();
+      renderDeviceExitScopes();
     } else if (st.tab === 'admin') {
       if (isAdminTopology(st.topology) && (includeAdmin || st.adminSubTab === 'templates')) {
         renderActiveAdminSubTab();
@@ -9786,6 +10089,105 @@
     }
   }
 
+  async function saveDeviceExitScope(agentId, explicitIds) {
+    if (!isPersonalReady() || !agentId || st.deviceScopeSaving[agentId]) return;
+    const epoch = currentAuthEpoch();
+    const prevDraft = st.deviceScopeDrafts[agentId];
+    const nextIds = normalizeExitScopeIds(
+      explicitIds !== undefined
+        ? explicitIds
+        : prevDraft
+          ? prevDraft.allowed_exit_node_ids
+          : [],
+    );
+    const savedRev = prevDraft ? (prevDraft.editRev || 0) : 0;
+    st.deviceScopeSaving[agentId] = true;
+    st.pollSeq += 1;
+    clearPollTimer();
+    setActionError(null);
+    setNotice(null);
+    if (st.tab === 'settings') renderDeviceExitScopes();
+
+    try {
+      const updated = await invoke('cmd_vpn_device_exit_scope_save', {
+        agentId,
+        allowedExitNodeIds: nextIds,
+      });
+      if (!isSessionStillValid(epoch)) return;
+      const savedIds =
+        updated && Array.isArray(updated.allowed_exit_node_ids)
+          ? normalizeExitScopeIds(updated.allowed_exit_node_ids)
+          : nextIds;
+
+      if (st.topology && Array.isArray(st.topology.manageable_gateways)) {
+        st.topology = Object.assign({}, st.topology, {
+          manageable_gateways: st.topology.manageable_gateways.map((item) =>
+            item && item.agent_id === agentId
+              ? Object.assign({}, item, {
+                  allowed_exit_node_ids: savedIds.slice(),
+                  grant_exit_node_ids: Array.isArray(updated && updated.grant_exit_node_ids)
+                    ? normalizeExitScopeIds(updated.grant_exit_node_ids)
+                    : item.grant_exit_node_ids,
+                  online: typeof (updated && updated.online) === 'boolean' ? updated.online : item.online,
+                  enabled: typeof (updated && updated.enabled) === 'boolean' ? updated.enabled : item.enabled,
+                  gateway_mode: (updated && updated.gateway_mode) || item.gateway_mode,
+                  desired_rev:
+                    typeof (updated && updated.desired_rev) === 'number'
+                      ? updated.desired_rev
+                      : item.desired_rev,
+                  applied_rev:
+                    typeof (updated && updated.applied_rev) === 'number'
+                      ? updated.applied_rev
+                      : item.applied_rev,
+                  apply_state: (updated && updated.apply_state) || item.apply_state,
+                })
+              : item,
+          ),
+        });
+      }
+
+      const latestDraft = st.deviceScopeDrafts[agentId];
+      if (!latestDraft || (latestDraft.editRev || 0) === savedRev) {
+        st.deviceScopeDrafts[agentId] = {
+          allowed_exit_node_ids: savedIds.slice(),
+          dirty: false,
+          editRev: savedRev,
+        };
+      }
+      syncVpnDraftLease();
+
+      const gwEntry =
+        st.topology && Array.isArray(st.topology.manageable_gateways)
+          ? st.topology.manageable_gateways.find((g) => g && g.agent_id === agentId)
+          : null;
+      const devName = (updated && updated.agent_name) || (gwEntry && gwEntry.name) || agentId;
+      setNotice(
+        savedIds.length === 0
+          ? t(
+              'vpn.deviceScopes.savedInheritNotice',
+              { name: devName },
+              devName + ' now inherits all account exit nodes. Routing template auto-adapted.',
+            )
+          : t(
+              'vpn.deviceScopes.savedCountNotice',
+              { name: devName, count: savedIds.length },
+              devName + ' scoped to ' + savedIds.length + ' exit node(s). Routing template auto-adapted.',
+            ),
+      );
+      if (st.tab === 'settings') renderDeviceExitScopes();
+      await refreshLive(false);
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return;
+      setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+    } finally {
+      delete st.deviceScopeSaving[agentId];
+      if (isSessionStillValid(epoch)) {
+        if (st.tab === 'settings') renderDeviceExitScopes();
+        scheduleNextPoll();
+      }
+    }
+  }
+
   async function resetAdminGrantTraffic(userId) {
     const epoch = currentAuthEpoch();
     st.pollSeq += 1;
@@ -9897,6 +10299,9 @@
     st.adminNodeDrafts = Object.create(null);
     st.adminNodeCalibrateGb = Object.create(null);
     st.adminGrantDrafts = Object.create(null);
+    st.deviceScopeExpanded = Object.create(null);
+    st.deviceScopeDrafts = Object.create(null);
+    st.deviceScopeSaving = Object.create(null);
     st.transitFormDraft = defaultTransitFormDraft();
     st.adminLoaded = false;
     st.wasAdmin = false;
@@ -9955,6 +10360,7 @@
       'vpn-admin-drawer-body',
       'vpn-admin-transit-list',
       'vpn-admin-grants-list',
+      'vpn-device-scopes-list',
       'vpn-quota-badges',
       'vpn-quota-multipliers',
     ]) {
@@ -9977,6 +10383,7 @@
       'vpn-ip-asn',
       'vpn-conn-entries-card',
       'vpn-home-entry-loads',
+      'vpn-device-scopes-card',
     ]) {
       const el = $(id);
       if (el) el.hidden = true;
@@ -10029,6 +10436,8 @@
     if (rulesCount) rulesCount.textContent = '0';
     const provCount = $('vpn-rule-providers-count');
     if (provCount) provCount.textContent = '0';
+    const devScopesCount = $('vpn-device-scopes-count');
+    if (devScopesCount) devScopesCount.textContent = '0';
     for (const id of ['vpn-group-search', 'vpn-conn-search', 'vpn-rule-search', 'vpn-rule-test-input', 'vpn-rule-input', 'vpn-site-add-name', 'vpn-site-add-url', 'vpn-admin-nodes-search']) {
       const el = $(id);
       if (el) el.value = '';
@@ -10746,6 +11155,7 @@
       saveTransitPolicy,
       deleteTransitPolicy,
       saveAdminGrant,
+      saveDeviceExitScope,
       renderActiveTab,
       hasDirtyDrafts: hasDirtyVpnDrafts,
       hasActiveTimer: () =>
