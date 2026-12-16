@@ -302,6 +302,74 @@
     return 'auto';
   }
 
+  function normalizeGroupLayout(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === '1' || s === 'single') return '1';
+    return '2';
+  }
+
+  const DEFAULT_EXPANDED_GROUP_LIMIT = 8;
+
+  function computeDefaultExpandedGroups(groups) {
+    const out = Object.create(null);
+    let count = 0;
+    for (const g of Array.isArray(groups) ? groups : []) {
+      if (!g || !g.name) continue;
+      const rank = routerGroupCategoryRank(g);
+      if ((rank === 0 || rank === 1) && count < DEFAULT_EXPANDED_GROUP_LIMIT) {
+        out[g.name] = true;
+        count += 1;
+      }
+    }
+    if (count === 0 && Array.isArray(groups) && groups.length > 0 && groups[0] && groups[0].name) {
+      out[groups[0].name] = true;
+    }
+    return out;
+  }
+
+  function resolveGroupSelectionChain(group, groupByName) {
+    if (!group || !group.selected) return [];
+    const chain = [];
+    const seen = new Set([group.name]);
+    let cur = group.selected;
+    while (cur && chain.length < 6) {
+      chain.push(cur);
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      const nextGrp = groupByName instanceof Map ? groupByName.get(cur) : null;
+      if (!nextGrp || !nextGrp.selected || nextGrp.selected === cur) break;
+      cur = nextGrp.selected;
+    }
+    return chain;
+  }
+
+  function distributeMasonryColumns(items, columnCount) {
+    const list = Array.isArray(items) ? items : [];
+    const count = columnCount === 1 ? 1 : 2;
+    if (count === 1 || list.length <= 1) {
+      return [list.slice()];
+    }
+    const left = [];
+    const right = [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (i % 2 === 0) left.push(list[i]);
+      else right.push(list[i]);
+    }
+    return [left, right];
+  }
+
+  function compactProtocolLabel(protocol) {
+    const raw = String(protocol || '').trim();
+    if (!raw) return '';
+    const key = raw.toLowerCase().replace(/-/g, '_');
+    if (key === 'hysteria2' || key === 'hy2') return 'HY2';
+    if (key === 'vless_reality' || key === 'vless') return 'VLESS';
+    if (key === 'ss2022' || key === 'shadowsocks2022' || key === 'shadowsocks' || key === 'ss') return 'SS';
+    if (key === 'wireguard' || key === 'wg') return 'WG';
+    if (key === 'mhvf1' || key === 'mhvf') return 'MHVF';
+    return raw.toUpperCase();
+  }
+
   function utf8ByteLength(str) {
     const s = String(str || '');
     if (typeof TextEncoder === 'function') {
@@ -691,6 +759,7 @@
     return {
       hideUnavailable: Boolean(s.hideUnavailable),
       proxyCols: normalizeProxyCols(s.proxyCols),
+      groupLayout: normalizeGroupLayout(s.groupLayout),
       proxyShowDetail: Boolean(s.proxyShowDetail),
     };
   }
@@ -700,6 +769,7 @@
     writeStorageJson(PROXY_PREFS_STORAGE_KEY, {
       hideUnavailable: Boolean(prefs.hideUnavailable),
       proxyCols: normalizeProxyCols(prefs.proxyCols),
+      groupLayout: normalizeGroupLayout(prefs.groupLayout),
       proxyShowDetail: Boolean(prefs.proxyShowDetail),
     });
   }
@@ -2718,6 +2788,12 @@
       normalizeDnsMode,
       normalizeLogLevel,
       normalizeProxyCols,
+      normalizeGroupLayout,
+      DEFAULT_EXPANDED_GROUP_LIMIT,
+      computeDefaultExpandedGroups,
+      resolveGroupSelectionChain,
+      distributeMasonryColumns,
+      compactProtocolLabel,
       validateSiteTestUrl,
       countryCodeToFlagEmoji,
       maskIpAddress,
@@ -2824,10 +2900,12 @@
     groupSort: 'default',
     hideUnavailable: initialProxyPrefs.hideUnavailable,
     proxyCols: initialProxyPrefs.proxyCols,
+    groupLayout: initialProxyPrefs.groupLayout,
     proxyShowDetail: initialProxyPrefs.proxyShowDetail,
     locatedNode: null,
     locateHighlightTimer: null,
     expandedGroups: { [GROUP_NODE_SELECT]: true },
+    userTouchedExpandedGroups: false,
     connSearch: '',
     rulesSubTab: 'rules',
     ruleSearch: '',
@@ -4894,6 +4972,37 @@
     dotEl.title = isPreset ? memberName : (memberName + ' · ' + labelSuffix);
   }
 
+  function applyDelayToActiveDotEl(dotEl, delay, timeoutMs, opts) {
+    if (!dotEl) return;
+    const hardExhausted = Boolean(opts && opts.hardExhausted);
+    const isOffline = Boolean(opts && opts.isOffline);
+    const isPreset = Boolean(opts && opts.isPreset);
+    const tier = dotTierClass(delay, timeoutMs, { hardExhausted, isOffline, isPreset });
+    dotEl.className = 'clash-group-active-dot ' + tier;
+  }
+
+  function resolveGroupHeaderDelayFromMap(selectedOpt, leafOpt, delayMap, timeoutMs) {
+    if (leafOpt && leafOpt !== selectedOpt && !isPresetProxyName(leafOpt) && Object.prototype.hasOwnProperty.call(delayMap, leafOpt)) {
+      const ld = delayMap[leafOpt];
+      if (classifyDelay(ld, timeoutMs) !== 'untested') return ld;
+    }
+    if (selectedOpt && !isPresetProxyName(selectedOpt) && Object.prototype.hasOwnProperty.call(delayMap, selectedOpt)) {
+      return delayMap[selectedOpt];
+    }
+    return DELAY_UNTESTED;
+  }
+
+  function resolveGroupHeaderLiveDelay(selectedOpt, leafOpt, statusRttMap, timeoutMs, now) {
+    if (leafOpt && leafOpt !== selectedOpt && !isPresetProxyName(leafOpt)) {
+      const ld = getEffectiveDelayForMember(leafOpt, statusRttMap, timeoutMs, now);
+      if (classifyDelay(ld, timeoutMs) !== 'untested') return ld;
+    }
+    if (selectedOpt && !isPresetProxyName(selectedOpt)) {
+      return getEffectiveDelayForMember(selectedOpt, statusRttMap, timeoutMs, now);
+    }
+    return DELAY_UNTESTED;
+  }
+
   function registerNodeDot(opt, entry) {
     for (const k of normalizeDelayKeyVariants(opt)) {
       let set = st.nodeDotRegistry.get(k);
@@ -4967,11 +5076,24 @@
 
     const keySet = new Set(keys);
     for (const hdr of st.groupHeaderRttRegistry.values()) {
-      if (!hdr || !hdr.rttEl || !hdr.selectedOpt || isPresetProxyName(hdr.selectedOpt)) continue;
-      const variants = normalizeDelayKeyVariants(hdr.selectedOpt);
-      if (!variants.some((v) => keySet.has(v))) continue;
-      const delay = getEffectiveDelayForMember(hdr.selectedOpt, statusRttMap, timeoutMs, now);
-      applyDelayToHeaderRttEl(hdr.rttEl, delay, timeoutMs);
+      if (!hdr || !hdr.selectedOpt) continue;
+      const targets = [hdr.selectedOpt];
+      if (hdr.leafOpt && hdr.leafOpt !== hdr.selectedOpt) targets.push(hdr.leafOpt);
+      const matched = targets.some(
+        (tName) => !isPresetProxyName(tName) && normalizeDelayKeyVariants(tName).some((v) => keySet.has(v)),
+      );
+      if (!matched) continue;
+      const delay = resolveGroupHeaderLiveDelay(hdr.selectedOpt, hdr.leafOpt, statusRttMap, timeoutMs, now);
+      if (hdr.rttEl && !hdr.hardExhausted && !isPresetProxyName(hdr.leafOpt || hdr.selectedOpt)) {
+        applyDelayToHeaderRttEl(hdr.rttEl, delay, timeoutMs);
+      }
+      if (hdr.activeDotEl) {
+        applyDelayToActiveDotEl(hdr.activeDotEl, delay, timeoutMs, {
+          hardExhausted: hdr.hardExhausted,
+          isOffline: hdr.isOffline,
+          isPreset: hdr.isPreset,
+        });
+      }
     }
   }
 
@@ -5050,25 +5172,28 @@
   }
 
   function kindBadgeLabel(kind) {
-    if (kind === 'url_test') return 'url-test';
-    if (kind === 'fallback') return 'fallback';
-    if (kind === 'load_balance') return 'load-balance';
-    return 'select';
+    if (kind === 'url_test') return 'URLTest';
+    if (kind === 'fallback') return 'Fallback';
+    if (kind === 'load_balance') return 'LoadBalance';
+    return 'Selector';
   }
 
-  function optionKindLabel(opt, regionNames, exitMeta) {
-    if (opt === 'DIRECT') return t('vpn.optKind.direct', null, 'Direct');
-    if (opt === 'REJECT') return t('vpn.optKind.reject', null, 'Reject');
-    if (opt === GROUP_AUTO_SELECT) return 'url-test';
-    if (opt === GROUP_FAILOVER) return 'fallback';
-    if (opt === GROUP_LOAD_BALANCE) return 'load-balance';
-    if (opt === GROUP_NODE_SELECT) return 'select';
-    if (regionNames && regionNames.has(opt)) return t('vpn.cat.region', null, 'Region');
+  function optionKindLabel(opt, regionNames, exitMeta, groupByName) {
+    if (opt === 'DIRECT') return 'Direct';
+    if (opt === 'REJECT' || opt === 'REJECT-DROP') return 'Reject';
+    if (opt === GROUP_AUTO_SELECT) return 'URLTest';
+    if (opt === GROUP_FAILOVER) return 'Fallback';
+    if (opt === GROUP_LOAD_BALANCE) return 'LoadBalance';
+    if (opt === GROUP_NODE_SELECT) return 'Selector';
+    if (groupByName instanceof Map && groupByName.has(opt)) {
+      return kindBadgeLabel(groupByName.get(opt).kind);
+    }
+    if (regionNames && regionNames.has(opt)) return 'URLTest';
     if (exitMeta && Array.isArray(exitMeta.endpoints) && exitMeta.endpoints.length > 0) {
-      const pLbl = formatProtocolLabel(exitMeta.endpoints[0] && exitMeta.endpoints[0].protocol);
+      const pLbl = compactProtocolLabel(exitMeta.endpoints[0] && exitMeta.endpoints[0].protocol);
       if (pLbl) return pLbl;
     }
-    if (opt.startsWith('📍 ')) return t('vpn.optKind.exit', null, 'Exit Node');
+    if (opt.startsWith('📍 ')) return 'MHVF';
     return t('vpn.optKind.policy', null, 'Policy');
   }
 
@@ -5345,6 +5470,7 @@
         if (searchEl) searchEl.value = '';
       }
     }
+    st.userTouchedExpandedGroups = true;
     st.expandedGroups[groupName] = true;
     clearLocateHighlightTimer();
     st.locatedNode = { group: groupName, member: selectedMember };
@@ -5389,6 +5515,11 @@
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    document.querySelectorAll('#vpn-group-layout .vpn-seg-btn').forEach((btn) => {
+      const active = btn.dataset.vpnGroupLayout === st.groupLayout;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
     document.querySelectorAll('#vpn-proxy-cols .vpn-seg-btn').forEach((btn) => {
       const active = btn.dataset.vpnCols === st.proxyCols;
       btn.classList.toggle('active', active);
@@ -5430,6 +5561,16 @@
       draft.group_selections || {},
       st.localStatus,
     );
+    if (!st.userTouchedExpandedGroups && allGroups.length > 0) {
+      const defaults = computeDefaultExpandedGroups(allGroups);
+      for (const g of allGroups) {
+        if (!g || !g.name) continue;
+        if (Object.prototype.hasOwnProperty.call(st.expandedGroups, g.name)) continue;
+        if (defaults[g.name] === true) {
+          st.expandedGroups[g.name] = true;
+        }
+      }
+    }
     if (sub) {
       sub.textContent = t(
         'vpn.groups.sub',
@@ -5438,6 +5579,7 @@
       );
     }
 
+    const groupByName = new Map(allGroups.map((g) => [g.name, g]));
     const regionNames = new Set(allGroups.filter((g) => g.category === 'region').map((g) => g.name));
     const exitMetaByOpt = new Map();
     for (const ex of (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : []) {
@@ -5466,6 +5608,7 @@
     st.groupProbeBtnRegistry.clear();
     grid.replaceChildren();
     if (!visible.length) {
+      grid.className = 'clash-group-stack';
       const empty = document.createElement('p');
       empty.className = 'muted small';
       const trimmedSearch = (st.groupSearch || '').trim();
@@ -5476,11 +5619,92 @@
       return;
     }
 
-    for (const g of visible) {
+    let wideViewport = true;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        if (!st._masonryMediaQuery) {
+          st._masonryMediaQuery = window.matchMedia('(min-width: 820px)');
+          if (typeof st._masonryMediaQuery.addEventListener === 'function') {
+            st._masonryMediaQuery.addEventListener('change', () => {
+              if (currentView() === 'vpn' && st.tab === 'proxies' && !document.hidden) {
+                renderGroupsGrid();
+              }
+            });
+          }
+        }
+        wideViewport = Boolean(st._masonryMediaQuery.matches);
+      } catch (_) {
+        wideViewport = true;
+      }
+    }
+    const useTwoColMasonry =
+      normalizeGroupLayout(st.groupLayout) === '2' && wideViewport && visible.length > 1;
+    let leftCol = null;
+    let rightCol = null;
+    if (useTwoColMasonry) {
+      grid.className = 'clash-groups-masonry';
+      leftCol = document.createElement('div');
+      leftCol.className = 'clash-groups-col';
+      leftCol.dataset.vpnMasonryCol = 'left';
+      rightCol = document.createElement('div');
+      rightCol.className = 'clash-groups-col';
+      rightCol.dataset.vpnMasonryCol = 'right';
+      grid.append(leftCol, rightCol);
+    } else {
+      grid.className = 'clash-group-stack';
+    }
+
+    for (let groupIdx = 0; groupIdx < visible.length; groupIdx += 1) {
+      const g = visible[groupIdx];
       const isOpen = st.expandedGroups[g.name] === true;
       const card = document.createElement('div');
       card.className = 'clash-group-card' + (isOpen ? ' is-open' : '');
       card.dataset.vpnGroupName = g.name;
+      card.dataset.vpnGroupIndex = String(groupIdx);
+
+      // Compute visible/sorted member order once so Row 2 status dot strip & expanded node grid match 1:1.
+      let opts = [];
+      if (g.options.length > 0) {
+        const frozenOrder = st.activeProbeBatches > 0 && st.groupSort === 'latency'
+          ? st.frozenSortOrder[g.name]
+          : null;
+        if (Array.isArray(frozenOrder) && frozenOrder.length) {
+          const rankByName = new Map(frozenOrder.map((nm, idx) => [nm, idx]));
+          opts = filterAndSortProxyMembers(g.options, {
+            sort: 'default',
+            hideUnavailable: st.hideUnavailable,
+            latMap,
+            delayMap,
+            timeoutMs,
+            failedProbeSet,
+            exitMetaByOpt,
+          }).sort((a, b) => {
+            const ra = rankByName.has(a) ? rankByName.get(a) : Number.MAX_SAFE_INTEGER;
+            const rb = rankByName.has(b) ? rankByName.get(b) : Number.MAX_SAFE_INTEGER;
+            return ra - rb;
+          });
+        } else {
+          opts = filterAndSortProxyMembers(g.options, {
+            sort: st.groupSort,
+            hideUnavailable: st.hideUnavailable,
+            latMap,
+            delayMap,
+            timeoutMs,
+            failedProbeSet,
+            exitMetaByOpt,
+          });
+        }
+      }
+
+      const chain = resolveGroupSelectionChain(g, groupByName);
+      const leafOpt = chain.length > 0 ? chain[chain.length - 1] : g.selected;
+      const selExit = exitMetaByOpt.get(leafOpt) || exitMetaByOpt.get(g.selected) || null;
+      const selHardExhausted = Boolean(selExit && selExit.schedule_hint && selExit.schedule_hint.hard_exhausted === true);
+      const selIsOffline = Boolean(selExit && selExit.online === false);
+      const selIsPreset = isPresetProxyName(leafOpt || g.selected);
+      const selDelay = selIsPreset
+        ? DELAY_UNTESTED
+        : resolveGroupHeaderDelayFromMap(g.selected, leafOpt, delayMap, timeoutMs);
 
       const header = document.createElement('div');
       header.className = 'clash-group-header';
@@ -5488,6 +5712,7 @@
       header.setAttribute('tabindex', '0');
       header.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
       const toggleOpen = () => {
+        st.userTouchedExpandedGroups = true;
         st.expandedGroups[g.name] = !st.expandedGroups[g.name];
         renderGroupsGrid();
       };
@@ -5499,6 +5724,10 @@
         }
       });
 
+      // Row 1: Group Name + Type Badge left; Active Latency + ◎ + ⚡ + Chevron right
+      const headRow = document.createElement('div');
+      headRow.className = 'clash-group-head-row';
+
       const left = document.createElement('div');
       left.className = 'clash-group-head-left';
       const title = document.createElement('span');
@@ -5506,37 +5735,24 @@
       title.textContent = g.name;
       title.title = g.name;
       const kindPill = document.createElement('span');
-      kindPill.className = 'clash-group-kind-badge mono';
+      kindPill.className = 'clash-group-kind-badge';
       kindPill.textContent = kindBadgeLabel(g.kind);
-      const countEl = document.createElement('span');
-      countEl.className = 'muted small mono';
-      countEl.textContent = String(g.options.length);
-      left.append(title, kindPill, countEl);
+      left.append(title, kindPill);
 
       const right = document.createElement('div');
       right.className = 'clash-group-head-right';
-      const selPill = document.createElement('span');
-      selPill.className = 'chip chip-muted clash-selected-chip';
-      selPill.textContent = g.selected;
-      selPill.title = g.selected;
-      right.appendChild(selPill);
 
-      const selExit = exitMetaByOpt.get(g.selected) || null;
-      const selHardExhausted = Boolean(selExit && selExit.schedule_hint && selExit.schedule_hint.hard_exhausted === true);
+      let headerRttEl = null;
       if (selHardExhausted) {
         const qEl = document.createElement('span');
         qEl.className = 'clash-node-quota-full';
         qEl.dataset.vpnQuotaFull = '1';
         qEl.textContent = t('vpn.groups.quotaFull', null, 'Quota full');
         right.appendChild(qEl);
-      } else if (!isPresetProxyName(g.selected)) {
-        const selDelay = Object.prototype.hasOwnProperty.call(delayMap, g.selected)
-          ? delayMap[g.selected]
-          : DELAY_UNTESTED;
-        const rttEl = document.createElement('span');
-        applyDelayToHeaderRttEl(rttEl, selDelay, timeoutMs);
-        st.groupHeaderRttRegistry.set(g.name, { selectedOpt: g.selected, rttEl });
-        right.appendChild(rttEl);
+      } else if (!selIsPreset && g.kind !== 'load_balance') {
+        headerRttEl = document.createElement('span');
+        applyDelayToHeaderRttEl(headerRttEl, selDelay, timeoutMs);
+        right.appendChild(headerRttEl);
       }
 
       const locateBtn = document.createElement('button');
@@ -5572,58 +5788,102 @@
       right.appendChild(groupProbeBtn);
 
       const chev = document.createElement('span');
-      chev.className = 'clash-group-chevron';
+      chev.className = 'clash-group-chevron' + (isOpen ? ' is-open' : '');
       chev.setAttribute('aria-hidden', 'true');
-      chev.textContent = isOpen ? '▾' : '▸';
+      const chevSvg = createSvgEl('svg', {
+        viewBox: '0 0 12 12',
+        width: '12',
+        height: '12',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '1.8',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+      });
+      chevSvg.appendChild(createSvgEl('path', { d: 'M3 4.5l3 3 3-3' }));
+      chev.appendChild(chevSvg);
       right.appendChild(chev);
 
-      header.append(left, right);
-      card.appendChild(header);
+      headRow.append(left, right);
+      header.appendChild(headRow);
 
-      if (!isOpen && g.options.length > 0) {
-        // Yacd-meta collapsed latency status dot strip: live health overview without expanding!
-        const dotStrip = document.createElement('div');
-        dotStrip.className = 'clash-group-dots';
-        dotStrip.dataset.vpnGroupDots = g.name;
-        dotStrip.addEventListener('click', toggleOpen);
-        const dotOpts = filterAndSortProxyMembers(g.options, {
-          sort: st.groupSort,
-          hideUnavailable: st.hideUnavailable,
-          latMap,
-          delayMap,
-          timeoutMs,
-          failedProbeSet,
-          exitMetaByOpt,
-        });
-        for (const opt of dotOpts) {
-          const exitMeta = exitMetaByOpt.get(opt) || null;
-          const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
-          const isOffline = Boolean(exitMeta && exitMeta.online === false);
-          const isPreset = isPresetProxyName(opt);
-          const isSelected = g.selected === opt;
-          const delay = !isPreset && Object.prototype.hasOwnProperty.call(delayMap, opt)
-            ? delayMap[opt]
-            : DELAY_UNTESTED;
-          const dot = document.createElement('span');
-          dot.dataset.vpnDotNode = opt;
-          applyDelayToDotEl(dot, opt, delay, timeoutMs, { isSelected, hardExhausted, isOffline, isPreset });
-          if (!isPreset) {
-            registerNodeDot(opt, {
-              groupName: g.name,
-              opt,
-              dotEl: dot,
-              isSelected,
-              hardExhausted,
-              isOffline,
-              isPreset: false,
-            });
+      // Row 2 (ALWAYS visible in both expanded AND collapsed states!):
+      // Left: Status dot + selection chain (`♻️ 自动选择 › Tokyo(Home)`)
+      // Right: Always-visible crisp colored status dot strip (active node = hollow ring ○)
+      const showChain = chain.length > 0 && g.kind !== 'load_balance';
+      let activeDotEl = null;
+      if (showChain || opts.length > 0) {
+        const subRow = document.createElement('div');
+        subRow.className = 'clash-group-sub-row';
+
+        if (showChain) {
+          const curWrap = document.createElement('div');
+          curWrap.className = 'clash-group-current';
+          activeDotEl = document.createElement('span');
+          activeDotEl.setAttribute('aria-hidden', 'true');
+          applyDelayToActiveDotEl(activeDotEl, selDelay, timeoutMs, {
+            hardExhausted: selHardExhausted,
+            isOffline: selIsOffline,
+            isPreset: selIsPreset,
+          });
+          const chainEl = document.createElement('span');
+          chainEl.className = 'clash-group-chain';
+          const chainText = chain.join(' › ');
+          chainEl.textContent = chainText;
+          chainEl.title = chainText;
+          curWrap.append(activeDotEl, chainEl);
+          subRow.appendChild(curWrap);
+        }
+
+        if (opts.length > 0) {
+          const dotStrip = document.createElement('div');
+          dotStrip.className = 'clash-group-dots' + (showChain ? '' : ' is-left');
+          dotStrip.dataset.vpnGroupDots = g.name;
+          for (const opt of opts) {
+            const exitMeta = exitMetaByOpt.get(opt) || null;
+            const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
+            const isOffline = Boolean(exitMeta && exitMeta.online === false);
+            const isPreset = isPresetProxyName(opt);
+            const isSelected = g.selected === opt;
+            const delay = !isPreset && Object.prototype.hasOwnProperty.call(delayMap, opt)
+              ? delayMap[opt]
+              : DELAY_UNTESTED;
+            const dot = document.createElement('span');
+            dot.dataset.vpnDotNode = opt;
+            applyDelayToDotEl(dot, opt, delay, timeoutMs, { isSelected, hardExhausted, isOffline, isPreset });
+            if (!isPreset) {
+              registerNodeDot(opt, {
+                groupName: g.name,
+                opt,
+                dotEl: dot,
+                isSelected,
+                hardExhausted,
+                isOffline,
+                isPreset: false,
+              });
+            }
+            dotStrip.appendChild(dot);
           }
-          dotStrip.appendChild(dot);
+          if (dotStrip.children.length > 0) {
+            subRow.appendChild(dotStrip);
+          }
         }
-        if (dotStrip.children.length > 0) {
-          card.appendChild(dotStrip);
-        }
+        header.appendChild(subRow);
       }
+
+      if (headerRttEl || activeDotEl) {
+        st.groupHeaderRttRegistry.set(g.name, {
+          selectedOpt: g.selected,
+          leafOpt,
+          rttEl: headerRttEl,
+          activeDotEl,
+          hardExhausted: selHardExhausted,
+          isOffline: selIsOffline,
+          isPreset: selIsPreset,
+        });
+      }
+
+      card.appendChild(header);
 
       if (isOpen) {
         const body = document.createElement('div');
@@ -5634,176 +5894,143 @@
           empty.className = 'muted small';
           empty.textContent = t('vpn.groups.noExits', null, 'No visible exits granted for this account.');
           body.appendChild(empty);
+        } else if (!opts.length) {
+          const empty = document.createElement('div');
+          empty.className = 'muted small';
+          empty.textContent = t('vpn.groups.allHiddenUnavail', null, 'All nodes in this group are currently unavailable.');
+          body.appendChild(empty);
         } else {
-          // Clash Verge Rev parity: freeze latency re-sorting while a probe batch is streaming!
-          const frozenOrder = st.activeProbeBatches > 0 && st.groupSort === 'latency'
-            ? st.frozenSortOrder[g.name]
-            : null;
-          let opts;
-          if (Array.isArray(frozenOrder) && frozenOrder.length) {
-            const rankByName = new Map(frozenOrder.map((nm, idx) => [nm, idx]));
-            opts = filterAndSortProxyMembers(g.options, {
-              sort: 'default',
-              hideUnavailable: st.hideUnavailable,
-              latMap,
-              delayMap,
-              timeoutMs,
-              failedProbeSet,
-              exitMetaByOpt,
-            }).sort((a, b) => {
-              const ra = rankByName.has(a) ? rankByName.get(a) : Number.MAX_SAFE_INTEGER;
-              const rb = rankByName.has(b) ? rankByName.get(b) : Number.MAX_SAFE_INTEGER;
-              return ra - rb;
-            });
-          } else {
-            opts = filterAndSortProxyMembers(g.options, {
-              sort: st.groupSort,
-              hideUnavailable: st.hideUnavailable,
-              latMap,
-              delayMap,
-              timeoutMs,
-              failedProbeSet,
-              exitMetaByOpt,
-            });
-          }
-          if (!opts.length) {
-            const empty = document.createElement('div');
-            empty.className = 'muted small';
-            empty.textContent = t('vpn.groups.allHiddenUnavail', null, 'All nodes in this group are currently unavailable.');
-            body.appendChild(empty);
-          } else {
-            const nodeGrid = document.createElement('div');
-            nodeGrid.className =
-              'clash-node-grid cols-' +
-              normalizeProxyCols(st.proxyCols) +
-              (st.proxyShowDetail ? ' is-detail' : '');
+          const nodeGrid = document.createElement('div');
+          nodeGrid.className =
+            'clash-node-grid cols-' +
+            normalizeProxyCols(st.proxyCols) +
+            (st.proxyShowDetail ? ' is-detail' : '');
 
-            for (const opt of opts) {
-              const btn = document.createElement('button');
-              btn.type = 'button';
-              const selected = g.selected === opt;
-              const located = Boolean(st.locatedNode && st.locatedNode.group === g.name && st.locatedNode.member === opt);
-              const exitMeta = exitMetaByOpt.get(opt) || null;
-              const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
-              const isOffline = Boolean(exitMeta && exitMeta.online === false);
-              const isPreset = isPresetProxyName(opt);
-              btn.className =
-                'clash-node-card' +
-                (selected ? ' is-selected' : '') +
-                (located ? ' is-located' : '') +
-                (hardExhausted ? ' is-quota-full' : '') +
-                (isOffline ? ' is-offline' : '');
-              btn.dataset.vpnGroup = g.name;
-              btn.dataset.vpnNode = opt;
-              btn.disabled = !g.editable || locked;
-              btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+          for (const opt of opts) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            const selected = g.selected === opt;
+            const located = Boolean(st.locatedNode && st.locatedNode.group === g.name && st.locatedNode.member === opt);
+            const exitMeta = exitMetaByOpt.get(opt) || null;
+            const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
+            const isOffline = Boolean(exitMeta && exitMeta.online === false);
+            const isPreset = isPresetProxyName(opt);
+            btn.className =
+              'clash-node-card' +
+              (selected ? ' is-selected' : '') +
+              (located ? ' is-located' : '') +
+              (hardExhausted ? ' is-quota-full' : '') +
+              (isOffline ? ' is-offline' : '');
+            btn.dataset.vpnGroup = g.name;
+            btn.dataset.vpnNode = opt;
+            btn.disabled = !g.editable || locked;
+            btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
 
-              const top = document.createElement('div');
-              top.className = 'clash-node-top';
-              const nm = document.createElement('span');
-              nm.className = 'clash-node-name';
-              nm.textContent = opt;
-              nm.title = opt;
-              top.appendChild(nm);
-              if (selected) {
-                const chk = document.createElement('span');
-                chk.className = 'clash-node-check';
-                chk.textContent = '✓';
-                top.appendChild(chk);
-              }
+            const top = document.createElement('div');
+            top.className = 'clash-node-top';
+            const nm = document.createElement('span');
+            nm.className = 'clash-node-name';
+            nm.textContent = opt;
+            nm.title = opt;
+            top.appendChild(nm);
 
-              const meta = document.createElement('div');
-              meta.className = 'clash-node-meta';
-              const kEl = document.createElement('span');
-              kEl.className = 'clash-node-kind';
-              kEl.textContent = optionKindLabel(opt, regionNames, exitMeta);
-              if (hardExhausted) {
-                const qEl = document.createElement('span');
-                qEl.className = 'clash-node-quota-full';
-                qEl.dataset.vpnQuotaFull = '1';
-                qEl.textContent = t('vpn.groups.quotaFull', null, 'Quota full');
-                meta.append(kEl, qEl);
-              } else if (isPreset) {
-                // Clash Verge Rev parity: preset proxies (DIRECT/REJECT/PASS/COMPATIBLE)
-                // never probe latency and never display misleading latency badges.
-                meta.append(kEl);
-              } else {
-                const delay = Object.prototype.hasOwnProperty.call(delayMap, opt)
-                  ? delayMap[opt]
-                  : DELAY_UNTESTED;
-                const rEl = document.createElement('span');
-                rEl.dataset.vpnNodePing = opt;
-                rEl.dataset.vpnGroupName = g.name;
-                rEl.setAttribute('role', 'button');
-                rEl.setAttribute('tabindex', '0');
-                rEl.title = t('vpn.groups.pingNode', null, 'Click to test latency');
-                applyDelayToPillEl(rEl, delay, timeoutMs);
-                registerNodePill(opt, { groupName: g.name, opt, pillEl: rEl, cardEl: btn });
-                const pingNode = (e) => {
-                  if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-                  if (e && typeof e.preventDefault === 'function') e.preventDefault();
-                  void runSingleNodeProbe(g.name, opt);
-                };
-                rEl.addEventListener('click', pingNode);
-                rEl.addEventListener('keydown', (e) => {
-                  if (e && (e.key === 'Enter' || e.key === ' ')) pingNode(e);
-                });
-                meta.append(kEl, rEl);
-              }
-
-              btn.append(top, meta);
-
-              if (st.proxyShowDetail) {
-                const detRow = document.createElement('div');
-                detRow.className = 'clash-node-detail-row';
-                const protoList = [];
-                if (exitMeta && Array.isArray(exitMeta.endpoints)) {
-                  for (const ep of exitMeta.endpoints) {
-                    const pl = formatProtocolLabel(ep && ep.protocol);
-                    if (pl) pushUnique(protoList, pl);
-                  }
-                }
-                if (protoList.length) {
-                  const pChip = document.createElement('span');
-                  pChip.className = 'vpn-detail-badge mono';
-                  pChip.textContent = protoList.slice(0, 2).join('/');
-                  detRow.appendChild(pChip);
-                }
-                if (exitMeta && exitMeta.region) {
-                  const regChip = document.createElement('span');
-                  regChip.className = 'vpn-detail-badge mono';
-                  regChip.textContent = String(exitMeta.region).toUpperCase();
-                  detRow.appendChild(regChip);
-                }
-                const mult = exitMeta ? formatMultiplierBadge(exitMeta.traffic_multiplier) : null;
-                if (mult) {
-                  const mChip = document.createElement('span');
-                  mChip.className = 'vpn-detail-badge is-warn mono';
-                  mChip.textContent = mult;
-                  detRow.appendChild(mChip);
-                }
-                if (isOffline) {
-                  const offChip = document.createElement('span');
-                  offChip.className = 'vpn-detail-badge is-err';
-                  offChip.textContent = t('vpn.groups.nodeOffline', null, 'Offline');
-                  detRow.appendChild(offChip);
-                }
-                if (detRow.children.length > 0) {
-                  btn.appendChild(detRow);
-                }
-              }
-
-              if (g.editable) {
-                btn.addEventListener('click', () => handleGroupMemberClick(g.name, opt, g.selected));
-              }
-              nodeGrid.appendChild(btn);
+            const meta = document.createElement('div');
+            meta.className = 'clash-node-meta';
+            const kEl = document.createElement('span');
+            kEl.className = 'clash-node-kind';
+            kEl.textContent = optionKindLabel(opt, regionNames, exitMeta, groupByName);
+            if (hardExhausted) {
+              const qEl = document.createElement('span');
+              qEl.className = 'clash-node-quota-full';
+              qEl.dataset.vpnQuotaFull = '1';
+              qEl.textContent = t('vpn.groups.quotaFull', null, 'Quota full');
+              meta.append(kEl, qEl);
+            } else if (isPreset) {
+              // Clash Verge Rev parity: preset proxies (DIRECT/REJECT/PASS/COMPATIBLE)
+              // never probe latency and never display misleading latency badges.
+              meta.append(kEl);
+            } else {
+              const delay = Object.prototype.hasOwnProperty.call(delayMap, opt)
+                ? delayMap[opt]
+                : DELAY_UNTESTED;
+              const rEl = document.createElement('span');
+              rEl.dataset.vpnNodePing = opt;
+              rEl.dataset.vpnGroupName = g.name;
+              rEl.setAttribute('role', 'button');
+              rEl.setAttribute('tabindex', '0');
+              rEl.title = t('vpn.groups.pingNode', null, 'Click to test latency');
+              applyDelayToPillEl(rEl, delay, timeoutMs);
+              registerNodePill(opt, { groupName: g.name, opt, pillEl: rEl, cardEl: btn });
+              const pingNode = (e) => {
+                if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+                if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                void runSingleNodeProbe(g.name, opt);
+              };
+              rEl.addEventListener('click', pingNode);
+              rEl.addEventListener('keydown', (e) => {
+                if (e && (e.key === 'Enter' || e.key === ' ')) pingNode(e);
+              });
+              meta.append(kEl, rEl);
             }
-            body.appendChild(nodeGrid);
+
+            btn.append(top, meta);
+
+            if (st.proxyShowDetail) {
+              const detRow = document.createElement('div');
+              detRow.className = 'clash-node-detail-row';
+              const protoList = [];
+              if (exitMeta && Array.isArray(exitMeta.endpoints)) {
+                for (const ep of exitMeta.endpoints) {
+                  const pl = formatProtocolLabel(ep && ep.protocol);
+                  if (pl) pushUnique(protoList, pl);
+                }
+              }
+              if (protoList.length) {
+                const pChip = document.createElement('span');
+                pChip.className = 'vpn-detail-badge mono';
+                pChip.textContent = protoList.slice(0, 2).join('/');
+                detRow.appendChild(pChip);
+              }
+              if (exitMeta && exitMeta.region) {
+                const regChip = document.createElement('span');
+                regChip.className = 'vpn-detail-badge mono';
+                regChip.textContent = String(exitMeta.region).toUpperCase();
+                detRow.appendChild(regChip);
+              }
+              const mult = exitMeta ? formatMultiplierBadge(exitMeta.traffic_multiplier) : null;
+              if (mult) {
+                const mChip = document.createElement('span');
+                mChip.className = 'vpn-detail-badge is-warn mono';
+                mChip.textContent = mult;
+                detRow.appendChild(mChip);
+              }
+              if (isOffline) {
+                const offChip = document.createElement('span');
+                offChip.className = 'vpn-detail-badge is-err';
+                offChip.textContent = t('vpn.groups.nodeOffline', null, 'Offline');
+                detRow.appendChild(offChip);
+              }
+              if (detRow.children.length > 0) {
+                btn.appendChild(detRow);
+              }
+            }
+
+            if (g.editable) {
+              btn.addEventListener('click', () => handleGroupMemberClick(g.name, opt, g.selected));
+            }
+            nodeGrid.appendChild(btn);
           }
+          body.appendChild(nodeGrid);
         }
         card.appendChild(body);
       }
-      grid.appendChild(card);
+
+      if (useTwoColMasonry) {
+        if (groupIdx % 2 === 0) leftCol.appendChild(card);
+        else rightCol.appendChild(card);
+      } else {
+        grid.appendChild(card);
+      }
     }
   }
 
@@ -9559,6 +9786,7 @@
     st.profileSyncPending = null;
     st.profileSyncPromise = null;
     st.expandedGroups = { [GROUP_NODE_SELECT]: true };
+    st.userTouchedExpandedGroups = false;
     st.groupSearch = '';
     st.connSearch = '';
     st.rulesSubTab = 'rules';
@@ -10058,6 +10286,14 @@
       });
     }
 
+    document.querySelectorAll('#vpn-group-layout .vpn-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        st.groupLayout = normalizeGroupLayout(btn.dataset.vpnGroupLayout);
+        saveStoredProxyPrefs(st);
+        renderGroupsGrid();
+      });
+    });
+
     document.querySelectorAll('#vpn-proxy-cols .vpn-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         st.proxyCols = normalizeProxyCols(btn.dataset.vpnCols);
@@ -10077,6 +10313,7 @@
           st.localStatus,
         );
         const visible = filterVisibleGroups(allGroups, st.groupSearch);
+        st.userTouchedExpandedGroups = true;
         const allOpen = visible.length > 0 && visible.every((g) => st.expandedGroups[g.name] === true);
         for (const g of visible) st.expandedGroups[g.name] = !allOpen;
         renderGroupsGrid();

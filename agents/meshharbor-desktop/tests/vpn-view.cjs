@@ -59,6 +59,7 @@ function parseHtmlVpnMeta() {
   const routeModes = [...sec.matchAll(/data-vpn-route-mode="([^"]+)"/g)].map((m) => m[1]);
   const localModes = [...sec.matchAll(/data-vpn-local-mode="([^"]+)"/g)].map((m) => m[1]);
   const sortModes = [...sec.matchAll(/data-vpn-sort="([^"]+)"/g)].map((m) => m[1]);
+  const groupLayouts = [...sec.matchAll(/data-vpn-group-layout="([^"]+)"/g)].map((m) => m[1]);
   const proxyCols = [...sec.matchAll(/data-vpn-cols="([^"]+)"/g)].map((m) => m[1]);
   const rulesSubs = [...sec.matchAll(/data-vpn-rules-sub="([^"]+)"/g)].map((m) => m[1]);
   const adminRoleFilters = [...sec.matchAll(/data-vpn-admin-role="([^"]+)"/g)].map((m) => m[1]);
@@ -74,6 +75,7 @@ function parseHtmlVpnMeta() {
     routeModes,
     localModes,
     sortModes,
+    groupLayouts,
     proxyCols,
     rulesSubs,
     adminRoleFilters,
@@ -130,6 +132,7 @@ function checkStaticContracts() {
   assert.deepEqual(meta.routeModes, ['rule', 'global', 'direct']);
   assert.deepEqual(meta.localModes, ['off', 'proxy', 'tun']);
   assert.deepEqual(meta.sortModes, ['default', 'latency', 'name']);
+  assert.deepEqual(meta.groupLayouts, ['2', '1']);
   assert.deepEqual(meta.proxyCols, ['auto', '2', '3', '4']);
   assert.deepEqual(meta.rulesSubs, ['rules', 'providers']);
   assert.deepEqual(meta.adminRoleFilters, ['all', 'entry', 'exit', 'both', 'none']);
@@ -245,6 +248,7 @@ function checkStaticContracts() {
     'vpn-group-sort',
     'vpn-btn-hide-unavail',
     'vpn-btn-detail-toggle',
+    'vpn-group-layout',
     'vpn-proxy-cols',
     'vpn-btn-expand-all',
     'vpn-btn-probe',
@@ -409,8 +413,21 @@ function checkStaticContracts() {
   assert.match(cssSrc, /\.vpn-entry-load-sub\s*\{/);
   assert.match(cssSrc, /\.vpn-entry-load-item\.is-card\s+\.vpn-entry-load-head\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*justify-content:\s*space-between;/);
   assert.match(cssSrc, /\.clash-node-quota-full\s*\{/);
+  assert.match(cssSrc, /\.clash-groups-masonry\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*align-items:\s*start;/);
+  assert.match(cssSrc, /\.clash-groups-col\s*\{[^}]*flex-direction:\s*column;/);
+  assert.match(cssSrc, /@media\s*\(max-width:\s*819px\)\s*\{\s*\.clash-groups-masonry\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+  assert.match(cssSrc, /\.clash-group-head-row\s*\{/);
+  assert.match(cssSrc, /\.clash-group-sub-row\s*\{/);
+  assert.match(cssSrc, /\.clash-group-current\s*\{/);
+  assert.match(cssSrc, /\.clash-group-active-dot\s*\{/);
+  assert.match(cssSrc, /\.clash-group-chain\s*\{/);
+  assert.match(cssSrc, /\.clash-node-grid\s*\{[^}]*minmax\(126px,\s*1fr\)/);
+  assert.match(cssSrc, /\.clash-node-card\s*\{[^}]*min-height:\s*46px;[^}]*border-radius:\s*8px;/);
+  assert.match(cssSrc, /\.clash-status-dot\.is-selected\s*\{[^}]*background:\s*transparent;[^}]*border:\s*2px solid currentColor;/);
   assert.match(cssSrc, /\.clash-group-dots\s*\{/);
   assert.match(cssSrc, /\.clash-status-dot\s*\{/);
+  assert.ok(!cssSrc.includes('.clash-selected-chip'), 'dead .clash-selected-chip CSS must be removed');
+  assert.ok(!cssSrc.includes('.clash-node-check'), 'dead .clash-node-check CSS must be removed');
   assert.match(cssSrc, /\.vpn-rule-type-pill\s*\{/);
   assert.match(cssSrc, /\.vpn-provider-card\s*\{/);
   assert.match(cssSrc, /\.vpn-admin-node-item\s*\{/);
@@ -933,6 +950,59 @@ function checkPureHelpers() {
   assert.equal(zoned.find((z) => z.zone === 'US').isClientZone, true);
   assert.equal(zoned.find((z) => z.zone === 'CN-GD').isClientZone, false);
 
+  // Masonry layout, default expansion, nested selection chain, and compact protocol labels.
+  assert.equal(vpnMod.normalizeGroupLayout('2'), '2');
+  assert.equal(vpnMod.normalizeGroupLayout('1'), '1');
+  assert.equal(vpnMod.normalizeGroupLayout('single'), '1');
+  assert.equal(vpnMod.normalizeGroupLayout('invalid'), '2');
+  assert.equal(vpnMod.compactProtocolLabel('vless_reality'), 'VLESS');
+  assert.equal(vpnMod.compactProtocolLabel('ss2022'), 'SS');
+  assert.equal(vpnMod.compactProtocolLabel('hysteria2'), 'HY2');
+  assert.equal(vpnMod.compactProtocolLabel('mhvf1'), 'MHVF');
+  assert.equal(vpnMod.compactProtocolLabel('wireguard'), 'WG');
+
+  const sampleMasonryCols = vpnMod.distributeMasonryColumns(['g0', 'g1', 'g2', 'g3', 'g4'], 2);
+  assert.deepEqual(sampleMasonryCols, [['g0', 'g2', 'g4'], ['g1', 'g3']]);
+  assert.deepEqual(vpnMod.distributeMasonryColumns(['g0', 'g1', 'g2'], 1), [['g0', 'g1', 'g2']]);
+  assert.deepEqual(vpnMod.distributeMasonryColumns(['only-one'], 2), [['only-one']]);
+
+  const chainGroupMap = new Map([
+    [vpnMod.GROUP_NODE_SELECT, { name: vpnMod.GROUP_NODE_SELECT, selected: vpnMod.GROUP_AUTO_SELECT }],
+    [vpnMod.GROUP_AUTO_SELECT, { name: vpnMod.GROUP_AUTO_SELECT, selected: '📍 tokyo-01' }],
+    ['LoopA', { name: 'LoopA', selected: 'LoopB' }],
+    ['LoopB', { name: 'LoopB', selected: 'LoopA' }],
+  ]);
+  assert.deepEqual(
+    vpnMod.resolveGroupSelectionChain(chainGroupMap.get(vpnMod.GROUP_NODE_SELECT), chainGroupMap),
+    [vpnMod.GROUP_AUTO_SELECT, '📍 tokyo-01'],
+    'Nested selection chain must resolve through policy groups',
+  );
+  assert.deepEqual(
+    vpnMod.resolveGroupSelectionChain(chainGroupMap.get('LoopA'), chainGroupMap),
+    ['LoopB', 'LoopA'],
+    'Selection chain must terminate safely on cycles',
+  );
+
+  const defExpanded = vpnMod.computeDefaultExpandedGroups([
+    { name: vpnMod.GROUP_NODE_SELECT, kind: 'select' },
+    { name: vpnMod.GROUP_AUTO_SELECT, kind: 'url_test' },
+    { name: vpnMod.GROUP_FAILOVER, kind: 'fallback' },
+    { name: vpnMod.GROUP_LOAD_BALANCE, kind: 'load_balance' },
+    { name: '🇭🇰 香港', category: 'region', kind: 'url_test' },
+    { name: '🇯🇵 日本', category: 'region', kind: 'url_test' },
+    { name: '🇸🇬 新加坡', category: 'region', kind: 'url_test' },
+    { name: '🇺🇸 美国', category: 'region', kind: 'url_test' },
+    { name: '🇬🇧 英国', category: 'region', kind: 'url_test' },
+    { name: 'Anthropic · Claude', category: 'ai', kind: 'select' },
+    { name: vpnMod.GROUP_FINAL, category: 'base', kind: 'select' },
+  ]);
+  assert.equal(Object.keys(defExpanded).length, vpnMod.DEFAULT_EXPANDED_GROUP_LIMIT, 'Default expansion caps at 8 Meta + Country groups');
+  assert.equal(defExpanded[vpnMod.GROUP_NODE_SELECT], true);
+  assert.equal(defExpanded['🇺🇸 美国'], true);
+  assert.equal(defExpanded['🇬🇧 英国'], undefined, '9th group beyond cap starts collapsed');
+  assert.equal(defExpanded['Anthropic · Claude'], undefined, 'Business group starts collapsed by default');
+  assert.equal(defExpanded[vpnMod.GROUP_FINAL], undefined, 'Catch-all group starts collapsed by default');
+
   // formatActivePath hideEntryInfra masks internal entry names cleanly for ordinary users.
   const userPathStr = vpnMod.formatActivePath(
     { entry_name: 'po0-gz', chain_name: 'gz-chain', transport: 'vless_reality', rtt_ms: 42 },
@@ -1215,6 +1285,7 @@ function createHarness(opts = {}) {
   const localModeBtns = meta.localModes.map((m) => Object.assign(makeEl('button'), { dataset: { vpnLocalMode: m } }));
   const proxyPresetBtns = ['xboard', 'none'].map((p) => Object.assign(makeEl('button'), { dataset: { vpnPreset: p } }));
   const sortBtns = meta.sortModes.map((s) => Object.assign(makeEl('button'), { dataset: { vpnSort: s } }));
+  const groupLayoutBtns = meta.groupLayouts.map((l) => Object.assign(makeEl('button'), { dataset: { vpnGroupLayout: l } }));
   const proxyColsBtns = meta.proxyCols.map((c) => Object.assign(makeEl('button'), { dataset: { vpnCols: c } }));
   const rulesSubtabs = meta.rulesSubs.map((sub, i) => {
     const b = makeEl('button');
@@ -1270,6 +1341,7 @@ function createHarness(opts = {}) {
       if (sel === '#vpn-local-mode .vpn-seg-btn') return localModeBtns;
       if (sel === '#vpn-preset .vpn-seg-btn') return proxyPresetBtns;
       if (sel === '#vpn-group-sort .vpn-seg-btn') return sortBtns;
+      if (sel === '#vpn-group-layout .vpn-seg-btn') return groupLayoutBtns;
       if (sel === '#vpn-proxy-cols .vpn-seg-btn') return proxyColsBtns;
       if (sel === '#vpn-rules-subtabs .vpn-seg-btn') return rulesSubtabs;
       if (sel === '#vpn-admin-nodes-role-filter .vpn-seg-btn') return adminRoleFilterBtns;
@@ -1351,6 +1423,7 @@ function createHarness(opts = {}) {
     localModeBtns,
     proxyPresetBtns,
     sortBtns,
+    groupLayoutBtns,
     proxyColsBtns,
     rulesSubtabs,
     adminRoleFilterBtns,
@@ -4320,61 +4393,129 @@ async function checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin(
   }
   assert.equal(h.api.getState().activeProbeBatches, 0, 'Home Test batch must settle cleanly');
 
-  // 2b. Proxies page: Yacd-meta group order, lowercase kind badge, collapsed status dot strip, and TRUE streaming Test All!
+  // 2b. Proxies page: True 2-column independent masonry layout, two-row header with nested selection chain,
+  //     always-visible status dot strip (with selected hollow ring), default expanded Meta+Country groups,
+  //     1-Col/2-Col toggle persistence, and TRUE streaming Test All!
   pendingProbes.clear();
   h.api.switchTab('proxies');
-  const groupCards = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-card'));
+  const groupsGrid = h.byId.get('vpn-groups-grid');
+  assert.ok(groupsGrid.classList.contains('clash-groups-masonry'), 'Proxies must default to 2-column independent masonry layout');
+  const masonryCols = findElements(groupsGrid, (el) => el.classList.contains('clash-groups-col'));
+  assert.equal(masonryCols.length, 2, '2-column masonry must render exactly 2 independent column containers');
+  const leftCards = findElements(masonryCols[0], (el) => el.classList.contains('clash-group-card'));
+  const rightCards = findElements(masonryCols[1], (el) => el.classList.contains('clash-group-card'));
   assert.deepEqual(
-    groupCards.map((c) => c.dataset.vpnGroupName),
-    [
-      vpnMod.GROUP_NODE_SELECT,
-      vpnMod.GROUP_AUTO_SELECT,
-      vpnMod.GROUP_FAILOVER,
-      vpnMod.GROUP_LOAD_BALANCE,
-      '🇭🇰 香港',
-      '🇯🇵 日本',
-      '🇸🇬 新加坡',
-      '🇺🇸 美国',
-      'Anthropic · Claude',
-      vpnMod.GROUP_FINAL,
-    ],
-    'Proxies groups must render in exact router order (Meta -> Country -> Business -> Catch-all)',
+    leftCards.map((c) => c.dataset.vpnGroupName),
+    [vpnMod.GROUP_NODE_SELECT, vpnMod.GROUP_FAILOVER, '🇭🇰 香港', '🇸🇬 新加坡', 'Anthropic · Claude'],
+    'Left masonry column must receive even-indexed router-ordered groups (0, 2, 4, 6, 8)',
   );
-  // Lowercase Yacd-meta kind badges & right-aligned chevron
-  const kindBadges = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-kind-badge')).map((b) => b.textContent);
-  assert.ok(kindBadges.includes('select') && kindBadges.includes('url-test'), 'Group headers must show lowercase Yacd-meta kind badges');
-  assert.equal(findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-chevron')).length, 10);
+  assert.deepEqual(
+    rightCards.map((c) => c.dataset.vpnGroupName),
+    [vpnMod.GROUP_AUTO_SELECT, vpnMod.GROUP_LOAD_BALANCE, '🇯🇵 日本', '🇺🇸 美国', vpnMod.GROUP_FINAL],
+    'Right masonry column must receive odd-indexed router-ordered groups (1, 3, 5, 7, 9)',
+  );
+  const expectedRouterOrder = [
+    vpnMod.GROUP_NODE_SELECT,
+    vpnMod.GROUP_AUTO_SELECT,
+    vpnMod.GROUP_FAILOVER,
+    vpnMod.GROUP_LOAD_BALANCE,
+    '🇭🇰 香港',
+    '🇯🇵 日本',
+    '🇸🇬 新加坡',
+    '🇺🇸 美国',
+    'Anthropic · Claude',
+    vpnMod.GROUP_FINAL,
+  ];
+  const groupCards = findElements(groupsGrid, (el) => el.classList.contains('clash-group-card'));
+  const interleavedOrder = [];
+  for (let i = 0; i < Math.max(leftCards.length, rightCards.length); i += 1) {
+    if (leftCards[i]) interleavedOrder.push(leftCards[i].dataset.vpnGroupName);
+    if (rightCards[i]) interleavedOrder.push(rightCards[i].dataset.vpnGroupName);
+  }
+  assert.deepEqual(interleavedOrder, expectedRouterOrder, 'Interleaved masonry columns must match exact router order');
+
+  // Default expanded groups: top 8 Meta + Country groups open; Business & Catch-all collapsed!
+  for (const name of expectedRouterOrder.slice(0, 8)) {
+    const c = groupCards.find((x) => x.dataset.vpnGroupName === name);
+    assert.ok(c.classList.contains('is-open'), `Top Meta/Country group ${name} must expand by default`);
+  }
+  const anthropicCard = groupCards.find((c) => c.dataset.vpnGroupName === 'Anthropic · Claude');
+  const finalCard = groupCards.find((c) => c.dataset.vpnGroupName === vpnMod.GROUP_FINAL);
+  assert.equal(anthropicCard.classList.contains('is-open'), false, 'Business group must start collapsed');
+  assert.equal(finalCard.classList.contains('is-open'), false, 'Catch-all group must start collapsed');
+
+  // Row 2 nested selection chain: 🐟 漏网之鱼 -> 🚀 节点选择 -> 📍 fast-jp!
+  const finalChain = findElements(finalCard, (el) => el.classList.contains('clash-group-chain'))[0];
+  assert.ok(finalChain, 'Collapsed card must still render Row 2 selection chain');
+  assert.equal(finalChain.textContent, vpnMod.GROUP_NODE_SELECT + ' › 📍 fast-jp', 'Nested selection chain must show › hops');
+
+  // Row 2 status dot strip is ALWAYS visible in BOTH expanded AND collapsed cards, with active ring `.is-selected`!
+  const mainCard = leftCards[0];
+  const mainDots = findElements(mainCard, (el) => el.classList.contains('clash-status-dot'));
+  assert.ok(mainDots.length >= 5, 'Expanded card must ALSO render Row 2 status dot strip');
+  const mainSelectedDot = mainDots.find((d) => d.classList.contains('is-selected'));
+  assert.ok(mainSelectedDot && mainSelectedDot.dataset.vpnDotNode === '📍 fast-jp', 'Active node dot must carry .is-selected ring class');
+
+  // Title-case Clash type badges & right-aligned SVG chevrons
+  const kindBadges = findElements(groupsGrid, (el) => el.classList.contains('clash-group-kind-badge')).map((b) => b.textContent);
+  assert.ok(kindBadges.includes('Selector') && kindBadges.includes('URLTest') && kindBadges.includes('Fallback') && kindBadges.includes('LoadBalance'), 'Group headers must show Clash title-case type badges');
+  assert.equal(findElements(groupsGrid, (el) => el.classList.contains('clash-group-chevron')).length, 10);
+
+  // 1-Col / 2-Col layout toggle persists to localStorage and toggles masonry cleanly!
+  h.groupLayoutBtns.find((b) => b.dataset.vpnGroupLayout === '1').click();
+  assert.ok(groupsGrid.classList.contains('clash-group-stack'), '1 Col mode must switch grid to single-column .clash-group-stack');
+  assert.equal(findElements(groupsGrid, (el) => el.classList.contains('clash-groups-col')).length, 0);
+  assert.deepEqual(
+    findElements(groupsGrid, (el) => el.classList.contains('clash-group-card')).map((c) => c.dataset.vpnGroupName),
+    expectedRouterOrder,
+    '1 Col mode must render all groups directly in exact router order',
+  );
+  assert.equal(JSON.parse(h.localStorage.getItem('mh_vpn_proxy_prefs')).groupLayout, '1', '1 Col preference must persist to localStorage');
+
+  h.groupLayoutBtns.find((b) => b.dataset.vpnGroupLayout === '2').click();
+  assert.ok(groupsGrid.classList.contains('clash-groups-masonry'), '2 Cols toggle must restore 2-column masonry');
+  assert.equal(JSON.parse(h.localStorage.getItem('mh_vpn_proxy_prefs')).groupLayout, '2', '2 Cols preference must persist to localStorage');
+
+  // Refresh card references after toggling layout back to 2 Cols
+  const masonryCardsAfter = findElements(groupsGrid, (el) => el.classList.contains('clash-group-card'));
+  const mainCardLive = masonryCardsAfter.find((c) => c.dataset.vpnGroupName === vpnMod.GROUP_NODE_SELECT);
+  const anthropicCardLive = masonryCardsAfter.find((c) => c.dataset.vpnGroupName === 'Anthropic · Claude');
+  const finalCardLive = masonryCardsAfter.find((c) => c.dataset.vpnGroupName === vpnMod.GROUP_FINAL);
 
   // Expanded first group follows XBoard $choiceRank (📍 exits -> 🇯🇵 日本 -> DIRECT last)
-  const firstGroupNodes = findElements(groupCards[0], (el) => el.classList.contains('clash-node-card')).map((el) => el.dataset.vpnNode);
+  const firstGroupNodes = findElements(mainCardLive, (el) => el.classList.contains('clash-node-card')).map((el) => el.dataset.vpnNode);
   assert.equal(firstGroupNodes[firstGroupNodes.length - 1], 'DIRECT', 'DIRECT must sort last in expanded node grid');
   assert.ok(firstGroupNodes.indexOf('📍 fast-jp') < firstGroupNodes.indexOf('🇯🇵 日本'), 'City/Exit nodes must sort before country groups');
 
-  // Collapsed Anthropic group renders Yacd-meta .clash-group-dots status dot strip!
-  const anthropicCard = groupCards.find((c) => c.dataset.vpnGroupName === 'Anthropic · Claude');
-  const anthropicDots = findElements(anthropicCard, (el) => el.classList.contains('clash-status-dot'));
+  // Collapsed Anthropic group renders Row 2 .clash-group-dots status dot strip!
+  const anthropicDots = findElements(anthropicCardLive, (el) => el.classList.contains('clash-status-dot'));
   assert.ok(anthropicDots.length >= 4, 'Collapsed policy group must render status dot strip for non-preset nodes');
 
-  // Click ⚡ Test All -> marks BOTH expanded pills AND collapsed status dots testing in-place (ZERO grid teardown!)
-  const gridReplaceBefore = h.byId.get('vpn-groups-grid').replaceCount;
+  // Click ⚡ Test All -> marks expanded pills, expanded Row 2 dots, AND collapsed Row 2 dots testing in-place (ZERO grid teardown!)
+  const gridReplaceBefore = groupsGrid.replaceCount;
   h.byId.get('vpn-btn-probe').click();
   for (let i = 0; i < 6; i++) {
     h.clock.advance(80);
     await flushMicrotasks();
   }
-  assert.equal(h.byId.get('vpn-groups-grid').replaceCount, gridReplaceBefore, 'Test All must stream in-place with ZERO grid rebuild');
-  const findDot = (name) => findElements(anthropicCard, (el) => el.classList.contains('clash-status-dot') && el.dataset.vpnDotNode === name)[0];
-  const findPill = (name) => findElements(groupCards[0], (el) => el.classList.contains('clash-rtt-pill') && el.dataset.vpnNodePing === name)[0];
+  assert.equal(groupsGrid.replaceCount, gridReplaceBefore, 'Test All must stream in-place with ZERO grid rebuild');
+  const findDot = (name) => findElements(anthropicCardLive, (el) => el.classList.contains('clash-status-dot') && el.dataset.vpnDotNode === name)[0];
+  const findExpandedDot = (name) => findElements(mainCardLive, (el) => el.classList.contains('clash-status-dot') && el.dataset.vpnDotNode === name)[0];
+  const findPill = (name) => findElements(mainCardLive, (el) => el.classList.contains('clash-rtt-pill') && el.dataset.vpnNodePing === name)[0];
   assert.ok(findDot('📍 fast-jp').classList.contains('clash-dot-testing'), 'Collapsed dot must pulse while testing');
+  assert.ok(findExpandedDot('📍 fast-jp').classList.contains('clash-dot-testing'), 'Expanded Row 2 dot must ALSO pulse while testing');
   assert.ok(findPill('📍 fast-jp').classList.contains('is-testing'), 'Expanded pill must spin while testing');
 
-  // Resolve ONLY fast-jp -> BOTH expanded pill AND collapsed status dot turn green IMMEDIATELY while mid-hk stays spinning!
+  // Resolve ONLY fast-jp -> expanded pill, expanded Row 2 dot, collapsed Row 2 dot, AND nested header RTT turn green IMMEDIATELY!
   pendingProbes.get('📍 fast-jp')[0].resolve([{ target: '📍 fast-jp', ok: true, rtt_ms: 44 }]);
   await flushMicrotasks();
   assert.equal(findPill('📍 fast-jp').textContent, '44 ms');
   assert.ok(findPill('📍 fast-jp').classList.contains('clash-rtt-good'));
+  assert.ok(findExpandedDot('📍 fast-jp').classList.contains('clash-dot-good'), 'Expanded Row 2 status dot must update live to green (<250ms)');
   assert.ok(findDot('📍 fast-jp').classList.contains('clash-dot-good'), 'Collapsed status dot must update live to green (<250ms)');
   assert.ok(findDot('📍 mid-hk').classList.contains('clash-dot-testing'), 'Unresolved node dot must remain testing');
+  const finalHeaderRtt = findElements(finalCardLive, (el) => el.classList.contains('clash-rtt'))[0];
+  assert.ok(finalHeaderRtt && finalHeaderRtt.textContent === '44 ms', 'Nested parent group header must inherit leaf node live latency in-place');
 
   // Resolve mid-hk (310ms -> blue), slow-us (480ms -> amber), dead-sg (timeout x2 -> red), 🇯🇵 日本 (48ms -> green)
   pendingProbes.get('📍 mid-hk')[0].resolve([{ target: '📍 mid-hk', ok: true, rtt_ms: 310 }]);
@@ -4387,7 +4528,7 @@ async function checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin(
   assert.ok(findDot('📍 mid-hk').classList.contains('clash-dot-mid'), '250-399ms dot must turn blue');
   assert.ok(findDot('📍 slow-us').classList.contains('clash-dot-warn'), '>=400ms dot must turn amber');
   assert.ok(findDot('📍 dead-sg').classList.contains('clash-dot-bad'), 'Timeout dot must turn red');
-  assert.equal(h.byId.get('vpn-groups-grid').replaceCount, gridReplaceBefore, 'Entire Test All stream must complete with ZERO grid rebuilds');
+  assert.equal(groupsGrid.replaceCount, gridReplaceBefore, 'Entire Test All stream must complete with ZERO grid rebuilds');
 
   // Drain any remaining group probes from Test All so activeProbeBatches returns to 0
   for (let round = 0; round < 4; round++) {
@@ -4400,6 +4541,14 @@ async function checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin(
     await flushMicrotasks();
   }
   assert.equal(h.api.getState().activeProbeBatches, 0, 'Proxies Test All batch must settle cleanly');
+
+  // Collapsing all groups persists across subsequent refreshes (user preference never overwritten by defaults!)
+  h.byId.get('vpn-btn-expand-all').click(); // all 10 open
+  assert.equal(findElements(groupsGrid, (el) => el.classList.contains('clash-group-card') && el.classList.contains('is-open')).length, 10);
+  h.byId.get('vpn-btn-expand-all').click(); // collapse all 10
+  assert.equal(findElements(groupsGrid, (el) => el.classList.contains('clash-group-card') && el.classList.contains('is-open')).length, 0);
+  h.api.renderActiveTab(false);
+  assert.equal(findElements(groupsGrid, (el) => el.classList.contains('clash-group-card') && el.classList.contains('is-open')).length, 0, 'Explicitly collapsed groups must stay collapsed on re-render');
 
   // 2c. Rules Page: Yacd-meta Rules table + copyable payload + Add Rule drawer + Rule Providers sub-tab!
   h.api.switchTab('rules');

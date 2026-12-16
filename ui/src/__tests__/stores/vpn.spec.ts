@@ -2362,12 +2362,21 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
       adminSubTab: 'nodes' | 'transit' | 'grants' | 'templates'
     }
 
-    // 1. Proxies shows subtle "Quota full" indicator ONLY for hard_exhausted exit
+    // 1. Proxies shows subtle "Quota full" indicator ONLY for hard_exhausted exit (never healthy sg-01)
     vm.activeTab = 'proxies'
     await flushPromises()
-    const quotaChips = w.findAll('[data-testid="vpn-exit-quota-full"]')
-    expect(quotaChips).toHaveLength(1)
-    expect(quotaChips[0].text()).toBe('Quota full')
+    const mainProxyGroup = w
+      .findAll('[data-testid]')
+      .find((el) => el.attributes('data-testid') === `vpn-proxy-group-${GROUP_NODE_SELECT}`)
+    expect(mainProxyGroup).toBeDefined()
+    const mainQuotaChips = mainProxyGroup!.findAll('[data-testid="vpn-exit-quota-full"]')
+    expect(mainQuotaChips).toHaveLength(1)
+    expect(mainQuotaChips[0].text()).toBe('Quota full')
+    const allQuotaCards = w
+      .findAll('[data-testid="vpn-proxy-node-card"]')
+      .filter((c) => c.find('[data-testid="vpn-exit-quota-full"]').exists())
+    expect(allQuotaCards.length).toBeGreaterThan(0)
+    expect(allQuotaCards.every((c) => c.attributes('data-node-name') === '📍 jp-tokyo-01')).toBe(true)
     expect(w.find('[data-testid="vpn-admin-node-capacity-toggle-exit-jp"]').exists()).toBe(false)
 
     // 2. Admin -> Nodes & Protocols uses compact Master-Detail Card Grid (ZERO inline inputs!) + Slide-Over Detail Drawer
@@ -3641,11 +3650,179 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
       }),
     )
 
-    // Expanding hides the dot strip and renders the dense grid
+    // Expanding keeps Row 2 dot strip ALWAYS visible alongside the dense node grid
     await claudeGroup.find('.clash-group-header').trigger('click')
     await flushPromises()
-    expect(claudeGroup.find('[data-testid="vpn-group-dot-strip"]').exists()).toBe(false)
+    expect(claudeGroup.find('[data-testid="vpn-group-dot-strip"]').exists()).toBe(true)
     expect(claudeGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
+  })
+
+  it('renders 2-column independent masonry Proxies layout with 2-row headers, nested selection chains, always-visible dot strips, compact protocol labels, and 2-col/1-col toggle', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            {
+              node_id: 'ex-jp',
+              name: 'Tokyo(Home)',
+              overlay_ip: '100.64.0.10',
+              role: 'exit',
+              region: 'JP',
+              region_label: '🇯🇵 日本',
+              online: true,
+              endpoints: [{ protocol: 'vless_reality', port: 443 }],
+            },
+            {
+              node_id: 'ex-us',
+              name: 'Houston(po0-gz)',
+              overlay_ip: '100.64.0.11',
+              role: 'exit',
+              region: 'US',
+              region_label: '🇺🇸 美国',
+              online: true,
+              endpoints: [{ protocol: 'ss2022', port: 8388 }],
+            },
+            {
+              node_id: 'ex-sg',
+              name: 'Singapore(po0-gz)',
+              overlay_ip: '100.64.0.12',
+              role: 'exit',
+              region: 'SG',
+              region_label: '🇸🇬 新加坡',
+              online: true,
+              endpoints: [{ protocol: 'hysteria2', port: 8443 }],
+            },
+          ],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['ex-jp'], online_count: 1 },
+            { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['ex-us'], online_count: 1 },
+            { region: 'SG', label: '🇸🇬 新加坡', exit_node_ids: ['ex-sg'], online_count: 1 },
+          ],
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'xboard',
+            group_selections: {
+              [GROUP_NODE_SELECT]: GROUP_AUTO_SELECT,
+              'Anthropic · Claude': '🇯🇵 日本',
+            },
+            custom_rules: [],
+            adblock_enabled: false,
+            cn_bypass: true,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 2,
+          },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+    mockApi.put.mockImplementation(async (_url, body) => ({
+      ...(body as Record<string, unknown>),
+      revision: 3,
+    }))
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const store = useVpnStore()
+    store.gatewayProbesById['gw-home'] = {
+      request_id: 'masonry-1',
+      results: [
+        { target_id: 'ex-jp', ok: true, rtt_ms: 74 },
+        { target_id: 'ex-us', ok: true, rtt_ms: 190 },
+        { target_id: 'ex-sg', ok: true, rtt_ms: 86 },
+      ],
+    }
+
+    const vm = w.vm as unknown as { activeTab: string }
+    vm.activeTab = 'proxies'
+    await flushPromises()
+
+    // 1. Default 2-column independent masonry container with even/odd group distribution across 2 columns
+    const masonry = w.find('[data-testid="vpn-proxy-group-masonry"]')
+    expect(masonry.exists()).toBe(true)
+    expect(masonry.attributes('data-group-columns')).toBe('2')
+    const cols = masonry.findAll('[data-testid="vpn-proxy-group-col"]')
+    expect(cols).toHaveLength(2)
+
+    const col0Groups = cols[0]
+      .findAll('[data-testid^="vpn-proxy-group-"]')
+      .map((el) => el.attributes('data-testid')!.replace(/^vpn-proxy-group-/, ''))
+      .filter((id) => id !== 'masonry' && id !== 'col' && id !== 'grid')
+    const col1Groups = cols[1]
+      .findAll('[data-testid^="vpn-proxy-group-"]')
+      .map((el) => el.attributes('data-testid')!.replace(/^vpn-proxy-group-/, ''))
+      .filter((id) => id !== 'masonry' && id !== 'col' && id !== 'grid')
+    // idx 0 (🚀 节点选择), idx 2 (🔄 故障转移), idx 4 (🇯🇵 日本) -> left col;
+    // idx 1 (♻️ 自动选择), idx 3 (⚖️ 负载均衡), idx 5 (🇸🇬 新加坡) -> right col
+    expect(col0Groups[0]).toBe(GROUP_NODE_SELECT)
+    expect(col0Groups[1]).toBe(GROUP_FAILOVER)
+    expect(col1Groups[0]).toBe(GROUP_AUTO_SELECT)
+    expect(col1Groups[1]).toBe(GROUP_LOAD_BALANCE)
+
+    // 2. Top Meta + Country groups are expanded by default while business groups stay collapsed
+    const findByTestId = (id: string) => {
+      const hit = w.findAll('[data-testid]').find((el) => el.attributes('data-testid') === id)
+      expect(hit, `expected element with data-testid="${id}"`).toBeDefined()
+      return hit!
+    }
+    const mainGroup = findByTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`)
+    const autoGroup = findByTestId(`vpn-proxy-group-${GROUP_AUTO_SELECT}`)
+    const jpGroup = findByTestId('vpn-proxy-group-🇯🇵 日本')
+    const claudeGroup = findByTestId('vpn-proxy-group-Anthropic · Claude')
+    expect(mainGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
+    expect(autoGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
+    expect(jpGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
+    expect(claudeGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(false)
+
+    // 3. Exact 2-Row Header: Row 1 shows Clash kind badge (`Selector` / `URLTest`), live selected leaf latency (`74 ms`), and up/down chevron;
+    // Row 2 ALWAYS shows active selection chain (`♻️ 自动选择 › Tokyo(Home)`) + always-visible dot strip in BOTH expanded and collapsed cards!
+    expect(mainGroup.find('[data-testid="vpn-group-kind-badge"]').text()).toBe('Selector')
+    expect(autoGroup.find('[data-testid="vpn-group-kind-badge"]').text()).toBe('URLTest')
+    expect(mainGroup.find('[data-testid="vpn-group-header-latency"]').text()).toContain('74 ms')
+    expect(mainGroup.find('[data-testid="vpn-group-header-latency"]').classes()).toContain('clash-rtt--good')
+    expect(mainGroup.find('[data-testid="vpn-group-chevron"]').classes()).toContain('mdi-chevron-up')
+    expect(claudeGroup.find('[data-testid="vpn-group-chevron"]').classes()).toContain('mdi-chevron-down')
+
+    expect(mainGroup.find('[data-testid="vpn-group-active-chain"]').text()).toBe(`${GROUP_AUTO_SELECT} › Tokyo(Home)`)
+    expect(mainGroup.find('[data-testid="vpn-group-dot-strip"]').exists()).toBe(true)
+    expect(claudeGroup.find('[data-testid="vpn-group-active-chain"]').text()).toBe('🇯🇵 日本 › Tokyo(Home)')
+    expect(claudeGroup.find('[data-testid="vpn-group-dot-strip"]').exists()).toBe(true)
+    expect(
+      mainGroup
+        .findAll('[data-testid="vpn-group-dot"]')
+        .find((d) => d.attributes('data-node-name') === GROUP_AUTO_SELECT)
+        ?.classes(),
+    ).toContain('yacd-dot--selected')
+
+    // 4. Compact node cards display crisp Clash protocol/type labels (`VLESS`, `SS`, `HY2`, `URLTest`, `Fallback`, `LoadBalance`, `Direct`)
+    const cardLabelInMain = (nodeName: string) => {
+      const card = mainGroup
+        .findAll('[data-testid="vpn-proxy-node-card"]')
+        .find((el) => el.attributes('data-node-name') === nodeName)
+      expect(card, `expected card ${nodeName}`).toBeDefined()
+      return card!.find('[data-testid="vpn-node-kind-label"]').text()
+    }
+    expect(cardLabelInMain('📍 Tokyo(Home)')).toBe('VLESS')
+    expect(cardLabelInMain('📍 Houston(po0-gz)')).toBe('SS')
+    expect(cardLabelInMain('📍 Singapore(po0-gz)')).toBe('HY2')
+    expect(cardLabelInMain('🇯🇵 日本')).toBe('URLTest')
+    expect(cardLabelInMain(GROUP_AUTO_SELECT)).toBe('URLTest')
+    expect(cardLabelInMain(GROUP_FAILOVER)).toBe('Fallback')
+    expect(cardLabelInMain(GROUP_LOAD_BALANCE)).toBe('LoadBalance')
+    expect(cardLabelInMain('DIRECT')).toBe('Direct')
+
+    // 5. 2-col / 1-col toggle switches cleanly to 1-column stack and back to 2-column masonry
+    await w.find('[data-testid="vpn-proxies-group-layout-1"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-proxy-group-masonry"]').attributes('data-group-columns')).toBe('1')
+    expect(w.findAll('[data-testid="vpn-proxy-group-col"]')).toHaveLength(1)
+
+    await w.find('[data-testid="vpn-proxies-group-layout-2"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-proxy-group-masonry"]').attributes('data-group-columns')).toBe('2')
+    expect(w.findAll('[data-testid="vpn-proxy-group-col"]')).toHaveLength(2)
   })
 
   it('renders ShellCrash Yacd-meta Rules + Rule Providers two-tab layout with search, add/delete, per-provider update, and empty fallback', async () => {
