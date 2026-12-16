@@ -207,6 +207,13 @@ impl TenantLifecycle for NetworkTenantHooks {
             }),
         )
         .await;
+        // Revoke any tenant-scoped VPN grant so a removed org member does not
+        // linger in `vpn_user_grants` as a cross-tenant VPN grantee.
+        if self.state.vpn.delete_grant(tenant_id, user_id).await.unwrap_or(false) {
+            let _ = self.state.vpn.bump_tenant_vpn_revision(tenant_id).await;
+            crate::vpn::notify_vpn_sync(&self.state, tenant_id, "all", Some(&[user_id]), None)
+                .await;
+        }
         Ok(())
     }
 

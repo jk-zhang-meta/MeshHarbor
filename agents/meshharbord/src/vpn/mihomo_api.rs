@@ -1,0 +1,1588 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! Managed custom Mihomo child-process supervisor and loopback REST controller client.
+//!
+//! Security & Reliability Invariants:
+//! - Pre-validates every candidate `config.yaml` with `<mihomo> -t -d <home> -f <cfg>`
+//!   BEFORE spawning or reloading.
+//! - Spawns with `kill_on_drop(true)`, piped stdout/stderr drained asynchronously
+//!   (zero pipe buffer deadlock), on Linux enforces `PR_SET_PDEATHSIG(SIGTERM)`
+//!   with parent-PID race detection in `pre_exec`, and on Windows mandatorily binds
+//!   the child to a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so
+//!   daemon crashes/SIGKILL never orphan `mihomo`.
+//! - Uses a dedicated loopback `reqwest::Client` built with `.no_proxy()` so controller
+//!   API calls NEVER route through OS system proxy settings!
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use futures::stream::{self, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tunnel_core::localapi::LocalVpnLiveConnection;
+
+const DEFAULT_DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
+const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_REPORTED_CONNECTIONS: usize = 100;
+const GROUP_PROBE_CONCURRENCY: usize = 6;
+const GROUP_PROBE_DEFAULT_DEADLINE: Duration = Duration::from_secs(10);
+const GROUP_PROBE_MEMBER_MAX_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Linux OS-level child lifetime enforcement (`PR_SET_PDEATHSIG = SIGTERM`) with
+/// fork-before-prctl parent-PID race closure so abrupt daemon crash/SIGKILL never
+/// leaves orphaned `mihomo` processes behind.
+#[cfg(target_os = "linux")]
+fn configure_linux_pdeathsig(cmd: &mut Command) {
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: Only async-signal-safe syscalls (`prctl`, `getppid`, `_exit`) and
+    // thread-local errno inspection (`last_os_error`) run between `fork` and `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGTERM as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// RFC 3986 percent-encoder for single URL path segments (handles UTF-8 emojis & spaces).
+pub fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Percent-encode a query parameter value cleanly.
+fn percent_encode_query_value(input: &str) -> String {
+    percent_encode_path_segment(input)
+}
+
+/// Pre-validate a candidate `config.yaml` via `<mihomo_bin> -t -d <home_dir> -f <config_path>`.
+pub async fn validate_mihomo_config(
+    binary_path: &Path,
+    home_dir: &Path,
+    config_path: &Path,
+) -> Result<()> {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("-t")
+        .arg("-d")
+        .arg(home_dir)
+        .arg("-f")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    configure_linux_pdeathsig(&mut cmd);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to execute {} -t", binary_path.display()))?;
+
+    #[cfg(target_os = "windows")]
+    let _win_job = attach_mandatory_win_job(&mut child, "mihomo -t").await?;
+
+    let output = tokio::time::timeout(VALIDATE_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("mihomo -t config validation timed out after {VALIDATE_TIMEOUT:?}"))?
+        .with_context(|| format!("failed waiting for {} -t", binary_path.display()))?;
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+        let snippet: String = combined.trim().chars().take(600).collect();
+        bail!(
+            "mihomo -t rejected config {} (exit {:?}): {snippet}",
+            config_path.display(),
+            output.status.code()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoVersionResp {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    meta: bool,
+    #[serde(default)]
+    edition: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MihomoDelayHistory {
+    #[serde(default)]
+    pub delay: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MihomoProxyEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub now: Option<String>,
+    #[serde(default)]
+    pub all: Option<Vec<String>>,
+    #[serde(default)]
+    pub history: Vec<MihomoDelayHistory>,
+}
+
+impl MihomoProxyEntry {
+    pub fn latest_rtt_ms(&self) -> Option<u32> {
+        self.history
+            .iter()
+            .rev()
+            .find_map(|h| (h.delay > 0).then_some(h.delay))
+    }
+
+    pub fn is_group(&self) -> bool {
+        self.all.as_ref().is_some_and(|v| !v.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MihomoProxiesSnapshot {
+    pub proxies: HashMap<String, MihomoProxyEntry>,
+}
+
+impl MihomoProxiesSnapshot {
+    /// Convert Mihomo's `/proxies` snapshot into the exact `{"groups": [...], "outbounds": [...]}`
+    /// JSON contract consumed by LocalAPI, CLI, and Desktop.
+    pub fn to_localapi_groups_json(&self, preferred_order: &[String]) -> Value {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut ordered_group_names: Vec<&str> = Vec::new();
+        for name in preferred_order {
+            if let Some(entry) = self.proxies.get(name.as_str())
+                && entry.is_group()
+                && seen.insert(name.as_str())
+            {
+                ordered_group_names.push(name.as_str());
+            }
+        }
+        let mut extras: Vec<&str> = self
+            .proxies
+            .iter()
+            .filter(|(k, v)| {
+                v.is_group()
+                    && !k.eq_ignore_ascii_case("GLOBAL")
+                    && !seen.contains(k.as_str())
+            })
+            .map(|(k, _)| k.as_str())
+            .collect();
+        extras.sort_unstable();
+        ordered_group_names.extend(extras);
+
+        let groups_json: Vec<Value> = ordered_group_names
+            .into_iter()
+            .filter_map(|name| {
+                let entry = self.proxies.get(name)?;
+                let kind_str = match entry.kind.to_ascii_lowercase().as_str() {
+                    "selector" | "select" => "select",
+                    "urltest" | "url-test" => "url-test",
+                    "fallback" => "fallback",
+                    "loadbalance" | "load-balance" => "load-balance",
+                    _ => "select",
+                };
+                let members: Vec<Value> = entry
+                    .all
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|m| {
+                        let rtt = self.proxies.get(m).and_then(MihomoProxyEntry::latest_rtt_ms);
+                        json!({
+                            "name": m,
+                            "rtt_ms": rtt,
+                            "error": Value::Null,
+                        })
+                    })
+                    .collect();
+                Some(json!({
+                    "name": name,
+                    "type": kind_str,
+                    "selected": entry.now,
+                    "members": members,
+                }))
+            })
+            .collect();
+
+        let mut outbounds: Vec<Value> = self
+            .proxies
+            .iter()
+            .filter(|(k, v)| {
+                !v.is_group()
+                    && !k.eq_ignore_ascii_case("DIRECT")
+                    && !k.eq_ignore_ascii_case("REJECT")
+                    && !k.eq_ignore_ascii_case("REJECT-DROP")
+                    && !k.eq_ignore_ascii_case("PASS")
+                    && !k.eq_ignore_ascii_case("COMPATIBLE")
+            })
+            .map(|(name, v)| {
+                json!({
+                    "name": name,
+                    "type": v.kind,
+                    "rtt_ms": v.latest_rtt_ms(),
+                })
+            })
+            .collect();
+        outbounds.sort_by(|a, b| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .cmp(&b.get("name").and_then(Value::as_str))
+        });
+
+        json!({
+            "groups": groups_json,
+            "outbounds": outbounds,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoProxiesWire {
+    #[serde(default)]
+    proxies: HashMap<String, MihomoProxyEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoConnMetadataWire {
+    #[serde(default)]
+    network: String,
+    #[serde(default)]
+    host: String,
+    #[serde(rename = "destinationIP", default)]
+    destination_ip: String,
+    #[serde(rename = "destinationPort", default)]
+    destination_port: Value,
+    #[serde(default)]
+    process: String,
+    #[serde(rename = "processPath", default)]
+    process_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoConnItemWire {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    metadata: Option<MihomoConnMetadataWire>,
+    #[serde(default)]
+    upload: u64,
+    #[serde(default)]
+    download: u64,
+    #[serde(default)]
+    start: String,
+    #[serde(default)]
+    chains: Vec<String>,
+    #[serde(default)]
+    rule: String,
+    #[serde(rename = "rulePayload", default)]
+    rule_payload: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoConnectionsWire {
+    #[serde(rename = "uploadTotal", default)]
+    upload_total: u64,
+    #[serde(rename = "downloadTotal", default)]
+    download_total: u64,
+    #[serde(default)]
+    connections: Option<Vec<MihomoConnItemWire>>,
+}
+
+/// Live traffic & bounded connection snapshot fetched from `GET /connections`.
+#[derive(Debug, Clone, Default)]
+pub struct MihomoConnectionsSnapshot {
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub active_tcp: u64,
+    pub active_udp: u64,
+    pub connections: Vec<LocalVpnLiveConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoRuleWire {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    payload: String,
+    #[serde(default)]
+    proxy: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoRulesWire {
+    #[serde(default)]
+    rules: Vec<MihomoRuleWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoDelayWire {
+    #[serde(default)]
+    delay: u32,
+}
+
+#[cfg(target_os = "windows")]
+struct WinJobGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WinJobGuard {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for WinJobGuard {}
+
+#[cfg(target_os = "windows")]
+impl WinJobGuard {
+    fn create_and_assign(child_raw_handle: std::os::windows::io::RawHandle) -> Result<Self> {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(anyhow::Error::new(std::io::Error::last_os_error())
+                    .context("CreateJobObjectW failed"));
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                let err = std::io::Error::last_os_error();
+                CloseHandle(job);
+                return Err(anyhow::Error::new(err)
+                    .context("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed"));
+            }
+            if AssignProcessToJobObject(job, child_raw_handle as HANDLE) == 0 {
+                let err = std::io::Error::last_os_error();
+                CloseHandle(job);
+                return Err(anyhow::Error::new(err).context("AssignProcessToJobObject failed"));
+            }
+            Ok(Self { handle: job })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn attach_mandatory_win_job(child: &mut Child, label: &str) -> Result<WinJobGuard> {
+    let assign_res = match child.raw_handle() {
+        Some(raw) => WinJobGuard::create_and_assign(raw),
+        None => Err(anyhow!("{label} child process handle missing")),
+    };
+    match assign_res {
+        Ok(job) => Ok(job),
+        Err(err) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(err.context(format!(
+                "mandatory Windows Job Object (KILL_ON_JOB_CLOSE) assignment failed for {label}; child terminated"
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+struct ChildState {
+    child: Option<Child>,
+    exited_reason: Option<String>,
+    stopped: bool,
+}
+
+/// Managed running Mihomo process + authenticated loopback controller client.
+pub struct MihomoRuntimeHandle {
+    binary_path: PathBuf,
+    home_dir: PathBuf,
+    ctrl_base_url: String,
+    ctrl_port: u16,
+    ctrl_secret: String,
+    version_display: Option<String>,
+    http: reqwest::Client,
+    child: std::sync::Mutex<ChildState>,
+    log_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    #[cfg(target_os = "windows")]
+    _win_job: Option<WinJobGuard>,
+}
+
+impl MihomoRuntimeHandle {
+    /// Pre-validate `config_path` with `-t`, spawn Mihomo, drain stdout/stderr cleanly,
+    /// and wait up to 5s for `GET http://127.0.0.1:<ctrl_port>/version` -> `200 OK`.
+    pub async fn start(
+        binary_path: PathBuf,
+        home_dir: PathBuf,
+        config_path: PathBuf,
+        ctrl_port: u16,
+        ctrl_secret: String,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(&home_dir)
+            .with_context(|| format!("create Mihomo home dir {}", home_dir.display()))?;
+
+        validate_mihomo_config(&binary_path, &home_dir, &config_path).await?;
+
+        let mut cmd = Command::new(&binary_path);
+        cmd.arg("-d")
+            .arg(&home_dir)
+            .arg("-f")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        configure_linux_pdeathsig(&mut cmd);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawn Mihomo binary {}", binary_path.display()))?;
+
+        #[cfg(target_os = "windows")]
+        let win_job = Some(attach_mandatory_win_job(&mut child, "mihomo").await?);
+
+        let mut tasks = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            tasks.push(tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "mihomo", "{line}");
+                }
+            }));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            tasks.push(tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::warn!(target: "mihomo", "{line}");
+                }
+            }));
+        }
+
+        // Loopback controller client MUST bypass system proxy via FR-135 `builder_with(false)`.
+        let http = meshharbor_node_core::http_client::builder_with(false)
+            .timeout(Duration::from_secs(6))
+            .build()
+            .context("build loopback Mihomo controller HTTP client")?;
+        let ctrl_base_url = format!("http://127.0.0.1:{ctrl_port}");
+
+        let handle = Self {
+            binary_path,
+            home_dir,
+            ctrl_base_url,
+            ctrl_port,
+            ctrl_secret,
+            version_display: None,
+            http,
+            child: std::sync::Mutex::new(ChildState {
+                child: Some(child),
+                exited_reason: None,
+                stopped: false,
+            }),
+            log_tasks: Mutex::new(tasks),
+            #[cfg(target_os = "windows")]
+            _win_job: win_job,
+        };
+
+        let version_display = match handle.wait_for_controller_ready().await {
+            Ok(v) => v,
+            Err(e) => {
+                handle.stop_and_wait().await;
+                return Err(e);
+            }
+        };
+
+        Ok(Self {
+            version_display,
+            ..handle
+        })
+    }
+
+    async fn wait_for_controller_ready(&self) -> Result<Option<String>> {
+        let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
+        let url = format!("{}/version", self.ctrl_base_url);
+        let mut last_err = String::from("controller not ready yet");
+
+        while Instant::now() < deadline {
+            if let Some(reason) = self.try_check_exited() {
+                bail!("Mihomo exited prematurely during startup: {reason}");
+            }
+            {
+                let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.child.is_none() {
+                    bail!("Mihomo child process handle missing during startup");
+                }
+            }
+
+            match self
+                .http
+                .get(&url)
+                .bearer_auth(&self.ctrl_secret)
+                .timeout(Duration::from_millis(800))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let parsed = resp.json::<MihomoVersionResp>().await.ok();
+                    let display = parsed.and_then(|v| {
+                        let ver = v.version.trim();
+                        if ver.is_empty() {
+                            return None;
+                        }
+                        if let Some(ed) = v.edition.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(format!("{ver} ({ed})"))
+                        } else if v.meta {
+                            Some(format!("{ver} (itachi-tls-fallback)"))
+                        } else {
+                            Some(ver.to_string())
+                        }
+                    });
+                    return Ok(display);
+                }
+                Ok(resp) => {
+                    last_err = format!("HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        bail!(
+            "Mihomo controller on {} did not become ready within {:?}: {last_err}",
+            self.ctrl_base_url,
+            STARTUP_WAIT_TIMEOUT
+        )
+    }
+
+    pub fn ctrl_port(&self) -> u16 {
+        self.ctrl_port
+    }
+
+    pub fn version_display(&self) -> Option<&str> {
+        self.version_display.as_deref()
+    }
+
+    /// Non-blocking check for unexpected Mihomo child exit via `Child::try_wait()`.
+    ///
+    /// Returns `Some(reason)` if the child process exited unexpectedly (or failed to poll),
+    /// and `None` while the child is still running or after an intentional `stop_and_wait()`.
+    /// Uses `&self` so it can be called directly on `Arc<MihomoRuntimeHandle>` as well as
+    /// `&mut MihomoRuntimeHandle`.
+    pub fn try_check_exited(&self) -> Option<String> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            return None;
+        }
+        if let Some(ref reason) = guard.exited_reason {
+            return Some(reason.clone());
+        }
+        let ch = guard.child.as_mut()?;
+        match ch.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => {
+                let reason = format!("Mihomo exited unexpectedly ({status})");
+                guard.exited_reason = Some(reason.clone());
+                guard.child = None;
+                Some(reason)
+            }
+            Err(err) => {
+                let reason = format!("failed to poll Mihomo child process: {err}");
+                guard.exited_reason = Some(reason.clone());
+                Some(reason)
+            }
+        }
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped || guard.exited_reason.is_some() {
+            return false;
+        }
+        match guard.child.as_mut() {
+            Some(ch) => match ch.try_wait() {
+                Ok(None) => true,
+                Ok(Some(status)) => {
+                    guard.exited_reason = Some(format!("Mihomo exited unexpectedly ({status})"));
+                    guard.child = None;
+                    false
+                }
+                Err(err) => {
+                    guard.exited_reason =
+                        Some(format!("failed to poll Mihomo child process: {err}"));
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// Pre-validate `config_path` with `-t` and hot-reload Mihomo via `PUT /configs?force=true`.
+    pub async fn reload_config(&self, config_path: &Path) -> Result<()> {
+        validate_mihomo_config(&self.binary_path, &self.home_dir, config_path).await?;
+        let url = format!("{}/configs?force=true", self.ctrl_base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .json(&json!({ "path": config_path.to_string_lossy() }))
+            .send()
+            .await
+            .context("Mihomo PUT /configs?force=true")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo reload_config returned HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// Switch Mihomo routing mode (`rule` | `global` | `direct`) via `PATCH /configs`.
+    pub async fn set_mode(&self, mode: &str) -> Result<()> {
+        let url = format!("{}/configs", self.ctrl_base_url);
+        let resp = self
+            .http
+            .patch(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .json(&json!({ "mode": mode }))
+            .send()
+            .await
+            .context("Mihomo PATCH /configs")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo set_mode({mode}) returned HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// Select `member` inside selector group `group` via `PUT /proxies/{urlencoded_group}`.
+    pub async fn select_proxy(&self, group: &str, member: &str) -> Result<()> {
+        let enc = percent_encode_path_segment(group);
+        let url = format!("{}/proxies/{enc}", self.ctrl_base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .json(&json!({ "name": member }))
+            .send()
+            .await
+            .with_context(|| format!("Mihomo PUT /proxies/{group}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo select_proxy({group} -> {member}) returned HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// Fetch live proxies, groups, current selections, and delay histories via `GET /proxies`.
+    pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
+        let url = format!("{}/proxies", self.ctrl_base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .send()
+            .await
+            .context("Mihomo GET /proxies")?;
+        if !resp.status().is_success() {
+            bail!("Mihomo GET /proxies returned HTTP {}", resp.status());
+        }
+        let wire: MihomoProxiesWire = resp.json().await.context("parse Mihomo /proxies JSON")?;
+        Ok(MihomoProxiesSnapshot {
+            proxies: wire.proxies,
+        })
+    }
+
+    async fn probe_single_proxy_bounded(
+        &self,
+        name: &str,
+        query_timeout_ms: u32,
+        http_timeout: Duration,
+    ) -> Result<Option<u32>> {
+        let enc = percent_encode_path_segment(name);
+        let enc_url = percent_encode_query_value(DEFAULT_DELAY_TEST_URL);
+        let query_timeout_ms = query_timeout_ms.max(1);
+        let url = format!(
+            "{}/proxies/{enc}/delay?url={enc_url}&timeout={query_timeout_ms}",
+            self.ctrl_base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(http_timeout)
+            .send()
+            .await
+            .with_context(|| format!("Mihomo delay probe for {name}"))?;
+        if resp.status().is_success() {
+            let wire: MihomoDelayWire = resp.json().await.context("parse Mihomo delay JSON")?;
+            return Ok((wire.delay > 0).then_some(wire.delay));
+        }
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::REQUEST_TIMEOUT
+                | reqwest::StatusCode::GATEWAY_TIMEOUT
+                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ) {
+            return Ok(None);
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("Mihomo delay probe({name}) returned HTTP {status}: {body}")
+    }
+
+    /// Probe delay of a single proxy or group via `GET /proxies/{name}/delay`.
+    pub async fn probe_group_or_proxy(&self, name: &str, timeout_ms: u32) -> Result<Option<u32>> {
+        let timeout_ms = timeout_ms.clamp(500, 15_000);
+        self.probe_single_proxy_bounded(
+            name,
+            timeout_ms,
+            Duration::from_millis(timeout_ms as u64 + 2_000),
+        )
+        .await
+    }
+
+    /// Probe all members of `group` via Mihomo's batch `GET /group/{group}/delay` endpoint,
+    /// falling back to bounded-concurrency per-member probing (`GROUP_PROBE_CONCURRENCY = 6`)
+    /// under ONE shared deadline (`GROUP_PROBE_DEFAULT_DEADLINE = 10s`, per-member timeout
+    /// `min(5s, remaining)`), returning completed partial results cleanly on deadline expiry.
+    pub async fn probe_group_members(
+        &self,
+        group: &str,
+        timeout_ms: u32,
+    ) -> Result<Vec<(String, Option<u32>, Option<String>)>> {
+        self.probe_group_members_with_budget(group, timeout_ms, GROUP_PROBE_DEFAULT_DEADLINE)
+            .await
+    }
+
+    async fn probe_group_members_with_budget(
+        &self,
+        group: &str,
+        timeout_ms: u32,
+        total_budget: Duration,
+    ) -> Result<Vec<(String, Option<u32>, Option<String>)>> {
+        let deadline = Instant::now() + total_budget;
+        let per_member_cap = Duration::from_millis(timeout_ms.clamp(500, 15_000) as u64)
+            .min(GROUP_PROBE_MEMBER_MAX_TIMEOUT);
+
+        let batch_remaining = deadline.saturating_duration_since(Instant::now());
+        if !batch_remaining.is_zero() {
+            let enc = percent_encode_path_segment(group);
+            let enc_url = percent_encode_query_value(DEFAULT_DELAY_TEST_URL);
+            let batch_timeout = batch_remaining.min(per_member_cap + Duration::from_millis(1_000));
+            let batch_query_ms = batch_timeout
+                .as_millis()
+                .min(per_member_cap.as_millis())
+                .clamp(1, u32::MAX as u128) as u32;
+            let url = format!(
+                "{}/group/{enc}/delay?url={enc_url}&timeout={batch_query_ms}",
+                self.ctrl_base_url
+            );
+            let resp = tokio::time::timeout(
+                batch_timeout,
+                self.http
+                    .get(&url)
+                    .bearer_auth(&self.ctrl_secret)
+                    .timeout(batch_timeout)
+                    .send(),
+            )
+            .await;
+
+            if let Ok(Ok(r)) = resp
+                && r.status().is_success()
+                && let Ok(Ok(map)) = tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    r.json::<HashMap<String, u32>>(),
+                )
+                .await
+            {
+                let mut out: Vec<(String, Option<u32>, Option<String>)> = map
+                    .into_iter()
+                    .map(|(name, delay)| {
+                        if delay > 0 {
+                            (name, Some(delay), None)
+                        } else {
+                            (name, None, Some("timeout".to_string()))
+                        }
+                    })
+                    .collect();
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                return Ok(out);
+            }
+        }
+
+        // Fallback: enumerate group members and probe concurrently (bounded to 6 in-flight)
+        // against the single shared `deadline`, returning completed partial results cleanly.
+        let proxies_remaining = deadline.saturating_duration_since(Instant::now());
+        if proxies_remaining.is_zero() {
+            return Ok(Vec::new());
+        }
+        let snap = tokio::time::timeout(proxies_remaining, self.get_proxies())
+            .await
+            .map_err(|_| anyhow!("Mihomo GET /proxies timed out within probe deadline"))??;
+        let members = snap
+            .proxies
+            .get(group)
+            .and_then(|g| g.all.clone())
+            .ok_or_else(|| anyhow!("Mihomo group '{group}' not found"))?;
+
+        let mut out = Vec::with_capacity(members.len());
+        let mut to_probe = Vec::with_capacity(members.len());
+        for m in members {
+            if m.eq_ignore_ascii_case("DIRECT") || m.eq_ignore_ascii_case("REJECT") {
+                out.push((m, Some(0), None));
+            } else {
+                to_probe.push(m);
+            }
+        }
+
+        let mut pending = stream::iter(to_probe.into_iter().map(|member| async move {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let member_timeout = per_member_cap.min(remaining);
+            let query_ms = member_timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let row = match tokio::time::timeout(
+                member_timeout,
+                self.probe_single_proxy_bounded(&member, query_ms, member_timeout),
+            )
+            .await
+            {
+                Ok(Ok(Some(rtt))) => (member, Some(rtt), None),
+                Ok(Ok(None)) => (member, None, Some("timeout".to_string())),
+                Ok(Err(e)) => (member, None, Some(e.to_string())),
+                Err(_) => (member, None, Some("timeout".to_string())),
+            };
+            Some(row)
+        }))
+        .buffer_unordered(GROUP_PROBE_CONCURRENCY);
+
+        let deadline_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+        tokio::pin!(deadline_sleep);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut deadline_sleep => {
+                    break;
+                }
+                item = pending.next() => {
+                    match item {
+                        Some(Some(row)) => out.push(row),
+                        Some(None) => {}
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Fetch upload/download byte totals and bounded top-100 active connections via `GET /connections`.
+    pub async fn get_connections(&self) -> Result<MihomoConnectionsSnapshot> {
+        let url = format!("{}/connections", self.ctrl_base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .send()
+            .await
+            .context("Mihomo GET /connections")?;
+        if !resp.status().is_success() {
+            bail!("Mihomo GET /connections returned HTTP {}", resp.status());
+        }
+        let wire: MihomoConnectionsWire = resp
+            .json()
+            .await
+            .context("parse Mihomo /connections JSON")?;
+
+        let raw_conns = wire.connections.unwrap_or_default();
+        let mut active_tcp = 0u64;
+        let mut active_udp = 0u64;
+        for c in &raw_conns {
+            let net = c
+                .metadata
+                .as_ref()
+                .map(|m| m.network.as_str())
+                .unwrap_or("");
+            if net.eq_ignore_ascii_case("udp") {
+                active_udp += 1;
+            } else {
+                active_tcp += 1;
+            }
+        }
+
+        let connections: Vec<LocalVpnLiveConnection> = raw_conns
+            .into_iter()
+            .take(MAX_REPORTED_CONNECTIONS)
+            .map(|c| {
+                let meta = c.metadata;
+                let (host, dst_ip, dst_port, network, process) = match meta {
+                    Some(m) => {
+                        let port = match &m.destination_port {
+                            Value::Number(n) => n.as_u64().unwrap_or(0) as u16,
+                            Value::String(s) => s.parse::<u16>().unwrap_or(0),
+                            _ => 0,
+                        };
+                        let proc_name = if !m.process.is_empty() {
+                            m.process
+                        } else {
+                            m.process_path
+                        };
+                        (m.host, m.destination_ip, port, m.network, proc_name)
+                    }
+                    None => (
+                        String::new(),
+                        String::new(),
+                        0,
+                        String::new(),
+                        String::new(),
+                    ),
+                };
+                LocalVpnLiveConnection {
+                    id: c.id,
+                    host,
+                    dst_ip,
+                    dst_port,
+                    network,
+                    rule: c.rule,
+                    rule_payload: c.rule_payload,
+                    chains: c.chains,
+                    upload: c.upload,
+                    download: c.download,
+                    start: c.start,
+                    process,
+                }
+            })
+            .collect();
+
+        Ok(MihomoConnectionsSnapshot {
+            upload_total: wire.upload_total,
+            download_total: wire.download_total,
+            active_tcp,
+            active_udp,
+            connections,
+        })
+    }
+
+    /// Close a specific active connection (`Some(id)`) or all connections (`None`).
+    ///
+    /// Explicit blank/whitespace IDs (`Some("")` / `Some("   ")`) are rejected fail-closed
+    /// instead of silently coercing into close-all (`DELETE /connections`).
+    pub async fn close_connection(&self, connection_id: Option<&str>) -> Result<()> {
+        let url = match connection_id {
+            Some(raw) => {
+                let id = raw.trim();
+                if id.is_empty() {
+                    return Err(anyhow!("connection_id cannot be blank"));
+                }
+                format!(
+                    "{}/connections/{}",
+                    self.ctrl_base_url,
+                    percent_encode_path_segment(id)
+                )
+            }
+            None => format!("{}/connections", self.ctrl_base_url),
+        };
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .send()
+            .await
+            .context("Mihomo DELETE /connections")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo close_connection returned HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// Fetch active compiled rules from `GET /rules`.
+    #[allow(dead_code)]
+    pub async fn get_rules(&self) -> Result<Vec<String>> {
+        let url = format!("{}/rules", self.ctrl_base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .send()
+            .await
+            .context("Mihomo GET /rules")?;
+        if !resp.status().is_success() {
+            bail!("Mihomo GET /rules returned HTTP {}", resp.status());
+        }
+        let wire: MihomoRulesWire = resp.json().await.context("parse Mihomo /rules JSON")?;
+        Ok(wire
+            .rules
+            .into_iter()
+            .map(|r| {
+                if r.payload.is_empty() {
+                    format!("{},{}", r.kind, r.proxy)
+                } else {
+                    format!("{},{},{}", r.kind, r.payload, r.proxy)
+                }
+            })
+            .collect())
+    }
+
+    /// Gracefully terminate Mihomo (SIGTERM -> 3s wait -> hard kill) and reap child + log tasks.
+    pub async fn stop_and_wait(&self) {
+        let mut child_opt = {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
+            guard.child.take()
+        };
+        if let Some(ref mut ch) = child_opt {
+            #[cfg(unix)]
+            if let Some(pid) = ch.id() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = ch.start_kill();
+            }
+
+            match tokio::time::timeout(STOP_GRACE_TIMEOUT, ch.wait()).await {
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!("mihomo: graceful stop timed out; forcing hard kill");
+                    let _ = ch.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ch.wait()).await;
+                }
+            }
+        }
+        let tasks = std::mem::take(&mut *self.log_tasks.lock().await);
+        for t in tasks {
+            t.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_handle_for_controller(ctrl_port: u16, child: Option<Child>) -> MihomoRuntimeHandle {
+        let http = meshharbor_node_core::http_client::builder_with(false)
+            .timeout(Duration::from_secs(6))
+            .build()
+            .unwrap();
+        MihomoRuntimeHandle {
+            binary_path: PathBuf::new(),
+            home_dir: PathBuf::new(),
+            ctrl_base_url: format!("http://127.0.0.1:{ctrl_port}"),
+            ctrl_port,
+            ctrl_secret: "test-secret".to_string(),
+            version_display: None,
+            http,
+            child: std::sync::Mutex::new(ChildState {
+                child,
+                exited_reason: None,
+                stopped: false,
+            }),
+            log_tasks: Mutex::new(Vec::new()),
+            #[cfg(target_os = "windows")]
+            _win_job: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_pdeathsig_spawns_cleanly_and_try_check_exited_detects_exit() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 0.15; exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        configure_linux_pdeathsig(&mut cmd);
+
+        let child = cmd
+            .spawn()
+            .expect("Linux PR_SET_PDEATHSIG pre_exec spawn must succeed");
+        let handle = test_handle_for_controller(0, Some(child));
+
+        assert!(
+            handle.try_check_exited().is_none(),
+            "running child must not report exited"
+        );
+        assert!(handle.is_alive().await);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let reason = loop {
+            if let Some(msg) = handle.try_check_exited() {
+                break msg;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "try_check_exited did not detect child exit within 3s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(
+            reason.contains('7'),
+            "exit reason should include exit code 7: {reason}"
+        );
+        // Subsequent checks stay deterministic and `is_alive()` reports false.
+        assert_eq!(handle.try_check_exited().as_deref(), Some(reason.as_str()));
+        assert!(!handle.is_alive().await);
+
+        // Also verify validator path (`validate_mihomo_config`) applies `PR_SET_PDEATHSIG` cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_script = tmp.path().join("ok-validator.sh");
+        std::fs::write(&ok_script, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&ok_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&ok_script, perms).unwrap();
+        }
+        let cfg = tmp.path().join("cfg.yaml");
+        std::fs::write(&cfg, "mode: rule\n").unwrap();
+        validate_mihomo_config(&ok_script, tmp.path(), &cfg)
+            .await
+            .expect("validate_mihomo_config with PR_SET_PDEATHSIG must succeed");
+    }
+
+    #[tokio::test]
+    async fn close_connection_rejects_blank_id_without_hitting_controller() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(first_line) = req.lines().next() {
+                        recorded_req.lock().await.push(first_line.to_string());
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+        for blank in ["", "   ", "\t\n "] {
+            let err = handle
+                .close_connection(Some(blank))
+                .await
+                .expect_err("blank connection_id must be rejected");
+            assert!(
+                err.to_string().contains("connection_id cannot be blank"),
+                "unexpected error: {err}"
+            );
+        }
+        assert!(
+            recorded.lock().await.is_empty(),
+            "blank connection_id must NEVER issue DELETE /connections"
+        );
+
+        handle
+            .close_connection(Some(" conn-77 "))
+            .await
+            .expect("non-blank id closes one connection");
+        handle
+            .close_connection(None)
+            .await
+            .expect("None closes all connections");
+
+        let reqs = recorded.lock().await.clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("DELETE /connections/conn-77 "));
+        assert!(reqs[1].starts_with("DELETE /connections "));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_group_members_runs_bounded_concurrently_and_returns_partial_results_on_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let in_flight_req = Arc::clone(&in_flight_srv);
+                let max_in_flight_req = Arc::clone(&max_in_flight_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+
+                    if path.starts_with("/group/") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if path == "/proxies" {
+                        let body = json!({
+                            "proxies": {
+                                "Auto": {
+                                    "name": "Auto",
+                                    "type": "URLTest",
+                                    "all": [
+                                        "DIRECT",
+                                        "slow-1",
+                                        "slow-2",
+                                        "fast-1",
+                                        "fast-2",
+                                        "slow-3",
+                                        "fast-3",
+                                        "slow-4",
+                                        "fast-4",
+                                        "slow-5"
+                                    ]
+                                }
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if path.starts_with("/proxies/") && path.contains("/delay") {
+                        let cur = in_flight_req.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight_req.fetch_max(cur, Ordering::SeqCst);
+
+                        if path.contains("fast-") {
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                            in_flight_req.fetch_sub(1, Ordering::SeqCst);
+                            let body = r#"{"delay":42}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            in_flight_req.fetch_sub(1, Ordering::SeqCst);
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+        let started = Instant::now();
+        let results = handle
+            .probe_group_members_with_budget("Auto", 5_000, Duration::from_millis(450))
+            .await
+            .expect("probe_group_members must return partial results cleanly on deadline");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shared deadline must bound total runtime; elapsed={elapsed:?}"
+        );
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak >= 2,
+            "members must be probed concurrently; peak_in_flight={peak}"
+        );
+        assert!(
+            peak <= GROUP_PROBE_CONCURRENCY,
+            "concurrency must stay bounded to <= {GROUP_PROBE_CONCURRENCY}; peak_in_flight={peak}"
+        );
+
+        let by_name: HashMap<&str, (Option<u32>, Option<&str>)> = results
+            .iter()
+            .map(|(n, rtt, err)| (n.as_str(), (*rtt, err.as_deref())))
+            .collect();
+        assert_eq!(by_name.get("DIRECT"), Some(&(Some(0), None)));
+        for fast in ["fast-1", "fast-2", "fast-3", "fast-4"] {
+            assert_eq!(
+                by_name.get(fast),
+                Some(&(Some(42), None)),
+                "completed fast member {fast} must be preserved in partial results: {results:?}"
+            );
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn percent_encode_handles_utf8_emojis_and_spaces() {
+        let enc = percent_encode_path_segment("🚀 节点选择");
+        assert!(enc.starts_with("%F0%9F%9A%80%20"));
+        assert!(!enc.contains(' '));
+        assert_eq!(percent_encode_path_segment("abc-123_4.5~"), "abc-123_4.5~");
+    }
+
+    #[test]
+    fn mihomo_proxies_snapshot_converts_to_localapi_groups_schema() {
+        let mut map = HashMap::new();
+        map.insert(
+            "🚀 节点选择".to_string(),
+            MihomoProxyEntry {
+                name: "🚀 节点选择".into(),
+                kind: "Selector".into(),
+                now: Some("HK-01".into()),
+                all: Some(vec!["♻️ 自动选择".into(), "HK-01".into(), "DIRECT".into()]),
+                history: vec![],
+            },
+        );
+        map.insert(
+            "HK-01".to_string(),
+            MihomoProxyEntry {
+                name: "HK-01".into(),
+                kind: "Socks5".into(),
+                now: None,
+                all: None,
+                history: vec![MihomoDelayHistory { delay: 37 }],
+            },
+        );
+        let snap = MihomoProxiesSnapshot { proxies: map };
+        let val = snap.to_localapi_groups_json(&["🚀 节点选择".into()]);
+        let groups = val["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["name"], "🚀 节点选择");
+        assert_eq!(groups[0]["type"], "select");
+        assert_eq!(groups[0]["selected"], "HK-01");
+        assert_eq!(groups[0]["members"][1]["name"], "HK-01");
+        assert_eq!(groups[0]["members"][1]["rtt_ms"], 37);
+    }
+
+    #[tokio::test]
+    async fn real_mihomo_child_lifecycle_controller_api_and_clean_stop_when_present() {
+        let gz_path = Path::new(
+            "/mnt/c/Users/jesus/.agent-work/runtime/vpn-cores-v1.19.32/mihomo-itachi-v1.19.32-linux-amd64.gz",
+        );
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !gz_path.is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_path = tmp.path().join("mihomo");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let gz_bytes = std::fs::read(gz_path).unwrap();
+        let mut dec = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut out = std::fs::File::create(&bin_path).unwrap();
+        std::io::copy(&mut dec, &mut out).unwrap();
+        drop(out);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, perms).unwrap();
+        }
+
+        // Allocate ephemeral ports for mixed-port and external-controller.
+        let mixed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let ctrl_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let ctrl_secret = "test-ctrl-secret-123".to_string();
+
+        let topo = meshharbor_vpn_core::topology::VpnTopologySnapshot {
+            tenant_id: "t-live".into(),
+            visible_exits: vec![meshharbor_vpn_core::topology::VpnExitNodeInfo {
+                node_id: "exit-hk-live".into(),
+                name: "HK-Live-01".into(),
+                overlay_ip: "100.64.0.10".into(),
+                flow_port: 18443,
+                region_code: "HK".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: Some(25),
+                supports_ipv6: false,
+                direct_endpoints: vec![],
+                schedule_hint: Default::default(),
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: Default::default(),
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x22u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: Some("CN".into()),
+        };
+
+        let rendered = super::super::mihomo_config::render_mihomo_config(
+            &super::super::mihomo_config::MihomoConfigInput {
+                gateway_mode: "proxy",
+                route_mode: "rule",
+                listen_port: mixed_port,
+                redir_port: super::super::mihomo_config::DEFAULT_REDIR_PORT,
+                tproxy_port: super::super::mihomo_config::DEFAULT_TPROXY_PORT,
+                dns_port: 1053,
+                routing_mark: None,
+                allow_lan: false,
+                ipv6_policy: "prefer_ipv4",
+                cn_bypass: true,
+                adblock_enabled: false,
+                template_preset: "xboard",
+                custom_rules: &[],
+                topology: Some(&topo),
+                template: None,
+                bridge_port: 49999,
+                bridge_secret: "bridge-secret",
+                ctrl_port,
+                ctrl_secret: &ctrl_secret,
+                extra_exclude_ips: &[],
+            },
+        );
+        assert!(rendered.tls_fallback_enabled);
+
+        let cfg_path = home_dir.join("config.yaml");
+        std::fs::write(&cfg_path, &rendered.yaml).unwrap();
+
+        let handle = MihomoRuntimeHandle::start(
+            bin_path,
+            home_dir,
+            cfg_path.clone(),
+            ctrl_port,
+            ctrl_secret,
+        )
+        .await
+        .expect("real custom Mihomo must start and answer /version");
+        assert!(handle.is_alive().await);
+        assert!(
+            handle
+                .version_display()
+                .unwrap_or("")
+                .contains("v1.19.32"),
+            "unexpected version: {:?}",
+            handle.version_display()
+        );
+
+        let proxies = handle.get_proxies().await.expect("GET /proxies");
+        assert!(proxies.proxies.contains_key("🚀 节点选择"));
+        assert!(proxies.proxies.contains_key("🐟 漏网之鱼"));
+        assert!(proxies.proxies.contains_key("HK-Live-01"));
+
+        handle
+            .select_proxy("🚀 节点选择", "HK-Live-01")
+            .await
+            .expect("PUT /proxies/{group}");
+        let proxies_after = handle.get_proxies().await.unwrap();
+        assert_eq!(
+            proxies_after.proxies["🚀 节点选择"].now.as_deref(),
+            Some("HK-Live-01")
+        );
+
+        handle.set_mode("global").await.expect("PATCH /configs");
+        handle
+            .reload_config(&cfg_path)
+            .await
+            .expect("PUT /configs?force=true");
+        let conns = handle.get_connections().await.expect("GET /connections");
+        assert_eq!(conns.connections.len(), 0);
+        handle
+            .close_connection(None)
+            .await
+            .expect("DELETE /connections");
+        let rules = handle.get_rules().await.expect("GET /rules");
+        assert!(!rules.is_empty());
+
+        handle.stop_and_wait().await;
+        assert!(!handle.is_alive().await);
+    }
+}

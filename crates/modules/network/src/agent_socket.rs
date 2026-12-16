@@ -354,6 +354,12 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 vpn_endpoints,
                 vpn_flow_port,
                 vpn_public_host,
+                tx_bps,
+                rx_bps,
+                entry_loads,
+                core_engine,
+                core_version,
+                tls_fallback_enabled,
             } => {
                 let state = state.clone();
                 let (tenant_id, agent_id) = (ctx.tenant_id, ctx.agent_id);
@@ -370,6 +376,12 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         vpn_endpoints,
                         vpn_flow_port,
                         vpn_public_host,
+                        tx_bps,
+                        rx_bps,
+                        entry_loads,
+                        core_engine,
+                        core_version,
+                        tls_fallback_enabled,
                     )
                     .await;
                 });
@@ -401,6 +413,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 node_id,
                 period_ms,
                 records,
+                node_carrier,
             } => {
                 let state = state.clone();
                 let (tenant_id, agent_id) = (ctx.tenant_id, ctx.agent_id);
@@ -412,6 +425,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         node_id,
                         period_ms,
                         records,
+                        node_carrier,
                     )
                     .await;
                 });

@@ -8,6 +8,7 @@ import {
   NONE_TEMPLATE_PRESET,
   normalizeTemplatePreset,
   vpnApi,
+  type CalibrateVpnNodeQuotaRequest,
   type ProbeVpnGatewayRequest,
   type PutAdminVpnTemplateRequest,
   type PutVpnGatewayConfigRequest,
@@ -18,11 +19,14 @@ import {
   type VpnAdminMemberGrantView,
   type VpnAdminNodeView,
   type VpnAdminTransitPolicyView,
+  type VpnEntryLoadInfo,
   type VpnGatewayProbeAnswer,
   type VpnGatewayStatusResponse,
+  type VpnLiveConnection,
   type VpnTemplatePayload,
   type VpnTemplateSummary,
   type VpnTopologyPayload,
+  type VpnTrafficClass,
   type VpnTransitPolicyWire,
   type VpnUserProfileWire,
 } from '@/api/vpn'
@@ -40,6 +44,146 @@ export interface VpnDisplayedActivePath {
   transport: string
   rtt_ms?: number | null
   healthy: boolean
+  traffic_class?: VpnTrafficClass | null
+  tx_bps?: number | null
+  rx_bps?: number | null
+  tx_bytes?: number | null
+  rx_bytes?: number | null
+  active_flows?: number | null
+}
+
+export interface VpnDisplayedEntryLoad {
+  node_id: string
+  name: string
+  region: string | null
+  protocol: string | null
+  online: boolean
+  healthy: boolean
+  sameZone: boolean
+  hasLiveTelemetry: boolean
+  activeFlows: number | null
+  interactiveFlows: number | null
+  bulkFlows: number | null
+  udpFlows: number | null
+  totalFlows: number | null
+  rttMs: number | null
+  loadPercent: number | null
+  txBps: number | null
+  rxBps: number | null
+  bytesTx: number | null
+  bytesRx: number | null
+  protocolCount: number
+}
+
+export interface VpnCoreInfo {
+  engine: string
+  version: string | null
+  installed: boolean
+  tlsFallbackEnabled: boolean | null
+  isCustomTlsFallback: boolean
+  reported: boolean
+}
+
+export interface VpnDisplayedLiveConnection {
+  key: string
+  id: string
+  sourceLabel: string | null
+  hostPort: string
+  host: string
+  port: string
+  network: string
+  connType: string
+  rule: string
+  chain: string
+  chains: string[]
+  process: string
+  uploadBytes: number
+  downloadBytes: number
+  start: string | null
+}
+
+function finiteNonNeg(val: unknown): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null
+  return Math.max(0, val)
+}
+
+function extractProcessBasename(rawPath?: string | null): string {
+  const s = (rawPath ?? '').trim()
+  if (!s) return ''
+  const parts = s.split(/[\\/]/)
+  return parts[parts.length - 1] || s
+}
+
+function formatHostPort(host: string, port: string): string {
+  if (!host) return port || '—'
+  if (!port) return host
+  // Already has `:port` (non-IPv6 or bracketed IPv6)
+  if (host.startsWith('[')) {
+    return host.includes(']:') ? host : `${host}:${port}`
+  }
+  const firstColon = host.indexOf(':')
+  const lastColon = host.lastIndexOf(':')
+  if (firstColon > 0 && firstColon === lastColon) {
+    return host
+  }
+  if (firstColon >= 0 && firstColon !== lastColon) {
+    return `[${host}]:${port}`
+  }
+  return `${host}:${port}`
+}
+
+function normalizeLiveConnection(
+  raw: VpnLiveConnection,
+  idx: number,
+  prefix: string,
+  sourceLabel: string | null,
+): VpnDisplayedLiveConnection {
+  const meta = raw.metadata ?? null
+  const host = String(raw.host || meta?.host || raw.dst_ip || raw.destination_ip || meta?.destinationIP || '').trim()
+  const rawPort = raw.dst_port ?? raw.destination_port ?? raw.port ?? meta?.destinationPort ?? ''
+  const port = rawPort === null || rawPort === undefined ? '' : String(rawPort).trim()
+  const hostPort = formatHostPort(host, port)
+  const network = String(raw.network || meta?.network || '').trim().toUpperCase()
+  const connType = String(raw.type || meta?.type || '').trim()
+  const ruleName = String(raw.rule || '').trim()
+  const rulePayload = String(raw.rule_payload ?? raw.rulePayload ?? '').trim()
+  const rule = ruleName
+    ? rulePayload
+      ? `${ruleName}(${rulePayload})`
+      : ruleName
+    : rulePayload || '—'
+  const chains = Array.isArray(raw.chains)
+    ? raw.chains.map((c) => String(c ?? '').trim()).filter(Boolean)
+    : raw.chain && String(raw.chain).trim()
+      ? [String(raw.chain).trim()]
+      : []
+  const chain = chains.length ? chains.join(' → ') : '—'
+  const process =
+    String(raw.process || meta?.process || '').trim() ||
+    extractProcessBasename(raw.process_path || meta?.processPath)
+  const uploadBytes =
+    finiteNonNeg(raw.upload) ?? finiteNonNeg(raw.bytes_tx) ?? finiteNonNeg(raw.tx_bytes) ?? 0
+  const downloadBytes =
+    finiteNonNeg(raw.download) ?? finiteNonNeg(raw.bytes_rx) ?? finiteNonNeg(raw.rx_bytes) ?? 0
+  const start = String(raw.start || raw.started_at || '').trim() || null
+  const id = String(raw.id || `${prefix}:${idx}:${hostPort}`).trim()
+  return {
+    key: `${prefix}:${id}:${idx}`,
+    id,
+    sourceLabel,
+    hostPort,
+    host,
+    port,
+    network,
+    connType,
+    rule,
+    chain,
+    chains,
+    process,
+    uploadBytes,
+    downloadBytes,
+    start,
+  }
 }
 
 export const useVpnStore = defineStore('vpn', () => {
@@ -65,6 +209,7 @@ export const useVpnStore = defineStore('vpn', () => {
   const savingProfile = ref(false)
   const loadingAdmin = ref(false)
   const savingAdminNodeId = ref<string | null>(null)
+  const calibratingAdminNodeId = ref<string | null>(null)
   const savingAdminGrantUserId = ref<string | null>(null)
   const resettingGrantUserId = ref<string | null>(null)
   const savingTransit = ref(false)
@@ -89,6 +234,10 @@ export const useVpnStore = defineStore('vpn', () => {
   const exits = computed(() => topology.value?.exits ?? [])
   const entries = computed(() => topology.value?.entries ?? [])
   const regions = computed(() => topology.value?.regions ?? [])
+  const clientRegionCode = computed(() => {
+    const raw = (topology.value?.client_region_code ?? topology.value?.client_region ?? '').trim().toUpperCase()
+    return raw || null
+  })
   const manageableGateways = computed(() => topology.value?.manageable_gateways ?? [])
   const topologyTransitPolicies = computed<VpnTransitPolicyWire[]>(
     () => topology.value?.transit_policies ?? [],
@@ -114,6 +263,12 @@ export const useVpnStore = defineStore('vpn', () => {
         transport: p.protocol,
         rtt_ms: p.rtt_ms ?? null,
         healthy: true,
+        traffic_class: p.traffic_class ?? null,
+        tx_bps: null,
+        rx_bps: null,
+        tx_bytes: null,
+        rx_bytes: null,
+        active_flows: null,
       })
     }
 
@@ -131,6 +286,12 @@ export const useVpnStore = defineStore('vpn', () => {
         transport: p.transport,
         rtt_ms: p.rtt_ms ?? null,
         healthy: p.healthy,
+        traffic_class: p.traffic_class ?? null,
+        tx_bps: p.tx_bps ?? null,
+        rx_bps: p.rx_bps ?? null,
+        tx_bytes: p.bytes_tx ?? p.tx_bytes ?? null,
+        rx_bytes: p.bytes_rx ?? p.rx_bytes ?? null,
+        active_flows: p.active_flows ?? null,
       })
     }
 
@@ -149,12 +310,220 @@ export const useVpnStore = defineStore('vpn', () => {
           transport: p.transport,
           rtt_ms: p.rtt_ms ?? null,
           healthy: p.healthy,
+          traffic_class: p.traffic_class ?? null,
+          tx_bps: p.tx_bps ?? null,
+          rx_bps: p.rx_bps ?? null,
+          tx_bytes: p.bytes_tx ?? p.tx_bytes ?? null,
+          rx_bytes: p.bytes_rx ?? p.rx_bytes ?? null,
+          active_flows: p.active_flows ?? null,
         })
       }
     }
 
     return out
   })
+
+  const entryLoads = computed<VpnDisplayedEntryLoad[]>(() => {
+    const topo = topology.value
+    const zone = clientRegionCode.value
+    const byId = new Map<string, VpnDisplayedEntryLoad>()
+    const hasExplicitLoadRatio = new Set<string>()
+
+    // Seed from authorized topology entries so UI always renders gracefully even without `entry_loads`.
+    for (const entry of topo?.entries ?? []) {
+      const region = (entry.region ?? '').trim().toUpperCase() || null
+      byId.set(entry.node_id, {
+        node_id: entry.node_id,
+        name: entry.name,
+        region,
+        protocol: entry.endpoints?.[0]?.protocol ?? null,
+        online: entry.online,
+        healthy: entry.online,
+        sameZone: Boolean(zone && region && region === zone),
+        hasLiveTelemetry: false,
+        activeFlows: null,
+        interactiveFlows: null,
+        bulkFlows: null,
+        udpFlows: null,
+        totalFlows: null,
+        rttMs: null,
+        loadPercent: null,
+        txBps: null,
+        rxBps: null,
+        bytesTx: null,
+        bytesRx: null,
+        protocolCount: entry.endpoints?.length ?? 0,
+      })
+    }
+
+    // Backfill measured RTT from activePaths when live entry_loads don't specify one.
+    for (const p of activePaths.value) {
+      if (p.rtt_ms == null || !Number.isFinite(p.rtt_ms)) continue
+      const target =
+        (p.entry_node_id && byId.get(p.entry_node_id)) ||
+        (p.entry_name ? [...byId.values()].find((e) => e.name === p.entry_name) : undefined)
+      if (target && (target.rttMs === null || p.rtt_ms < target.rttMs)) {
+        target.rttMs = p.rtt_ms
+      }
+    }
+
+    const mergeLoad = (raw: VpnEntryLoadInfo) => {
+      // Canonical Rust `LocalVpnEntryLoad` fields first, with defensive legacy aliases.
+      const id = (raw.entry_id || raw.entry_node_id || raw.node_id || raw.entry_name || raw.name || '').trim()
+      if (!id) return
+      const existing = byId.get(id)
+      const region = ((raw.zone ?? raw.region ?? existing?.region ?? '').trim().toUpperCase()) || null
+      const online = raw.online ?? existing?.online ?? (raw.healthy ?? true)
+      const healthy = raw.healthy ?? existing?.healthy ?? online
+      const rawRatio = raw.load_ratio
+      let loadPercent = existing?.loadPercent ?? null
+      if (rawRatio != null && Number.isFinite(rawRatio)) {
+        loadPercent = Math.max(0, Math.min(100, Math.round(rawRatio <= 1 ? rawRatio * 100 : rawRatio)))
+        hasExplicitLoadRatio.add(id)
+      }
+
+      const activeInteractive = finiteNonNeg(raw.active_interactive) ?? finiteNonNeg(raw.interactive_flows)
+      const activeBulk = finiteNonNeg(raw.active_bulk) ?? finiteNonNeg(raw.bulk_flows)
+      const activeUdp = finiteNonNeg(raw.active_udp) ?? finiteNonNeg(raw.udp_flows)
+      const hasPerClassActive =
+        activeInteractive !== null || activeBulk !== null || activeUdp !== null
+
+      // CRITICAL: Compute active total strictly from live active per-class counts when present
+      // (even when 0!), falling back ONLY to `active_flows` when per-class counts are absent.
+      // NEVER treat cumulative `total_flows` as active flows!
+      const activeFlows = hasPerClassActive
+        ? (activeInteractive ?? 0) + (activeBulk ?? 0) + (activeUdp ?? 0)
+        : finiteNonNeg(raw.active_flows) ?? existing?.activeFlows ?? null
+
+      byId.set(id, {
+        node_id: id,
+        name: (raw.entry_name || raw.name || existing?.name || id).trim(),
+        region,
+        protocol: (raw.protocol ?? existing?.protocol ?? '').trim() || null,
+        online,
+        healthy,
+        sameZone: Boolean(zone && region && region === zone),
+        hasLiveTelemetry: true,
+        activeFlows,
+        interactiveFlows: activeInteractive ?? existing?.interactiveFlows ?? null,
+        bulkFlows: activeBulk ?? existing?.bulkFlows ?? null,
+        udpFlows: activeUdp ?? existing?.udpFlows ?? null,
+        totalFlows: finiteNonNeg(raw.total_flows) ?? existing?.totalFlows ?? null,
+        rttMs: finiteNonNeg(raw.rtt_ms) ?? existing?.rttMs ?? null,
+        loadPercent,
+        txBps: finiteNonNeg(raw.tx_bps) ?? existing?.txBps ?? null,
+        rxBps: finiteNonNeg(raw.rx_bps) ?? existing?.rxBps ?? null,
+        bytesTx: finiteNonNeg(raw.bytes_tx) ?? finiteNonNeg(raw.tx_bytes) ?? existing?.bytesTx ?? null,
+        bytesRx: finiteNonNeg(raw.bytes_rx) ?? finiteNonNeg(raw.rx_bytes) ?? existing?.bytesRx ?? null,
+        protocolCount: existing?.protocolCount ?? (raw.protocol ? 1 : 0),
+      })
+    }
+
+    for (const item of topo?.entry_loads ?? []) mergeLoad(item)
+    for (const gw of Object.values(gatewaysById.value)) {
+      for (const item of gw.entry_loads ?? []) mergeLoad(item)
+    }
+
+    const list = [...byId.values()]
+    const totalActiveFlows = list.reduce(
+      (sum, entry) => sum + (entry.activeFlows !== null ? entry.activeFlows : 0),
+      0,
+    )
+    for (const entry of list) {
+      if (entry.hasLiveTelemetry && !hasExplicitLoadRatio.has(entry.node_id) && entry.activeFlows !== null) {
+        entry.loadPercent =
+          totalActiveFlows > 0 ? Math.max(0, Math.min(100, Math.round((entry.activeFlows / totalActiveFlows) * 100))) : 0
+      }
+    }
+
+    return list.sort((a, b) => {
+      if (a.sameZone !== b.sameZone) return a.sameZone ? -1 : 1
+      if (a.online !== b.online) return a.online ? -1 : 1
+      if (a.rttMs !== null && b.rttMs !== null && a.rttMs !== b.rttMs) return a.rttMs - b.rttMs
+      if (a.rttMs !== null) return -1
+      if (b.rttMs !== null) return 1
+      return a.name.localeCompare(b.name)
+    })
+  })
+
+  const coreInfo = computed<VpnCoreInfo>(() => {
+    const topo = topology.value
+    const gateways = Object.values(gatewaysById.value).sort((a, b) => Number(b.online) - Number(a.online))
+    const gwWithCore = gateways.find(
+      (gw) =>
+        Boolean(gw.core_engine) ||
+        Boolean(gw.core_version) ||
+        typeof gw.core_installed === 'boolean' ||
+        typeof gw.tls_fallback_enabled === 'boolean',
+    )
+
+    const rawEngine = (topo?.core_engine ?? gwWithCore?.core_engine ?? '').trim()
+    const rawVersion = (topo?.core_version ?? gwWithCore?.core_version ?? '').trim()
+    const rawInstalled =
+      typeof topo?.core_installed === 'boolean'
+        ? topo.core_installed
+        : typeof gwWithCore?.core_installed === 'boolean'
+          ? gwWithCore.core_installed
+          : null
+    const rawTlsFallback =
+      typeof topo?.tls_fallback_enabled === 'boolean'
+        ? topo.tls_fallback_enabled
+        : typeof gwWithCore?.tls_fallback_enabled === 'boolean'
+          ? gwWithCore.tls_fallback_enabled
+          : null
+
+    const reported = Boolean(rawEngine || rawVersion || rawInstalled !== null || rawTlsFallback !== null)
+    const engine = rawEngine || 'mihomo'
+    const version = rawVersion || null
+    const installed = rawInstalled !== null ? rawInstalled : Boolean(version || rawEngine || !reported)
+    const engineLower = engine.toLowerCase()
+    const versionLower = (version ?? '').toLowerCase()
+    const isCustomTlsFallback =
+      rawTlsFallback === false
+        ? false
+        : rawTlsFallback === true ||
+          engineLower.includes('mihomo') ||
+          engineLower.includes('tls-fallback') ||
+          engineLower.includes('tls_fallback') ||
+          versionLower.includes('tls-fallback') ||
+          versionLower.includes('itachi')
+
+    return {
+      engine,
+      version,
+      installed,
+      tlsFallbackEnabled: rawTlsFallback,
+      isCustomTlsFallback,
+      reported,
+    }
+  })
+
+  const liveConnections = computed<VpnDisplayedLiveConnection[]>(() => {
+    const out: VpnDisplayedLiveConnection[] = []
+    const topo = topology.value
+    for (const [idx, conn] of (topo?.live_connections ?? []).entries()) {
+      out.push(normalizeLiveConnection(conn, idx, 'topo', null))
+    }
+    for (const gw of Object.values(gatewaysById.value)) {
+      for (const [idx, conn] of (gw.live_connections ?? []).entries()) {
+        out.push(normalizeLiveConnection(conn, idx, `gw:${gw.agent_id}`, gw.agent_name))
+      }
+    }
+    return out
+  })
+
+  function clearAdminState() {
+    adminSeq += 1
+    adminNodes.value = []
+    adminGrants.value = []
+    transitPolicies.value = []
+    loadingAdmin.value = false
+    savingAdminNodeId.value = null
+    calibratingAdminNodeId.value = null
+    savingAdminGrantUserId.value = null
+    resettingGrantUserId.value = null
+    savingTransit.value = false
+  }
 
   function reset() {
     tenantEpoch += 1
@@ -180,6 +549,7 @@ export const useVpnStore = defineStore('vpn', () => {
     savingTemplate.value = false
     savingProfile.value = false
     savingAdminNodeId.value = null
+    calibratingAdminNodeId.value = null
     savingAdminGrantUserId.value = null
     resettingGrantUserId.value = null
     savingTransit.value = false
@@ -223,6 +593,9 @@ export const useVpnStore = defineStore('vpn', () => {
       if (seq !== topologySeq || !isActiveTenantEpoch(tenantId, epoch)) return null
       topology.value = payload
       profile.value = payload.profile ?? null
+      if (!payload.is_admin) {
+        clearAdminState()
+      }
       if (Array.isArray(payload.available_templates) && payload.available_templates.length > 0) {
         templates.value = payload.available_templates
       }
@@ -408,6 +781,10 @@ export const useVpnStore = defineStore('vpn', () => {
     adoptTenantIfUnset(tenantId)
     const epoch = tenantEpoch
     if (!isActiveTenantEpoch(tenantId, epoch)) return
+    if (!isAdmin.value) {
+      clearAdminState()
+      return
+    }
     const seq = ++adminSeq
     loadingAdmin.value = true
     error.value = null
@@ -417,12 +794,17 @@ export const useVpnStore = defineStore('vpn', () => {
         vpnApi.listAdminGrants(tenantId),
         vpnApi.listTransitPolicies(tenantId),
       ])
-      if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch)) return
+      if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch) || !isAdmin.value) {
+        if (!isAdmin.value && isActiveTenantEpoch(tenantId, epoch)) {
+          clearAdminState()
+        }
+        return
+      }
       adminNodes.value = nodesRes.nodes ?? []
       adminGrants.value = grantsRes.members ?? []
       transitPolicies.value = transitRes.policies ?? []
     } catch (err) {
-      if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch)) return
+      if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch) || !isAdmin.value) return
       error.value = err instanceof Error ? err.message : String(err)
       throw err
     } finally {
@@ -464,6 +846,60 @@ export const useVpnStore = defineStore('vpn', () => {
     } finally {
       if (isActive && isActiveTenantEpoch(tenantId, epoch) && savingAdminNodeId.value === nodeId) {
         savingAdminNodeId.value = null
+      }
+    }
+  }
+
+  async function calibrateNodeQuota(
+    tenantId: string,
+    nodeId: string,
+    payload: CalibrateVpnNodeQuotaRequest,
+  ): Promise<VpnAdminNodeView> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      calibratingAdminNodeId.value = nodeId
+      error.value = null
+    }
+    try {
+      const updated = await vpnApi.calibrateNodeQuota(tenantId, nodeId, payload)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        if (updated?.node_id) {
+          const idx = adminNodes.value.findIndex((n) => n.node_id === nodeId)
+          if (idx >= 0) {
+            adminNodes.value.splice(idx, 1, updated)
+          } else {
+            adminNodes.value.push(updated)
+          }
+        }
+        const seq = ++adminSeq
+        await Promise.all([
+          vpnApi
+            .listAdminNodes(tenantId)
+            .then((res) => {
+              if (
+                seq === adminSeq &&
+                isActiveTenantEpoch(tenantId, epoch) &&
+                (topology.value === null || isAdmin.value) &&
+                Array.isArray(res?.nodes)
+              ) {
+                adminNodes.value = res.nodes
+              }
+            })
+            .catch(() => {}),
+          fetchTopology(tenantId).catch(() => {}),
+        ])
+      }
+      return updated
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && calibratingAdminNodeId.value === nodeId) {
+        calibratingAdminNodeId.value = null
       }
     }
   }
@@ -697,6 +1133,7 @@ export const useVpnStore = defineStore('vpn', () => {
     savingProfile,
     loadingAdmin,
     savingAdminNodeId,
+    calibratingAdminNodeId,
     savingAdminGrantUserId,
     resettingGrantUserId,
     savingTransit,
@@ -708,9 +1145,14 @@ export const useVpnStore = defineStore('vpn', () => {
     exits,
     entries,
     regions,
+    clientRegionCode,
     manageableGateways,
     topologyTransitPolicies,
     activePaths,
+    entryLoads,
+    coreInfo,
+    liveConnections,
+    clearAdminState,
     reset,
     fetchTopology,
     fetchTemplates,
@@ -719,6 +1161,7 @@ export const useVpnStore = defineStore('vpn', () => {
     saveProfile,
     fetchAdminData,
     saveAdminNode,
+    calibrateNodeQuota,
     saveAdminGrant,
     resetAdminGrantTraffic,
     upsertTransitPolicy,

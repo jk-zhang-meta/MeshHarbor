@@ -210,6 +210,32 @@ impl UserDao {
         rows.iter().map(row_to_user).collect()
     }
 
+    /// List all active (non-deleted, approved/non-suspended) users on the platform.
+    /// Used by platform-admin cross-tenant VPN grant selection so admins can grant
+    /// hub VPN access directly to isolated-tenant accounts.
+    pub async fn list_active_approved(&self, approval_required: bool) -> DaoResult<Vec<User>> {
+        let sql = if approval_required {
+            format!(
+                "SELECT {USER_COLUMNS} FROM users \
+                 WHERE deleted_at IS NULL \
+                   AND account_approval->>'state' = 'approved' \
+                 ORDER BY created_at ASC, id ASC"
+            )
+        } else {
+            format!(
+                "SELECT {USER_COLUMNS} FROM users \
+                 WHERE deleted_at IS NULL \
+                   AND COALESCE(account_approval->>'state', '') NOT IN ('rejected', 'suspended') \
+                 ORDER BY created_at ASC, id ASC"
+            )
+        };
+        let rows = sqlx::query(&sql)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_user).collect()
+    }
+
     async fn insert_user(&self, user: &User) -> DaoResult<User> {
         let id = user.id.unwrap_or_else(ObjectId::new);
         let email_identity = email_identity_canonical(&user.email);

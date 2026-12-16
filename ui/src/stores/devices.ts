@@ -79,6 +79,8 @@ export interface DeviceRow {
   owner_email?: string | null
   owner_display_name?: string | null
   owner_username?: string | null
+  /** Platform-admin cross-tenant view only: user IDs with an active share grant for this device. */
+  shared_with_user_ids?: string[]
   name: string
   name_sync?: NameSync
   display_name?: string

@@ -231,6 +231,130 @@ fn default_mhvf_port() -> u16 {
     crate::flow_proto::DEFAULT_MHVF_PORT
 }
 
+fn default_schedule_priority() -> i32 {
+    50
+}
+
+fn default_soft_limit_pct() -> u8 {
+    80
+}
+
+fn default_hard_limit_pct() -> u8 {
+    95
+}
+
+/// Carrier/VPS physical bandwidth billing model applied on Entry and Exit nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarrierBillingMode {
+    /// Relay/bidirectional 2x physical billing (`2 * (uplink + downlink)`).
+    #[default]
+    #[serde(alias = "bidirectional_2x")]
+    Bidirectional2x,
+    /// Relay/node egress-only physical billing (`uplink + downlink` forwarded).
+    EgressOnly,
+    /// Relay/node ingress-only physical billing (`uplink + downlink` received).
+    IngressOnly,
+    /// Max of cumulative uplink vs downlink physical billing (`delta(max(cum_U, cum_D))`).
+    MaxDirection,
+    /// Single-leg egress-only billing (`downlink`).
+    SingleLegEgress,
+    /// Single-leg bidirectional billing (`uplink + downlink`).
+    SingleLegBidirectional,
+}
+
+/// Per-node traffic-class scheduling policy hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficPolicy {
+    #[default]
+    All,
+    InteractiveOnly,
+    BulkPreferred,
+}
+
+/// Static capacity/policy + live utilization/quota telemetry hints attached to each
+/// Entry and Exit node for multi-factor smart path scheduling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeScheduleHint {
+    #[serde(default = "default_schedule_priority")]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bandwidth_mbps: Option<u32>,
+    #[serde(default)]
+    pub traffic_policy: TrafficPolicy,
+    #[serde(default)]
+    pub bw_util_pct: u8,
+    #[serde(default)]
+    pub cpu_util_pct: u8,
+    #[serde(default)]
+    pub mem_util_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_used_pct: Option<u8>,
+    #[serde(default)]
+    pub quota_elapsed_pct: u8,
+    #[serde(default = "default_soft_limit_pct")]
+    pub soft_limit_pct: u8,
+    #[serde(default = "default_hard_limit_pct")]
+    pub hard_limit_pct: u8,
+    #[serde(default)]
+    pub soft_throttled: bool,
+    #[serde(default)]
+    pub hard_exhausted: bool,
+}
+
+impl Default for NodeScheduleHint {
+    fn default() -> Self {
+        Self {
+            priority: 50,
+            cpu_cores: None,
+            memory_mb: None,
+            max_bandwidth_mbps: None,
+            traffic_policy: TrafficPolicy::All,
+            bw_util_pct: 0,
+            cpu_util_pct: 0,
+            mem_util_pct: 0,
+            quota_used_pct: None,
+            quota_elapsed_pct: 0,
+            soft_limit_pct: 80,
+            hard_limit_pct: 95,
+            soft_throttled: false,
+            hard_exhausted: false,
+        }
+    }
+}
+
+impl NodeScheduleHint {
+    /// Returns `true` ONLY when the server-authoritative `hard_exhausted` flag is set.
+    ///
+    /// `quota_used_pct` is rounded into coarse buckets (e.g. 5% buckets) so a node at 94%
+    /// actual usage can round to `quota_used_pct == Some(95)` while still having usable
+    /// remaining quota (`hard_exhausted == false`). Therefore `quota_used_pct` is used
+    /// solely for soft weighting/pacing, never for hard exclusion.
+    #[inline]
+    pub fn is_hard_exhausted(&self) -> bool {
+        self.hard_exhausted
+    }
+
+    /// Zero out live dynamic telemetry fields so periodic telemetry pushes never alter
+    /// `effective_routing_fingerprint()` or trigger spurious Mihomo/TUN restarts.
+    #[inline]
+    pub fn clear_dynamic_telemetry(&mut self) {
+        self.bw_util_pct = 0;
+        self.cpu_util_pct = 0;
+        self.mem_util_pct = 0;
+        self.quota_used_pct = None;
+        self.quota_elapsed_pct = 0;
+        self.soft_throttled = false;
+        self.hard_exhausted = false;
+    }
+}
+
 /// Visible, granted Exit Node metadata in the user's VPN topology snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VpnExitNodeInfo {
@@ -254,6 +378,9 @@ pub struct VpnExitNodeInfo {
     /// Optional direct multi-protocol endpoints exposed by this Exit node (in addition to overlay `MHVF1`).
     #[serde(default)]
     pub direct_endpoints: Vec<VpnProtocolEndpoint>,
+    /// Multi-factor capacity, priority, traffic policy, utilization, and quota scheduling hints.
+    #[serde(default)]
+    pub schedule_hint: NodeScheduleHint,
 }
 
 /// Granted Entry (transit) Node metadata in the user's VPN topology snapshot.
@@ -273,6 +400,9 @@ pub struct VpnEntryNodeInfo {
     pub rtt_ms: Option<u32>,
     #[serde(default)]
     pub endpoints: Vec<VpnProtocolEndpoint>,
+    /// Multi-factor capacity, priority, traffic policy, utilization, and quota scheduling hints.
+    #[serde(default)]
+    pub schedule_hint: NodeScheduleHint,
 }
 
 /// Complete zero-subscription user VPN topology snapshot synced from MeshHarbor control plane.
@@ -476,5 +606,38 @@ mod tests {
             r1,
             compute_transit_route_id("tenant-1", 5, &["h0".into(), "h2".into(), "h1".into()], "exit-jp")
         );
+    }
+
+    #[test]
+    fn schedule_hint_hard_exhausted_uses_authoritative_flag_not_rounded_bucket() {
+        let rounded_95 = NodeScheduleHint {
+            quota_used_pct: Some(95),
+            hard_limit_pct: 95,
+            hard_exhausted: false,
+            ..Default::default()
+        };
+        assert!(
+            !rounded_95.is_hard_exhausted(),
+            "rounded 95% bucket with hard_exhausted=false must remain eligible"
+        );
+
+        let rounded_100 = NodeScheduleHint {
+            quota_used_pct: Some(100),
+            hard_limit_pct: 95,
+            hard_exhausted: false,
+            ..Default::default()
+        };
+        assert!(
+            !rounded_100.is_hard_exhausted(),
+            "only authoritative hard_exhausted flag may hard-exclude a node"
+        );
+
+        let authoritative = NodeScheduleHint {
+            quota_used_pct: Some(90),
+            hard_limit_pct: 95,
+            hard_exhausted: true,
+            ..Default::default()
+        };
+        assert!(authoritative.is_hard_exhausted());
     }
 }

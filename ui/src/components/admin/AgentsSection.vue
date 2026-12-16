@@ -701,6 +701,16 @@
               <div class="d-flex align-center flex-nowrap ga-1">
                 <span class="text-body-2 font-weight-medium">{{ ownerPrimaryLabel(item) }}</span>
                 <v-chip
+                  v-if="isSharedToSelectedOwner(item)"
+                  size="x-small"
+                  variant="tonal"
+                  color="info"
+                  prepend-icon="mdi-share-variant-outline"
+                  data-testid="device-shared-badge"
+                >
+                  {{ trOr('mh.dev.sharedBadge', 'Shared', '已共享') }}
+                </v-chip>
+                <v-chip
                   v-if="isForeignTenantRow(item) && item.tenant_name"
                   size="x-small"
                   variant="tonal"
@@ -1181,6 +1191,16 @@
                   data-testid="card-owner-chip"
                 >
                   {{ ownerPrimaryLabel(item) }}
+                </v-chip>
+                <v-chip
+                  v-if="isSharedToSelectedOwner(item)"
+                  size="x-small"
+                  variant="tonal"
+                  color="info"
+                  prepend-icon="mdi-share-variant-outline"
+                  data-testid="card-shared-badge"
+                >
+                  {{ trOr('mh.dev.sharedBadge', 'Shared', '已共享') }}
                 </v-chip>
                 <v-chip
                   v-if="isForeignTenantRow(item) && item.tenant_name"
@@ -2704,9 +2724,13 @@ function formatOwnerFacetTitle(o: DeviceOwnerFacet): string {
 }
 
 const ownerFilterItems = computed(() => {
-  const totalDevices = deviceStore.owners.reduce((sum, o) => sum + o.count, 0)
   const allLabel = trOr('mh.dev.ownerFilter.all', 'All accounts', '全部账号')
-  const allTitle = totalDevices > 0 ? `${allLabel} · ${totalDevices}` : allLabel
+  // Prefer server-computed unfiltered unique total when available so shared devices
+  // counted under multiple accounts are never double-counted in "All accounts".
+  const totalDevices = !gridOwner.value
+    ? (deviceStore.facets?.total ?? deviceStore.owners.reduce((sum, o) => sum + o.count, 0))
+    : null
+  const allTitle = totalDevices !== null && totalDevices > 0 ? `${allLabel} · ${totalDevices}` : allLabel
   const items: Array<{ title: string; value: string | null }> = [
     { title: allTitle, value: null },
     ...deviceStore.owners.map((o) => ({
@@ -2719,6 +2743,14 @@ const ownerFilterItems = computed(() => {
   }
   return items
 })
+
+function isSharedToSelectedOwner(row: DeviceRow): boolean {
+  return Boolean(
+    gridOwner.value &&
+      row.owner_user_id !== gridOwner.value &&
+      row.shared_with_user_ids?.includes(gridOwner.value),
+  )
+}
 
 function ownerPrimaryLabel(row: DeviceRow): string {
   if (row.owner_display_name?.trim()) return row.owner_display_name.trim()

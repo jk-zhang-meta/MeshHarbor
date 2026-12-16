@@ -4,6 +4,7 @@
 //! Unified Smart Mesh VPN.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -15,21 +16,26 @@ use meshharbor_db::{
         DEFAULT_GATEWAY_DNS_PORT, DEFAULT_NON_ADMIN_MAX_CONCURRENT_FLOWS,
         DEFAULT_TRAFFIC_RESET_DAY, MAX_TRAFFIC_MULTIPLIER, VpnActivePathRecord, VpnCapsRecord,
         VpnGatewayApplyStateDb, VpnGatewayConfig, VpnGatewayModeDb, VpnLanFailPolicyDb,
-        VpnRouteModeDb, VpnTemplateDoc, VpnTransitChainSpecDb, VpnTransitModeDb, VpnTransitPolicy,
-        VpnUserGrant, VpnUserProfile,
+        VpnNodeCarrierUsageDoc, VpnRouteModeDb, VpnTemplateDoc, VpnTransitChainSpecDb,
+        VpnTransitModeDb, VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
     },
     sqlx,
 };
 use meshharbor_id::ObjectId;
 use meshharbor_remote_control::{
     models::{
-        AgentStatus, NodeRef, OverlayNode, RetiredWgKey, TemporaryMark, VpnIngressEndpointSpec,
-        VpnNodeRole, VpnNodeSecretConfig,
+        AgentStatus, CarrierBillingMode, NodeRef, OverlayNode, RetiredWgKey, TemporaryMark,
+        VpnCarrierUsageSummary, VpnIngressEndpointSpec, VpnNodeCapacity, VpnNodeRole,
+        VpnNodeSecretConfig,
     },
     signaling::CapVectorWire,
 };
+pub use meshharbor_remote_control::models::{
+    compute_carrier_billed_bytes, compute_carrier_raw_billed_bytes,
+};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, postgres::PgRow};
+use tokio::sync::OnceCell;
 
 use super::base::{DaoError, DaoResult, PgDaoHelpers, map_pg_err};
 
@@ -96,6 +102,207 @@ pub fn effective_traffic_used_bytes(grant: &VpnUserGrant, now_ms: i64) -> u64 {
         0
     } else {
         grant.traffic_used_bytes
+    }
+}
+
+/// Read-time effective per-node carrier usage snapshot after UTC billing-period rollover
+/// and inclusion of any unflushed in-memory byte deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EffectiveNodeCarrierUsage {
+    pub period_start_ms: i64,
+    pub used_tx_bytes: u64,
+    pub used_rx_bytes: u64,
+    pub calibrated_offset_bytes: i64,
+    pub used_bytes_billed: u64,
+}
+
+/// Compute the effective carrier usage for a node at `now_ms`, applying automatic
+/// UTC billing-period rollover (resetting `used_tx`, `used_rx`, and `calibrated_offset_bytes`
+/// to `0` once `period_start_ms < cur_period_start`) and adding any unflushed in-memory
+/// `(extra_tx, extra_rx)` deltas before evaluating `billing_mode`.
+pub fn effective_node_carrier_usage(
+    doc: Option<&VpnNodeCarrierUsageDoc>,
+    extra_tx: u64,
+    extra_rx: u64,
+    billing_mode: CarrierBillingMode,
+    reset_day: u8,
+    now_ms: i64,
+) -> EffectiveNodeCarrierUsage {
+    let cur_start = billing_period_start_ms(now_ms, reset_day);
+    let (period_start_ms, used_tx_bytes, used_rx_bytes, calibrated_offset_bytes) = match doc {
+        Some(d) if d.period_start_ms >= cur_start => (
+            d.period_start_ms,
+            d.used_tx_bytes.saturating_add(extra_tx),
+            d.used_rx_bytes.saturating_add(extra_rx),
+            d.calibrated_offset_bytes,
+        ),
+        _ => (cur_start, extra_tx, extra_rx, 0),
+    };
+    let used_bytes_billed = compute_carrier_billed_bytes(
+        billing_mode,
+        used_tx_bytes,
+        used_rx_bytes,
+        calibrated_offset_bytes,
+    );
+    EffectiveNodeCarrierUsage {
+        period_start_ms,
+        used_tx_bytes,
+        used_rx_bytes,
+        calibrated_offset_bytes,
+        used_bytes_billed,
+    }
+}
+
+/// Monotonic period-advancing state transition computed under a PostgreSQL row lock
+/// (`SELECT ... FOR UPDATE`) for `vpn_node_usage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarrierUsageTransition {
+    /// Target billing period is strictly older than the persisted row's period.
+    /// Must NEVER regress `period_start_ms` or overwrite the newer period.
+    StalePeriodIgnored,
+    /// Advance or stay on `period_start_ms` with updated counters.
+    Update {
+        period_start_ms: i64,
+        used_tx_bytes: u64,
+        used_rx_bytes: u64,
+        used_bytes_billed: u64,
+        calibrated_offset_bytes: i64,
+    },
+}
+
+/// Pure monotonic increment transition for `record_node_carrier_usage` under PG row lock.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_carrier_usage_increment(
+    existing_period_start_ms: i64,
+    existing_tx_bytes: u64,
+    existing_rx_bytes: u64,
+    existing_offset_bytes: i64,
+    delta_tx: u64,
+    delta_rx: u64,
+    billing_mode: CarrierBillingMode,
+    target_period_start_ms: i64,
+) -> CarrierUsageTransition {
+    if target_period_start_ms < existing_period_start_ms {
+        return CarrierUsageTransition::StalePeriodIgnored;
+    }
+    let (next_tx, next_rx, next_offset) = if existing_period_start_ms < target_period_start_ms {
+        (delta_tx, delta_rx, 0i64)
+    } else {
+        (
+            existing_tx_bytes.saturating_add(delta_tx),
+            existing_rx_bytes.saturating_add(delta_rx),
+            existing_offset_bytes,
+        )
+    };
+    let next_billed = compute_carrier_billed_bytes(billing_mode, next_tx, next_rx, next_offset);
+    CarrierUsageTransition::Update {
+        period_start_ms: target_period_start_ms,
+        used_tx_bytes: next_tx,
+        used_rx_bytes: next_rx,
+        used_bytes_billed: next_billed,
+        calibrated_offset_bytes: next_offset,
+    }
+}
+
+/// Pure monotonic calibration/reset transition for `calibrate_node_carrier_usage` under PG row lock.
+pub fn compute_carrier_usage_calibration(
+    existing_period_start_ms: i64,
+    existing_tx_bytes: u64,
+    existing_rx_bytes: u64,
+    target_used_bytes_billed: Option<u64>,
+    reset: bool,
+    billing_mode: CarrierBillingMode,
+    target_period_start_ms: i64,
+) -> CarrierUsageTransition {
+    if target_period_start_ms < existing_period_start_ms {
+        return CarrierUsageTransition::StalePeriodIgnored;
+    }
+    let (next_tx, next_rx, next_offset, next_billed) = if reset {
+        (0u64, 0u64, 0i64, 0u64)
+    } else {
+        let target = target_used_bytes_billed.unwrap_or(0);
+        let (cur_tx, cur_rx) = if existing_period_start_ms < target_period_start_ms {
+            (0u64, 0u64)
+        } else {
+            (existing_tx_bytes, existing_rx_bytes)
+        };
+        let offset = compute_carrier_calibration_offset(billing_mode, cur_tx, cur_rx, target);
+        let billed = compute_carrier_billed_bytes(billing_mode, cur_tx, cur_rx, offset);
+        (cur_tx, cur_rx, offset, billed)
+    };
+    CarrierUsageTransition::Update {
+        period_start_ms: target_period_start_ms,
+        used_tx_bytes: next_tx,
+        used_rx_bytes: next_rx,
+        used_bytes_billed: next_billed,
+        calibrated_offset_bytes: next_offset,
+    }
+}
+
+/// Compute signed `calibrated_offset_bytes` so that
+/// `compute_carrier_billed_bytes(mode, used_tx, used_rx, offset) == target_used_bytes_billed`.
+pub fn compute_carrier_calibration_offset(
+    billing_mode: CarrierBillingMode,
+    used_tx: u64,
+    used_rx: u64,
+    target_used_bytes_billed: u64,
+) -> i64 {
+    let raw = compute_carrier_raw_billed_bytes(billing_mode, used_tx, used_rx);
+    (i128::from(target_used_bytes_billed) - i128::from(raw))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// Ceiling number of days remaining until the next UTC carrier quota reset (`0..=31`).
+pub fn carrier_days_remaining(now_ms: i64, reset_day: u8) -> u8 {
+    let next_reset = next_billing_reset_ms(now_ms, reset_day);
+    let rem_ms = next_reset.saturating_sub(now_ms).max(0);
+    if rem_ms == 0 {
+        0
+    } else {
+        ((rem_ms.saturating_add(86_399_999)) / 86_400_000).clamp(1, 31) as u8
+    }
+}
+
+/// Compute `(carrier_hard_remaining_bytes, carrier_hard_exhausted)` for `VpnNodeAuthTablePayload`.
+pub fn carrier_hard_remaining_and_exhausted(
+    capacity: &VpnNodeCapacity,
+    used_bytes_billed: u64,
+) -> (Option<u64>, bool) {
+    match capacity.quota_threshold_bytes() {
+        Some((_, hard_bytes)) => (
+            Some(hard_bytes.saturating_sub(used_bytes_billed)),
+            used_bytes_billed >= hard_bytes,
+        ),
+        None => (None, false),
+    }
+}
+
+/// Build the admin-facing [`VpnCarrierUsageSummary`] from node capacity config and effective usage.
+pub fn build_carrier_usage_summary(
+    capacity: &VpnNodeCapacity,
+    eff: EffectiveNodeCarrierUsage,
+    now_ms: i64,
+) -> VpnCarrierUsageSummary {
+    let monthly_quota_bytes = capacity.monthly_quota_bytes.filter(|&q| q > 0);
+    let used_pct = monthly_quota_bytes.map(|q| ((eff.used_bytes_billed as f64) * 100.0) / (q as f64));
+    let (soft_throttled, hard_exhausted) = match capacity.quota_threshold_bytes() {
+        Some((soft_bytes, hard_bytes)) => (
+            eff.used_bytes_billed >= soft_bytes,
+            eff.used_bytes_billed >= hard_bytes,
+        ),
+        None => (false, false),
+    };
+    VpnCarrierUsageSummary {
+        period_start_ms: eff.period_start_ms,
+        used_tx_bytes: eff.used_tx_bytes,
+        used_rx_bytes: eff.used_rx_bytes,
+        used_bytes_billed: eff.used_bytes_billed,
+        calibrated_offset_bytes: eff.calibrated_offset_bytes,
+        monthly_quota_bytes,
+        used_pct,
+        soft_throttled,
+        hard_exhausted,
+        days_remaining: carrier_days_remaining(now_ms, capacity.quota_reset_day),
     }
 }
 
@@ -337,6 +544,12 @@ const VPN_GRANT_COLS: &str = "id, tenant_id, user_id, allowed_exit_node_ids, \
      traffic_quota_bytes, traffic_used_bytes, traffic_reset_day, traffic_period_start_ms, \
      device_limit, max_concurrent_flows, expires_at_ms, suspended, updated_by, updated_at";
 
+const VPN_GRANT_COLS_QUALIFIED: &str = "g.id, g.tenant_id, g.user_id, g.allowed_exit_node_ids, \
+     g.allowed_entry_node_ids, g.allow_direct_exit, g.credential_rev, g.speed_limit_mbps, \
+     g.traffic_quota_bytes, g.traffic_used_bytes, g.traffic_reset_day, g.traffic_period_start_ms, \
+     g.device_limit, g.max_concurrent_flows, g.expires_at_ms, g.suspended, g.updated_by, \
+     g.updated_at";
+
 const VPN_TRANSIT_POLICY_COLS: &str = "id, tenant_id, target_exit_node_id, target_user_id, mode, \
      pinned_entry_node_ids, protocol_order, forbid_direct_udp, transit_chains, fallback_to_auto, \
      revision, updated_by, updated_at";
@@ -349,6 +562,9 @@ const VPN_GATEWAY_CONFIG_COLS: &str = "id, tenant_id, agent_id, desired_rev, ena
      cn_bypass, ipv6_redir, adblock_enabled, dns_port, allow_lan_proxy, entitlement_user_id, \
      applied_rev, apply_state, apply_error, applied_at, active_paths, live_caps, updated_by, \
      updated_at";
+
+const VPN_NODE_USAGE_COLS: &str = "id, tenant_id, node_id, period_start_ms, used_tx_bytes, \
+     used_rx_bytes, used_bytes_billed, calibrated_offset_bytes, updated_at";
 
 const OVERLAY_NODE_COLS: &str = "id, tenant_id, network_id, node_ref_kind, node_ref_id, \
      machine_id, name, overlay_ip, wg_public_key, key_epoch, key_issued_at, key_ttl_secs, \
@@ -624,6 +840,24 @@ fn row_to_gateway_config(row: &PgRow) -> DaoResult<VpnGatewayConfig> {
     })
 }
 
+fn row_to_node_carrier_usage(row: &PgRow) -> DaoResult<VpnNodeCarrierUsageDoc> {
+    let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
+    let used_tx_bytes: i64 = row.try_get("used_tx_bytes").map_err(map_pg_err)?;
+    let used_rx_bytes: i64 = row.try_get("used_rx_bytes").map_err(map_pg_err)?;
+    let used_bytes_billed: i64 = row.try_get("used_bytes_billed").map_err(map_pg_err)?;
+    Ok(VpnNodeCarrierUsageDoc {
+        id: Some(id),
+        tenant_id: row.try_get("tenant_id").map_err(map_pg_err)?,
+        node_id: row.try_get("node_id").map_err(map_pg_err)?,
+        period_start_ms: row.try_get("period_start_ms").map_err(map_pg_err)?,
+        used_tx_bytes: used_tx_bytes.max(0) as u64,
+        used_rx_bytes: used_rx_bytes.max(0) as u64,
+        used_bytes_billed: used_bytes_billed.max(0) as u64,
+        calibrated_offset_bytes: row.try_get("calibrated_offset_bytes").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
 fn row_to_overlay_node(row: &PgRow) -> DaoResult<OverlayNode> {
     let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
     let node_ref_kind: String = row.try_get("node_ref_kind").map_err(map_pg_err)?;
@@ -742,19 +976,352 @@ fn resolve_profile_cas_mode(expected_revision: Option<u64>) -> DaoResult<Profile
 
 /// Unified DAO for Smart Mesh VPN tables (`vpn_user_grants`,
 /// `vpn_transit_policies`, `vpn_user_profiles`, `vpn_gateway_configs`,
-/// `vpn_templates`) plus atomic VPN secret/revision and node-provisioning helpers.
+/// `vpn_templates`, `vpn_node_usage`) plus atomic VPN secret/revision and node-provisioning helpers.
 #[derive(Clone)]
 pub struct VpnDao {
     db: Database,
+    node_usage_table_ready: Arc<OnceCell<()>>,
 }
 
 impl VpnDao {
     pub fn new(db: &Database) -> Self {
-        Self { db: db.clone() }
+        Self {
+            db: db.clone(),
+            node_usage_table_ready: Arc::new(OnceCell::new()),
+        }
     }
 
     pub fn db(&self) -> &Database {
         &self.db
+    }
+
+    /// Lazily and idempotently ensure the dedicated `vpn_node_usage` table exists in
+    /// the current PostgreSQL schema without requiring an out-of-band SQL migration.
+    async fn ensure_node_usage_table(&self) -> DaoResult<()> {
+        self.node_usage_table_ready
+            .get_or_try_init(|| async {
+                let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.vpn_node_usage_ddl'))",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS vpn_node_usage (
+                         id TEXT PRIMARY KEY,
+                         tenant_id TEXT NOT NULL,
+                         node_id TEXT NOT NULL,
+                         period_start_ms BIGINT NOT NULL DEFAULT 0,
+                         used_tx_bytes BIGINT NOT NULL DEFAULT 0,
+                         used_rx_bytes BIGINT NOT NULL DEFAULT 0,
+                         used_bytes_billed BIGINT NOT NULL DEFAULT 0,
+                         calibrated_offset_bytes BIGINT NOT NULL DEFAULT 0,
+                         updated_at TIMESTAMPTZ NOT NULL
+                     )",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                sqlx::query(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_vpn_node_usage_tenant_node
+                         ON vpn_node_usage (tenant_id, node_id)",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+                tx.commit().await.map_err(map_pg_err)?;
+                Ok::<(), DaoError>(())
+            })
+            .await
+            .copied()
+    }
+
+    // ── Per-node carrier traffic usage (`vpn_node_usage`) ───────────────────
+
+    pub async fn find_node_usage(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+    ) -> DaoResult<Option<VpnNodeCarrierUsageDoc>> {
+        self.ensure_node_usage_table().await?;
+        let sql = format!(
+            "SELECT {VPN_NODE_USAGE_COLS} FROM vpn_node_usage \
+             WHERE tenant_id = $1 AND node_id = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(node_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_node_carrier_usage).transpose()
+    }
+
+    pub async fn find_all_tenant_node_usage(
+        &self,
+        tenant_id: ObjectId,
+    ) -> DaoResult<Vec<VpnNodeCarrierUsageDoc>> {
+        self.ensure_node_usage_table().await?;
+        let sql = format!(
+            "SELECT {VPN_NODE_USAGE_COLS} FROM vpn_node_usage \
+             WHERE tenant_id = $1 ORDER BY node_id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_node_carrier_usage).collect()
+    }
+
+    /// Atomically apply `(delta_tx, delta_rx)` to `(tenant_id, node_id)` in `vpn_node_usage`,
+    /// handling UTC billing-period rollover (resetting counters & `calibrated_offset_bytes`
+    /// to `0` when `existing.period_start_ms < cur_period_start`) and enforcing strict monotonic
+    /// period advancement under PostgreSQL row lock (ignoring stale-period writes without
+    /// regressing `period_start_ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_node_carrier_usage(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        delta_tx: u64,
+        delta_rx: u64,
+        billing_mode: CarrierBillingMode,
+        reset_day: u8,
+        now_ms: i64,
+    ) -> DaoResult<VpnNodeCarrierUsageDoc> {
+        let cur_start = billing_period_start_ms(now_ms, reset_day);
+        self.record_node_carrier_usage_for_period(
+            tenant_id,
+            node_id,
+            delta_tx,
+            delta_rx,
+            billing_mode,
+            cur_start,
+        )
+        .await
+    }
+
+    /// Atomically apply `(delta_tx, delta_rx)` tagged with an explicit `target_period_start_ms`
+    /// to `(tenant_id, node_id)` in `vpn_node_usage`.
+    ///
+    /// Under `SELECT ... FOR UPDATE`:
+    /// - If `target_period_start_ms < existing.period_start_ms`, the write is stale and is
+    ///   monotonically ignored (returns `existing` untouched; never regresses `period_start_ms`).
+    /// - If `target_period_start_ms > existing.period_start_ms`, rolls the row forward to
+    ///   `target_period_start_ms` starting cleanly from `(delta_tx, delta_rx, offset=0)`.
+    /// - If equal, adds `(delta_tx, delta_rx)` in place.
+    pub async fn record_node_carrier_usage_for_period(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        delta_tx: u64,
+        delta_rx: u64,
+        billing_mode: CarrierBillingMode,
+        target_period_start_ms: i64,
+    ) -> DaoResult<VpnNodeCarrierUsageDoc> {
+        self.ensure_node_usage_table().await?;
+        let now = meshharbor_id::now_ms_truncated();
+        let new_id = ObjectId::new();
+
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        sqlx::query(
+            "INSERT INTO vpn_node_usage (
+                 id, tenant_id, node_id, period_start_ms,
+                 used_tx_bytes, used_rx_bytes, used_bytes_billed,
+                 calibrated_offset_bytes, updated_at
+             )
+             VALUES ($1, $2, $3, $4, 0, 0, 0, 0, $5)
+             ON CONFLICT (tenant_id, node_id) DO NOTHING",
+        )
+        .bind(new_id)
+        .bind(tenant_id)
+        .bind(node_id)
+        .bind(target_period_start_ms)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let select_sql = format!(
+            "SELECT {VPN_NODE_USAGE_COLS} FROM vpn_node_usage \
+             WHERE tenant_id = $1 AND node_id = $2 FOR UPDATE"
+        );
+        let existing_row = sqlx::query(&select_sql)
+            .bind(tenant_id)
+            .bind(node_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        let existing = row_to_node_carrier_usage(&existing_row)?;
+
+        let CarrierUsageTransition::Update {
+            period_start_ms,
+            used_tx_bytes: next_tx,
+            used_rx_bytes: next_rx,
+            used_bytes_billed: next_billed,
+            calibrated_offset_bytes: next_offset,
+        } = compute_carrier_usage_increment(
+            existing.period_start_ms,
+            existing.used_tx_bytes,
+            existing.used_rx_bytes,
+            existing.calibrated_offset_bytes,
+            delta_tx,
+            delta_rx,
+            billing_mode,
+            target_period_start_ms,
+        )
+        else {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(existing);
+        };
+
+        let update_sql = format!(
+            "UPDATE vpn_node_usage
+             SET period_start_ms = $3,
+                 used_tx_bytes = $4,
+                 used_rx_bytes = $5,
+                 used_bytes_billed = $6,
+                 calibrated_offset_bytes = $7,
+                 updated_at = $8
+             WHERE tenant_id = $1 AND node_id = $2 AND period_start_ms <= $3
+             RETURNING {VPN_NODE_USAGE_COLS}"
+        );
+        let updated_row = sqlx::query(&update_sql)
+            .bind(tenant_id)
+            .bind(node_id)
+            .bind(period_start_ms)
+            .bind(i64::try_from(next_tx).unwrap_or(i64::MAX))
+            .bind(i64::try_from(next_rx).unwrap_or(i64::MAX))
+            .bind(i64::try_from(next_billed).unwrap_or(i64::MAX))
+            .bind(next_offset)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        row_to_node_carrier_usage(&updated_row)
+    }
+
+    /// Admin calibration or reset for `(tenant_id, node_id)` in `vpn_node_usage`:
+    /// - If `reset == true`: zeroes `used_tx_bytes`, `used_rx_bytes`, `calibrated_offset_bytes`,
+    ///   and `used_bytes_billed` in the active billing period.
+    /// - Else if `target_used_bytes_billed == Some(target)`: computes
+    ///   `calibrated_offset_bytes = target - raw_billed` so `used_bytes_billed == target`
+    ///   immediately while preserving cumulative physical `(used_tx_bytes, used_rx_bytes)`.
+    ///
+    /// Enforces monotonic period advancement under `SELECT ... FOR UPDATE`: if the caller's
+    /// computed `cur_start < existing.period_start_ms`, returns [`DaoError::Conflict`] without
+    /// modifying or regressing the persisted row.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn calibrate_node_carrier_usage(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        target_used_bytes_billed: Option<u64>,
+        reset: bool,
+        billing_mode: CarrierBillingMode,
+        reset_day: u8,
+        now_ms: i64,
+    ) -> DaoResult<VpnNodeCarrierUsageDoc> {
+        if !reset && target_used_bytes_billed.is_none() {
+            return Err(DaoError::Validation(
+                "either reset=true or used_bytes_billed must be provided".to_string(),
+            ));
+        }
+        if let Some(t) = target_used_bytes_billed
+            && t > i64::MAX as u64
+        {
+            return Err(DaoError::Validation(
+                "used_bytes_billed exceeds maximum supported value".to_string(),
+            ));
+        }
+
+        self.ensure_node_usage_table().await?;
+        let cur_start = billing_period_start_ms(now_ms, reset_day);
+        let now = meshharbor_id::now_ms_truncated();
+        let new_id = ObjectId::new();
+
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        sqlx::query(
+            "INSERT INTO vpn_node_usage (
+                 id, tenant_id, node_id, period_start_ms,
+                 used_tx_bytes, used_rx_bytes, used_bytes_billed,
+                 calibrated_offset_bytes, updated_at
+             )
+             VALUES ($1, $2, $3, $4, 0, 0, 0, 0, $5)
+             ON CONFLICT (tenant_id, node_id) DO NOTHING",
+        )
+        .bind(new_id)
+        .bind(tenant_id)
+        .bind(node_id)
+        .bind(cur_start)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let select_sql = format!(
+            "SELECT {VPN_NODE_USAGE_COLS} FROM vpn_node_usage \
+             WHERE tenant_id = $1 AND node_id = $2 FOR UPDATE"
+        );
+        let existing_row = sqlx::query(&select_sql)
+            .bind(tenant_id)
+            .bind(node_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        let existing = row_to_node_carrier_usage(&existing_row)?;
+
+        let CarrierUsageTransition::Update {
+            period_start_ms,
+            used_tx_bytes: next_tx,
+            used_rx_bytes: next_rx,
+            used_bytes_billed: next_billed,
+            calibrated_offset_bytes: next_offset,
+        } = compute_carrier_usage_calibration(
+            existing.period_start_ms,
+            existing.used_tx_bytes,
+            existing.used_rx_bytes,
+            target_used_bytes_billed,
+            reset,
+            billing_mode,
+            cur_start,
+        )
+        else {
+            let _ = tx.rollback().await;
+            return Err(DaoError::Conflict(
+                "cannot calibrate carrier usage for a stale billing period older than persisted period"
+                    .to_string(),
+            ));
+        };
+
+        let update_sql = format!(
+            "UPDATE vpn_node_usage
+             SET period_start_ms = $3,
+                 used_tx_bytes = $4,
+                 used_rx_bytes = $5,
+                 used_bytes_billed = $6,
+                 calibrated_offset_bytes = $7,
+                 updated_at = $8
+             WHERE tenant_id = $1 AND node_id = $2 AND period_start_ms <= $3
+             RETURNING {VPN_NODE_USAGE_COLS}"
+        );
+        let updated_row = sqlx::query(&update_sql)
+            .bind(tenant_id)
+            .bind(node_id)
+            .bind(period_start_ms)
+            .bind(i64::try_from(next_tx).unwrap_or(i64::MAX))
+            .bind(i64::try_from(next_rx).unwrap_or(i64::MAX))
+            .bind(i64::try_from(next_billed).unwrap_or(i64::MAX))
+            .bind(next_offset)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        row_to_node_carrier_usage(&updated_row)
     }
 
     // ── Server-hosted VPN routing templates (`vpn_templates`) ───────────────
@@ -952,6 +1519,56 @@ impl VpnDao {
             .await
             .map_err(map_pg_err)?;
         rows.iter().map(row_to_grant).collect()
+    }
+
+    /// List all active (non-suspended, non-expired, non-empty exit allowlist)
+    /// VPN user grants for `user_id` across active (non-deleted, non-archived)
+    /// tenants, ordered most-recently-updated first.
+    ///
+    /// Used by cross-tenant VPN hub grant fallback when a user's personal tenant
+    /// has no local VPN grant and no active VPN nodes.
+    pub async fn list_active_grants_for_user(
+        &self,
+        user_id: ObjectId,
+        now_ms: i64,
+    ) -> DaoResult<Vec<VpnUserGrant>> {
+        let sql = format!(
+            "SELECT {VPN_GRANT_COLS_QUALIFIED} \
+             FROM vpn_user_grants g \
+             INNER JOIN tenants t ON t.id = g.tenant_id \
+             WHERE g.user_id = $1 \
+               AND g.suspended = FALSE \
+               AND (g.expires_at_ms IS NULL OR g.expires_at_ms > $2) \
+               AND cardinality(g.allowed_exit_node_ids) > 0 \
+               AND t.deleted_at IS NULL \
+               AND t.is_archived IS NOT TRUE \
+             ORDER BY g.updated_at DESC, g.tenant_id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(now_ms)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_grant).collect()
+    }
+
+    /// Delete `(tenant_id, user_id)`'s VPN grant row if present (returns `true` if deleted).
+    /// Used on org member removal so kicked members do not retain stale VPN grants.
+    pub async fn delete_grant(
+        &self,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<bool> {
+        let res = sqlx::query(
+            "DELETE FROM vpn_user_grants WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Atomically upsert a user's dual-dimension grant and increment `credential_rev`
@@ -2396,5 +3013,265 @@ mod tests {
             assert_eq!(vpn_role_from_str(vpn_role_to_str(role)).unwrap(), role);
         }
         assert!(vpn_role_from_str("bogus").is_err());
+    }
+
+    #[test]
+    fn carrier_usage_rollover_calibration_and_threshold_helpers() {
+        let ts = |y: i32, m: u32, d: u32, h: u32| -> i64 {
+            Utc.with_ymd_and_hms(y, m, d, h, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let feb_15 = ts(2026, 2, 15, 0);
+        let mar_14 = ts(2026, 3, 14, 12);
+        let mar_15 = ts(2026, 3, 15, 0);
+
+        // Doc from Feb 15 period with 100 GiB TX, 300 GiB RX, and +50 GiB admin calibration offset.
+        let doc = VpnNodeCarrierUsageDoc {
+            id: Some(ObjectId::new()),
+            tenant_id: ObjectId::new(),
+            node_id: ObjectId::new(),
+            period_start_ms: feb_15,
+            used_tx_bytes: 100_000,
+            used_rx_bytes: 300_000,
+            used_bytes_billed: 850_000,
+            calibrated_offset_bytes: 50_000,
+            updated_at: meshharbor_id::now_ms_truncated(),
+        };
+
+        // Before rollover (Mar 14): preserves existing counters + offset + unflushed delta.
+        let before = effective_node_carrier_usage(
+            Some(&doc),
+            10_000,
+            20_000,
+            CarrierBillingMode::Bidirectional2x,
+            15,
+            mar_14,
+        );
+        assert_eq!(before.period_start_ms, feb_15);
+        assert_eq!(before.used_tx_bytes, 110_000);
+        assert_eq!(before.used_rx_bytes, 320_000);
+        assert_eq!(before.calibrated_offset_bytes, 50_000);
+        assert_eq!(before.used_bytes_billed, 2 * (110_000 + 320_000) + 50_000);
+
+        // Switching billing_mode immediately recomputes billed bytes from physical TX/RX + offset.
+        let single_leg = effective_node_carrier_usage(
+            Some(&doc),
+            0,
+            0,
+            CarrierBillingMode::SingleLegEgress,
+            15,
+            mar_14,
+        );
+        assert_eq!(single_leg.used_bytes_billed, 350_000);
+
+        // On/after rollover (Mar 15): resets counters AND calibrated_offset_bytes to 0!
+        let after = effective_node_carrier_usage(
+            Some(&doc),
+            5_000,
+            15_000,
+            CarrierBillingMode::Bidirectional2x,
+            15,
+            mar_15,
+        );
+        assert_eq!(after.period_start_ms, mar_15);
+        assert_eq!(after.used_tx_bytes, 5_000);
+        assert_eq!(after.used_rx_bytes, 15_000);
+        assert_eq!(after.calibrated_offset_bytes, 0);
+        assert_eq!(after.used_bytes_billed, 40_000);
+
+        // Signed calibration offset hits exact target (both up and down).
+        let up_offset =
+            compute_carrier_calibration_offset(CarrierBillingMode::Bidirectional2x, 100, 200, 1_000);
+        assert_eq!(up_offset, 400);
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::Bidirectional2x, 100, 200, up_offset),
+            1_000
+        );
+        let down_offset =
+            compute_carrier_calibration_offset(CarrierBillingMode::Bidirectional2x, 100, 200, 250);
+        assert_eq!(down_offset, -350);
+        assert_eq!(
+            compute_carrier_billed_bytes(
+                CarrierBillingMode::Bidirectional2x,
+                100,
+                200,
+                down_offset
+            ),
+            250
+        );
+
+        // Soft/hard limit thresholds & carrier_hard_remaining_bytes
+        let cap = VpnNodeCapacity {
+            monthly_quota_bytes: Some(1_000_000_000),
+            quota_reset_day: 15,
+            soft_limit_pct: 80,
+            hard_limit_pct: 95,
+            ..Default::default()
+        };
+        assert_eq!(
+            carrier_hard_remaining_and_exhausted(&cap, 900_000_000),
+            (Some(50_000_000), false)
+        );
+        assert_eq!(
+            carrier_hard_remaining_and_exhausted(&cap, 950_000_000),
+            (Some(0), true)
+        );
+        assert_eq!(
+            carrier_hard_remaining_and_exhausted(&VpnNodeCapacity::default(), 950_000_000),
+            (None, false)
+        );
+
+        let summary_soft = build_carrier_usage_summary(
+            &cap,
+            EffectiveNodeCarrierUsage {
+                period_start_ms: feb_15,
+                used_tx_bytes: 200_000_000,
+                used_rx_bytes: 200_000_000,
+                calibrated_offset_bytes: 0,
+                used_bytes_billed: 800_000_000,
+            },
+            mar_14,
+        );
+        assert!(summary_soft.soft_throttled);
+        assert!(!summary_soft.hard_exhausted);
+        assert_eq!(summary_soft.days_remaining, 1);
+    }
+
+    #[test]
+    fn carrier_usage_period_transitions_are_strictly_monotonic() {
+        let ts = |y: i32, m: u32, d: u32| -> i64 {
+            Utc.with_ymd_and_hms(y, m, d, 0, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let apr_1 = ts(2026, 4, 1);
+        let may_1 = ts(2026, 5, 1);
+        let jun_1 = ts(2026, 6, 1);
+
+        // Stale increment (apr_1 < may_1) MUST be ignored monotonically — never regress period_start_ms!
+        assert_eq!(
+            compute_carrier_usage_increment(
+                may_1,
+                100,
+                200,
+                50,
+                999,
+                888,
+                CarrierBillingMode::Bidirectional2x,
+                apr_1,
+            ),
+            CarrierUsageTransition::StalePeriodIgnored
+        );
+
+        // Same-period increment (may_1 == may_1) accumulates TX/RX and keeps offset.
+        assert_eq!(
+            compute_carrier_usage_increment(
+                may_1,
+                100,
+                200,
+                50,
+                10,
+                20,
+                CarrierBillingMode::Bidirectional2x,
+                may_1,
+            ),
+            CarrierUsageTransition::Update {
+                period_start_ms: may_1,
+                used_tx_bytes: 110,
+                used_rx_bytes: 220,
+                used_bytes_billed: 2 * (110 + 220) + 50,
+                calibrated_offset_bytes: 50,
+            }
+        );
+
+        // Forward rollover increment (jun_1 > may_1) resets counters & offset to new delta only.
+        assert_eq!(
+            compute_carrier_usage_increment(
+                may_1,
+                100,
+                200,
+                50,
+                10,
+                20,
+                CarrierBillingMode::Bidirectional2x,
+                jun_1,
+            ),
+            CarrierUsageTransition::Update {
+                period_start_ms: jun_1,
+                used_tx_bytes: 10,
+                used_rx_bytes: 20,
+                used_bytes_billed: 60,
+                calibrated_offset_bytes: 0,
+            }
+        );
+
+        // Stale calibration (both target and reset) for apr_1 < may_1 MUST be rejected!
+        assert_eq!(
+            compute_carrier_usage_calibration(
+                may_1,
+                100,
+                200,
+                Some(500),
+                false,
+                CarrierBillingMode::Bidirectional2x,
+                apr_1,
+            ),
+            CarrierUsageTransition::StalePeriodIgnored
+        );
+        assert_eq!(
+            compute_carrier_usage_calibration(
+                may_1,
+                100,
+                200,
+                None,
+                true,
+                CarrierBillingMode::Bidirectional2x,
+                apr_1,
+            ),
+            CarrierUsageTransition::StalePeriodIgnored
+        );
+
+        // Same-period calibration preserves physical TX/RX and solves exact offset.
+        assert_eq!(
+            compute_carrier_usage_calibration(
+                may_1,
+                100,
+                200,
+                Some(1_000),
+                false,
+                CarrierBillingMode::Bidirectional2x,
+                may_1,
+            ),
+            CarrierUsageTransition::Update {
+                period_start_ms: may_1,
+                used_tx_bytes: 100,
+                used_rx_bytes: 200,
+                used_bytes_billed: 1_000,
+                calibrated_offset_bytes: 400,
+            }
+        );
+
+        // Forward-period calibration resets physical TX/RX to (0, 0) and sets offset = target.
+        assert_eq!(
+            compute_carrier_usage_calibration(
+                may_1,
+                100,
+                200,
+                Some(1_000),
+                false,
+                CarrierBillingMode::Bidirectional2x,
+                jun_1,
+            ),
+            CarrierUsageTransition::Update {
+                period_start_ms: jun_1,
+                used_tx_bytes: 0,
+                used_rx_bytes: 0,
+                used_bytes_billed: 1_000,
+                calibrated_offset_bytes: 1_000,
+            }
+        );
     }
 }

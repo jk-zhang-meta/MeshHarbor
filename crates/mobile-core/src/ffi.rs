@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use base64::Engine as _;
 use meshharbor_remote_control::models::{
-    VpnIngressEndpointSpec, VpnRouteMode, VpnTopologyNode, VpnTopologyPayload, VpnTransitMode,
-    VpnTransitPolicyWire, VpnUserProfileWire,
+    TrafficPolicy as WireTrafficPolicy, VpnIngressEndpointSpec, VpnNodeScheduleHint, VpnRouteMode,
+    VpnTopologyNode, VpnTopologyPayload, VpnTransitMode, VpnTransitPolicyWire,
+    VpnUserProfileWire,
 };
 use meshharbor_vpn_core::templates::{
     DEFAULT_TEMPLATE_ID, NONE_TEMPLATE_ID, TemplatePreset, VpnTemplatePayload,
@@ -19,8 +20,9 @@ use meshharbor_vpn_core::templates::{
 };
 use sha2::{Digest, Sha256};
 use meshharbor_vpn_core::topology::{
-    AdminTransitPolicy, ScopedTransitPolicy, TransitPolicyMode, VpnEntryNodeInfo, VpnExitNodeInfo,
-    VpnProtocolEndpoint, VpnTopologySnapshot, VpnTransitChainSpec, resolve_default_transit_policy,
+    AdminTransitPolicy, NodeScheduleHint, ScopedTransitPolicy, TrafficPolicy as CoreTrafficPolicy,
+    TransitPolicyMode, VpnEntryNodeInfo, VpnExitNodeInfo, VpnProtocolEndpoint,
+    VpnTopologySnapshot, VpnTransitChainSpec, resolve_default_transit_policy,
     resolve_transit_policy_for_exit,
 };
 use parking_lot::RwLock;
@@ -2573,6 +2575,7 @@ impl MhMobileHandle {
                             mode: tag.mode.clone(),
                             hop_names: Vec::new(),
                             chain_name: None,
+                            ..Default::default()
                         }
                     })
                 });
@@ -2994,6 +2997,32 @@ fn wire_policies_to_scoped(policies: &[VpnTransitPolicyWire]) -> Vec<ScopedTrans
         .collect()
 }
 
+fn wire_schedule_hint_to_core(hint: Option<&VpnNodeScheduleHint>) -> NodeScheduleHint {
+    let Some(h) = hint else {
+        return NodeScheduleHint::default();
+    };
+    NodeScheduleHint {
+        priority: h.priority,
+        cpu_cores: h.cpu_cores,
+        memory_mb: h.memory_mb,
+        max_bandwidth_mbps: h.max_bandwidth_mbps,
+        traffic_policy: match h.traffic_policy {
+            WireTrafficPolicy::All => CoreTrafficPolicy::All,
+            WireTrafficPolicy::InteractiveOnly => CoreTrafficPolicy::InteractiveOnly,
+            WireTrafficPolicy::BulkPreferred => CoreTrafficPolicy::BulkPreferred,
+        },
+        bw_util_pct: h.bw_util_pct,
+        cpu_util_pct: h.cpu_util_pct,
+        mem_util_pct: h.mem_util_pct,
+        quota_used_pct: h.quota_used_pct,
+        quota_elapsed_pct: h.quota_elapsed_pct,
+        soft_limit_pct: h.soft_limit_pct,
+        hard_limit_pct: h.hard_limit_pct,
+        soft_throttled: h.soft_throttled,
+        hard_exhausted: h.hard_exhausted,
+    }
+}
+
 pub(crate) fn topology_payload_to_snapshot(
     payload: &VpnTopologyPayload,
     server_url: &str,
@@ -3032,6 +3061,7 @@ pub(crate) fn topology_payload_to_snapshot(
                     .iter()
                     .map(|ep| ingress_endpoint_to_vpn_core(ep, node))
                     .collect(),
+                schedule_hint: wire_schedule_hint_to_core(node.schedule_hint.as_ref()),
             }
         })
         .collect();
@@ -3086,6 +3116,7 @@ pub(crate) fn topology_payload_to_snapshot(
                 online: node.online,
                 rtt_ms: None,
                 endpoints,
+                schedule_hint: wire_schedule_hint_to_core(node.schedule_hint.as_ref()),
             }
         })
         .collect();
@@ -4086,6 +4117,7 @@ mod tests {
             mode: "direct".into(),
             hop_names: Vec::new(),
             chain_name: None,
+            ..Default::default()
         };
         assert_eq!(
             format_friendly_exit_label(&node, Some(&path)),
@@ -4539,6 +4571,7 @@ mod tests {
             updated_at: Some("2026-12-15T00:00:00Z".into()),
             groups,
             rules,
+            ..Default::default()
         }
     }
 

@@ -941,6 +941,10 @@
       "methods": "PUT"
     },
     {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/nodes/{node_id}/calibrate-quota",
+      "methods": "POST"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/vpn/admin/templates/{template_id}",
       "methods": "PUT"
     },
@@ -1018,6 +1022,14 @@
     },
     {
       "path": "/api/user/{user_id}",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/vpn/core/artifacts/{filename}",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/vpn/core/manifest",
       "methods": "GET,HEAD"
     },
     {

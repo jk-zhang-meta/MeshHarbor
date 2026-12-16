@@ -2568,6 +2568,18 @@ pub enum ClientMsg {
         vpn_flow_port: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vpn_public_host: Option<String>,
+        #[serde(default)]
+        tx_bps: u64,
+        #[serde(default)]
+        rx_bps: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entry_loads: Vec<crate::models::EntryLoadSummaryWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        core_engine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        core_version: Option<String>,
+        #[serde(default)]
+        tls_fallback_enabled: bool,
     },
 
     /// Unified Smart Mesh VPN — correlated latency probe reply to a server
@@ -2582,7 +2594,8 @@ pub enum ClientMsg {
     },
 
     /// Unified Smart Mesh VPN — periodic (~30 s) per-account traffic & active device
-    /// usage accounting report sent by Entry/Exit nodes.
+    /// usage accounting report sent by Entry/Exit nodes, plus additive per-node
+    /// carrier usage & live host telemetry.
     #[serde(rename = "rc:vpn.usage_report")]
     VpnUsageReport {
         node_id: String,
@@ -2590,6 +2603,8 @@ pub enum ClientMsg {
         period_ms: u64,
         #[serde(default)]
         records: Vec<crate::models::VpnUserUsageDelta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_carrier: Option<crate::models::VpnNodeCarrierDelta>,
     },
 }
 
@@ -11858,6 +11873,8 @@ mod fr130_wire_tests {
                 transport: "vless_reality".into(),
                 rtt_ms: Some(42),
                 healthy: true,
+                traffic_class: Some("interactive".into()),
+                active_flows: 3,
             }],
             live_caps: Some(vpn_caps.clone()),
             vpn_endpoints: vec![VpnIngressEndpointSpec {
@@ -11872,6 +11889,12 @@ mod fr130_wire_tests {
             }],
             vpn_flow_port: Some(41650),
             vpn_public_host: Some("203.0.113.10".into()),
+            tx_bps: 12_345,
+            rx_bps: 67_890,
+            entry_loads: vec![],
+            core_engine: Some("mihomo-itachi".into()),
+            core_version: Some("v1.19.32-agg-v3-discovery-dns (itachi-tls-fallback)".into()),
+            tls_fallback_enabled: true,
         };
         assert_eq!(status.wire_tag(), "rc:vpn.gateway_status");
         assert_eq!(status.namespace(), Owner::Network);
@@ -11909,11 +11932,22 @@ mod fr130_wire_tests {
                 active_client_ips: vec!["203.0.113.5".into()],
                 active_flows: 12,
             }],
+            node_carrier: Some(crate::models::VpnNodeCarrierDelta {
+                uplink_bytes: 1_048_576,
+                downlink_bytes: 4_194_304,
+                live_tx_bps: 35_000,
+                live_rx_bps: 140_000,
+                host_cpu_cores: Some(4),
+                host_memory_mb: Some(8192),
+                host_cpu_pct: Some(25),
+                host_mem_pct: Some(40),
+            }),
         };
         assert_eq!(usage_report.wire_tag(), "rc:vpn.usage_report");
         assert_eq!(usage_report.namespace(), Owner::Network);
         let usage_json = serde_json::to_string(&usage_report).unwrap();
         assert!(usage_json.contains(r#""t":"rc:vpn.usage_report""#));
+        assert!(usage_json.contains(r#""node_carrier""#));
         let usage_back: ClientMsg = serde_json::from_str(&usage_json).unwrap();
         assert_eq!(usage_back.wire_tag(), "rc:vpn.usage_report");
         assert!(matches!(
@@ -11922,7 +11956,24 @@ mod fr130_wire_tests {
                 ref node_id,
                 period_ms: 30_000,
                 ref records,
-            } if node_id == "n1" && records.len() == 1 && records[0].tx_bytes == 1_048_576
+                node_carrier: Some(ref nc),
+            } if node_id == "n1"
+                && records.len() == 1
+                && records[0].tx_bytes == 1_048_576
+                && nc.downlink_bytes == 4_194_304
+                && nc.host_cpu_cores == Some(4)
+        ));
+        // Backward compat: legacy usage_report without `node_carrier` deserializes with `None`.
+        let legacy_usage: ClientMsg = serde_json::from_str(
+            r#"{"t":"rc:vpn.usage_report","node_id":"n1","period_ms":30000,"records":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_usage,
+            ClientMsg::VpnUsageReport {
+                node_carrier: None,
+                ..
+            }
         ));
 
         let topo_payload = VpnTopologyPayload {
@@ -11945,6 +11996,22 @@ mod fr130_wire_tests {
                 supports_udp: true,
                 supports_ipv6: false,
                 traffic_multiplier: 3.0,
+                schedule_hint: Some(crate::models::VpnNodeScheduleHint {
+                    priority: 75,
+                    cpu_cores: Some(4),
+                    memory_mb: Some(8192),
+                    max_bandwidth_mbps: Some(1000),
+                    traffic_policy: crate::models::TrafficPolicy::InteractiveOnly,
+                    bw_util_pct: 25,
+                    cpu_util_pct: 15,
+                    mem_util_pct: 30,
+                    quota_used_pct: Some(85),
+                    quota_elapsed_pct: 50,
+                    soft_limit_pct: 80,
+                    hard_limit_pct: 95,
+                    soft_throttled: true,
+                    hard_exhausted: false,
+                }),
             }],
             entries: vec![],
             regions: vec![],
@@ -12029,13 +12096,24 @@ mod fr130_wire_tests {
                 }],
                 node_secret_config: None,
                 transit_routes: vec![],
+                carrier_billing_mode: crate::models::CarrierBillingMode::EgressOnly,
+                carrier_hard_remaining_bytes: Some(50_000_000),
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 12_000_000,
+                carrier_period_downlink_bytes: 34_000_000,
             }),
         };
         let auth_json = serde_json::to_string(&auth_msg).unwrap();
         assert!(auth_json.contains(r#""t":"rc:vpn.node_auth""#));
         assert!(matches!(
             serde_json::from_str::<ServerMsg>(&auth_json).unwrap(),
-            ServerMsg::VpnNodeAuthTable { payload } if payload.revision == 5
+            ServerMsg::VpnNodeAuthTable { payload }
+                if payload.revision == 5
+                    && payload.carrier_billing_mode == crate::models::CarrierBillingMode::EgressOnly
+                    && payload.carrier_hard_remaining_bytes == Some(50_000_000)
+                    && !payload.carrier_hard_exhausted
+                    && payload.carrier_period_uplink_bytes == 12_000_000
+                    && payload.carrier_period_downlink_bytes == 34_000_000
         ));
 
         let gw_msg = ServerMsg::VpnGatewayConfig {

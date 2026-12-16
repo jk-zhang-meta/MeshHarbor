@@ -4790,6 +4790,28 @@ impl Hub {
             .collect()
     }
 
+    /// Snapshot all locally-connected agents across ALL tenants that advertise `vpn_caps: Some(_)`.
+    /// Returns `(agent_id, agent_tenant_id, vpn_caps)` so cross-tenant VPN hub grants can push
+    /// topology updates to a grantee's personal-tenant devices without moving them into the hub org.
+    pub fn connected_vpn_agents_all(
+        &self,
+    ) -> Vec<(
+        ObjectId,
+        ObjectId,
+        meshharbor_remote_control::models::VpnCaps,
+    )> {
+        self.inner
+            .agents
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .vpn_caps
+                    .clone()
+                    .map(|caps| (*entry.key(), entry.tenant_id, caps))
+            })
+            .collect()
+    }
+
     /// Register the post-construction `"vpn_sync"` applier channel owned by
     /// `meshharbor-mod-network` so cross-pod Redis `ctrl` events wake local fan-out.
     pub fn register_vpn_sync_sender(&self, tx: mpsc::Sender<serde_json::Value>) {
@@ -12871,6 +12893,11 @@ mod ice_zone_gate_tests {
                 entries: vec![],
                 node_secret_config: None,
                 transit_routes: vec![],
+                carrier_billing_mode: Default::default(),
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
             }),
         };
         assert!(matches!(

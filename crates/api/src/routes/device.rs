@@ -24,13 +24,14 @@ use axum::{
     extract::{Path, Query, State},
 };
 use chrono::{DateTime, Utc};
-use meshharbor_db::models::{Tenant, User};
+use meshharbor_db::models::{DeviceShareGrant, Tenant, User};
 use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
     Agent, AgentStatus, DeviceListFacets, FacetBucket, InviteWindow, NetworkZone, NodeRef, OsKind,
     OverlayNode, TunnelClient, VpnNodeRole,
 };
 use meshharbor_services::dao::base::{DaoError, map_pg_err};
+use meshharbor_services::dao::device_share::DeviceShareDao;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
@@ -136,6 +137,11 @@ pub struct DeviceRow {
     pub owner_display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_username: Option<String>,
+    /// Platform-admin cross-tenant view only: user IDs with an active (unrevoked,
+    /// unexpired) device share grant for this device. Omitted when empty or for
+    /// non-admin callers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with_user_ids: Vec<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_sync: Option<meshharbor_mod_fleet::name_sync::NameSyncView>,
@@ -257,36 +263,119 @@ pub(crate) fn resolve_device_list_scope(
     }
 }
 
-/// Compute distinct pre-pagination owner facets for the Account Filter.
+/// Group active (unrevoked, unexpired, tenant-and-owner-matched) device share
+/// recipients by `device_id`. Excludes self-shares and deduplicates deterministically.
+pub(crate) fn collect_active_share_recipients_by_device(
+    grants: &[DeviceShareGrant],
+    agent_owner_tenant: &HashMap<ObjectId, (ObjectId, ObjectId)>,
+    now: DateTime<Utc>,
+) -> HashMap<ObjectId, Vec<ObjectId>> {
+    let mut by_device: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    for g in grants {
+        if !g.live_at(now) {
+            continue;
+        }
+        if g.recipient_user_id == g.owner_user_id {
+            continue;
+        }
+        if agent_owner_tenant.get(&g.device_id) != Some(&(g.tenant_id, g.owner_user_id)) {
+            continue;
+        }
+        by_device
+            .entry(g.device_id)
+            .or_default()
+            .push(g.recipient_user_id);
+    }
+    for recipients in by_device.values_mut() {
+        recipients.sort();
+        recipients.dedup();
+    }
+    by_device
+}
+
+/// Compute distinct pre-pagination owner facets for the Account Filter,
+/// counting both owned devices and (in platform-admin cross-tenant view)
+/// devices actively shared to each user (deduplicated per device).
 /// Sorted with `current_user_id` first, then by device count descending, then
 /// display label / user_id ascending for deterministic tiebreaking.
 pub(crate) fn compute_owner_facets(
     rows: &[DeviceRow],
+    users_by_id: &HashMap<ObjectId, User>,
     current_user_id: &str,
 ) -> Vec<DeviceOwnerFacet> {
+    let users_by_hex: HashMap<String, &User> = users_by_id
+        .iter()
+        .map(|(id, u)| (id.to_hex(), u))
+        .collect();
     let mut by_owner: HashMap<&str, DeviceOwnerFacet> = HashMap::new();
+    let mut seen_devices: HashMap<&str, HashSet<(&'static str, &str)>> = HashMap::new();
+
+    let fill_user_meta = |entry: &mut DeviceOwnerFacet, uid: &str| {
+        if let Some(user) = users_by_hex.get(uid) {
+            if entry.email.is_none() && !user.email.trim().is_empty() {
+                entry.email = Some(user.email.clone());
+            }
+            if entry.display_name.is_none() && !user.display_name.trim().is_empty() {
+                entry.display_name = Some(user.display_name.clone());
+            }
+            if entry.username.is_none() && !user.username.trim().is_empty() {
+                entry.username = Some(user.username.clone());
+            }
+        }
+    };
+
     for row in rows {
-        if row.owner_user_id.is_empty() {
-            continue;
+        let device_key = (row.kind, row.id.as_str());
+        if !row.owner_user_id.is_empty()
+            && seen_devices
+                .entry(row.owner_user_id.as_str())
+                .or_default()
+                .insert(device_key)
+        {
+            let entry = by_owner
+                .entry(row.owner_user_id.as_str())
+                .or_insert_with(|| DeviceOwnerFacet {
+                    user_id: row.owner_user_id.clone(),
+                    email: row.owner_email.clone(),
+                    display_name: row.owner_display_name.clone(),
+                    username: row.owner_username.clone(),
+                    count: 0,
+                });
+            entry.count += 1;
+            if entry.email.is_none() {
+                entry.email = row.owner_email.clone();
+            }
+            if entry.display_name.is_none() {
+                entry.display_name = row.owner_display_name.clone();
+            }
+            if entry.username.is_none() {
+                entry.username = row.owner_username.clone();
+            }
+            fill_user_meta(entry, row.owner_user_id.as_str());
         }
-        let entry = by_owner
-            .entry(row.owner_user_id.as_str())
-            .or_insert_with(|| DeviceOwnerFacet {
-                user_id: row.owner_user_id.clone(),
-                email: row.owner_email.clone(),
-                display_name: row.owner_display_name.clone(),
-                username: row.owner_username.clone(),
-                count: 0,
-            });
-        entry.count += 1;
-        if entry.email.is_none() {
-            entry.email = row.owner_email.clone();
-        }
-        if entry.display_name.is_none() {
-            entry.display_name = row.owner_display_name.clone();
-        }
-        if entry.username.is_none() {
-            entry.username = row.owner_username.clone();
+
+        for recipient_uid in &row.shared_with_user_ids {
+            if recipient_uid.is_empty() {
+                continue;
+            }
+            if !seen_devices
+                .entry(recipient_uid.as_str())
+                .or_default()
+                .insert(device_key)
+            {
+                continue;
+            }
+            let entry = by_owner
+                .entry(recipient_uid.as_str())
+                .or_insert_with(|| DeviceOwnerFacet {
+                    user_id: recipient_uid.clone(),
+                    email: None,
+                    display_name: None,
+                    username: None,
+                    count: 0,
+                });
+            entry.count += 1;
+            fill_user_meta(entry, recipient_uid.as_str());
         }
     }
     let mut facets: Vec<DeviceOwnerFacet> = by_owner.into_values().collect();
@@ -318,13 +407,17 @@ pub(crate) fn compute_owner_facets(
     facets
 }
 
-/// Filter assembled device rows by `owner_user_id` before pagination.
+/// Filter assembled device rows by `owner_user_id` before pagination, matching
+/// devices owned by `owner_user_id` as well as devices actively shared to them
+/// (populated only in the platform-admin cross-tenant view).
 pub(crate) fn filter_rows_by_owner(
     mut rows: Vec<DeviceRow>,
     owner_user_id: Option<&str>,
 ) -> Vec<DeviceRow> {
     if let Some(owner) = owner_user_id {
-        rows.retain(|r| r.owner_user_id == owner);
+        rows.retain(|r| {
+            r.owner_user_id == owner || r.shared_with_user_ids.iter().any(|uid| uid == owner)
+        });
     }
     rows
 }
@@ -543,11 +636,35 @@ pub async fn list_devices(
         (agents, clients, nodes, invites)
     };
 
-    // Batch-load owner user records once across all rows (zero N+1 queries).
+    // Platform-admin cross-tenant view only: load active (unrevoked, unexpired)
+    // device share grants in ONE batched query so Account Filter includes devices
+    // actively shared to a user. Non-admins never receive share annotations.
+    let share_recipients_by_device: HashMap<ObjectId, Vec<ObjectId>> =
+        if cross_tenant && !agents.is_empty() {
+            let now = now_ms_truncated();
+            let agent_ids: Vec<ObjectId> = agents.iter().filter_map(|a| a.id).collect();
+            let agent_owner_tenant: HashMap<ObjectId, (ObjectId, ObjectId)> = agents
+                .iter()
+                .filter_map(|a| a.id.map(|id| (id, (a.tenant_id, a.owner_user_id))))
+                .collect();
+            let active_grants = DeviceShareDao::new(&state.core.db)
+                .list_active_for_devices(&agent_ids, now)
+                .await?;
+            collect_active_share_recipients_by_device(&active_grants, &agent_owner_tenant, now)
+        } else {
+            HashMap::new()
+        };
+
+    // Batch-load owner + active share recipient user records once across all rows (zero N+1 queries).
     let owner_ids: Vec<ObjectId> = agents
         .iter()
         .map(|a| a.owner_user_id)
         .chain(clients.iter().map(|c| c.owner_user_id))
+        .chain(
+            share_recipients_by_device
+                .values()
+                .flat_map(|v| v.iter().copied()),
+        )
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -594,6 +711,9 @@ pub async fn list_devices(
         let dns_domain = dns_domain_by_tenant.get(&row_tid).map(String::as_str);
         let mut row = agent_row(fleet, zones, a, presence, is_online, node, dns_domain);
         row.invite = aid.and_then(|i| invites.remove(&i));
+        if let Some(recipients) = aid.and_then(|i| share_recipients_by_device.get(&i)) {
+            row.shared_with_user_ids = recipients.iter().map(ObjectId::to_hex).collect();
+        }
         enrich_row_metadata(&mut row, &tenants_by_id, &users_by_id, row_tid, owner_oid);
         rows.push(row);
     }
@@ -611,7 +731,7 @@ pub async fn list_devices(
         rows.push(row);
     }
 
-    let owners = compute_owner_facets(&rows, &auth.user_id.to_hex());
+    let owners = compute_owner_facets(&rows, &users_by_id, &auth.user_id.to_hex());
     let rows = filter_rows_by_owner(rows, owner_filter.as_deref());
     let facets = compute_device_facets(&rows);
     let page = apply_query(rows, &query);
@@ -1392,6 +1512,7 @@ pub(crate) fn agent_row(
         owner_email: None,
         owner_display_name: None,
         owner_username: None,
+        shared_with_user_ids: Vec::new(),
         name_sync,
         name: a.name,
         display_name: a.display_name,
@@ -1476,6 +1597,7 @@ pub(crate) fn client_row(
         owner_email: None,
         owner_display_name: None,
         owner_username: None,
+        shared_with_user_ids: Vec::new(),
         name_sync: None,
         name: c.name,
         display_name: c.display_name,
@@ -1674,6 +1796,7 @@ mod tests {
             owner_email: owner_email.map(str::to_string),
             owner_display_name: owner_display_name.map(str::to_string),
             owner_username: Some(format!("user_{owner_user_id}")),
+            shared_with_user_ids: Vec::new(),
             name: format!("dev-{id}"),
             name_sync: None,
             display_name: None,
@@ -1746,7 +1869,7 @@ mod tests {
         ];
 
         // Pre-pagination facets: admin first (count 1), then Alice (count 3), then Bob (count 2).
-        let facets = compute_owner_facets(&rows, admin_id);
+        let facets = compute_owner_facets(&rows, &HashMap::new(), admin_id);
         assert_eq!(facets.len(), 3);
         assert_eq!(facets[0].user_id, admin_id);
         assert_eq!(facets[0].count, 1);
@@ -1963,6 +2086,233 @@ mod tests {
         assert!(run(DeviceListQuery { tag: Some("prod,lab".into()), ..Default::default() }).is_empty());
     }
 
+    fn sample_user(id: ObjectId, email: &str, display_name: &str, username: &str) -> User {
+        let now = now_ms_truncated();
+        User {
+            id: Some(id),
+            security_rev: Some(1),
+            email: email.to_string(),
+            unverified_email: None,
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            avatar: None,
+            bio: None,
+            password_hash: None,
+            status: Default::default(),
+            presence: Default::default(),
+            locale: "en-US".to_string(),
+            timezone: "UTC".to_string(),
+            is_verified: true,
+            account_approval: Default::default(),
+            is_mfa_enabled: false,
+            last_active_at: None,
+            oauth_providers: Vec::new(),
+            notification_preferences: Default::default(),
+            tutorial: Default::default(),
+            signup_attribution: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }
+    }
+
+    fn sample_share_grant(
+        device_id: ObjectId,
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        recipient_user_id: ObjectId,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        revoked_at: Option<DateTime<Utc>>,
+    ) -> DeviceShareGrant {
+        DeviceShareGrant {
+            id: Some(ObjectId::new()),
+            device_id,
+            tenant_id,
+            owner_user_id,
+            recipient_user_id,
+            permissions: meshharbor_db::models::DeviceSharePermissions {
+                ssh: true,
+                ..Default::default()
+            },
+            tcp_ports: Vec::new(),
+            created_at,
+            expires_at,
+            revoked_at,
+            revision: 0,
+            ssh_account: Some("dev".to_string()),
+        }
+    }
+
+    #[test]
+    fn share_aware_admin_owner_filter_returns_owned_and_shared_devices_and_deduplicates_facets() {
+        let now = now_ms_truncated();
+        let future = now + chrono::Duration::days(365);
+        let past = now - chrono::Duration::hours(1);
+
+        let admin_tid = ObjectId::new();
+        let chentao_tid = ObjectId::new();
+        let admin_uid = ObjectId::new();
+        let chentao_uid = ObjectId::new();
+        let zhida_uid = ObjectId::new();
+        let share_only_uid = ObjectId::new();
+
+        let mac_mini_id = ObjectId::new();
+        let houston_chentao_id = ObjectId::new();
+        let houston_host_id = ObjectId::new();
+        let houston_zhida_id = ObjectId::new();
+
+        let agent_owner_tenant: HashMap<ObjectId, (ObjectId, ObjectId)> = HashMap::from([
+            (mac_mini_id, (chentao_tid, chentao_uid)),
+            (houston_chentao_id, (admin_tid, admin_uid)),
+            (houston_host_id, (admin_tid, admin_uid)),
+            (houston_zhida_id, (admin_tid, admin_uid)),
+        ]);
+
+        let grants = vec![
+            // Active shares for chentaocao (including a duplicate grant on houston-chentao to test dedup)
+            sample_share_grant(houston_chentao_id, admin_tid, admin_uid, chentao_uid, past, future, None),
+            sample_share_grant(houston_chentao_id, admin_tid, admin_uid, chentao_uid, past, future, None),
+            sample_share_grant(houston_host_id, admin_tid, admin_uid, chentao_uid, past, future, None),
+            // Active share for zhida
+            sample_share_grant(houston_zhida_id, admin_tid, admin_uid, zhida_uid, past, future, None),
+            // Active share for a user who owns ZERO devices
+            sample_share_grant(houston_host_id, admin_tid, admin_uid, share_only_uid, past, future, None),
+            // Self-share must be ignored so owner is never double-counted
+            sample_share_grant(mac_mini_id, chentao_tid, chentao_uid, chentao_uid, past, future, None),
+        ];
+
+        let recipients = collect_active_share_recipients_by_device(&grants, &agent_owner_tenant, now);
+        assert_eq!(recipients.get(&houston_chentao_id), Some(&vec![chentao_uid]));
+        assert_eq!(recipients.get(&mac_mini_id), None);
+
+        let users_by_id: HashMap<ObjectId, User> = HashMap::from([
+            (admin_uid, sample_user(admin_uid, "admin@itachi.fans", "Admin", "admin")),
+            (chentao_uid, sample_user(chentao_uid, "chentaocao@itachi.fans", "Chentao", "chentaocao")),
+            (zhida_uid, sample_user(zhida_uid, "zhidazhou@itachi.fans", "Zhida", "zhidazhou")),
+            (share_only_uid, sample_user(share_only_uid, "guest@itachi.fans", "ShareOnly", "shareonly")),
+        ]);
+
+        let make_row = |did: ObjectId, tid: ObjectId, owner: ObjectId, name: &str| {
+            let u = &users_by_id[&owner];
+            let mut r = sample_row(
+                &did.to_hex(),
+                &tid.to_hex(),
+                Some("Org"),
+                &owner.to_hex(),
+                Some(&u.email),
+                Some(&u.display_name),
+            );
+            r.name = name.to_string();
+            if let Some(rec) = recipients.get(&did) {
+                r.shared_with_user_ids = rec.iter().map(ObjectId::to_hex).collect();
+            }
+            r
+        };
+
+        let rows = vec![
+            make_row(mac_mini_id, chentao_tid, chentao_uid, "Chentaos-Mac-mini"),
+            make_row(houston_chentao_id, admin_tid, admin_uid, "houston-chentao"),
+            make_row(houston_host_id, admin_tid, admin_uid, "houston-host"),
+            make_row(houston_zhida_id, admin_tid, admin_uid, "houston-zhida"),
+        ];
+
+        // Pre-pagination facets:
+        // - admin: 3 owned (first because current_user_id == admin)
+        // - chentaocao: 3 (1 owned Chentaos-Mac-mini + 2 shared houston-chentao & houston-host)
+        // - share_only_uid: 1 (0 owned + 1 shared houston-host, still appears with metadata!)
+        // - zhida_uid: 1 (0 owned + 1 shared houston-zhida)
+        let facets = compute_owner_facets(&rows, &users_by_id, &admin_uid.to_hex());
+        assert_eq!(facets.len(), 4);
+        assert_eq!(facets[0].user_id, admin_uid.to_hex());
+        assert_eq!(facets[0].count, 3);
+        let chentao_facet = facets.iter().find(|f| f.user_id == chentao_uid.to_hex()).unwrap();
+        assert_eq!(chentao_facet.count, 3);
+        assert_eq!(chentao_facet.email.as_deref(), Some("chentaocao@itachi.fans"));
+        let share_only_facet = facets
+            .iter()
+            .find(|f| f.user_id == share_only_uid.to_hex())
+            .expect("share-only recipient must appear in owner facets");
+        assert_eq!(share_only_facet.count, 1);
+        assert_eq!(share_only_facet.email.as_deref(), Some("guest@itachi.fans"));
+        assert_eq!(share_only_facet.display_name.as_deref(), Some("ShareOnly"));
+
+        // Filtering by chentaocao returns owned Mac mini + shared houston-chentao + houston-host,
+        // and does NOT include houston-zhida.
+        let chentao_rows = filter_rows_by_owner(
+            rows.iter().map(clone_row).collect(),
+            Some(&chentao_uid.to_hex()),
+        );
+        let chentao_names: HashSet<&str> = chentao_rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            chentao_names,
+            HashSet::from(["Chentaos-Mac-mini", "houston-chentao", "houston-host"])
+        );
+
+        // Filtering by share-only user returns ONLY houston-host.
+        let share_only_rows = filter_rows_by_owner(rows, Some(&share_only_uid.to_hex()));
+        assert_eq!(share_only_rows.len(), 1);
+        assert_eq!(share_only_rows[0].name, "houston-host");
+    }
+
+    #[test]
+    fn revoked_expired_future_and_mismatched_shares_are_excluded_from_admin_filter() {
+        let now = now_ms_truncated();
+        let past = now - chrono::Duration::hours(2);
+        let expired = now - chrono::Duration::seconds(1);
+        let future = now + chrono::Duration::hours(24);
+        let later_future = now + chrono::Duration::hours(48);
+
+        let admin_tid = ObjectId::new();
+        let other_tid = ObjectId::new();
+        let admin_uid = ObjectId::new();
+        let other_owner = ObjectId::new();
+        let active_recipient = ObjectId::new();
+        let revoked_recipient = ObjectId::new();
+        let expired_recipient = ObjectId::new();
+        let future_recipient = ObjectId::new();
+        let moved_tenant_recipient = ObjectId::new();
+        let changed_owner_recipient = ObjectId::new();
+        let device_id = ObjectId::new();
+
+        let agent_owner_tenant = HashMap::from([(device_id, (admin_tid, admin_uid))]);
+
+        let grants = vec![
+            // Active
+            sample_share_grant(device_id, admin_tid, admin_uid, active_recipient, past, future, None),
+            // Revoked
+            sample_share_grant(device_id, admin_tid, admin_uid, revoked_recipient, past, future, Some(now)),
+            // Expired (expires_at <= now)
+            sample_share_grant(device_id, admin_tid, admin_uid, expired_recipient, past, expired, None),
+            // Boundary expired (expires_at == now)
+            sample_share_grant(device_id, admin_tid, admin_uid, expired_recipient, past, now, None),
+            // Not yet active (created_at > now)
+            sample_share_grant(device_id, admin_tid, admin_uid, future_recipient, future, later_future, None),
+            // Device moved to different tenant
+            sample_share_grant(device_id, other_tid, admin_uid, moved_tenant_recipient, past, future, None),
+            // Device reassigned to different owner
+            sample_share_grant(device_id, admin_tid, other_owner, changed_owner_recipient, past, future, None),
+        ];
+
+        let recipients = collect_active_share_recipients_by_device(&grants, &agent_owner_tenant, now);
+        assert_eq!(recipients.get(&device_id), Some(&vec![active_recipient]));
+    }
+
+    #[test]
+    fn non_admin_scope_fails_closed_and_omits_shared_with_user_ids_when_empty() {
+        // Non-platform-admin NEVER gets cross-tenant scope (and therefore never loads share grants).
+        assert!(!resolve_device_list_scope(false, None).unwrap());
+        assert!(!resolve_device_list_scope(false, Some("all")).unwrap());
+
+        // Backwards-compatible serialization: empty `shared_with_user_ids` is omitted from JSON.
+        let row = sample_row("d1", "t1", Some("Personal"), "u1", Some("u1@example.com"), Some("U1"));
+        let json = serde_json::to_value(&row).unwrap();
+        assert!(
+            json.get("shared_with_user_ids").is_none(),
+            "empty shared_with_user_ids must be omitted for backwards compatibility"
+        );
+    }
+
     fn clone_row(r: &DeviceRow) -> DeviceRow {
         DeviceRow {
             kind: r.kind,
@@ -1973,6 +2323,7 @@ mod tests {
             owner_email: r.owner_email.clone(),
             owner_display_name: r.owner_display_name.clone(),
             owner_username: r.owner_username.clone(),
+            shared_with_user_ids: r.shared_with_user_ids.clone(),
             name: r.name.clone(),
             name_sync: None,
             display_name: r.display_name.clone(),

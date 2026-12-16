@@ -2,9 +2,62 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
   <div class="clash-proxies-shell">
-    <!-- Compact Clash Verge Rev + Apple Native Proxies Toolbar -->
+    <!-- 2-Zone Clash Verge Rev × MeshHarbor Proxies Toolbar -->
     <div class="clash-toolbar mb-3">
-      <div class="d-flex align-center flex-wrap ga-2 flex-grow-1">
+      <!-- Left Zone: Template Switcher + SHA + Sync -->
+      <div class="clash-toolbar-left">
+        <v-btn-toggle
+          :model-value="normalizedPreset"
+          mandatory
+          density="compact"
+          variant="outlined"
+          divided
+          class="mh-segmented"
+          data-testid="vpn-template-switcher"
+          @update:model-value="(val) => val && emit('update:preset', String(val))"
+        >
+          <v-btn
+            v-for="item in templateChoices"
+            :key="item.id"
+            :value="item.id"
+            size="small"
+            :data-testid="`vpn-template-btn-${item.id}`"
+          >
+            {{ item.label }}
+          </v-btn>
+        </v-btn-toggle>
+
+        <span
+          v-if="shortTemplateSha"
+          class="clash-sha-pill mh-mono"
+          data-testid="vpn-proxies-template-sha"
+        >
+          #{{ shortTemplateSha }}
+        </span>
+
+        <v-tooltip
+          v-if="showSync"
+          :text="t('mh.vpn.templates.syncBtn')"
+          location="bottom"
+        >
+          <template #activator="{ props: tooltipProps }">
+            <v-btn
+              v-bind="tooltipProps"
+              icon="mdi-sync"
+              size="small"
+              variant="outlined"
+              class="clash-sync-btn"
+              :loading="loadingTemplate"
+              :aria-label="t('mh.vpn.templates.syncBtn')"
+              data-testid="vpn-proxies-sync-template-btn"
+              @click="emit('syncTemplate')"
+            />
+          </template>
+        </v-tooltip>
+      </div>
+
+      <!-- Right Zone: Compact Search + 3-Way Sort + Columns + Density + Hide Unavailable + Expand + Test All -->
+      <div class="clash-toolbar-right">
         <v-text-field
           v-model="search"
           density="compact"
@@ -14,6 +67,7 @@
           prepend-inner-icon="mdi-magnify"
           :placeholder="t('mh.vpn.groups.searchPlaceholder')"
           class="clash-search-input"
+          data-testid="vpn-proxies-search-input"
         />
 
         <v-btn-toggle
@@ -21,61 +75,108 @@
           mandatory
           density="compact"
           variant="outlined"
-          color="primary"
           divided
-          class="clash-segmented"
+          class="mh-segmented"
+          data-testid="vpn-proxies-sort-toggle"
         >
-          <v-btn value="default" size="small">
+          <v-btn value="default" size="small" data-testid="vpn-proxies-sort-default">
             {{ t('mh.vpn.groups.sortDefault') }}
           </v-btn>
-          <v-btn value="latency" size="small">
+          <v-btn value="latency" size="small" data-testid="vpn-proxies-sort-latency">
             {{ t('mh.vpn.groups.sortLatency') }}
           </v-btn>
+          <v-btn value="name" size="small" data-testid="vpn-proxies-sort-name">
+            {{ t('mh.vpn.groups.sortName') }}
+          </v-btn>
         </v-btn-toggle>
+
+        <v-btn-toggle
+          v-model="columnLayout"
+          mandatory
+          density="compact"
+          variant="outlined"
+          divided
+          class="mh-segmented clash-cols-toggle"
+          :aria-label="t('mh.vpn.groups.colsLabel')"
+          data-testid="vpn-proxies-columns-toggle"
+        >
+          <v-btn value="auto" size="small" data-testid="vpn-proxies-cols-auto">
+            {{ t('mh.vpn.groups.colsAuto') }}
+          </v-btn>
+          <v-btn value="2" size="small" data-testid="vpn-proxies-cols-2">
+            2
+          </v-btn>
+          <v-btn value="3" size="small" data-testid="vpn-proxies-cols-3">
+            3
+          </v-btn>
+          <v-btn value="4" size="small" data-testid="vpn-proxies-cols-4">
+            4
+          </v-btn>
+        </v-btn-toggle>
+
+        <v-btn-toggle
+          v-model="cardDensity"
+          mandatory
+          density="compact"
+          variant="outlined"
+          divided
+          class="mh-segmented"
+          :aria-label="t('mh.vpn.groups.densityLabel')"
+          data-testid="vpn-proxies-density-toggle"
+        >
+          <v-btn value="basic" size="small" data-testid="vpn-proxies-density-basic">
+            {{ t('mh.vpn.groups.densityBasic') }}
+          </v-btn>
+          <v-btn value="detail" size="small" data-testid="vpn-proxies-density-detail">
+            {{ t('mh.vpn.groups.densityDetail') }}
+          </v-btn>
+        </v-btn-toggle>
+
+        <v-tooltip :text="t('mh.vpn.groups.hideUnavailable')" location="bottom">
+          <template #activator="{ props: tooltipProps }">
+            <v-btn
+              v-bind="tooltipProps"
+              :icon="hideUnavailable ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
+              size="small"
+              :variant="hideUnavailable ? 'tonal' : 'outlined'"
+              :color="hideUnavailable ? 'primary' : undefined"
+              class="clash-icon-toggle-btn"
+              :aria-pressed="hideUnavailable"
+              :aria-label="t('mh.vpn.groups.hideUnavailable')"
+              data-testid="vpn-proxies-hide-unavailable-btn"
+              @click="hideUnavailable = !hideUnavailable"
+            />
+          </template>
+        </v-tooltip>
 
         <v-btn
           size="small"
           variant="outlined"
           :prepend-icon="allExpanded ? 'mdi-unfold-less-horizontal' : 'mdi-unfold-more-horizontal'"
+          data-testid="vpn-proxies-expand-all-btn"
           @click="toggleExpandAll"
         >
           {{ allExpanded ? t('mh.vpn.groups.collapseAll') : t('mh.vpn.groups.expandAll') }}
         </v-btn>
-      </div>
 
-      <div class="d-flex align-center flex-wrap ga-2">
-        <v-btn-toggle
-          :model-value="normalizedPreset"
-          mandatory
-          density="compact"
-          color="primary"
-          variant="outlined"
-          divided
-          class="clash-segmented"
-          @update:model-value="(val) => val && emit('update:preset', String(val))"
+        <span
+          v-if="showProbe"
+          class="d-inline-flex"
+          :title="probeDisabled && probeHint ? probeHint : undefined"
         >
           <v-btn
-            v-for="item in templateChoices"
-            :key="item.id"
-            :value="item.id"
             size="small"
+            variant="tonal"
+            color="primary"
+            prepend-icon="mdi-flash"
+            :loading="probing"
+            :disabled="probeDisabled"
+            data-testid="vpn-proxies-test-all-btn"
+            @click="emit('probe')"
           >
-            {{ item.label }}
+            {{ t('mh.vpn.actions.probeAll') }}
           </v-btn>
-        </v-btn-toggle>
-
-        <v-btn
-          v-if="showProbe"
-          size="small"
-          variant="tonal"
-          color="primary"
-          prepend-icon="mdi-flash"
-          :loading="probing"
-          :disabled="probeDisabled"
-          @click="emit('probe')"
-        >
-          {{ t('mh.vpn.actions.probeAll') }}
-        </v-btn>
+        </span>
       </div>
     </div>
 
@@ -108,11 +209,14 @@
         :data-testid="`vpn-proxy-group-${group.name}`"
       >
         <!-- Group Header -->
-        <button
-          type="button"
+        <div
+          role="button"
+          tabindex="0"
           class="clash-group-header"
           :aria-expanded="isGroupExpanded(group.name)"
           @click="toggleGroup(group.name)"
+          @keydown.enter.prevent="toggleGroup(group.name)"
+          @keydown.space.prevent="toggleGroup(group.name)"
         >
           <div class="d-flex align-center ga-2 min-width-0">
             <v-icon size="18" class="clash-group-chevron text-medium-emphasis">
@@ -131,22 +235,35 @@
             >
               <v-icon size="12">mdi-lock-outline</v-icon>
             </span>
-            <span class="text-caption text-medium-emphasis clash-tabular">
-              {{ group.options.length }}
+            <span class="clash-count-label mh-tabular">
+              {{
+                hideUnavailable && visibleOptionsFor(group).length !== group.options.length
+                  ? `${visibleOptionsFor(group).length}/${group.options.length}`
+                  : group.options.length
+              }}
             </span>
           </div>
 
-          <div class="d-flex align-center ga-2 flex-shrink-0">
+          <div class="d-flex align-center ga-1 flex-shrink-0">
             <span class="clash-selected-pill text-truncate" :title="group.selected">
               {{ group.selected }}
             </span>
             <span
-              v-if="latencyForOption(group.selected) !== null"
-              class="clash-latency-pill clash-tabular"
-              :class="latencyTierClass(latencyForOption(group.selected))"
+              v-if="latencyForOption(group.selected) !== null || isOptionTimedOut(group.selected)"
+              class="clash-latency-pill mh-tabular"
+              :class="optionLatencyTierClass(group.selected)"
             >
-              {{ formatLatency(latencyForOption(group.selected)) }}
+              {{ formatOptionLatency(group.selected) }}
             </span>
+            <v-btn
+              icon="mdi-crosshairs-gps"
+              size="x-small"
+              variant="text"
+              :title="t('mh.vpn.groups.locateActive')"
+              :aria-label="t('mh.vpn.groups.locateActive')"
+              :data-testid="`vpn-group-locate-${group.name}`"
+              @click.stop="locateSelectedInGroup(group)"
+            />
             <v-btn
               v-if="showProbe"
               icon="mdi-flash"
@@ -154,61 +271,126 @@
               variant="text"
               color="primary"
               :disabled="probeDisabled || probing"
-              :title="t('mh.vpn.actions.probe')"
-              @click.stop="emit('probe')"
+              :title="probeDisabled && probeHint ? probeHint : t('mh.vpn.actions.probe')"
+              :data-testid="`vpn-group-probe-${group.name}`"
+              @click.stop="onProbeGroup(group.name)"
             />
           </div>
-        </button>
+        </div>
 
         <!-- Expanded Clickable 2–4 Column Node Card Grid -->
         <div v-if="isGroupExpanded(group.name)" class="clash-group-body">
-          <div v-if="sortedOptionsFor(group).length" class="clash-node-grid">
+          <div
+            v-if="visibleOptionsFor(group).length"
+            class="clash-node-grid"
+            :class="columnGridClass"
+            :data-columns="columnLayout"
+            data-testid="vpn-proxy-group-grid"
+          >
             <button
-              v-for="opt in sortedOptionsFor(group)"
+              v-for="opt in visibleOptionsFor(group)"
               :key="opt"
+              :ref="(el) => setNodeCardRef(group.name, opt, el)"
               type="button"
               class="clash-node-card"
               :class="{
                 'clash-node-card--selected': group.selected === opt,
                 'clash-node-card--readonly': !group.editable,
+                'clash-node-card--exhausted': exitHardExhausted(opt),
+                'clash-node-card--basic': cardDensity === 'basic',
+                'clash-node-card--located': locatedNodeKey === nodeRefKey(group.name, opt),
               }"
               :disabled="!group.editable"
               :aria-pressed="group.selected === opt"
+              :data-node-name="opt"
+              data-testid="vpn-proxy-node-card"
               @click="onSelectGroup(group, opt)"
             >
               <div class="clash-node-card-top">
-                <span class="clash-node-name text-truncate" :title="opt">
-                  {{ opt }}
-                </span>
-                <v-icon
-                  v-if="group.selected === opt"
-                  size="15"
-                  color="primary"
-                  class="flex-shrink-0"
-                >
-                  mdi-check-circle
-                </v-icon>
+                <div class="d-flex align-center ga-2 min-width-0">
+                  <span
+                    v-if="cardDensity === 'basic' && exitOnlineState(opt) !== null"
+                    class="mh-presence__dot clash-node-dot"
+                    :class="
+                      exitHardExhausted(opt)
+                        ? 'clash-node-dot--exhausted'
+                        : exitOnlineState(opt)
+                          ? 'mh-presence--online'
+                          : 'mh-presence--offline'
+                    "
+                    aria-hidden="true"
+                  />
+                  <span class="clash-node-name text-truncate" :title="opt">
+                    {{ opt }}
+                  </span>
+                </div>
+                <div class="d-flex align-center ga-2 flex-shrink-0">
+                  <span
+                    v-if="cardDensity === 'basic'"
+                    class="clash-node-rtt mh-tabular"
+                    :class="optionLatencyTierClass(opt)"
+                  >
+                    {{ formatOptionLatency(opt) }}
+                  </span>
+                  <v-icon
+                    v-if="group.selected === opt"
+                    size="15"
+                    color="primary"
+                    class="flex-shrink-0"
+                  >
+                    mdi-check-circle
+                  </v-icon>
+                </div>
               </div>
-              <div class="clash-node-card-meta">
-                <span class="clash-node-kind">
+              <div
+                v-if="cardDensity === 'detail'"
+                class="clash-node-card-meta"
+                data-testid="vpn-node-submeta"
+              >
+                <span class="clash-node-kind text-truncate">
                   <span
                     v-if="exitOnlineState(opt) !== null"
-                    class="clash-status-dot"
-                    :class="exitOnlineState(opt) ? 'clash-status-dot--online' : 'clash-status-dot--offline'"
+                    class="mh-presence__dot clash-node-dot"
+                    :class="
+                      exitHardExhausted(opt)
+                        ? 'clash-node-dot--exhausted'
+                        : exitOnlineState(opt)
+                          ? 'mh-presence--online'
+                          : 'mh-presence--offline'
+                    "
+                    aria-hidden="true"
                   />
-                  {{ optionKindLabel(opt) }}
+                  <span
+                    v-if="exitHardExhausted(opt)"
+                    class="clash-quota-full-label text-truncate"
+                    data-testid="vpn-exit-quota-full"
+                  >
+                    {{ t('mh.vpn.groups.quotaFull') }}
+                  </span>
+                  <span v-else class="text-truncate">{{ optionKindLabel(opt) }}</span>
+                  <span
+                    v-if="!exitHardExhausted(opt) && exitMultiplierBadge(opt)"
+                    class="clash-node-multiplier mh-mono mh-tabular"
+                    data-testid="vpn-node-multiplier"
+                  >
+                    {{ exitMultiplierBadge(opt) }}
+                  </span>
                 </span>
                 <span
-                  class="clash-node-rtt clash-tabular"
-                  :class="latencyTierClass(latencyForOption(opt))"
+                  class="clash-node-rtt mh-tabular flex-shrink-0"
+                  :class="optionLatencyTierClass(opt)"
                 >
-                  {{ formatLatency(latencyForOption(opt)) }}
+                  {{ formatOptionLatency(opt) }}
                 </span>
               </div>
             </button>
           </div>
           <div v-else class="text-caption text-medium-emphasis pa-2">
-            {{ t('mh.vpn.groups.noNodes') }}
+            {{
+              hideUnavailable && group.options.length > 0
+                ? t('mh.vpn.groups.allHiddenByFilter')
+                : t('mh.vpn.groups.noNodes')
+            }}
           </div>
         </div>
       </div>
@@ -225,9 +407,9 @@
             {{ t('mh.vpn.rules.hint') }}
           </div>
         </div>
-        <v-chip size="x-small" variant="tonal" class="clash-tabular">
+        <span class="clash-count-label mh-tabular">
           {{ customRules.length }}
-        </v-chip>
+        </span>
       </div>
 
       <div class="d-flex align-start ga-2 mb-2">
@@ -238,16 +420,15 @@
           :hide-details="!ruleError"
           :error-messages="ruleError || undefined"
           :placeholder="t('mh.vpn.rules.placeholder')"
-          class="text-mono flex-grow-1"
+          class="mh-mono flex-grow-1"
           @update:model-value="ruleError = null"
           @keyup.enter="addRule"
         />
         <v-btn
-          size="small"
           color="primary"
           variant="tonal"
+          height="40"
           prepend-icon="mdi-plus"
-          class="mt-1"
           :disabled="!newRule.trim()"
           @click="addRule"
         >
@@ -262,7 +443,7 @@
           size="small"
           closable
           variant="outlined"
-          class="text-mono"
+          class="mh-mono"
           @click:close="removeRule(idx)"
         >
           {{ rule }}
@@ -276,7 +457,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import {
+  computed,
+  getCurrentInstance,
+  nextTick,
+  onUnmounted,
+  ref,
+  watch,
+  type ComponentPublicInstance,
+} from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BUILTIN_NONE_TEMPLATE,
@@ -287,6 +476,8 @@ import {
   GROUP_NODE_SELECT,
   NONE_TEMPLATE_PRESET,
   buildVisibleTemplateGroups,
+  formatMultiplierBadge,
+  formatProtocolLabel,
   normalizeTemplatePreset,
   validateVpnCustomRuleLine,
   type CustomRuleValidationErrorCode,
@@ -309,7 +500,10 @@ const props = withDefaults(
     showProbe?: boolean
     probing?: boolean
     probeDisabled?: boolean
+    probeHint?: string | null
     loadingTemplate?: boolean
+    templateSha?: string | null
+    showSync?: boolean
   }>(),
   {
     templatePayload: null,
@@ -320,7 +514,10 @@ const props = withDefaults(
     showProbe: false,
     probing: false,
     probeDisabled: false,
+    probeHint: null,
     loadingTemplate: false,
+    templateSha: null,
+    showSync: false,
   },
 )
 
@@ -329,13 +526,61 @@ const emit = defineEmits<{
   (e: 'update:groupSelections', value: Record<string, string>): void
   (e: 'update:customRules', value: string[]): void
   (e: 'probe'): void
+  (e: 'probeGroup', groupName: string): void
+  (e: 'syncTemplate'): void
 }>()
+
+const instance = getCurrentInstance()
+
+function onProbeGroup(groupName: string) {
+  emit('probeGroup', groupName)
+  // Backwards-compatible fallback for parents that only bind `@probe` (e.g. VpnGatewayTab)
+  const vnodeProps = instance?.vnode.props
+  if (!vnodeProps?.onProbeGroup && vnodeProps?.onProbe) {
+    emit('probe')
+  }
+}
+
+type SortMode = 'default' | 'latency' | 'name'
+type ColumnLayout = 'auto' | '2' | '3' | '4'
+type CardDensity = 'basic' | 'detail'
 
 const { t } = useI18n()
 const search = ref('')
-const sortMode = ref<'default' | 'latency'>('default')
+const sortMode = ref<SortMode>('default')
+const columnLayout = ref<ColumnLayout>('auto')
+const cardDensity = ref<CardDensity>('detail')
+const hideUnavailable = ref(false)
+const locatedNodeKey = ref<string | null>(null)
 const newRule = ref('')
 const ruleError = ref<string | null>(null)
+
+const nodeCardElements = new Map<string, HTMLElement>()
+let locateHighlightTimer: ReturnType<typeof setTimeout> | null = null
+
+const columnGridClass = computed(() => {
+  if (columnLayout.value === '2') return 'clash-node-grid--cols-2'
+  if (columnLayout.value === '3') return 'clash-node-grid--cols-3'
+  if (columnLayout.value === '4') return 'clash-node-grid--cols-4'
+  return ''
+})
+
+function nodeRefKey(groupName: string, opt: string): string {
+  return `${groupName}::${opt}`
+}
+
+function setNodeCardRef(
+  groupName: string,
+  opt: string,
+  el: Element | ComponentPublicInstance | null,
+) {
+  const key = nodeRefKey(groupName, opt)
+  if (el instanceof HTMLElement) {
+    nodeCardElements.set(key, el)
+  } else {
+    nodeCardElements.delete(key)
+  }
+}
 
 // Default expanded: 🚀 节点选择 (Clash Verge Rev convention)
 const expandedGroups = ref<Record<string, boolean>>({
@@ -362,6 +607,12 @@ const templateChoices = computed(() => {
   return list
 })
 
+const shortTemplateSha = computed(() => {
+  const raw = (props.templateSha || (normalizedPreset.value !== NONE_TEMPLATE_PRESET ? props.templatePayload?.sha256 : '') || '').trim()
+  if (!raw || raw === 'builtin-none') return ''
+  return raw.slice(0, 8)
+})
+
 const effectiveTemplate = computed<VpnTemplatePayload>(() => {
   if (normalizedPreset.value === NONE_TEMPLATE_PRESET) {
     return BUILTIN_NONE_TEMPLATE
@@ -386,10 +637,29 @@ const filteredGroups = computed(() => {
 })
 
 const exitByDisplayName = computed(() => {
-  const map = new Map<string, { online: boolean; name: string }>()
+  const map = new Map<
+    string,
+    {
+      online: boolean
+      name: string
+      region: string
+      protocol: string
+      multiplier: string | null
+      hardExhausted: boolean
+    }
+  >()
   for (const e of props.topology?.exits ?? []) {
-    map.set(`📍 ${e.name}`, { online: e.online, name: e.name })
-    map.set(e.name, { online: e.online, name: e.name })
+    const primaryProto = e.endpoints?.[0]?.protocol ? formatProtocolLabel(e.endpoints[0].protocol) : ''
+    const meta = {
+      online: e.online,
+      name: e.name,
+      region: (e.region || '').trim().toUpperCase(),
+      protocol: primaryProto,
+      multiplier: formatMultiplierBadge(e.traffic_multiplier),
+      hardExhausted: e.schedule_hint?.hard_exhausted === true,
+    }
+    map.set(`📍 ${e.name}`, meta)
+    map.set(e.name, meta)
   }
   return map
 })
@@ -438,25 +708,106 @@ function toggleExpandAll() {
   expandedGroups.value = next
 }
 
+async function locateSelectedInGroup(group: ResolvedTemplateGroup) {
+  // Relax conflicting filters so the active selected node is guaranteed to render and highlight.
+  if (hideUnavailable.value && isOptionUnavailable(group.selected)) {
+    hideUnavailable.value = false
+  }
+  const activeQuery = (search.value || '').trim().toLowerCase()
+  if (activeQuery && !group.selected.toLowerCase().includes(activeQuery)) {
+    search.value = ''
+  }
+  if (!isGroupExpanded(group.name)) {
+    expandedGroups.value = {
+      ...expandedGroups.value,
+      [group.name]: true,
+    }
+  }
+  await nextTick()
+  const key = nodeRefKey(group.name, group.selected)
+  locatedNodeKey.value = key
+  if (locateHighlightTimer) {
+    clearTimeout(locateHighlightTimer)
+  }
+  locateHighlightTimer = setTimeout(() => {
+    if (locatedNodeKey.value === key) {
+      locatedNodeKey.value = null
+    }
+    locateHighlightTimer = null
+  }, 1400)
+
+  const el = nodeCardElements.get(key)
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+  }
+}
+
+onUnmounted(() => {
+  if (locateHighlightTimer) {
+    clearTimeout(locateHighlightTimer)
+    locateHighlightTimer = null
+  }
+  nodeCardElements.clear()
+})
+
 function latencyForOption(opt: string): number | null {
   const map = props.latenciesByName
   if (!map) return null
-  if (typeof map[opt] === 'number' && Number.isFinite(map[opt])) return map[opt]
+  if (typeof map[opt] === 'number' && Number.isFinite(map[opt]) && map[opt] > 0) return map[opt]
   const stripped = opt.startsWith('📍 ') ? opt.slice(2).trim() : opt
-  if (typeof map[stripped] === 'number' && Number.isFinite(map[stripped])) return map[stripped]
+  if (typeof map[stripped] === 'number' && Number.isFinite(map[stripped]) && map[stripped] > 0) {
+    return map[stripped]
+  }
   return null
 }
 
-function sortedOptionsFor(group: ResolvedTemplateGroup): string[] {
-  if (sortMode.value !== 'latency') return group.options
-  return [...group.options].sort((a, b) => {
-    const la = latencyForOption(a)
-    const lb = latencyForOption(b)
-    if (la !== null && lb !== null) return la - lb
-    if (la !== null) return -1
-    if (lb !== null) return 1
-    return 0
-  })
+function isOptionTimedOut(opt: string): boolean {
+  const map = props.latenciesByName
+  if (!map) return false
+  const stripped = opt.startsWith('📍 ') ? opt.slice(2).trim() : opt
+  const hasOpt = Object.prototype.hasOwnProperty.call(map, opt)
+  const hasStripped = Object.prototype.hasOwnProperty.call(map, stripped)
+  if (!hasOpt && !hasStripped) return false
+  const val = hasOpt ? map[opt] : map[stripped]
+  return val === null || !Number.isFinite(val) || val <= 0
+}
+
+function isOptionUnavailable(opt: string): boolean {
+  const exit = exitByDisplayName.value.get(opt)
+  if (exit) {
+    if (!exit.online || exit.hardExhausted) return true
+  }
+  return isOptionTimedOut(opt)
+}
+
+function sortKeyForOption(opt: string): string {
+  return opt.replace(/^📍\s*/, '').trim()
+}
+
+function visibleOptionsFor(group: ResolvedTemplateGroup): string[] {
+  const base = hideUnavailable.value
+    ? group.options.filter((opt) => !isOptionUnavailable(opt))
+    : group.options
+
+  if (sortMode.value === 'latency') {
+    return [...base].sort((a, b) => {
+      const la = latencyForOption(a)
+      const lb = latencyForOption(b)
+      if (la !== null && lb !== null) return la - lb
+      if (la !== null) return -1
+      if (lb !== null) return 1
+      return 0
+    })
+  }
+  if (sortMode.value === 'name') {
+    return [...base].sort((a, b) =>
+      sortKeyForOption(a).localeCompare(sortKeyForOption(b), undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      }),
+    )
+  }
+  return base
 }
 
 function latencyTierClass(ms: number | null): string {
@@ -466,9 +817,19 @@ function latencyTierClass(ms: number | null): string {
   return 'clash-rtt--bad'
 }
 
+function optionLatencyTierClass(opt: string): string {
+  if (isOptionTimedOut(opt)) return 'clash-rtt--bad'
+  return latencyTierClass(latencyForOption(opt))
+}
+
 function formatLatency(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '—'
   return `${Math.round(ms)} ms`
+}
+
+function formatOptionLatency(opt: string): string {
+  if (isOptionTimedOut(opt)) return t('mh.vpn.groups.timeoutLabel')
+  return formatLatency(latencyForOption(opt))
 }
 
 function exitOnlineState(opt: string): boolean | null {
@@ -476,15 +837,27 @@ function exitOnlineState(opt: string): boolean | null {
   return hit ? hit.online : null
 }
 
+function exitHardExhausted(opt: string): boolean {
+  return exitByDisplayName.value.get(opt)?.hardExhausted === true
+}
+
+function exitMultiplierBadge(opt: string): string | null {
+  return exitByDisplayName.value.get(opt)?.multiplier ?? null
+}
+
 function optionKindLabel(opt: string): string {
-  if (opt === 'DIRECT') return 'DIRECT'
-  if (opt === 'REJECT') return 'REJECT'
-  if (opt === GROUP_AUTO_SELECT) return 'Auto'
-  if (opt === GROUP_FAILOVER) return 'Fallback'
-  if (opt === GROUP_LOAD_BALANCE) return 'Balance'
-  if (opt === GROUP_NODE_SELECT) return 'Selector'
+  if (opt === 'DIRECT') return 'Direct'
+  if (opt === 'REJECT') return 'Reject'
+  if (opt === GROUP_AUTO_SELECT) return t('mh.vpn.kind.urlTest')
+  if (opt === GROUP_FAILOVER) return t('mh.vpn.kind.fallback')
+  if (opt === GROUP_LOAD_BALANCE) return t('mh.vpn.kind.loadBalance')
+  if (opt === GROUP_NODE_SELECT) return t('mh.vpn.kind.select')
   if (regionNameSet.value.has(opt)) return t('mh.vpn.groups.kindRegion')
-  if (exitByDisplayName.value.has(opt)) return 'MeshFlow'
+  const exit = exitByDisplayName.value.get(opt)
+  if (exit) {
+    const proto = exit.protocol || 'MeshFlow'
+    return exit.region ? `${exit.region} · ${proto}` : proto
+  }
   return t('mh.vpn.groups.kindGroup')
 }
 
@@ -555,12 +928,59 @@ function removeRule(idx: number) {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 10px 14px;
+}
+
+.clash-toolbar-left,
+.clash-toolbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .clash-search-input {
-  min-width: 210px;
-  max-width: 290px;
+  width: 220px;
+  max-width: 100%;
+}
+
+.clash-sha-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 0.74rem;
+  font-weight: 500;
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.clash-sync-btn,
+.clash-icon-toggle-btn {
+  width: 32px !important;
+  height: 32px !important;
+  border-radius: 8px !important;
+}
+
+.clash-cols-toggle :deep(.v-btn) {
+  min-width: 32px !important;
+  padding-inline: 8px !important;
+}
+
+.clash-group-header:focus-visible,
+.clash-node-card:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clash-group-card,
+  .clash-group-header,
+  .clash-node-card {
+    transition: none;
+  }
 }
 
 .clash-group-stack {
@@ -570,11 +990,11 @@ function removeRule(idx: number) {
 }
 
 .clash-group-card {
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border: 1px solid var(--mh-hairline);
   border-radius: 12px;
   background: rgb(var(--v-theme-surface));
   overflow: hidden;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color 140ms ease;
 }
 
 .clash-group-card--open {
@@ -587,7 +1007,7 @@ function removeRule(idx: number) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 11px 14px;
+  padding: 12px 14px;
   background: transparent;
   border: none;
   color: inherit;
@@ -597,23 +1017,28 @@ function removeRule(idx: number) {
 }
 
 .clash-group-header:hover {
-  background: rgba(var(--v-theme-on-surface), 0.03);
+  background: rgba(var(--v-theme-on-surface), 0.025);
 }
 
 .clash-group-title {
-  font-size: 0.92rem;
+  font-size: 0.9375rem;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
 
+.clash-count-label {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
 .clash-kind-pill {
-  font-size: 0.68rem;
-  font-weight: 600;
+  font-size: 0.7rem;
+  font-weight: 500;
   padding: 1px 7px;
-  border-radius: 999px;
-  letter-spacing: 0.01em;
-  background: rgba(var(--v-theme-on-surface), 0.07);
-  color: rgba(var(--v-theme-on-surface), 0.72);
+  border-radius: 6px;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
 .clash-kind-pill--select {
@@ -633,70 +1058,116 @@ function removeRule(idx: number) {
 }
 
 .clash-selected-pill {
-  max-width: 180px;
+  max-width: 190px;
   font-size: 0.78rem;
   font-weight: 500;
   padding: 2px 9px;
-  border-radius: 999px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
-  color: rgba(var(--v-theme-on-surface), 0.85);
+  border-radius: 6px;
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.03);
+  color: rgba(var(--v-theme-on-surface), 0.86);
 }
 
 .clash-latency-pill {
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   font-weight: 600;
   min-width: 48px;
   text-align: right;
 }
 
 .clash-group-body {
-  padding: 10px 14px 14px;
-  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgba(var(--v-theme-on-surface), 0.015);
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.012);
 }
 
 .clash-node-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(192px, 1fr));
+  gap: 10px;
+}
+
+.clash-node-grid--cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.clash-node-grid--cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.clash-node-grid--cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 900px) {
+  .clash-node-grid--cols-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .clash-node-grid--cols-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .clash-node-grid--cols-2,
+  .clash-node-grid--cols-3,
+  .clash-node-grid--cols-4 {
+    grid-template-columns: 1fr;
+  }
 }
 
 .clash-node-card {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--mh-radius, 10px);
+  border: 1px solid var(--mh-hairline);
   background: rgb(var(--v-theme-surface));
   color: inherit;
   text-align: left;
   cursor: pointer;
-  transition: border-color 120ms ease, background-color 120ms ease, transform 120ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.clash-node-card--basic {
+  gap: 0;
+  padding: 9px 12px;
+}
+
+.clash-node-card--located {
+  border-color: rgb(var(--v-theme-primary)) !important;
+  box-shadow: 0 0 0 2px rgba(var(--v-theme-primary), 0.24), inset 3px 0 0 rgb(var(--v-theme-primary)) !important;
 }
 
 .clash-node-card:hover:not(:disabled) {
   border-color: rgba(var(--v-theme-primary), 0.45);
-  transform: translateY(-1px);
 }
 
 .clash-node-card--selected {
-  border-color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.08);
-  box-shadow: 0 0 0 1px rgba(var(--v-theme-primary), 0.22);
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: rgba(var(--v-theme-primary), 0.06);
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-primary));
 }
 
 .clash-node-card--readonly {
   cursor: default;
-  opacity: 0.85;
+  opacity: 0.84;
+}
+
+.clash-node-card--exhausted {
+  border-color: rgba(var(--v-theme-error), 0.28);
 }
 
 .clash-node-card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
 .clash-node-name {
@@ -710,37 +1181,46 @@ function removeRule(idx: number) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 0.72rem;
+  font-size: 0.74rem;
 }
 
 .clash-node-kind {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  gap: 6px;
+  min-width: 0;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
-.clash-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  display: inline-block;
+.clash-node-dot {
+  width: 7px;
+  height: 7px;
 }
 
-.clash-status-dot--online {
-  background: rgb(var(--v-theme-success));
+.clash-node-dot--exhausted {
+  background: rgb(var(--v-theme-error)) !important;
+  box-shadow: 0 0 0 2px rgba(var(--v-theme-error), 0.18);
 }
 
-.clash-status-dot--offline {
-  background: rgba(var(--v-theme-on-surface), 0.3);
+.clash-quota-full-label {
+  color: rgb(var(--v-theme-error));
+  font-weight: 500;
+}
+
+.clash-node-multiplier {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  background: rgba(var(--v-theme-warning), 0.14);
+  color: rgb(var(--v-theme-warning));
+  flex-shrink: 0;
 }
 
 .clash-node-rtt {
   font-weight: 600;
-}
-
-.clash-tabular {
-  font-variant-numeric: tabular-nums;
 }
 
 .clash-rtt--good {
@@ -756,17 +1236,23 @@ function removeRule(idx: number) {
 }
 
 .clash-rtt--none {
-  color: rgba(var(--v-theme-on-surface), 0.4);
+  color: rgba(var(--v-theme-on-surface), 0.42);
 }
 
 .clash-inline-rules {
-  padding: 14px;
+  padding: 14px 16px;
   border-radius: 12px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border: 1px solid var(--mh-hairline);
   background: rgb(var(--v-theme-surface));
 }
 
 .min-width-0 {
   min-width: 0;
+}
+
+@media (max-width: 599.98px) {
+  .clash-search-input {
+    width: 100%;
+  }
 }
 </style>

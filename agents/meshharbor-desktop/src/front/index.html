@@ -886,25 +886,34 @@
         </div>
       </section>
 
-      <!-- VPN & Proxy (Single-Device Clash Verge Rev + Apple Native 5-Tab Layout) -->
+      <!-- VPN & Proxy (Apple Native Experience × Clash Verge Rev 5-Tab + Admin-Only 6th Tab) -->
       <section id="view-vpn" class="view" hidden>
         <div class="view-head vpn-head">
-          <div class="vpn-head-main">
-            <h2 data-i18n="vpn.title">VPN &amp; Proxy</h2>
-            <!-- Exact 5 Clash Verge Rev top module tabs: 首页 | 代理 | 连接 | 规则 | 设置 -->
-            <div class="vpn-subtabs" id="vpn-subtabs" role="tablist">
-              <button type="button" class="vpn-subtab active" data-vpn-tab="home" role="tab" aria-selected="true" data-i18n="vpn.tab.home">Home</button>
-              <button type="button" class="vpn-subtab" data-vpn-tab="proxies" role="tab" aria-selected="false" data-i18n="vpn.tab.proxies">Proxies</button>
-              <button type="button" class="vpn-subtab" data-vpn-tab="connections" role="tab" aria-selected="false" data-i18n="vpn.tab.connections">Connections</button>
-              <button type="button" class="vpn-subtab" data-vpn-tab="rules" role="tab" aria-selected="false" data-i18n="vpn.tab.rules">Rules</button>
-              <button type="button" class="vpn-subtab" data-vpn-tab="settings" role="tab" aria-selected="false" data-i18n="vpn.tab.settings">Settings</button>
+          <div class="vpn-head-title-block">
+            <div class="vpn-head-title-row">
+              <h2 data-i18n="vpn.title">VPN &amp; Proxy</h2>
+              <span id="vpn-hero-status-pill" class="chip chip-muted vpn-presence-pill">
+                <span class="dot dot-off" id="vpn-hero-status-dot" aria-hidden="true"></span>
+                <span id="vpn-hero-status-text" data-i18n="vpn.hero.standby">Standby</span>
+              </span>
             </div>
+            <p class="view-sub vpn-head-sub" data-i18n="vpn.sub">Smart mesh proxy, latency-aware routing, and local gateway controls.</p>
           </div>
           <div class="vpn-head-actions" id="vpn-head-actions" hidden>
             <span id="vpn-convergence-chip" class="chip chip-muted" hidden></span>
-            <button type="button" id="vpn-btn-refresh" data-i18n="common.refresh">Refresh</button>
-            <button type="button" id="vpn-btn-save" class="primary" data-i18n="vpn.btn.saveApply">Save &amp; Apply</button>
+            <button type="button" id="vpn-btn-refresh" class="secondary sm" data-i18n="common.refresh">Refresh</button>
+            <button type="button" id="vpn-btn-save" class="secondary sm" data-i18n="vpn.btn.saveApply">Save &amp; Apply</button>
           </div>
+        </div>
+
+        <!-- 5 clean user tabs (Home | Proxies | Connections | Rules | Settings) + Admin-only 6th tab -->
+        <div class="vpn-subtabs" id="vpn-subtabs" role="tablist">
+          <button type="button" class="vpn-subtab active" data-vpn-tab="home" role="tab" aria-selected="true" data-i18n="vpn.tab.home">Home</button>
+          <button type="button" class="vpn-subtab" data-vpn-tab="proxies" role="tab" aria-selected="false" data-i18n="vpn.tab.proxies">Proxies</button>
+          <button type="button" class="vpn-subtab" data-vpn-tab="connections" role="tab" aria-selected="false" data-i18n="vpn.tab.connections">Connections</button>
+          <button type="button" class="vpn-subtab" data-vpn-tab="rules" role="tab" aria-selected="false" data-i18n="vpn.tab.rules">Rules</button>
+          <button type="button" class="vpn-subtab" data-vpn-tab="settings" role="tab" aria-selected="false" data-i18n="vpn.tab.settings">Settings</button>
+          <button type="button" class="vpn-subtab" id="vpn-tab-admin" data-vpn-tab="admin" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.admin">Admin</button>
         </div>
 
         <div id="vpn-invited-gate" class="banner banner-warn" hidden>
@@ -925,124 +934,335 @@
             <span id="vpn-notice-msg"></span>
           </div>
 
-          <!-- ══════════ TAB 1: 首页 (HOME) ══════════ -->
+          <!-- ══════════ TAB 1: 首页 (HOME — CLASH VERGE REV v2.6.0 3-BAND 6-MODULE LAYOUT) ══════════ -->
           <div id="vpn-panel-home">
-            <div class="vpn-bento-grid">
-              <!-- Power, Mode & Smart Route Chain -->
-              <div class="card vpn-home-card">
-                <div class="card-title-row">
-                  <div>
-                    <span class="vpn-overline" data-i18n="vpn.controls.routeMode">Route mode</span>
-                    <h3 id="vpn-controls-title" data-i18n="vpn.controls.title">This Device VPN</h3>
+            <!-- Band 1: Current Node (Left) + Network & Proxy Mode (Right) -->
+            <div class="vpn-home-top-grid">
+              <!-- Module 1: Current Node + Quick Group/Node Selectors + Smart Route -->
+              <div class="card vpn-hero-card" id="vpn-hero-card">
+                <div class="vpn-home-node-head">
+                  <div class="vpn-hero-identity">
+                    <span class="dot dot-off vpn-hero-dot" id="vpn-hero-dot" aria-hidden="true"></span>
+                    <div class="vpn-hero-meta">
+                      <div class="vpn-hero-title-line">
+                        <span class="vpn-hero-exit" id="vpn-stat-exit">—</span>
+                        <span id="vpn-client-zone-chip" class="chip chip-muted mono vpn-zone-pill" hidden></span>
+                      </div>
+                      <div class="vpn-hero-path mono" id="vpn-stat-path">—</div>
+                    </div>
                   </div>
-                  <label class="vpn-toggle-label">
-                    <input type="checkbox" id="vpn-enabled" />
+                  <div class="vpn-card-head-actions">
+                    <button type="button" id="vpn-btn-probe-home" class="ghost sm" data-i18n="vpn.home.quickProbeShort">⚡ Test</button>
+                    <button type="button" id="vpn-btn-go-proxies" class="ghost sm" data-i18n="vpn.home.goProxiesShort">Proxies ›</button>
+                  </div>
+                </div>
+
+                <div class="vpn-home-quick-selectors">
+                  <label class="vpn-quick-sel-field">
+                    <span class="vpn-quick-sel-label" data-i18n="vpn.home.quickGroup">Policy Group</span>
+                    <select id="vpn-home-quick-group" class="vpn-quick-select" aria-label="Policy Group"></select>
+                  </label>
+                  <label class="vpn-quick-sel-field">
+                    <span class="vpn-quick-sel-label" data-i18n="vpn.home.quickNode">Active Node</span>
+                    <select id="vpn-home-quick-node" class="vpn-quick-select" aria-label="Active Node"></select>
+                  </label>
+                </div>
+
+                <div id="vpn-home-entry-loads" class="vpn-entry-loads-strip vpn-home-entry-compact" data-vpn-admin-only="1" hidden></div>
+
+                <div class="vpn-home-node-foot">
+                  <span class="vpn-info-key" data-i18n="vpn.home.coreEngine">Core Engine</span>
+                  <div class="vpn-info-val-group">
+                    <span id="vpn-info-core" class="mono vpn-info-val">—</span>
+                    <span id="vpn-info-tls-fallback" class="chip chip-ok vpn-compact-chip" hidden data-i18n="vpn.home.tlsFallbackPill">TLS · 🐟 漏网之鱼</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Module 2 & 3: Network Takeover & Proxy Mode -->
+              <div class="card vpn-home-card vpn-network-mode-card">
+                <div class="card-title-row vpn-card-head">
+                  <h3 id="vpn-controls-title" data-i18n="vpn.controls.title">This Device VPN</h3>
+                  <label class="vpn-toggle-label vpn-switch-label vpn-master-switch">
+                    <input type="checkbox" id="vpn-enabled" class="vpn-switch-input" />
+                    <span class="vpn-switch-track" aria-hidden="true"></span>
                     <span data-i18n="vpn.controls.enable">Enable VPN</span>
                   </label>
                 </div>
 
-                <div class="vpn-control-row">
-                  <div class="vpn-seg-group" id="vpn-route-mode" role="group">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-route-mode="rule" data-i18n="vpn.routeMode.rule">Rule</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-route-mode="global" data-i18n="vpn.routeMode.global">Global</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-route-mode="direct" data-i18n="vpn.routeMode.direct">Direct</button>
-                  </div>
-                  <div class="vpn-seg-group" id="vpn-local-mode" role="group">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-local-mode="off" data-i18n="vpn.local.modeOff">Off</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-local-mode="proxy" data-i18n="vpn.local.modeProxy">Proxy :7890</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-local-mode="tun" data-i18n="vpn.local.modeTun">TUN</button>
-                  </div>
-                </div>
-
-                <div class="vpn-checks-row">
-                  <label class="vpn-check"><input type="checkbox" id="vpn-system-proxy-quick" /> <span data-i18n="vpn.local.systemProxy">System proxy</span></label>
-                </div>
-
-                <!-- MeshHarbor Superpower: Real-Time Smart Route Chain -->
-                <div class="vpn-chain-box">
-                  <div class="vpn-chain-head">
-                    <span class="vpn-kpi-label" data-i18n="vpn.stat.activePath">Smart Route Chain</span>
-                    <span class="vpn-kpi-val" id="vpn-stat-exit">—</span>
-                  </div>
-                  <div class="vpn-chain-path mono" id="vpn-stat-path">—</div>
-                  <div class="vpn-chain-foot">
-                    <span class="muted small mono" id="vpn-stat-traffic">—</span>
-                    <span class="muted small mono" id="vpn-stat-flows">—</span>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Active Server-Hosted Routing Template Card -->
-              <div class="card vpn-home-card">
-                <div class="card-title-row">
-                  <div>
-                    <span class="vpn-overline" data-i18n="vpn.templates.activeLabel">Routing Template</span>
-                    <div class="vpn-head-actions">
-                      <h3 id="vpn-home-tpl-name" data-i18n="vpn.preset.xboard">XBoard Full Groups</h3>
-                      <span id="vpn-home-tpl-sha" class="chip chip-muted mono" hidden></span>
+                <div class="vpn-mode-section">
+                  <div class="vpn-mode-row">
+                    <span class="vpn-mode-label" data-i18n="vpn.home.networkModeLabel">Takeover Mode</span>
+                    <div class="vpn-seg-group" id="vpn-local-mode" role="group">
+                      <button type="button" class="vpn-seg-btn active" data-vpn-local-mode="off" data-i18n="vpn.local.modeOff">Off</button>
+                      <button type="button" class="vpn-seg-btn" data-vpn-local-mode="proxy" data-i18n="vpn.local.modeProxy">Proxy :7890</button>
+                      <button type="button" class="vpn-seg-btn" data-vpn-local-mode="tun" data-i18n="vpn.local.modeTun">TUN</button>
                     </div>
                   </div>
-                  <button type="button" id="vpn-btn-sync-tpl" class="secondary sm" data-i18n="vpn.templates.syncBtn">Sync Template</button>
-                </div>
-                <p id="vpn-home-tpl-desc" class="muted small card-desc"></p>
-                <div class="vpn-control-row vpn-home-tpl-footer">
-                  <div class="vpn-seg-group" id="vpn-home-preset" role="group">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-preset="xboard" data-i18n="vpn.preset.xboard">XBoard Full Groups</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-preset="none" data-i18n="vpn.preset.none">No Groups</button>
+                  <p class="vpn-mode-hint" id="vpn-local-mode-hint" data-i18n="vpn.home.hintLocalOff">Local proxy and TUN interface are stopped.</p>
+                  <div class="vpn-hero-toggles">
+                    <label class="vpn-switch-label vpn-switch-compact">
+                      <input type="checkbox" id="vpn-system-proxy-quick" class="vpn-switch-input" />
+                      <span class="vpn-switch-track" aria-hidden="true"></span>
+                      <span data-i18n="vpn.local.systemProxy">System proxy</span>
+                    </label>
+                    <label class="vpn-switch-label vpn-switch-compact">
+                      <input type="checkbox" id="vpn-allow-lan-quick" class="vpn-switch-input" />
+                      <span class="vpn-switch-track" aria-hidden="true"></span>
+                      <span data-i18n="vpn.local.allowLan">Allow LAN / WSL</span>
+                    </label>
+                    <button type="button" id="vpn-btn-copy-env" class="secondary sm vpn-copy-env-btn" data-i18n="vpn.home.copyEnv">Copy Proxy Env</button>
                   </div>
-                  <span id="vpn-home-tpl-stats" class="muted small mono"></span>
+                </div>
+
+                <div class="vpn-card-divider" aria-hidden="true"></div>
+
+                <div class="vpn-mode-section">
+                  <div class="vpn-mode-row">
+                    <span class="vpn-mode-label" data-i18n="vpn.home.proxyModeLabel">Proxy Mode</span>
+                    <div class="vpn-seg-group" id="vpn-route-mode" role="group">
+                      <button type="button" class="vpn-seg-btn active" data-vpn-route-mode="rule" data-i18n="vpn.routeMode.rule">Rule</button>
+                      <button type="button" class="vpn-seg-btn" data-vpn-route-mode="global" data-i18n="vpn.routeMode.global">Global</button>
+                      <button type="button" class="vpn-seg-btn" data-vpn-route-mode="direct" data-i18n="vpn.routeMode.direct">Direct</button>
+                    </div>
+                  </div>
+                  <p class="vpn-mode-hint" id="vpn-route-mode-hint" data-i18n="vpn.home.hintRouteRule">Route automatically using active split-routing rules and policy groups.</p>
+                </div>
+
+                <div class="vpn-runtime-foot">
+                  <div class="vpn-runtime-foot-line">
+                    <span class="vpn-info-key" data-i18n="vpn.home.listenAddr">Local Listen</span>
+                    <span id="vpn-info-listen" class="mono vpn-info-val">—</span>
+                    <button type="button" id="vpn-info-tpl-link" class="vpn-tpl-status-pill">—</button>
+                  </div>
+                  <div id="vpn-info-policy-pills" class="vpn-info-val-group vpn-policy-pills"></div>
                 </div>
               </div>
             </div>
 
-            <!-- User Quota & Traffic Multiplier Bar -->
-            <div class="vpn-quota-bar" id="vpn-quota-bar" hidden>
-              <div class="vpn-quota-row">
-                <div class="vpn-head-actions">
-                  <span id="vpn-quota-text" class="small"></span>
-                  <span id="vpn-quota-badges" class="vpn-head-actions"></span>
+            <!-- Band 2: Full-Width Traffic Statistics (Dual-Curve Sparkline + 2x3 KPI Grid + Quota) -->
+            <div class="card vpn-home-card vpn-traffic-card">
+              <div class="card-title-row vpn-card-head">
+                <h3 data-i18n="vpn.home.trafficStatsTitle">Traffic Statistics</h3>
+                <div class="vpn-traffic-legend">
+                  <span class="vpn-kpi-label"><span class="vpn-spark-dot is-tx" aria-hidden="true"></span><span data-i18n="vpn.home.upload">Upload</span></span>
+                  <span class="vpn-kpi-label"><span class="vpn-spark-dot is-rx" aria-hidden="true"></span><span data-i18n="vpn.home.download">Download</span></span>
+                  <span class="muted small mono" id="vpn-spark-peak">—</span>
                 </div>
-                <div id="vpn-quota-multipliers" class="vpn-head-actions"></div>
               </div>
-              <div class="vpn-quota-track" id="vpn-quota-progress" hidden>
-                <div class="vpn-quota-fill" id="vpn-quota-fill"></div>
+
+              <div class="vpn-sparkline-wrap" id="vpn-sparkline-wrap">
+                <svg id="vpn-speed-svg" class="vpn-sparkline-svg vpn-sparkline-wide" viewBox="0 0 600 96" preserveAspectRatio="none" role="img" data-i18n-aria-label="vpn.home.sparkAria" aria-label="Real-time upload and download throughput chart">
+                  <defs>
+                    <linearGradient id="vpn-grad-rx" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" class="vpn-spark-grad-rx-top" />
+                      <stop offset="100%" class="vpn-spark-grad-rx-bot" />
+                    </linearGradient>
+                    <linearGradient id="vpn-grad-tx" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" class="vpn-spark-grad-tx-top" />
+                      <stop offset="100%" class="vpn-spark-grad-tx-bot" />
+                    </linearGradient>
+                  </defs>
+                  <line class="vpn-spark-grid" x1="0" y1="24" x2="600" y2="24" />
+                  <line class="vpn-spark-grid" x1="0" y1="48" x2="600" y2="48" />
+                  <line class="vpn-spark-grid" x1="0" y1="72" x2="600" y2="72" />
+                  <path id="vpn-spark-rx-area" class="vpn-spark-area vpn-spark-rx-area" d="" />
+                  <path id="vpn-spark-rx-line" class="vpn-spark-line vpn-spark-rx-line" d="" />
+                  <path id="vpn-spark-tx-area" class="vpn-spark-area vpn-spark-tx-area" d="" />
+                  <path id="vpn-spark-tx-line" class="vpn-spark-line vpn-spark-tx-line" d="" />
+                </svg>
+              </div>
+
+              <div class="vpn-kpi-grid">
+                <div class="vpn-kpi-tile">
+                  <span class="vpn-kpi-label"><span class="vpn-spark-dot is-tx" aria-hidden="true"></span><span data-i18n="vpn.home.uploadSpeed">Upload Speed</span></span>
+                  <span class="vpn-kpi-val mono is-tx" id="vpn-stat-up-speed">0 B/s</span>
+                </div>
+                <div class="vpn-kpi-tile">
+                  <span class="vpn-kpi-label"><span class="vpn-spark-dot is-rx" aria-hidden="true"></span><span data-i18n="vpn.home.downloadSpeed">Download Speed</span></span>
+                  <span class="vpn-kpi-val mono is-rx" id="vpn-stat-down-speed">0 B/s</span>
+                </div>
+                <div class="vpn-kpi-tile">
+                  <span class="vpn-kpi-label" data-i18n="vpn.home.activeFlows">Active Flows</span>
+                  <span class="vpn-kpi-val mono" id="vpn-stat-flows">—</span>
+                </div>
+                <div class="vpn-kpi-tile">
+                  <span class="vpn-kpi-label" data-i18n="vpn.home.totalUpload">Total Upload</span>
+                  <span class="vpn-kpi-val mono" id="vpn-stat-total-up">—</span>
+                </div>
+                <div class="vpn-kpi-tile">
+                  <span class="vpn-kpi-label" data-i18n="vpn.home.totalDownload">Total Download</span>
+                  <span class="vpn-kpi-val mono" id="vpn-stat-total-down">—</span>
+                </div>
+                <div class="vpn-kpi-tile">
+                  <span class="vpn-kpi-label" data-i18n="vpn.home.monthlyQuota">Monthly Quota</span>
+                  <span class="vpn-kpi-val mono" id="vpn-stat-quota-kpi">—</span>
+                </div>
+              </div>
+
+              <div class="vpn-traffic-foot">
+                <span class="muted small mono" id="vpn-stat-traffic">—</span>
+              </div>
+
+              <!-- Integrated Account Monthly Quota Progress Strip -->
+              <div class="vpn-quota-bar vpn-quota-embedded" id="vpn-quota-bar" hidden>
+                <div class="vpn-quota-row">
+                  <div class="vpn-quota-main">
+                    <span id="vpn-quota-text" class="small muted"></span>
+                    <span id="vpn-quota-badges" class="vpn-inline-chips"></span>
+                  </div>
+                  <div id="vpn-quota-multipliers" class="vpn-inline-chips"></div>
+                </div>
+                <div class="vpn-quota-track" id="vpn-quota-progress" hidden>
+                  <div class="vpn-quota-fill" id="vpn-quota-fill"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Band 3: Website Test (Left) + Exit IP Info (Right) -->
+            <div class="vpn-bento-grid">
+              <!-- Module 5: Website Test -->
+              <div class="card vpn-home-card vpn-bento-card" id="vpn-site-test-card">
+                <div class="card-title-row vpn-card-head">
+                  <h3 data-i18n="vpn.home.siteTestTitle">Website Test</h3>
+                  <div class="vpn-card-head-actions">
+                    <button type="button" id="vpn-btn-site-test-all" class="secondary sm" data-i18n="vpn.home.siteTestAll">Test All</button>
+                    <button type="button" id="vpn-btn-site-add" class="ghost sm" data-i18n="vpn.home.siteAdd">+ Add</button>
+                  </div>
+                </div>
+
+                <div id="vpn-site-add-bar" class="vpn-site-add-bar" hidden>
+                  <input type="text" id="vpn-site-add-name" class="vpn-site-input-name" data-i18n-placeholder="vpn.home.siteAddNamePlaceholder" placeholder="Name (e.g. OpenAI)" spellcheck="false" />
+                  <input type="url" id="vpn-site-add-url" class="mono vpn-site-input-url" data-i18n-placeholder="vpn.home.siteAddUrlPlaceholder" placeholder="https://example.com" spellcheck="false" />
+                  <button type="button" id="vpn-site-add-confirm" class="primary sm" data-i18n="vpn.home.siteAddConfirm">Add</button>
+                  <button type="button" id="vpn-site-add-cancel" class="ghost sm" data-i18n="vpn.home.siteAddCancel">Cancel</button>
+                </div>
+
+                <div id="vpn-site-test-grid" class="vpn-site-grid"></div>
+              </div>
+
+              <!-- Module 6: Exit IP Info -->
+              <div class="card vpn-home-card vpn-bento-card" id="vpn-ip-info-card">
+                <div class="card-title-row vpn-card-head">
+                  <h3 data-i18n="vpn.home.ipInfoTitle">IP Info</h3>
+                  <div class="vpn-card-head-actions">
+                    <button type="button" id="vpn-btn-ip-refresh" class="secondary sm" data-i18n="common.refresh">Refresh</button>
+                  </div>
+                </div>
+
+                <div class="vpn-ip-body">
+                  <div class="vpn-ip-primary">
+                    <div class="vpn-ip-country-row">
+                      <span id="vpn-ip-flag" class="vpn-ip-flag" aria-hidden="true">🌐</span>
+                      <span id="vpn-ip-country" class="vpn-ip-country" data-i18n="vpn.home.ipUnknown">Not detected</span>
+                    </div>
+                    <div class="vpn-ip-addr-row">
+                      <span id="vpn-ip-addr" class="mono vpn-ip-addr">•••.•••.•••.•••</span>
+                      <button type="button" id="vpn-btn-ip-mask" class="ghost sm vpn-icon-btn" aria-pressed="false" data-i18n-aria-label="vpn.home.ipReveal" aria-label="Show IP address"></button>
+                    </div>
+                    <span id="vpn-ip-asn" class="chip chip-muted mono vpn-ip-asn" hidden></span>
+                  </div>
+                  <div class="vpn-ip-meta-list">
+                    <div class="vpn-ip-meta-row">
+                      <span class="vpn-info-key" data-i18n="vpn.home.ipIsp">ISP</span>
+                      <span id="vpn-ip-isp" class="vpn-info-val">—</span>
+                    </div>
+                    <div class="vpn-ip-meta-row">
+                      <span class="vpn-info-key" data-i18n="vpn.home.ipOrg">Organization</span>
+                      <span id="vpn-ip-org" class="vpn-info-val">—</span>
+                    </div>
+                    <div class="vpn-ip-meta-row">
+                      <span class="vpn-info-key" data-i18n="vpn.home.ipLoc">Location</span>
+                      <span id="vpn-ip-loc" class="vpn-info-val">—</span>
+                    </div>
+                    <div class="vpn-ip-meta-row">
+                      <span class="vpn-info-key" data-i18n="vpn.home.ipTz">Timezone</span>
+                      <span id="vpn-ip-tz" class="mono vpn-info-val">—</span>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
 
-          <!-- ══════════ TAB 2: 代理 (PROXIES — CLASH VERGE REV) ══════════ -->
+          <!-- ══════════ TAB 2: 代理 (PROXIES — CLASH VERGE REV v2.6.0 PARITY) ══════════ -->
           <div id="vpn-panel-proxies" hidden>
-            <div class="card" id="vpn-groups-card">
+            <div class="vpn-proxies-shell" id="vpn-groups-card">
               <div class="vpn-proxies-toolbar">
-                <input type="search" id="vpn-group-search" data-i18n-placeholder="vpn.groups.searchPlaceholder" placeholder="Search groups or nodes…" spellcheck="false" />
-                <div class="vpn-seg-group" id="vpn-group-sort" role="group">
-                  <button type="button" class="vpn-seg-btn active" data-vpn-sort="default" data-i18n="vpn.groups.sortDefault">Default</button>
-                  <button type="button" class="vpn-seg-btn" data-vpn-sort="latency" data-i18n="vpn.groups.sortLatency">Latency</button>
+                <div class="vpn-proxies-toolbar-left">
+                  <div class="vpn-seg-group" id="vpn-preset" role="group">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-preset="xboard" data-i18n="vpn.preset.xboard">Smart Groups</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-preset="none" data-i18n="vpn.preset.none">Single</button>
+                  </div>
+                  <span id="vpn-proxies-tpl-sha" class="chip chip-muted mono" hidden></span>
+                  <button type="button" id="vpn-btn-sync-tpl" class="secondary sm" data-i18n="vpn.templates.syncShort">Sync</button>
                 </div>
-                <button type="button" id="vpn-btn-expand-all" class="secondary sm" data-i18n="vpn.groups.expandAll">Expand All</button>
-                <div class="vpn-seg-group" id="vpn-preset" role="group">
-                  <button type="button" class="vpn-seg-btn active" data-vpn-preset="xboard" data-i18n="vpn.preset.xboard">XBoard Full Groups</button>
-                  <button type="button" class="vpn-seg-btn" data-vpn-preset="none" data-i18n="vpn.preset.none">No Groups</button>
+                <div class="vpn-proxies-toolbar-right">
+                  <input type="search" id="vpn-group-search" class="vpn-inline-search" data-i18n-placeholder="vpn.groups.searchPlaceholder" placeholder="Search groups or nodes…" spellcheck="false" />
+                  <div class="vpn-seg-group" id="vpn-group-sort" role="group">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-sort="default" data-i18n="vpn.groups.sortDefault">Default</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-sort="latency" data-i18n="vpn.groups.sortLatency">Latency</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-sort="name" data-i18n="vpn.groups.sortName">Name</button>
+                  </div>
+                  <button type="button" id="vpn-btn-hide-unavail" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.hideUnavail">Hide Unavailable</button>
+                  <button type="button" id="vpn-btn-detail-toggle" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.detailBasic">Basic</button>
+                  <div class="vpn-seg-group" id="vpn-proxy-cols" role="group" data-i18n-aria-label="vpn.groups.colsAria" aria-label="Node card columns">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-cols="auto" data-i18n="vpn.groups.colsAuto">Auto</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-cols="2">2</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-cols="3">3</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-cols="4">4</button>
+                  </div>
+                  <button type="button" id="vpn-btn-expand-all" class="secondary sm" data-i18n="vpn.groups.expandAll">Expand All</button>
+                  <button type="button" id="vpn-btn-probe" class="primary sm" data-i18n="vpn.btn.probeAll">⚡ Test All</button>
                 </div>
-                <button type="button" id="vpn-btn-probe" class="primary sm" data-i18n="vpn.btn.probeAll">⚡ Test All</button>
               </div>
-              <p id="vpn-groups-sub" class="muted small card-desc"></p>
+              <p id="vpn-groups-sub" class="muted small vpn-groups-sub"></p>
               <div id="vpn-probe-results" class="vpn-probe-strip" hidden></div>
               <div id="vpn-groups-grid" class="clash-group-stack"></div>
             </div>
           </div>
 
-          <!-- ══════════ TAB 3: 连接 (CONNECTIONS) ══════════ -->
+          <!-- ══════════ TAB 3: 连接 (LIVE CONNECTIONS + MULTI-ENTRY BREAKDOWN) ══════════ -->
           <div id="vpn-panel-connections" hidden>
+            <div class="card" id="vpn-live-conns-card">
+              <div class="card-title-row vpn-live-conns-head">
+                <div class="vpn-head-actions">
+                  <h3 data-i18n="vpn.connections.liveTitle">Live Connections</h3>
+                  <span id="vpn-live-conns-count" class="chip chip-muted mono">0</span>
+                </div>
+                <div class="vpn-live-conns-actions">
+                  <input type="search" id="vpn-conn-search" class="vpn-inline-search vpn-conn-search-inline" data-i18n-placeholder="vpn.connections.searchPlaceholder" placeholder="Filter by host, rule, chain, process…" spellcheck="false" />
+                  <button type="button" id="vpn-btn-close-all-conns" class="danger sm" disabled data-i18n="vpn.connections.closeAll">Close All</button>
+                </div>
+              </div>
+              <div id="vpn-live-conns-list" class="vpn-live-conns-wrap"></div>
+              <p id="vpn-live-conns-empty" class="muted small vpn-empty-line" data-i18n="vpn.connections.liveEmpty">No active connections.</p>
+            </div>
+
+            <div class="card" id="vpn-conn-entries-card" data-vpn-admin-only="1" hidden>
+              <div class="card-title-row">
+                <div>
+                  <div class="vpn-head-actions">
+                    <h3 data-i18n="vpn.connections.entriesTitle">Multi-Entry Load Balancing</h3>
+                    <span id="vpn-conn-entries-count" class="chip chip-muted mono">0</span>
+                  </div>
+                  <p class="muted small card-desc vpn-card-sub" data-i18n="vpn.connections.entriesSub">
+                    Live flow distribution across entries grouped by zone/region (Interactive / Bulk / UDP).
+                  </p>
+                </div>
+                <button type="button" id="vpn-conn-refresh" class="ghost sm" data-i18n="common.refresh">Refresh</button>
+              </div>
+              <div id="vpn-conn-entry-loads" class="vpn-entry-zones-stack"></div>
+            </div>
+
             <div class="card">
               <div class="card-title-row">
                 <div>
-                  <h3 data-i18n="vpn.connections.title">Active Smart Route Paths</h3>
-                  <p id="vpn-conn-summary" class="muted small card-desc mono"></p>
+                  <h3 id="vpn-conn-paths-title" data-i18n="vpn.connections.exitPathsTitle">Active Exit Paths</h3>
+                  <p id="vpn-conn-summary" class="muted small card-desc vpn-card-sub mono"></p>
                 </div>
-                <button type="button" id="vpn-conn-refresh" class="secondary sm" data-i18n="common.refresh">Refresh</button>
               </div>
-              <div id="vpn-connections-list" class="vpn-admin-stack"></div>
+              <div id="vpn-connections-list" class="vpn-paths-list"></div>
             </div>
           </div>
 
@@ -1058,127 +1278,316 @@
                 <input type="text" id="vpn-rule-test-input" class="mono" data-i18n-placeholder="vpn.rules.testPlaceholder" placeholder="Rule Test: type domain or IP (e.g. claude.ai)…" spellcheck="false" />
               </div>
               <div id="vpn-rule-test-result" class="vpn-rule-test-banner" hidden></div>
-              <div class="input-row">
+              <div class="vpn-rule-add-bar">
                 <input type="text" id="vpn-rule-input" class="mono" data-i18n-placeholder="vpn.rules.placeholder" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" spellcheck="false" />
-                <button type="button" id="vpn-rule-add" class="secondary" data-i18n="vpn.rules.add">Add rule</button>
+                <button type="button" id="vpn-rule-add" class="secondary sm" data-i18n="vpn.rules.add">Add rule</button>
               </div>
               <div id="vpn-rules-list" class="vpn-rules-table-wrap"></div>
-              <p id="vpn-rules-empty" class="muted small" data-i18n="vpn.rules.empty">No rules loaded.</p>
+              <p id="vpn-rules-empty" class="muted small vpn-empty-line" data-i18n="vpn.rules.empty">No rules loaded.</p>
             </div>
           </div>
 
-          <!-- ══════════ TAB 5: 设置 (SETTINGS) ══════════ -->
+          <!-- ══════════ TAB 5: 设置 (100% PURE LOCAL CLIENT SETTINGS — APPLE GROUPED CARDS) ══════════ -->
           <div id="vpn-panel-settings" hidden>
-            <!-- 5.1 Local Client Settings -->
-            <div class="card" id="vpn-local-controls">
-              <div class="card-title-row">
-                <h3 data-i18n="vpn.settings.localTitle">Local Client Settings</h3>
-              </div>
-              <div class="vpn-control-row">
-                <div class="vpn-field vpn-field-sm">
-                  <label class="vpn-field-label" for="vpn-listen-port" data-i18n="vpn.local.port">Proxy port</label>
-                  <input type="number" id="vpn-listen-port" min="1" max="65535" value="7890" class="mono" />
+            <div class="vpn-settings-stack" id="vpn-local-controls">
+              <!-- Group 1: Proxy & Network -->
+              <div class="card vpn-settings-card">
+                <div class="vpn-settings-card-head">
+                  <h3 data-i18n="vpn.settings.groupNetwork">Proxy &amp; Network</h3>
                 </div>
-                <div class="vpn-field">
-                  <label class="vpn-field-label" for="vpn-ipv6-policy" data-i18n="vpn.controls.ipv6">IPv6 policy</label>
-                  <select id="vpn-ipv6-policy">
-                    <option value="prefer_ipv4" data-i18n="vpn.ipv6.preferIpv4">Direct IPv6 (Prefer IPv4)</option>
-                    <option value="dual_stack" data-i18n="vpn.ipv6.dualStack">Proxy Dual-Stack (IPv4 + IPv6)</option>
-                    <option value="disable" data-i18n="vpn.ipv6.disable">Block IPv6 on IPv4-only Exit</option>
-                  </select>
+                <div class="vpn-settings-rows">
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-listen-port" data-i18n="vpn.settings.portTitle">Mixed Proxy Port</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.portDesc">Local HTTP and SOCKS5 port used in Proxy mode.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <input type="number" id="vpn-listen-port" min="1" max="65535" value="7890" class="mono vpn-port-input" />
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-system-proxy" id="vpn-lbl-sys-proxy" data-i18n="vpn.local.systemProxy">System proxy</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.sysProxyDesc">Configure the OS HTTP/SOCKS proxy automatically (disabled in TUN mode).</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-system-proxy" class="vpn-switch-input" aria-labelledby="vpn-lbl-sys-proxy" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-system-bypass" data-i18n="vpn.settings.sysBypassTitle">System Proxy Bypass</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.sysBypassDesc">Hosts and CIDRs excluded from the OS system proxy (semicolon-separated).</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <input type="text" id="vpn-system-bypass" class="mono vpn-bypass-input" value="localhost;127.*;10.*;192.168.*;*.local;*.itachi.fans" spellcheck="false" />
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-allow-lan" id="vpn-lbl-allow-lan" data-i18n="vpn.local.allowLan">Allow LAN / WSL</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.allowLanDesc">Accept proxy connections from LAN devices and WSL2 instances.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-allow-lan" class="vpn-switch-input" aria-labelledby="vpn-lbl-allow-lan" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-tun-stack" data-i18n="vpn.settings.tunStackTitle">TUN Stack</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.tunStackDesc">Network stack used by the TUN virtual interface.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <select id="vpn-tun-stack" class="vpn-settings-select">
+                        <option value="mixed" data-i18n="vpn.settings.tunStackMixed">Mixed (Recommended)</option>
+                        <option value="system" data-i18n="vpn.settings.tunStackSystem">System</option>
+                        <option value="gvisor" data-i18n="vpn.settings.tunStackGvisor">gVisor</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-tun-strict-route" id="vpn-lbl-tun-strict" data-i18n="vpn.settings.tunStrictTitle">TUN Strict Route</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.tunStrictDesc">Route all non-LAN traffic strictly through TUN to prevent DNS/IP leaks.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-tun-strict-route" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-tun-strict" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-tun-mtu" data-i18n="vpn.settings.tunMtuTitle">TUN MTU</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.tunMtuDesc">Maximum transmission unit for the TUN interface (576–9000, default 1500).</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <input type="number" id="vpn-tun-mtu" min="576" max="9000" value="1500" class="mono vpn-port-input" />
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div class="vpn-checks-row">
-                <label class="vpn-check"><input type="checkbox" id="vpn-system-proxy" /> <span data-i18n="vpn.local.systemProxy">System proxy</span></label>
-                <label class="vpn-check"><input type="checkbox" id="vpn-allow-lan" /> <span data-i18n="vpn.local.allowLan">Allow LAN / WSL</span></label>
-                <label class="vpn-check"><input type="checkbox" id="vpn-cn-bypass" checked /> <span data-i18n="vpn.controls.cnBypass">CN direct bypass</span></label>
-                <label class="vpn-check"><input type="checkbox" id="vpn-adblock" /> <span data-i18n="vpn.controls.adblock">AdBlock</span></label>
+
+              <!-- Group 2: Routing, DNS & Protection -->
+              <div class="card vpn-settings-card">
+                <div class="vpn-settings-card-head">
+                  <h3 data-i18n="vpn.settings.groupRouting">Routing, DNS &amp; Protection</h3>
+                </div>
+                <div class="vpn-settings-rows">
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-dns-mode" data-i18n="vpn.settings.dnsModeTitle">DNS Enhanced Mode</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.dnsModeDesc">How Mihomo resolves domains for split routing and TUN interception.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <select id="vpn-dns-mode" class="vpn-settings-select">
+                        <option value="fake-ip" data-i18n="vpn.settings.dnsModeFakeIp">Fake-IP (Fastest)</option>
+                        <option value="redir-host" data-i18n="vpn.settings.dnsModeRedirHost">Redir-Host</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-unified-delay" id="vpn-lbl-unified-delay" data-i18n="vpn.settings.unifiedDelayTitle">Unified Delay</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.unifiedDelayDesc">Include full handshake time for fairer latency comparison across protocols.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-unified-delay" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-unified-delay" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-tcp-concurrent" id="vpn-lbl-tcp-concurrent" data-i18n="vpn.settings.tcpConcurrentTitle">TCP Concurrent</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.tcpConcurrentDesc">Dial all resolved IPs in parallel and pick the fastest connection.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-tcp-concurrent" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-tcp-concurrent" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-ipv6-policy" data-i18n="vpn.controls.ipv6">IPv6 policy</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.ipv6Desc">Choose how IPv6 traffic is handled alongside IPv4 exit nodes.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <select id="vpn-ipv6-policy" class="vpn-settings-select">
+                        <option value="prefer_ipv4" data-i18n="vpn.ipv6.preferIpv4">Direct IPv6 (Prefer IPv4)</option>
+                        <option value="dual_stack" data-i18n="vpn.ipv6.dualStack">Proxy Dual-Stack (IPv4 + IPv6)</option>
+                        <option value="disable" data-i18n="vpn.ipv6.disable">Block IPv6 on IPv4-only Exit</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-cn-bypass" id="vpn-lbl-cn-bypass" data-i18n="vpn.controls.cnBypass">CN direct bypass</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.cnBypassDesc">Send mainland China domains and IPs directly without proxying.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-cn-bypass" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-cn-bypass" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-adblock" id="vpn-lbl-adblock" data-i18n="vpn.controls.adblock">AdBlock</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.adblockDesc">Block known ad, tracker, and telemetry domains in the rule engine.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-adblock" class="vpn-switch-input" aria-labelledby="vpn-lbl-adblock" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group 3: Mihomo Core & Logs -->
+              <div class="card vpn-settings-card">
+                <div class="vpn-settings-card-head">
+                  <h3 data-i18n="vpn.settings.groupCore">Mihomo Core &amp; Logs</h3>
+                </div>
+                <div class="vpn-settings-rows">
+                  <div class="vpn-setting-row vpn-core-settings-row" id="vpn-settings-core-row">
+                    <div class="vpn-setting-copy">
+                      <span class="vpn-setting-title" data-i18n="vpn.home.coreEngine">Core Engine</span>
+                      <span id="vpn-settings-core-val" class="mono vpn-setting-desc">—</span>
+                    </div>
+                    <div class="vpn-setting-control vpn-setting-control-group">
+                      <button type="button" id="vpn-btn-sync-core" class="secondary sm" data-i18n="vpn.settings.syncCore">Check / Update Core</button>
+                      <button type="button" id="vpn-btn-update-geo" class="secondary sm" data-i18n="vpn.settings.updateGeo">Update GeoData</button>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-log-level" data-i18n="vpn.settings.logLevelTitle">Log Level</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.logLevelDesc">Verbosity of Mihomo core runtime diagnostics.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <select id="vpn-log-level" class="vpn-settings-select">
+                        <option value="info" data-i18n="vpn.settings.logLevel.info">Info</option>
+                        <option value="warning" data-i18n="vpn.settings.logLevel.warning">Warning</option>
+                        <option value="error" data-i18n="vpn.settings.logLevel.error">Error</option>
+                        <option value="silent" data-i18n="vpn.settings.logLevel.silent">Silent</option>
+                        <option value="debug" data-i18n="vpn.settings.logLevel.debug">Debug</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
+          </div>
 
-            <!-- 5.2 Server-Hosted Routing Templates -->
+          <!-- ══════════ TAB 6: 管理 (ADMIN — STRICTLY VPN ADMINS ONLY) ══════════ -->
+          <div id="vpn-panel-admin" hidden>
             <div class="card">
               <div class="card-title-row">
-                <div>
-                  <h3 data-i18n="vpn.templates.title">Server-Hosted Routing Templates</h3>
-                  <p class="muted small card-desc" data-i18n="vpn.templates.subtitle">
-                    Downloaded dynamically from your server — zero hardcoded rules in client apps.
-                  </p>
+                <h3 data-i18n="vpn.settings.adminTitle">VPN Administration</h3>
+                <div class="vpn-seg-group" id="vpn-admin-subtabs" role="tablist">
+                  <button type="button" class="vpn-seg-btn active" data-vpn-admin-sub="nodes" data-vpn-admin-tab="1" role="tab" aria-selected="true" hidden data-i18n="vpn.tab.adminNodes">Node Roles &amp; Protocols</button>
+                  <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="transit" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminTransit">Transit Policies</button>
+                  <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="grants" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminGrants">Account Grants</button>
+                  <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="templates" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminTemplates">Templates</button>
                 </div>
-                <button type="button" id="vpn-btn-sync-tpl-settings" class="secondary sm" data-i18n="vpn.templates.syncBtn">Sync Template</button>
               </div>
-              <div id="vpn-templates-list" class="vpn-templates-grid"></div>
-            </div>
 
-            <!-- 5.3 Admin Management Sub-Section (Strictly Hidden for Non-Admins) -->
-            <div id="vpn-settings-admin-section" hidden>
-              <div class="card">
-                <div class="card-title-row">
-                  <h3 data-i18n="vpn.settings.adminTitle">VPN Administration</h3>
-                  <div class="vpn-seg-group" id="vpn-admin-subtabs" role="tablist">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-admin-sub="nodes" data-vpn-admin-tab="1" role="tab" aria-selected="true" hidden data-i18n="vpn.tab.adminNodes">Node Roles &amp; Protocols</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="transit" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminTransit">Transit Policies</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="grants" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminGrants">Account Grants</button>
+              <!-- Admin Sub-Tab 1: Node Roles & Multi-Protocol Ingress -->
+              <div id="vpn-panel-admin-nodes">
+                <p class="muted small card-desc" data-i18n="vpn.admin.nodesSub">
+                  Configure Exit / Entry / Both roles, region tags, public hosts, and multi-protocol listeners.
+                </p>
+                <div id="vpn-admin-nodes-list" class="vpn-admin-stack"></div>
+              </div>
+
+              <!-- Admin Sub-Tab 2: Transit Policies -->
+              <div id="vpn-panel-admin-transit" hidden>
+                <div class="vpn-admin-entry-loads-panel" id="vpn-admin-entry-loads-panel">
+                  <div class="card-title-row vpn-admin-subhead">
+                    <div>
+                      <h4 data-i18n="vpn.connections.entriesTitle">Multi-Entry Load Balancing</h4>
+                      <p class="muted small card-desc" data-i18n="vpn.connections.entriesSub">
+                        Live flow distribution across entries grouped by zone/region (Interactive / Bulk / UDP).
+                      </p>
+                    </div>
+                    <span id="vpn-admin-entries-count" class="chip chip-muted mono">0</span>
                   </div>
+                  <div id="vpn-admin-entry-loads" class="vpn-entry-zones-stack"></div>
                 </div>
-
-                <!-- Admin Panel 1: Node Roles & Multi-Protocol Ingress -->
-                <div id="vpn-panel-admin-nodes">
-                  <p class="muted small card-desc" data-i18n="vpn.admin.nodesSub">
-                    Configure Exit / Entry / Both roles, region tags, public hosts, and multi-protocol listeners.
-                  </p>
-                  <div id="vpn-admin-nodes-list" class="vpn-admin-stack"></div>
-                </div>
-
-                <!-- Admin Panel 2: Transit Policies -->
-                <div id="vpn-panel-admin-transit" hidden>
-                  <p class="muted small card-desc" data-i18n="vpn.admin.transitSub">
-                    Choose automatic path selection, pin mandatory Entry transit chains, or force direct-only paths.
-                  </p>
-                  <div class="vpn-transit-form" id="vpn-transit-form">
-                    <div class="vpn-control-row">
-                      <div class="vpn-field">
-                        <label class="vpn-field-label" for="vpn-transit-exit" data-i18n="vpn.transit.targetExit">Target exit</label>
-                        <select id="vpn-transit-exit"></select>
-                      </div>
-                      <div class="vpn-field">
-                        <label class="vpn-field-label" for="vpn-transit-user" data-i18n="vpn.transit.targetUser">Target account</label>
-                        <select id="vpn-transit-user"></select>
-                      </div>
-                      <div class="vpn-field">
-                        <label class="vpn-field-label" for="vpn-transit-mode" data-i18n="vpn.transit.mode">Mode</label>
-                        <select id="vpn-transit-mode">
-                          <option value="auto" data-i18n="vpn.transit.modeAuto">Auto</option>
-                          <option value="pin_chain" data-i18n="vpn.transit.modePin">Pin Chain</option>
-                          <option value="direct_only" data-i18n="vpn.transit.modeDirect">Direct Only</option>
-                        </select>
-                      </div>
+                <p class="muted small card-desc" data-i18n="vpn.admin.transitSub">
+                  Choose automatic path selection, pin mandatory Entry transit chains, or force direct-only paths.
+                </p>
+                <div class="vpn-transit-form" id="vpn-transit-form">
+                  <div class="vpn-control-row">
+                    <div class="vpn-field">
+                      <label class="vpn-field-label" for="vpn-transit-exit" data-i18n="vpn.transit.targetExit">Target exit</label>
+                      <select id="vpn-transit-exit"></select>
                     </div>
-                    <div class="vpn-control-row">
-                      <div class="vpn-field">
-                        <span class="vpn-field-label" data-i18n="vpn.transit.pinnedEntries">Pinned entry order</span>
-                        <div id="vpn-transit-entries-box" class="vpn-check-grid"></div>
-                      </div>
-                      <div class="vpn-field">
-                        <span class="vpn-field-label" data-i18n="vpn.transit.protocolOrder">Protocol priority</span>
-                        <div id="vpn-transit-protos-box" class="vpn-check-grid"></div>
-                      </div>
+                    <div class="vpn-field">
+                      <label class="vpn-field-label" for="vpn-transit-user" data-i18n="vpn.transit.targetUser">Target account</label>
+                      <select id="vpn-transit-user"></select>
                     </div>
-                    <div class="vpn-checks-row">
-                      <label class="vpn-check"><input type="checkbox" id="vpn-transit-no-udp" /> <span data-i18n="vpn.transit.forbidUdp">Forbid direct UDP</span></label>
-                      <button type="button" id="vpn-transit-save" class="primary sm" data-i18n="vpn.transit.save">Save policy</button>
+                    <div class="vpn-field">
+                      <label class="vpn-field-label" for="vpn-transit-mode" data-i18n="vpn.transit.mode">Mode</label>
+                      <select id="vpn-transit-mode">
+                        <option value="auto" data-i18n="vpn.transit.modeAuto">Auto</option>
+                        <option value="pin_chain" data-i18n="vpn.transit.modePin">Pin Chain</option>
+                        <option value="direct_only" data-i18n="vpn.transit.modeDirect">Direct Only</option>
+                      </select>
                     </div>
                   </div>
-                  <div id="vpn-admin-transit-list" class="vpn-admin-stack"></div>
+                  <div class="vpn-control-row">
+                    <div class="vpn-field">
+                      <span class="vpn-field-label" data-i18n="vpn.transit.pinnedEntries">Pinned entry order</span>
+                      <div id="vpn-transit-entries-box" class="vpn-check-grid"></div>
+                    </div>
+                    <div class="vpn-field">
+                      <span class="vpn-field-label" data-i18n="vpn.transit.protocolOrder">Protocol priority</span>
+                      <div id="vpn-transit-protos-box" class="vpn-check-grid"></div>
+                    </div>
+                  </div>
+                  <div class="vpn-checks-row">
+                    <label class="vpn-check"><input type="checkbox" id="vpn-transit-no-udp" /> <span data-i18n="vpn.transit.forbidUdp">Forbid direct UDP</span></label>
+                    <button type="button" id="vpn-transit-save" class="primary sm" data-i18n="vpn.transit.save">Save policy</button>
+                  </div>
                 </div>
+                <div id="vpn-admin-transit-list" class="vpn-admin-stack"></div>
+              </div>
 
-                <!-- Admin Panel 3: Dual-Dimension Account Grants -->
-                <div id="vpn-panel-admin-grants" hidden>
-                  <p class="muted small card-desc" data-i18n="vpn.admin.grantsSub">
-                    Assign allowed Exits, allowed Entries, and direct-exit permissions per account. Saving immediately rotates credentials and revokes removed paths.
-                  </p>
-                  <div id="vpn-admin-grants-list" class="vpn-admin-stack"></div>
+              <!-- Admin Sub-Tab 3: Dual-Dimension Account Grants -->
+              <div id="vpn-panel-admin-grants" hidden>
+                <p class="muted small card-desc" data-i18n="vpn.admin.grantsSub">
+                  Assign allowed Exits, allowed Entries, and direct-exit permissions per account. Saving immediately rotates credentials and revokes removed paths.
+                </p>
+                <div id="vpn-admin-grants-list" class="vpn-admin-stack"></div>
+              </div>
+
+              <!-- Admin Sub-Tab 4: Server-Hosted Routing Templates -->
+              <div id="vpn-panel-admin-templates" hidden>
+                <div class="card-title-row vpn-admin-subhead">
+                  <div>
+                    <h4 data-i18n="vpn.templates.title">Server-Hosted Routing Templates</h4>
+                    <p class="muted small card-desc" data-i18n="vpn.templates.subtitle">
+                      Downloaded dynamically from your server — zero hardcoded rules in client apps.
+                    </p>
+                  </div>
+                  <button type="button" id="vpn-btn-sync-tpl-admin" class="secondary sm" data-i18n="vpn.templates.syncBtn">Sync Template</button>
                 </div>
+                <div id="vpn-templates-list" class="vpn-templates-grid"></div>
               </div>
             </div>
           </div>

@@ -727,6 +727,23 @@ impl AgentDao {
         rows.iter().map(row_to_agent).collect()
     }
 
+    /// Batch-fetch active (`deleted_at IS NULL`) agents by `id`.
+    pub async fn list_active_by_ids(&self, ids: &[ObjectId]) -> DaoResult<Vec<Agent>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {AGENT_SELECT_COLS} FROM agents \
+             WHERE id = ANY($1::text[]) AND deleted_at IS NULL"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(ids)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_agent).collect()
+    }
+
     /// Every active (`deleted_at IS NULL`) device across all active (non-deleted,
     /// non-archived) tenants, newest first. Used by platform-admin cross-account
     /// fleet visibility.

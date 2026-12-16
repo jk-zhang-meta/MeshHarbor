@@ -10204,6 +10204,64 @@ pub async fn cmd_vpn_probe(group: String) -> Result<Vec<localapi::LocalVpnProbeI
     res
 }
 
+/// Smart Mesh VPN — close one active Mihomo connection (`Some(id)`) or all
+/// active connections (`None`) via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_close_connections(
+    connection_id: Option<String>,
+) -> Result<localapi::LocalVpnStatus, String> {
+    const SURFACE: &str = "vpn_close_connections";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let res = crate::localapi_pool::with_client(|c| {
+        let connection_id = connection_id.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let req = localapi::Request::VpnCloseConnections { connection_id };
+            match c.request(&req).await? {
+                localapi::Response::VpnStatus(vpn) => Ok(Ok(*vpn)),
+                other => Err(std::io::Error::other(format!(
+                    "unexpected LocalAPI response: {other:?}"
+                ))),
+            }
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?;
+    res
+}
+
+/// Smart Mesh VPN — check, download, or update the GPG-signed Mihomo core
+/// binary on demand via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_sync_core() -> Result<localapi::LocalVpnStatus, String> {
+    const SURFACE: &str = "vpn_sync_core";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let res = crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            match c.request(&localapi::Request::VpnSyncCore).await? {
+                localapi::Response::VpnStatus(vpn) => Ok(Ok(*vpn)),
+                other => Err(std::io::Error::other(format!(
+                    "unexpected LocalAPI response: {other:?}"
+                ))),
+            }
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?;
+    res
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct VpnEvalRuleReq {
@@ -10373,6 +10431,7 @@ fn eval_vpn_rule_impl(req: VpnEvalRuleReq) -> Result<VpnEvalRuleResp, String> {
             updated_at: None,
             groups,
             rules: req.template_rules.clone(),
+            ..Default::default()
         }
     };
 
@@ -10484,6 +10543,193 @@ pub async fn cmd_vpn_eval_rule(req: VpnEvalRuleReq) -> Result<VpnEvalRuleResp, S
     eval_vpn_rule_impl(req)
 }
 
+fn validate_vpn_site_test_url(raw: &str) -> Result<reqwest::Url, String> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "Invalid test URL (must be 1..=256 characters with no whitespace or control characters)"
+                .to_string(),
+        );
+    }
+    if !(raw.starts_with("https://") || raw.starts_with("http://")) {
+        return Err("Test URL must start with https:// or http://".to_string());
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|_| "Invalid test URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Test URL must include a valid HTTP(S) host".to_string());
+    }
+    Ok(parsed)
+}
+
+fn vpn_diag_http_client(proxy_port: Option<u16>) -> Result<reqwest::Client, String> {
+    let mut builder = meshharbor_node_core::http_client::builder_with(false)
+        .timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent(concat!("MeshHarbor/", env!("CARGO_PKG_VERSION")));
+    if let Some(port) = proxy_port.filter(|&p| p > 0) {
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+            .map_err(|e| e.to_string())?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn json_non_empty_str(val: Option<&serde_json::Value>) -> Option<String> {
+    val.and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn json_asn_str(val: Option<&serde_json::Value>) -> Option<String> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then(|| format!("AS{n}"));
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("as") {
+            return Some(format!("AS{}", trimmed[2..].trim()));
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("AS{trimmed}"));
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn normalize_vpn_ip_info_payload(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    if raw.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+        return None;
+    }
+    let ip = json_non_empty_str(raw.get("ip"))?;
+    let conn = raw.get("connection");
+    let country = json_non_empty_str(raw.get("country"));
+    let country_code =
+        json_non_empty_str(raw.get("country_code")).map(|s| s.to_ascii_uppercase());
+    let region = json_non_empty_str(raw.get("region"));
+    let city = json_non_empty_str(raw.get("city"));
+    let isp = json_non_empty_str(conn.and_then(|c| c.get("isp")))
+        .or_else(|| json_non_empty_str(raw.get("isp")));
+    let org = json_non_empty_str(conn.and_then(|c| c.get("org")))
+        .or_else(|| json_non_empty_str(raw.get("organization")))
+        .or_else(|| json_non_empty_str(raw.get("asn_organization")))
+        .or_else(|| json_non_empty_str(raw.get("org")))
+        .or_else(|| isp.clone());
+    let asn = json_asn_str(conn.and_then(|c| c.get("asn")))
+        .or_else(|| json_asn_str(raw.get("asn")));
+    let timezone = json_non_empty_str(raw.get("timezone").and_then(|tz| tz.get("id")))
+        .or_else(|| json_non_empty_str(raw.get("timezone")));
+    let latitude = raw.get("latitude").and_then(serde_json::Value::as_f64);
+    let longitude = raw.get("longitude").and_then(serde_json::Value::as_f64);
+
+    Some(serde_json::json!({
+        "ip": ip,
+        "country": country,
+        "country_code": country_code,
+        "region": region,
+        "city": city,
+        "isp": isp,
+        "org": org,
+        "asn": asn,
+        "timezone": timezone,
+        "latitude": latitude,
+        "longitude": longitude,
+    }))
+}
+
+/// Smart Mesh VPN — measure real HTTP(S) reachability & latency to a user-chosen
+/// test URL, optionally routed through the local Mihomo mixed proxy port.
+#[tauri::command]
+pub async fn cmd_vpn_site_test(
+    url: String,
+    proxy_port: Option<u16>,
+) -> Result<serde_json::Value, String> {
+    const SURFACE: &str = "vpn_site_test";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let parsed = validate_vpn_site_test_url(&url)?;
+    let client = vpn_diag_http_client(proxy_port)?;
+
+    let started = Instant::now();
+    let head_res = client.head(parsed.clone()).send().await;
+    let final_res = match head_res {
+        Ok(resp) if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+            let get_started = Instant::now();
+            client
+                .get(parsed)
+                .send()
+                .await
+                .map(|r| (r, get_started.elapsed()))
+        }
+        Ok(resp) => Ok((resp, started.elapsed())),
+        Err(err) => Err(err),
+    };
+
+    match final_res {
+        Ok((resp, elapsed)) => Ok(serde_json::json!({
+            "ok": true,
+            "latency_ms": elapsed.as_millis() as u64,
+            "status": resp.status().as_u16(),
+            "url": url,
+        })),
+        Err(err) => Ok(serde_json::json!({
+            "ok": false,
+            "latency_ms": serde_json::Value::Null,
+            "error": err.to_string(),
+            "url": url,
+        })),
+    }
+}
+
+/// Smart Mesh VPN — inspect current exit IP & geolocation metadata via
+/// `ipwho.is` (with automatic `api.ip.sb/geoip` fallback), optionally routed
+/// through the local Mihomo mixed proxy port.
+#[tauri::command]
+pub async fn cmd_vpn_ip_info(proxy_port: Option<u16>) -> Result<serde_json::Value, String> {
+    const SURFACE: &str = "vpn_ip_info";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let client = vpn_diag_http_client(proxy_port)?;
+    let endpoints = ["https://ipwho.is/", "https://api.ip.sb/geoip"];
+    let mut last_err = String::from("IP info lookup failed");
+
+    for endpoint in endpoints {
+        match client.get(endpoint).send().await {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    last_err = format!("IP lookup HTTP {}", resp.status().as_u16());
+                    continue;
+                }
+                match resp.json::<serde_json::Value>().await {
+                    Ok(raw) => {
+                        if let Some(normalized) = normalize_vpn_ip_info_payload(&raw) {
+                            return Ok(normalized);
+                        }
+                        last_err = "IP lookup returned incomplete payload".to_string();
+                    }
+                    Err(err) => {
+                        last_err = err.to_string();
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
 fn validate_vpn_template_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty()
@@ -10536,7 +10782,7 @@ pub async fn cmd_vpn_admin_nodes() -> Result<serde_json::Value, String> {
     vpn_api_request("vpn_admin_nodes", reqwest::Method::GET, "/admin/nodes", None).await
 }
 
-/// Smart Mesh VPN (Admin) — update a node's VPN role, region, host, and protocols.
+/// Smart Mesh VPN (Admin) — update a node's VPN role, region, host, protocols, and carrier capacity/quota.
 #[tauri::command]
 pub async fn cmd_vpn_admin_node_update(
     node_id: String,
@@ -10548,6 +10794,31 @@ pub async fn cmd_vpn_admin_node_update(
         reqwest::Method::PUT,
         &format!("/admin/nodes/{nid}"),
         Some(&update),
+    )
+    .await
+}
+
+/// Smart Mesh VPN (Admin) — calibrate or reset a node's current-period carrier traffic usage.
+#[tauri::command]
+pub async fn cmd_vpn_admin_node_calibrate_quota(
+    node_id: String,
+    used_bytes_billed: Option<u64>,
+    reset: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let nid = validate_vpn_oid(&node_id, "node_id")?;
+    let mut body = serde_json::Map::new();
+    if let Some(bytes) = used_bytes_billed {
+        body.insert("used_bytes_billed".to_string(), serde_json::json!(bytes));
+    }
+    if let Some(r) = reset {
+        body.insert("reset".to_string(), serde_json::json!(r));
+    }
+    let payload = serde_json::Value::Object(body);
+    vpn_api_request(
+        "vpn_admin_node_calibrate_quota",
+        reqwest::Method::POST,
+        &format!("/admin/nodes/{nid}/calibrate-quota"),
+        Some(&payload),
     )
     .await
 }
@@ -15258,5 +15529,85 @@ mod system_login_purpose_tests {
         assert_eq!(r_regex.action, "TARGET");
         assert_eq!(r_regex.target, "🐱 GitHub");
         assert_eq!(r_regex.rule_source, "template");
+    }
+
+    #[test]
+    fn vpn_site_test_url_validation_is_strict() {
+        assert!(validate_vpn_site_test_url("https://www.apple.com").is_ok());
+        assert!(validate_vpn_site_test_url("http://example.com/path?a=1").is_ok());
+
+        for bad in [
+            "",
+            "ftp://example.com",
+            "javascript:alert(1)",
+            "https://example.com/with space",
+            "https://example.com/\tbad",
+            "https://example.com/\nbad",
+            "https://",
+            "http://",
+        ] {
+            assert!(
+                validate_vpn_site_test_url(bad).is_err(),
+                "expected invalid URL to fail: {bad:?}"
+            );
+        }
+        let too_long = format!("https://example.com/{}", "a".repeat(250));
+        assert!(validate_vpn_site_test_url(&too_long).is_err());
+    }
+
+    #[test]
+    fn vpn_ip_info_normalization_supports_ipwho_and_ipsb() {
+        let ipwho = serde_json::json!({
+            "ip": "203.0.113.42",
+            "success": true,
+            "country": "Japan",
+            "country_code": "jp",
+            "region": "Tokyo",
+            "city": "Tokyo",
+            "latitude": 35.6895,
+            "longitude": 139.6917,
+            "connection": {
+                "asn": 13335,
+                "org": "Cloudflare, Inc.",
+                "isp": "Cloudflare"
+            },
+            "timezone": { "id": "Asia/Tokyo" }
+        });
+        let norm1 = normalize_vpn_ip_info_payload(&ipwho).expect("ipwho.is should normalize");
+        assert_eq!(norm1["ip"], "203.0.113.42");
+        assert_eq!(norm1["country"], "Japan");
+        assert_eq!(norm1["country_code"], "JP");
+        assert_eq!(norm1["region"], "Tokyo");
+        assert_eq!(norm1["city"], "Tokyo");
+        assert_eq!(norm1["isp"], "Cloudflare");
+        assert_eq!(norm1["org"], "Cloudflare, Inc.");
+        assert_eq!(norm1["asn"], "AS13335");
+        assert_eq!(norm1["timezone"], "Asia/Tokyo");
+        assert_eq!(norm1["latitude"], 35.6895);
+        assert_eq!(norm1["longitude"], 139.6917);
+
+        let ipwho_err = serde_json::json!({ "ip": "1.2.3.4", "success": false });
+        assert!(normalize_vpn_ip_info_payload(&ipwho_err).is_none());
+
+        let ipsb = serde_json::json!({
+            "ip": "198.51.100.7",
+            "country": "Singapore",
+            "country_code": "SG",
+            "region": "Central Singapore",
+            "city": "Singapore",
+            "latitude": 1.29,
+            "longitude": 103.85,
+            "isp": "DigitalOcean",
+            "organization": "DigitalOcean, LLC",
+            "asn": 14061,
+            "timezone": "Asia/Singapore"
+        });
+        let norm2 = normalize_vpn_ip_info_payload(&ipsb).expect("api.ip.sb should normalize");
+        assert_eq!(norm2["ip"], "198.51.100.7");
+        assert_eq!(norm2["country_code"], "SG");
+        assert_eq!(norm2["isp"], "DigitalOcean");
+        assert_eq!(norm2["org"], "DigitalOcean, LLC");
+        assert_eq!(norm2["asn"], "AS14061");
+        assert_eq!(norm2["timezone"], "Asia/Singapore");
     }
 }

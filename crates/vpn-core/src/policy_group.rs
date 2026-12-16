@@ -46,15 +46,21 @@ use crate::types::{
 
 #[cfg(feature = "smart-route")]
 use crate::smart_route::{
-    CandidatePath, CandidatePathKind, HysteresisConfig, SmartFailoverHint, SmartPathSelector,
-    SmartRouteDecision, StickyFlowBinding, VpnProtocolEndpoint, VpnTopologySnapshot,
-    is_overlay_mhvf_candidate,
+    CandidatePath, CandidatePathKind, FlowLoadLease, HysteresisConfig, SmartFailoverHint,
+    SmartPathSelector, SmartRouteDecision, StickyFlowBinding, TrafficClass, VpnProtocolEndpoint,
+    VpnTopologySnapshot, is_overlay_mhvf_candidate,
 };
 
 const DEFAULT_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CANDIDATE_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_SMART_FAILOVER_ATTEMPTS: usize = 4;
+/// P1-6 / P1-3: Per-candidate UDP dial upper bound (4s), paired with a tighter initial
+/// primary attempt budget (<= 2.5s) and shared absolute deadline so up to 3 stalled primary
+/// candidates still fail over to a healthy backup chain well inside the 10s outer deadline!
+const SMART_CANDIDATE_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(4);
+const SMART_PRIMARY_UDP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2400);
+const DEFAULT_UDP_DIAL_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_GROUP_DEPTH: usize = 8;
 
 /// Latency probe result for a single member inside a policy group.
@@ -405,6 +411,28 @@ impl PolicyGroupManager {
             st.smart_endpoint_outbounds = smart_obs;
             st.smart_candidate_exit_id = smart_exit_ids;
             st.smart_candidate_display_name = smart_display_names;
+            // Re-evaluate UrlTest / Fallback selections immediately if the currently selected
+            // exit became hard-exhausted and a non-exhausted member is available.
+            let group_names: Vec<String> = st.groups.keys().cloned().collect();
+            for gname in group_names {
+                let Some(grp) = st.groups.get(&gname) else {
+                    continue;
+                };
+                if !matches!(grp.kind, PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback) {
+                    continue;
+                }
+                let cur_exhausted = grp
+                    .selected
+                    .as_deref()
+                    .is_some_and(|sel| self.is_member_hard_exhausted(&st, sel, false, false));
+                if !cur_exhausted {
+                    continue;
+                }
+                let replacement = self.pick_non_exhausted_group_member(&st, grp, false, false);
+                if let (Some(rep), Some(grp_mut)) = (replacement, st.groups.get_mut(&gname)) {
+                    grp_mut.selected = Some(rep);
+                }
+            }
             st.profile_epoch
         };
         self.inflight_group_probes
@@ -620,11 +648,35 @@ impl PolicyGroupManager {
         is_udp: bool,
         is_ipv6: bool,
     ) -> Result<ResolvedRoute> {
+        self.resolve_for_transport_inner(target, is_udp, is_ipv6, true)
+    }
+
+    /// Non-mutating transport inspection variant of [`Self::resolve_for_transport`].
+    ///
+    /// Inspects the resolved route WITHOUT advancing `LoadBalance` round-robin cursors or
+    /// acquiring smart-route load leases (used by TUN native-L3 fast-path checks so flow-mode
+    /// connections advance the LB cursor only once on actual dispatch).
+    pub fn peek_for_transport(
+        &self,
+        target: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<ResolvedRoute> {
+        self.resolve_for_transport_inner(target, is_udp, is_ipv6, false)
+    }
+
+    fn resolve_for_transport_inner(
+        &self,
+        target: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+        advance_lb_cursor: bool,
+    ) -> Result<ResolvedRoute> {
         #[cfg(feature = "smart-route")]
         self.smart_route
             .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
         let st = self.inner.read();
-        let route = self.resolve_locked(&st, target, is_udp, is_ipv6, 0)?;
+        let route = self.resolve_locked(&st, target, is_udp, is_ipv6, advance_lb_cursor, 0)?;
 
         // Enforce explicit TransportCaps on the resolved outbound
         match &route {
@@ -667,11 +719,81 @@ impl PolicyGroupManager {
         is_udp: bool,
         is_ipv6: bool,
     ) -> Result<ResolvedDialPlan> {
+        self.resolve_dial_plan_for_target(target, None, 0, is_udp, is_ipv6)
+    }
+
+    /// Destination-aware variant of [`Self::resolve_dial_plan`] passing `(dst_host, dst_port)`
+    /// into [`SmartPathSelector::bind_sticky_flow_decision_classified`] so flows are
+    /// classified (`Interactive` / `Bulk` / `RealtimeUdp`), load-balanced across near-optimal
+    /// same-zone entries, and attached to an RAII [`FlowLoadLease`] held for the full stream lifetime.
+    pub fn resolve_dial_plan_for_target(
+        &self,
+        target: &str,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<ResolvedDialPlan> {
+        self.resolve_dial_plan_for_target_inner(target, dst_host, dst_port, is_udp, is_ipv6, true)
+    }
+
+    /// Resolve a dial plan WITHOUT acquiring a smart-route [`FlowLoadLease`] yet so callers
+    /// (such as TUN numeric-IP UDP handling) can check the native L3 fast-path before
+    /// committing a flow lease via [`Self::acquire_plan_load_lease`] (P2-1, P2-2).
+    pub fn resolve_dial_plan_for_target_unleased(
+        &self,
+        target: &str,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<ResolvedDialPlan> {
+        self.resolve_dial_plan_for_target_inner(target, dst_host, dst_port, is_udp, is_ipv6, false)
+    }
+
+    /// Commit a deferred [`FlowLoadLease`] on a [`ResolvedDialPlan`] obtained from
+    /// [`Self::resolve_dial_plan_for_target_unleased`] once flow-mode forwarding is confirmed (P2-2).
+    pub fn acquire_plan_load_lease(&self, plan: &ResolvedDialPlan) {
+        #[cfg(feature = "smart-route")]
+        if let ResolvedDialPlan::SmartExit {
+            traffic_class,
+            primary_path_id: Some(pid),
+            primary_lease,
+            ..
+        } = plan
+        {
+            let mut slot = primary_lease.lock();
+            if slot.is_none() {
+                *slot = self.smart_route.acquire_lease_for_path(pid, *traffic_class);
+            }
+        }
+        #[cfg(not(feature = "smart-route"))]
+        let _ = plan;
+    }
+
+    fn resolve_dial_plan_for_target_inner(
+        &self,
+        target: &str,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        is_udp: bool,
+        is_ipv6: bool,
+        acquire_lease: bool,
+    ) -> Result<ResolvedDialPlan> {
         #[cfg(feature = "smart-route")]
         self.smart_route
             .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
         let st = self.inner.read();
-        let plan = self.resolve_dial_plan_locked(&st, target, is_udp, is_ipv6, 0)?;
+        let plan = self.resolve_dial_plan_locked(
+            &st,
+            target,
+            dst_host,
+            dst_port,
+            is_udp,
+            is_ipv6,
+            acquire_lease,
+            0,
+        )?;
 
         match &plan {
             ResolvedDialPlan::Single(ob) => {
@@ -710,9 +832,285 @@ impl PolicyGroupManager {
         Ok(plan)
     }
 
+    /// Resolve a specific authorized Exit node by `exit_id` directly into a failover-capable
+    /// [`ResolvedDialPlan`] (used by [`crate::local_proxy::SmartExitBridgeServer`] so every
+    /// Mihomo-routed flow runs through `SmartPathSelector`, Admin `TransitPolicy` / `PinChain`,
+    /// same-zone multi-entry load balancing, and RAII [`FlowLoadLease`] tracking).
+    #[cfg_attr(not(feature = "smart-route"), allow(unused_variables))]
+    pub fn resolve_dial_plan_for_smart_exit_id(
+        &self,
+        exit_id: &str,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<ResolvedDialPlan> {
+        let eid = exit_id.trim();
+        if eid.is_empty() {
+            bail!("smart exit node_id cannot be empty");
+        }
+        #[cfg(feature = "smart-route")]
+        self.smart_route
+            .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
+        #[cfg(feature = "smart-route")]
+        let traffic_class = TrafficClass::classify(dst_host, dst_port, is_udp);
+
+        let st = self.inner.read();
+        let plan = if let Some(cand) = self.overlay.lookup_approved_exit(eid) {
+            if !cand.online {
+                bail!(
+                    "MeshHarbor exit node '{}' ({}) is offline; failing closed",
+                    cand.name,
+                    cand.node_id
+                );
+            }
+            #[cfg(feature = "smart-route")]
+            if let Some((route, path_id, lease, topo_epoch)) = self
+                .resolve_smart_exit_classified_locked(
+                    &st,
+                    &cand,
+                    traffic_class,
+                    dst_host,
+                    dst_port,
+                    is_udp,
+                    is_ipv6,
+                    true,
+                )?
+            {
+                let (primary, mesh_exit) = match route {
+                    ResolvedRoute::MeshExit { outbound, .. } => {
+                        (outbound.clone() as Arc<dyn Outbound>, Some(outbound))
+                    }
+                    ResolvedRoute::Proxy(ob) | ResolvedRoute::Direct(ob) => (ob, None),
+                    ResolvedRoute::Reject => return Ok(ResolvedDialPlan::Reject),
+                };
+                ResolvedDialPlan::SmartExit {
+                    exit_id: cand.node_id,
+                    display_name: cand.name,
+                    is_udp,
+                    is_ipv6,
+                    dst_host: dst_host.map(str::to_string),
+                    dst_port,
+                    traffic_class,
+                    primary,
+                    primary_path_id: Some(path_id),
+                    primary_lease: SyncMutex::new(lease),
+                    primary_topology_epoch: topo_epoch,
+                    mesh_exit,
+                }
+            } else {
+                let exit_ob = st
+                    .exit_outbounds
+                    .get(&cand.node_id)
+                    .or_else(|| st.exit_outbounds.get(&cand.name))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Arc::new(MeshExitOutbound::new(
+                            cand.name.clone(),
+                            Some(cand.node_id.clone()),
+                            Arc::clone(&self.overlay),
+                            Arc::clone(&self.binder),
+                            st.remote_dns.clone(),
+                        ))
+                    });
+                ResolvedDialPlan::SmartExit {
+                    exit_id: cand.node_id,
+                    display_name: cand.name,
+                    is_udp,
+                    is_ipv6,
+                    dst_host: dst_host.map(str::to_string),
+                    dst_port,
+                    traffic_class,
+                    primary: Arc::clone(&exit_ob) as Arc<dyn Outbound>,
+                    primary_path_id: None,
+                    primary_lease: SyncMutex::new(None),
+                    primary_topology_epoch: self.smart_route.topology_epoch(),
+                    mesh_exit: Some(exit_ob),
+                }
+            }
+            #[cfg(not(feature = "smart-route"))]
+            {
+                let exit_ob = st
+                    .exit_outbounds
+                    .get(&cand.node_id)
+                    .or_else(|| st.exit_outbounds.get(&cand.name))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Arc::new(MeshExitOutbound::new(
+                            cand.name.clone(),
+                            Some(cand.node_id.clone()),
+                            Arc::clone(&self.overlay),
+                            Arc::clone(&self.binder),
+                            st.remote_dns.clone(),
+                        ))
+                    });
+                ResolvedDialPlan::SmartExit {
+                    exit_id: cand.node_id,
+                    display_name: cand.name,
+                    is_udp,
+                    is_ipv6,
+                    dst_host: dst_host.map(str::to_string),
+                    dst_port,
+                    primary: Arc::clone(&exit_ob) as Arc<dyn Outbound>,
+                    primary_path_id: None,
+                    mesh_exit: Some(exit_ob),
+                }
+            }
+        } else {
+            #[cfg(feature = "smart-route")]
+            let topo_exit = self
+                .smart_route
+                .topology()
+                .visible_exits
+                .into_iter()
+                .find(|e| e.node_id == eid || e.name == eid);
+            #[cfg(feature = "smart-route")]
+            if let Some(exit) = topo_exit {
+                if !exit.online {
+                    bail!(
+                        "MeshHarbor exit node '{}' ({}) is offline; failing closed",
+                        exit.name,
+                        exit.node_id
+                    );
+                }
+                if let Some((route, path_id, lease, topo_epoch)) = self
+                    .resolve_smart_exit_by_id_classified_locked(
+                        &st,
+                        &exit.node_id,
+                        &exit.name,
+                        traffic_class,
+                        dst_host,
+                        dst_port,
+                        is_udp,
+                        is_ipv6,
+                        true,
+                    )?
+                {
+                    let (primary, mesh_exit) = match route {
+                        ResolvedRoute::MeshExit { outbound, .. } => {
+                            (outbound.clone() as Arc<dyn Outbound>, Some(outbound))
+                        }
+                        ResolvedRoute::Proxy(ob) | ResolvedRoute::Direct(ob) => (ob, None),
+                        ResolvedRoute::Reject => return Ok(ResolvedDialPlan::Reject),
+                    };
+                    ResolvedDialPlan::SmartExit {
+                        exit_id: exit.node_id,
+                        display_name: exit.name,
+                        is_udp,
+                        is_ipv6,
+                        dst_host: dst_host.map(str::to_string),
+                        dst_port,
+                        traffic_class,
+                        primary,
+                        primary_path_id: Some(path_id),
+                        primary_lease: SyncMutex::new(lease),
+                        primary_topology_epoch: topo_epoch,
+                        mesh_exit,
+                    }
+                } else {
+                    bail!(
+                        "MeshHarbor exit node '{}' ({}) has no authorized smart-route path; failing closed",
+                        exit.name,
+                        exit.node_id
+                    );
+                }
+            } else {
+                bail!(
+                    "smart exit node '{}' is unauthorized or unavailable (failing closed)",
+                    eid
+                );
+            }
+            #[cfg(not(feature = "smart-route"))]
+            bail!(
+                "smart exit node '{}' is unauthorized or unavailable (failing closed)",
+                eid
+            );
+        };
+
+        if let ResolvedDialPlan::SmartExit { ref primary, .. } = plan {
+            let caps = primary.capabilities();
+            if is_udp && !caps.udp {
+                bail!(
+                    "mesh exit '{}' does not support UDP (TransportCaps.udp == false)",
+                    primary.name()
+                );
+            }
+            if !is_udp && !caps.tcp {
+                bail!(
+                    "mesh exit '{}' does not support TCP (TransportCaps.tcp == false)",
+                    primary.name()
+                );
+            }
+        }
+
+        Ok(plan)
+    }
+
+    /// Dial TCP directly to an authorized Exit node by `exit_id`, running full
+    /// `SmartPathSelector` traffic classification, multi-entry load balancing,
+    /// Admin `PinChain`, immediate failover, and RAII `FlowLoadLease` tracking.
+    pub async fn dial_tcp_smart_exit_by_id(
+        &self,
+        exit_id: &str,
+        dst: &TargetAddr,
+    ) -> Result<OutboundStream> {
+        let dst_host = match dst {
+            TargetAddr::Domain(d, _) => Some(d.as_str()),
+            TargetAddr::Socket(_) => None,
+        };
+        let plan = self.resolve_dial_plan_for_smart_exit_id(
+            exit_id,
+            dst_host,
+            dst.port(),
+            false,
+            dst.is_ipv6_literal(),
+        )?;
+        self.dial_tcp_plan(&plan, dst).await
+    }
+
+    /// Dial UDP directly to an authorized Exit node by `exit_id`, running full
+    /// `SmartPathSelector` traffic classification, multi-entry load balancing,
+    /// Admin `PinChain`, immediate failover, and RAII `FlowLoadLease` tracking.
+    pub async fn dial_udp_smart_exit_by_id(
+        &self,
+        exit_id: &str,
+        dst: &TargetAddr,
+    ) -> Result<Box<dyn OutboundUdpSocket>> {
+        self.dial_udp_smart_exit_by_id_with_deadline(
+            exit_id,
+            dst,
+            Instant::now() + DEFAULT_UDP_DIAL_DEADLINE,
+        )
+        .await
+    }
+
+    /// Deadline-aware variant of [`Self::dial_udp_smart_exit_by_id`] bounding all
+    /// candidate attempts inside a single shared absolute [`Instant`] deadline (P1-3).
+    pub async fn dial_udp_smart_exit_by_id_with_deadline(
+        &self,
+        exit_id: &str,
+        dst: &TargetAddr,
+        deadline: Instant,
+    ) -> Result<Box<dyn OutboundUdpSocket>> {
+        let dst_host = match dst {
+            TargetAddr::Domain(d, _) => Some(d.as_str()),
+            TargetAddr::Socket(_) => None,
+        };
+        let plan = self.resolve_dial_plan_for_smart_exit_id(
+            exit_id,
+            dst_host,
+            dst.port(),
+            true,
+            dst.is_ipv6_literal(),
+        )?;
+        self.dial_udp_plan_with_deadline(&plan, dst, deadline).await
+    }
+
     /// Dial TCP using a [`ResolvedDialPlan`]. For [`ResolvedDialPlan::SmartExit`],
-    /// records failure in `SmartPathSelector` and immediately fails over to the next
-    /// healthy candidate (bypassing the 20 s hysteresis when the active slot fails).
+    /// records failure in `SmartPathSelector`, immediately drops the failed candidate's
+    /// load lease, fails over to the next healthy candidate, and attaches the winning
+    /// candidate's RAII [`FlowLoadLease`] to the returned [`OutboundStream`] for the
+    /// entire lifetime of the relay stream.
     #[cfg_attr(not(feature = "smart-route"), allow(unused_mut, unused_variables))]
     pub async fn dial_tcp_plan(
         &self,
@@ -727,8 +1125,16 @@ impl PolicyGroupManager {
                 display_name,
                 is_udp,
                 is_ipv6,
+                dst_host,
+                dst_port,
+                #[cfg(feature = "smart-route")]
+                traffic_class,
                 primary,
                 primary_path_id,
+                #[cfg(feature = "smart-route")]
+                primary_lease,
+                #[cfg(feature = "smart-route")]
+                primary_topology_epoch,
                 ..
             } => {
                 let mut tried: HashSet<String> = HashSet::new();
@@ -736,6 +1142,19 @@ impl PolicyGroupManager {
                 let mut tried_route_ids: HashSet<String> = HashSet::new();
                 let mut cur_ob = Arc::clone(primary);
                 let mut cur_pid = primary_path_id.clone();
+                #[cfg(feature = "smart-route")]
+                let mut cur_lease: Option<Arc<FlowLoadLease>> = primary_lease.lock().take();
+                #[cfg(feature = "smart-route")]
+                let mut cur_epoch: u64 = *primary_topology_epoch;
+                #[cfg(feature = "smart-route")]
+                let eff_host: Option<&str> = dst_host.as_deref().or_else(|| match dst {
+                    TargetAddr::Domain(d, _) => Some(d.as_str()),
+                    TargetAddr::Socket(_) => None,
+                });
+                #[cfg(feature = "smart-route")]
+                let eff_port: u16 = if *dst_port != 0 { *dst_port } else { dst.port() };
+                #[cfg(not(feature = "smart-route"))]
+                let _ = (dst_host, dst_port);
                 let mut tried_direct = cur_pid
                     .as_deref()
                     .is_some_and(|id| id.starts_with("direct:"));
@@ -762,12 +1181,29 @@ impl PolicyGroupManager {
                             #[cfg(feature = "smart-route")]
                             if let Some(ref pid) = cur_pid {
                                 let rtt = started.elapsed().as_millis().max(1) as u32;
-                                self.smart_route
-                                    .record_probe(pid, Some(rtt), 0, Instant::now());
+                                let _ = self.smart_route.record_probe_for_epoch(
+                                    cur_epoch,
+                                    pid,
+                                    Some(rtt),
+                                    0,
+                                    Instant::now(),
+                                );
+                            }
+                            #[cfg(feature = "smart-route")]
+                            if let Some(lease) = cur_lease.take() {
+                                return Ok(Box::new(LeasedOutboundStream {
+                                    inner: stream,
+                                    _lease: lease,
+                                }));
                             }
                             return Ok(stream);
                         }
                         Err(e) => {
+                            // Release failed attempt's load lease immediately before failover or return.
+                            #[cfg(feature = "smart-route")]
+                            {
+                                drop(cur_lease.take());
+                            }
                             // Never retry an authorization or quota denial as a transport failure!
                             if e.downcast_ref::<MhvfRejectionError>()
                                 .is_some_and(|r| r.status.is_auth_or_quota_denial())
@@ -792,7 +1228,9 @@ impl PolicyGroupManager {
                                     {
                                         tried_route_ids.insert(rid);
                                     }
-                                    self.smart_route.mark_unhealthy(&pid, now);
+                                    let _ = self
+                                        .smart_route
+                                        .mark_unhealthy_for_epoch(cur_epoch, &pid, now);
                                     tried.insert(pid);
                                 }
                                 if attempt + 1 >= MAX_SMART_FAILOVER_ATTEMPTS {
@@ -807,10 +1245,13 @@ impl PolicyGroupManager {
                                         HashSet::new()
                                     },
                                 };
-                                if let Some((next_ob, next_pid)) = self
+                                if let Some((next_ob, next_pid, next_lease, next_epoch)) = self
                                     .bind_next_smart_candidate(
                                         exit_id,
                                         display_name,
+                                        *traffic_class,
+                                        eff_host,
+                                        eff_port,
                                         *is_udp,
                                         *is_ipv6,
                                         &tried,
@@ -822,6 +1263,8 @@ impl PolicyGroupManager {
                                     }
                                     cur_ob = next_ob;
                                     cur_pid = Some(next_pid);
+                                    cur_lease = next_lease;
+                                    cur_epoch = next_epoch;
                                     continue;
                                 }
                             }
@@ -841,16 +1284,33 @@ impl PolicyGroupManager {
         }
     }
 
-    /// Dial UDP using a [`ResolvedDialPlan`] with immediate smart-route failover.
-    #[cfg_attr(not(feature = "smart-route"), allow(unused_mut, unused_variables))]
+    /// Dial UDP using a [`ResolvedDialPlan`] with immediate smart-route failover and
+    /// stream-lifetime RAII [`FlowLoadLease`] tracking.
     pub async fn dial_udp_plan(
         &self,
         plan: &ResolvedDialPlan,
         dst: &TargetAddr,
     ) -> Result<Box<dyn OutboundUdpSocket>> {
+        self.dial_udp_plan_with_deadline(plan, dst, Instant::now() + DEFAULT_UDP_DIAL_DEADLINE)
+            .await
+    }
+
+    /// Dial UDP using a [`ResolvedDialPlan`] with a shared absolute [`Instant`] deadline across
+    /// all failover attempts (P1-3) and epoch-fenced metric recording (P2-6).
+    #[cfg_attr(not(feature = "smart-route"), allow(unused_mut, unused_variables))]
+    pub async fn dial_udp_plan_with_deadline(
+        &self,
+        plan: &ResolvedDialPlan,
+        dst: &TargetAddr,
+        deadline: Instant,
+    ) -> Result<Box<dyn OutboundUdpSocket>> {
         match plan {
             ResolvedDialPlan::Direct(ob) | ResolvedDialPlan::Single(ob) => {
-                tokio::time::timeout(Duration::from_secs(10), ob.dial_udp(dst))
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("UDP outbound '{}' dial deadline expired", ob.name());
+                }
+                tokio::time::timeout(remaining, ob.dial_udp(dst))
                     .await
                     .map_err(|_| anyhow!("UDP outbound '{}' dial timed out", ob.name()))?
             }
@@ -860,8 +1320,16 @@ impl PolicyGroupManager {
                 display_name,
                 is_udp,
                 is_ipv6,
+                dst_host,
+                dst_port,
+                #[cfg(feature = "smart-route")]
+                traffic_class,
                 primary,
                 primary_path_id,
+                #[cfg(feature = "smart-route")]
+                primary_lease,
+                #[cfg(feature = "smart-route")]
+                primary_topology_epoch,
                 ..
             } => {
                 let mut tried: HashSet<String> = HashSet::new();
@@ -869,38 +1337,90 @@ impl PolicyGroupManager {
                 let mut tried_route_ids: HashSet<String> = HashSet::new();
                 let mut cur_ob = Arc::clone(primary);
                 let mut cur_pid = primary_path_id.clone();
+                #[cfg(feature = "smart-route")]
+                let mut cur_lease: Option<Arc<FlowLoadLease>> = primary_lease.lock().take();
+                #[cfg(feature = "smart-route")]
+                let mut cur_epoch: u64 = *primary_topology_epoch;
+                #[cfg(feature = "smart-route")]
+                let mut on_distinct_backup = false;
+                #[cfg(feature = "smart-route")]
+                let eff_host: Option<&str> = dst_host.as_deref().or_else(|| match dst {
+                    TargetAddr::Domain(d, _) => Some(d.as_str()),
+                    TargetAddr::Socket(_) => None,
+                });
+                #[cfg(feature = "smart-route")]
+                let eff_port: u16 = if *dst_port != 0 { *dst_port } else { dst.port() };
+                #[cfg(not(feature = "smart-route"))]
+                let _ = (dst_host, dst_port);
                 let mut tried_direct = cur_pid
                     .as_deref()
                     .is_some_and(|id| id.starts_with("direct:"));
                 let mut last_err: Option<anyhow::Error> = None;
 
-                const SMART_CANDIDATE_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(12);
                 for attempt in 0..MAX_SMART_FAILOVER_ATTEMPTS {
                     let started = Instant::now();
-                    let dial_res = match tokio::time::timeout(
-                        SMART_CANDIDATE_UDP_DIAL_TIMEOUT,
-                        cur_ob.dial_udp(dst),
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => Err(anyhow!(
-                            "smart-route UDP dial to {} timed out after {}s",
-                            dst.host_port_string(),
-                            SMART_CANDIDATE_UDP_DIAL_TIMEOUT.as_secs()
-                        )),
+                    let remaining = deadline.saturating_duration_since(started);
+                    if remaining.is_zero() {
+                        #[cfg(feature = "smart-route")]
+                        {
+                            drop(cur_lease.take());
+                        }
+                        last_err = Some(anyhow!(
+                            "smart-route UDP dial to {} exceeded shared deadline",
+                            dst.host_port_string()
+                        ));
+                        break;
+                    }
+                    // P1-3: Initial primary attempts are capped <= 2.5s (2.4s) so up to 3 stalled
+                    // primaries leave ample budget inside the 10s shared deadline for the backup!
+                    #[cfg(feature = "smart-route")]
+                    let allow_full_cap =
+                        on_distinct_backup || attempt + 1 >= MAX_SMART_FAILOVER_ATTEMPTS;
+                    #[cfg(not(feature = "smart-route"))]
+                    let allow_full_cap = attempt + 1 >= MAX_SMART_FAILOVER_ATTEMPTS;
+                    let per_attempt_cap = if allow_full_cap {
+                        SMART_CANDIDATE_UDP_DIAL_TIMEOUT
+                    } else {
+                        SMART_CANDIDATE_UDP_DIAL_TIMEOUT.min(SMART_PRIMARY_UDP_ATTEMPT_TIMEOUT)
                     };
+                    let attempt_timeout = per_attempt_cap.min(remaining);
+
+                    let dial_res =
+                        match tokio::time::timeout(attempt_timeout, cur_ob.dial_udp(dst)).await {
+                            Ok(res) => res,
+                            Err(_) => Err(anyhow!(
+                                "smart-route UDP dial to {} timed out after {}ms",
+                                dst.host_port_string(),
+                                attempt_timeout.as_millis()
+                            )),
+                        };
                     match dial_res {
                         Ok(sock) => {
                             #[cfg(feature = "smart-route")]
                             if let Some(ref pid) = cur_pid {
                                 let rtt = started.elapsed().as_millis().max(1) as u32;
-                                self.smart_route
-                                    .record_probe(pid, Some(rtt), 0, Instant::now());
+                                let _ = self.smart_route.record_probe_for_epoch(
+                                    cur_epoch,
+                                    pid,
+                                    Some(rtt),
+                                    0,
+                                    Instant::now(),
+                                );
+                            }
+                            #[cfg(feature = "smart-route")]
+                            if let Some(lease) = cur_lease.take() {
+                                return Ok(Box::new(LeasedUdpSocket {
+                                    inner: sock,
+                                    _lease: lease,
+                                }));
                             }
                             return Ok(sock);
                         }
                         Err(e) => {
+                            #[cfg(feature = "smart-route")]
+                            {
+                                drop(cur_lease.take());
+                            }
                             // Never retry an authorization or quota denial as a transport failure!
                             if e.downcast_ref::<MhvfRejectionError>()
                                 .is_some_and(|r| r.status.is_auth_or_quota_denial())
@@ -925,25 +1445,35 @@ impl PolicyGroupManager {
                                     {
                                         tried_route_ids.insert(rid);
                                     }
-                                    self.smart_route.mark_unhealthy(&pid, now);
+                                    let _ = self
+                                        .smart_route
+                                        .mark_unhealthy_for_epoch(cur_epoch, &pid, now);
                                     tried.insert(pid);
                                 }
-                                if attempt + 1 >= MAX_SMART_FAILOVER_ATTEMPTS {
+                                if attempt + 1 >= MAX_SMART_FAILOVER_ATTEMPTS
+                                    || deadline.saturating_duration_since(now).is_zero()
+                                {
                                     break;
                                 }
-                                let is_final_attempt = attempt + 2 >= MAX_SMART_FAILOVER_ATTEMPTS;
+                                // P1-3: Activate distinct backup-chain preference after attempt 2
+                                // (i.e. after attempts 0 & 1 have failed) so a broken multi-proto
+                                // primary chain switches to the healthy backup chain immediately!
+                                let prefer_distinct_backup = attempt >= 1;
                                 let hint = SmartFailoverHint {
-                                    prefer_direct_fallback: is_final_attempt && !tried_direct,
-                                    avoid_route_ids: if is_final_attempt {
+                                    prefer_direct_fallback: prefer_distinct_backup && !tried_direct,
+                                    avoid_route_ids: if prefer_distinct_backup {
                                         tried_route_ids.clone()
                                     } else {
                                         HashSet::new()
                                     },
                                 };
-                                if let Some((next_ob, next_pid)) = self
+                                if let Some((next_ob, next_pid, next_lease, next_epoch)) = self
                                     .bind_next_smart_candidate(
                                         exit_id,
                                         display_name,
+                                        *traffic_class,
+                                        eff_host,
+                                        eff_port,
                                         *is_udp,
                                         *is_ipv6,
                                         &tried,
@@ -953,8 +1483,15 @@ impl PolicyGroupManager {
                                     if next_pid.starts_with("direct:") {
                                         tried_direct = true;
                                     }
+                                    on_distinct_backup = prefer_distinct_backup
+                                        && !self
+                                            .smart_route
+                                            .candidate_route_id(exit_id, &next_pid)
+                                            .is_some_and(|rid| tried_route_ids.contains(&rid));
                                     cur_ob = next_ob;
                                     cur_pid = Some(next_pid);
+                                    cur_lease = next_lease;
+                                    cur_epoch = next_epoch;
                                     continue;
                                 }
                             }
@@ -975,17 +1512,24 @@ impl PolicyGroupManager {
     }
 
     #[cfg(feature = "smart-route")]
+    #[allow(clippy::too_many_arguments)]
     fn bind_next_smart_candidate(
         &self,
         exit_id: &str,
         display_name: &str,
+        traffic_class: TrafficClass,
+        dst_host: Option<&str>,
+        dst_port: u16,
         is_udp: bool,
         is_ipv6: bool,
         excluded: &HashSet<String>,
         hint: &SmartFailoverHint,
-    ) -> Option<(Arc<dyn Outbound>, String)> {
-        let binding = self.smart_route.bind_sticky_flow_with_failover(
+    ) -> Option<(Arc<dyn Outbound>, String, Option<Arc<FlowLoadLease>>, u64)> {
+        let binding = self.smart_route.bind_sticky_flow_classified(
             exit_id,
+            traffic_class,
+            dst_host,
+            dst_port,
             is_udp,
             is_ipv6,
             excluded,
@@ -993,6 +1537,8 @@ impl PolicyGroupManager {
             Instant::now(),
         )?;
         let path_id = binding.path.id.clone();
+        let lease = binding.load_lease.clone();
+        let topo_epoch = binding.topology_epoch;
         let cand = self
             .overlay
             .lookup_approved_exit(exit_id)
@@ -1020,15 +1566,83 @@ impl PolicyGroupManager {
             ResolvedRoute::MeshExit { outbound, .. } => outbound,
             ResolvedRoute::Reject => return None,
         };
-        Some((ob, path_id))
+        Some((ob, path_id, lease, topo_epoch))
     }
 
+    fn is_member_hard_exhausted(
+        &self,
+        st: &PolicyGroupState,
+        member: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> bool {
+        #[cfg(feature = "smart-route")]
+        {
+            if let Some(eid) = resolve_canonical_exit_alias(st, member) {
+                return self
+                    .smart_route
+                    .is_exit_hard_exhausted_for_transport(&eid, is_udp, is_ipv6);
+            }
+            self.smart_route
+                .is_exit_hard_exhausted_for_transport(member, is_udp, is_ipv6)
+        }
+        #[cfg(not(feature = "smart-route"))]
+        {
+            let _ = (st, member, is_udp, is_ipv6);
+            false
+        }
+    }
+
+    fn pick_non_exhausted_group_member(
+        &self,
+        st: &PolicyGroupState,
+        grp: &GroupRuntime,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Option<String> {
+        let is_healthy = |name: &str| {
+            grp.latencies
+                .get(name)
+                .map(|l| l.rtt_ms.is_some())
+                .unwrap_or(true)
+        };
+        match grp.kind {
+            PolicyGroupKind::UrlTest => grp
+                .proxies
+                .iter()
+                .filter(|m| {
+                    is_healthy(m.as_ref())
+                        && !self.is_member_hard_exhausted(st, m.as_ref(), is_udp, is_ipv6)
+                })
+                .min_by_key(|m| {
+                    grp.latencies
+                        .get(m.as_ref())
+                        .and_then(|l| l.rtt_ms)
+                        .unwrap_or(u32::MAX)
+                })
+                .map(|m| m.to_string()),
+            PolicyGroupKind::Fallback => grp
+                .proxies
+                .iter()
+                .find(|m| {
+                    is_healthy(m.as_ref())
+                        && !self.is_member_hard_exhausted(st, m.as_ref(), is_udp, is_ipv6)
+                })
+                .map(|m| m.to_string()),
+            PolicyGroupKind::Select | PolicyGroupKind::LoadBalance => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_dial_plan_locked(
         &self,
         st: &PolicyGroupState,
         target: &str,
+        dst_host: Option<&str>,
+        dst_port: u16,
         is_udp: bool,
         is_ipv6: bool,
+        acquire_lease: bool,
         depth: usize,
     ) -> Result<ResolvedDialPlan> {
         if depth >= MAX_GROUP_DEPTH {
@@ -1063,25 +1677,79 @@ impl PolicyGroupManager {
                         target
                     );
                 }
-                let idx = grp.lb_cursor.fetch_add(1, Ordering::Relaxed) % healthy.len();
-                let chosen = healthy[idx];
-                return self.resolve_dial_plan_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+                let non_exhausted: Vec<&str> = healthy
+                    .iter()
+                    .copied()
+                    .filter(|m| !self.is_member_hard_exhausted(st, m, is_udp, is_ipv6))
+                    .collect();
+                let pool = if !non_exhausted.is_empty() {
+                    non_exhausted
+                } else {
+                    healthy
+                };
+                let idx = grp.lb_cursor.fetch_add(1, Ordering::Relaxed) % pool.len();
+                let chosen = pool[idx];
+                return self.resolve_dial_plan_locked(
+                    st,
+                    chosen,
+                    dst_host,
+                    dst_port,
+                    is_udp,
+                    is_ipv6,
+                    acquire_lease,
+                    depth + 1,
+                );
             }
 
-            let chosen = grp.selected.as_deref().ok_or_else(|| {
-                anyhow!(
-                    "policy group '{}' has no available healthy member (failing closed; refusing DIRECT fallback)",
-                    target
-                )
-            })?;
-            return self.resolve_dial_plan_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+            let selected_owned: Option<String> =
+                if matches!(grp.kind, PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback)
+                    && grp
+                        .selected
+                        .as_deref()
+                        .is_some_and(|sel| self.is_member_hard_exhausted(st, sel, is_udp, is_ipv6))
+                {
+                    self.pick_non_exhausted_group_member(st, grp, is_udp, is_ipv6)
+                } else {
+                    None
+                };
+            let chosen = selected_owned
+                .as_deref()
+                .or(grp.selected.as_deref())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "policy group '{}' has no available healthy member (failing closed; refusing DIRECT fallback)",
+                        target
+                    )
+                })?;
+            return self.resolve_dial_plan_locked(
+                st,
+                chosen,
+                dst_host,
+                dst_port,
+                is_udp,
+                is_ipv6,
+                acquire_lease,
+                depth + 1,
+            );
         }
+
+        #[cfg(feature = "smart-route")]
+        let traffic_class = TrafficClass::classify(dst_host, dst_port, is_udp);
 
         if let Some(exit_ob) = st.exit_outbounds.get(target) {
             let cand = exit_ob.verify_approved_exit()?;
             #[cfg(feature = "smart-route")]
-            if let Some((route, path_id)) =
-                self.resolve_smart_exit_with_id_locked(st, &cand, is_udp, is_ipv6)?
+            if let Some((route, path_id, lease, topo_epoch)) = self
+                .resolve_smart_exit_classified_locked(
+                    st,
+                    &cand,
+                    traffic_class,
+                    dst_host,
+                    dst_port,
+                    is_udp,
+                    is_ipv6,
+                    acquire_lease,
+                )?
             {
                 let (primary, mesh_exit) = match route {
                     ResolvedRoute::MeshExit { outbound, .. } => {
@@ -1095,8 +1763,13 @@ impl PolicyGroupManager {
                     display_name: cand.name,
                     is_udp,
                     is_ipv6,
+                    dst_host: dst_host.map(str::to_string),
+                    dst_port,
+                    traffic_class,
                     primary,
                     primary_path_id: Some(path_id),
+                    primary_lease: SyncMutex::new(lease),
+                    primary_topology_epoch: topo_epoch,
                     mesh_exit,
                 });
             }
@@ -1105,8 +1778,16 @@ impl PolicyGroupManager {
                 display_name: cand.name,
                 is_udp,
                 is_ipv6,
+                dst_host: dst_host.map(str::to_string),
+                dst_port,
+                #[cfg(feature = "smart-route")]
+                traffic_class,
                 primary: Arc::clone(exit_ob) as Arc<dyn Outbound>,
                 primary_path_id: None,
+                #[cfg(feature = "smart-route")]
+                primary_lease: SyncMutex::new(None),
+                #[cfg(feature = "smart-route")]
+                primary_topology_epoch: self.smart_route.topology_epoch(),
                 mesh_exit: Some(Arc::clone(exit_ob)),
             });
         }
@@ -1122,8 +1803,17 @@ impl PolicyGroupManager {
                             cand.node_id
                         );
                     }
-                    if let Some((route, path_id)) =
-                        self.resolve_smart_exit_with_id_locked(st, &cand, is_udp, is_ipv6)?
+                    if let Some((route, path_id, lease, topo_epoch)) = self
+                        .resolve_smart_exit_classified_locked(
+                            st,
+                            &cand,
+                            traffic_class,
+                            dst_host,
+                            dst_port,
+                            is_udp,
+                            is_ipv6,
+                            acquire_lease,
+                        )?
                     {
                         let (primary, mesh_exit) = match route {
                             ResolvedRoute::MeshExit { outbound, .. } => {
@@ -1137,8 +1827,13 @@ impl PolicyGroupManager {
                             display_name: cand.name,
                             is_udp,
                             is_ipv6,
+                            dst_host: dst_host.map(str::to_string),
+                            dst_port,
+                            traffic_class,
                             primary,
                             primary_path_id: Some(path_id),
+                            primary_lease: SyncMutex::new(lease),
+                            primary_topology_epoch: topo_epoch,
                             mesh_exit,
                         });
                     }
@@ -1147,12 +1842,27 @@ impl PolicyGroupManager {
                         display_name: cand.name,
                         is_udp,
                         is_ipv6,
+                        dst_host: dst_host.map(str::to_string),
+                        dst_port,
+                        traffic_class,
                         primary: Arc::clone(ob),
                         primary_path_id: None,
+                        primary_lease: SyncMutex::new(None),
+                        primary_topology_epoch: self.smart_route.topology_epoch(),
                         mesh_exit: None,
                     });
-                } else if let Some((route, path_id)) = self
-                    .resolve_smart_exit_by_id_with_id_locked(st, exit_id, target, is_udp, is_ipv6)?
+                } else if let Some((route, path_id, lease, topo_epoch)) = self
+                    .resolve_smart_exit_by_id_classified_locked(
+                        st,
+                        exit_id,
+                        target,
+                        traffic_class,
+                        dst_host,
+                        dst_port,
+                        is_udp,
+                        is_ipv6,
+                        acquire_lease,
+                    )?
                 {
                     let (primary, mesh_exit) = match route {
                         ResolvedRoute::MeshExit { outbound, .. } => {
@@ -1166,8 +1876,13 @@ impl PolicyGroupManager {
                         display_name: target.to_string(),
                         is_udp,
                         is_ipv6,
+                        dst_host: dst_host.map(str::to_string),
+                        dst_port,
+                        traffic_class,
                         primary,
                         primary_path_id: Some(path_id),
+                        primary_lease: SyncMutex::new(lease),
+                        primary_topology_epoch: topo_epoch,
                         mesh_exit,
                     });
                 }
@@ -1187,6 +1902,7 @@ impl PolicyGroupManager {
         target: &str,
         is_udp: bool,
         is_ipv6: bool,
+        advance_lb_cursor: bool,
         depth: usize,
     ) -> Result<ResolvedRoute> {
         if depth >= MAX_GROUP_DEPTH {
@@ -1221,18 +1937,60 @@ impl PolicyGroupManager {
                         target
                     );
                 }
-                let idx = grp.lb_cursor.fetch_add(1, Ordering::Relaxed) % healthy.len();
-                let chosen = healthy[idx];
-                return self.resolve_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+                let non_exhausted: Vec<&str> = healthy
+                    .iter()
+                    .copied()
+                    .filter(|m| !self.is_member_hard_exhausted(st, m, is_udp, is_ipv6))
+                    .collect();
+                let pool = if !non_exhausted.is_empty() {
+                    non_exhausted
+                } else {
+                    healthy
+                };
+                let idx = if advance_lb_cursor {
+                    grp.lb_cursor.fetch_add(1, Ordering::Relaxed) % pool.len()
+                } else {
+                    grp.lb_cursor.load(Ordering::Relaxed) % pool.len()
+                };
+                let chosen = pool[idx];
+                return self.resolve_locked(
+                    st,
+                    chosen,
+                    is_udp,
+                    is_ipv6,
+                    advance_lb_cursor,
+                    depth + 1,
+                );
             }
 
-            let chosen = grp.selected.as_deref().ok_or_else(|| {
-                anyhow!(
-                    "policy group '{}' has no available healthy member (failing closed; refusing DIRECT fallback)",
-                    target
-                )
-            })?;
-            return self.resolve_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+            let selected_owned: Option<String> =
+                if matches!(grp.kind, PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback)
+                    && grp
+                        .selected
+                        .as_deref()
+                        .is_some_and(|sel| self.is_member_hard_exhausted(st, sel, is_udp, is_ipv6))
+                {
+                    self.pick_non_exhausted_group_member(st, grp, is_udp, is_ipv6)
+                } else {
+                    None
+                };
+            let chosen = selected_owned
+                .as_deref()
+                .or(grp.selected.as_deref())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "policy group '{}' has no available healthy member (failing closed; refusing DIRECT fallback)",
+                        target
+                    )
+                })?;
+            return self.resolve_locked(
+                st,
+                chosen,
+                is_udp,
+                is_ipv6,
+                advance_lb_cursor,
+                depth + 1,
+            );
         }
 
         // Check if target is a MeshHarbor Exit Node (either from live sync or template MeshFlowExit)
@@ -1290,20 +2048,7 @@ impl PolicyGroupManager {
         is_udp: bool,
         is_ipv6: bool,
     ) -> Result<Option<ResolvedRoute>> {
-        Ok(self
-            .resolve_smart_exit_with_id_locked(st, cand, is_udp, is_ipv6)?
-            .map(|(route, _)| route))
-    }
-
-    #[cfg(feature = "smart-route")]
-    fn resolve_smart_exit_with_id_locked(
-        &self,
-        st: &PolicyGroupState,
-        cand: &ExitNodeCandidate,
-        is_udp: bool,
-        is_ipv6: bool,
-    ) -> Result<Option<(ResolvedRoute, String)>> {
-        match self.smart_route.bind_sticky_flow_decision(
+        match self.smart_route.evaluate_decision_unleased(
             &cand.node_id,
             is_udp,
             is_ipv6,
@@ -1321,7 +2066,53 @@ impl PolicyGroupManager {
                             cand.node_id
                         )
                     })?;
-                Ok(Some((route, path_id)))
+                Ok(Some(route))
+            }
+        }
+    }
+
+    #[cfg(feature = "smart-route")]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn resolve_smart_exit_classified_locked(
+        &self,
+        st: &PolicyGroupState,
+        cand: &ExitNodeCandidate,
+        traffic_class: TrafficClass,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        is_udp: bool,
+        is_ipv6: bool,
+        acquire_lease: bool,
+    ) -> Result<Option<(ResolvedRoute, String, Option<Arc<FlowLoadLease>>, u64)>> {
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        match self.smart_route.bind_sticky_flow_decision_classified_ex(
+            &cand.node_id,
+            traffic_class,
+            dst_host,
+            dst_port,
+            is_udp,
+            is_ipv6,
+            &empty,
+            &hint,
+            acquire_lease,
+            Instant::now(),
+        ) {
+            SmartRouteDecision::NoPolicy => Ok(None),
+            SmartRouteDecision::Denied(reason) => bail!("{reason}"),
+            SmartRouteDecision::Selected(binding) => {
+                let path_id = binding.path.id.clone();
+                let lease = binding.load_lease.clone();
+                let topo_epoch = binding.topology_epoch;
+                let route = self
+                    .materialize_smart_binding(st, cand.clone(), binding)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "failed to materialize authorized smart-route candidate '{path_id}' for exit '{}'",
+                            cand.node_id
+                        )
+                    })?;
+                Ok(Some((route, path_id, lease, topo_epoch)))
             }
         }
     }
@@ -1335,23 +2126,9 @@ impl PolicyGroupManager {
         is_udp: bool,
         is_ipv6: bool,
     ) -> Result<Option<ResolvedRoute>> {
-        Ok(self
-            .resolve_smart_exit_by_id_with_id_locked(st, exit_id, display_name, is_udp, is_ipv6)?
-            .map(|(route, _)| route))
-    }
-
-    #[cfg(feature = "smart-route")]
-    fn resolve_smart_exit_by_id_with_id_locked(
-        &self,
-        st: &PolicyGroupState,
-        exit_id: &str,
-        display_name: &str,
-        is_udp: bool,
-        is_ipv6: bool,
-    ) -> Result<Option<(ResolvedRoute, String)>> {
         match self
             .smart_route
-            .bind_sticky_flow_decision(exit_id, is_udp, is_ipv6, Instant::now())
+            .evaluate_decision_unleased(exit_id, is_udp, is_ipv6, Instant::now())
         {
             SmartRouteDecision::NoPolicy => Ok(None),
             SmartRouteDecision::Denied(reason) => bail!("{reason}"),
@@ -1383,7 +2160,72 @@ impl PolicyGroupManager {
                             "failed to materialize authorized smart-route candidate '{path_id}' for exit '{exit_id}'"
                         )
                     })?;
-                Ok(Some((route, path_id)))
+                Ok(Some(route))
+            }
+        }
+    }
+
+    #[cfg(feature = "smart-route")]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn resolve_smart_exit_by_id_classified_locked(
+        &self,
+        st: &PolicyGroupState,
+        exit_id: &str,
+        display_name: &str,
+        traffic_class: TrafficClass,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        is_udp: bool,
+        is_ipv6: bool,
+        acquire_lease: bool,
+    ) -> Result<Option<(ResolvedRoute, String, Option<Arc<FlowLoadLease>>, u64)>> {
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        match self.smart_route.bind_sticky_flow_decision_classified_ex(
+            exit_id,
+            traffic_class,
+            dst_host,
+            dst_port,
+            is_udp,
+            is_ipv6,
+            &empty,
+            &hint,
+            acquire_lease,
+            Instant::now(),
+        ) {
+            SmartRouteDecision::NoPolicy => Ok(None),
+            SmartRouteDecision::Denied(reason) => bail!("{reason}"),
+            SmartRouteDecision::Selected(binding) => {
+                let path_id = binding.path.id.clone();
+                let lease = binding.load_lease.clone();
+                let topo_epoch = binding.topology_epoch;
+                let cand = ExitNodeCandidate {
+                    node_id: exit_id.to_string(),
+                    name: display_name.to_string(),
+                    overlay_ip: match &binding.path.kind {
+                        CandidatePathKind::DirectOverlayMhvf { overlay_addr, .. }
+                        | CandidatePathKind::EntryTransit {
+                            exit_overlay_addr: overlay_addr,
+                            ..
+                        } => overlay_addr.ip().to_string(),
+                        CandidatePathKind::ChainTransit {
+                            hop0_overlay_addr, ..
+                        } => hop0_overlay_addr.ip().to_string(),
+                        CandidatePathKind::DirectExitEndpoint { endpoint, .. } => {
+                            endpoint.host.clone()
+                        }
+                    },
+                    online: true,
+                    rtt_ms: None,
+                };
+                let route = self
+                    .materialize_smart_binding(st, cand, binding)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "failed to materialize authorized smart-route candidate '{path_id}' for exit '{exit_id}'"
+                        )
+                    })?;
+                Ok(Some((route, path_id, lease, topo_epoch)))
             }
         }
     }
@@ -1514,7 +2356,7 @@ impl PolicyGroupManager {
         let mut directs = Vec::new();
         let mut rejects = Vec::new();
         for name in st.groups.keys() {
-            match self.resolve_locked(&st, name, false, false, 0) {
+            match self.resolve_locked(&st, name, false, false, false, 0) {
                 Ok(ResolvedRoute::Direct(_)) => directs.push(name.clone()),
                 Ok(ResolvedRoute::Reject) => rejects.push(name.clone()),
                 _ => {}
@@ -1534,7 +2376,7 @@ impl PolicyGroupManager {
             self.smart_route
                 .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
             let target = active_outbound.unwrap_or(active_group);
-            let exit_id = match self.resolve(target) {
+            let exit_id = match self.peek_for_transport(target, false, false) {
                 Ok(ResolvedRoute::MeshExit { candidate, .. }) => Some(candidate.node_id),
                 Ok(ResolvedRoute::Proxy(ob)) => {
                     ob.mesh_exit_selector().map(str::to_string).or_else(|| {
@@ -1980,6 +2822,18 @@ impl PolicyGroupManager {
             if st.profile_epoch != expected_epoch {
                 return Ok(results);
             }
+            // Pre-compute hard-exhaustion status per member before mutating `st.groups`.
+            let exhausted_members: HashSet<String> = st
+                .groups
+                .get(group_name)
+                .map(|grp| {
+                    grp.proxies
+                        .iter()
+                        .filter(|m| self.is_member_hard_exhausted(&st, m.as_ref(), false, false))
+                        .map(|m| m.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             if let Some(grp) = st.groups.get_mut(group_name) {
                 for r in &results {
                     if grp.proxies.iter().any(|m| m.as_ref() == r.name) {
@@ -1988,13 +2842,30 @@ impl PolicyGroupManager {
                 }
                 match kind {
                     PolicyGroupKind::UrlTest => {
-                        let best = results
+                        let best_non_exhausted = results
                             .iter()
-                            .filter(|r| grp.proxies.iter().any(|m| m.as_ref() == r.name))
+                            .filter(|r| {
+                                grp.proxies.iter().any(|m| m.as_ref() == r.name)
+                                    && !exhausted_members.contains(&r.name)
+                            })
                             .filter_map(|r| r.rtt_ms.map(|ms| (r.name.clone(), ms)))
                             .min_by_key(|&(_, ms)| ms);
+                        let (best, restrict_to_non_exhausted) = match best_non_exhausted {
+                            Some(pair) => (Some(pair), true),
+                            None => (
+                                results
+                                    .iter()
+                                    .filter(|r| grp.proxies.iter().any(|m| m.as_ref() == r.name))
+                                    .filter_map(|r| r.rtt_ms.map(|ms| (r.name.clone(), ms)))
+                                    .min_by_key(|&(_, ms)| ms),
+                                false,
+                            ),
+                        };
                         if let Some((best_name, best_ms)) = best {
                             let keep_current = grp.selected.as_deref().and_then(|cur| {
+                                if restrict_to_non_exhausted && exhausted_members.contains(cur) {
+                                    return Some(false);
+                                }
                                 results
                                     .iter()
                                     .find(|r| r.name == cur)
@@ -2009,15 +2880,26 @@ impl PolicyGroupManager {
                         }
                     }
                     PolicyGroupKind::Fallback => {
-                        let first_ok = grp
+                        let first_non_exhausted = grp
                             .proxies
                             .iter()
                             .find(|m| {
-                                results
-                                    .iter()
-                                    .any(|r| r.name == m.as_ref() && r.rtt_ms.is_some())
+                                !exhausted_members.contains(m.as_ref())
+                                    && results
+                                        .iter()
+                                        .any(|r| r.name == m.as_ref() && r.rtt_ms.is_some())
                             })
                             .map(|m| m.to_string());
+                        let first_ok = first_non_exhausted.or_else(|| {
+                            grp.proxies
+                                .iter()
+                                .find(|m| {
+                                    results
+                                        .iter()
+                                        .any(|r| r.name == m.as_ref() && r.rtt_ms.is_some())
+                                })
+                                .map(|m| m.to_string())
+                        });
                         grp.selected = first_ok;
                     }
                     PolicyGroupKind::Select | PolicyGroupKind::LoadBalance => {}
@@ -2079,6 +2961,9 @@ impl PolicyGroupManager {
             credential_rev: topo.credential_rev,
             user_token: topo.user_vpn_token,
             bound_at: Instant::now(),
+            traffic_class: TrafficClass::Interactive,
+            load_lease: None,
+            topology_epoch: self.smart_route.topology_epoch(),
         };
         let st = self.inner.read();
         let route = self.materialize_smart_binding(&st, exit_cand, binding)?;
@@ -2320,7 +3205,8 @@ fn resolve_canonical_exit_alias(st: &PolicyGroupState, raw: &str) -> Option<Stri
     None
 }
 
-/// Failover-capable route plan produced by [`PolicyGroupManager::resolve_dial_plan`].
+/// Failover-capable route plan produced by [`PolicyGroupManager::resolve_dial_plan`]
+/// and [`PolicyGroupManager::resolve_dial_plan_for_target`].
 pub enum ResolvedDialPlan {
     Direct(Arc<dyn Outbound>),
     Reject,
@@ -2330,10 +3216,90 @@ pub enum ResolvedDialPlan {
         display_name: String,
         is_udp: bool,
         is_ipv6: bool,
+        dst_host: Option<String>,
+        dst_port: u16,
+        #[cfg(feature = "smart-route")]
+        traffic_class: TrafficClass,
         primary: Arc<dyn Outbound>,
         primary_path_id: Option<String>,
+        #[cfg(feature = "smart-route")]
+        primary_lease: SyncMutex<Option<Arc<FlowLoadLease>>>,
+        #[cfg(feature = "smart-route")]
+        primary_topology_epoch: u64,
         mesh_exit: Option<Arc<MeshExitOutbound>>,
     },
+}
+
+#[cfg(feature = "smart-route")]
+struct LeasedOutboundStream {
+    inner: OutboundStream,
+    _lease: Arc<FlowLoadLease>,
+}
+
+#[cfg(feature = "smart-route")]
+impl tokio::io::AsyncRead for LeasedOutboundStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "smart-route")]
+impl tokio::io::AsyncWrite for LeasedOutboundStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+#[cfg(feature = "smart-route")]
+struct LeasedUdpSocket {
+    inner: Box<dyn OutboundUdpSocket>,
+    _lease: Arc<FlowLoadLease>,
+}
+
+#[cfg(feature = "smart-route")]
+#[async_trait::async_trait]
+impl OutboundUdpSocket for LeasedUdpSocket {
+    async fn send_to(&self, payload: &[u8], target: &TargetAddr) -> Result<usize> {
+        self.inner.send_to(payload, target).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
+        self.inner.recv_from(buf).await
+    }
 }
 
 #[cfg(feature = "smart-route")]
@@ -2903,6 +3869,7 @@ mod tests {
                     supports_ipv6: false,
                     supports_udp: true,
                 }],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -3360,6 +4327,7 @@ mod tests {
                 rtt_ms: None,
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -3399,6 +4367,7 @@ mod tests {
                     rtt_ms: None,
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 VpnExitNodeInfo {
                     node_id: "exit-jp".into(),
@@ -3411,6 +4380,7 @@ mod tests {
                     rtt_ms: None,
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
             ],
             granted_entries: vec![VpnEntryNodeInfo {
@@ -3436,6 +4406,7 @@ mod tests {
                     supports_ipv6: false,
                     supports_udp: true,
                 }],
+                schedule_hint: Default::default(),
             }],
             allow_direct_exit: false,
             transit_policy: AdminTransitPolicy {
@@ -3727,6 +4698,7 @@ mod tests {
                 rtt_ms: None,
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![
                 VpnEntryNodeInfo {
@@ -3800,6 +4772,7 @@ mod tests {
                             supports_udp: true,
                         },
                     ],
+                    schedule_hint: Default::default(),
                 },
                 VpnEntryNodeInfo {
                     node_id: "hop1-dead".into(),
@@ -3810,6 +4783,7 @@ mod tests {
                     online: true,
                     rtt_ms: None,
                     endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 VpnEntryNodeInfo {
                     node_id: "hop0-backup".into(),
@@ -3834,6 +4808,7 @@ mod tests {
                         supports_ipv6: false,
                         supports_udp: true,
                     }],
+                    schedule_hint: Default::default(),
                 },
             ],
             allow_direct_exit: false,
@@ -3861,14 +4836,20 @@ mod tests {
             .dial_tcp_plan(&tcp_plan, &tcp_dst)
             .await
             .expect("single TCP dial must reserve final failover attempt for healthy Backup chain");
+        // Drop the dial plan while stream `s` stays open: failed primary lease must be 0,
+        // and winning backup lease MUST stay alive for the entire stream lifetime!
+        drop(tcp_plan);
+        assert_eq!(mgr.smart_route().entry_load_counts("hop0-primary-dead").0, 0);
+        assert_eq!(mgr.smart_route().entry_load_counts("hop0-backup").0, 1);
         s.write_all(b"backup-tcp-ok").await.unwrap();
         s.flush().await.unwrap();
         let mut tbuf = [0u8; 13];
         s.read_exact(&mut tbuf).await.unwrap();
         assert_eq!(&tbuf, b"backup-tcp-ok");
         drop(s);
+        assert_eq!(mgr.smart_route().entry_load_counts("hop0-backup").0, 0);
 
-        // Also verify UDP single-dial failover onto the Backup chain!
+        // Also verify UDP single-dial failover onto the Backup chain and stream-lifetime UDP lease!
         let udp_plan = mgr
             .resolve_dial_plan(MESHHARBOR_EXIT_GROUP, true, false)
             .expect("udp dial plan");
@@ -3880,11 +4861,837 @@ mod tests {
             .dial_udp_plan(&udp_plan, &udp_dst)
             .await
             .expect("single UDP dial must fail over to healthy Backup chain");
+        drop(udp_plan);
+        assert_eq!(mgr.smart_route().entry_load_counts("hop0-backup").2, 1);
         u.send_to(b"backup-udp-ok", &udp_dst).await.unwrap();
         let mut ubuf = [0u8; 64];
         let (un, _) = u.recv_from(&mut ubuf).await.unwrap();
         assert_eq!(&ubuf[..un], b"backup-udp-ok");
+        drop(u);
+        assert_eq!(mgr.smart_route().entry_load_counts("hop0-backup").2, 0);
 
         mgr.shutdown_all().await;
+    }
+
+    #[test]
+    fn smart_candidate_udp_dial_timeout_fits_multiple_failovers_inside_outer_10s_budget_p1_6() {
+        assert_eq!(SMART_CANDIDATE_UDP_DIAL_TIMEOUT, Duration::from_secs(4));
+        assert!(
+            SMART_PRIMARY_UDP_ATTEMPT_TIMEOUT <= Duration::from_millis(2500),
+            "initial primary UDP attempts must be capped <= 2.5s"
+        );
+        assert!(
+            SMART_PRIMARY_UDP_ATTEMPT_TIMEOUT * 3 < Duration::from_secs(10),
+            "3 stalled primary attempts must leave budget inside the 10s shared deadline"
+        );
+    }
+
+    #[test]
+    fn policy_groups_skip_hard_exhausted_exits_in_url_test_fallback_and_load_balance() {
+        use crate::subscription::{OutboundConfig, PolicyGroupConfig, PolicyGroupKind};
+        use crate::topology::{AdminTransitPolicy, NodeScheduleHint, VpnExitNodeInfo};
+
+        struct TwoExitOverlay;
+        impl OverlayBridge for TwoExitOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![
+                    ExitNodeCandidate {
+                        node_id: "exit-a".into(),
+                        name: "Exit A".into(),
+                        overlay_ip: "100.64.9.1".into(),
+                        online: true,
+                        rtt_ms: Some(15),
+                    },
+                    ExitNodeCandidate {
+                        node_id: "exit-b".into(),
+                        name: "Exit B".into(),
+                        overlay_ip: "100.64.9.2".into(),
+                        online: true,
+                        rtt_ms: Some(40),
+                    },
+                ]
+            }
+        }
+
+        let mgr = PolicyGroupManager::new(
+            Arc::new(TwoExitOverlay),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        mgr.load_profile(
+            &crate::subscription::CompiledProfile {
+                version: crate::subscription::COMPILED_PROFILE_VERSION,
+                outbounds: Vec::<OutboundConfig>::new(),
+                groups: vec![
+                    PolicyGroupConfig {
+                        name: "AUTO-UT".into(),
+                        kind: PolicyGroupKind::UrlTest,
+                        proxies: vec!["Exit A".into(), "Exit B".into()],
+                        url: None,
+                        interval_secs: 300,
+                        tolerance_ms: 50,
+                    },
+                    PolicyGroupConfig {
+                        name: "AUTO-FB".into(),
+                        kind: PolicyGroupKind::Fallback,
+                        proxies: vec!["Exit A".into(), "Exit B".into()],
+                        url: None,
+                        interval_secs: 300,
+                        tolerance_ms: 50,
+                    },
+                    PolicyGroupConfig {
+                        name: "AUTO-LB".into(),
+                        kind: PolicyGroupKind::LoadBalance,
+                        proxies: vec!["Exit A".into(), "Exit B".into()],
+                        url: None,
+                        interval_secs: 300,
+                        tolerance_ms: 50,
+                    },
+                ],
+                rules: vec![],
+            },
+            None,
+            None,
+        );
+
+        let make_topo = |a_ex: bool, b_ex: bool| VpnTopologySnapshot {
+            tenant_id: "t-pg-ex".into(),
+            visible_exits: vec![
+                VpnExitNodeInfo {
+                    node_id: "exit-a".into(),
+                    name: "Exit A".into(),
+                    overlay_ip: "100.64.9.1".into(),
+                    flow_port: 18443,
+                    region_code: "HK".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(15),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: NodeScheduleHint {
+                        hard_exhausted: a_ex,
+                        ..Default::default()
+                    },
+                },
+                VpnExitNodeInfo {
+                    node_id: "exit-b".into(),
+                    name: "Exit B".into(),
+                    overlay_ip: "100.64.9.2".into(),
+                    flow_port: 18443,
+                    region_code: "JP".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(40),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: NodeScheduleHint {
+                        hard_exhausted: b_ex,
+                        ..Default::default()
+                    },
+                },
+            ],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x21u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        };
+
+        // Mark Exit A hard-exhausted -> UrlTest, Fallback, and LoadBalance MUST all skip Exit A and choose Exit B!
+        mgr.update_topology(make_topo(true, false));
+
+        let check_exit_id = |group: &str| -> String {
+            match mgr.resolve_dial_plan(group, false, false).unwrap() {
+                ResolvedDialPlan::SmartExit { exit_id, .. } => exit_id,
+                _ => panic!("expected SmartExit for {group}"),
+            }
+        };
+        assert_eq!(check_exit_id("AUTO-UT"), "exit-b");
+        assert_eq!(check_exit_id("AUTO-FB"), "exit-b");
+        for _ in 0..8 {
+            assert_eq!(check_exit_id("AUTO-LB"), "exit-b");
+        }
+
+        // When EVERY exit is hard-exhausted, PolicyGroup falls back cleanly (SmartPathSelector denies fail-closed without panicking)
+        mgr.update_topology(make_topo(true, true));
+        assert!(mgr.resolve_dial_plan("AUTO-UT", false, false).is_err());
+        assert!(mgr.resolve_dial_plan("AUTO-FB", false, false).is_err());
+        assert!(mgr.resolve_dial_plan("AUTO-LB", false, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_dial_shared_deadline_reaches_healthy_backup_past_three_stalled_primaries_p1_3() {
+        use crate::OverlayTcpDialer;
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant, now_unix_ms};
+        use crate::ingress::flow_server::serve_mhvf_stream;
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+        use crate::topology::{
+            AdminTransitPolicy, TransitPolicyMode, VpnCompiledTransitRoute, VpnEntryNodeInfo,
+            VpnExitNodeInfo, VpnTransitChainSpec, compute_transit_route_id,
+        };
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        use std::net::Ipv4Addr;
+        use tokio::net::{TcpListener, UdpSocket};
+
+        // 1. Local UDP echo server
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_port = udp_echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        // 2. Three stalled TCP listeners (accept TCP & hold open forever -> simulate 3 blackholed primary candidates!)
+        let mut stalled_ports = Vec::new();
+        let mut stalled_tasks = Vec::new();
+        for _ in 0..3 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            stalled_ports.push(l.local_addr().unwrap().port());
+            stalled_tasks.push(tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((s, _)) = l.accept().await {
+                    held.push(s);
+                }
+            }));
+        }
+
+        // 3. Healthy backup chain: hop0-backup -> exit-p13 over overlay fabric
+        let token = [0x91u8; 32];
+        let policy_rev = 1u64;
+        let exit_id = "exit-p13";
+        let backup_route_id = compute_transit_route_id(
+            "t-p13",
+            policy_rev,
+            &["hop0-backup".to_string()],
+            exit_id,
+        );
+
+        let fabric_nodes: Arc<
+            parking_lot::RwLock<HashMap<SocketAddr, (Arc<NodeAuthTable>, Arc<IngressRouter>)>>,
+        > = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+
+        struct FabricDialer {
+            src_ip: IpAddr,
+            nodes: Arc<
+                parking_lot::RwLock<HashMap<SocketAddr, (Arc<NodeAuthTable>, Arc<IngressRouter>)>>,
+            >,
+        }
+        #[async_trait::async_trait]
+        impl OverlayTcpDialer for FabricDialer {
+            fn handles_addr(&self, addr: SocketAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(addr.ip())
+            }
+            async fn dial_overlay_tcp(
+                &self,
+                addr: SocketAddr,
+                _timeout: Duration,
+            ) -> Result<OutboundStream> {
+                let target = self.nodes.read().get(&addr).cloned();
+                let Some((auth, router)) = target else {
+                    // Simulate stalled/blackholed primary overlay hop that never answers!
+                    futures::future::pending::<()>().await;
+                    unreachable!()
+                };
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let src_ip = self.src_ip;
+                tokio::spawn(async move {
+                    let _ = serve_mhvf_stream(server_io, src_ip, auth, router).await;
+                });
+                Ok(Box::new(client_io))
+            }
+        }
+
+        let grant = UserVpnGrant {
+            user_id: "u-p13".into(),
+            credential_rev: 1,
+            allowed_exit_ids: HashSet::from([exit_id.to_string()]),
+            allow_direct_exit: true,
+            expires_at_ms: now_unix_ms() + 120_000,
+            vless_uuid: None,
+            ss2022_user_psk: None,
+            hy2_auth_token: None,
+        };
+        let exit_addr: SocketAddr = "100.64.60.20:18443".parse().unwrap();
+        let backup_hop_addr: SocketAddr = "100.64.60.11:18443".parse().unwrap();
+
+        let exit_auth = NodeAuthTable::new();
+        exit_auth.upsert_with_raw_token(&token, grant.clone());
+        exit_auth.set_transit_routes(vec![VpnCompiledTransitRoute {
+            route_id: backup_route_id.clone(),
+            policy_rev,
+            exit_node_id: exit_id.into(),
+            hop_index: 1,
+            hop_node_id: exit_id.into(),
+            expected_prev_overlay_ip: Some("100.64.60.11".into()),
+            next_node_id: exit_id.into(),
+            next_overlay_addr: None,
+            is_final_exit: true,
+        }]);
+        let exit_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: exit_id.into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        fabric_nodes.write().insert(exit_addr, (exit_auth, exit_router));
+
+        let backup_auth = NodeAuthTable::new();
+        backup_auth.upsert_with_raw_token(&token, grant);
+        backup_auth.set_transit_routes(vec![VpnCompiledTransitRoute {
+            route_id: backup_route_id,
+            policy_rev,
+            exit_node_id: exit_id.into(),
+            hop_index: 0,
+            hop_node_id: "hop0-backup".into(),
+            expected_prev_overlay_ip: None,
+            next_node_id: exit_id.into(),
+            next_overlay_addr: Some(exit_addr.to_string()),
+            is_final_exit: false,
+        }]);
+        let backup_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "hop0-backup".into(),
+                exit_endpoints: Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                    exit_id.to_string(),
+                    exit_addr,
+                )]))),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        backup_router.set_overlay_dialer(Some(Arc::new(FabricDialer {
+            src_ip: "100.64.60.11".parse().unwrap(),
+            nodes: Arc::clone(&fabric_nodes),
+        })));
+        fabric_nodes
+            .write()
+            .insert(backup_hop_addr, (backup_auth, backup_router));
+
+        struct P13Overlay {
+            dialer: Arc<dyn OverlayTcpDialer>,
+            exit_id: String,
+        }
+        impl OverlayBridge for P13Overlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![ExitNodeCandidate {
+                    node_id: self.exit_id.clone(),
+                    name: "P13 Exit".into(),
+                    overlay_ip: "100.64.60.20".into(),
+                    online: true,
+                    rtt_ms: None,
+                }]
+            }
+            fn overlay_tcp_dialer(&self) -> Option<Arc<dyn OverlayTcpDialer>> {
+                Some(Arc::clone(&self.dialer))
+            }
+        }
+
+        let mgr = PolicyGroupManager::new(
+            Arc::new(P13Overlay {
+                dialer: Arc::new(FabricDialer {
+                    src_ip: "100.64.60.200".parse().unwrap(),
+                    nodes: Arc::clone(&fabric_nodes),
+                }),
+                exit_id: exit_id.into(),
+            }),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+
+        let ipsk_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [0x31u8; 32],
+        );
+        let pk_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x32u8; 32],
+        );
+
+        let mut exit_policies = BTreeMap::new();
+        exit_policies.insert(
+            exit_id.to_string(),
+            AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["mhvf1".into(), "vless-reality".into(), "ss2022".into()],
+                forbid_direct_udp: false,
+                transit_chains: vec![
+                    VpnTransitChainSpec {
+                        name: "Stalled 3-Candidate Primary".into(),
+                        hop_node_ids: vec!["hop0-stalled".into()],
+                        client_regions: vec![],
+                        priority: 0,
+                    },
+                    VpnTransitChainSpec {
+                        name: "Healthy Backup".into(),
+                        hop_node_ids: vec!["hop0-backup".into()],
+                        client_regions: vec![],
+                        priority: 1,
+                    },
+                ],
+                fallback_to_auto: false,
+                policy_rev,
+            },
+        );
+
+        mgr.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-p13".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: exit_id.into(),
+                name: "P13 Exit".into(),
+                overlay_ip: "100.64.60.20".into(),
+                flow_port: 18443,
+                region_code: "JP".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![],
+                schedule_hint: Default::default(),
+            }],
+            granted_entries: vec![
+                VpnEntryNodeInfo {
+                    node_id: "hop0-stalled".into(),
+                    name: "Stalled Primary".into(),
+                    overlay_ip: "100.64.60.10".into(),
+                    flow_port: 18443,
+                    region_code: "CN".into(),
+                    online: true,
+                    rtt_ms: None,
+                    // 3 stalled primary candidates (overlay hang + 2 stalled TCP blackhole ports)
+                    endpoints: vec![
+                        VpnProtocolEndpoint {
+                            protocol: "mhvf1".into(),
+                            host: "100.64.60.10".into(),
+                            port: 18443,
+                            sni: None,
+                            public_key: None,
+                            short_id: None,
+                            server_ipsk_b64: None,
+                            obfs: None,
+                            obfs_password: None,
+                            alpn: vec![],
+                            skip_cert_verify: false,
+                            supports_ipv6: false,
+                            supports_udp: true,
+                        },
+                        VpnProtocolEndpoint {
+                            protocol: "vless-reality".into(),
+                            host: "127.0.0.1".into(),
+                            port: stalled_ports[0],
+                            sni: Some("www.apple.com".into()),
+                            public_key: Some(pk_b64),
+                            short_id: Some("01020304".into()),
+                            server_ipsk_b64: None,
+                            obfs: None,
+                            obfs_password: None,
+                            alpn: vec![],
+                            skip_cert_verify: false,
+                            supports_ipv6: false,
+                            supports_udp: true,
+                        },
+                        VpnProtocolEndpoint {
+                            protocol: "ss2022".into(),
+                            host: "127.0.0.1".into(),
+                            port: stalled_ports[1],
+                            sni: None,
+                            public_key: None,
+                            short_id: None,
+                            server_ipsk_b64: Some(ipsk_b64),
+                            obfs: None,
+                            obfs_password: None,
+                            alpn: vec![],
+                            skip_cert_verify: false,
+                            supports_ipv6: false,
+                            supports_udp: true,
+                        },
+                    ],
+                    schedule_hint: Default::default(),
+                },
+                VpnEntryNodeInfo {
+                    node_id: "hop0-backup".into(),
+                    name: "Healthy Backup".into(),
+                    overlay_ip: "100.64.60.11".into(),
+                    flow_port: 18443,
+                    region_code: "CN".into(),
+                    online: true,
+                    rtt_ms: None,
+                    endpoints: vec![VpnProtocolEndpoint {
+                        protocol: "mhvf1".into(),
+                        host: "100.64.60.11".into(),
+                        port: 18443,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: true,
+                    }],
+                    schedule_hint: Default::default(),
+                },
+            ],
+            allow_direct_exit: false,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: exit_policies,
+            user_vpn_token: token,
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: Some("CN".into()),
+        });
+
+        let udp_plan = mgr
+            .resolve_dial_plan(MESHHARBOR_EXIT_GROUP, true, false)
+            .expect("udp dial plan");
+        let udp_dst = TargetAddr::Socket(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            udp_echo_port,
+        ));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let sock = mgr
+            .dial_udp_plan_with_deadline(&udp_plan, &udp_dst, deadline)
+            .await
+            .expect("healthy backup chain MUST succeed before 10s shared deadline despite 3 stalled primary candidates");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(9),
+            "failover past stalled primaries to healthy backup must complete well before 10s, took {:?}",
+            elapsed
+        );
+
+        sock.send_to(b"p1-3-ok", &udp_dst).await.unwrap();
+        let mut rbuf = [0u8; 32];
+        let (n, _) = sock.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf[..n], b"p1-3-ok");
+        drop(sock);
+
+        for t in stalled_tasks {
+            t.abort();
+        }
+        echo_task.abort();
+        mgr.shutdown_all().await;
+    }
+
+    #[test]
+    fn policy_groups_evaluate_udp_exhaustion_independently_of_direct_tcp_candidate() {
+        use crate::subscription::{OutboundConfig, PolicyGroupConfig, PolicyGroupKind};
+        use crate::topology::{
+            AdminTransitPolicy, NodeScheduleHint, TransitPolicyMode, VpnEntryNodeInfo,
+            VpnExitNodeInfo, VpnProtocolEndpoint,
+        };
+
+        struct TwoExitOverlay;
+        impl OverlayBridge for TwoExitOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![
+                    ExitNodeCandidate {
+                        node_id: "exit-a".into(),
+                        name: "Exit A".into(),
+                        overlay_ip: "100.64.11.1".into(),
+                        online: true,
+                        rtt_ms: Some(15),
+                    },
+                    ExitNodeCandidate {
+                        node_id: "exit-b".into(),
+                        name: "Exit B".into(),
+                        overlay_ip: "100.64.11.2".into(),
+                        online: true,
+                        rtt_ms: Some(30),
+                    },
+                ]
+            }
+        }
+
+        let mgr = PolicyGroupManager::new(
+            Arc::new(TwoExitOverlay),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        mgr.load_profile(
+            &crate::subscription::CompiledProfile {
+                version: crate::subscription::COMPILED_PROFILE_VERSION,
+                outbounds: Vec::<OutboundConfig>::new(),
+                groups: vec![
+                    PolicyGroupConfig {
+                        name: "AUTO-UT".into(),
+                        kind: PolicyGroupKind::UrlTest,
+                        proxies: vec!["Exit A".into(), "Exit B".into()],
+                        url: None,
+                        interval_secs: 300,
+                        tolerance_ms: 50,
+                    },
+                    PolicyGroupConfig {
+                        name: "AUTO-FB".into(),
+                        kind: PolicyGroupKind::Fallback,
+                        proxies: vec!["Exit A".into(), "Exit B".into()],
+                        url: None,
+                        interval_secs: 300,
+                        tolerance_ms: 50,
+                    },
+                    PolicyGroupConfig {
+                        name: "AUTO-LB".into(),
+                        kind: PolicyGroupKind::LoadBalance,
+                        proxies: vec!["Exit A".into(), "Exit B".into()],
+                        url: None,
+                        interval_secs: 300,
+                        tolerance_ms: 50,
+                    },
+                ],
+                rules: vec![],
+            },
+            None,
+            None,
+        );
+
+        let mut exit_policies = std::collections::BTreeMap::new();
+        // Exit A forbids direct UDP and has ONLY the single granted entry `entry-dead`
+        // (which is hard_exhausted) as a UDP relay, while Exit A's direct overlay TCP path
+        // remains healthy!
+        exit_policies.insert(
+            "exit-a".to_string(),
+            AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec![],
+                forbid_direct_udp: true,
+                transit_chains: vec![],
+                fallback_to_auto: true,
+                policy_rev: 1,
+            },
+        );
+        // Exit B permits direct UDP (healthy direct overlay UDP path).
+        exit_policies.insert(
+            "exit-b".to_string(),
+            AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec![],
+                forbid_direct_udp: false,
+                transit_chains: vec![],
+                fallback_to_auto: true,
+                policy_rev: 1,
+            },
+        );
+
+        mgr.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-pg-udp".into(),
+            visible_exits: vec![
+                VpnExitNodeInfo {
+                    node_id: "exit-a".into(),
+                    name: "Exit A".into(),
+                    overlay_ip: "100.64.11.1".into(),
+                    flow_port: 18443,
+                    region_code: "HK".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(15),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: NodeScheduleHint::default(),
+                },
+                VpnExitNodeInfo {
+                    node_id: "exit-b".into(),
+                    name: "Exit B".into(),
+                    overlay_ip: "100.64.11.2".into(),
+                    flow_port: 18443,
+                    region_code: "JP".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(30),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: NodeScheduleHint::default(),
+                },
+            ],
+            granted_entries: vec![VpnEntryNodeInfo {
+                node_id: "entry-dead".into(),
+                name: "Entry Dead".into(),
+                overlay_ip: "100.64.11.10".into(),
+                flow_port: 18443,
+                region_code: "CN".into(),
+                online: true,
+                rtt_ms: Some(10),
+                endpoints: vec![VpnProtocolEndpoint {
+                    protocol: "mhvf1".into(),
+                    host: "100.64.11.10".into(),
+                    port: 18443,
+                    sni: None,
+                    public_key: None,
+                    short_id: None,
+                    server_ipsk_b64: None,
+                    obfs: None,
+                    obfs_password: None,
+                    alpn: vec![],
+                    skip_cert_verify: false,
+                    supports_ipv6: false,
+                    supports_udp: true,
+                }],
+                schedule_hint: NodeScheduleHint {
+                    hard_exhausted: true,
+                    ..Default::default()
+                },
+            }],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: exit_policies,
+            user_vpn_token: [0x22u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        });
+
+        let resolve_exit_id = |group: &str, is_udp: bool| -> String {
+            match mgr.resolve_dial_plan(group, is_udp, false).unwrap() {
+                ResolvedDialPlan::SmartExit { exit_id, .. } => exit_id,
+                _ => panic!("expected SmartExit for {group} (udp={is_udp})"),
+            }
+        };
+
+        // TCP still uses Exit A via its healthy direct TCP path!
+        assert_eq!(resolve_exit_id("AUTO-UT", false), "exit-a");
+        assert_eq!(resolve_exit_id("AUTO-FB", false), "exit-a");
+
+        // UDP MUST see that Exit A's only permitted UDP relay (`entry-dead`) is exhausted
+        // and immediately skip to Exit B in UrlTest, Fallback, and LoadBalance!
+        assert_eq!(resolve_exit_id("AUTO-UT", true), "exit-b");
+        assert_eq!(resolve_exit_id("AUTO-FB", true), "exit-b");
+        for _ in 0..4 {
+            assert_eq!(resolve_exit_id("AUTO-LB", true), "exit-b");
+        }
+    }
+
+    #[test]
+    fn peek_for_transport_does_not_advance_load_balance_cursor() {
+        use crate::subscription::{OutboundConfig, PolicyGroupConfig, PolicyGroupKind};
+
+        struct TwoExitOverlay;
+        impl OverlayBridge for TwoExitOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![
+                    ExitNodeCandidate {
+                        node_id: "exit-a".into(),
+                        name: "Exit A".into(),
+                        overlay_ip: "100.64.12.1".into(),
+                        online: true,
+                        rtt_ms: Some(10),
+                    },
+                    ExitNodeCandidate {
+                        node_id: "exit-b".into(),
+                        name: "Exit B".into(),
+                        overlay_ip: "100.64.12.2".into(),
+                        online: true,
+                        rtt_ms: Some(10),
+                    },
+                ]
+            }
+        }
+
+        let mgr = PolicyGroupManager::new(
+            Arc::new(TwoExitOverlay),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        mgr.load_profile(
+            &crate::subscription::CompiledProfile {
+                version: crate::subscription::COMPILED_PROFILE_VERSION,
+                outbounds: Vec::<OutboundConfig>::new(),
+                groups: vec![PolicyGroupConfig {
+                    name: "LB".into(),
+                    kind: PolicyGroupKind::LoadBalance,
+                    proxies: vec!["Exit A".into(), "Exit B".into()],
+                    url: None,
+                    interval_secs: 300,
+                    tolerance_ms: 50,
+                }],
+                rules: vec![],
+            },
+            None,
+            None,
+        );
+
+        let peek_exit_id = || match mgr.peek_for_transport("LB", false, false).unwrap() {
+            ResolvedRoute::MeshExit { candidate, .. } => candidate.node_id,
+            _ => panic!("expected MeshExit"),
+        };
+        let dispatch_exit_id = || match mgr.resolve_dial_plan("LB", false, false).unwrap() {
+            ResolvedDialPlan::SmartExit { exit_id, .. } => exit_id,
+            _ => panic!("expected SmartExit"),
+        };
+
+        // Repeated peeks MUST keep returning exit-a without advancing lb_cursor!
+        assert_eq!(peek_exit_id(), "exit-a");
+        assert_eq!(peek_exit_id(), "exit-a");
+        assert_eq!(peek_exit_id(), "exit-a");
+
+        // Actual dispatch advances cursor once -> exit-a, then next peek sees exit-b,
+        // and next dispatch advances cursor once -> exit-b!
+        assert_eq!(dispatch_exit_id(), "exit-a");
+        assert_eq!(peek_exit_id(), "exit-b");
+        assert_eq!(peek_exit_id(), "exit-b");
+        assert_eq!(dispatch_exit_id(), "exit-b");
+        assert_eq!(peek_exit_id(), "exit-a");
+        assert_eq!(dispatch_exit_id(), "exit-a");
     }
 }

@@ -27,6 +27,17 @@ pub const MAX_GROUP_SELECTIONS: usize = 128;
 pub const MAX_TRANSIT_CHAIN_HOPS: usize = 4;
 pub const MAX_TRANSIT_CHAINS_PER_POLICY: usize = 16;
 pub const MAX_TRANSIT_CHAIN_NAME_LEN: usize = 64;
+pub const DEFAULT_NODE_PRIORITY: i32 = 50;
+pub const MAX_NODE_PRIORITY: i32 = 100;
+pub const MIN_NODE_CPU_CORES: u32 = 1;
+pub const MAX_NODE_CPU_CORES: u32 = 512;
+pub const MIN_NODE_MEMORY_MB: u32 = 128;
+pub const MAX_NODE_MEMORY_MB: u32 = 4_194_304;
+pub const MIN_NODE_BANDWIDTH_MBPS: u32 = 1;
+pub const MAX_NODE_BANDWIDTH_MBPS: u32 = 100_000;
+pub const MIN_NODE_MONTHLY_QUOTA_BYTES: u64 = 1_048_576; // 1 MiB
+pub const DEFAULT_NODE_SOFT_LIMIT_PCT: u8 = 80;
+pub const DEFAULT_NODE_HARD_LIMIT_PCT: u8 = 95;
 
 fn default_traffic_reset_day() -> u8 {
     DEFAULT_TRAFFIC_RESET_DAY
@@ -272,6 +283,10 @@ pub struct VpnActivePathRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u32>,
     pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_class: Option<String>,
+    #[serde(default)]
+    pub active_flows: u32,
 }
 
 /// Snapshot of live VPN capabilities reported by a gateway agent.
@@ -382,6 +397,39 @@ pub struct VpnTemplateDoc {
 
 impl VpnTemplateDoc {
     pub const COLLECTION: &'static str = "vpn_templates";
+}
+
+/// Per-node carrier traffic usage accounting (`vpn_node_usage`, unique `(tenant_id, node_id)`).
+///
+/// Stored in a dedicated table completely separate from `overlay_nodes` so admin node
+/// configuration saves NEVER race with or clobber live carrier usage counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnNodeCarrierUsageDoc {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub node_id: ObjectId,
+    /// UTC epoch ms start of the active monthly carrier billing period.
+    #[serde(default)]
+    pub period_start_ms: i64,
+    /// Cumulative client -> upstream (`U`) physical uplink bytes in the active period.
+    #[serde(default)]
+    pub used_tx_bytes: u64,
+    /// Cumulative upstream -> client (`D`) physical downlink bytes in the active period.
+    #[serde(default)]
+    pub used_rx_bytes: u64,
+    /// Effective billed bytes computed from `billing_mode` + signed `calibrated_offset_bytes`
+    /// (clamped `>= 0`).
+    #[serde(default)]
+    pub used_bytes_billed: u64,
+    /// Admin calibration offset applied once in the active period; resets to `0` on rollover.
+    #[serde(default)]
+    pub calibrated_offset_bytes: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VpnNodeCarrierUsageDoc {
+    pub const COLLECTION: &'static str = "vpn_node_usage";
 }
 
 /// Validate built-in template preset (`"xboard"` | `"none"`), normalizing legacy aliases

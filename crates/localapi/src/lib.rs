@@ -1895,11 +1895,34 @@ pub enum Request {
     VpnProbe {
         group: String,
     },
+    /// Smart Mesh VPN — close one or all active Mihomo connections (`None` = close all).
+    VpnCloseConnections {
+        #[serde(default)]
+        connection_id: Option<String>,
+    },
+    /// Smart Mesh VPN — force download/verification sync of the managed Mihomo core binary.
+    VpnSyncCore,
     /// Subscribe to monotonic [`EventRevisions`] push updates over a dedicated
     /// LocalAPI connection. The daemon immediately pushes the current snapshot
     /// (`Response::Events`) and then pushes a new `Response::Events` frame
     /// whenever any revision counter advances, until the client disconnects.
     SubscribeEvents,
+}
+
+/// Per-entry live concurrency, latency, and health telemetry reported by [`LocalVpnStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnEntryLoad {
+    pub entry_id: String,
+    pub entry_name: String,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    pub active_interactive: u32,
+    pub active_bulk: u32,
+    pub active_udp: u32,
+    pub total_flows: u64,
+    pub healthy: bool,
 }
 
 /// Active Smart Multi-Hop path entry reported by [`LocalVpnStatus`].
@@ -1918,6 +1941,28 @@ pub struct LocalVpnActivePath {
     pub transport: String,
     pub rtt_ms: Option<u32>,
     pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_class: Option<String>,
+    #[serde(default)]
+    pub active_flows: u32,
+}
+
+/// One active live connection entry reported by the managed Mihomo core (`/connections`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnLiveConnection {
+    pub id: String,
+    pub host: String,
+    pub dst_ip: String,
+    pub dst_port: u16,
+    pub network: String,
+    pub rule: String,
+    pub rule_payload: String,
+    pub chains: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub start: String,
+    pub process: String,
 }
 
 /// Live Smart Mesh VPN runtime status returned by [`Client::vpn_status`],
@@ -1943,13 +1988,31 @@ pub struct LocalVpnStatus {
     pub active_flows_udp: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
+    #[serde(default)]
+    pub tx_bps: u64,
+    #[serde(default)]
+    pub rx_bps: u64,
     pub applied_rev: u64,
     pub apply_state: String,
     pub apply_error: Option<String>,
     pub active_paths: Vec<LocalVpnActivePath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_loads: Vec<LocalVpnEntryLoad>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_region: Option<String>,
     pub groups: serde_json::Value,
     pub topology_loaded: bool,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_version: Option<String>,
+    #[serde(default)]
+    pub core_installed: bool,
+    #[serde(default)]
+    pub tls_fallback_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_connections: Vec<LocalVpnLiveConnection>,
 }
 
 /// Declarative patch request for [`Request::VpnApply`].
@@ -4143,6 +4206,18 @@ pub trait LocalApiState: Send + Sync {
             message: "smart VPN probe is not supported on this daemon".into(),
         }
     }
+    /// Smart Mesh VPN — close one or all active managed-core connections.
+    async fn vpn_close_connections(&self, _connection_id: Option<&str>) -> Response {
+        Response::Error {
+            message: "smart VPN close connections is not supported on this daemon".into(),
+        }
+    }
+    /// Smart Mesh VPN — force download/verification sync of the managed Mihomo core binary.
+    async fn vpn_sync_core(&self) -> Response {
+        Response::Error {
+            message: "smart VPN core sync is not supported on this daemon".into(),
+        }
+    }
     /// Subscribe to streaming [`EventRevisions`] push updates. Default:
     /// unsupported so existing mocks and older/delegated modes fail closed.
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
@@ -4389,6 +4464,8 @@ pub fn person_may(req: &Request) -> bool {
         | Request::VpnApply(_)
         | Request::VpnSelectGroup { .. }
         | Request::VpnProbe { .. }
+        | Request::VpnCloseConnections { .. }
+        | Request::VpnSyncCore
         // Opaque monotonic revision counters only (no secrets or endpoints):
         // lets desktop companions on Linux system installs and macOS single-daemon
         // root installs park idle polling loops over the person socket.
@@ -4582,6 +4659,8 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::VpnApply(_)
         | Request::VpnSelectGroup { .. }
         | Request::VpnProbe { .. }
+        | Request::VpnCloseConnections { .. }
+        | Request::VpnSyncCore
         | Request::SubscribeEvents => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
@@ -5075,6 +5154,10 @@ where
                     state.vpn_select_group(&group, &member).await
                 }
                 Ok(Request::VpnProbe { group }) => state.vpn_probe(&group).await,
+                Ok(Request::VpnCloseConnections { connection_id }) => {
+                    state.vpn_close_connections(connection_id.as_deref()).await
+                }
+                Ok(Request::VpnSyncCore) => state.vpn_sync_core().await,
                 Ok(Request::SubscribeEvents) => unreachable!("handled above"),
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
@@ -7268,6 +7351,26 @@ impl Client {
         let req = Request::VpnProbe { group };
         match self.request(&req).await? {
             Response::VpnProbe(items) => Ok(items),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Smart Mesh VPN — close one or all active managed-core connections.
+    pub async fn vpn_close_connections(
+        &mut self,
+        connection_id: Option<String>,
+    ) -> std::io::Result<LocalVpnStatus> {
+        let req = Request::VpnCloseConnections { connection_id };
+        match self.request(&req).await? {
+            Response::VpnStatus(status) => Ok(*status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Smart Mesh VPN — force download/verification sync of the managed Mihomo core binary.
+    pub async fn vpn_sync_core(&mut self) -> std::io::Result<LocalVpnStatus> {
+        match self.request(&Request::VpnSyncCore).await? {
+            Response::VpnStatus(status) => Ok(*status),
             other => Err(unexpected_response(other)),
         }
     }
@@ -12498,6 +12601,8 @@ mod personal_system_status_tests {
                     active_flows_udp: 1,
                     bytes_tx: 1024,
                     bytes_rx: 4096,
+                    tx_bps: 2048,
+                    rx_bps: 8192,
                     applied_rev: 2,
                     apply_state: "applied".into(),
                     apply_error: None,
@@ -12512,10 +12617,29 @@ mod personal_system_status_tests {
                         transport: "vless-reality".into(),
                         rtt_ms: Some(28),
                         healthy: true,
+                        traffic_class: Some("interactive".into()),
+                        active_flows: 3,
                     }],
+                    entry_loads: vec![LocalVpnEntryLoad {
+                        entry_id: "entry-sz-1".into(),
+                        entry_name: "SZ-IEPL".into(),
+                        protocol: "vless-reality".into(),
+                        rtt_ms: Some(28),
+                        active_interactive: 2,
+                        active_bulk: 1,
+                        active_udp: 0,
+                        total_flows: 15,
+                        healthy: true,
+                    }],
+                    client_region: Some("CN".into()),
                     groups: serde_json::json!({ "groups": [] }),
                     topology_loaded: true,
                     last_error: None,
+                    core_engine: Some("mihomo-itachi".into()),
+                    core_version: Some("v1.19.32-agg-v3-discovery-dns (itachi-tls-fallback)".into()),
+                    core_installed: true,
+                    tls_fallback_enabled: true,
+                    live_connections: vec![],
                 }))
             }
             async fn vpn_apply(&self, req: LocalVpnApplyReq) -> Response {
@@ -12555,6 +12679,23 @@ mod personal_system_status_tests {
                     ok: true,
                     error: None,
                 }])
+            }
+            async fn vpn_close_connections(&self, _connection_id: Option<&str>) -> Response {
+                Response::VpnStatus(Box::new(LocalVpnStatus {
+                    running: true,
+                    core_engine: Some("mihomo-itachi".into()),
+                    core_installed: true,
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_sync_core(&self) -> Response {
+                Response::VpnStatus(Box::new(LocalVpnStatus {
+                    running: false,
+                    core_engine: Some("mihomo-itachi".into()),
+                    core_version: Some("v1.19.32-agg-v3-discovery-dns".into()),
+                    core_installed: true,
+                    ..Default::default()
+                }))
             }
         }
 
@@ -12604,6 +12745,17 @@ mod personal_system_status_tests {
         assert_eq!(probes.len(), 1);
         assert!(probes[0].ok);
         assert_eq!(probes[0].rtt_ms, Some(22));
+
+        let closed = client.vpn_close_connections(None).await.unwrap();
+        assert_eq!(closed.core_engine.as_deref(), Some("mihomo-itachi"));
+        assert!(closed.live_connections.is_empty());
+
+        let synced = client.vpn_sync_core().await.unwrap();
+        assert!(synced.core_installed);
+        assert_eq!(
+            synced.core_version.as_deref(),
+            Some("v1.19.32-agg-v3-discovery-dns")
+        );
         drop(client);
         srv.await.unwrap().unwrap();
     }
@@ -12628,6 +12780,88 @@ mod personal_system_status_tests {
             modern_nonempty.custom_rules,
             Some(vec!["DOMAIN,a.com,DIRECT".to_string()])
         );
+    }
+
+    #[test]
+    fn local_vpn_status_entry_loads_and_throughput_wire_compat() {
+        let legacy: LocalVpnStatus =
+            serde_json::from_str(r#"{"running":true,"gateway_mode":"proxy","active_paths":[{"group":"G","target":"T","exit_node_id":"e1","transport":"mhvf1","healthy":true}]}"#)
+                .unwrap();
+        assert_eq!(legacy.tx_bps, 0);
+        assert_eq!(legacy.rx_bps, 0);
+        assert!(legacy.entry_loads.is_empty());
+        assert_eq!(legacy.client_region, None);
+        assert_eq!(legacy.active_paths[0].traffic_class, None);
+        assert_eq!(legacy.active_paths[0].active_flows, 0);
+
+        let full = LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            tx_bps: 12_500,
+            rx_bps: 450_000,
+            client_region: Some("CN".into()),
+            entry_loads: vec![LocalVpnEntryLoad {
+                entry_id: "entry-gz".into(),
+                entry_name: "GZ-Entry".into(),
+                protocol: "vless-reality".into(),
+                rtt_ms: Some(24),
+                active_interactive: 3,
+                active_bulk: 2,
+                active_udp: 1,
+                total_flows: 99,
+                healthy: true,
+            }],
+            active_paths: vec![LocalVpnActivePath {
+                group: "Auto".into(),
+                target: "JP".into(),
+                exit_node_id: "exit-jp".into(),
+                transport: "vless-reality".into(),
+                healthy: true,
+                traffic_class: Some("bulk".into()),
+                active_flows: 6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: LocalVpnStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full);
+        assert_eq!(legacy.core_engine, None);
+        assert_eq!(legacy.core_version, None);
+        assert!(!legacy.core_installed);
+        assert!(!legacy.tls_fallback_enabled);
+        assert!(legacy.live_connections.is_empty());
+
+        let mihomo = LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            core_engine: Some("mihomo-itachi".into()),
+            core_version: Some("v1.19.32-agg-v3-discovery-dns (itachi-tls-fallback)".into()),
+            core_installed: true,
+            tls_fallback_enabled: true,
+            live_connections: vec![LocalVpnLiveConnection {
+                id: "conn-1".into(),
+                host: "api.openai.com".into(),
+                dst_ip: "104.18.7.192".into(),
+                dst_port: 443,
+                network: "tcp".into(),
+                rule: "RULE-SET".into(),
+                rule_payload: "rs-ai".into(),
+                chains: vec!["HK-01".into(), "OpenAI · ChatGPT".into()],
+                upload: 1024,
+                download: 8192,
+                start: "2026-04-19T10:00:00Z".into(),
+                process: "curl".into(),
+            }],
+            ..Default::default()
+        };
+        let enc_m = serde_json::to_string(&mihomo).unwrap();
+        let dec_m: LocalVpnStatus = serde_json::from_str(&enc_m).unwrap();
+        assert_eq!(dec_m, mihomo);
+        assert!(person_may(&Request::VpnCloseConnections {
+            connection_id: None
+        }));
+        assert!(person_may(&Request::VpnSyncCore));
     }
 
     #[test]

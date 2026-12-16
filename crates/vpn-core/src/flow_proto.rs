@@ -58,9 +58,10 @@ use tokio::sync::{Mutex, watch};
 
 use crate::outbounds::{OutboundStream, OutboundUdpSocket};
 use crate::quota::{
-    AccountQuotaEnforcer, ActiveFlowPermit, FlowRejectReason, UserQuotaLimits, UserUsageDelta,
+    AccountQuotaEnforcer, ActiveFlowPermit, FlowRejectReason, NodeCarrierMeter, UserQuotaLimits,
+    UserUsageDelta,
 };
-use crate::topology::{MAX_TRANSIT_CHAIN_HOPS, VpnCompiledTransitRoute};
+use crate::topology::{CarrierBillingMode, MAX_TRANSIT_CHAIN_HOPS, VpnCompiledTransitRoute};
 use crate::types::TargetAddr;
 
 pub const MHVF_MAGIC: [u8; 4] = *b"MHVF";
@@ -647,11 +648,12 @@ pub async fn read_mhvf_udp_frame<R: AsyncRead + Unpin>(
 
 // ─────────────────────── MHVF1 Client Stream / UDP Helpers ───────────────────────
 
-/// Perform an `MHVF1` TCP handshake over an already-connected overlay or transit stream.
-pub async fn mhvf_client_handshake_tcp(
-    mut stream: OutboundStream,
-    req: &MhvfRequest,
-) -> Result<OutboundStream> {
+/// Perform an `MHVF1` TCP handshake over any concrete `AsyncRead + AsyncWrite + Unpin` stream,
+/// preserving concrete socket types (such as `tokio::net::TcpStream` for Linux zero-copy `splice`).
+pub async fn mhvf_client_handshake_tcp_stream<S>(mut stream: S, req: &MhvfRequest) -> Result<S>
+where
+    S: AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     if req.cmd.is_udp() {
         bail!("mhvf_client_handshake_tcp requires a TCP command");
     }
@@ -667,6 +669,14 @@ pub async fn mhvf_client_handshake_tcp(
         }));
     }
     Ok(stream)
+}
+
+/// Perform an `MHVF1` TCP handshake over an already-connected overlay or transit stream.
+pub async fn mhvf_client_handshake_tcp(
+    stream: OutboundStream,
+    req: &MhvfRequest,
+) -> Result<OutboundStream> {
+    mhvf_client_handshake_tcp_stream(stream, req).await
 }
 
 /// Perform an `MHVF1` UDP handshake over an already-connected stream and return an
@@ -906,6 +916,7 @@ pub struct NodeAuthTable {
     rev_tx: Arc<watch::Sender<u64>>,
     notify_seq: Arc<AtomicU64>,
     quota: Arc<AccountQuotaEnforcer>,
+    carrier: Arc<NodeCarrierMeter>,
 }
 
 impl NodeAuthTable {
@@ -919,12 +930,19 @@ impl NodeAuthTable {
             let seq = hook_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
             let _ = hook_tx.send(seq);
         }));
+        let carrier_tx = Arc::clone(&rev_tx);
+        let carrier_seq = Arc::clone(&notify_seq);
+        let carrier = NodeCarrierMeter::with_hard_exhausted_hook(Arc::new(move || {
+            let seq = carrier_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+            let _ = carrier_tx.send(seq);
+        }));
         Arc::new(Self {
             snapshot: ArcSwap::from_pointee(AuthSnapshot::default()),
             write_lock: parking_lot::Mutex::new(()),
             rev_tx,
             notify_seq,
             quota,
+            carrier,
         })
     }
 
@@ -940,6 +958,42 @@ impl NodeAuthTable {
     /// Access the embedded [`AccountQuotaEnforcer`].
     pub fn quota(&self) -> &Arc<AccountQuotaEnforcer> {
         &self.quota
+    }
+
+    /// Access the independent Entry + Exit physical [`NodeCarrierMeter`].
+    pub fn carrier_meter(&self) -> &Arc<NodeCarrierMeter> {
+        &self.carrier
+    }
+
+    /// Update node-level physical carrier quota policy pushed via `VpnNodeAuthTable`.
+    pub fn update_carrier_quota(
+        &self,
+        billing_mode: CarrierBillingMode,
+        hard_remaining_bytes: Option<u64>,
+        hard_exhausted: bool,
+    ) {
+        self.carrier
+            .update_carrier_quota(billing_mode, hard_remaining_bytes, hard_exhausted);
+        if self.carrier.is_carrier_hard_exhausted() {
+            self.wake_watchers();
+        }
+    }
+
+    /// Returns `true` immediately when this VPS has hit its physical carrier hard limit.
+    #[inline]
+    pub fn is_carrier_hard_exhausted(&self) -> bool {
+        self.carrier.is_carrier_hard_exhausted()
+    }
+
+    /// Record physical carrier `(uplink, downlink)` bytes forwarded by this Entry or Exit node.
+    #[inline]
+    pub fn record_carrier_bytes(&self, uplink: u64, downlink: u64) -> bool {
+        self.carrier.record_carrier_bytes(uplink, downlink)
+    }
+
+    /// Atomically drain non-zero physical `(uplink_bytes, downlink_bytes)` delta since last drain.
+    pub fn drain_carrier_delta(&self) -> Option<(u64, u64)> {
+        self.carrier.drain_carrier_delta()
     }
 
     pub fn table_version(&self) -> u64 {
@@ -1366,6 +1420,9 @@ impl NodeAuthTable {
         required_exit_id: Option<&str>,
         require_direct_exit: bool,
     ) -> std::result::Result<(AuthenticatedUser, FlowRevokeWatch), MhvfStatus> {
+        if self.carrier.is_carrier_hard_exhausted() {
+            return Err(MhvfStatus::DialFailed);
+        }
         let token_hash = hash_user_token(user_token);
         let now = now_unix_ms();
         let snap = self.snapshot.load();
@@ -1488,6 +1545,9 @@ impl NodeAuthTable {
         required_exit_id: Option<&str>,
         require_direct_exit: bool,
     ) -> std::result::Result<(AuthenticatedUser, FlowRevokeWatch), MhvfStatus> {
+        if self.carrier.is_carrier_hard_exhausted() {
+            return Err(MhvfStatus::DialFailed);
+        }
         let Some(existing) = snap.by_token_hash.get(&token_hash) else {
             return Err(MhvfStatus::Unauthorized);
         };
@@ -1581,6 +1641,9 @@ impl FlowRevokeWatch {
     }
 
     pub fn is_valid(&self) -> bool {
+        if self.table.is_carrier_hard_exhausted() {
+            return false;
+        }
         let now = now_unix_ms();
         let snap = self.table.snapshot.load();
         let Ok(grant) = snap.is_grant_valid(

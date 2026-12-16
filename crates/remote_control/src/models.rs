@@ -6110,6 +6110,11 @@ fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
+/// `skip_serializing_if` for a u64 counter whose zero is its absence.
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 /// FR-130 — what ended a session whose end nobody saw (`RemoteSession`'s
 /// `end_source`). The server is the only writer.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -7522,6 +7527,276 @@ pub struct VpnIngressEndpointSpec {
     pub cipher: Option<String>,
 }
 
+/// Carrier traffic billing model for a VPN Entry/Exit VPS node.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CarrierBillingMode {
+    /// Single-NIC relay/exit billed `2 * (U + D)` (NIC TX + NIC RX).
+    #[default]
+    #[serde(rename = "bidirectional_2x")]
+    Bidirectional2x,
+    /// Single-NIC VPS billed on NIC TX (`U + D`).
+    EgressOnly,
+    /// Single-NIC VPS billed on NIC RX (`U + D`).
+    IngressOnly,
+    /// Billed on cumulative `max(U, D)` in the active billing period.
+    MaxDirection,
+    /// Unmetered intranet; billed only on external downlink (`D`).
+    SingleLegEgress,
+    /// Unmetered intranet; billed only on external leg (`U + D`).
+    SingleLegBidirectional,
+}
+
+impl CarrierBillingMode {
+    /// Raw carrier-billed bytes from cumulative period physical `(used_tx, used_rx)`
+    /// BEFORE applying admin calibration offset.
+    pub fn raw_billed_bytes(self, used_tx: u64, used_rx: u64) -> u64 {
+        compute_carrier_raw_billed_bytes(self, used_tx, used_rx)
+    }
+}
+
+/// Raw carrier-billed bytes from cumulative period physical `(used_tx, used_rx)`
+/// BEFORE applying any signed admin calibration offset.
+pub fn compute_carrier_raw_billed_bytes(
+    mode: CarrierBillingMode,
+    used_tx: u64,
+    used_rx: u64,
+) -> u64 {
+    let raw: u128 = match mode {
+        CarrierBillingMode::Bidirectional2x => (u128::from(used_tx) + u128::from(used_rx)) * 2,
+        CarrierBillingMode::EgressOnly
+        | CarrierBillingMode::IngressOnly
+        | CarrierBillingMode::SingleLegBidirectional => u128::from(used_tx) + u128::from(used_rx),
+        CarrierBillingMode::MaxDirection => u128::from(used_tx.max(used_rx)),
+        CarrierBillingMode::SingleLegEgress => u128::from(used_rx),
+    };
+    raw.min(u128::from(u64::MAX)) as u64
+}
+
+/// Effective carrier-billed bytes computed from `(mode, used_tx, used_rx)` plus
+/// signed `calibrated_offset_bytes`, clamped to `0..=u64::MAX`.
+pub fn compute_carrier_billed_bytes(
+    mode: CarrierBillingMode,
+    used_tx: u64,
+    used_rx: u64,
+    calibrated_offset_bytes: i64,
+) -> u64 {
+    let raw = i128::from(compute_carrier_raw_billed_bytes(mode, used_tx, used_rx));
+    let adjusted = raw + i128::from(calibrated_offset_bytes);
+    adjusted.clamp(0, i128::from(u64::MAX)) as u64
+}
+
+/// Traffic class preference policy for smart VPN node scheduling.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficPolicy {
+    #[default]
+    All,
+    InteractiveOnly,
+    BulkPreferred,
+}
+
+pub const DEFAULT_VPN_NODE_PRIORITY: i32 = 50;
+pub const DEFAULT_VPN_NODE_SOFT_LIMIT_PCT: u8 = 80;
+pub const DEFAULT_VPN_NODE_HARD_LIMIT_PCT: u8 = 95;
+pub const MIN_VPN_NODE_MONTHLY_QUOTA_BYTES: u64 = 1_048_576;
+
+/// Per-node carrier traffic quota, capacity, and priority policy persisted inside
+/// `OverlayNode::vpn_node_secret_config.carrier_config`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct VpnNodeCapacity {
+    pub priority: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bandwidth_mbps: Option<u32>,
+    pub billing_mode: CarrierBillingMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_quota_bytes: Option<u64>,
+    pub quota_reset_day: u8,
+    pub soft_limit_pct: u8,
+    pub hard_limit_pct: u8,
+    pub traffic_policy: TrafficPolicy,
+}
+
+impl Default for VpnNodeCapacity {
+    fn default() -> Self {
+        Self {
+            priority: DEFAULT_VPN_NODE_PRIORITY,
+            cpu_cores: None,
+            memory_mb: None,
+            max_bandwidth_mbps: None,
+            billing_mode: CarrierBillingMode::Bidirectional2x,
+            monthly_quota_bytes: None,
+            quota_reset_day: 1,
+            soft_limit_pct: DEFAULT_VPN_NODE_SOFT_LIMIT_PCT,
+            hard_limit_pct: DEFAULT_VPN_NODE_HARD_LIMIT_PCT,
+            traffic_policy: TrafficPolicy::All,
+        }
+    }
+}
+
+impl VpnNodeCapacity {
+    /// Validate and normalize all capacity/quota bounds (`Some(0)` quota -> `None`).
+    pub fn normalize_and_validate(mut self) -> Result<Self, String> {
+        if !(0..=100).contains(&self.priority) {
+            return Err("carrier_config.priority must be between 0 and 100".to_string());
+        }
+        if let Some(cores) = self.cpu_cores
+            && !(1..=512).contains(&cores)
+        {
+            return Err("carrier_config.cpu_cores must be between 1 and 512".to_string());
+        }
+        if let Some(mem) = self.memory_mb
+            && !(128..=4_194_304).contains(&mem)
+        {
+            return Err(
+                "carrier_config.memory_mb must be between 128 and 4194304".to_string(),
+            );
+        }
+        if let Some(bw) = self.max_bandwidth_mbps
+            && !(1..=100_000).contains(&bw)
+        {
+            return Err(
+                "carrier_config.max_bandwidth_mbps must be between 1 and 100000".to_string(),
+            );
+        }
+        if let Some(quota) = self.monthly_quota_bytes {
+            if quota == 0 {
+                self.monthly_quota_bytes = None;
+            } else if quota < MIN_VPN_NODE_MONTHLY_QUOTA_BYTES {
+                return Err(format!(
+                    "carrier_config.monthly_quota_bytes must be at least {MIN_VPN_NODE_MONTHLY_QUOTA_BYTES} bytes (1 MiB) or null/0 for unlimited"
+                ));
+            } else if quota > i64::MAX as u64 {
+                return Err(
+                    "carrier_config.monthly_quota_bytes exceeds maximum supported value"
+                        .to_string(),
+                );
+            }
+        }
+        if !(1..=28).contains(&self.quota_reset_day) {
+            return Err("carrier_config.quota_reset_day must be between 1 and 28".to_string());
+        }
+        if !(1..=99).contains(&self.soft_limit_pct) {
+            return Err("carrier_config.soft_limit_pct must be between 1 and 99".to_string());
+        }
+        if self.hard_limit_pct <= self.soft_limit_pct || self.hard_limit_pct > 100 {
+            return Err(
+                "carrier_config.hard_limit_pct must satisfy soft_limit_pct < hard_limit_pct <= 100"
+                    .to_string(),
+            );
+        }
+        Ok(self)
+    }
+
+    /// Exact integer `(soft_limit_bytes, hard_limit_bytes)` thresholds when a monthly
+    /// quota is configured, or `None` when unlimited.
+    pub fn quota_threshold_bytes(&self) -> Option<(u64, u64)> {
+        let quota = self.monthly_quota_bytes.filter(|&q| q > 0)?;
+        let soft_pct = self.soft_limit_pct.clamp(1, 99);
+        let hard_pct = self.hard_limit_pct.clamp(soft_pct.saturating_add(1), 100);
+        let soft = ((u128::from(quota) * u128::from(soft_pct)) / 100) as u64;
+        let hard = ((u128::from(quota) * u128::from(hard_pct)) / 100) as u64;
+        Some((soft, hard))
+    }
+}
+
+/// Quantized smart-scheduling capacity, utilization, and quota hint attached to each
+/// [`VpnTopologyNode`] so clients steer away from soft-throttled/exhausted/congested VPS nodes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct VpnNodeScheduleHint {
+    pub priority: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bandwidth_mbps: Option<u32>,
+    pub traffic_policy: TrafficPolicy,
+    /// `0..=100`, quantized to 5% buckets.
+    pub bw_util_pct: u8,
+    /// `0..=100`, quantized to 5% buckets.
+    pub cpu_util_pct: u8,
+    /// `0..=100`, quantized to 5% buckets.
+    pub mem_util_pct: u8,
+    /// `0..=100`, quantized to 5% buckets (`None` when unlimited).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_used_pct: Option<u8>,
+    /// `0..=100`, quantized to 5% buckets for burn-rate pacing `t`.
+    pub quota_elapsed_pct: u8,
+    pub soft_limit_pct: u8,
+    pub hard_limit_pct: u8,
+    pub soft_throttled: bool,
+    pub hard_exhausted: bool,
+}
+
+impl Default for VpnNodeScheduleHint {
+    fn default() -> Self {
+        Self {
+            priority: DEFAULT_VPN_NODE_PRIORITY,
+            cpu_cores: None,
+            memory_mb: None,
+            max_bandwidth_mbps: None,
+            traffic_policy: TrafficPolicy::All,
+            bw_util_pct: 0,
+            cpu_util_pct: 0,
+            mem_util_pct: 0,
+            quota_used_pct: None,
+            quota_elapsed_pct: 0,
+            soft_limit_pct: DEFAULT_VPN_NODE_SOFT_LIMIT_PCT,
+            hard_limit_pct: DEFAULT_VPN_NODE_HARD_LIMIT_PCT,
+            soft_throttled: false,
+            hard_exhausted: false,
+        }
+    }
+}
+
+/// Admin-facing carrier traffic usage summary for one Entry/Exit VPS node.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct VpnCarrierUsageSummary {
+    pub period_start_ms: i64,
+    pub used_tx_bytes: u64,
+    pub used_rx_bytes: u64,
+    pub used_bytes_billed: u64,
+    pub calibrated_offset_bytes: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_quota_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_pct: Option<f64>,
+    pub soft_throttled: bool,
+    pub hard_exhausted: bool,
+    pub days_remaining: u8,
+}
+
+/// Per-node carrier byte delta and live host telemetry reported by Entry/Exit/Both nodes
+/// inside `ClientMsg::VpnUsageReport`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct VpnNodeCarrierDelta {
+    /// Client -> upstream (`U`) bytes forwarded by this node since last report.
+    pub uplink_bytes: u64,
+    /// Upstream -> client (`D`) bytes forwarded by this node since last report.
+    pub downlink_bytes: u64,
+    /// Live TX throughput in bytes/sec for server utilization EMA.
+    pub live_tx_bps: u64,
+    /// Live RX throughput in bytes/sec for server utilization EMA.
+    pub live_rx_bps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_cpu_cores: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_memory_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_cpu_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_mem_pct: Option<u8>,
+}
+
 /// Node-private ingress secrets stored ONLY on `OverlayNode::vpn_node_secret_config`
 /// and delivered solely to the owning Entry/Exit node inside `VpnNodeAuthTable`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -7534,6 +7809,9 @@ pub struct VpnNodeSecretConfig {
     pub hysteria2_obfs_password: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_protocols: Vec<String>,
+    /// Per-node carrier traffic quota, capacity, and smart-scheduling policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_config: Option<VpnNodeCapacity>,
 }
 
 /// Admin transit routing policy mode.
@@ -7613,6 +7891,9 @@ pub struct VpnTopologyNode {
     /// Traffic billing multiplier for this node (e.g. `3.0` for IPLC, `1.0` standard, `0.5` budget).
     #[serde(default = "default_vpn_traffic_multiplier")]
     pub traffic_multiplier: f64,
+    /// Quantized capacity, utilization, and carrier-quota hint for smart client scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_hint: Option<VpnNodeScheduleHint>,
 }
 
 /// Region aggregation bucket inside [`VpnTopologyPayload`].
@@ -7786,7 +8067,7 @@ pub struct VpnTemplateGroupDefWire {
 
 /// Downloadable compiled JSON representation of a server-hosted VPN routing template
 /// (`GET /api/tenant/{tid}/vpn/templates/{id}` / `GET /api/agent/self/vpn/templates/{id}`).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct VpnTemplatePayloadWire {
     pub id: String,
     pub name: String,
@@ -7799,6 +8080,10 @@ pub struct VpnTemplatePayloadWire {
     pub groups: Vec<VpnTemplateGroupDefWire>,
     #[serde(default)]
     pub rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_providers: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fallback: Option<serde_json::Value>,
 }
 
 /// Strictly RBAC-filtered Smart Mesh VPN topology pushed via `rc:vpn.topology`
@@ -7990,6 +8275,49 @@ pub struct VpnNodeAuthTablePayload {
     /// Server-compiled multi-hop transit routes authorized for this node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transit_routes: Vec<VpnCompiledTransitRoute>,
+    /// Carrier billing mode configured on this Entry/Exit VPS node.
+    #[serde(default)]
+    pub carrier_billing_mode: CarrierBillingMode,
+    /// Remaining carrier billed bytes before this node's `hard_limit_pct` circuit
+    /// breaker trips (`None` when unlimited), enabling real-time local enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_hard_remaining_bytes: Option<u64>,
+    /// Server-authoritative carrier hard-limit circuit breaker flag.
+    #[serde(default)]
+    pub carrier_hard_exhausted: bool,
+    /// Cumulative physical uplink bytes already recorded in the active billing period
+    /// (for accurate local billing-mode enforcement such as `max_direction`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub carrier_period_uplink_bytes: u64,
+    /// Cumulative physical downlink bytes already recorded in the active billing period
+    /// (for accurate local billing-mode enforcement such as `max_direction`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub carrier_period_downlink_bytes: u64,
+}
+
+/// Live per-Entry multi-entry load-balancer summary reported by gateways/clients.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryLoadSummaryWire {
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub entry_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub active_interactive: u32,
+    #[serde(default)]
+    pub active_bulk: u32,
+    #[serde(default)]
+    pub active_udp: u32,
+    #[serde(default)]
+    pub total_flows: u64,
+    #[serde(default)]
+    pub healthy: bool,
 }
 
 /// Active data-plane path status reported by a gateway/client agent.
@@ -8011,6 +8339,12 @@ pub struct VpnActivePathInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u32>,
     pub healthy: bool,
+    /// Dominant traffic class currently served by the selected path (`"interactive"` | `"bulk"` | `"realtime_udp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_class: Option<String>,
+    /// Concurrent active flows currently served by the selected path's entry.
+    #[serde(default)]
+    pub active_flows: u32,
 }
 
 /// Declarative desired configuration pushed to a remote router gateway (`rc:vpn.gateway_config`).
@@ -12474,5 +12808,231 @@ mod fr130_session_ended_tests {
         }
         assert_eq!(ExecPolicy::default_shell_for(OsKind::Android), "bash");
         assert_eq!(ExecPolicy::default_shell_for(OsKind::Ios), "bash");
+    }
+
+    #[test]
+    fn vpn_carrier_billing_modes_math_and_calibration_offset() {
+        let u = 1_000_000u64; // uplink client -> upstream
+        let d = 3_000_000u64; // downlink upstream -> client
+
+        // All 6 billing modes without offset
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::Bidirectional2x, u, d, 0),
+            8_000_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::EgressOnly, u, d, 0),
+            4_000_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::IngressOnly, u, d, 0),
+            4_000_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::MaxDirection, u, d, 0),
+            3_000_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::MaxDirection, 5_000_000, d, 0),
+            5_000_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::SingleLegEgress, u, d, 0),
+            3_000_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::SingleLegBidirectional, u, d, 0),
+            4_000_000
+        );
+
+        // Positive and negative signed calibration offsets (clamped at 0, no underflow)
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::Bidirectional2x, u, d, 500_000),
+            8_500_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::Bidirectional2x, u, d, -2_000_000),
+            6_000_000
+        );
+        assert_eq!(
+            compute_carrier_billed_bytes(CarrierBillingMode::SingleLegEgress, u, d, -10_000_000),
+            0
+        );
+
+        // Wire serde spellings for all 6 CarrierBillingMode and 3 TrafficPolicy variants
+        for (mode, wire) in [
+            (CarrierBillingMode::Bidirectional2x, r#""bidirectional_2x""#),
+            (CarrierBillingMode::EgressOnly, r#""egress_only""#),
+            (CarrierBillingMode::IngressOnly, r#""ingress_only""#),
+            (CarrierBillingMode::MaxDirection, r#""max_direction""#),
+            (CarrierBillingMode::SingleLegEgress, r#""single_leg_egress""#),
+            (
+                CarrierBillingMode::SingleLegBidirectional,
+                r#""single_leg_bidirectional""#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<CarrierBillingMode>(wire).unwrap(),
+                mode
+            );
+        }
+        for (pol, wire) in [
+            (TrafficPolicy::All, r#""all""#),
+            (TrafficPolicy::InteractiveOnly, r#""interactive_only""#),
+            (TrafficPolicy::BulkPreferred, r#""bulk_preferred""#),
+        ] {
+            assert_eq!(serde_json::to_string(&pol).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<TrafficPolicy>(wire).unwrap(), pol);
+        }
+    }
+
+    #[test]
+    fn vpn_node_capacity_serde_defaults_and_validation() {
+        let empty: VpnNodeCapacity = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.priority, 50);
+        assert_eq!(empty.billing_mode, CarrierBillingMode::Bidirectional2x);
+        assert_eq!(empty.monthly_quota_bytes, None);
+        assert_eq!(empty.quota_reset_day, 1);
+        assert_eq!(empty.soft_limit_pct, 80);
+        assert_eq!(empty.hard_limit_pct, 95);
+        assert_eq!(empty.traffic_policy, TrafficPolicy::All);
+        assert!(empty.clone().normalize_and_validate().is_ok());
+
+        // Some(0) monthly_quota_bytes normalizes to None (unlimited)
+        let zero_q = VpnNodeCapacity {
+            monthly_quota_bytes: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            zero_q.normalize_and_validate().unwrap().monthly_quota_bytes,
+            None
+        );
+
+        // Reject invalid bounds
+        assert!(
+            VpnNodeCapacity {
+                priority: -1,
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                priority: 101,
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                cpu_cores: Some(0),
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                cpu_cores: Some(513),
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                memory_mb: Some(64),
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                max_bandwidth_mbps: Some(0),
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                monthly_quota_bytes: Some(1024),
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                quota_reset_day: 0,
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                quota_reset_day: 29,
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                soft_limit_pct: 90,
+                hard_limit_pct: 90,
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                soft_limit_pct: 0,
+                hard_limit_pct: 95,
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            VpnNodeCapacity {
+                soft_limit_pct: 80,
+                hard_limit_pct: 101,
+                ..Default::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+
+        // ScheduleHint defaults
+        let hint: VpnNodeScheduleHint = serde_json::from_str("{}").unwrap();
+        assert_eq!(hint.priority, 50);
+        assert_eq!(hint.soft_limit_pct, 80);
+        assert_eq!(hint.hard_limit_pct, 95);
+        assert_eq!(hint.traffic_policy, TrafficPolicy::All);
+        assert!(!hint.soft_throttled);
+        assert!(!hint.hard_exhausted);
+
+        // Legacy VpnNodeSecretConfig without carrier_config deserializes cleanly
+        let legacy_secret: VpnNodeSecretConfig =
+            serde_json::from_str(r#"{"enabled_protocols":["vless_reality"]}"#).unwrap();
+        assert_eq!(legacy_secret.carrier_config, None);
+
+        // VpnNodeAuthTablePayload omits zero carrier_period_*_bytes and defaults them on legacy JSON
+        let legacy_auth: VpnNodeAuthTablePayload = serde_json::from_str(
+            r#"{"tenant_id":"t","node_id":"n","role":"exit","revision":1,"generated_at_ms":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_auth.carrier_period_uplink_bytes, 0);
+        assert_eq!(legacy_auth.carrier_period_downlink_bytes, 0);
+        let zero_json = serde_json::to_string(&legacy_auth).unwrap();
+        assert!(!zero_json.contains("carrier_period_uplink_bytes"));
+        assert!(!zero_json.contains("carrier_period_downlink_bytes"));
     }
 }

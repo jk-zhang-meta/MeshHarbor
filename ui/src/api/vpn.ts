@@ -87,6 +87,69 @@ export interface VpnCaps {
   chain_mhvf?: boolean
 }
 
+export type CarrierBillingMode =
+  | 'bidirectional_2x'
+  | 'egress_only'
+  | 'ingress_only'
+  | 'max_direction'
+  | 'single_leg_egress'
+  | 'single_leg_bidirectional'
+
+export type VpnTrafficPolicy = 'all' | 'interactive_only' | 'bulk_preferred'
+
+export const DEFAULT_VPN_NODE_PRIORITY = 50
+export const DEFAULT_VPN_NODE_SOFT_LIMIT_PCT = 80
+export const DEFAULT_VPN_NODE_HARD_LIMIT_PCT = 95
+export const MIN_VPN_NODE_MONTHLY_QUOTA_BYTES = 1_048_576
+
+export interface VpnNodeCapacity {
+  priority: number
+  cpu_cores: number | null
+  memory_mb: number | null
+  max_bandwidth_mbps: number | null
+  billing_mode: CarrierBillingMode
+  monthly_quota_bytes: number | null
+  quota_reset_day: number
+  soft_limit_pct: number
+  hard_limit_pct: number
+  traffic_policy: VpnTrafficPolicy
+}
+
+export interface VpnCarrierUsageSummary {
+  period_start_ms: number
+  used_tx_bytes: number
+  used_rx_bytes: number
+  used_bytes_billed: number
+  calibrated_offset_bytes: number
+  monthly_quota_bytes: number | null
+  used_pct: number | null
+  soft_throttled: boolean
+  hard_exhausted: boolean
+  days_remaining?: number
+}
+
+export interface VpnNodeScheduleHint {
+  priority?: number
+  cpu_cores?: number | null
+  memory_mb?: number | null
+  max_bandwidth_mbps?: number | null
+  traffic_policy?: VpnTrafficPolicy
+  bw_util_pct?: number
+  cpu_util_pct?: number
+  mem_util_pct?: number
+  quota_used_pct?: number | null
+  quota_elapsed_pct?: number
+  soft_limit_pct?: number
+  hard_limit_pct?: number
+  soft_throttled?: boolean
+  hard_exhausted?: boolean
+}
+
+export interface CalibrateVpnNodeQuotaRequest {
+  used_bytes_billed?: number
+  reset?: boolean
+}
+
 export interface VpnTopologyNode {
   node_id: string
   agent_id?: string | null
@@ -102,6 +165,7 @@ export interface VpnTopologyNode {
   supports_udp?: boolean
   supports_ipv6?: boolean
   traffic_multiplier?: number
+  schedule_hint?: VpnNodeScheduleHint | null
 }
 
 export interface VpnAccountUsageSummary {
@@ -245,11 +309,24 @@ export interface VpnTopologyPayload {
   manageable_gateways: VpnManageableGatewaySummary[]
   usage?: VpnAccountUsageSummary | null
   client_region_code?: string | null
+  client_region?: string | null
   active_path?: SelectedPathSummary | null
   active_paths?: VpnActivePathInfo[]
+  entry_loads?: VpnEntryLoadInfo[]
+  tx_bps?: number | null
+  rx_bps?: number | null
+  tx_bytes?: number | null
+  rx_bytes?: number | null
+  bytes_tx?: number | null
+  bytes_rx?: number | null
   template_id?: string | null
   template_sha256?: string | null
   available_templates?: VpnTemplateSummary[]
+  core_engine?: string | null
+  core_version?: string | null
+  core_installed?: boolean | null
+  tls_fallback_enabled?: boolean | null
+  live_connections?: VpnLiveConnection[]
 }
 
 export interface PutVpnProfileRequest {
@@ -282,6 +359,8 @@ export interface VpnAdminNodeView {
   has_hysteria2_obfs: boolean
   vpn_traffic_multiplier?: number
   vpn_caps?: VpnCaps | null
+  carrier_config?: VpnNodeCapacity | null
+  carrier_usage?: VpnCarrierUsageSummary | null
 }
 
 export interface VpnAdminNodeListResponse {
@@ -300,7 +379,10 @@ export interface UpdateAdminVpnNodeRequest {
   ss2022_server_psk?: string | null
   hysteria2_obfs_password?: string | null
   vpn_traffic_multiplier?: number | null
+  carrier_config?: VpnNodeCapacity
 }
+
+export type UpdateVpnNodePayload = UpdateAdminVpnNodeRequest
 
 export interface VpnAdminMemberGrantView {
   user_id: string
@@ -375,6 +457,81 @@ export interface UpsertTransitPolicyRequest {
   delete?: boolean
 }
 
+export type VpnTrafficClass = 'interactive' | 'bulk' | 'realtime_udp' | 'udp' | string
+
+export interface VpnEntryLoadInfo {
+  // Canonical Rust `LocalVpnEntryLoad` / `EntryLoadSummary` fields
+  entry_id?: string | null
+  entry_name?: string | null
+  zone?: string | null
+  protocol?: string | null
+  active_interactive?: number | null
+  active_bulk?: number | null
+  active_udp?: number | null
+  total_flows?: number | null
+  rtt_ms?: number | null
+  healthy?: boolean
+  bytes_tx?: number | null
+  bytes_rx?: number | null
+  // Legacy / server-augmented aliases
+  entry_node_id?: string | null
+  node_id?: string | null
+  name?: string | null
+  region?: string | null
+  online?: boolean
+  active_flows?: number | null
+  interactive_flows?: number | null
+  bulk_flows?: number | null
+  udp_flows?: number | null
+  load_ratio?: number | null
+  tx_bps?: number | null
+  rx_bps?: number | null
+  tx_bytes?: number | null
+  rx_bytes?: number | null
+}
+
+export interface VpnLiveConnectionMetadata {
+  host?: string | null
+  destinationIP?: string | null
+  destinationPort?: string | number | null
+  sourceIP?: string | null
+  sourcePort?: string | number | null
+  network?: string | null
+  type?: string | null
+  process?: string | null
+  processPath?: string | null
+}
+
+export interface VpnLiveConnection {
+  id?: string | null
+  host?: string | null
+  dst_ip?: string | null
+  dst_port?: string | number | null
+  destination_ip?: string | null
+  destination_port?: string | number | null
+  port?: string | number | null
+  source_ip?: string | null
+  source_port?: string | number | null
+  network?: string | null
+  type?: string | null
+  rule?: string | null
+  rule_payload?: string | null
+  rulePayload?: string | null
+  chains?: string[] | null
+  chain?: string | null
+  process?: string | null
+  process_path?: string | null
+  upload?: number | null
+  download?: number | null
+  bytes_tx?: number | null
+  bytes_rx?: number | null
+  tx_bytes?: number | null
+  rx_bytes?: number | null
+  start?: string | null
+  started_at?: string | null
+  metadata?: VpnLiveConnectionMetadata | null
+}
+
 export interface SelectedPathSummary {
   exit_id: string
   entry_id?: string | null
@@ -384,6 +541,7 @@ export interface SelectedPathSummary {
   protocol: string
   rtt_ms?: number | null
   mode?: string
+  traffic_class?: VpnTrafficClass | null
 }
 
 export interface VpnActivePathInfo {
@@ -397,6 +555,14 @@ export interface VpnActivePathInfo {
   transport: string
   rtt_ms?: number | null
   healthy: boolean
+  traffic_class?: VpnTrafficClass | null
+  tx_bps?: number | null
+  rx_bps?: number | null
+  tx_bytes?: number | null
+  rx_bytes?: number | null
+  bytes_tx?: number | null
+  bytes_rx?: number | null
+  active_flows?: number | null
 }
 
 export interface VpnGatewayStatusResponse {
@@ -423,7 +589,17 @@ export interface VpnGatewayStatusResponse {
   apply_error?: string | null
   applied_at?: string | null
   active_paths: VpnActivePathInfo[]
+  entry_loads?: VpnEntryLoadInfo[]
+  tx_bps?: number | null
+  rx_bps?: number | null
+  bytes_tx?: number | null
+  bytes_rx?: number | null
   live_caps?: VpnCaps | null
+  core_engine?: string | null
+  core_version?: string | null
+  core_installed?: boolean | null
+  tls_fallback_enabled?: boolean | null
+  live_connections?: VpnLiveConnection[]
 }
 
 export interface PutVpnGatewayConfigRequest {
@@ -485,7 +661,7 @@ export type TemplateCategory =
 
 export const BUILTIN_NONE_TEMPLATE: VpnTemplatePayload = {
   id: NONE_TEMPLATE_PRESET,
-  name: '无分组模板',
+  name: '极简模式',
   description: '零服务分组：仅保留核心选择、动态地区、国内优先与漏网之鱼。',
   sha256: 'builtin-none',
   updated_at: null,
@@ -1574,6 +1750,12 @@ export function formatTrafficBytes(bytes: number | null | undefined): string {
   return `${idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`
 }
 
+export function formatThroughputBps(bps: number | null | undefined): string {
+  const v = Number(bps ?? 0)
+  if (!Number.isFinite(v) || v <= 0) return '0 B/s'
+  return `${formatTrafficBytes(v)}/s`
+}
+
 export function formatMultiplierBadge(multiplier: number | null | undefined): string | null {
   if (multiplier == null || !Number.isFinite(multiplier)) return null
   if (Math.abs(multiplier - 1.0) < 0.005) return null
@@ -1736,6 +1918,17 @@ export const vpnApi = {
     )
   },
 
+  calibrateNodeQuota(
+    tenantId: string,
+    nodeId: string,
+    body: CalibrateVpnNodeQuotaRequest,
+  ): Promise<VpnAdminNodeView> {
+    return api.post<VpnAdminNodeView>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/nodes/${encodeURIComponent(nodeId)}/calibrate-quota`,
+      body,
+    )
+  },
+
   listAdminGrants(tenantId: string): Promise<VpnAdminGrantListResponse> {
     return api.get<VpnAdminGrantListResponse>(`/tenant/${encodeURIComponent(tenantId)}/vpn/admin/grants`)
   },
@@ -1804,4 +1997,12 @@ export const vpnApi = {
       body,
     )
   },
+}
+
+export function calibrateVpnNodeQuota(
+  tenantId: string,
+  nodeId: string,
+  payload: CalibrateVpnNodeQuotaRequest,
+): Promise<VpnAdminNodeView> {
+  return vpnApi.calibrateNodeQuota(tenantId, nodeId, payload)
 }

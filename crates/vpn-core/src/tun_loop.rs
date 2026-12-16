@@ -87,6 +87,10 @@ pub struct TunStats {
     /// aborted sockets awaiting RST flush/reap) so memory reclamation is directly observable.
     pub active_tcp_sockets: AtomicUsize,
     pub active_udp_flows: AtomicUsize,
+    /// Active TCP/UDP relay flows served by `local_proxy` (`MixedProxyServer` / `REDIRECT` / `TPROXY`),
+    /// tracked separately so `tun_loop` `.store(...)` never clobbers proxy flow counts in Mix mode.
+    pub proxy_tcp_flows: AtomicUsize,
+    pub proxy_udp_flows: AtomicUsize,
     pub phase: RwLock<String>,
     pub last_error: RwLock<Option<String>>,
 }
@@ -1398,7 +1402,9 @@ fn dispatch_inbound_packet(
                 dst_port,
             };
 
-            // Native L3 fast-path for non-Fake-IP TCP when MeshExit does not prefer MHVF1 flow mode (P0-7 O(1))
+            // Native L3 fast-path for non-Fake-IP TCP when MeshExit does not prefer MHVF1 flow mode (P0-7 O(1)).
+            // Uses non-mutating `peek_for_transport` so flow-mode connections through a LoadBalance
+            // group advance the round-robin cursor ONLY ONCE on actual dispatch inside `handle_tcp_flow`!
             let is_fake = matches!(hdr.dst_ip, IpAddr::V4(v4) if is_fake_ip_v4(v4));
             if !is_fake && !tcp_tuples.contains_key(&tuple) {
                 if let RuleActionRef::Target(target_name) =
@@ -1407,7 +1413,7 @@ fn dispatch_inbound_packet(
                     if let Ok(ResolvedRoute::MeshExit {
                         outbound,
                         candidate,
-                    }) = deps.policy_groups.resolve_for_transport(
+                    }) = deps.policy_groups.peek_for_transport(
                         target_name,
                         false,
                         hdr.dst_ip.is_ipv6(),
@@ -1566,7 +1572,6 @@ fn dispatch_inbound_packet(
             }
             let src_port = u16::from_be_bytes([pkt[hdr.l4_offset], pkt[hdr.l4_offset + 1]]);
             let dst_port = u16::from_be_bytes([pkt[hdr.l4_offset + 2], pkt[hdr.l4_offset + 3]]);
-            let payload = pkt[hdr.l4_offset + 8..].to_vec();
 
             let tuple = FlowTuple {
                 src_ip: hdr.src_ip,
@@ -1583,6 +1588,7 @@ fn dispatch_inbound_packet(
             if let Some(existing) = udp_flows.get(&tuple) {
                 let gen_ok = !existing.is_proxy_bound || existing.route_gen == cur_route_gen;
                 if gen_ok && !existing.tx.is_closed() {
+                    let payload = pkt[hdr.l4_offset + 8..].to_vec();
                     let target = existing.target.clone();
                     let _ = existing.tx.try_send((payload, target));
                     buf_pool.release(pkt);
@@ -1592,23 +1598,29 @@ fn dispatch_inbound_packet(
                 }
             }
 
-            // Acquire bounded UDP flow permit BEFORE pinning Fake-IP or spawning a worker!
-            let Ok(udp_permit) = Arc::clone(udp_sem).try_acquire_owned() else {
-                tracing::debug!(max_udp, "dropping UDP flow: at MemoryProfile cap");
-                buf_pool.release(pkt);
-                return;
-            };
-
-            let (domain_opt, pin_guard) = match hdr.dst_ip {
-                IpAddr::V4(v4) if is_fake_ip_v4(v4) => match deps.fake_ip.pin_guard(v4) {
-                    Some((d, g)) => (Some(d), Some(g)),
-                    None => {
-                        drop(udp_permit);
-                        buf_pool.release(pkt);
-                        return;
-                    }
-                },
-                _ => (None, None),
+            let is_fake = matches!(hdr.dst_ip, IpAddr::V4(v4) if is_fake_ip_v4(v4));
+            let mut udp_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+            let (domain_opt, pin_guard) = if is_fake {
+                // Acquire bounded UDP flow permit BEFORE pinning Fake-IP!
+                let Ok(permit) = Arc::clone(udp_sem).try_acquire_owned() else {
+                    tracing::debug!(max_udp, "dropping UDP flow: at MemoryProfile cap");
+                    buf_pool.release(pkt);
+                    return;
+                };
+                udp_permit = Some(permit);
+                match hdr.dst_ip {
+                    IpAddr::V4(v4) => match deps.fake_ip.pin_guard(v4) {
+                        Some((d, g)) => (Some(d), Some(g)),
+                        None => {
+                            drop(udp_permit);
+                            buf_pool.release(pkt);
+                            return;
+                        }
+                    },
+                    _ => unreachable!(),
+                }
+            } else {
+                (None, None)
             };
 
             let target = match domain_opt {
@@ -1621,8 +1633,12 @@ fn dispatch_inbound_packet(
             } else {
                 Some(hdr.dst_ip)
             };
-            // P1-18: Acquire a consistent `(route_gen, rules, plan)` snapshot for new UDP
-            // flows so a concurrent group switch cannot stamp generation B onto group A's rule decision.
+            // P1-18 + P2-1 + P2-2: Resolve the route ONCE inside a Dekker-fenced loop
+            // WITHOUT acquiring a `FlowLoadLease` yet, so:
+            // - LoadBalance round-robin cursors advance EXACTLY ONCE (never double-advanced!),
+            // - Raw numeric-IP native L3 UDP fast-path forwards without acquiring/dropping
+            //   a `FlowLoadLease` or inflating `total_flows`, and
+            // - Flow-mode forwarding commits the `FlowLoadLease` only after confirmation!
             let (udp_route_gen, plan) = loop {
                 let gen_before = deps.route_generation.load(Ordering::SeqCst);
                 let udp_snap = Arc::clone(&*deps.runtime_cfg.read());
@@ -1636,10 +1652,15 @@ fn dispatch_inbound_packet(
                     RuleActionRef::Direct => {
                         Ok(ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()))
                     }
-                    RuleActionRef::Target(t) => {
-                        deps.policy_groups
-                            .resolve_dial_plan(t, true, hdr.dst_ip.is_ipv6())
-                    }
+                    RuleActionRef::Target(t) => deps
+                        .policy_groups
+                        .resolve_dial_plan_for_target_unleased(
+                            t,
+                            domain_opt.as_deref(),
+                            dst_port,
+                            true,
+                            hdr.dst_ip.is_ipv6(),
+                        ),
                 };
                 if deps.route_generation.load(Ordering::SeqCst) != gen_before {
                     continue;
@@ -1664,7 +1685,6 @@ fn dispatch_inbound_packet(
                         return;
                     }
                     Ok(p) => {
-                        buf_pool.release(pkt);
                         break (gen_before, p);
                     }
                     Err(e) => {
@@ -1675,6 +1695,23 @@ fn dispatch_inbound_packet(
                     }
                 }
             };
+
+            // Flow-mode forwarding confirmed: acquire UDP flow permit (for numeric IP flows)
+            // and commit the deferred `FlowLoadLease` (P2-2)!
+            let udp_permit = match udp_permit {
+                Some(p) => p,
+                None => match Arc::clone(udp_sem).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        tracing::debug!(max_udp, "dropping UDP flow: at MemoryProfile cap");
+                        buf_pool.release(pkt);
+                        return;
+                    }
+                },
+            };
+            deps.policy_groups.acquire_plan_load_lease(&plan);
+            let payload = pkt[hdr.l4_offset + 8..].to_vec();
+            buf_pool.release(pkt);
 
             let is_proxy_bound = !matches!(plan, ResolvedDialPlan::Direct(_));
             *next_udp_gen = next_udp_gen.wrapping_add(1).max(1);
@@ -1704,9 +1741,14 @@ fn dispatch_inbound_packet(
                     biased;
                     _ = cancel_task.cancelled() => {}
                     _ = async {
+                        let dial_deadline = Instant::now() + UDP_DIAL_TIMEOUT;
                         let sock: Box<dyn OutboundUdpSocket> = match tokio::time::timeout(
                             UDP_DIAL_TIMEOUT,
-                            policy_groups.dial_udp_plan(&plan, &initial_target),
+                            policy_groups.dial_udp_plan_with_deadline(
+                                &plan,
+                                &initial_target,
+                                dial_deadline,
+                            ),
                         )
                         .await
                         {
@@ -2185,7 +2227,13 @@ async fn handle_tcp_flow(
                 ResolvedDialPlan::Direct(policy_groups.direct_outbound()),
             ),
             RuleActionRef::Target(group_or_ob) => {
-                match policy_groups.resolve_dial_plan(group_or_ob, false, dst_ip.is_ipv6()) {
+                match policy_groups.resolve_dial_plan_for_target(
+                    group_or_ob,
+                    sniffed_domain.as_deref(),
+                    dst_port,
+                    false,
+                    dst_ip.is_ipv6(),
+                ) {
                     Ok(ResolvedDialPlan::Reject) => {
                         abort_on_close.store(true, Ordering::Release);
                         wake.notify_one();
@@ -2255,7 +2303,13 @@ async fn handle_tcp_flow(
         }
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut remote).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(
+        &mut local_stream,
+        &mut remote,
+        64 * 1024,
+        64 * 1024,
+    )
+    .await;
     // Normal EOF: leave `abort_on_close == false` so smoltcp sends graceful FIN!
     wake.notify_one();
 }
@@ -3564,5 +3618,790 @@ mod tests {
             "pump_tcp_flows must abort flow immediately on abort_on_close even before channel Disconnected"
         );
         assert_eq!(reaping.len(), 1);
+    }
+
+    #[cfg(feature = "smart-route")]
+    #[tokio::test]
+    async fn native_l3_udp_fast_path_does_not_inflate_smart_route_total_flows_p1_5() {
+        use crate::smart_route::{AdminTransitPolicy, VpnExitNodeInfo, VpnTopologySnapshot};
+        use crate::subscription::MESHHARBOR_EXIT_GROUP;
+        use crate::types::{ExitNodeCandidate, NoopSocketBinder, OverlayBridge, RouteMode};
+        use std::sync::atomic::AtomicUsize;
+
+        struct L3CountOverlay {
+            l3_packets: AtomicUsize,
+        }
+        impl OverlayBridge for L3CountOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                self.l3_packets.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, _ip: IpAddr) -> bool {
+                false
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![ExitNodeCandidate {
+                    node_id: "exit-l3".into(),
+                    name: "L3 Exit".into(),
+                    overlay_ip: "100.64.0.99".into(),
+                    online: true,
+                    rtt_ms: Some(12),
+                }]
+            }
+        }
+
+        let overlay = Arc::new(L3CountOverlay {
+            l3_packets: AtomicUsize::new(0),
+        });
+        let policy_groups = PolicyGroupManager::new(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        policy_groups.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-l3".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-l3".into(),
+                name: "L3 Exit".into(),
+                overlay_ip: "100.64.0.99".into(),
+                flow_port: 18443,
+                region_code: "HK".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: Some(12),
+                supports_ipv6: false,
+                direct_endpoints: vec![],
+                schedule_hint: Default::default(),
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x11u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        });
+
+        let fake_ip = FakeIpPool::new(64);
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Global,
+            MESHHARBOR_EXIT_GROUP.into(),
+            false,
+            &[],
+            &[],
+        ));
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            MESHHARBOR_EXIT_GROUP,
+            None,
+            rules,
+            false,
+        ))));
+        let dns = SplitDnsEngine::new_with_snapshot(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            Arc::clone(&fake_ip),
+            Arc::clone(&runtime_cfg),
+            32,
+        );
+        let stats = Arc::new(TunStats::default());
+        let deps = TunLoopDeps {
+            memory_profile: MemoryProfile::Desktop,
+            overlay: overlay.clone(),
+            fake_ip,
+            dns,
+            policy_groups: Arc::clone(&policy_groups),
+            runtime_cfg,
+            route_generation: Arc::new(AtomicU64::new(1)),
+            stats,
+        };
+        let handle = start_packet_bridge_loop(1400, Arc::new(|_, _| {}), deps).unwrap();
+
+        // Send 10 raw numeric-IP UDP datagrams (not Fake-IP, !prefers_flow_mode()).
+        for i in 0u16..10 {
+            let pkt = build_udp_ip_packet(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                40000 + i,
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                443,
+                b"raw-l3-udp",
+            )
+            .unwrap();
+            assert!(handle.push_packet(&pkt));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while overlay.l3_packets.load(Ordering::Relaxed) < 10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all 10 raw L3 UDP packets must forward via native L3 path");
+
+        let counts = policy_groups
+            .smart_route()
+            .load_counts_for_path("direct:exit-l3:mhvf1");
+        assert_eq!(
+            counts.3, 0,
+            "native L3 UDP packets must NOT acquire/drop FlowLoadLease or inflate total_flows"
+        );
+        handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn numeric_udp_load_balance_advances_cursor_once_and_defers_lease_p2_1_p2_2() {
+        use anyhow::anyhow;
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant, now_unix_ms};
+        use crate::ingress::flow_server::serve_mhvf_stream;
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+        use crate::policy_group::{PolicyGroupManager, ResolvedDialPlan};
+        use crate::rules::RuleEngine;
+        use crate::subscription::{
+            COMPILED_PROFILE_VERSION, CompiledProfile, OutboundConfig, PolicyGroupConfig,
+            PolicyGroupKind,
+        };
+        use crate::topology::{
+            AdminTransitPolicy, VpnEntryNodeInfo, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+        use crate::types::{
+            ExitNodeCandidate, NoopSocketBinder, OutboundStream, OverlayBridge, OverlayTcpDialer,
+            SharedOverlayBridge,
+        };
+        use std::collections::{HashMap, HashSet};
+        use tokio::net::UdpSocket;
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let token = [0x61u8; 32];
+        let entry_addr: SocketAddr = "100.64.88.10:18443".parse().unwrap();
+        let exit_a_addr: SocketAddr = "100.64.88.1:18443".parse().unwrap();
+        let exit_b_addr: SocketAddr = "100.64.88.2:18443".parse().unwrap();
+
+        let grant = UserVpnGrant {
+            user_id: "u-lb".into(),
+            credential_rev: 1,
+            allowed_exit_ids: HashSet::from(["exit-a".into(), "exit-b".into()]),
+            allow_direct_exit: false,
+            expires_at_ms: now_unix_ms() + 120_000,
+            vless_uuid: None,
+            ss2022_user_psk: None,
+            hy2_auth_token: None,
+        };
+        let make_exit = |id: &str| {
+            let auth = NodeAuthTable::new();
+            auth.upsert_with_raw_token(&token, grant.clone());
+            let router = IngressRouter::with_loopback_egress(
+                IngressNodeRole::Exit { node_id: id.into() },
+                Arc::new(NoopSocketBinder),
+                vec![],
+                true,
+            );
+            (auth, router)
+        };
+        let nodes = Arc::new(RwLock::new(HashMap::from([
+            (exit_a_addr, make_exit("exit-a")),
+            (exit_b_addr, make_exit("exit-b")),
+        ])));
+
+        let dials_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dials_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct LbDialer {
+            src_ip: IpAddr,
+            nodes: Arc<RwLock<HashMap<SocketAddr, (Arc<NodeAuthTable>, Arc<IngressRouter>)>>>,
+            exit_a_addr: SocketAddr,
+            exit_b_addr: SocketAddr,
+            dials_a: Arc<std::sync::atomic::AtomicUsize>,
+            dials_b: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl OverlayTcpDialer for LbDialer {
+            fn handles_addr(&self, addr: SocketAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(addr.ip())
+            }
+            async fn dial_overlay_tcp(
+                &self,
+                addr: SocketAddr,
+                _timeout: Duration,
+            ) -> Result<OutboundStream> {
+                if addr == self.exit_a_addr {
+                    self.dials_a.fetch_add(1, Ordering::SeqCst);
+                } else if addr == self.exit_b_addr {
+                    self.dials_b.fetch_add(1, Ordering::SeqCst);
+                }
+                let (auth, router) = self
+                    .nodes
+                    .read()
+                    .get(&addr)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("unknown node {addr}"))?;
+                let (cli, srv) = tokio::io::duplex(64 * 1024);
+                let src_ip = self.src_ip;
+                tokio::spawn(async move {
+                    let _ = serve_mhvf_stream(srv, src_ip, auth, router).await;
+                });
+                Ok(Box::new(cli))
+            }
+        }
+
+        // Entry node forwarding to Exit A / Exit B so `prefers_flow_mode() == true` for numeric-IP UDP!
+        let entry_auth = NodeAuthTable::new();
+        entry_auth.upsert_with_raw_token(&token, grant);
+        let entry_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "entry-lb".into(),
+                exit_endpoints: Arc::new(RwLock::new(HashMap::from([
+                    ("exit-a".to_string(), exit_a_addr),
+                    ("exit-b".to_string(), exit_b_addr),
+                ]))),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        entry_router.set_overlay_dialer(Some(Arc::new(LbDialer {
+            src_ip: "100.64.88.10".parse().unwrap(),
+            nodes: Arc::clone(&nodes),
+            exit_a_addr,
+            exit_b_addr,
+            dials_a: Arc::clone(&dials_a),
+            dials_b: Arc::clone(&dials_b),
+        })));
+        nodes.write().insert(entry_addr, (entry_auth, entry_router));
+
+        struct LbOverlay {
+            dialer: Arc<dyn OverlayTcpDialer>,
+        }
+        impl OverlayBridge for LbOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![
+                    ExitNodeCandidate {
+                        node_id: "exit-a".into(),
+                        name: "Exit A".into(),
+                        overlay_ip: "100.64.88.1".into(),
+                        online: true,
+                        rtt_ms: Some(10),
+                    },
+                    ExitNodeCandidate {
+                        node_id: "exit-b".into(),
+                        name: "Exit B".into(),
+                        overlay_ip: "100.64.88.2".into(),
+                        online: true,
+                        rtt_ms: Some(10),
+                    },
+                ]
+            }
+            fn overlay_tcp_dialer(&self) -> Option<Arc<dyn OverlayTcpDialer>> {
+                Some(Arc::clone(&self.dialer))
+            }
+        }
+
+        let overlay: SharedOverlayBridge = Arc::new(LbOverlay {
+            dialer: Arc::new(LbDialer {
+                src_ip: "100.64.88.200".parse().unwrap(),
+                nodes,
+                exit_a_addr,
+                exit_b_addr,
+                dials_a: Arc::clone(&dials_a),
+                dials_b: Arc::clone(&dials_b),
+            }),
+        });
+        let policy_groups = PolicyGroupManager::new(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        policy_groups.load_profile(
+            &CompiledProfile {
+                version: COMPILED_PROFILE_VERSION,
+                outbounds: Vec::<OutboundConfig>::new(),
+                groups: vec![PolicyGroupConfig {
+                    name: "LB-EXITS".into(),
+                    kind: PolicyGroupKind::LoadBalance,
+                    proxies: vec!["Exit A".into(), "Exit B".into()],
+                    url: None,
+                    interval_secs: 300,
+                    tolerance_ms: 50,
+                }],
+                rules: vec![],
+            },
+            None,
+            None,
+        );
+        policy_groups.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-lb".into(),
+            visible_exits: vec![
+                VpnExitNodeInfo {
+                    node_id: "exit-a".into(),
+                    name: "Exit A".into(),
+                    overlay_ip: "100.64.88.1".into(),
+                    flow_port: 18443,
+                    region_code: "HK".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(10),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
+                },
+                VpnExitNodeInfo {
+                    node_id: "exit-b".into(),
+                    name: "Exit B".into(),
+                    overlay_ip: "100.64.88.2".into(),
+                    flow_port: 18443,
+                    region_code: "JP".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(10),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
+                },
+            ],
+            granted_entries: vec![VpnEntryNodeInfo {
+                node_id: "entry-lb".into(),
+                name: "Entry LB".into(),
+                overlay_ip: "100.64.88.10".into(),
+                flow_port: 18443,
+                region_code: "CN".into(),
+                online: true,
+                rtt_ms: Some(5),
+                endpoints: vec![VpnProtocolEndpoint {
+                    protocol: "mhvf1".into(),
+                    host: "100.64.88.10".into(),
+                    port: 18443,
+                    sni: None,
+                    public_key: None,
+                    short_id: None,
+                    server_ipsk_b64: None,
+                    obfs: None,
+                    obfs_password: None,
+                    alpn: vec![],
+                    skip_cert_verify: false,
+                    supports_ipv6: false,
+                    supports_udp: true,
+                }],
+                schedule_hint: Default::default(),
+            }],
+            allow_direct_exit: false,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: Default::default(),
+            user_vpn_token: token,
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        });
+
+        let p_a = "relay:exit-a:entry-lb:mhvf1:18443";
+        let p_b = "relay:exit-b:entry-lb:mhvf1:18443";
+
+        // 1. Direct verification of deferred lease + single-resolution LB alternation
+        let p1 = policy_groups
+            .resolve_dial_plan_for_target_unleased("LB-EXITS", None, echo_port, true, false)
+            .unwrap();
+        assert_eq!(
+            policy_groups.smart_route().load_counts_for_path(p_a).3,
+            0,
+            "unleased resolution must NOT inflate total_flows before flow-mode confirmation (P2-2)"
+        );
+        let p2 = policy_groups
+            .resolve_dial_plan_for_target_unleased("LB-EXITS", None, echo_port, true, false)
+            .unwrap();
+        let id1 = match &p1 {
+            ResolvedDialPlan::SmartExit { exit_id, .. } => exit_id.clone(),
+            _ => panic!("expected SmartExit for p1"),
+        };
+        let id2 = match &p2 {
+            ResolvedDialPlan::SmartExit { exit_id, .. } => exit_id.clone(),
+            _ => panic!("expected SmartExit for p2"),
+        };
+        assert_ne!(id1, id2, "LoadBalance must alternate Exit A -> Exit B");
+
+        // 2. End-to-end TUN numeric-IP UDP loop: 2 distinct numeric UDP flows MUST hit Exit A once and Exit B once!
+        let (eg_tx, eg_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let fake_ip = FakeIpPool::new(64);
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Global,
+            "LB-EXITS".into(),
+            false,
+            &[],
+            &[],
+        ));
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            "LB-EXITS",
+            None,
+            rules,
+            false,
+        ))));
+        let dns = SplitDnsEngine::new_with_snapshot(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            Arc::clone(&fake_ip),
+            Arc::clone(&runtime_cfg),
+            32,
+        );
+        let deps = TunLoopDeps {
+            memory_profile: MemoryProfile::Desktop,
+            overlay: overlay.clone(),
+            fake_ip,
+            dns,
+            policy_groups: Arc::clone(&policy_groups),
+            runtime_cfg,
+            route_generation: Arc::new(AtomicU64::new(1)),
+            stats: Arc::new(TunStats::default()),
+        };
+        let handle = start_packet_bridge_loop(
+            1400,
+            Arc::new(move |pkt, _| {
+                let _ = eg_tx.send(pkt.to_vec());
+            }),
+            deps,
+        )
+        .unwrap();
+
+        // Send 2 distinct numeric public-IP UDP flows (198.51.100.10 avoids safety loopback bypass!).
+        for (src_port, payload) in [(45001u16, b"flow-1"), (45002u16, b"flow-2")] {
+            let pkt = build_udp_ip_packet(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                src_port,
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                echo_port,
+                payload,
+            )
+            .unwrap();
+            assert!(handle.push_packet(&pkt));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while dials_a.load(Ordering::SeqCst) + dials_b.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both numeric-IP UDP flows must dial through LB-EXITS");
+
+        // Because the LB cursor advances ONCE per flow (not twice!), Flow 1 hits Exit A (total_flows == 1)
+        // and Flow 2 hits Exit B (total_flows == 1) instead of skipping Exit B and hitting Exit A twice!
+        assert_eq!(
+            (dials_a.load(Ordering::SeqCst), dials_b.load(Ordering::SeqCst)),
+            (1, 1),
+            "wire dials through Entry MUST alternate Exit A then Exit B (cursor advanced once per flow)"
+        );
+        let a_total = policy_groups.smart_route().load_counts_for_path(p_a).3;
+        let b_total = policy_groups.smart_route().load_counts_for_path(p_b).3;
+        assert_eq!(
+            (a_total, b_total),
+            (1, 1),
+            "numeric-IP UDP LoadBalance MUST advance cursor ONCE per flow (exit-a=1, exit-b=1), got ({a_total}, {b_total})"
+        );
+
+        let _ = eg_rx;
+        handle.stop().await;
+        echo_task.abort();
+    }
+
+    #[cfg(feature = "smart-route")]
+    #[tokio::test]
+    async fn numeric_ip_tcp_flow_mode_advances_load_balance_cursor_only_once() {
+        use crate::outbounds::OutboundStream;
+        use crate::policy_group::PolicyGroupManager;
+        use crate::rules::RuleEngine;
+        use crate::subscription::{
+            COMPILED_PROFILE_VERSION, CompiledProfile, OutboundConfig, PolicyGroupConfig,
+            PolicyGroupKind,
+        };
+        use crate::topology::{
+            AdminTransitPolicy, VpnEntryNodeInfo, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+        use crate::types::{
+            ExitNodeCandidate, Ipv6Policy, MemoryProfile, NoopSocketBinder, OverlayBridge,
+            OverlayTcpDialer, RouteMode, SharedOverlayBridge,
+        };
+
+        let entry_dials = Arc::new(AtomicUsize::new(0));
+
+        struct CountingTcpDialer {
+            entry_dials: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl OverlayTcpDialer for CountingTcpDialer {
+            fn handles_addr(&self, addr: SocketAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(addr.ip())
+            }
+            async fn dial_overlay_tcp(
+                &self,
+                _addr: SocketAddr,
+                _timeout: Duration,
+            ) -> Result<OutboundStream> {
+                self.entry_dials.fetch_add(1, Ordering::SeqCst);
+                let (cli, _srv) = tokio::io::duplex(4096);
+                Ok(Box::new(cli))
+            }
+        }
+
+        struct TwoExitTcpOverlay {
+            dialer: Arc<dyn OverlayTcpDialer>,
+        }
+        impl OverlayBridge for TwoExitTcpOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![
+                    ExitNodeCandidate {
+                        node_id: "exit-a".into(),
+                        name: "Exit A".into(),
+                        overlay_ip: "100.64.89.1".into(),
+                        online: true,
+                        rtt_ms: Some(10),
+                    },
+                    ExitNodeCandidate {
+                        node_id: "exit-b".into(),
+                        name: "Exit B".into(),
+                        overlay_ip: "100.64.89.2".into(),
+                        online: true,
+                        rtt_ms: Some(10),
+                    },
+                ]
+            }
+            fn overlay_tcp_dialer(&self) -> Option<Arc<dyn OverlayTcpDialer>> {
+                Some(Arc::clone(&self.dialer))
+            }
+        }
+
+        let overlay: SharedOverlayBridge = Arc::new(TwoExitTcpOverlay {
+            dialer: Arc::new(CountingTcpDialer {
+                entry_dials: Arc::clone(&entry_dials),
+            }),
+        });
+        let policy_groups = PolicyGroupManager::new(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        policy_groups.load_profile(
+            &CompiledProfile {
+                version: COMPILED_PROFILE_VERSION,
+                outbounds: Vec::<OutboundConfig>::new(),
+                groups: vec![PolicyGroupConfig {
+                    name: "LB-EXITS".into(),
+                    kind: PolicyGroupKind::LoadBalance,
+                    proxies: vec!["Exit A".into(), "Exit B".into()],
+                    url: None,
+                    interval_secs: 300,
+                    tolerance_ms: 50,
+                }],
+                rules: vec![],
+            },
+            None,
+            None,
+        );
+        // Configure an Entry relay (`allow_direct_exit = false`) so MeshExit `prefers_flow_mode() == true`
+        // for numeric-IP TCP connections, exercising BOTH the native-L3 peek at TUN ingress AND the
+        // actual flow dispatch inside `handle_tcp_flow`!
+        policy_groups.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-lb-tcp".into(),
+            visible_exits: vec![
+                VpnExitNodeInfo {
+                    node_id: "exit-a".into(),
+                    name: "Exit A".into(),
+                    overlay_ip: "100.64.89.1".into(),
+                    flow_port: 18443,
+                    region_code: "HK".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(10),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
+                },
+                VpnExitNodeInfo {
+                    node_id: "exit-b".into(),
+                    name: "Exit B".into(),
+                    overlay_ip: "100.64.89.2".into(),
+                    flow_port: 18443,
+                    region_code: "JP".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: Some(10),
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
+                },
+            ],
+            granted_entries: vec![VpnEntryNodeInfo {
+                node_id: "entry-lb".into(),
+                name: "Entry LB".into(),
+                overlay_ip: "100.64.89.10".into(),
+                flow_port: 18443,
+                region_code: "CN".into(),
+                online: true,
+                rtt_ms: Some(5),
+                endpoints: vec![VpnProtocolEndpoint {
+                    protocol: "mhvf1".into(),
+                    host: "100.64.89.10".into(),
+                    port: 18443,
+                    sni: None,
+                    public_key: None,
+                    short_id: None,
+                    server_ipsk_b64: None,
+                    obfs: None,
+                    obfs_password: None,
+                    alpn: vec![],
+                    skip_cert_verify: false,
+                    supports_ipv6: false,
+                    supports_udp: true,
+                }],
+                schedule_hint: Default::default(),
+            }],
+            allow_direct_exit: false,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x55u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        });
+
+        let p_a = "relay:exit-a:entry-lb:mhvf1:18443";
+        let p_b = "relay:exit-b:entry-lb:mhvf1:18443";
+
+        let (eg_tx, mut eg_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let fake_ip = FakeIpPool::new(64);
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Global,
+            "LB-EXITS".into(),
+            false,
+            &[],
+            &[],
+        ));
+        let runtime_cfg = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::for_tun(
+            Ipv6Policy::BlockOnV4Only,
+            false,
+            "LB-EXITS",
+            None,
+            rules,
+            false,
+        ))));
+        let dns = SplitDnsEngine::new_with_snapshot(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            Arc::clone(&fake_ip),
+            Arc::clone(&runtime_cfg),
+            32,
+        );
+        let deps = TunLoopDeps {
+            memory_profile: MemoryProfile::Desktop,
+            overlay: overlay.clone(),
+            fake_ip,
+            dns,
+            policy_groups: Arc::clone(&policy_groups),
+            runtime_cfg,
+            route_generation: Arc::new(AtomicU64::new(1)),
+            stats: Arc::new(TunStats::default()),
+        };
+        let handle = start_packet_bridge_loop(
+            1400,
+            Arc::new(move |pkt, _| {
+                let _ = eg_tx.send(pkt.to_vec());
+            }),
+            deps,
+        )
+        .unwrap();
+
+        let cli_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let dst_ip = Ipv4Addr::new(198, 51, 100, 20);
+        for cli_port in [46001u16, 46002u16] {
+            let syn = build_tcp_ipv4_packet(cli_ip, cli_port, dst_ip, 8443, 1000, 0, 0x02, &[]);
+            assert!(handle.push_packet(&syn));
+
+            let synack = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let pkt = eg_rx.recv().await.expect("egress channel open");
+                    if pkt.len() >= 40 && pkt[9] == 6 {
+                        let dst_p = u16::from_be_bytes([pkt[22], pkt[23]]);
+                        if dst_p == cli_port && (pkt[33] & 0x12) == 0x12 {
+                            return pkt;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("expected SYN-ACK for numeric-IP TCP connection");
+
+            let srv_seq = u32::from_be_bytes(synack[24..28].try_into().unwrap());
+            let psh = build_tcp_ipv4_packet(
+                cli_ip,
+                cli_port,
+                dst_ip,
+                8443,
+                1001,
+                srv_seq.wrapping_add(1),
+                0x18,
+                b"HELLO",
+            );
+            assert!(handle.push_packet(&psh));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while entry_dials.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both numeric-IP TCP connections must dispatch through LB-EXITS");
+
+        let a_total = policy_groups.smart_route().load_counts_for_path(p_a).3;
+        let b_total = policy_groups.smart_route().load_counts_for_path(p_b).3;
+        assert_eq!(
+            (a_total, b_total),
+            (1, 1),
+            "numeric-IP TCP flow-mode connections MUST advance LB cursor ONCE per connection (exit-a=1, exit-b=1), got ({a_total}, {b_total})"
+        );
+
+        handle.stop().await;
     }
 }

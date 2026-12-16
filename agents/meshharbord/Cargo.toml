@@ -850,6 +850,7 @@ ssh-server = ["dep:russh", "dep:russh-sftp", "dep:flate2", "dep:zeroize", "overl
 # Unified Smart Mesh VPN client / local proxy / router gateway (lean: ZERO serde_yaml, ZERO webrtc).
 vpn-client = [
     "dep:meshharbor-vpn-core",
+    "dep:flate2",
     "meshharbor-vpn-core/client-outbounds",
     "meshharbor-vpn-core/templates",
     "meshharbor-vpn-core/smart-route",

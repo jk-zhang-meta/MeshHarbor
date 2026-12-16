@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::flow_proto::{MhvfStatus, now_unix_ms};
+use crate::topology::CarrierBillingMode;
 
 /// Default sliding window for tracking distinct active client IPs per account (120 s).
 pub const DEFAULT_DEVICE_WINDOW: Duration = Duration::from_secs(120);
@@ -297,6 +298,7 @@ struct UserQuotaState {
     bucket: AtomicTokenBucket,
     has_quota_limit: AtomicBool,
     remaining_quota_bytes: AtomicU64,
+    quota_gen: AtomicU64,
     quota_exceeded: AtomicBool,
     suspended: AtomicBool,
     /// `0` = permanent (no expiry).
@@ -319,6 +321,7 @@ impl UserQuotaState {
             bucket: AtomicTokenBucket::unlimited(),
             has_quota_limit: AtomicBool::new(false),
             remaining_quota_bytes: AtomicU64::new(0),
+            quota_gen: AtomicU64::new(0),
             quota_exceeded: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             account_expires_at_ms: AtomicI64::new(0),
@@ -346,6 +349,7 @@ impl UserQuotaState {
         self.max_concurrent_flows
             .store(limits.max_concurrent_flows.unwrap_or(0), Ordering::Release);
 
+        self.quota_gen.fetch_add(1, Ordering::AcqRel);
         match limits.remaining_quota_bytes {
             Some(rem) => {
                 self.remaining_quota_bytes.store(rem, Ordering::Release);
@@ -360,6 +364,7 @@ impl UserQuotaState {
                     .store(limits.quota_exceeded, Ordering::Release);
             }
         }
+        self.quota_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     #[inline]
@@ -382,30 +387,30 @@ impl UserQuotaState {
         Ok(())
     }
 
-    /// Atomically reserve up to `requested` bytes from local remaining quota, billing
-    /// ONLY the permitted bytes (never charging discarded traffic!).
+    /// Atomically reserve up to `requested` bytes from local remaining quota WITHOUT
+    /// incrementing `tx_delta_bytes`/`rx_delta_bytes` yet. Callers commit actually-written
+    /// bytes via [`QuotaReservationGuard::commit`] and any uncommitted tail is refunded on
+    /// `Drop` (cancellation-safe across token-bucket pacing and async socket writes!).
     ///
-    /// Returns `(permitted_bytes, exhausted_after)`:
-    /// - When `allow_partial == true` (TCP streams): returns `min(remaining, requested)` so
-    ///   the caller forwards the exact permitted prefix and then calls `notify_quota_exhausted()`
-    ///   if `exhausted_after == true`.
-    /// - When `allow_partial == false` (UDP datagrams): returns `(requested, remaining == requested)`
-    ///   if `remaining >= requested`, or `(0, true)` without charging if `remaining < requested`.
+    /// Returns `(permitted_bytes, exhausted_after, quota_debited, quota_gen)`:
+    /// - When `allow_partial == true` (TCP streams): returns `min(remaining, requested)`.
+    /// - When `allow_partial == false` (UDP datagrams): returns `requested` if `remaining >= requested`,
+    ///   else `(0, true, 0, gen)` without debiting quota.
     #[inline]
-    fn reserve_bytes(&self, counter: &AtomicU64, requested: u64, allow_partial: bool) -> (u64, bool) {
+    fn reserve_quota_only(&self, requested: u64, allow_partial: bool) -> (u64, bool, u64, u64) {
         if self.suspended.load(Ordering::Acquire) || self.quota_exceeded.load(Ordering::Acquire) {
-            return (0, true);
+            return (0, true, 0, 0);
         }
         let exp = self.account_expires_at_ms.load(Ordering::Acquire);
         if exp > 0 && now_unix_ms() >= exp {
-            return (0, true);
+            return (0, true, 0, 0);
         }
         if requested == 0 {
-            return (0, false);
+            return (0, false, 0, 0);
         }
+        let quota_gen = self.quota_gen.load(Ordering::Acquire);
         if !self.has_quota_limit.load(Ordering::Acquire) {
-            counter.fetch_add(requested, Ordering::Relaxed);
-            return (requested, false);
+            return (requested, false, 0, quota_gen);
         }
 
         let mut permitted = 0u64;
@@ -431,24 +436,7 @@ impl UserQuotaState {
                 Some(next)
             },
         );
-        if permitted > 0 {
-            counter.fetch_add(permitted, Ordering::Relaxed);
-        }
-        (permitted, exhausted_after)
-    }
-
-    #[inline]
-    fn refund_bytes(&self, counter: &AtomicU64, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(bytes))
-        });
-        if self.has_quota_limit.load(Ordering::Acquire) {
-            self.remaining_quota_bytes
-                .fetch_add(bytes, Ordering::AcqRel);
-        }
+        (permitted, exhausted_after, permitted, quota_gen)
     }
 
     #[inline]
@@ -461,7 +449,10 @@ impl UserQuotaState {
 
     #[inline]
     fn record_bytes(&self, counter: &AtomicU64, bytes: u64) -> bool {
-        let (permitted, exhausted) = self.reserve_bytes(counter, bytes, false);
+        let (permitted, exhausted, _, _) = self.reserve_quota_only(bytes, false);
+        if permitted > 0 {
+            counter.fetch_add(permitted, Ordering::Relaxed);
+        }
         if exhausted {
             self.notify_quota_exhausted();
         }
@@ -533,6 +524,130 @@ impl UserQuotaState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotaDirection {
+    Tx,
+    Rx,
+}
+
+/// Cancellation-safe RAII reservation of per-account quota bytes.
+///
+/// Pre-reserves `permitted` bytes from `remaining_quota_bytes` WITHOUT billing
+/// `tx_delta_bytes`/`rx_delta_bytes` yet. As each write (or partial write) succeeds, the
+/// caller invokes [`Self::commit`] to bill only the bytes actually forwarded. Any
+/// uncommitted remainder is automatically refunded to `remaining_quota_bytes` on [`Drop`]
+/// — including when a future is cancelled while awaiting token-bucket pacing, when a
+/// concurrent direction terminates `tokio::try_join!`, or when a socket write fails.
+pub struct QuotaReservationGuard {
+    state: Arc<UserQuotaState>,
+    direction: QuotaDirection,
+    permitted: usize,
+    uncommitted: u64,
+    quota_debited: u64,
+    quota_gen: u64,
+    exhausted: bool,
+    billable: bool,
+}
+
+impl QuotaReservationGuard {
+    #[inline]
+    fn empty(state: Arc<UserQuotaState>, direction: QuotaDirection, exhausted: bool, billable: bool) -> Self {
+        Self {
+            state,
+            direction,
+            permitted: 0,
+            uncommitted: 0,
+            quota_debited: 0,
+            quota_gen: 0,
+            exhausted,
+            billable,
+        }
+    }
+
+    /// Total bytes permitted for this chunk.
+    #[inline]
+    pub fn permitted(&self) -> usize {
+        self.permitted
+    }
+
+    /// Whether this reservation reached the user's quota ceiling (or account became ineligible).
+    #[inline]
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// Reserved bytes not yet committed via [`Self::commit`].
+    #[inline]
+    pub fn uncommitted(&self) -> usize {
+        self.uncommitted as usize
+    }
+
+    /// Commit `bytes` that have been successfully forwarded to the peer socket, billing them
+    /// into the user's TX/RX delta counter and removing them from the drop-refund remainder.
+    #[inline]
+    pub fn commit(&mut self, bytes: usize) {
+        let c = (bytes as u64).min(self.uncommitted);
+        if c == 0 {
+            return;
+        }
+        self.uncommitted -= c;
+        self.quota_debited = self.quota_debited.saturating_sub(c);
+        if self.billable {
+            let counter = match self.direction {
+                QuotaDirection::Tx => &self.state.tx_delta_bytes,
+                QuotaDirection::Rx => &self.state.rx_delta_bytes,
+            };
+            counter.fetch_add(c, Ordering::Relaxed);
+        }
+    }
+
+    /// Commit all remaining reserved bytes.
+    #[inline]
+    pub fn commit_all(&mut self) {
+        let rem = self.uncommitted as usize;
+        self.commit(rem);
+    }
+
+    /// Explicitly refund any uncommitted bytes back to `remaining_quota_bytes` immediately.
+    #[inline]
+    pub fn refund_remaining(&mut self) {
+        if self.billable && self.quota_debited > 0 {
+            let refund = std::mem::take(&mut self.quota_debited);
+            self.uncommitted = 0;
+            if self.state.has_quota_limit.load(Ordering::Acquire)
+                && self.state.quota_gen.load(Ordering::Acquire) == self.quota_gen
+            {
+                self.state
+                    .remaining_quota_bytes
+                    .fetch_add(refund, Ordering::AcqRel);
+            }
+        } else {
+            self.uncommitted = 0;
+            self.quota_debited = 0;
+        }
+    }
+}
+
+impl Drop for QuotaReservationGuard {
+    fn drop(&mut self) {
+        self.refund_remaining();
+    }
+}
+
+impl fmt::Debug for QuotaReservationGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuotaReservationGuard")
+            .field("user_id", &self.state.user_id)
+            .field("direction", &self.direction)
+            .field("permitted", &self.permitted)
+            .field("uncommitted", &self.uncommitted)
+            .field("quota_debited", &self.quota_debited)
+            .field("exhausted", &self.exhausted)
+            .field("billable", &self.billable)
+            .finish()
+    }
+}
+
 /// RAII flow permit returned by [`AccountQuotaEnforcer::check_and_acquire_flow`].
 ///
 /// Automatically decrements `active_flows` and updates the client device IP refcount
@@ -573,71 +688,113 @@ impl ActiveFlowPermit {
         self.state.check_account_status(now_unix_ms()).is_ok()
     }
 
-    /// Reserve up to `requested` TX bytes (for TCP streams), apply token-bucket pacing
-    /// ONLY for the permitted prefix, and return `(permitted_bytes, exhausted_after)`.
-    /// Call [`Self::notify_quota_exhausted`] after forwarding `&buf[..permitted_bytes]`
-    /// whenever `exhausted_after == true`.
     #[inline]
-    pub async fn reserve_tx(&self, requested: usize) -> (usize, bool) {
+    async fn reserve_guard_inner(
+        &self,
+        direction: QuotaDirection,
+        requested: usize,
+        allow_partial: bool,
+    ) -> QuotaReservationGuard {
         if !self.billable {
             if self.state.check_account_status(now_unix_ms()).is_err() {
-                return (0, true);
+                return QuotaReservationGuard::empty(Arc::clone(&self.state), direction, true, false);
             }
             if requested > 0 {
                 self.state.bucket.consume_or_wait(requested).await;
                 if self.state.suspended.load(Ordering::Acquire)
                     || self.state.quota_exceeded.load(Ordering::Acquire)
                 {
-                    return (0, true);
+                    return QuotaReservationGuard::empty(
+                        Arc::clone(&self.state),
+                        direction,
+                        true,
+                        false,
+                    );
                 }
             }
-            return (requested, false);
+            return QuotaReservationGuard {
+                state: Arc::clone(&self.state),
+                direction,
+                permitted: requested,
+                uncommitted: 0,
+                quota_debited: 0,
+                quota_gen: 0,
+                exhausted: false,
+                billable: false,
+            };
         }
-        let (permitted, exhausted) =
-            self.state
-                .reserve_bytes(&self.state.tx_delta_bytes, requested as u64, true);
-        let permitted = permitted as usize;
+
+        let (permitted_u64, exhausted, quota_debited, quota_gen) =
+            self.state.reserve_quota_only(requested as u64, allow_partial);
+        let permitted = permitted_u64 as usize;
+        // Construct the RAII guard BEFORE awaiting token-bucket pacing so dropping this
+        // future mid-pacing (e.g. concurrent `try_join!` termination or revocation)
+        // automatically refunds the reserved bytes back to `remaining_quota_bytes`!
+        let guard = QuotaReservationGuard {
+            state: Arc::clone(&self.state),
+            direction,
+            permitted,
+            uncommitted: permitted_u64,
+            quota_debited,
+            quota_gen,
+            exhausted,
+            billable: true,
+        };
         if permitted > 0 {
             self.state.bucket.consume_or_wait(permitted).await;
             if self.state.suspended.load(Ordering::Acquire) {
-                self.state
-                    .refund_bytes(&self.state.tx_delta_bytes, permitted as u64);
-                return (0, true);
+                drop(guard);
+                return QuotaReservationGuard::empty(Arc::clone(&self.state), direction, true, true);
             }
         }
+        guard
+    }
+
+    /// Reserve up to `requested` TX bytes (for TCP streams) inside a cancellation-safe
+    /// [`QuotaReservationGuard`], applying token-bucket pacing ONLY for the permitted prefix.
+    /// Call [`QuotaReservationGuard::commit`] as bytes are actually written; any uncommitted
+    /// tail is automatically refunded on `Drop`.
+    #[inline]
+    pub async fn reserve_tx_guard(&self, requested: usize) -> QuotaReservationGuard {
+        self.reserve_guard_inner(QuotaDirection::Tx, requested, true).await
+    }
+
+    /// Reserve up to `requested` RX bytes (for TCP streams) inside a cancellation-safe
+    /// [`QuotaReservationGuard`], applying token-bucket pacing ONLY for the permitted prefix.
+    /// Call [`QuotaReservationGuard::commit`] as bytes are actually written; any uncommitted
+    /// tail is automatically refunded on `Drop`.
+    #[inline]
+    pub async fn reserve_rx_guard(&self, requested: usize) -> QuotaReservationGuard {
+        self.reserve_guard_inner(QuotaDirection::Rx, requested, true).await
+    }
+
+    /// Reserve up to `requested` TX bytes (for TCP streams), apply token-bucket pacing
+    /// ONLY for the permitted prefix, and return `(permitted_bytes, exhausted_after)`.
+    /// Call [`Self::notify_quota_exhausted`] after forwarding `&buf[..permitted_bytes]`
+    /// whenever `exhausted_after == true`.
+    ///
+    /// Prefer [`Self::reserve_tx_guard`] in async relay loops so partial writes and
+    /// post-reservation write cancellations refund unwritten bytes automatically.
+    #[inline]
+    pub async fn reserve_tx(&self, requested: usize) -> (usize, bool) {
+        let mut guard = self.reserve_tx_guard(requested).await;
+        let permitted = guard.permitted();
+        let exhausted = guard.exhausted();
+        guard.commit_all();
         (permitted, exhausted)
     }
 
     /// Reserve up to `requested` RX bytes (for TCP streams), apply token-bucket pacing
     /// ONLY for the permitted prefix, and return `(permitted_bytes, exhausted_after)`.
+    ///
+    /// Prefer [`Self::reserve_rx_guard`] in async relay loops so partial writes and
+    /// post-reservation write cancellations refund unwritten bytes automatically.
     #[inline]
     pub async fn reserve_rx(&self, requested: usize) -> (usize, bool) {
-        if !self.billable {
-            if self.state.check_account_status(now_unix_ms()).is_err() {
-                return (0, true);
-            }
-            if requested > 0 {
-                self.state.bucket.consume_or_wait(requested).await;
-                if self.state.suspended.load(Ordering::Acquire)
-                    || self.state.quota_exceeded.load(Ordering::Acquire)
-                {
-                    return (0, true);
-                }
-            }
-            return (requested, false);
-        }
-        let (permitted, exhausted) =
-            self.state
-                .reserve_bytes(&self.state.rx_delta_bytes, requested as u64, true);
-        let permitted = permitted as usize;
-        if permitted > 0 {
-            self.state.bucket.consume_or_wait(permitted).await;
-            if self.state.suspended.load(Ordering::Acquire) {
-                self.state
-                    .refund_bytes(&self.state.rx_delta_bytes, permitted as u64);
-                return (0, true);
-            }
-        }
+        let mut guard = self.reserve_rx_guard(requested).await;
+        let permitted = guard.permitted();
+        let exhausted = guard.exhausted();
+        guard.commit_all();
         (permitted, exhausted)
     }
 
@@ -652,28 +809,20 @@ impl ActiveFlowPermit {
     /// Returns `false` if the datagram must be rejected and the flow terminated.
     #[inline]
     pub async fn consume_tx(&self, bytes: usize) -> bool {
-        if !self.billable {
-            if self.state.check_account_status(now_unix_ms()).is_err() {
-                return false;
-            }
-            self.state.bucket.consume_or_wait(bytes).await;
-            return !self.state.suspended.load(Ordering::Acquire)
-                && !self.state.quota_exceeded.load(Ordering::Acquire);
-        }
-        let (permitted, exhausted) =
-            self.state
-                .reserve_bytes(&self.state.tx_delta_bytes, bytes as u64, false);
-        if permitted < bytes as u64 {
-            if exhausted {
+        let mut guard = self
+            .reserve_guard_inner(QuotaDirection::Tx, bytes, false)
+            .await;
+        if guard.permitted() < bytes {
+            if guard.exhausted() {
                 self.state.notify_quota_exhausted();
             }
             return false;
         }
-        self.state.bucket.consume_or_wait(bytes).await;
-        if exhausted {
+        guard.commit_all();
+        if guard.exhausted() {
             self.state.notify_quota_exhausted();
         }
-        !self.state.suspended.load(Ordering::Acquire)
+        true
     }
 
     /// Record `bytes` of RX (outbound -> client, whole-datagram semantics), enforce local
@@ -681,28 +830,20 @@ impl ActiveFlowPermit {
     /// Returns `false` if the datagram must be rejected and the flow terminated.
     #[inline]
     pub async fn consume_rx(&self, bytes: usize) -> bool {
-        if !self.billable {
-            if self.state.check_account_status(now_unix_ms()).is_err() {
-                return false;
-            }
-            self.state.bucket.consume_or_wait(bytes).await;
-            return !self.state.suspended.load(Ordering::Acquire)
-                && !self.state.quota_exceeded.load(Ordering::Acquire);
-        }
-        let (permitted, exhausted) =
-            self.state
-                .reserve_bytes(&self.state.rx_delta_bytes, bytes as u64, false);
-        if permitted < bytes as u64 {
-            if exhausted {
+        let mut guard = self
+            .reserve_guard_inner(QuotaDirection::Rx, bytes, false)
+            .await;
+        if guard.permitted() < bytes {
+            if guard.exhausted() {
                 self.state.notify_quota_exhausted();
             }
             return false;
         }
-        self.state.bucket.consume_or_wait(bytes).await;
-        if exhausted {
+        guard.commit_all();
+        if guard.exhausted() {
             self.state.notify_quota_exhausted();
         }
-        !self.state.suspended.load(Ordering::Acquire)
+        true
     }
 
     /// Synchronous TX byte accounting + local quota check (no sleep).
@@ -940,6 +1081,376 @@ impl AccountQuotaEnforcer {
     }
 }
 
+/// Node-level physical VPS carrier quota policy pushed from the control plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeCarrierQuotaConfig {
+    pub billing_mode: CarrierBillingMode,
+    /// Remaining billed bytes before the VPS-local hard circuit breaker (e.g. 95%) trips.
+    /// `None` means unlimited physical carrier traffic.
+    pub hard_remaining_bytes: Option<u64>,
+    /// Server-authoritative hard exhaustion latch.
+    pub hard_exhausted: bool,
+}
+
+#[inline]
+fn encode_carrier_billing_mode(mode: CarrierBillingMode) -> u8 {
+    match mode {
+        CarrierBillingMode::Bidirectional2x => 0,
+        CarrierBillingMode::EgressOnly => 1,
+        CarrierBillingMode::IngressOnly => 2,
+        CarrierBillingMode::MaxDirection => 3,
+        CarrierBillingMode::SingleLegEgress => 4,
+        CarrierBillingMode::SingleLegBidirectional => 5,
+    }
+}
+
+#[inline]
+fn decode_carrier_billing_mode(code: u8) -> CarrierBillingMode {
+    match code {
+        1 => CarrierBillingMode::EgressOnly,
+        2 => CarrierBillingMode::IngressOnly,
+        3 => CarrierBillingMode::MaxDirection,
+        4 => CarrierBillingMode::SingleLegEgress,
+        5 => CarrierBillingMode::SingleLegBidirectional,
+        _ => CarrierBillingMode::Bidirectional2x,
+    }
+}
+
+#[inline]
+fn carrier_billed_delta_on_base(
+    billing_mode: CarrierBillingMode,
+    base_up: u64,
+    base_down: u64,
+    delta_up: u64,
+    delta_down: u64,
+) -> u64 {
+    match billing_mode {
+        CarrierBillingMode::Bidirectional2x => {
+            delta_up.saturating_add(delta_down).saturating_mul(2)
+        }
+        CarrierBillingMode::EgressOnly
+        | CarrierBillingMode::IngressOnly
+        | CarrierBillingMode::SingleLegBidirectional => delta_up.saturating_add(delta_down),
+        CarrierBillingMode::SingleLegEgress => delta_down,
+        CarrierBillingMode::MaxDirection => {
+            let next_up = base_up.saturating_add(delta_up);
+            let next_down = base_down.saturating_add(delta_down);
+            next_up.max(next_down).saturating_sub(base_up.max(base_down))
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CarrierReconcileState {
+    /// Cumulative `(uplink, downlink)` baseline tracked for `MaxDirection` billing.
+    max_dir_window: (u64, u64),
+    /// Bytes drained by `drain_carrier_delta()` that have not yet been reflected in the
+    /// server's `server_period_(uplink, downlink)_bytes`.
+    unacked_reported: (u64, u64),
+    /// Last server-acknowledged cumulative period totals from `update_carrier_quota_snapshot`.
+    last_server_period: (u64, u64),
+}
+
+type CarrierHardExhaustedHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Independent Entry + Exit physical VPS carrier traffic meter & local 95% hard circuit breaker.
+///
+/// Accounts ALL bytes forwarded through BOTH Entry relay flows (`TransitTcp`/`TransitUdp`,
+/// `ChainTcp`/`ChainUdp`, public Entry transit) AND Exit egress flows (`Tcp`/`Udp`) — completely
+/// independent of single-boundary user billing (`permit.is_billable()`)!
+pub struct NodeCarrierMeter {
+    billing_mode: AtomicU8,
+    has_hard_limit: AtomicBool,
+    hard_remaining_bytes: AtomicU64,
+    hard_exhausted: AtomicBool,
+    uplink_delta_bytes: AtomicU64,
+    downlink_delta_bytes: AtomicU64,
+    reconcile_state: Mutex<CarrierReconcileState>,
+    on_hard_exhausted: CarrierHardExhaustedHook,
+}
+
+impl Default for NodeCarrierMeter {
+    fn default() -> Self {
+        Self {
+            billing_mode: AtomicU8::new(encode_carrier_billing_mode(
+                CarrierBillingMode::Bidirectional2x,
+            )),
+            has_hard_limit: AtomicBool::new(false),
+            hard_remaining_bytes: AtomicU64::new(0),
+            hard_exhausted: AtomicBool::new(false),
+            uplink_delta_bytes: AtomicU64::new(0),
+            downlink_delta_bytes: AtomicU64::new(0),
+            reconcile_state: Mutex::new(CarrierReconcileState::default()),
+            on_hard_exhausted: Arc::new(|| {}),
+        }
+    }
+}
+
+impl NodeCarrierMeter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn with_hard_exhausted_hook(on_hard_exhausted: CarrierHardExhaustedHook) -> Arc<Self> {
+        Arc::new(Self {
+            on_hard_exhausted,
+            ..Self::default()
+        })
+    }
+
+    /// Update carrier billing mode, hard remaining-byte ceiling, and server-side cumulative
+    /// period totals from control-plane sync.
+    ///
+    /// Reconciles both undrained local deltas and in-flight drained deltas (`unacked_reported`)
+    /// that the server has not yet reflected so:
+    /// - `MaxDirection` preserves cumulative directional imbalance across auth refreshes;
+    /// - auth refreshes arriving before a 30s usage report NEVER restore locally debited quota;
+    /// - monthly rollovers (where server totals drop below previous totals) cleanly reset
+    ///   `unacked_reported` and unblock the local breaker.
+    pub fn update_carrier_quota_snapshot(
+        &self,
+        billing_mode: CarrierBillingMode,
+        hard_remaining_bytes: Option<u64>,
+        hard_exhausted: bool,
+        server_period_uplink_bytes: u64,
+        server_period_downlink_bytes: u64,
+    ) {
+        let mut st = self.reconcile_state.lock();
+        self.billing_mode
+            .store(encode_carrier_billing_mode(billing_mode), Ordering::Release);
+
+        // Monthly rollover / quota period reset: server period totals moved backwards.
+        if server_period_uplink_bytes < st.last_server_period.0
+            || server_period_downlink_bytes < st.last_server_period.1
+        {
+            st.unacked_reported = (0, 0);
+        } else {
+            let acked_up = server_period_uplink_bytes.saturating_sub(st.last_server_period.0);
+            let acked_down = server_period_downlink_bytes.saturating_sub(st.last_server_period.1);
+            st.unacked_reported.0 = st.unacked_reported.0.saturating_sub(acked_up);
+            st.unacked_reported.1 = st.unacked_reported.1.saturating_sub(acked_down);
+        }
+        st.last_server_period = (server_period_uplink_bytes, server_period_downlink_bytes);
+
+        let undrained_up = self.uplink_delta_bytes.load(Ordering::Acquire);
+        let undrained_down = self.downlink_delta_bytes.load(Ordering::Acquire);
+        let pending_up = undrained_up.saturating_add(st.unacked_reported.0);
+        let pending_down = undrained_down.saturating_add(st.unacked_reported.1);
+
+        // Restore cumulative MaxDirection baseline including un-reflected local traffic.
+        st.max_dir_window = (
+            server_period_uplink_bytes.saturating_add(pending_up),
+            server_period_downlink_bytes.saturating_add(pending_down),
+        );
+
+        let pending_billed = carrier_billed_delta_on_base(
+            billing_mode,
+            server_period_uplink_bytes,
+            server_period_downlink_bytes,
+            pending_up,
+            pending_down,
+        );
+
+        match hard_remaining_bytes {
+            Some(rem) => {
+                let effective_rem = rem.saturating_sub(pending_billed);
+                self.hard_remaining_bytes
+                    .store(effective_rem, Ordering::Release);
+                self.has_hard_limit.store(true, Ordering::Release);
+                let now_exhausted = hard_exhausted || effective_rem == 0;
+                let was_exhausted = self.hard_exhausted.swap(now_exhausted, Ordering::AcqRel);
+                drop(st);
+                if now_exhausted && !was_exhausted {
+                    (self.on_hard_exhausted)();
+                }
+            }
+            None => {
+                self.has_hard_limit.store(false, Ordering::Release);
+                self.hard_remaining_bytes.store(0, Ordering::Release);
+                let was_exhausted = self.hard_exhausted.swap(hard_exhausted, Ordering::AcqRel);
+                drop(st);
+                if hard_exhausted && !was_exhausted {
+                    (self.on_hard_exhausted)();
+                }
+            }
+        }
+    }
+
+    /// Update carrier billing mode and local hard remaining-byte ceiling from control plane sync.
+    /// Preserves any undrained `(uplink_delta_bytes, downlink_delta_bytes)` and existing
+    /// `MaxDirection` directional imbalance without resetting the cumulative window to `(0, 0)`.
+    ///
+    /// Prefer [`Self::update_carrier_quota_snapshot`] when server period totals are available.
+    pub fn update_carrier_quota(
+        &self,
+        billing_mode: CarrierBillingMode,
+        hard_remaining_bytes: Option<u64>,
+        hard_exhausted: bool,
+    ) {
+        let mut st = self.reconcile_state.lock();
+        let prev_mode = decode_carrier_billing_mode(
+            self.billing_mode
+                .swap(encode_carrier_billing_mode(billing_mode), Ordering::AcqRel),
+        );
+        let undrained_up = self.uplink_delta_bytes.load(Ordering::Acquire);
+        let undrained_down = self.downlink_delta_bytes.load(Ordering::Acquire);
+
+        let (base_up, base_down) = if prev_mode != billing_mode {
+            st.unacked_reported = (0, 0);
+            st.last_server_period = (0, 0);
+            st.max_dir_window = (undrained_up, undrained_down);
+            (0, 0)
+        } else {
+            let b_up = st.max_dir_window.0.saturating_sub(undrained_up);
+            let b_down = st.max_dir_window.1.saturating_sub(undrained_down);
+            st.max_dir_window = (
+                b_up.saturating_add(undrained_up),
+                b_down.saturating_add(undrained_down),
+            );
+            (b_up, b_down)
+        };
+
+        let pending_billed = carrier_billed_delta_on_base(
+            billing_mode,
+            base_up,
+            base_down,
+            undrained_up,
+            undrained_down,
+        );
+
+        match hard_remaining_bytes {
+            Some(rem) => {
+                let effective_rem = rem.saturating_sub(pending_billed);
+                self.hard_remaining_bytes
+                    .store(effective_rem, Ordering::Release);
+                self.has_hard_limit.store(true, Ordering::Release);
+                let now_exhausted = hard_exhausted || effective_rem == 0;
+                let was_exhausted = self.hard_exhausted.swap(now_exhausted, Ordering::AcqRel);
+                drop(st);
+                if now_exhausted && !was_exhausted {
+                    (self.on_hard_exhausted)();
+                }
+            }
+            None => {
+                self.has_hard_limit.store(false, Ordering::Release);
+                self.hard_remaining_bytes.store(0, Ordering::Release);
+                let was_exhausted = self.hard_exhausted.swap(hard_exhausted, Ordering::AcqRel);
+                drop(st);
+                if hard_exhausted && !was_exhausted {
+                    (self.on_hard_exhausted)();
+                }
+            }
+        }
+    }
+
+    /// Apply a full [`NodeCarrierQuotaConfig`] snapshot.
+    pub fn apply_config(&self, cfg: NodeCarrierQuotaConfig) {
+        self.update_carrier_quota(cfg.billing_mode, cfg.hard_remaining_bytes, cfg.hard_exhausted);
+    }
+
+    #[inline]
+    pub fn billing_mode(&self) -> CarrierBillingMode {
+        decode_carrier_billing_mode(self.billing_mode.load(Ordering::Acquire))
+    }
+
+    /// Returns `true` immediately once server marks `hard_exhausted` OR local billed usage
+    /// hits `hard_remaining_bytes` on this VPS.
+    #[inline]
+    pub fn is_carrier_hard_exhausted(&self) -> bool {
+        self.hard_exhausted.load(Ordering::Acquire)
+    }
+
+    /// Remaining local billed bytes before the hard breaker trips (`None` if unlimited).
+    #[inline]
+    pub fn hard_remaining_bytes(&self) -> Option<u64> {
+        self.has_hard_limit
+            .load(Ordering::Acquire)
+            .then(|| self.hard_remaining_bytes.load(Ordering::Acquire))
+    }
+
+    /// Record physical `uplink` (client->node->outbound) and `downlink` (outbound->node->client)
+    /// bytes forwarded by this Entry or Exit node.
+    ///
+    /// Computes the real-time billed delta under the active [`CarrierBillingMode`] and
+    /// atomically decrements `hard_remaining_bytes`. Returns `false` if the VPS-local hard
+    /// circuit breaker is tripped (or was already tripped).
+    #[inline]
+    pub fn record_carrier_bytes(&self, uplink: u64, downlink: u64) -> bool {
+        if uplink > 0 {
+            self.uplink_delta_bytes.fetch_add(uplink, Ordering::Relaxed);
+        }
+        if downlink > 0 {
+            self.downlink_delta_bytes
+                .fetch_add(downlink, Ordering::Relaxed);
+        }
+        if self.hard_exhausted.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.has_hard_limit.load(Ordering::Acquire) {
+            return true;
+        }
+        if uplink == 0 && downlink == 0 {
+            return true;
+        }
+        let billed_delta = match decode_carrier_billing_mode(self.billing_mode.load(Ordering::Acquire))
+        {
+            CarrierBillingMode::Bidirectional2x => {
+                uplink.saturating_add(downlink).saturating_mul(2)
+            }
+            CarrierBillingMode::EgressOnly
+            | CarrierBillingMode::IngressOnly
+            | CarrierBillingMode::SingleLegBidirectional => uplink.saturating_add(downlink),
+            CarrierBillingMode::SingleLegEgress => downlink,
+            CarrierBillingMode::MaxDirection => {
+                let mut st = self.reconcile_state.lock();
+                let prev_max = st.max_dir_window.0.max(st.max_dir_window.1);
+                st.max_dir_window.0 = st.max_dir_window.0.saturating_add(uplink);
+                st.max_dir_window.1 = st.max_dir_window.1.saturating_add(downlink);
+                let next_max = st.max_dir_window.0.max(st.max_dir_window.1);
+                next_max.saturating_sub(prev_max)
+            }
+        };
+        if billed_delta == 0 {
+            return !self.hard_exhausted.load(Ordering::Acquire);
+        }
+        let mut tripped = false;
+        let _ = self.hard_remaining_bytes.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+            |cur| {
+                let next = cur.saturating_sub(billed_delta);
+                if next == 0 {
+                    tripped = true;
+                }
+                Some(next)
+            },
+        );
+        if tripped {
+            if !self.hard_exhausted.swap(true, Ordering::AcqRel) {
+                (self.on_hard_exhausted)();
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Atomically drain `(uplink_bytes, downlink_bytes)` forwarded since the last drain and
+    /// record them as in-flight `unacked_reported` until reflected by the next server snapshot.
+    /// Returns `None` iff both counters are zero.
+    pub fn drain_carrier_delta(&self) -> Option<(u64, u64)> {
+        let mut st = self.reconcile_state.lock();
+        let up = self.uplink_delta_bytes.swap(0, Ordering::AcqRel);
+        let down = self.downlink_delta_bytes.swap(0, Ordering::AcqRel);
+        if up == 0 && down == 0 {
+            return None;
+        }
+        st.unacked_reported.0 = st.unacked_reported.0.saturating_add(up);
+        st.unacked_reported.1 = st.unacked_reported.1.saturating_add(down);
+        Some((up, down))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1169,5 +1680,286 @@ mod tests {
             },
         );
         assert!(enforcer.check_and_acquire_flow("erin", None).is_ok());
+    }
+
+    #[test]
+    fn carrier_meter_all_six_billing_modes_local_hard_breaker_and_drain_delta() {
+        use crate::topology::CarrierBillingMode;
+
+        // 1. Bidirectional2x: billed = 2 * (U + D)
+        let m = NodeCarrierMeter::new();
+        m.update_carrier_quota(CarrierBillingMode::Bidirectional2x, Some(1_000), false);
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(m.record_carrier_bytes(200, 200)); // billed 800, rem 200
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(!m.record_carrier_bytes(50, 50)); // billed +200 -> rem 0 -> trips immediately!
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.drain_carrier_delta(), Some((250, 250)));
+        assert_eq!(m.drain_carrier_delta(), None);
+
+        // 2. EgressOnly: billed = U + D
+        m.update_carrier_quota(CarrierBillingMode::EgressOnly, Some(500), false);
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(m.record_carrier_bytes(200, 200)); // billed 400, rem 100
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(!m.record_carrier_bytes(60, 50)); // billed 110 -> trips!
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.drain_carrier_delta(), Some((260, 250)));
+
+        // 3. IngressOnly: billed = U + D
+        m.update_carrier_quota(CarrierBillingMode::IngressOnly, Some(500), false);
+        assert!(m.record_carrier_bytes(300, 100)); // billed 400
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(!m.record_carrier_bytes(0, 100)); // billed 100 -> rem 0
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.drain_carrier_delta(), Some((300, 200)));
+
+        // 4. MaxDirection: tracks cumulative delta(max(cum_U, cum_D))
+        m.update_carrier_quota(CarrierBillingMode::MaxDirection, Some(500), false);
+        assert!(m.record_carrier_bytes(300, 100)); // max=300, delta=300, rem=200
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(m.record_carrier_bytes(0, 200)); // cum=(300,300), max=300, delta=0, rem=200
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(m.record_carrier_bytes(0, 150)); // cum=(300,450), max=450, delta=150, rem=50
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(!m.record_carrier_bytes(200, 0)); // cum=(500,450), max=500, delta=50, rem=0 -> trips!
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.drain_carrier_delta(), Some((500, 450)));
+
+        // 5. SingleLegEgress: billed = D only (uplink ignored for billing, still reported in delta)
+        m.update_carrier_quota(CarrierBillingMode::SingleLegEgress, Some(300), false);
+        assert!(m.record_carrier_bytes(10_000, 200)); // billed 200, rem 100
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(!m.record_carrier_bytes(5_000, 100)); // billed 100 -> rem 0
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.drain_carrier_delta(), Some((15_000, 300)));
+
+        // 6. SingleLegBidirectional: billed = U + D
+        m.update_carrier_quota(CarrierBillingMode::SingleLegBidirectional, Some(400), false);
+        assert!(m.record_carrier_bytes(150, 150)); // billed 300
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(!m.record_carrier_bytes(100, 0)); // billed 100 -> rem 0
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.drain_carrier_delta(), Some((250, 150)));
+
+        // Explicit server hard_exhausted flag overrides even unlimited remaining_bytes
+        m.update_carrier_quota(CarrierBillingMode::Bidirectional2x, None, true);
+        assert!(m.is_carrier_hard_exhausted());
+        assert!(!m.record_carrier_bytes(10, 10));
+        assert_eq!(m.drain_carrier_delta(), Some((10, 10)));
+
+        // Lifting limit to unlimited clears breaker and still tracks raw bytes
+        m.update_carrier_quota(CarrierBillingMode::Bidirectional2x, None, false);
+        assert!(!m.is_carrier_hard_exhausted());
+        assert!(m.record_carrier_bytes(1_000_000, 2_000_000));
+        assert!(!m.is_carrier_hard_exhausted());
+        assert_eq!(m.drain_carrier_delta(), Some((1_000_000, 2_000_000)));
+    }
+
+    #[test]
+    fn carrier_meter_max_direction_preserves_server_imbalance_across_refreshes() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let m = NodeCarrierMeter::new();
+
+        // Server has 90 GiB TX / 0 GiB RX against 95 GiB hard cap -> 5 GiB remaining.
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::MaxDirection,
+            Some(5 * GIB),
+            false,
+            90 * GIB,
+            0,
+        );
+        assert!(!m.is_carrier_hard_exhausted());
+        assert_eq!(m.hard_remaining_bytes(), Some(5 * GIB));
+
+        // Auth refresh arrives (still 90 GiB TX / 0 GiB RX), followed by 5 GiB RX:
+        // because cumulative baseline is (90 GiB, 0), 5 GiB RX stays strictly below 90 GiB
+        // and MUST cost 0 billed bytes (never tripping the breaker!).
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::MaxDirection,
+            Some(5 * GIB),
+            false,
+            90 * GIB,
+            0,
+        );
+        assert!(m.record_carrier_bytes(0, 5 * GIB));
+        assert!(!m.is_carrier_hard_exhausted());
+        assert_eq!(m.hard_remaining_bytes(), Some(5 * GIB));
+
+        // Another auth refresh BEFORE the 30s drain also keeps cumulative baseline (90 GiB, 5 GiB)
+        // and does NOT bill the 5 GiB RX or trip after another 5 GiB RX!
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::MaxDirection,
+            Some(5 * GIB),
+            false,
+            90 * GIB,
+            0,
+        );
+        assert!(m.record_carrier_bytes(0, 5 * GIB));
+        assert!(!m.is_carrier_hard_exhausted());
+        assert_eq!(m.hard_remaining_bytes(), Some(5 * GIB));
+
+        // Only pushing the dominant direction (TX) by 5 GiB reaches 95 GiB and trips the breaker!
+        assert!(!m.record_carrier_bytes(5 * GIB, 0));
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.hard_remaining_bytes(), Some(0));
+    }
+
+    #[test]
+    fn carrier_meter_reconciles_undrained_and_in_flight_deltas_and_unblocks_on_rollover() {
+        let m = NodeCarrierMeter::new();
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::EgressOnly,
+            Some(1_000),
+            false,
+            5_000,
+            2_000,
+        );
+        assert_eq!(m.hard_remaining_bytes(), Some(1_000));
+
+        // Consume 400 bytes locally before the 30s report fires.
+        assert!(m.record_carrier_bytes(250, 150));
+        assert_eq!(m.hard_remaining_bytes(), Some(600));
+
+        // Auth refresh arrives BEFORE the 30s report (server still reports old 1_000 remaining):
+        // MUST NOT restore the locally debited 400 bytes!
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::EgressOnly,
+            Some(1_000),
+            false,
+            5_000,
+            2_000,
+        );
+        assert_eq!(m.hard_remaining_bytes(), Some(600));
+        assert!(!m.is_carrier_hard_exhausted());
+
+        // 30s report drains (250, 150) -> now in-flight (unacked_reported).
+        assert_eq!(m.drain_carrier_delta(), Some((250, 150)));
+        // Auth refresh arrives while report is STILL in flight (server still at 5_000 / 2_000):
+        // MUST STILL subtract the 400 in-flight bytes and NOT restore allowance!
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::EgressOnly,
+            Some(1_000),
+            false,
+            5_000,
+            2_000,
+        );
+        assert_eq!(m.hard_remaining_bytes(), Some(600));
+
+        // Consume remaining 600 bytes locally -> trips local hard breaker!
+        assert!(!m.record_carrier_bytes(600, 0));
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.hard_remaining_bytes(), Some(0));
+
+        // Server acknowledges ONLY the first in-flight (250, 150) report (remaining=600,
+        // srv=(5_250, 2_150), hard_exhausted=false): undrained (600, 0) keeps effective_rem=0
+        // and breaker tripped!
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::EgressOnly,
+            Some(600),
+            false,
+            5_250,
+            2_150,
+        );
+        assert!(m.is_carrier_hard_exhausted());
+        assert_eq!(m.hard_remaining_bytes(), Some(0));
+
+        // Drain the (600, 0) report so it is in-flight when monthly rollover occurs.
+        assert_eq!(m.drain_carrier_delta(), Some((600, 0)));
+
+        // Monthly rollover: server resets period totals back to (0, 0) with fresh 10_000 quota
+        // and hard_exhausted=false -> resets unacked_reported and cleanly unblocks the breaker!
+        m.update_carrier_quota_snapshot(
+            CarrierBillingMode::EgressOnly,
+            Some(10_000),
+            false,
+            0,
+            0,
+        );
+        assert!(!m.is_carrier_hard_exhausted());
+        assert_eq!(m.hard_remaining_bytes(), Some(10_000));
+        assert!(m.record_carrier_bytes(100, 100));
+        assert_eq!(m.hard_remaining_bytes(), Some(9_800));
+    }
+
+    #[tokio::test]
+    async fn quota_reservation_guard_refunds_uncommitted_bytes_on_drop_and_pacing_cancel() {
+        let enforcer = AccountQuotaEnforcer::new();
+        enforcer.set_user_limits(
+            "frank",
+            UserQuotaLimits {
+                remaining_quota_bytes: Some(1_000),
+                ..Default::default()
+            },
+        );
+        let permit = enforcer.check_and_acquire_flow("frank", None).unwrap();
+
+        // 1. Dropping a completely uncommitted guard refunds ALL reserved bytes and bills 0.
+        {
+            let guard = permit.reserve_tx_guard(1_000).await;
+            assert_eq!(guard.permitted(), 1_000);
+            assert!(guard.exhausted());
+            assert_eq!(enforcer.remaining_quota_bytes("frank"), Some(0));
+        }
+        assert_eq!(enforcer.remaining_quota_bytes("frank"), Some(1_000));
+        assert!(enforcer.drain_usage_deltas().is_empty());
+
+        // 2. Partial commit bills ONLY the committed prefix and refunds the uncommitted tail!
+        {
+            let mut guard = permit.reserve_tx_guard(1_000).await;
+            guard.commit(350);
+            assert_eq!(guard.uncommitted(), 650);
+        }
+        assert_eq!(enforcer.remaining_quota_bytes("frank"), Some(650));
+        let deltas = enforcer.drain_usage_deltas();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].tx_bytes, 350);
+        assert_eq!(deltas[0].rx_bytes, 0);
+
+        // 3. Cancellation mid-pacing: upload reserves the last 650 bytes and suspends awaiting
+        //    token-bucket pacing (slow 1 Mbps after draining burst), while concurrent downlink
+        //    sees 0 remaining and terminates `try_join!`, dropping the upload future cleanly!
+        enforcer.set_user_limits(
+            "frank",
+            UserQuotaLimits {
+                speed_limit_mbps: Some(1),
+                remaining_quota_bytes: Some(64 * 1024),
+                ..Default::default()
+            },
+        );
+        let permit_paced = enforcer.check_and_acquire_flow("frank", None).unwrap();
+        // Prime burst consumption so next 48 KiB reservation MUST sleep in `consume_or_wait`.
+        let mut prime = permit_paced.reserve_tx_guard(16 * 1024).await;
+        prime.commit_all();
+        drop(prime);
+        let _ = enforcer.drain_usage_deltas();
+        assert_eq!(enforcer.remaining_quota_bytes("frank"), Some(48 * 1024));
+
+        let up_fut = async {
+            let mut g = permit_paced.reserve_tx_guard(48 * 1024).await;
+            g.commit_all();
+            Ok::<(), ()>(())
+        };
+        let down_fut = async {
+            // Yield so `up_fut` reserves all 48 KiB and enters pacing sleep first.
+            tokio::task::yield_now().await;
+            let g = permit_paced.reserve_rx_guard(1024).await;
+            assert_eq!(g.permitted(), 0);
+            assert!(g.exhausted());
+            Err::<(), ()>(())
+        };
+        let res = tokio::try_join!(up_fut, down_fut);
+        assert!(res.is_err());
+
+        // Upload future was dropped mid-pacing -> all 48 KiB MUST be refunded with 0 billed!
+        assert_eq!(
+            enforcer.remaining_quota_bytes("frank"),
+            Some(48 * 1024),
+            "dropping a pending reservation mid-pacing must refund remaining quota bytes"
+        );
+        assert!(
+            enforcer.drain_usage_deltas().is_empty(),
+            "cancelled mid-pacing reservation must NOT bill uncommitted bytes"
+        );
     }
 }

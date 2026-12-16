@@ -42,13 +42,17 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use policy_group::OutboundLatency;
+pub use quota::{NodeCarrierMeter, NodeCarrierQuotaConfig};
+#[cfg(feature = "smart-route")]
+pub use smart_route::{FlowLoadLease, TrafficClass};
+pub use topology::{CarrierBillingMode, NodeScheduleHint, TrafficPolicy};
 pub use types::{
-    AsyncStream, BufferPool, ConditionalUnixMarkBinder, EngineStatusSnapshot, ExitNodeCandidate,
-    Ipv6Policy, MemoryProfile, MeshFlowClientAuth, NoopProtector, NoopSocketBinder,
-    OutboundStream, OverlayBridge, OverlayTcpDialer, RouteMode, SelectedPathSummary,
-    SharedOverlayBridge, SharedSocketBinder, SharedSocketProtector, SocketBinder, SocketProtector,
-    TargetAddr, TransportCaps, UnixMarkBinder, VpnStartConfig, WindowsInterfaceBinder,
-    binder_from_protector, is_mesh_overlay_ip, probe_so_mark_supported,
+    AsyncStream, BufferPool, ConditionalUnixMarkBinder, EngineStatusSnapshot, EntryLoadSummary,
+    ExitNodeCandidate, Ipv6Policy, MemoryProfile, MeshFlowClientAuth, NoopProtector,
+    NoopSocketBinder, OutboundStream, OverlayBridge, OverlayTcpDialer, RouteMode,
+    SelectedPathSummary, SharedOverlayBridge, SharedSocketBinder, SharedSocketProtector,
+    SocketBinder, SocketProtector, TargetAddr, TransportCaps, UnixMarkBinder, VpnStartConfig,
+    WindowsInterfaceBinder, binder_from_protector, is_mesh_overlay_ip, probe_so_mark_supported,
 };
 
 use crate::dns::{RoutingSnapshot, SplitDnsEngine};
@@ -786,8 +790,16 @@ impl VpnEngine {
             rx_bytes: self.stats.rx_bytes.load(Ordering::Relaxed),
             tx_bps: self.stats.tx_bps.load(Ordering::Relaxed),
             rx_bps: self.stats.rx_bps.load(Ordering::Relaxed),
-            active_tcp_flows: self.stats.active_tcp_flows.load(Ordering::Relaxed),
-            active_udp_flows: self.stats.active_udp_flows.load(Ordering::Relaxed),
+            active_tcp_flows: self
+                .stats
+                .active_tcp_flows
+                .load(Ordering::Relaxed)
+                .saturating_add(self.stats.proxy_tcp_flows.load(Ordering::Relaxed)),
+            active_udp_flows: self
+                .stats
+                .active_udp_flows
+                .load(Ordering::Relaxed)
+                .saturating_add(self.stats.proxy_udp_flows.load(Ordering::Relaxed)),
             mesh_peers_online: online_exits,
             derp_connected: false,
             last_error: self.stats.last_error.read().clone(),
@@ -1182,6 +1194,7 @@ mod tests {
                 rtt_ms: Some(25),
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -1232,6 +1245,7 @@ mod tests {
                     rtt_ms: None,
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 topology::VpnExitNodeInfo {
                     node_id: "exit-jp".into(),
@@ -1244,6 +1258,7 @@ mod tests {
                     rtt_ms: None,
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
             ],
             granted_entries: vec![],
@@ -1342,6 +1357,7 @@ mod tests {
                     rtt_ms: Some(25),
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 topology::VpnExitNodeInfo {
                     node_id: "exit-jp".into(),
@@ -1354,6 +1370,7 @@ mod tests {
                     rtt_ms: Some(45),
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
             ],
             granted_entries: vec![],
@@ -1590,6 +1607,7 @@ mod tests {
                     rtt_ms: Some(15),
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 topology::VpnExitNodeInfo {
                     node_id: "exit-sg".into(),
@@ -1602,6 +1620,7 @@ mod tests {
                     rtt_ms: Some(45),
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
             ],
             granted_entries: vec![],

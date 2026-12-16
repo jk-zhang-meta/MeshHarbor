@@ -9,7 +9,7 @@
 //! - Declarative remote router gateway reconciliation & cross-pod Redis `vpn_sync`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use meshharbor_id::{ObjectId, now_ms_truncated};
@@ -17,28 +17,33 @@ use dashmap::DashMap;
 use meshharbor_core::ApiError;
 use meshharbor_db::models::role::permissions;
 use meshharbor_db::models::tenant::Tenant;
+use meshharbor_db::models::user::{AccountApprovalState, User};
 use meshharbor_db::models::vpn::{
     DEFAULT_TRAFFIC_RESET_DAY, MAX_TRANSIT_CHAIN_HOPS, VpnActivePathRecord, VpnCapsRecord,
-    VpnGatewayApplyStateDb, VpnGatewayConfig, VpnGatewayModeDb, VpnLanFailPolicyDb, VpnRouteModeDb,
-    VpnTransitChainSpecDb, VpnTransitModeDb, VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
+    VpnGatewayApplyStateDb, VpnGatewayConfig, VpnGatewayModeDb, VpnLanFailPolicyDb,
+    VpnNodeCarrierUsageDoc, VpnRouteModeDb, VpnTransitChainSpecDb, VpnTransitModeDb,
+    VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
 };
 use meshharbor_remote_control::models::{
-    Agent, AgentStatus, DeviceZoneResolution, NetworkZone, NodeRef, OverlayNode,
-    VpnAccountUsageSummary, VpnActivePathInfo, VpnCaps, VpnCompiledTransitRoute,
-    VpnGatewayApplyState, VpnGatewayConfigPayload, VpnGatewayMode, VpnIngressEndpointSpec,
-    VpnLanFailPolicy, VpnManageableGatewaySummary, VpnNodeAuthEntry, VpnNodeAuthTablePayload,
-    VpnNodeRole, VpnRegionGroup, VpnRouteMode, VpnTopologyNode, VpnTopologyPayload,
+    Agent, AgentStatus, CarrierBillingMode, DeviceZoneResolution, EntryLoadSummaryWire,
+    NetworkZone, NodeRef, OverlayNode, VpnAccountUsageSummary, VpnActivePathInfo, VpnCaps,
+    VpnCompiledTransitRoute, VpnGatewayApplyState, VpnGatewayConfigPayload, VpnGatewayMode,
+    VpnIngressEndpointSpec, VpnLanFailPolicy, VpnManageableGatewaySummary, VpnNodeAuthEntry,
+    VpnNodeAuthTablePayload, VpnNodeCapacity, VpnNodeCarrierDelta, VpnNodeRole,
+    VpnNodeScheduleHint, VpnRegionGroup, VpnRouteMode, VpnTopologyNode, VpnTopologyPayload,
     VpnTransitChainWire, VpnTransitMode, VpnTransitPolicyWire, VpnUserProfileWire,
     VpnUserUsageDelta, ZoneSource, compute_vpn_transit_route_id, physical_egress_is_fresh,
 };
 use meshharbor_remote_control::signaling::ServerMsg;
 use meshharbor_services::dao::vpn::{
-    VPN_TOKEN_TTL_MS, compute_billed_bytes, derive_hy2_auth_token, derive_vless_uuid_hex,
-    effective_max_concurrent_flows, effective_traffic_used_bytes, epoch_day_from_ms,
-    mint_vpn_token, mint_vpn_token_bytes, next_billing_reset_ms, node_remaining_quota_bytes,
+    EffectiveNodeCarrierUsage, VPN_TOKEN_TTL_MS, billing_period_start_ms,
+    carrier_hard_remaining_and_exhausted, compute_billed_bytes, compute_carrier_billed_bytes,
+    derive_hy2_auth_token, derive_vless_uuid_hex, effective_max_concurrent_flows,
+    effective_node_carrier_usage, effective_traffic_used_bytes, epoch_day_from_ms, mint_vpn_token,
+    mint_vpn_token_bytes, next_billing_reset_ms, node_remaining_quota_bytes,
     vpn_token_bytes_sha256_hex,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::NetworkState;
@@ -197,6 +202,100 @@ pub fn clear_exit_demotion_grace(node_id: ObjectId) {
     EXIT_DEMOTION_GRACE.clear_node(node_id);
 }
 
+/// Grace window (120 s) during which a recently demoted Entry/Exit/Both node can
+/// settle its final buffered carrier byte delta after transitioning to `VpnNodeRole::None`.
+pub const CARRIER_DEMOTION_GRACE_MS: i64 = EXIT_DEMOTION_GRACE_MS;
+
+/// In-memory grace tracker for recently demoted VPN carrier nodes (`node_id -> grace_until_ms`).
+pub struct CarrierDemotionGraceTracker {
+    entries: DashMap<ObjectId, i64>,
+}
+
+impl Default for CarrierDemotionGraceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CarrierDemotionGraceTracker {
+    pub fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+        }
+    }
+
+    pub fn record_demotion(&self, node_id: ObjectId, now_ms: i64) {
+        self.entries.retain(|_, until| *until >= now_ms);
+        self.entries
+            .insert(node_id, now_ms.saturating_add(CARRIER_DEMOTION_GRACE_MS));
+    }
+
+    pub fn clear_node(&self, node_id: ObjectId) {
+        self.entries.remove(&node_id);
+    }
+
+    pub fn is_within_grace(&self, node_id: ObjectId, now_ms: i64) -> bool {
+        let Some(until) = self.entries.get(&node_id).map(|v| *v) else {
+            return false;
+        };
+        if now_ms <= until {
+            true
+        } else {
+            self.entries.remove_if(&node_id, |_, v| now_ms > *v);
+            false
+        }
+    }
+}
+
+static CARRIER_DEMOTION_GRACE: LazyLock<CarrierDemotionGraceTracker> =
+    LazyLock::new(CarrierDemotionGraceTracker::new);
+
+/// Record that `node_id` was demoted from an active VPN role (`Entry`/`Exit`/`Both`) to `None`
+/// so its final buffered carrier usage delta settles cleanly within [`CARRIER_DEMOTION_GRACE_MS`].
+pub fn record_carrier_demotion_grace(node_id: ObjectId, now_ms: i64) {
+    CARRIER_DEMOTION_GRACE.record_demotion(node_id, now_ms);
+}
+
+/// Clear any pending carrier-demotion grace entry when `node_id` is re-activated.
+pub fn clear_carrier_demotion_grace(node_id: ObjectId) {
+    CARRIER_DEMOTION_GRACE.clear_node(node_id);
+}
+
+/// Pure bounded-settlement gate deciding whether a non-active (`VpnNodeRole::None`) node
+/// may settle a final carrier usage delta:
+/// - Rejects zero-byte idle reports.
+/// - Accepts non-zero deltas only within a bounded 120 s window after demotion (via in-memory
+///   carrier/exit demotion grace, recent pod-local active telemetry, or cross-pod/post-restart
+///   `node.updated_at` within 120 s when the node has persisted VPN config/usage history).
+#[allow(clippy::too_many_arguments)]
+pub fn allow_demoted_carrier_settlement(
+    node_id: ObjectId,
+    node_updated_at_ms: i64,
+    has_persisted_usage_or_secret: bool,
+    delta: &VpnNodeCarrierDelta,
+    carrier_grace: &CarrierDemotionGraceTracker,
+    exit_grace: &ExitDemotionGraceTracker,
+    last_active_sample_ms: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    if delta.uplink_bytes == 0 && delta.downlink_bytes == 0 {
+        return false;
+    }
+    if carrier_grace.is_within_grace(node_id, now_ms)
+        || exit_grace.lookup_grace_multiplier(node_id, now_ms).is_some()
+    {
+        return true;
+    }
+    if last_active_sample_ms
+        .is_some_and(|ts| ts > 0 && now_ms.saturating_sub(ts) <= CARRIER_DEMOTION_GRACE_MS)
+    {
+        return true;
+    }
+    has_persisted_usage_or_secret
+        && node_updated_at_ms > 0
+        && now_ms.saturating_sub(node_updated_at_ms) <= CARRIER_DEMOTION_GRACE_MS
+}
+
 /// Pure billing multiplier resolver for an incoming `VpnUsageReport`:
 /// - Active `Exit`/`Both` nodes bill at their current sanitized multiplier.
 /// - Recently demoted `Entry`/`None` nodes within the 120 s grace window settle their
@@ -271,6 +370,11 @@ pub fn build_demoted_empty_node_auth_table(
         entries: Vec::new(),
         node_secret_config: None,
         transit_routes: Vec::new(),
+        carrier_billing_mode: CarrierBillingMode::default(),
+        carrier_hard_remaining_bytes: None,
+        carrier_hard_exhausted: false,
+        carrier_period_uplink_bytes: 0,
+        carrier_period_downlink_bytes: 0,
     }
 }
 
@@ -386,6 +490,1141 @@ pub fn apply_state_to_db(s: VpnGatewayApplyState) -> VpnGatewayApplyStateDb {
     }
 }
 
+/// Ephemeral live VPN gateway telemetry reported by an online agent over its WS
+/// (kept in-memory to avoid unnecessary DB writes on every heartbeat).
+#[derive(Debug, Clone, Default)]
+pub struct VpnGatewayLiveTelemetry {
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub entry_loads: Vec<EntryLoadSummaryWire>,
+    pub core_engine: Option<String>,
+    pub core_version: Option<String>,
+    pub tls_fallback_enabled: bool,
+}
+
+static GATEWAY_LIVE_TELEMETRY: LazyLock<DashMap<ObjectId, VpnGatewayLiveTelemetry>> =
+    LazyLock::new(DashMap::new);
+
+pub fn get_gateway_live_telemetry(agent_id: ObjectId) -> VpnGatewayLiveTelemetry {
+    GATEWAY_LIVE_TELEMETRY
+        .get(&agent_id)
+        .map(|entry| entry.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_gateway_live_telemetry(agent_id: ObjectId, telemetry: VpnGatewayLiveTelemetry) {
+    GATEWAY_LIVE_TELEMETRY.insert(agent_id, telemetry);
+}
+
+// ── Per-Node Carrier Quota & Capacity Live Telemetry (Zero-Storm) ───────────
+
+/// Time constant for 60 s exponential moving average of live node BW/CPU/MEM.
+pub const CARRIER_EMA_WINDOW_MS: f64 = 60_000.0;
+/// Periodic PostgreSQL flush interval for dirty carrier byte accumulators (60 s).
+pub const CARRIER_FLUSH_INTERVAL_MS: i64 = 60_000;
+/// Minimum per-node cooldown between quantized telemetry topology broadcasts (30 s).
+pub const CARRIER_SYNC_COOLDOWN_MS: i64 = 30_000;
+/// Live utilization telemetry staleness expiry (3 min without sample -> decay to 0%).
+pub const CARRIER_TELEMETRY_STALE_MS: i64 = 180_000;
+
+/// Quantize a percentage (`0.0..=100.0`) into deterministic 5% buckets (`0, 5, ..., 100`).
+pub fn quantize_pct_5(raw_pct: f64) -> u8 {
+    if !raw_pct.is_finite() || raw_pct <= 0.0 {
+        return 0;
+    }
+    let clamped = raw_pct.clamp(0.0, 100.0);
+    (((clamped / 5.0).round() as u8) * 5).min(100)
+}
+
+/// Quantize elapsed fraction of the active UTC monthly billing period (`0..=100`, 5% buckets)
+/// for client burn-rate pacing (`t`).
+pub fn compute_quota_elapsed_pct(now_ms: i64, reset_day: u8) -> u8 {
+    let start = billing_period_start_ms(now_ms, reset_day);
+    let end = next_billing_reset_ms(now_ms, reset_day);
+    let total = end.saturating_sub(start);
+    if total <= 0 {
+        return 0;
+    }
+    let elapsed = now_ms.saturating_sub(start).clamp(0, total);
+    quantize_pct_5(((elapsed as f64) * 100.0) / (total as f64))
+}
+
+#[inline]
+fn util_tier_15(pct: u8) -> u8 {
+    pct.min(100) / 15
+}
+
+/// Extract a node's configured [`VpnNodeCapacity`] from `vpn_node_secret_config`
+/// (falling back to defaults when unconfigured).
+pub fn node_carrier_config(node: &OverlayNode) -> VpnNodeCapacity {
+    node.vpn_node_secret_config
+        .as_ref()
+        .and_then(|s| s.carrier_config.clone())
+        .unwrap_or_default()
+}
+
+/// Period- and epoch-tagged dirty carrier usage batch drained for PostgreSQL persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarrierDirtyBatch {
+    pub period_start_ms: i64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub billing_mode: CarrierBillingMode,
+    pub reset_day: u8,
+    /// Monotonic calibration/reset epoch at the time this batch was drained.
+    pub calibration_epoch: u64,
+    /// Whether this batch originated from a rolled-over prior billing period.
+    pub is_rollover: bool,
+}
+
+/// Pre-calibration snapshot of buffered dirty bytes captured right before a DB reset,
+/// so only pre-cutpoint bytes are discarded and concurrent post-cutpoint reports are preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CarrierCalibrationSnapshot {
+    pub dirty_period_start_ms: i64,
+    pub dirty_tx_bytes: u64,
+    pub dirty_rx_bytes: u64,
+    pub rollover_period_start_ms: i64,
+    pub rollover_tx_bytes: u64,
+    pub rollover_rx_bytes: u64,
+}
+
+/// Per-node pod-local telemetry, 60 s utilization EMA, dirty PG flush accumulator,
+/// and quantized topology-sync change state.
+#[derive(Debug, Clone)]
+pub struct LiveNodeTelemetry {
+    /// 60 s EMA of directional peak bandwidth (`max(live_tx_bps, live_rx_bps)` bytes/sec).
+    pub ema_bw_bps: f64,
+    pub ema_tx_bps: f64,
+    pub ema_rx_bps: f64,
+    /// 60 s EMA of host CPU utilization (`0.0..=100.0`).
+    pub ema_cpu_pct: f64,
+    /// 60 s EMA of host memory utilization (`0.0..=100.0`).
+    pub ema_mem_pct: f64,
+    pub has_cpu_sample: bool,
+    pub has_mem_sample: bool,
+    /// Latest live host hardware specs reported by the node agent.
+    pub host_cores: Option<u32>,
+    pub host_ram_mb: Option<u32>,
+    pub last_sample_ms: i64,
+
+    // Dirty byte deltas waiting for periodic 60 s (or immediate threshold) PG flush,
+    // plus bytes currently in flight to PG so live reads never dip mid-flush.
+    // Every accumulator is tagged with its UTC `period_start_ms` so month rollover
+    // never bleeds prior-period bytes into the new period.
+    pub dirty_period_start_ms: i64,
+    pub dirty_tx_bytes: u64,
+    pub dirty_rx_bytes: u64,
+    pub in_flight_period_start_ms: i64,
+    pub in_flight_tx_bytes: u64,
+    pub in_flight_rx_bytes: u64,
+    /// Prior-period dirty bytes separated on UTC rollover so they settle against
+    /// the prior period (or are ignored monotonically by PG if already rolled over)
+    /// without ever bleeding into the new billing period.
+    pub rollover_dirty_batch: Option<CarrierDirtyBatch>,
+    pub dirty_billing_mode: CarrierBillingMode,
+    pub dirty_reset_day: u8,
+    pub last_flush_ms: i64,
+    /// Monotonic counter incremented on every admin calibration/reset so stale
+    /// flush completions or failed-flush restorations cannot overwrite newer calibration.
+    pub calibration_epoch: u64,
+
+    // Cached PG baseline so threshold crossings are detected locally without per-report reads.
+    pub persisted_period_start_ms: i64,
+    pub persisted_tx_bytes: u64,
+    pub persisted_rx_bytes: u64,
+    pub persisted_offset_bytes: i64,
+    pub persisted_hydrated: bool,
+
+    // Quantized broadcast baseline for zero-storm change detection + 30 s cooldown.
+    pub last_sync_ms: i64,
+    pub last_sync_quota_bucket: Option<u8>,
+    pub last_sync_soft_throttled: bool,
+    pub last_sync_hard_exhausted: bool,
+    pub last_sync_bw_tier: u8,
+    pub last_sync_cpu_tier: u8,
+    pub has_synced_once: bool,
+}
+
+impl Default for LiveNodeTelemetry {
+    fn default() -> Self {
+        Self {
+            ema_bw_bps: 0.0,
+            ema_tx_bps: 0.0,
+            ema_rx_bps: 0.0,
+            ema_cpu_pct: 0.0,
+            ema_mem_pct: 0.0,
+            has_cpu_sample: false,
+            has_mem_sample: false,
+            host_cores: None,
+            host_ram_mb: None,
+            last_sample_ms: 0,
+            dirty_period_start_ms: 0,
+            dirty_tx_bytes: 0,
+            dirty_rx_bytes: 0,
+            in_flight_period_start_ms: 0,
+            in_flight_tx_bytes: 0,
+            in_flight_rx_bytes: 0,
+            rollover_dirty_batch: None,
+            dirty_billing_mode: CarrierBillingMode::default(),
+            dirty_reset_day: DEFAULT_TRAFFIC_RESET_DAY,
+            last_flush_ms: 0,
+            calibration_epoch: 0,
+            persisted_period_start_ms: 0,
+            persisted_tx_bytes: 0,
+            persisted_rx_bytes: 0,
+            persisted_offset_bytes: 0,
+            persisted_hydrated: false,
+            last_sync_ms: 0,
+            last_sync_quota_bucket: None,
+            last_sync_soft_throttled: false,
+            last_sync_hard_exhausted: false,
+            last_sync_bw_tier: 0,
+            last_sync_cpu_tier: 0,
+            has_synced_once: false,
+        }
+    }
+}
+
+impl LiveNodeTelemetry {
+    /// Return unflushed + in-flight `(tx_bytes, rx_bytes)` belonging ONLY to the active
+    /// billing period (`period_start_ms >= cur_period_start_ms`). Prior-period dirty or
+    /// in-flight bytes are strictly excluded so they NEVER bleed across UTC rollover.
+    pub fn current_period_pending_deltas(&self, cur_period_start_ms: i64) -> (u64, u64) {
+        let (d_tx, d_rx) = if self.dirty_period_start_ms > 0
+            && self.dirty_period_start_ms >= cur_period_start_ms
+        {
+            (self.dirty_tx_bytes, self.dirty_rx_bytes)
+        } else {
+            (0, 0)
+        };
+        let (f_tx, f_rx) = if self.in_flight_period_start_ms > 0
+            && self.in_flight_period_start_ms >= cur_period_start_ms
+        {
+            (self.in_flight_tx_bytes, self.in_flight_rx_bytes)
+        } else {
+            (0, 0)
+        };
+        (d_tx.saturating_add(f_tx), d_rx.saturating_add(f_rx))
+    }
+
+    /// Roll cached persisted baseline and dirty accumulator forward if `cur_start` is newer
+    /// than their stored period tags, moving prior-period dirty bytes into `rollover_dirty_batch`
+    /// so they settle separately without bleeding into the new month.
+    ///
+    /// Returns `(active_period_start, prev_period_was_hard_exhausted)`.
+    fn advance_period_and_accumulate_dirty(
+        &mut self,
+        capacity: &VpnNodeCapacity,
+        uplink_bytes: u64,
+        downlink_bytes: u64,
+        cur_start: i64,
+    ) -> (i64, bool) {
+        let prev_period_was_hard_exhausted = if self.persisted_period_start_ms > 0
+            && self.persisted_period_start_ms < cur_start
+        {
+            let prev_billed = compute_carrier_billed_bytes(
+                capacity.billing_mode,
+                self.persisted_tx_bytes,
+                self.persisted_rx_bytes,
+                self.persisted_offset_bytes,
+            );
+            carrier_hard_remaining_and_exhausted(capacity, prev_billed).1
+        } else {
+            false
+        };
+
+        if self.persisted_period_start_ms > 0 && self.persisted_period_start_ms < cur_start {
+            self.persisted_period_start_ms = cur_start;
+            self.persisted_tx_bytes = 0;
+            self.persisted_rx_bytes = 0;
+            self.persisted_offset_bytes = 0;
+        }
+
+        if self.dirty_period_start_ms > 0 && self.dirty_period_start_ms < cur_start {
+            let old_tx = std::mem::take(&mut self.dirty_tx_bytes);
+            let old_rx = std::mem::take(&mut self.dirty_rx_bytes);
+            let old_period = self.dirty_period_start_ms;
+            if old_tx > 0 || old_rx > 0 {
+                match &mut self.rollover_dirty_batch {
+                    Some(existing) if existing.period_start_ms == old_period => {
+                        existing.tx_bytes = existing.tx_bytes.saturating_add(old_tx);
+                        existing.rx_bytes = existing.rx_bytes.saturating_add(old_rx);
+                        existing.billing_mode = self.dirty_billing_mode;
+                        existing.reset_day = self.dirty_reset_day;
+                        existing.calibration_epoch = self.calibration_epoch;
+                    }
+                    _ => {
+                        self.rollover_dirty_batch = Some(CarrierDirtyBatch {
+                            period_start_ms: old_period,
+                            tx_bytes: old_tx,
+                            rx_bytes: old_rx,
+                            billing_mode: self.dirty_billing_mode,
+                            reset_day: self.dirty_reset_day,
+                            calibration_epoch: self.calibration_epoch,
+                            is_rollover: true,
+                        });
+                    }
+                }
+            }
+            self.dirty_period_start_ms = cur_start;
+        }
+
+        if self.dirty_period_start_ms == 0 {
+            self.dirty_period_start_ms = cur_start;
+        }
+        let active_period_start = self.dirty_period_start_ms.max(cur_start);
+        if uplink_bytes > 0 || downlink_bytes > 0 {
+            self.dirty_period_start_ms = active_period_start;
+            self.dirty_tx_bytes = self.dirty_tx_bytes.saturating_add(uplink_bytes);
+            self.dirty_rx_bytes = self.dirty_rx_bytes.saturating_add(downlink_bytes);
+        }
+        self.dirty_billing_mode = capacity.billing_mode;
+        self.dirty_reset_day = capacity.quota_reset_day;
+        (active_period_start, prev_period_was_hard_exhausted)
+    }
+}
+
+/// Control-plane actions decided by ingesting one `VpnNodeCarrierDelta` sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CarrierTelemetrySyncDecision {
+    pub flush_pg_now: bool,
+    pub notify_topology: bool,
+    pub push_node_auth_now: bool,
+    pub hard_exhausted: bool,
+}
+
+/// Build the quantized [`VpnNodeScheduleHint`] attached to a [`VpnTopologyNode`].
+pub fn build_node_schedule_hint(
+    capacity: &VpnNodeCapacity,
+    eff: EffectiveNodeCarrierUsage,
+    live_tel: Option<&LiveNodeTelemetry>,
+    now_ms: i64,
+) -> VpnNodeScheduleHint {
+    let tel_fresh = live_tel.is_some_and(|t| {
+        t.last_sample_ms > 0 && now_ms.saturating_sub(t.last_sample_ms) <= CARRIER_TELEMETRY_STALE_MS
+    });
+
+    let bw_util_pct = if tel_fresh
+        && let Some(max_mbps) = capacity.max_bandwidth_mbps.filter(|&m| m > 0)
+        && let Some(t) = live_tel
+    {
+        let cap_bytes_per_sec = (max_mbps as f64) * 125_000.0;
+        quantize_pct_5((t.ema_bw_bps / cap_bytes_per_sec) * 100.0)
+    } else {
+        0
+    };
+    let cpu_util_pct = if tel_fresh && let Some(t) = live_tel && t.has_cpu_sample {
+        quantize_pct_5(t.ema_cpu_pct)
+    } else {
+        0
+    };
+    let mem_util_pct = if tel_fresh && let Some(t) = live_tel && t.has_mem_sample {
+        quantize_pct_5(t.ema_mem_pct)
+    } else {
+        0
+    };
+
+    // `quota_used_pct` is quantized to 5% buckets strictly as a weighting/pacing hint.
+    // `soft_throttled` and `hard_exhausted` MUST stay authoritative against exact unrounded
+    // integer byte thresholds (`eff.used_bytes_billed >= soft_bytes / hard_bytes`), NEVER
+    // derived from rounded `quota_used_pct` (e.g. 94% rounds to 95% bucket yet is NOT hard_exhausted).
+    let quota_used_pct = capacity
+        .monthly_quota_bytes
+        .filter(|&q| q > 0)
+        .map(|q| quantize_pct_5(((eff.used_bytes_billed as f64) * 100.0) / (q as f64)));
+    let (soft_throttled, hard_exhausted) = match capacity.quota_threshold_bytes() {
+        Some((soft_bytes, hard_bytes)) => (
+            eff.used_bytes_billed >= soft_bytes,
+            eff.used_bytes_billed >= hard_bytes,
+        ),
+        None => (false, false),
+    };
+
+    VpnNodeScheduleHint {
+        priority: capacity.priority.clamp(0, 100),
+        cpu_cores: capacity
+            .cpu_cores
+            .or_else(|| live_tel.and_then(|t| t.host_cores)),
+        memory_mb: capacity
+            .memory_mb
+            .or_else(|| live_tel.and_then(|t| t.host_ram_mb)),
+        max_bandwidth_mbps: capacity.max_bandwidth_mbps,
+        traffic_policy: capacity.traffic_policy,
+        bw_util_pct,
+        cpu_util_pct,
+        mem_util_pct,
+        quota_used_pct,
+        quota_elapsed_pct: compute_quota_elapsed_pct(now_ms, capacity.quota_reset_day),
+        soft_limit_pct: capacity.soft_limit_pct,
+        hard_limit_pct: capacity.hard_limit_pct,
+        soft_throttled,
+        hard_exhausted,
+    }
+}
+
+/// Pod-local carrier telemetry, 60 s EMA, period-tagged dirty accumulator, per-node
+/// PG flush/calibration serialization lock, and quantized sync tracker keyed by `(tenant_id, node_id)`.
+pub struct NodeCarrierTelemetryTracker {
+    entries: DashMap<(ObjectId, ObjectId), LiveNodeTelemetry>,
+    node_locks: DashMap<(ObjectId, ObjectId), Arc<Mutex<()>>>,
+}
+
+impl Default for NodeCarrierTelemetryTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeCarrierTelemetryTracker {
+    pub fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+            node_locks: DashMap::new(),
+        }
+    }
+
+    /// Return the per-node async mutex serializing PG flushes and admin calibrations/resets
+    /// for `(tenant_id, node_id)`. Always drop DashMap guards before `.await` on the returned lock.
+    pub fn node_lock(&self, tenant_id: ObjectId, node_id: ObjectId) -> Arc<Mutex<()>> {
+        self.node_locks
+            .entry((tenant_id, node_id))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn is_persisted_hydrated(&self, tenant_id: ObjectId, node_id: ObjectId) -> bool {
+        self.entries
+            .get(&(tenant_id, node_id))
+            .is_some_and(|e| e.persisted_hydrated)
+    }
+
+    /// Seed the persisted PG snapshot on first report after pod startup without
+    /// clobbering any concurrent dirty deltas.
+    pub fn hydrate_persisted_if_absent(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        doc: Option<&VpnNodeCarrierUsageDoc>,
+    ) {
+        let mut entry = self.entries.entry((tenant_id, node_id)).or_default();
+        if entry.persisted_hydrated {
+            return;
+        }
+        if let Some(d) = doc {
+            entry.persisted_period_start_ms = d.period_start_ms;
+            entry.persisted_tx_bytes = d.used_tx_bytes;
+            entry.persisted_rx_bytes = d.used_rx_bytes;
+            entry.persisted_offset_bytes = d.calibrated_offset_bytes;
+        }
+        entry.persisted_hydrated = true;
+    }
+
+    /// Update the cached persisted PG snapshot after a successful flush and release
+    /// the corresponding in-flight byte counts, guarding monotonically against stale
+    /// periods or superseded calibration epochs.
+    pub fn complete_flush_success(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        batch: CarrierDirtyBatch,
+        doc: &VpnNodeCarrierUsageDoc,
+    ) {
+        let mut entry = self.entries.entry((tenant_id, node_id)).or_default();
+        if entry.in_flight_period_start_ms == batch.period_start_ms {
+            entry.in_flight_tx_bytes = entry.in_flight_tx_bytes.saturating_sub(batch.tx_bytes);
+            entry.in_flight_rx_bytes = entry.in_flight_rx_bytes.saturating_sub(batch.rx_bytes);
+            if entry.in_flight_tx_bytes == 0 && entry.in_flight_rx_bytes == 0 {
+                entry.in_flight_period_start_ms = 0;
+            }
+        }
+        if batch.calibration_epoch == entry.calibration_epoch
+            && doc.period_start_ms >= entry.persisted_period_start_ms
+        {
+            entry.persisted_period_start_ms = doc.period_start_ms;
+            entry.persisted_tx_bytes = doc.used_tx_bytes;
+            entry.persisted_rx_bytes = doc.used_rx_bytes;
+            entry.persisted_offset_bytes = doc.calibrated_offset_bytes;
+            entry.persisted_hydrated = true;
+        }
+    }
+
+    /// Snapshot pending pre-cutpoint dirty/rollover bytes right before a DB calibration/reset
+    /// so `apply_calibration_snapshot` can discard ONLY pre-reset bytes while preserving any
+    /// reports arriving concurrently during the DB transaction.
+    pub fn snapshot_dirty_for_calibration(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+    ) -> CarrierCalibrationSnapshot {
+        self.entries
+            .get(&(tenant_id, node_id))
+            .map(|e| CarrierCalibrationSnapshot {
+                dirty_period_start_ms: e.dirty_period_start_ms,
+                dirty_tx_bytes: e.dirty_tx_bytes,
+                dirty_rx_bytes: e.dirty_rx_bytes,
+                rollover_period_start_ms: e
+                    .rollover_dirty_batch
+                    .map(|b| b.period_start_ms)
+                    .unwrap_or(0),
+                rollover_tx_bytes: e.rollover_dirty_batch.map(|b| b.tx_bytes).unwrap_or(0),
+                rollover_rx_bytes: e.rollover_dirty_batch.map(|b| b.rx_bytes).unwrap_or(0),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Adopt the authoritative post-calibration/reset PG snapshot while preserving any
+    /// carrier usage deltas that arrived concurrently during the DB calibration transaction.
+    ///
+    /// - `subtract_reset_snapshot = Some(snap)` (`reset == true`): subtracts only the
+    ///   pre-cutpoint bytes captured in `snap`; concurrent post-cutpoint deltas stay intact.
+    /// - `subtract_reset_snapshot = None` (target calibration `reset == false`): preserves
+    ///   all unflushed dirty bytes that arrived after the pre-calibration flush.
+    ///
+    /// Increments `calibration_epoch` so stale flush completions/restorations cannot clobber
+    /// this calibration. Returns `true` if `hard_exhausted` changed.
+    pub fn apply_calibration_snapshot(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        doc: &VpnNodeCarrierUsageDoc,
+        capacity: &VpnNodeCapacity,
+        subtract_reset_snapshot: Option<CarrierCalibrationSnapshot>,
+        now_ms: i64,
+    ) -> bool {
+        let mut entry = self.entries.entry((tenant_id, node_id)).or_default();
+        let prev_hard_exhausted = entry.last_sync_hard_exhausted;
+        entry.calibration_epoch = entry.calibration_epoch.saturating_add(1);
+
+        if let Some(snap) = subtract_reset_snapshot {
+            if snap.dirty_period_start_ms > 0 {
+                if entry.dirty_period_start_ms == snap.dirty_period_start_ms {
+                    entry.dirty_tx_bytes = entry.dirty_tx_bytes.saturating_sub(snap.dirty_tx_bytes);
+                    entry.dirty_rx_bytes = entry.dirty_rx_bytes.saturating_sub(snap.dirty_rx_bytes);
+                } else if let Some(rb) = &mut entry.rollover_dirty_batch
+                    && rb.period_start_ms == snap.dirty_period_start_ms
+                {
+                    rb.tx_bytes = rb.tx_bytes.saturating_sub(snap.dirty_tx_bytes);
+                    rb.rx_bytes = rb.rx_bytes.saturating_sub(snap.dirty_rx_bytes);
+                    if rb.tx_bytes == 0 && rb.rx_bytes == 0 {
+                        entry.rollover_dirty_batch = None;
+                    }
+                }
+            }
+            if snap.rollover_period_start_ms > 0
+                && let Some(rb) = &mut entry.rollover_dirty_batch
+                && rb.period_start_ms == snap.rollover_period_start_ms
+            {
+                rb.tx_bytes = rb.tx_bytes.saturating_sub(snap.rollover_tx_bytes);
+                rb.rx_bytes = rb.rx_bytes.saturating_sub(snap.rollover_rx_bytes);
+                if rb.tx_bytes == 0 && rb.rx_bytes == 0 {
+                    entry.rollover_dirty_batch = None;
+                }
+            }
+        }
+
+        // Drop any prior-period rollover batch strictly older than the calibrated DB period.
+        if let Some(rb) = &entry.rollover_dirty_batch
+            && rb.period_start_ms < doc.period_start_ms
+        {
+            entry.rollover_dirty_batch = None;
+        }
+        // Clear any stale in-flight accounting belonging to an older period/epoch.
+        if entry.in_flight_period_start_ms > 0 {
+            entry.in_flight_period_start_ms = 0;
+            entry.in_flight_tx_bytes = 0;
+            entry.in_flight_rx_bytes = 0;
+        }
+
+        entry.dirty_billing_mode = capacity.billing_mode;
+        entry.dirty_reset_day = capacity.quota_reset_day;
+        entry.last_flush_ms = now_ms;
+        entry.persisted_period_start_ms = doc.period_start_ms;
+        entry.persisted_tx_bytes = doc.used_tx_bytes;
+        entry.persisted_rx_bytes = doc.used_rx_bytes;
+        entry.persisted_offset_bytes = doc.calibrated_offset_bytes;
+        entry.persisted_hydrated = true;
+
+        let cur_start =
+            billing_period_start_ms(now_ms, capacity.quota_reset_day).max(doc.period_start_ms);
+        let (pending_tx, pending_rx) = entry.current_period_pending_deltas(cur_start);
+        let eff = effective_node_carrier_usage(
+            Some(doc),
+            pending_tx,
+            pending_rx,
+            capacity.billing_mode,
+            capacity.quota_reset_day,
+            now_ms,
+        );
+        let hint = build_node_schedule_hint(capacity, eff, Some(&entry), now_ms);
+        entry.last_sync_ms = now_ms;
+        entry.last_sync_quota_bucket = hint.quota_used_pct;
+        entry.last_sync_soft_throttled = hint.soft_throttled;
+        entry.last_sync_hard_exhausted = hint.hard_exhausted;
+        entry.last_sync_bw_tier = util_tier_15(hint.bw_util_pct);
+        entry.last_sync_cpu_tier = util_tier_15(hint.cpu_util_pct);
+        entry.has_synced_once = true;
+        hint.hard_exhausted != prev_hard_exhausted
+    }
+
+    /// Update the billing mode / reset day stored alongside pending dirty deltas when
+    /// an admin updates `carrier_config`.
+    pub fn update_node_capacity_hint(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        capacity: &VpnNodeCapacity,
+    ) {
+        if let Some(mut entry) = self.entries.get_mut(&(tenant_id, node_id)) {
+            entry.dirty_billing_mode = capacity.billing_mode;
+            entry.dirty_reset_day = capacity.quota_reset_day;
+        }
+    }
+
+    /// Total unflushed + in-flight byte deltas belonging to `cur_period_start_ms`
+    /// (excluding prior-period bytes so UTC rollover never bleeds old traffic into a new month).
+    pub fn dirty_deltas_for_period(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        cur_period_start_ms: i64,
+    ) -> (u64, u64) {
+        self.entries
+            .get(&(tenant_id, node_id))
+            .map(|e| e.current_period_pending_deltas(cur_period_start_ms))
+            .unwrap_or((0, 0))
+    }
+
+    /// Total unflushed + in-flight byte deltas for the active period at `now_unix_ms()`.
+    pub fn dirty_deltas(&self, tenant_id: ObjectId, node_id: ObjectId) -> (u64, u64) {
+        let now_ms = now_unix_ms() as i64;
+        self.entries
+            .get(&(tenant_id, node_id))
+            .map(|e| {
+                let cur_start = billing_period_start_ms(now_ms, e.dirty_reset_day);
+                e.current_period_pending_deltas(cur_start)
+            })
+            .unwrap_or((0, 0))
+    }
+
+    pub fn snapshot(&self, tenant_id: ObjectId, node_id: ObjectId) -> Option<LiveNodeTelemetry> {
+        self.entries
+            .get(&(tenant_id, node_id))
+            .map(|e| e.value().clone())
+    }
+
+    /// Atomically drain the next period-tagged dirty batch into the in-flight slot before
+    /// flushing to PostgreSQL. Any rolled-over prior-period batch drains FIRST so prior-month
+    /// bytes settle against the prior period before the new period advances PG.
+    pub fn take_dirty_for_node(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        now_ms: i64,
+    ) -> Option<CarrierDirtyBatch> {
+        let mut entry = self.entries.get_mut(&(tenant_id, node_id))?;
+        if let Some(batch) = entry.rollover_dirty_batch.take()
+            && (batch.tx_bytes > 0 || batch.rx_bytes > 0)
+        {
+            if entry.in_flight_period_start_ms == batch.period_start_ms {
+                entry.in_flight_tx_bytes = entry.in_flight_tx_bytes.saturating_add(batch.tx_bytes);
+                entry.in_flight_rx_bytes = entry.in_flight_rx_bytes.saturating_add(batch.rx_bytes);
+            } else {
+                entry.in_flight_period_start_ms = batch.period_start_ms;
+                entry.in_flight_tx_bytes = batch.tx_bytes;
+                entry.in_flight_rx_bytes = batch.rx_bytes;
+            }
+            return Some(batch);
+        }
+        if entry.dirty_tx_bytes == 0 && entry.dirty_rx_bytes == 0 {
+            return None;
+        }
+        let tx = std::mem::take(&mut entry.dirty_tx_bytes);
+        let rx = std::mem::take(&mut entry.dirty_rx_bytes);
+        let period_start_ms = if entry.dirty_period_start_ms > 0 {
+            entry.dirty_period_start_ms
+        } else {
+            billing_period_start_ms(now_ms, entry.dirty_reset_day)
+        };
+        if entry.in_flight_period_start_ms == period_start_ms {
+            entry.in_flight_tx_bytes = entry.in_flight_tx_bytes.saturating_add(tx);
+            entry.in_flight_rx_bytes = entry.in_flight_rx_bytes.saturating_add(rx);
+        } else {
+            entry.in_flight_period_start_ms = period_start_ms;
+            entry.in_flight_tx_bytes = tx;
+            entry.in_flight_rx_bytes = rx;
+        }
+        entry.last_flush_ms = now_ms;
+        Some(CarrierDirtyBatch {
+            period_start_ms,
+            tx_bytes: tx,
+            rx_bytes: rx,
+            billing_mode: entry.dirty_billing_mode,
+            reset_day: entry.dirty_reset_day,
+            calibration_epoch: entry.calibration_epoch,
+            is_rollover: false,
+        })
+    }
+
+    /// Restore drained dirty bytes if a PostgreSQL flush failed transiently.
+    /// Rejects batches from a superseded `calibration_epoch` and keeps prior-period
+    /// batches isolated in `rollover_dirty_batch` so they never bleed into a newer period.
+    pub fn restore_dirty_for_node(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        batch: CarrierDirtyBatch,
+    ) {
+        let mut entry = self.entries.entry((tenant_id, node_id)).or_default();
+        if entry.in_flight_period_start_ms == batch.period_start_ms {
+            entry.in_flight_tx_bytes = entry.in_flight_tx_bytes.saturating_sub(batch.tx_bytes);
+            entry.in_flight_rx_bytes = entry.in_flight_rx_bytes.saturating_sub(batch.rx_bytes);
+            if entry.in_flight_tx_bytes == 0 && entry.in_flight_rx_bytes == 0 {
+                entry.in_flight_period_start_ms = 0;
+            }
+        }
+        // Never restore bytes from a superseded calibration/reset epoch.
+        if batch.calibration_epoch != entry.calibration_epoch {
+            return;
+        }
+        if batch.is_rollover
+            || (entry.dirty_period_start_ms > 0
+                && batch.period_start_ms < entry.dirty_period_start_ms)
+        {
+            match &mut entry.rollover_dirty_batch {
+                Some(existing) if existing.period_start_ms == batch.period_start_ms => {
+                    existing.tx_bytes = existing.tx_bytes.saturating_add(batch.tx_bytes);
+                    existing.rx_bytes = existing.rx_bytes.saturating_add(batch.rx_bytes);
+                }
+                Some(existing) if existing.period_start_ms > batch.period_start_ms => {
+                    // Already tracking a newer prior-period rollover batch; drop stale older batch.
+                }
+                _ => {
+                    entry.rollover_dirty_batch = Some(CarrierDirtyBatch {
+                        is_rollover: true,
+                        ..batch
+                    });
+                }
+            }
+            return;
+        }
+        if entry.dirty_period_start_ms == 0 || entry.dirty_period_start_ms == batch.period_start_ms
+        {
+            entry.dirty_period_start_ms = batch.period_start_ms;
+            entry.dirty_tx_bytes = entry.dirty_tx_bytes.saturating_add(batch.tx_bytes);
+            entry.dirty_rx_bytes = entry.dirty_rx_bytes.saturating_add(batch.rx_bytes);
+        }
+    }
+
+    /// Snapshot all `(tenant_id, node_id)` keys currently holding unflushed dirty bytes
+    /// (current period OR rolled-over prior period), dropping DashMap shard locks before `.await`.
+    pub fn list_dirty_keys(&self) -> Vec<(ObjectId, ObjectId)> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.dirty_tx_bytes > 0
+                    || e.dirty_rx_bytes > 0
+                    || e.rollover_dirty_batch
+                        .is_some_and(|b| b.tx_bytes > 0 || b.rx_bytes > 0)
+            })
+            .map(|e| *e.key())
+            .collect()
+    }
+
+    /// Find any node whose cached `last_sync_hard_exhausted` is `true` from a prior UTC
+    /// billing period, roll its cached baseline cleanly into the new period, and return
+    /// `(tenant_id, node_id)` so the control plane proactively pushes an unblocked
+    /// `VpnNodeAuthTable` + `VpnTopology` even before the next telemetry frame arrives.
+    pub fn take_rolled_over_hard_exhausted(&self, now_ms: i64) -> Vec<(ObjectId, ObjectId)> {
+        let mut rolled = Vec::new();
+        for mut entry in self.entries.iter_mut() {
+            if !entry.last_sync_hard_exhausted || entry.persisted_period_start_ms <= 0 {
+                continue;
+            }
+            let cur_start = billing_period_start_ms(now_ms, entry.dirty_reset_day);
+            if entry.persisted_period_start_ms < cur_start {
+                entry.persisted_period_start_ms = cur_start;
+                entry.persisted_tx_bytes = 0;
+                entry.persisted_rx_bytes = 0;
+                entry.persisted_offset_bytes = 0;
+                if entry.dirty_period_start_ms > 0 && entry.dirty_period_start_ms < cur_start {
+                    let old_tx = std::mem::take(&mut entry.dirty_tx_bytes);
+                    let old_rx = std::mem::take(&mut entry.dirty_rx_bytes);
+                    let old_period = entry.dirty_period_start_ms;
+                    if old_tx > 0 || old_rx > 0 {
+                        entry.rollover_dirty_batch = Some(CarrierDirtyBatch {
+                            period_start_ms: old_period,
+                            tx_bytes: old_tx,
+                            rx_bytes: old_rx,
+                            billing_mode: entry.dirty_billing_mode,
+                            reset_day: entry.dirty_reset_day,
+                            calibration_epoch: entry.calibration_epoch,
+                            is_rollover: true,
+                        });
+                    }
+                    entry.dirty_period_start_ms = cur_start;
+                }
+                entry.last_sync_hard_exhausted = false;
+                entry.last_sync_soft_throttled = false;
+                entry.last_sync_quota_bucket = Some(0);
+                entry.last_sync_ms = now_ms;
+                rolled.push(*entry.key());
+            }
+        }
+        rolled
+    }
+
+    /// Accumulate a bounded final carrier byte delta for a recently demoted node
+    /// (`VpnNodeRole::None`) without advancing `last_sample_ms` (so the 120 s grace window
+    /// cannot be extended indefinitely by repeated reports).
+    pub fn record_demoted_carrier_settlement(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        capacity: &VpnNodeCapacity,
+        delta: &VpnNodeCarrierDelta,
+        now_ms: i64,
+    ) {
+        if delta.uplink_bytes == 0 && delta.downlink_bytes == 0 {
+            return;
+        }
+        let mut entry = self.entries.entry((tenant_id, node_id)).or_default();
+        let cur_start = billing_period_start_ms(now_ms, capacity.quota_reset_day);
+        let _ = entry.advance_period_and_accumulate_dirty(
+            capacity,
+            delta.uplink_bytes,
+            delta.downlink_bytes,
+            cur_start,
+        );
+    }
+
+    /// Ingest one `VpnNodeCarrierDelta` sample, update 60 s EMAs and period-tagged dirty byte
+    /// accumulators, and evaluate whether PG flush / quantized topology sync /
+    /// immediate `VpnNodeAuthTable` push should fire.
+    pub fn record_carrier_sample(
+        &self,
+        tenant_id: ObjectId,
+        node_id: ObjectId,
+        capacity: &VpnNodeCapacity,
+        delta: &VpnNodeCarrierDelta,
+        now_ms: i64,
+    ) -> CarrierTelemetrySyncDecision {
+        let mut entry = self.entries.entry((tenant_id, node_id)).or_default();
+
+        let alpha = if entry.last_sample_ms == 0
+            || now_ms.saturating_sub(entry.last_sample_ms) > 300_000
+        {
+            1.0
+        } else {
+            let dt = now_ms.saturating_sub(entry.last_sample_ms);
+            if dt <= 0 {
+                1.0 - (-30_000.0_f64 / CARRIER_EMA_WINDOW_MS).exp()
+            } else {
+                (1.0 - (-(dt as f64) / CARRIER_EMA_WINDOW_MS).exp()).clamp(0.05, 1.0)
+            }
+        };
+
+        let sample_bw = delta.live_tx_bps.max(delta.live_rx_bps) as f64;
+        entry.ema_bw_bps = alpha * sample_bw + (1.0 - alpha) * entry.ema_bw_bps;
+        entry.ema_tx_bps = alpha * (delta.live_tx_bps as f64) + (1.0 - alpha) * entry.ema_tx_bps;
+        entry.ema_rx_bps = alpha * (delta.live_rx_bps as f64) + (1.0 - alpha) * entry.ema_rx_bps;
+
+        if let Some(cpu) = delta.host_cpu_pct {
+            let v = cpu.min(100) as f64;
+            if !entry.has_cpu_sample || alpha >= 0.999 {
+                entry.ema_cpu_pct = v;
+                entry.has_cpu_sample = true;
+            } else {
+                entry.ema_cpu_pct = alpha * v + (1.0 - alpha) * entry.ema_cpu_pct;
+            }
+        }
+        if let Some(mem) = delta.host_mem_pct {
+            let v = mem.min(100) as f64;
+            if !entry.has_mem_sample || alpha >= 0.999 {
+                entry.ema_mem_pct = v;
+                entry.has_mem_sample = true;
+            } else {
+                entry.ema_mem_pct = alpha * v + (1.0 - alpha) * entry.ema_mem_pct;
+            }
+        }
+        if let Some(cores) = delta.host_cpu_cores.filter(|&c| c > 0) {
+            entry.host_cores = Some(cores);
+        }
+        if let Some(ram) = delta.host_memory_mb.filter(|&m| m > 0) {
+            entry.host_ram_mb = Some(ram);
+        }
+        entry.last_sample_ms = now_ms;
+
+        // Period rollover on cached persisted baseline AND period-tagged dirty accumulator
+        // so prior-period dirty/in-flight bytes NEVER bleed into the new billing period.
+        let cur_start = billing_period_start_ms(now_ms, capacity.quota_reset_day);
+        let (active_period_start, prev_period_was_hard_exhausted) = entry
+            .advance_period_and_accumulate_dirty(
+                capacity,
+                delta.uplink_bytes,
+                delta.downlink_bytes,
+                cur_start,
+            );
+
+        let (pending_tx, pending_rx) = entry.current_period_pending_deltas(active_period_start);
+        let persisted_doc = VpnNodeCarrierUsageDoc {
+            id: None,
+            tenant_id,
+            node_id,
+            period_start_ms: if entry.persisted_period_start_ms > 0 {
+                entry.persisted_period_start_ms
+            } else {
+                active_period_start
+            },
+            used_tx_bytes: entry.persisted_tx_bytes,
+            used_rx_bytes: entry.persisted_rx_bytes,
+            used_bytes_billed: 0,
+            calibrated_offset_bytes: entry.persisted_offset_bytes,
+            updated_at: now_ms_truncated(),
+        };
+        let eff = effective_node_carrier_usage(
+            Some(&persisted_doc),
+            pending_tx,
+            pending_rx,
+            capacity.billing_mode,
+            capacity.quota_reset_day,
+            now_ms,
+        );
+        let hint = build_node_schedule_hint(capacity, eff, Some(&entry), now_ms);
+        let bw_tier = util_tier_15(hint.bw_util_pct);
+        let cpu_tier = util_tier_15(hint.cpu_util_pct);
+
+        let soft_changed = if entry.has_synced_once {
+            hint.soft_throttled != entry.last_sync_soft_throttled
+        } else {
+            hint.soft_throttled
+        };
+        let hard_changed = if entry.has_synced_once {
+            hint.hard_exhausted != entry.last_sync_hard_exhausted
+        } else {
+            hint.hard_exhausted || prev_period_was_hard_exhausted
+        };
+        let quota_bucket_changed = if entry.has_synced_once {
+            hint.quota_used_pct != entry.last_sync_quota_bucket
+        } else {
+            hint.quota_used_pct.is_some_and(|p| p > 0)
+        };
+        let bw_tier_changed = if entry.has_synced_once {
+            bw_tier != entry.last_sync_bw_tier
+        } else {
+            bw_tier > 0
+        };
+        let cpu_tier_changed = if entry.has_synced_once {
+            cpu_tier != entry.last_sync_cpu_tier
+        } else {
+            cpu_tier > 0
+        };
+
+        let cooldown_ok = entry.last_sync_ms == 0
+            || now_ms.saturating_sub(entry.last_sync_ms) >= CARRIER_SYNC_COOLDOWN_MS;
+        let has_rollover = entry.rollover_dirty_batch.is_some();
+        let has_dirty = entry.dirty_tx_bytes > 0 || entry.dirty_rx_bytes > 0;
+        let flush_interval_elapsed = entry.last_flush_ms == 0
+            || now_ms.saturating_sub(entry.last_flush_ms) >= CARRIER_FLUSH_INTERVAL_MS;
+
+        let flush_pg_now = soft_changed
+            || hard_changed
+            || has_rollover
+            || (has_dirty && flush_interval_elapsed);
+        // Push `VpnNodeAuthTable` on BOTH `false -> true` AND `true -> false` transitions
+        // (e.g. hard limit tripped OR cleared by UTC rollover) so the VPS never stays stuck blocked.
+        let push_node_auth_now = hard_changed;
+        let notify_topology = (soft_changed || hard_changed)
+            || ((quota_bucket_changed || bw_tier_changed || cpu_tier_changed) && cooldown_ok);
+
+        if !entry.has_synced_once {
+            entry.has_synced_once = true;
+            entry.last_sync_quota_bucket = hint.quota_used_pct;
+            entry.last_sync_soft_throttled = hint.soft_throttled;
+            entry.last_sync_hard_exhausted = hint.hard_exhausted;
+            entry.last_sync_bw_tier = bw_tier;
+            entry.last_sync_cpu_tier = cpu_tier;
+            if notify_topology {
+                entry.last_sync_ms = now_ms;
+            }
+        } else if notify_topology {
+            entry.last_sync_ms = now_ms;
+            entry.last_sync_quota_bucket = hint.quota_used_pct;
+            entry.last_sync_soft_throttled = hint.soft_throttled;
+            entry.last_sync_hard_exhausted = hint.hard_exhausted;
+            entry.last_sync_bw_tier = bw_tier;
+            entry.last_sync_cpu_tier = cpu_tier;
+        }
+
+        CarrierTelemetrySyncDecision {
+            flush_pg_now,
+            notify_topology,
+            push_node_auth_now,
+            hard_exhausted: hint.hard_exhausted,
+        }
+    }
+}
+
+static NODE_CARRIER_TELEMETRY: LazyLock<NodeCarrierTelemetryTracker> =
+    LazyLock::new(NodeCarrierTelemetryTracker::new);
+
+/// Access the pod-local [`NodeCarrierTelemetryTracker`].
+pub fn node_carrier_telemetry() -> &'static NodeCarrierTelemetryTracker {
+    &NODE_CARRIER_TELEMETRY
+}
+
+/// Flush pending dirty carrier usage batches (prior-period rollover batch first, then
+/// current-period batch) for one `(tenant_id, node_id)` while holding its per-node lock.
+async fn flush_node_carrier_usage_locked(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    node_id: ObjectId,
+) -> Result<Option<VpnNodeCarrierUsageDoc>, meshharbor_services::dao::base::DaoError> {
+    let mut last_doc = None;
+    for _ in 0..2 {
+        let now_ms = now_unix_ms() as i64;
+        let Some(batch) = NODE_CARRIER_TELEMETRY.take_dirty_for_node(tenant_id, node_id, now_ms)
+        else {
+            break;
+        };
+        match state
+            .vpn
+            .record_node_carrier_usage_for_period(
+                tenant_id,
+                node_id,
+                batch.tx_bytes,
+                batch.rx_bytes,
+                batch.billing_mode,
+                batch.period_start_ms,
+            )
+            .await
+        {
+            Ok(doc) => {
+                NODE_CARRIER_TELEMETRY.complete_flush_success(tenant_id, node_id, batch, &doc);
+                last_doc = Some(doc);
+            }
+            Err(e) => {
+                NODE_CARRIER_TELEMETRY.restore_dirty_for_node(tenant_id, node_id, batch);
+                warn!(
+                    tenant = %tenant_id,
+                    node = %node_id,
+                    period_start_ms = batch.period_start_ms,
+                    %e,
+                    "vpn: failed to flush dirty node carrier usage to PostgreSQL; retained in buffer"
+                );
+                return Err(e);
+            }
+        }
+    }
+    Ok(last_doc)
+}
+
+/// Flush pending dirty carrier usage bytes for one `(tenant_id, node_id)` to PostgreSQL,
+/// serialized per node against concurrent flushes and admin calibrations.
+/// Restores drained bytes on transient error so zero carrier traffic is dropped.
+pub async fn flush_node_carrier_usage(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    node_id: ObjectId,
+) -> Option<VpnNodeCarrierUsageDoc> {
+    let lock = NODE_CARRIER_TELEMETRY.node_lock(tenant_id, node_id);
+    let _guard = lock.lock().await;
+    flush_node_carrier_usage_locked(state, tenant_id, node_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Serialize admin carrier quota calibration/reset with per-node PG flushing,
+/// preserving any carrier usage deltas arriving concurrently during the DB transaction.
+pub async fn calibrate_node_carrier_usage_coordinated(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    node_id: ObjectId,
+    target_used_bytes_billed: Option<u64>,
+    reset: bool,
+    capacity: &VpnNodeCapacity,
+) -> Result<(VpnNodeCarrierUsageDoc, i64), meshharbor_services::dao::base::DaoError> {
+    let lock = NODE_CARRIER_TELEMETRY.node_lock(tenant_id, node_id);
+    let _guard = lock.lock().await;
+
+    // Flush unflushed pod-local bytes BEFORE target calibration so the computed offset
+    // accounts for all already-forwarded physical bytes; propagate DB errors rather than
+    // calibrating against stale counters and losing unflushed bytes.
+    if !reset {
+        flush_node_carrier_usage_locked(state, tenant_id, node_id).await?;
+    }
+
+    // Capture pre-cutpoint bytes for `reset == true` so only pre-reset bytes are subtracted
+    // after DB commit and concurrent reports arriving during the DB transaction are preserved.
+    let pre_reset_snapshot = if reset {
+        Some(NODE_CARRIER_TELEMETRY.snapshot_dirty_for_calibration(tenant_id, node_id))
+    } else {
+        None
+    };
+
+    let now_ms = now_unix_ms() as i64;
+    let saved_usage = state
+        .vpn
+        .calibrate_node_carrier_usage(
+            tenant_id,
+            node_id,
+            target_used_bytes_billed,
+            reset,
+            capacity.billing_mode,
+            capacity.quota_reset_day,
+            now_ms,
+        )
+        .await?;
+
+    NODE_CARRIER_TELEMETRY.apply_calibration_snapshot(
+        tenant_id,
+        node_id,
+        &saved_usage,
+        capacity,
+        pre_reset_snapshot,
+        now_ms,
+    );
+    Ok((saved_usage, now_ms))
+}
+
+/// Flush all pending dirty node carrier byte accumulators on this pod to PostgreSQL.
+pub async fn flush_pending_carrier_usage(state: &NetworkState) {
+    let keys = NODE_CARRIER_TELEMETRY.list_dirty_keys();
+    for (tid, nid) in keys {
+        let _ = flush_node_carrier_usage(state, tid, nid).await;
+    }
+}
+
+/// Proactively unblock any hard-exhausted nodes whose UTC billing period just rolled over,
+/// pushing fresh `VpnNodeAuthTable` + `VpnTopology` so neither the VPS nor clients stay blocked.
+pub async fn reconcile_rolled_over_hard_exhausted_nodes(state: &NetworkState) {
+    let now_ms = now_unix_ms() as i64;
+    let rolled = NODE_CARRIER_TELEMETRY.take_rolled_over_hard_exhausted(now_ms);
+    if rolled.is_empty() {
+        return;
+    }
+    let mut tenants_to_sync: HashSet<ObjectId> = HashSet::new();
+    for (tid, nid) in rolled {
+        if let Ok(node) = state.vpn.find_live_node_in_tenant(tid, nid).await
+            && node.vpn_role.is_active()
+            && let NodeRef::Agent { agent_id } = node.node_ref
+        {
+            info!(
+                tenant = %tid,
+                node = %nid,
+                agent = %agent_id,
+                "vpn: UTC billing rollover cleared carrier hard_exhausted — pushing unblocked node auth table"
+            );
+            push_single_node_auth_table_cluster(state, tid, nid, agent_id).await;
+            tenants_to_sync.insert(tid);
+        }
+    }
+    for tid in tenants_to_sync {
+        notify_vpn_sync(state, tid, "topology", None, None).await;
+    }
+}
+
 pub fn active_path_to_db(p: VpnActivePathInfo) -> VpnActivePathRecord {
     VpnActivePathRecord {
         group: p.group,
@@ -398,6 +1637,8 @@ pub fn active_path_to_db(p: VpnActivePathInfo) -> VpnActivePathRecord {
         transport: p.transport,
         rtt_ms: p.rtt_ms,
         healthy: p.healthy,
+        traffic_class: p.traffic_class,
+        active_flows: p.active_flows,
     }
 }
 
@@ -413,6 +1654,8 @@ pub fn active_path_to_wire(p: VpnActivePathRecord) -> VpnActivePathInfo {
         transport: p.transport,
         rtt_ms: p.rtt_ms,
         healthy: p.healthy,
+        traffic_class: p.traffic_class,
+        active_flows: p.active_flows,
     }
 }
 
@@ -635,9 +1878,20 @@ pub fn derive_ss2022_user_psk_hex(token_bytes: &[u8; 32]) -> String {
     hex::encode(key)
 }
 
+#[cfg(test)]
 fn node_to_topology_wire(
     node: &OverlayNode,
     caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+) -> Option<VpnTopologyNode> {
+    node_to_topology_wire_with_carrier(node, caps_by_agent, &HashMap::new(), None, now_unix_ms() as i64)
+}
+
+fn node_to_topology_wire_with_carrier(
+    node: &OverlayNode,
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    usage_by_node: &HashMap<ObjectId, VpnNodeCarrierUsageDoc>,
+    telemetry: Option<&NodeCarrierTelemetryTracker>,
+    now_ms: i64,
 ) -> Option<VpnTopologyNode> {
     let node_id = node.id?;
     let agent_id = match node.node_ref {
@@ -668,6 +1922,27 @@ fn node_to_topology_wire(
             ep
         })
         .collect();
+    let capacity = node_carrier_config(node);
+    let cur_period_start = billing_period_start_ms(now_ms, capacity.quota_reset_day);
+    let live_tel = telemetry.and_then(|t| t.snapshot(node.tenant_id, node_id));
+    let (dirty_tx, dirty_rx) = live_tel
+        .as_ref()
+        .map(|t| t.current_period_pending_deltas(cur_period_start))
+        .unwrap_or((0, 0));
+    let eff = effective_node_carrier_usage(
+        usage_by_node.get(&node_id),
+        dirty_tx,
+        dirty_rx,
+        capacity.billing_mode,
+        capacity.quota_reset_day,
+        now_ms,
+    );
+    let schedule_hint = Some(build_node_schedule_hint(
+        &capacity,
+        eff,
+        live_tel.as_ref(),
+        now_ms,
+    ));
     Some(VpnTopologyNode {
         node_id: node_id.to_hex(),
         agent_id: agent_id.map(|id| id.to_hex()),
@@ -687,6 +1962,7 @@ fn node_to_topology_wire(
         } else {
             1.0
         },
+        schedule_hint,
     })
 }
 
@@ -854,6 +2130,49 @@ pub fn build_topology_payload_pure_with_devices(
     active_devices: u32,
     client_region_code: Option<&str>,
 ) -> VpnTopologyPayload {
+    build_topology_payload_pure_with_carrier(
+        tenant_id,
+        user_id,
+        is_admin,
+        caller_is_temporary,
+        secret,
+        now_ms,
+        grant,
+        live_nodes,
+        temporary_agent_ids,
+        caps_by_agent,
+        policies,
+        profile,
+        manageable_gateways,
+        active_devices,
+        client_region_code,
+        &HashMap::new(),
+        None,
+    )
+}
+
+/// Pure builder variant accepting per-node carrier usage & live telemetry to populate
+/// [`VpnTopologyNode::schedule_hint`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_topology_payload_pure_with_carrier(
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    is_admin: bool,
+    caller_is_temporary: bool,
+    secret: &[u8; 32],
+    now_ms: u64,
+    grant: Option<&VpnUserGrant>,
+    live_nodes: &[OverlayNode],
+    temporary_agent_ids: &HashSet<ObjectId>,
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    policies: &[VpnTransitPolicy],
+    profile: Option<&VpnUserProfile>,
+    manageable_gateways: Vec<VpnManageableGatewaySummary>,
+    active_devices: u32,
+    client_region_code: Option<&str>,
+    usage_by_node: &HashMap<ObjectId, VpnNodeCarrierUsageDoc>,
+    telemetry: Option<&NodeCarrierTelemetryTracker>,
+) -> VpnTopologyPayload {
     let eff = resolve_effective_entitlements(
         is_admin,
         caller_is_temporary,
@@ -893,12 +2212,24 @@ pub fn build_topology_payload_pure_with_devices(
             continue;
         }
         if eff.allowed_exit_ids.contains(&nid)
-            && let Some(wire) = node_to_topology_wire(node, caps_by_agent)
+            && let Some(wire) = node_to_topology_wire_with_carrier(
+                node,
+                caps_by_agent,
+                usage_by_node,
+                telemetry,
+                now_ms as i64,
+            )
         {
             exits.push(wire);
         }
         if eff.allowed_entry_ids.contains(&nid)
-            && let Some(wire) = node_to_topology_wire(node, caps_by_agent)
+            && let Some(wire) = node_to_topology_wire_with_carrier(
+                node,
+                caps_by_agent,
+                usage_by_node,
+                telemetry,
+                now_ms as i64,
+            )
         {
             entries.push(wire);
         }
@@ -1063,6 +2394,141 @@ pub struct TenantMemberVpnContext {
     pub user_id: ObjectId,
     pub is_admin: bool,
     pub grant: Option<VpnUserGrant>,
+}
+
+/// Whether a [`VpnUserGrant`] is currently active (not suspended, not expired, and
+/// grants at least one exit node).
+pub fn is_grant_active_at(grant: &VpnUserGrant, now_ms: i64) -> bool {
+    !grant.suspended
+        && grant.expires_at_ms.is_none_or(|exp| exp > now_ms)
+        && !grant.allowed_exit_node_ids.is_empty()
+}
+
+/// Whether a platform user account is active and eligible to receive or use a
+/// cross-tenant VPN hub grant.
+pub fn is_eligible_cross_tenant_vpn_user(user: &User, approval_required: bool) -> bool {
+    if user.deleted_at.is_some() {
+        return false;
+    }
+    if approval_required {
+        user.account_approval.state == AccountApprovalState::Approved
+    } else {
+        !matches!(
+            user.account_approval.state,
+            AccountApprovalState::Rejected | AccountApprovalState::Suspended
+        )
+    }
+}
+
+/// Combine tenant members and active cross-tenant VPN grantees into the unified
+/// context list fed into `build_node_auth_table_pure_with_carrier`.
+///
+/// Security invariants:
+/// - Tenant members keep their existing VPN Admin bit and optional grant.
+/// - Cross-tenant grantees (non-members with a `vpn_user_grants` row in this hub
+///   tenant) ALWAYS have `is_admin = false`, and are included ONLY when their grant
+///   is active (`!suspended`, unexpired, non-empty exit allowlist) AND their user
+///   account is active & approved.
+pub fn build_member_and_cross_tenant_contexts(
+    tenant_owner_id: ObjectId,
+    member_perms: &[(ObjectId, u64)],
+    grants: &[VpnUserGrant],
+    cross_tenant_users: &HashMap<ObjectId, User>,
+    approval_required: bool,
+    now_ms: i64,
+) -> Vec<TenantMemberVpnContext> {
+    let grant_by_user: HashMap<ObjectId, &VpnUserGrant> =
+        grants.iter().map(|g| (g.user_id, g)).collect();
+    let mut member_set: HashSet<ObjectId> = HashSet::with_capacity(member_perms.len());
+    let mut out = Vec::with_capacity(member_perms.len() + grants.len());
+
+    for &(uid, perms) in member_perms {
+        if !member_set.insert(uid) {
+            continue;
+        }
+        let is_admin = is_vpn_admin(tenant_owner_id, uid, perms);
+        out.push(TenantMemberVpnContext {
+            user_id: uid,
+            is_admin,
+            grant: grant_by_user.get(&uid).copied().cloned(),
+        });
+    }
+
+    for g in grants {
+        if member_set.contains(&g.user_id) {
+            continue;
+        }
+        if !is_grant_active_at(g, now_ms) {
+            continue;
+        }
+        let Some(user) = cross_tenant_users.get(&g.user_id) else {
+            continue;
+        };
+        if !is_eligible_cross_tenant_vpn_user(user, approval_required) {
+            continue;
+        }
+        out.push(TenantMemberVpnContext {
+            user_id: g.user_id,
+            is_admin: false,
+            grant: Some(g.clone()),
+        });
+    }
+
+    out
+}
+
+/// Resolution result for which tenant serves a user's Smart Mesh VPN topology,
+/// routing profile, and templates when queried from `own_tenant_id`.
+#[derive(Debug, Clone)]
+pub enum EffectiveVpnTenant {
+    /// Serve VPN directly from the caller's own tenant (`own_tenant_id`).
+    Local { tenant_id: ObjectId },
+    /// Caller's `own_tenant_id` has NO explicit grant and NO active VPN nodes,
+    /// and `user_id` holds an active cross-tenant hub grant in `hub_tenant_id`.
+    /// Strictly scoped to `grant` (`is_admin` is ALWAYS `false` in `hub_tenant_id`).
+    HubGrant {
+        hub_tenant_id: ObjectId,
+        grant: VpnUserGrant,
+    },
+}
+
+impl EffectiveVpnTenant {
+    pub fn tenant_id(&self) -> ObjectId {
+        match self {
+            Self::Local { tenant_id } => *tenant_id,
+            Self::HubGrant { hub_tenant_id, .. } => *hub_tenant_id,
+        }
+    }
+}
+
+/// Pure selection rule for cross-tenant VPN hub fallback:
+/// - If `own_tenant_id` already has a grant row for `user_id` OR has at least one
+///   active (non-deleted, non-temporary, `vpn_role.is_active()`) VPN node, return `None`
+///   so resolution stays strictly in `own_tenant_id`.
+/// - Otherwise, select the first active cross-tenant grant in `cross_tenant_grants`
+///   (`g.tenant_id != own_tenant_id && is_grant_active_at(g, now_ms)`).
+pub fn select_effective_vpn_hub_grant<'a>(
+    own_tenant_id: ObjectId,
+    own_grant: Option<&VpnUserGrant>,
+    own_live_nodes: &[OverlayNode],
+    own_temp_agents: &HashSet<ObjectId>,
+    cross_tenant_grants: &'a [VpnUserGrant],
+    now_ms: i64,
+) -> Option<&'a VpnUserGrant> {
+    if own_grant.is_some() {
+        return None;
+    }
+    let own_has_active_vpn_nodes = own_live_nodes.iter().any(|n| {
+        n.deleted_at.is_none()
+            && !is_node_temporary(n, own_temp_agents)
+            && n.vpn_role.is_active()
+    });
+    if own_has_active_vpn_nodes {
+        return None;
+    }
+    cross_tenant_grants
+        .iter()
+        .find(|g| g.tenant_id != own_tenant_id && is_grant_active_at(g, now_ms))
 }
 
 /// Compile all server-authorized [`VpnCompiledTransitRoute`] entries applicable to
@@ -1252,6 +2718,40 @@ pub fn build_node_auth_table_pure_with_policies(
     caps_by_agent: &HashMap<ObjectId, VpnCaps>,
     policies: &[VpnTransitPolicy],
 ) -> Option<VpnNodeAuthTablePayload> {
+    build_node_auth_table_pure_with_carrier(
+        tenant_id,
+        target_node,
+        revision,
+        secret,
+        now_ms,
+        members,
+        live_nodes,
+        temporary_agent_ids,
+        caps_by_agent,
+        policies,
+        None,
+        None,
+    )
+}
+
+/// Pure, DB-free builder for [`VpnNodeAuthTablePayload`] including per-node carrier
+/// quota hard-limit enforcement parameters (`carrier_billing_mode`,
+/// `carrier_hard_remaining_bytes`, `carrier_hard_exhausted`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_node_auth_table_pure_with_carrier(
+    tenant_id: ObjectId,
+    target_node: &OverlayNode,
+    revision: u64,
+    secret: &[u8; 32],
+    now_ms: u64,
+    members: &[TenantMemberVpnContext],
+    live_nodes: &[OverlayNode],
+    temporary_agent_ids: &HashSet<ObjectId>,
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    policies: &[VpnTransitPolicy],
+    carrier_usage: Option<&VpnNodeCarrierUsageDoc>,
+    telemetry: Option<&NodeCarrierTelemetryTracker>,
+) -> Option<VpnNodeAuthTablePayload> {
     let target_node_id = target_node.id?;
     if !target_node.vpn_role.is_active() || is_node_temporary(target_node, temporary_agent_ids) {
         return None;
@@ -1374,6 +2874,22 @@ pub fn build_node_auth_table_pure_with_policies(
         policies,
     );
 
+    let capacity = node_carrier_config(target_node);
+    let cur_period_start = billing_period_start_ms(now_ms as i64, capacity.quota_reset_day);
+    let (dirty_tx, dirty_rx) = telemetry
+        .map(|t| t.dirty_deltas_for_period(tenant_id, target_node_id, cur_period_start))
+        .unwrap_or((0, 0));
+    let eff_carrier = effective_node_carrier_usage(
+        carrier_usage,
+        dirty_tx,
+        dirty_rx,
+        capacity.billing_mode,
+        capacity.quota_reset_day,
+        now_ms as i64,
+    );
+    let (carrier_hard_remaining_bytes, carrier_hard_exhausted) =
+        carrier_hard_remaining_and_exhausted(&capacity, eff_carrier.used_bytes_billed);
+
     Some(VpnNodeAuthTablePayload {
         tenant_id: tenant_id.to_hex(),
         node_id: target_node_id.to_hex(),
@@ -1383,6 +2899,11 @@ pub fn build_node_auth_table_pure_with_policies(
         entries,
         node_secret_config: target_node.vpn_node_secret_config.clone(),
         transit_routes,
+        carrier_billing_mode: capacity.billing_mode,
+        carrier_hard_remaining_bytes,
+        carrier_hard_exhausted,
+        carrier_period_uplink_bytes: eff_carrier.used_tx_bytes,
+        carrier_period_downlink_bytes: eff_carrier.used_rx_bytes,
     })
 }
 
@@ -1411,11 +2932,33 @@ pub fn now_unix_ms() -> u64 {
 // ── Async Server Control Plane Operations ───────────────────────────────────
 
 /// Load tenant row, caller's permission bitmask, and effective VPN Admin bit.
+/// Platform admins hold effective `ADMINISTRATOR` on every active (non-deleted,
+/// non-archived) tenant; non-platform-admins are strictly membership-gated.
 pub async fn resolve_member_vpn_admin(
     state: &NetworkState,
     tenant_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<(Tenant, u64, bool), ApiError> {
+    if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
+        let tenant = state
+            .tenants
+            .find_by_id(tenant_id)
+            .await
+            .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
+        if tenant.deleted_at.is_some() {
+            return Err(ApiError::NotFound("Tenant not found".to_string()));
+        }
+        if tenant.is_archived {
+            return Err(ApiError::Forbidden("Organization is archived".to_string()));
+        }
+        let perms = state
+            .tenants
+            .get_member_permissions(tenant_id, user_id)
+            .await
+            .unwrap_or(permissions::ADMINISTRATOR)
+            | permissions::ADMINISTRATOR;
+        return Ok((tenant, perms, true));
+    }
     let perms = state
         .tenants
         .get_member_permissions(tenant_id, user_id)
@@ -1427,6 +2970,83 @@ pub async fn resolve_member_vpn_admin(
         .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
     let is_admin = is_vpn_admin(tenant.owner_id, user_id, perms);
     Ok((tenant, perms, is_admin))
+}
+
+/// Find the active cross-tenant VPN hub grant for `user_id` outside `own_tenant_id`.
+/// When multiple active hub grants exist, prefers the first whose hub tenant currently
+/// has at least one live non-temporary exit node matching `allowed_exit_node_ids`.
+async fn find_active_hub_grant_for_user(
+    state: &NetworkState,
+    own_tenant_id: ObjectId,
+    user_id: ObjectId,
+    now_ms: i64,
+) -> Result<Option<VpnUserGrant>, ApiError> {
+    let candidates: Vec<VpnUserGrant> = state
+        .vpn
+        .list_active_grants_for_user(user_id, now_ms)
+        .await?
+        .into_iter()
+        .filter(|g| g.tenant_id != own_tenant_id && is_grant_active_at(g, now_ms))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates.into_iter().next());
+    }
+    for grant in &candidates {
+        if let Ok(nodes) = state.vpn.list_live_nodes_for_tenant(grant.tenant_id).await {
+            let has_live_exit = nodes.iter().any(|n| {
+                n.deleted_at.is_none()
+                    && n.temporary.is_none()
+                    && n.vpn_role.is_exit()
+                    && n.id
+                        .is_some_and(|nid| grant.allowed_exit_node_ids.contains(&nid))
+            });
+            if has_live_exit {
+                return Ok(Some(grant.clone()));
+            }
+        }
+    }
+    Ok(candidates.into_iter().next())
+}
+
+/// Resolve whether `(own_tenant_id, user_id)` should serve VPN locally from
+/// `own_tenant_id` or transparently fall back to a cross-tenant VPN hub grant.
+pub async fn resolve_effective_vpn_tenant(
+    state: &NetworkState,
+    own_tenant_id: ObjectId,
+    user_id: ObjectId,
+) -> Result<EffectiveVpnTenant, ApiError> {
+    let own_grant = state.vpn.find_grant(own_tenant_id, user_id).await?;
+    if own_grant.is_some() {
+        return Ok(EffectiveVpnTenant::Local {
+            tenant_id: own_tenant_id,
+        });
+    }
+    let own_live_nodes = state.vpn.list_live_nodes_for_tenant(own_tenant_id).await?;
+    let own_temp_agents = collect_temporary_agent_ids(state, own_tenant_id, &own_live_nodes).await;
+    let own_has_active_vpn_nodes = own_live_nodes.iter().any(|n| {
+        n.deleted_at.is_none()
+            && !is_node_temporary(n, &own_temp_agents)
+            && n.vpn_role.is_active()
+    });
+    if own_has_active_vpn_nodes {
+        return Ok(EffectiveVpnTenant::Local {
+            tenant_id: own_tenant_id,
+        });
+    }
+    let now_ms = now_unix_ms() as i64;
+    if let Some(grant) = find_active_hub_grant_for_user(state, own_tenant_id, user_id, now_ms).await?
+    {
+        return Ok(EffectiveVpnTenant::HubGrant {
+            hub_tenant_id: grant.tenant_id,
+            grant,
+        });
+    }
+    Ok(EffectiveVpnTenant::Local {
+        tenant_id: own_tenant_id,
+    })
 }
 
 /// Look up `personal_access_owner_id` for an agent (preferring its live
@@ -1602,48 +3222,134 @@ pub async fn build_topology_for_user_with_template(
         ));
     }
 
-    let (tenant, perms, is_admin) = resolve_member_vpn_admin(state, tenant_id, user_id).await?;
-    let secret = load_tenant_secret(state, tenant_id).await?;
-    let live_nodes = state.vpn.list_live_nodes_for_tenant(tenant_id).await?;
-    let temp_agents = collect_temporary_agent_ids(state, tenant_id, &live_nodes).await;
-    let grant = state.vpn.find_grant(tenant_id, user_id).await?;
-    let policies = state.vpn.list_transit_policies(tenant_id).await?;
-    let profile = state.vpn.find_profile(tenant_id, user_id).await?;
-    let active_agents = state
-        .fleet
-        .agents
-        .list_all_active_for_tenant(tenant_id)
-        .await
-        .unwrap_or_default();
-    let caps_by_agent = build_caps_map(state, &active_agents);
+    let (own_tenant, own_perms, own_is_admin) =
+        resolve_member_vpn_admin(state, tenant_id, user_id).await?;
+    let own_live_nodes = state.vpn.list_live_nodes_for_tenant(tenant_id).await?;
+    let own_temp_agents = collect_temporary_agent_ids(state, tenant_id, &own_live_nodes).await;
+    let own_grant = state.vpn.find_grant(tenant_id, user_id).await?;
+    let now_ms = now_unix_ms();
 
-    let manageable_gateways = if include_manageable_gateways {
-        build_manageable_gateways_list(
-            state,
-            &tenant,
-            user_id,
-            perms,
-            &active_agents,
-            &live_nodes,
-            &temp_agents,
-            &caps_by_agent,
-        )
-        .await
+    let own_has_active_vpn_nodes = own_live_nodes.iter().any(|n| {
+        n.deleted_at.is_none()
+            && !is_node_temporary(n, &own_temp_agents)
+            && n.vpn_role.is_active()
+    });
+    let hub_grant = if own_grant.is_none() && !own_has_active_vpn_nodes {
+        find_active_hub_grant_for_user(state, tenant_id, user_id, now_ms as i64).await?
     } else {
-        Vec::new()
+        None
     };
 
-    let now_ms = now_unix_ms();
-    let active_devices = active_device_count_for_user(tenant_id, user_id, now_ms as i64);
+    let (
+        effective_tid,
+        effective_is_admin,
+        effective_grant,
+        live_nodes,
+        temp_agents,
+        active_agents,
+        caps_by_agent,
+        manageable_gateways,
+    ) = if let Some(hg) = hub_grant {
+        let hub_tid = hg.tenant_id;
+        // Manageable gateways ALWAYS come strictly from the caller's own tenant —
+        // NEVER expose any devices or gateways from `hub_tid`!
+        let manageable_gateways = if include_manageable_gateways {
+            let own_active_agents = state
+                .fleet
+                .agents
+                .list_all_active_for_tenant(tenant_id)
+                .await
+                .unwrap_or_default();
+            let own_caps_by_agent = build_caps_map(state, &own_active_agents);
+            build_manageable_gateways_list(
+                state,
+                &own_tenant,
+                user_id,
+                own_perms,
+                &own_active_agents,
+                &own_live_nodes,
+                &own_temp_agents,
+                &own_caps_by_agent,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+        let hub_live_nodes = state.vpn.list_live_nodes_for_tenant(hub_tid).await?;
+        let hub_temp_agents = collect_temporary_agent_ids(state, hub_tid, &hub_live_nodes).await;
+        let hub_active_agents = state
+            .fleet
+            .agents
+            .list_all_active_for_tenant(hub_tid)
+            .await
+            .unwrap_or_default();
+        let hub_caps_by_agent = build_caps_map(state, &hub_active_agents);
+        (
+            hub_tid,
+            false,
+            Some(hg),
+            hub_live_nodes,
+            hub_temp_agents,
+            hub_active_agents,
+            hub_caps_by_agent,
+            manageable_gateways,
+        )
+    } else {
+        let own_active_agents = state
+            .fleet
+            .agents
+            .list_all_active_for_tenant(tenant_id)
+            .await
+            .unwrap_or_default();
+        let own_caps_by_agent = build_caps_map(state, &own_active_agents);
+        let manageable_gateways = if include_manageable_gateways {
+            build_manageable_gateways_list(
+                state,
+                &own_tenant,
+                user_id,
+                own_perms,
+                &own_active_agents,
+                &own_live_nodes,
+                &own_temp_agents,
+                &own_caps_by_agent,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+        (
+            tenant_id,
+            own_is_admin,
+            own_grant,
+            own_live_nodes,
+            own_temp_agents,
+            own_active_agents,
+            own_caps_by_agent,
+            manageable_gateways,
+        )
+    };
 
-    let mut payload = build_topology_payload_pure_with_devices(
-        tenant_id,
+    let secret = load_tenant_secret(state, effective_tid).await?;
+    let policies = state.vpn.list_transit_policies(effective_tid).await?;
+    let profile = state.vpn.find_profile(effective_tid, user_id).await?;
+    let active_devices = active_device_count_for_user(effective_tid, user_id, now_ms as i64);
+    let usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> = state
+        .vpn
+        .find_all_tenant_node_usage(effective_tid)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| (u.node_id, u))
+        .collect();
+
+    let mut payload = build_topology_payload_pure_with_carrier(
+        effective_tid,
         user_id,
-        is_admin,
+        effective_is_admin,
         false,
         &secret,
         now_ms,
-        grant.as_ref(),
+        effective_grant.as_ref(),
         &live_nodes,
         &temp_agents,
         &caps_by_agent,
@@ -1652,6 +3358,8 @@ pub async fn build_topology_for_user_with_template(
         manageable_gateways,
         active_devices,
         client_region_code.as_deref(),
+        &usage_by_node,
+        Some(&NODE_CARRIER_TELEMETRY),
     );
 
     // Backfill Entry region from live agent GeoIP when admin left `vpn_region` unset
@@ -1683,7 +3391,7 @@ pub async fn build_topology_for_user_with_template(
 
     // Attach server-hosted template catalog summaries and active template ETag so
     // clients immediately detect template updates and download on demand.
-    let templates = crate::vpn_templates::load_tenant_templates(state, tenant_id).await;
+    let templates = crate::vpn_templates::load_tenant_templates(state, effective_tid).await;
     apply_active_template_metadata(&mut payload, &templates, template_id_override);
 
     Ok(payload)
@@ -1858,7 +3566,8 @@ pub async fn build_gateway_config_payload(
     })
 }
 
-/// Load all live tenant members with their VPN Admin bit and explicit grants.
+/// Load all live tenant members PLUS any active cross-tenant VPN grantees in
+/// `tenant_id` with their VPN Admin bit and explicit grants.
 async fn load_tenant_member_contexts(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1868,33 +3577,55 @@ async fn load_tenant_member_contexts(
         .find_by_id(tenant_id)
         .await
         .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
-    let mut user_ids: HashSet<ObjectId> = state
+    let mut member_ids: HashSet<ObjectId> = state
         .tenants
         .member_user_ids(tenant_id)
         .await?
         .into_iter()
         .collect();
-    user_ids.insert(tenant.owner_id);
+    member_ids.insert(tenant.owner_id);
 
     let grants = state.vpn.list_grants(tenant_id).await?;
-    let grant_by_user: HashMap<ObjectId, VpnUserGrant> =
-        grants.into_iter().map(|g| (g.user_id, g)).collect();
 
-    let mut out = Vec::with_capacity(user_ids.len());
-    for uid in user_ids {
+    let mut member_perms = Vec::with_capacity(member_ids.len());
+    for &uid in &member_ids {
         let perms = state
             .tenants
             .get_member_permissions(tenant_id, uid)
             .await
             .unwrap_or(0);
-        let is_admin = is_vpn_admin(tenant.owner_id, uid, perms);
-        out.push(TenantMemberVpnContext {
-            user_id: uid,
-            is_admin,
-            grant: grant_by_user.get(&uid).cloned(),
-        });
+        member_perms.push((uid, perms));
     }
-    Ok(out)
+
+    let now_ms = now_unix_ms() as i64;
+    let cross_tenant_uids: Vec<ObjectId> = grants
+        .iter()
+        .filter(|g| !member_ids.contains(&g.user_id) && is_grant_active_at(g, now_ms))
+        .map(|g| g.user_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let cross_tenant_users: HashMap<ObjectId, User> = if cross_tenant_uids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .users
+            .find_by_ids(&cross_tenant_uids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|u| u.id.map(|id| (id, u)))
+            .collect()
+    };
+
+    Ok(build_member_and_cross_tenant_contexts(
+        tenant.owner_id,
+        &member_perms,
+        &grants,
+        &cross_tenant_users,
+        state.core.settings.auth.account_approval.enabled,
+        now_ms,
+    ))
 }
 
 /// Push fresh `ServerMsg::VpnNodeAuthTable` to every locally-connected
@@ -1936,6 +3667,14 @@ pub async fn push_node_auth_tables_local(state: &NetworkState, tenant_id: Object
         .await
         .unwrap_or_default();
     let caps_by_agent = build_caps_map(state, &active_agents);
+    let usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> = state
+        .vpn
+        .find_all_tenant_node_usage(tenant_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| (u.node_id, u))
+        .collect();
     let now_ms = now_unix_ms();
 
     for node in &live_nodes {
@@ -1948,7 +3687,8 @@ pub async fn push_node_auth_tables_local(state: &NetworkState, tenant_id: Object
         if !connected_ids.contains(&agent_id) {
             continue;
         }
-        if let Some(table) = build_node_auth_table_pure_with_policies(
+        let carrier_usage = node.id.and_then(|nid| usage_by_node.get(&nid));
+        if let Some(table) = build_node_auth_table_pure_with_carrier(
             tenant_id,
             node,
             revision,
@@ -1959,6 +3699,8 @@ pub async fn push_node_auth_tables_local(state: &NetworkState, tenant_id: Object
             &temp_agents,
             &caps_by_agent,
             &policies,
+            carrier_usage,
+            Some(&NODE_CARRIER_TELEMETRY),
         ) {
             let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
                 agent_id,
@@ -1971,9 +3713,120 @@ pub async fn push_node_auth_tables_local(state: &NetworkState, tenant_id: Object
     }
 }
 
+/// Push a fresh `ServerMsg::VpnNodeAuthTable` to ONE locally connected Entry/Exit node
+/// (used on carrier `hard_exhausted` transitions in either direction without bumping
+/// `overlay_networks` revision). Returns `true` if delivered on this pod.
+pub async fn push_single_node_auth_table_local(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    node_id: ObjectId,
+    agent_id: ObjectId,
+) -> bool {
+    if !state
+        .fleet
+        .rc_hub
+        .connected_vpn_agents_in_tenant(tenant_id)
+        .iter()
+        .any(|(aid, _)| *aid == agent_id)
+    {
+        return false;
+    }
+    let Ok(secret) = load_tenant_secret(state, tenant_id).await else {
+        return false;
+    };
+    let Ok(live_nodes) = state.vpn.list_live_nodes_for_tenant(tenant_id).await else {
+        return false;
+    };
+    let Some(target_node) = live_nodes.iter().find(|n| n.id == Some(node_id)) else {
+        return false;
+    };
+    if !target_node.vpn_role.is_active() {
+        return false;
+    }
+    let Ok(members) = load_tenant_member_contexts(state, tenant_id).await else {
+        return false;
+    };
+    let policies = state
+        .vpn
+        .list_transit_policies(tenant_id)
+        .await
+        .unwrap_or_default();
+    let revision = state
+        .vpn
+        .current_tenant_vpn_revision(tenant_id)
+        .await
+        .unwrap_or(1);
+    let temp_agents = collect_temporary_agent_ids(state, tenant_id, &live_nodes).await;
+    if is_node_temporary(target_node, &temp_agents) {
+        return false;
+    }
+    let active_agents = state
+        .fleet
+        .agents
+        .list_all_active_for_tenant(tenant_id)
+        .await
+        .unwrap_or_default();
+    let caps_by_agent = build_caps_map(state, &active_agents);
+    let carrier_usage = state
+        .vpn
+        .find_node_usage(tenant_id, node_id)
+        .await
+        .ok()
+        .flatten();
+    if let Some(table) = build_node_auth_table_pure_with_carrier(
+        tenant_id,
+        target_node,
+        revision,
+        &secret,
+        now_unix_ms(),
+        &members,
+        &live_nodes,
+        &temp_agents,
+        &caps_by_agent,
+        &policies,
+        carrier_usage.as_ref(),
+        Some(&NODE_CARRIER_TELEMETRY),
+    ) {
+        return state
+            .fleet
+            .rc_hub
+            .send_vpn_to_agent_in_tenant(
+                agent_id,
+                tenant_id,
+                ServerMsg::VpnNodeAuthTable {
+                    payload: Box::new(table),
+                },
+            )
+            .is_ok();
+    }
+    false
+}
+
+/// Push a fresh `ServerMsg::VpnNodeAuthTable` to ONE Entry/Exit node on this pod, falling
+/// back to a targeted cross-pod `"node_auth"` Redis `vpn_sync` event if the agent is connected
+/// to a sibling pod.
+pub async fn push_single_node_auth_table_cluster(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    node_id: ObjectId,
+    agent_id: ObjectId,
+) {
+    if push_single_node_auth_table_local(state, tenant_id, node_id, agent_id).await {
+        return;
+    }
+    let payload = serde_json::json!({
+        "tenant_id": tenant_id.to_hex(),
+        "scope": "node_auth",
+        "agent_id": agent_id.to_hex(),
+        "node_id": node_id.to_hex(),
+    });
+    meshharbor_mod_fleet::ctrl::publish_rc_ctrl(&state.core, "vpn_sync", payload).await;
+}
+
 /// Push fresh `ServerMsg::VpnTopology` (or `ServerMsg::VpnGatewayConfig` for
 /// configured router gateways) to locally-connected VPN-capable agents in
-/// `tenant_id`, optionally filtered to `affected_users`.
+/// `tenant_id`, PLUS any locally-connected cross-tenant grantee agents in other
+/// (e.g. personal) tenants, optionally filtered to `affected_users`.
 pub async fn push_topology_for_users_local(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1983,19 +3836,140 @@ pub async fn push_topology_for_users_local(
         .fleet
         .rc_hub
         .connected_vpn_agents_in_tenant(tenant_id);
-    if connected.is_empty() {
+    if !connected.is_empty() {
+        let gw_configs = state
+            .vpn
+            .list_gateway_configs(tenant_id)
+            .await
+            .unwrap_or_default();
+        let gw_by_agent: HashMap<ObjectId, VpnGatewayConfig> =
+            gw_configs.into_iter().map(|c| (c.agent_id, c)).collect();
+
+        for (agent_id, caps) in connected {
+            if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                continue;
+            }
+            let node = state
+                .overlay_nodes
+                .find_live_by_agent(tenant_id, agent_id)
+                .await
+                .ok()
+                .flatten();
+            if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+                continue;
+            }
+
+            if let Some(cfg) = gw_by_agent.get(&agent_id) {
+                if affected_users.is_none_or(|f| f.contains(&cfg.entitlement_user_id))
+                    && let Ok(payload) = build_gateway_config_payload(state, tenant_id, cfg).await
+                {
+                    let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                        agent_id,
+                        tenant_id,
+                        ServerMsg::VpnGatewayConfig {
+                            payload: Box::new(payload),
+                        },
+                    );
+                }
+                continue;
+            }
+
+            if !caps.client {
+                continue;
+            }
+
+            let Ok(agent) = state
+                .fleet
+                .agents
+                .find_live_in_tenant(tenant_id, agent_id)
+                .await
+            else {
+                continue;
+            };
+            if affected_users.is_some_and(|f| !f.contains(&agent.owner_user_id)) {
+                continue;
+            }
+            let client_region_code =
+                resolve_agent_client_region_code(state, tenant_id, &agent, node.as_ref(), None)
+                    .await;
+            if let Ok(topo) = build_topology_for_user(
+                state,
+                tenant_id,
+                agent.owner_user_id,
+                false,
+                false,
+                client_region_code,
+            )
+            .await
+            {
+                let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                    agent_id,
+                    tenant_id,
+                    ServerMsg::VpnTopology {
+                        payload: Box::new(topo),
+                    },
+                );
+            }
+        }
+    }
+
+    // Cross-tenant VPN hub fan-out: push updated topology / gateway configs to
+    // connected agents owned by cross-tenant grantees even though those agents
+    // belong to the grantee's own isolated personal tenant.
+    let cross_tenant_targets: HashSet<ObjectId> = match affected_users {
+        Some(users) => users.clone(),
+        None => state
+            .vpn
+            .list_grants(tenant_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| g.user_id)
+            .collect(),
+    };
+    if cross_tenant_targets.is_empty() {
         return;
     }
 
-    let gw_configs = state
-        .vpn
-        .list_gateway_configs(tenant_id)
-        .await
-        .unwrap_or_default();
-    let gw_by_agent: HashMap<ObjectId, VpnGatewayConfig> =
-        gw_configs.into_iter().map(|c| (c.agent_id, c)).collect();
+    let other_connected: Vec<(ObjectId, ObjectId, VpnCaps)> = state
+        .fleet
+        .rc_hub
+        .connected_vpn_agents_all()
+        .into_iter()
+        .filter(|(_, agent_tid, caps)| *agent_tid != tenant_id && (caps.client || caps.gateway))
+        .collect();
+    if other_connected.is_empty() {
+        return;
+    }
 
-    for (agent_id, caps) in connected {
+    let other_aids: Vec<ObjectId> = other_connected.iter().map(|(aid, _, _)| *aid).collect();
+    let agents_by_id: HashMap<ObjectId, Agent> = state
+        .fleet
+        .agents
+        .list_active_by_ids(&other_aids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| a.id.map(|id| (id, a)))
+        .collect();
+
+    for (agent_id, agent_tid, caps) in other_connected {
+        let Some(agent) = agents_by_id.get(&agent_id) else {
+            continue;
+        };
+        if agent.tenant_id != agent_tid {
+            continue;
+        }
+        // Fast skip before any per-agent DB queries when this non-gateway agent is
+        // owned by an unrelated user.
+        if !caps.gateway && !cross_tenant_targets.contains(&agent.owner_user_id) {
+            continue;
+        }
         if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
             .await
             .ok()
@@ -2006,7 +3980,7 @@ pub async fn push_topology_for_users_local(
         }
         let node = state
             .overlay_nodes
-            .find_live_by_agent(tenant_id, agent_id)
+            .find_live_by_agent(agent_tid, agent_id)
             .await
             .ok()
             .flatten();
@@ -2014,13 +3988,13 @@ pub async fn push_topology_for_users_local(
             continue;
         }
 
-        if let Some(cfg) = gw_by_agent.get(&agent_id) {
-            if affected_users.is_none_or(|f| f.contains(&cfg.entitlement_user_id))
-                && let Ok(payload) = build_gateway_config_payload(state, tenant_id, cfg).await
+        if let Ok(Some(cfg)) = state.vpn.find_gateway_config(agent_tid, agent_id).await {
+            if cross_tenant_targets.contains(&cfg.entitlement_user_id)
+                && let Ok(payload) = build_gateway_config_payload(state, agent_tid, &cfg).await
             {
                 let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
                     agent_id,
-                    tenant_id,
+                    agent_tid,
                     ServerMsg::VpnGatewayConfig {
                         payload: Box::new(payload),
                     },
@@ -2029,26 +4003,14 @@ pub async fn push_topology_for_users_local(
             continue;
         }
 
-        if !caps.client {
-            continue;
-        }
-
-        let Ok(agent) = state
-            .fleet
-            .agents
-            .find_live_in_tenant(tenant_id, agent_id)
-            .await
-        else {
-            continue;
-        };
-        if affected_users.is_some_and(|f| !f.contains(&agent.owner_user_id)) {
+        if !caps.client || !cross_tenant_targets.contains(&agent.owner_user_id) {
             continue;
         }
         let client_region_code =
-            resolve_agent_client_region_code(state, tenant_id, &agent, node.as_ref(), None).await;
+            resolve_agent_client_region_code(state, agent_tid, agent, node.as_ref(), None).await;
         if let Ok(topo) = build_topology_for_user(
             state,
-            tenant_id,
+            agent_tid,
             agent.owner_user_id,
             false,
             false,
@@ -2058,7 +4020,7 @@ pub async fn push_topology_for_users_local(
         {
             let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
                 agent_id,
-                tenant_id,
+                agent_tid,
                 ServerMsg::VpnTopology {
                     payload: Box::new(topo),
                 },
@@ -2190,8 +4152,20 @@ async fn apply_vpn_sync_local(
     }
 }
 
-/// Spawn the background cross-pod `"vpn_sync"` applier registered into `Hub`.
+/// Spawn the background cross-pod `"vpn_sync"` applier registered into `Hub`,
+/// plus the 60 s background flusher for dirty per-node carrier byte accumulators.
 pub fn spawn_sync_applier(state: NetworkState, mut rx: mpsc::Receiver<serde_json::Value>) {
+    let flusher_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            flush_pending_carrier_usage(&flusher_state).await;
+            reconcile_rolled_over_hard_exhausted_nodes(&flusher_state).await;
+        }
+    });
     tokio::spawn(async move {
         while let Some(ctrl) = rx.recv().await {
             // Guard against cross-database contamination when sibling DBs share Redis.
@@ -2230,6 +4204,17 @@ pub fn spawn_sync_applier(state: NetworkState, mut rx: mpsc::Receiver<serde_json
                 ) {
                     let rev = ctrl.get("revision").and_then(|v| v.as_u64()).unwrap_or(1);
                     push_demoted_node_auth_table_local(&state, tid, nid, aid, rev);
+                }
+                continue;
+            }
+            if scope == "node_auth" {
+                if let (Some(aid), Some(nid)) = (
+                    aid,
+                    ctrl.get("node_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| ObjectId::parse_str(s).ok()),
+                ) {
+                    let _ = push_single_node_auth_table_local(&state, tid, nid, aid).await;
                 }
                 continue;
             }
@@ -2315,7 +4300,16 @@ pub async fn reconcile_agent_on_connect(
             .await
             .unwrap_or_default();
         let caps_by_agent = build_caps_map(state, &active_agents);
-        if let Some(table) = build_node_auth_table_pure_with_policies(
+        let carrier_usage = match n.id {
+            Some(nid) => state
+                .vpn
+                .find_node_usage(tenant_id, nid)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(table) = build_node_auth_table_pure_with_carrier(
             tenant_id,
             n,
             revision,
@@ -2326,6 +4320,8 @@ pub async fn reconcile_agent_on_connect(
             &temp_agents,
             &caps_by_agent,
             &policies,
+            carrier_usage.as_ref(),
+            Some(&NODE_CARRIER_TELEMETRY),
         ) {
             let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
                 agent_id,
@@ -2466,6 +4462,12 @@ pub async fn handle_gateway_status(
     vpn_endpoints: Vec<VpnIngressEndpointSpec>,
     vpn_flow_port: Option<u16>,
     vpn_public_host: Option<String>,
+    tx_bps: u64,
+    rx_bps: u64,
+    entry_loads: Vec<EntryLoadSummaryWire>,
+    core_engine: Option<String>,
+    core_version: Option<String>,
+    tls_fallback_enabled: bool,
 ) {
     if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
         .await
@@ -2476,6 +4478,18 @@ pub async fn handle_gateway_status(
         warn!(agent = %agent_id, "vpn: ignoring gateway_status from temporary invited agent");
         return;
     }
+
+    set_gateway_live_telemetry(
+        agent_id,
+        VpnGatewayLiveTelemetry {
+            tx_bps,
+            rx_bps,
+            entry_loads,
+            core_engine,
+            core_version,
+            tls_fallback_enabled,
+        },
+    );
 
     if let Some(ref caps) = live_caps {
         state
@@ -2561,8 +4575,9 @@ pub async fn handle_usage_report(
     node_id: String,
     period_ms: u64,
     records: Vec<VpnUserUsageDelta>,
+    node_carrier: Option<VpnNodeCarrierDelta>,
 ) {
-    if records.is_empty() {
+    if records.is_empty() && node_carrier.is_none() {
         return;
     }
     if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
@@ -2598,9 +4613,122 @@ pub async fn handle_usage_report(
             now_ms,
         )
     });
-    if !node.vpn_role.is_active() && billing_multiplier.is_none() {
-        debug!(tenant = %tenant_id, agent = %agent_id, "vpn: ignoring usage_report from non-active node without pending exit demotion grace");
+
+    // Bounded final carrier settlement for recently demoted (`VpnNodeRole::None`) nodes.
+    let mut demoted_carrier_persisted: Option<VpnNodeCarrierUsageDoc> = None;
+    let allow_demoted_carrier = if !node.vpn_role.is_active() {
+        if let (Some(carrier_delta), Some(nid)) = (&node_carrier, node.id) {
+            let last_active_sample_ms = NODE_CARRIER_TELEMETRY
+                .snapshot(tenant_id, nid)
+                .map(|s| s.last_sample_ms);
+            let node_updated_at_ms = node.updated_at.timestamp_millis();
+            let fast_allowed = allow_demoted_carrier_settlement(
+                nid,
+                node_updated_at_ms,
+                node.vpn_node_secret_config.is_some(),
+                carrier_delta,
+                &CARRIER_DEMOTION_GRACE,
+                &EXIT_DEMOTION_GRACE,
+                last_active_sample_ms,
+                now_ms,
+            );
+            if fast_allowed {
+                true
+            } else if (carrier_delta.uplink_bytes > 0 || carrier_delta.downlink_bytes > 0)
+                && node_updated_at_ms > 0
+                && now_ms.saturating_sub(node_updated_at_ms) <= CARRIER_DEMOTION_GRACE_MS
+            {
+                demoted_carrier_persisted = state
+                    .vpn
+                    .find_node_usage(tenant_id, nid)
+                    .await
+                    .ok()
+                    .flatten();
+                demoted_carrier_persisted.is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !node.vpn_role.is_active() && billing_multiplier.is_none() && !allow_demoted_carrier {
+        debug!(tenant = %tenant_id, agent = %agent_id, "vpn: ignoring usage_report from non-active node without pending demotion grace");
         return;
+    }
+
+    // 1. Per-node carrier traffic quota & capacity telemetry (Entry, Exit, Both, plus bounded
+    //    final carrier settlement for recently demoted nodes).
+    if let (Some(carrier_delta), Some(nid)) = (node_carrier, node.id) {
+        if node.vpn_role.is_active() {
+            if !NODE_CARRIER_TELEMETRY.is_persisted_hydrated(tenant_id, nid) {
+                let persisted = state
+                    .vpn
+                    .find_node_usage(tenant_id, nid)
+                    .await
+                    .ok()
+                    .flatten();
+                NODE_CARRIER_TELEMETRY.hydrate_persisted_if_absent(
+                    tenant_id,
+                    nid,
+                    persisted.as_ref(),
+                );
+            }
+            let capacity = node_carrier_config(&node);
+            let decision = NODE_CARRIER_TELEMETRY.record_carrier_sample(
+                tenant_id,
+                nid,
+                &capacity,
+                &carrier_delta,
+                now_ms,
+            );
+            if decision.flush_pg_now {
+                let _ = flush_node_carrier_usage(state, tenant_id, nid).await;
+            }
+            // NEVER bump `overlay_networks` revision for VPN telemetry!
+            if decision.push_node_auth_now {
+                info!(
+                    tenant = %tenant_id,
+                    node = %nid,
+                    agent = %agent_id,
+                    hard_exhausted = decision.hard_exhausted,
+                    "vpn: node carrier hard_exhausted transitioned — pushing immediate node auth table"
+                );
+                push_single_node_auth_table_cluster(state, tenant_id, nid, agent_id).await;
+            }
+            if decision.notify_topology {
+                notify_vpn_sync(state, tenant_id, "topology", None, None).await;
+            }
+        } else if allow_demoted_carrier {
+            if !NODE_CARRIER_TELEMETRY.is_persisted_hydrated(tenant_id, nid) {
+                let persisted = match demoted_carrier_persisted {
+                    Some(doc) => Some(doc),
+                    None => state
+                        .vpn
+                        .find_node_usage(tenant_id, nid)
+                        .await
+                        .ok()
+                        .flatten(),
+                };
+                NODE_CARRIER_TELEMETRY.hydrate_persisted_if_absent(
+                    tenant_id,
+                    nid,
+                    persisted.as_ref(),
+                );
+            }
+            let capacity = node_carrier_config(&node);
+            NODE_CARRIER_TELEMETRY.record_demoted_carrier_settlement(
+                tenant_id,
+                nid,
+                &capacity,
+                &carrier_delta,
+                now_ms,
+            );
+            let _ = flush_node_carrier_usage(state, tenant_id, nid).await;
+        }
     }
 
     let mut sync_users: Vec<ObjectId> = Vec::new();
@@ -2737,6 +4865,7 @@ mod tests {
                 ss2022_server_psk: Some("TOP_SECRET_SS2022_PSK".into()),
                 hysteria2_obfs_password: None,
                 enabled_protocols: vec!["vless_reality".into()],
+                carrier_config: None,
             }),
             vpn_traffic_multiplier: 1.0,
             status: AgentStatus::Online,
@@ -3549,6 +5678,7 @@ mod tests {
             ss2022_server_psk: None,
             hysteria2_obfs_password: Some("sal-secret-123".into()),
             enabled_protocols: vec!["hysteria2".into()],
+            carrier_config: None,
         });
 
         // 1. Identical status report -> no changes, sync_scope = None (prevents WS ping-pong!)
@@ -4164,6 +6294,7 @@ mod tests {
             updated_at: None,
             groups: vec![],
             rules: vec!["MATCH,DIRECT".into()],
+            ..Default::default()
         };
         let xboard_tpl = VpnTemplatePayloadWire {
             id: "xboard".into(),
@@ -4173,6 +6304,7 @@ mod tests {
             updated_at: None,
             groups: vec![],
             rules: vec!["MATCH,DIRECT".into()],
+            ..Default::default()
         };
         let catalog = vec![xboard_tpl.clone(), none_tpl.clone(), corp_tpl.clone()];
 
@@ -4220,5 +6352,1247 @@ mod tests {
         apply_active_template_metadata(&mut payload, &catalog, None);
         assert_eq!(payload.template_id.as_deref(), Some("xboard"));
         assert_eq!(payload.template_sha256.as_deref(), Some(xboard_tpl.sha256.as_str()));
+    }
+
+    #[test]
+    fn carrier_quota_hard_exhausted_propagates_to_auth_table_and_topology_schedule_hint() {
+        use chrono::{TimeZone, Utc};
+        use meshharbor_remote_control::models::TrafficPolicy;
+
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let secret = [0x33u8; 32];
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 4, 16, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let period_start_ms = billing_period_start_ms(now_ms, 1);
+
+        let mut exit_node =
+            mk_vpn_node(tid, "hk-iplc", "100.64.0.50", VpnNodeRole::Exit, Some("HK"), false);
+        let nid = exit_node.id.unwrap();
+        let capacity = VpnNodeCapacity {
+            priority: 85,
+            cpu_cores: Some(8),
+            memory_mb: None, // fall back to live host_ram_mb
+            max_bandwidth_mbps: Some(100), // 12.5 MB/s
+            billing_mode: CarrierBillingMode::Bidirectional2x,
+            monthly_quota_bytes: Some(1_000_000_000), // 1 GB
+            quota_reset_day: 1,
+            soft_limit_pct: 80,
+            hard_limit_pct: 95,
+            traffic_policy: TrafficPolicy::InteractiveOnly,
+        };
+        exit_node
+            .vpn_node_secret_config
+            .as_mut()
+            .unwrap()
+            .carrier_config = Some(capacity.clone());
+
+        let tracker = NodeCarrierTelemetryTracker::new();
+        // Start with 450 MB physical (2x = 900 MB billed = 90% -> soft_throttled, NOT hard_exhausted)
+        let persisted = VpnNodeCarrierUsageDoc {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_id: nid,
+            period_start_ms,
+            used_tx_bytes: 150_000_000,
+            used_rx_bytes: 300_000_000,
+            used_bytes_billed: 900_000_000,
+            calibrated_offset_bytes: 0,
+            updated_at: now_ms_truncated(),
+        };
+        tracker.hydrate_persisted_if_absent(tid, nid, Some(&persisted));
+
+        // Sample 1: 10 MB TX + 10 MB RX -> +40 MB billed => 940 MB (94%, soft only; 10 MB left before 950 MB hard)
+        let d1 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 10_000_000,
+                downlink_bytes: 10_000_000,
+                live_tx_bps: 3_125_000, // 25% of 100 Mbps
+                live_rx_bps: 6_250_000, // 50% of 100 Mbps -> peak 50%
+                host_cpu_cores: Some(4), // overridden by configured cpu_cores = 8
+                host_memory_mb: Some(16_384), // adopted since configured memory_mb = None
+                host_cpu_pct: Some(32), // quantizes to 30%
+                host_mem_pct: Some(48), // quantizes to 50%
+            },
+            now_ms,
+        );
+        assert!(d1.flush_pg_now);
+        assert!(d1.notify_topology);
+        assert!(!d1.push_node_auth_now);
+
+        let mut usage_map = HashMap::new();
+        usage_map.insert(nid, persisted.clone());
+        let topo_soft = build_topology_payload_pure_with_carrier(
+            tid,
+            uid,
+            true,
+            false,
+            &secret,
+            now_ms as u64,
+            None,
+            std::slice::from_ref(&exit_node),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            vec![],
+            0,
+            None,
+            &usage_map,
+            Some(&tracker),
+        );
+        let hint_soft = topo_soft.exits[0]
+            .schedule_hint
+            .as_ref()
+            .expect("schedule_hint present");
+        assert_eq!(hint_soft.priority, 85);
+        assert_eq!(hint_soft.cpu_cores, Some(8)); // configured override wins
+        assert_eq!(hint_soft.memory_mb, Some(16_384)); // live fallback wins
+        assert_eq!(hint_soft.max_bandwidth_mbps, Some(100));
+        assert_eq!(hint_soft.traffic_policy, TrafficPolicy::InteractiveOnly);
+        assert_eq!(hint_soft.bw_util_pct, 50);
+        assert_eq!(hint_soft.cpu_util_pct, 30);
+        assert_eq!(hint_soft.mem_util_pct, 50);
+        assert_eq!(hint_soft.quota_used_pct, Some(95)); // 94% rounds to 95% 5%-bucket
+        assert_eq!(hint_soft.quota_elapsed_pct, 50); // Apr 16 of 30-day Apr = 50%
+        assert!(hint_soft.soft_throttled);
+        assert!(!hint_soft.hard_exhausted);
+
+        let members = vec![TenantMemberVpnContext {
+            user_id: uid,
+            is_admin: true,
+            grant: None,
+        }];
+        let auth_soft = build_node_auth_table_pure_with_carrier(
+            tid,
+            &exit_node,
+            1,
+            &secret,
+            now_ms as u64,
+            &members,
+            std::slice::from_ref(&exit_node),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            Some(&persisted),
+            Some(&tracker),
+        )
+        .unwrap();
+        assert_eq!(
+            auth_soft.carrier_billing_mode,
+            CarrierBillingMode::Bidirectional2x
+        );
+        assert_eq!(auth_soft.carrier_hard_remaining_bytes, Some(10_000_000));
+        assert!(!auth_soft.carrier_hard_exhausted);
+        assert_eq!(auth_soft.carrier_period_uplink_bytes, 160_000_000);
+        assert_eq!(auth_soft.carrier_period_downlink_bytes, 310_000_000);
+
+        // Sample 2 (only 10 s later, INSIDE 30 s cooldown!): +5 MB TX + 5 MB RX => +20 MB billed = 960 MB (>= 950 MB hard!)
+        // Crossing hard_exhausted MUST bypass cooldown, flush PG, push auth table, AND notify topology!
+        let d2 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 5_000_000,
+                downlink_bytes: 5_000_000,
+                live_tx_bps: 3_125_000,
+                live_rx_bps: 6_250_000,
+                host_cpu_cores: Some(4),
+                host_memory_mb: Some(16_384),
+                host_cpu_pct: Some(32),
+                host_mem_pct: Some(48),
+            },
+            now_ms + 10_000,
+        );
+        assert!(d2.flush_pg_now);
+        assert!(d2.notify_topology);
+        assert!(d2.push_node_auth_now);
+        assert!(d2.hard_exhausted);
+
+        let auth_hard = build_node_auth_table_pure_with_carrier(
+            tid,
+            &exit_node,
+            1,
+            &secret,
+            (now_ms + 10_000) as u64,
+            &members,
+            std::slice::from_ref(&exit_node),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            Some(&persisted),
+            Some(&tracker),
+        )
+        .unwrap();
+        assert_eq!(auth_hard.carrier_hard_remaining_bytes, Some(0));
+        assert!(auth_hard.carrier_hard_exhausted);
+        assert_eq!(auth_hard.carrier_period_uplink_bytes, 165_000_000);
+        assert_eq!(auth_hard.carrier_period_downlink_bytes, 315_000_000);
+
+        let topo_hard = build_topology_payload_pure_with_carrier(
+            tid,
+            uid,
+            true,
+            false,
+            &secret,
+            (now_ms + 10_000) as u64,
+            None,
+            std::slice::from_ref(&exit_node),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            vec![],
+            0,
+            None,
+            &usage_map,
+            Some(&tracker),
+        );
+        let hint_hard = topo_hard.exits[0].schedule_hint.as_ref().unwrap();
+        assert!(hint_hard.soft_throttled);
+        assert!(hint_hard.hard_exhausted);
+        // Secret keys MUST still NEVER appear in VpnTopology JSON.
+        let topo_json = serde_json::to_string(&topo_hard).unwrap();
+        assert!(!topo_json.contains("TOP_SECRET_PRIV_KEY"));
+        assert!(!topo_json.contains("TOP_SECRET_SS2022_PSK"));
+
+        // Sample 3 (5 s later, unchanged state): zero storm -> no flush (before 60s), no topology, no auth push!
+        let _ = tracker.take_dirty_for_node(tid, nid, now_ms + 10_000);
+        let d3 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 1_000,
+                downlink_bytes: 1_000,
+                live_tx_bps: 3_125_000,
+                live_rx_bps: 6_250_000,
+                host_cpu_cores: Some(4),
+                host_memory_mb: Some(16_384),
+                host_cpu_pct: Some(32),
+                host_mem_pct: Some(48),
+            },
+            now_ms + 15_000,
+        );
+        assert!(!d3.flush_pg_now);
+        assert!(!d3.notify_topology);
+        assert!(!d3.push_node_auth_now);
+    }
+
+    #[test]
+    fn quantized_telemetry_sync_enforces_30s_cooldown_and_60s_flush_cadence() {
+        let tid = ObjectId::new();
+        let nid = ObjectId::new();
+        let capacity = VpnNodeCapacity {
+            max_bandwidth_mbps: Some(100), // 12.5 MB/s
+            monthly_quota_bytes: Some(10_000_000_000),
+            quota_reset_day: 1,
+            soft_limit_pct: 80,
+            hard_limit_pct: 95,
+            ..Default::default()
+        };
+        let tracker = NodeCarrierTelemetryTracker::new();
+        let t0 = 1_750_000_000_000i64;
+
+        // Initial idle baseline (0% bw, 0% cpu, 0% quota) -> no topology storm!
+        let d0 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 0,
+                downlink_bytes: 0,
+                live_tx_bps: 0,
+                live_rx_bps: 0,
+                host_cpu_cores: Some(2),
+                host_memory_mb: Some(2048),
+                host_cpu_pct: Some(5),
+                host_mem_pct: Some(20),
+            },
+            t0,
+        );
+        assert!(!d0.notify_topology);
+        assert!(!d0.push_node_auth_now);
+
+        // At t+10s: CPU spikes to 95% (crosses 15% tier!) -> fires topology sync, starts 30s cooldown.
+        let d1 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 100_000,
+                downlink_bytes: 100_000,
+                live_tx_bps: 0,
+                live_rx_bps: 0,
+                host_cpu_cores: Some(2),
+                host_memory_mb: Some(2048),
+                host_cpu_pct: Some(100),
+                host_mem_pct: Some(20),
+            },
+            t0 + 10_000,
+        );
+        // EMA after 10s (alpha ~0.153): 0.153 * 100 + 0.847 * 5 = 19.6% -> quantizes to 20% (tier 1 != tier 0!)
+        assert!(d1.notify_topology);
+        assert!(d1.flush_pg_now); // first dirty flush (last_flush_ms == 0)
+        let _ = tracker.take_dirty_for_node(tid, nid, t0 + 10_000);
+
+        // At t+20s (only 10s since last sync -> inside 30s cooldown!): CPU rises further -> suppressed!
+        let d2 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 50_000,
+                downlink_bytes: 50_000,
+                live_tx_bps: 0,
+                live_rx_bps: 10_000_000, // 80% BW spike
+                host_cpu_cores: Some(2),
+                host_memory_mb: Some(2048),
+                host_cpu_pct: Some(100),
+                host_mem_pct: Some(20),
+            },
+            t0 + 20_000,
+        );
+        assert!(!d2.notify_topology, "30s cooldown must suppress storm");
+        assert!(!d2.flush_pg_now, "60s flush interval not yet elapsed");
+
+        // At t+45s (35s since last sync >= 30s cooldown!): suppressed tier change now fires!
+        let d3 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 50_000,
+                downlink_bytes: 50_000,
+                live_tx_bps: 0,
+                live_rx_bps: 10_000_000,
+                host_cpu_cores: Some(2),
+                host_memory_mb: Some(2048),
+                host_cpu_pct: Some(100),
+                host_mem_pct: Some(20),
+            },
+            t0 + 45_000,
+        );
+        assert!(d3.notify_topology, "delayed tier change fires after 30s cooldown");
+        assert!(!d3.flush_pg_now, "only 35s since last PG flush");
+
+        // At t+75s (65s since last PG flush >= 60s!): dirty accumulator triggers PG flush!
+        let d4 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 50_000,
+                downlink_bytes: 50_000,
+                live_tx_bps: 0,
+                live_rx_bps: 10_000_000,
+                host_cpu_cores: Some(2),
+                host_memory_mb: Some(2048),
+                host_cpu_pct: Some(100),
+                host_mem_pct: Some(20),
+            },
+            t0 + 75_000,
+        );
+        assert!(d4.flush_pg_now, "60s flush interval triggers PG flush");
+    }
+
+    #[test]
+    fn carrier_utc_rollover_isolates_prior_period_bytes_and_pushes_unblock_auth() {
+        use chrono::{TimeZone, Utc};
+
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let secret = [0x44u8; 32];
+        let apr_30_ms = Utc
+            .with_ymd_and_hms(2026, 4, 30, 23, 59, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let may_1_ms = Utc
+            .with_ymd_and_hms(2026, 5, 1, 0, 0, 5)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let apr_start = billing_period_start_ms(apr_30_ms, 1);
+        let may_start = billing_period_start_ms(may_1_ms, 1);
+        assert!(apr_start < may_start);
+
+        let mut exit_node =
+            mk_vpn_node(tid, "jp-roll", "100.64.0.60", VpnNodeRole::Exit, Some("JP"), false);
+        let nid = exit_node.id.unwrap();
+        let capacity = VpnNodeCapacity {
+            billing_mode: CarrierBillingMode::Bidirectional2x,
+            monthly_quota_bytes: Some(1_000_000_000),
+            quota_reset_day: 1,
+            soft_limit_pct: 80,
+            hard_limit_pct: 95,
+            ..Default::default()
+        };
+        exit_node
+            .vpn_node_secret_config
+            .as_mut()
+            .unwrap()
+            .carrier_config = Some(capacity.clone());
+
+        let tracker = NodeCarrierTelemetryTracker::new();
+        let apr_persisted = VpnNodeCarrierUsageDoc {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_id: nid,
+            period_start_ms: apr_start,
+            used_tx_bytes: 200_000_000,
+            used_rx_bytes: 250_000_000,
+            used_bytes_billed: 900_000_000,
+            calibrated_offset_bytes: 0,
+            updated_at: now_ms_truncated(),
+        };
+        tracker.hydrate_persisted_if_absent(tid, nid, Some(&apr_persisted));
+
+        // Late April: push over 95% hard limit (`false -> true`), leaving both in-flight AND dirty April bytes!
+        let d_apr1 = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 20_000_000,
+                downlink_bytes: 20_000_000,
+                ..Default::default()
+            },
+            apr_30_ms,
+        );
+        assert!(d_apr1.push_node_auth_now);
+        assert!(d_apr1.hard_exhausted);
+
+        // Drain first April batch into in-flight (simulating an in-flight PG flush across midnight).
+        let apr_in_flight = tracker
+            .take_dirty_for_node(tid, nid, apr_30_ms)
+            .expect("april in-flight batch");
+        assert_eq!(apr_in_flight.period_start_ms, apr_start);
+        assert!(!apr_in_flight.is_rollover);
+
+        // Accumulate another unflushed April dirty batch right before midnight.
+        let _ = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 15_000_000,
+                downlink_bytes: 25_000_000,
+                ..Default::default()
+            },
+            apr_30_ms + 30_000,
+        );
+
+        // Even BEFORE any May sample arrives, reading May deltas MUST exclude April dirty + in-flight bytes!
+        assert_eq!(tracker.dirty_deltas_for_period(tid, nid, may_start), (0, 0));
+
+        // Now UTC rolls over to May 1 and a small May sample arrives:
+        // - MUST trigger `push_node_auth_now` (`true -> false` unblock!) + `notify_topology` + `flush_pg_now`.
+        // - MUST keep April dirty & in-flight bytes completely out of May!
+        let d_may = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 1_000_000,
+                downlink_bytes: 2_000_000,
+                ..Default::default()
+            },
+            may_1_ms,
+        );
+        assert!(d_may.push_node_auth_now, "true -> false rollover MUST push node_auth");
+        assert!(!d_may.hard_exhausted);
+        assert!(d_may.notify_topology);
+        assert!(d_may.flush_pg_now);
+
+        // Current-period deltas for May contain ONLY the May sample.
+        assert_eq!(
+            tracker.dirty_deltas_for_period(tid, nid, may_start),
+            (1_000_000, 2_000_000)
+        );
+
+        // Auth table & topology built at May 1 reflect ONLY May traffic and unblocked state.
+        let members = vec![TenantMemberVpnContext {
+            user_id: uid,
+            is_admin: true,
+            grant: None,
+        }];
+        let auth_may = build_node_auth_table_pure_with_carrier(
+            tid,
+            &exit_node,
+            1,
+            &secret,
+            may_1_ms as u64,
+            &members,
+            std::slice::from_ref(&exit_node),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            Some(&apr_persisted),
+            Some(&tracker),
+        )
+        .unwrap();
+        assert!(!auth_may.carrier_hard_exhausted);
+        assert_eq!(auth_may.carrier_period_uplink_bytes, 1_000_000);
+        assert_eq!(auth_may.carrier_period_downlink_bytes, 2_000_000);
+        assert_eq!(
+            auth_may.carrier_hard_remaining_bytes,
+            Some(950_000_000 - 6_000_000)
+        );
+
+        // Late completion of the in-flight April flush returning an April PG doc MUST NOT
+        // regress May's in-memory persisted baseline!
+        tracker.complete_flush_success(tid, nid, apr_in_flight, &apr_persisted);
+        let snap_after_apr_done = tracker.snapshot(tid, nid).unwrap();
+        assert_eq!(snap_after_apr_done.persisted_period_start_ms, may_start);
+        assert_eq!(snap_after_apr_done.persisted_tx_bytes, 0);
+        assert_eq!(snap_after_apr_done.persisted_rx_bytes, 0);
+
+        // Draining dirty batches MUST yield the April rollover batch FIRST, then May's batch SECOND.
+        let b1 = tracker
+            .take_dirty_for_node(tid, nid, may_1_ms)
+            .expect("rollover april batch first");
+        assert!(b1.is_rollover);
+        assert_eq!(b1.period_start_ms, apr_start);
+        assert_eq!((b1.tx_bytes, b1.rx_bytes), (15_000_000, 25_000_000));
+
+        let b2 = tracker
+            .take_dirty_for_node(tid, nid, may_1_ms)
+            .expect("may batch second");
+        assert!(!b2.is_rollover);
+        assert_eq!(b2.period_start_ms, may_start);
+        assert_eq!((b2.tx_bytes, b2.rx_bytes), (1_000_000, 2_000_000));
+
+        // Also test silent-node proactive rollover sweep (`take_rolled_over_hard_exhausted`).
+        let tracker2 = NodeCarrierTelemetryTracker::new();
+        tracker2.hydrate_persisted_if_absent(tid, nid, Some(&apr_persisted));
+        let d_trip = tracker2.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 30_000_000,
+                downlink_bytes: 30_000_000,
+                ..Default::default()
+            },
+            apr_30_ms,
+        );
+        assert!(d_trip.hard_exhausted);
+        assert!(tracker2.take_rolled_over_hard_exhausted(apr_30_ms + 1_000).is_empty());
+        assert_eq!(
+            tracker2.take_rolled_over_hard_exhausted(may_1_ms),
+            vec![(tid, nid)]
+        );
+        // Second sweep is idempotent (already unblocked).
+        assert!(tracker2.take_rolled_over_hard_exhausted(may_1_ms + 60_000).is_empty());
+    }
+
+    #[test]
+    fn carrier_calibration_preserves_concurrent_deltas_and_rejects_stale_flush_restore() {
+        let tid = ObjectId::new();
+        let nid = ObjectId::new();
+        let now_ms = 1_750_000_000_000i64;
+        let period_start_ms = billing_period_start_ms(now_ms, 1);
+        let capacity = VpnNodeCapacity {
+            billing_mode: CarrierBillingMode::Bidirectional2x,
+            monthly_quota_bytes: Some(1_000_000_000),
+            quota_reset_day: 1,
+            soft_limit_pct: 80,
+            hard_limit_pct: 95,
+            ..Default::default()
+        };
+
+        let tracker = NodeCarrierTelemetryTracker::new();
+        // 1. Pre-reset dirty bytes arrive, plus a stale in-flight batch is drained.
+        let _ = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 100_000,
+                downlink_bytes: 200_000,
+                ..Default::default()
+            },
+            now_ms,
+        );
+        let stale_in_flight = tracker
+            .take_dirty_for_node(tid, nid, now_ms)
+            .expect("stale batch");
+
+        let _ = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 200_000_000,
+                downlink_bytes: 300_000_000,
+                ..Default::default()
+            },
+            now_ms + 1_000,
+        );
+        let reset_snap = tracker.snapshot_dirty_for_calibration(tid, nid);
+        assert_eq!(reset_snap.dirty_tx_bytes, 200_000_000);
+        assert_eq!(reset_snap.dirty_rx_bytes, 300_000_000);
+
+        // Concurrent report arrives WHILE the DB reset transaction is in flight!
+        let _ = tracker.record_carrier_sample(
+            tid,
+            nid,
+            &capacity,
+            &VpnNodeCarrierDelta {
+                uplink_bytes: 5_000_000,
+                downlink_bytes: 7_000_000,
+                ..Default::default()
+            },
+            now_ms + 2_000,
+        );
+
+        let reset_doc = VpnNodeCarrierUsageDoc {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_id: nid,
+            period_start_ms,
+            used_tx_bytes: 0,
+            used_rx_bytes: 0,
+            used_bytes_billed: 0,
+            calibrated_offset_bytes: 0,
+            updated_at: now_ms_truncated(),
+        };
+        let _ = tracker.apply_calibration_snapshot(
+            tid,
+            nid,
+            &reset_doc,
+            &capacity,
+            Some(reset_snap),
+            now_ms + 2_500,
+        );
+
+        // Pre-reset (200M, 300M) were subtracted, while concurrent (5M, 7M) survived intact!
+        assert_eq!(
+            tracker.dirty_deltas_for_period(tid, nid, period_start_ms),
+            (5_000_000, 7_000_000)
+        );
+
+        // A stale pre-reset flush failing afterwards MUST NOT restore over the newer calibration!
+        tracker.restore_dirty_for_node(tid, nid, stale_in_flight);
+        assert_eq!(
+            tracker.dirty_deltas_for_period(tid, nid, period_start_ms),
+            (5_000_000, 7_000_000)
+        );
+
+        // 2. Target calibration (`subtract_reset_snapshot = None`) preserves ALL post-flush deltas.
+        let target_doc = VpnNodeCarrierUsageDoc {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_id: nid,
+            period_start_ms,
+            used_tx_bytes: 100_000_000,
+            used_rx_bytes: 100_000_000,
+            used_bytes_billed: 500_000_000,
+            calibrated_offset_bytes: 100_000_000,
+            updated_at: now_ms_truncated(),
+        };
+        let _ = tracker.apply_calibration_snapshot(
+            tid,
+            nid,
+            &target_doc,
+            &capacity,
+            None,
+            now_ms + 3_000,
+        );
+        assert_eq!(
+            tracker.dirty_deltas_for_period(tid, nid, period_start_ms),
+            (5_000_000, 7_000_000)
+        );
+    }
+
+    #[test]
+    fn schedule_hint_hard_exhausted_uses_unrounded_authoritative_threshold() {
+        let now_ms = 1_750_000_000_000i64;
+        let period_start_ms = billing_period_start_ms(now_ms, 1);
+        let capacity = VpnNodeCapacity {
+            monthly_quota_bytes: Some(1_000_000_000),
+            quota_reset_day: 1,
+            soft_limit_pct: 80,
+            hard_limit_pct: 95, // exact hard_bytes = 950_000_000
+            ..Default::default()
+        };
+
+        // 92.6% and 94.9999999% both round to `quota_used_pct == Some(95)`,
+        // yet authoritative `hard_exhausted` MUST stay `false` until `>= 950_000_000`!
+        for billed in [926_000_000u64, 949_999_999u64] {
+            let hint = build_node_schedule_hint(
+                &capacity,
+                EffectiveNodeCarrierUsage {
+                    period_start_ms,
+                    used_tx_bytes: 0,
+                    used_rx_bytes: 0,
+                    calibrated_offset_bytes: 0,
+                    used_bytes_billed: billed,
+                },
+                None,
+                now_ms,
+            );
+            assert_eq!(hint.quota_used_pct, Some(95));
+            assert!(hint.soft_throttled);
+            assert!(
+                !hint.hard_exhausted,
+                "billed={billed} < 950_000_000 must NOT set hard_exhausted despite 95% bucket"
+            );
+        }
+
+        let hint_exact = build_node_schedule_hint(
+            &capacity,
+            EffectiveNodeCarrierUsage {
+                period_start_ms,
+                used_tx_bytes: 0,
+                used_rx_bytes: 0,
+                calibrated_offset_bytes: 0,
+                used_bytes_billed: 950_000_000,
+            },
+            None,
+            now_ms,
+        );
+        assert_eq!(hint_exact.quota_used_pct, Some(95));
+        assert!(hint_exact.hard_exhausted);
+    }
+
+    #[test]
+    fn demoted_node_carrier_settlement_is_bounded_to_grace_window() {
+        let tid = ObjectId::new();
+        let entry_nid = ObjectId::new();
+        let exit_nid = ObjectId::new();
+        let plain_nid = ObjectId::new();
+        let t0 = 1_750_000_000_000i64;
+
+        let carrier_grace = CarrierDemotionGraceTracker::new();
+        let exit_grace = ExitDemotionGraceTracker::new();
+        let nonzero = VpnNodeCarrierDelta {
+            uplink_bytes: 4_000_000,
+            downlink_bytes: 8_000_000,
+            ..Default::default()
+        };
+        let zero = VpnNodeCarrierDelta::default();
+
+        // Entry-only node demoted to None gets bounded carrier settlement within 120 s.
+        carrier_grace.record_demotion(entry_nid, t0);
+        assert!(allow_demoted_carrier_settlement(
+            entry_nid,
+            t0,
+            false,
+            &nonzero,
+            &carrier_grace,
+            &exit_grace,
+            None,
+            t0 + 30_000,
+        ));
+        assert!(
+            !allow_demoted_carrier_settlement(
+                entry_nid,
+                t0,
+                false,
+                &zero,
+                &carrier_grace,
+                &exit_grace,
+                None,
+                t0 + 30_000,
+            ),
+            "zero-byte idle reports from demoted nodes are ignored"
+        );
+        assert!(
+            !allow_demoted_carrier_settlement(
+                entry_nid,
+                t0,
+                false,
+                &nonzero,
+                &carrier_grace,
+                &exit_grace,
+                None,
+                t0 + CARRIER_DEMOTION_GRACE_MS + 1,
+            ),
+            "grace window must expire strictly after 120 s"
+        );
+
+        // Exit node demoted to None also settles carrier bytes via exit demotion grace.
+        exit_grace.record_demotion(exit_nid, 1.5, t0);
+        assert!(allow_demoted_carrier_settlement(
+            exit_nid,
+            t0,
+            false,
+            &nonzero,
+            &carrier_grace,
+            &exit_grace,
+            None,
+            t0 + 60_000,
+        ));
+
+        // Cross-pod fallback: recent `updated_at` with persisted VPN config/usage is allowed
+        // within 120 s, but a plain non-VPN node with no VPN config/usage is rejected.
+        assert!(allow_demoted_carrier_settlement(
+            plain_nid,
+            t0,
+            true,
+            &nonzero,
+            &carrier_grace,
+            &exit_grace,
+            None,
+            t0 + 15_000,
+        ));
+        assert!(!allow_demoted_carrier_settlement(
+            plain_nid,
+            t0,
+            false,
+            &nonzero,
+            &carrier_grace,
+            &exit_grace,
+            None,
+            t0 + 15_000,
+        ));
+        assert!(!allow_demoted_carrier_settlement(
+            plain_nid,
+            t0,
+            true,
+            &nonzero,
+            &carrier_grace,
+            &exit_grace,
+            None,
+            t0 + CARRIER_DEMOTION_GRACE_MS + 1,
+        ));
+
+        // Recording a demoted settlement must accumulate dirty bytes WITHOUT sliding `last_sample_ms`.
+        let tracker = NodeCarrierTelemetryTracker::new();
+        let cap = VpnNodeCapacity::default();
+        let _ = tracker.record_carrier_sample(tid, entry_nid, &cap, &nonzero, t0);
+        assert_eq!(tracker.snapshot(tid, entry_nid).unwrap().last_sample_ms, t0);
+        tracker.record_demoted_carrier_settlement(tid, entry_nid, &cap, &nonzero, t0 + 90_000);
+        let snap = tracker.snapshot(tid, entry_nid).unwrap();
+        assert_eq!(
+            snap.last_sample_ms, t0,
+            "demoted settlement must not extend last_sample_ms"
+        );
+        assert_eq!(
+            tracker.dirty_deltas_for_period(tid, entry_nid, billing_period_start_ms(t0, 1)),
+            (8_000_000, 16_000_000)
+        );
+    }
+
+    fn mk_test_user(
+        id: ObjectId,
+        state: AccountApprovalState,
+        deleted: bool,
+    ) -> User {
+        let now = now_ms_truncated();
+        User {
+            id: Some(id),
+            security_rev: Some(1),
+            email: format!("u-{}@itachi.fans", id.to_hex()),
+            unverified_email: None,
+            username: format!("u_{}", &id.to_hex()[..6]),
+            display_name: "Test User".into(),
+            avatar: None,
+            bio: None,
+            password_hash: None,
+            status: Default::default(),
+            presence: Default::default(),
+            locale: "en-US".into(),
+            timezone: "UTC".into(),
+            is_verified: true,
+            account_approval: meshharbor_db::models::user::AccountApproval {
+                state,
+                reviewed_by: None,
+                reviewed_at: None,
+                revision: 1,
+            },
+            is_mfa_enabled: false,
+            last_active_at: None,
+            oauth_providers: Vec::new(),
+            notification_preferences: Default::default(),
+            tutorial: Default::default(),
+            signup_attribution: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: deleted.then_some(now),
+        }
+    }
+
+    fn mk_test_grant(
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+        exits: Vec<ObjectId>,
+        entries: Vec<ObjectId>,
+        allow_direct_exit: bool,
+        credential_rev: u64,
+        suspended: bool,
+        expires_at_ms: Option<i64>,
+    ) -> VpnUserGrant {
+        let now = now_ms_truncated();
+        VpnUserGrant {
+            id: Some(ObjectId::new()),
+            tenant_id,
+            user_id,
+            allowed_exit_node_ids: exits,
+            allowed_entry_node_ids: entries,
+            allow_direct_exit,
+            credential_rev,
+            speed_limit_mbps: None,
+            traffic_quota_bytes: None,
+            traffic_used_bytes: 0,
+            traffic_reset_day: 1,
+            traffic_period_start_ms: 0,
+            device_limit: None,
+            max_concurrent_flows: None,
+            expires_at_ms,
+            suspended,
+            updated_by: ObjectId::new(),
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn cross_tenant_auth_table_mints_credentials_matching_hub_topology_and_excludes_inactive() {
+        let hub_tid = ObjectId::new();
+        let admin_uid = ObjectId::new();
+        let chentao_uid = ObjectId::new();
+        let suspended_uid = ObjectId::new();
+        let expired_uid = ObjectId::new();
+        let deleted_uid = ObjectId::new();
+        let pending_uid = ObjectId::new();
+        let secret = [0x42u8; 32];
+        let now_ms: u64 = 1_760_000_000_000;
+        let now_i64 = now_ms as i64;
+
+        let exit_chentao = mk_vpn_node(
+            hub_tid,
+            "houston-chentao",
+            "100.64.0.10",
+            VpnNodeRole::Exit,
+            Some("US"),
+            false,
+        );
+        let exit_zhida = mk_vpn_node(
+            hub_tid,
+            "houston-zhida",
+            "100.64.0.11",
+            VpnNodeRole::Exit,
+            Some("US"),
+            false,
+        );
+        let entry_gz = mk_vpn_node(
+            hub_tid,
+            "po0-gz",
+            "100.64.0.20",
+            VpnNodeRole::Entry,
+            Some("CN"),
+            false,
+        );
+        let live_nodes = vec![exit_chentao.clone(), exit_zhida.clone(), entry_gz.clone()];
+        let exit_chentao_id = exit_chentao.id.unwrap();
+        let entry_gz_id = entry_gz.id.unwrap();
+
+        let chentao_grant = mk_test_grant(
+            hub_tid,
+            chentao_uid,
+            vec![exit_chentao_id],
+            vec![entry_gz_id],
+            false,
+            3,
+            false,
+            Some(now_i64 + 86_400_000),
+        );
+        let grants = vec![
+            chentao_grant.clone(),
+            mk_test_grant(
+                hub_tid,
+                suspended_uid,
+                vec![exit_chentao_id],
+                vec![entry_gz_id],
+                false,
+                1,
+                true,
+                None,
+            ),
+            mk_test_grant(
+                hub_tid,
+                expired_uid,
+                vec![exit_chentao_id],
+                vec![entry_gz_id],
+                false,
+                1,
+                false,
+                Some(now_i64 - 1_000),
+            ),
+            mk_test_grant(
+                hub_tid,
+                deleted_uid,
+                vec![exit_chentao_id],
+                vec![entry_gz_id],
+                false,
+                1,
+                false,
+                None,
+            ),
+            mk_test_grant(
+                hub_tid,
+                pending_uid,
+                vec![exit_chentao_id],
+                vec![entry_gz_id],
+                false,
+                1,
+                false,
+                None,
+            ),
+        ];
+
+        let cross_users = HashMap::from([
+            (chentao_uid, mk_test_user(chentao_uid, AccountApprovalState::Approved, false)),
+            (suspended_uid, mk_test_user(suspended_uid, AccountApprovalState::Approved, false)),
+            (expired_uid, mk_test_user(expired_uid, AccountApprovalState::Approved, false)),
+            (deleted_uid, mk_test_user(deleted_uid, AccountApprovalState::Approved, true)),
+            (pending_uid, mk_test_user(pending_uid, AccountApprovalState::Pending, false)),
+        ]);
+
+        // Only `admin` is a member of `hub_tid`; `chentao` is a cross-tenant grantee.
+        let contexts = build_member_and_cross_tenant_contexts(
+            admin_uid,
+            &[(admin_uid, permissions::ADMINISTRATOR)],
+            &grants,
+            &cross_users,
+            true,
+            now_i64,
+        );
+        assert_eq!(contexts.len(), 2, "must include admin + active approved chentao only");
+        let chentao_ctx = contexts.iter().find(|c| c.user_id == chentao_uid).unwrap();
+        assert!(!chentao_ctx.is_admin, "cross-tenant grantee must NEVER be admin");
+
+        // 1. Exit node `houston-chentao` auth table recognizes chentao and matches topology token!
+        let exit_table = build_node_auth_table_pure(
+            hub_tid,
+            &exit_chentao,
+            10,
+            &secret,
+            now_ms,
+            &contexts,
+            &live_nodes,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let exit_entry = exit_table
+            .entries
+            .iter()
+            .find(|e| e.user_id == chentao_uid.to_hex())
+            .expect("houston-chentao must authenticate cross-tenant grantee chentao");
+        assert!(!exit_entry.is_admin);
+        assert!(!exit_entry.allow_direct_exit);
+        assert_eq!(exit_entry.credential_rev, 3);
+        assert_eq!(exit_entry.authorized_entry_ips, vec!["100.64.0.20".to_string()]);
+
+        // 2. Entry node `po0-gz` auth table authorizes chentao strictly to `houston-chentao` (NOT `houston-zhida`).
+        let entry_table = build_node_auth_table_pure(
+            hub_tid,
+            &entry_gz,
+            10,
+            &secret,
+            now_ms,
+            &contexts,
+            &live_nodes,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let gz_entry = entry_table
+            .entries
+            .iter()
+            .find(|e| e.user_id == chentao_uid.to_hex())
+            .expect("po0-gz must authenticate cross-tenant grantee chentao");
+        assert_eq!(gz_entry.allowed_exit_ids, vec![exit_chentao_id.to_hex()]);
+        assert_eq!(gz_entry.allowed_exit_ips, vec!["100.64.0.10".to_string()]);
+        assert!(gz_entry.relay_token_hex.is_some());
+
+        // 3. Unrelated exit `houston-zhida` MUST NOT include chentao!
+        let zhida_table = build_node_auth_table_pure(
+            hub_tid,
+            &exit_zhida,
+            10,
+            &secret,
+            now_ms,
+            &contexts,
+            &live_nodes,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            zhida_table.entries.iter().all(|e| e.user_id != chentao_uid.to_hex()),
+            "unauthorized exit must not receive cross-tenant grantee credentials"
+        );
+
+        // 4. Hub-resolved topology token matches node auth table SHA-256 hash byte-for-byte.
+        let topo = build_topology_payload_pure(
+            hub_tid,
+            chentao_uid,
+            false,
+            false,
+            &secret,
+            now_ms,
+            Some(&chentao_grant),
+            &live_nodes,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            Vec::new(),
+        );
+        assert_eq!(topo.tenant_id, hub_tid.to_hex());
+        assert!(!topo.is_admin);
+        assert_eq!(topo.exits.len(), 1);
+        assert_eq!(topo.exits[0].node_id, exit_chentao_id.to_hex());
+        assert_eq!(topo.entries.len(), 1);
+        assert_eq!(topo.entries[0].node_id, entry_gz_id.to_hex());
+        assert_eq!(
+            meshharbor_services::dao::vpn::vpn_token_sha256_hex(&topo.user_vpn_token),
+            exit_entry.token_sha256
+        );
+        assert_eq!(
+            gz_entry.relay_token_hex.as_deref(),
+            Some(topo.user_vpn_token.as_str())
+        );
+    }
+
+    #[test]
+    fn hub_tenant_fallback_resolves_only_when_own_tenant_has_no_grant_and_no_active_vpn_nodes() {
+        let own_tid = ObjectId::new();
+        let hub_tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let exit_id = ObjectId::new();
+        let now_ms: i64 = 1_760_000_000_000;
+
+        let client_only_node = mk_vpn_node(
+            own_tid,
+            "Chentaos-Mac-mini",
+            "100.64.1.2",
+            VpnNodeRole::None,
+            None,
+            false,
+        );
+        let own_active_exit = mk_vpn_node(
+            own_tid,
+            "own-vps",
+            "100.64.1.3",
+            VpnNodeRole::Exit,
+            Some("US"),
+            false,
+        );
+        let own_temp_exit = mk_vpn_node(
+            own_tid,
+            "guest-vps",
+            "100.64.1.4",
+            VpnNodeRole::Exit,
+            Some("US"),
+            true,
+        );
+
+        let active_hub_grant = mk_test_grant(
+            hub_tid,
+            uid,
+            vec![exit_id],
+            vec![],
+            true,
+            1,
+            false,
+            None,
+        );
+        let suspended_hub_grant = mk_test_grant(
+            hub_tid,
+            uid,
+            vec![exit_id],
+            vec![],
+            true,
+            2,
+            true,
+            None,
+        );
+        let expired_hub_grant = mk_test_grant(
+            hub_tid,
+            uid,
+            vec![exit_id],
+            vec![],
+            true,
+            2,
+            false,
+            Some(now_ms - 1),
+        );
+        let own_grant = mk_test_grant(own_tid, uid, vec![], vec![], false, 1, false, None);
+
+        // 1. Personal tenant with only client node (role=None) and no grant -> resolves hub grant!
+        let mixed_hub_grants = [
+            suspended_hub_grant.clone(),
+            expired_hub_grant.clone(),
+            active_hub_grant.clone(),
+        ];
+        let picked = select_effective_vpn_hub_grant(
+            own_tid,
+            None,
+            std::slice::from_ref(&client_only_node),
+            &HashSet::new(),
+            &mixed_hub_grants,
+            now_ms,
+        );
+        assert_eq!(picked.map(|g| g.tenant_id), Some(hub_tid));
+
+        // 2. Only suspended/expired hub grants -> returns None (fail-closed).
+        let inactive_hub_grants = [suspended_hub_grant, expired_hub_grant];
+        assert!(
+            select_effective_vpn_hub_grant(
+                own_tid,
+                None,
+                std::slice::from_ref(&client_only_node),
+                &HashSet::new(),
+                &inactive_hub_grants,
+                now_ms,
+            )
+            .is_none()
+        );
+
+        // 3. Own tenant HAS an active permanent VPN node -> stays local (returns None).
+        assert!(
+            select_effective_vpn_hub_grant(
+                own_tid,
+                None,
+                &[client_only_node.clone(), own_active_exit],
+                &HashSet::new(),
+                std::slice::from_ref(&active_hub_grant),
+                now_ms,
+            )
+            .is_none()
+        );
+
+        // 4. Own tenant HAS an explicit grant row -> stays local (returns None).
+        assert!(
+            select_effective_vpn_hub_grant(
+                own_tid,
+                Some(&own_grant),
+                std::slice::from_ref(&client_only_node),
+                &HashSet::new(),
+                std::slice::from_ref(&active_hub_grant),
+                now_ms,
+            )
+            .is_none()
+        );
+
+        // 5. Own tenant with only a temporary/invited VPN node still falls back cleanly.
+        let picked_with_temp = select_effective_vpn_hub_grant(
+            own_tid,
+            None,
+            &[client_only_node, own_temp_exit],
+            &HashSet::new(),
+            std::slice::from_ref(&active_hub_grant),
+            now_ms,
+        );
+        assert_eq!(picked_with_temp.map(|g| g.tenant_id), Some(hub_tid));
     }
 }

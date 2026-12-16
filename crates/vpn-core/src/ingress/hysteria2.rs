@@ -24,7 +24,7 @@ use crate::flow_proto::{AuthenticatedUser, FlowRevokeWatch, NodeAuthTable};
 use crate::ingress::{
     INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, INGRESS_MAX_HY2_STREAMS_PER_CONN,
     INGRESS_MAX_HY2_UDP_SESSIONS_PER_CONN, IngressRouter, IngressServerHandle,
-    relay_tcp_with_quota,
+    relay_tcp_with_quota_and_carrier,
 };
 use crate::outbounds::hysteria2::{
     HY2_AUTH_SUCCESS_STATUS, HY2_FRAG_MAX_BYTES, HY2_FRAG_MAX_ENTRIES, HY2_FRAG_TTL,
@@ -478,6 +478,18 @@ async fn handle_hy2_tcp_stream(
         return Ok(());
     }
 
+    if auth_table.is_carrier_hard_exhausted() {
+        let msg = "node carrier traffic quota hard-exhausted";
+        let mb = msg.as_bytes();
+        let mut resp = vec![0x01u8];
+        let _ = encode_quic_varint(mb.len() as u64, &mut resp);
+        resp.extend_from_slice(mb);
+        resp.push(0x00);
+        let _ = send.write_all(&resp).await;
+        let _ = send.finish();
+        return Ok(());
+    }
+
     let mut permit = match auth_table.check_and_acquire_flow(&user.user_id, Some(client_ip)) {
         Ok(p) => p,
         Err(reason) => {
@@ -538,7 +550,14 @@ async fn handle_hy2_tcp_stream(
     // TCPResponse OK: [status=0x00, msg_len=0, pad_len=0]
     send.write_all(&[0x00, 0x00, 0x00]).await?;
     let mut client_stream = QuicBiStream { send, recv };
-    relay_tcp_with_quota(&mut client_stream, &mut outbound, &mut revoke, &permit).await;
+    relay_tcp_with_quota_and_carrier(
+        &mut client_stream,
+        &mut outbound,
+        &mut revoke,
+        &permit,
+        Some(auth_table.carrier_meter().as_ref()),
+    )
+    .await;
     Ok(())
 }
 
@@ -608,6 +627,11 @@ async fn run_hy2_udp_loop(
             continue;
         };
 
+        if auth_table.is_carrier_hard_exhausted() {
+            drop(sem_permit);
+            continue;
+        }
+
         let Ok(quota_permit) = auth_table.check_and_acquire_flow(&user.user_id, Some(client_ip))
         else {
             drop(sem_permit);
@@ -622,6 +646,7 @@ async fn run_hy2_udp_loop(
         let session_id = frame.session_id;
         let conn_c = conn.clone();
         let user_c = user.clone();
+        let auth_c = Arc::clone(&auth_table);
         let router_c = Arc::clone(&router);
         let exit_c = default_exit_id.clone();
         let mut revoke_c = revoke.clone();
@@ -707,6 +732,9 @@ async fn run_hy2_udp_loop(
                             }
                             msg = rx.recv() => {
                                 let Some((data, dst)) = msg else { break };
+                                if auth_c.is_carrier_hard_exhausted() {
+                                    break;
+                                }
                                 idle_state.record_activity(idle_sleep.as_mut());
                                 if !permit.consume_tx(data.len()).await {
                                     break;
@@ -721,10 +749,16 @@ async fn run_hy2_udp_loop(
                                 ) {
                                     break;
                                 }
+                                if !auth_c.record_carrier_bytes(data.len() as u64, 0) {
+                                    break;
+                                }
                             }
                             res = udp.recv_from(&mut rbuf) => {
                                 match res {
                                     Ok((n, src)) => {
+                                        if auth_c.is_carrier_hard_exhausted() {
+                                            break;
+                                        }
                                         idle_state.record_activity(idle_sleep.as_mut());
                                         if !permit.consume_rx(n).await {
                                             break;
@@ -742,6 +776,9 @@ async fn run_hy2_udp_loop(
                                                 if conn_c.send_datagram(Bytes::from(d)).is_err() {
                                                     return;
                                                 }
+                                            }
+                                            if !auth_c.record_carrier_bytes(0, n as u64) {
+                                                break;
                                             }
                                         }
                                     }

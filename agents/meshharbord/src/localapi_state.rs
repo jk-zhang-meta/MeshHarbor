@@ -5038,6 +5038,40 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    async fn vpn_close_connections(&self, connection_id: Option<&str>) -> Response {
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "Smart VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_close_connections(connection_id).await {
+            Ok(status) => {
+                self.bump_vpn();
+                Response::VpnStatus(Box::new(status))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_sync_core(&self) -> Response {
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "Smart VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_sync_core().await {
+            Ok(status) => {
+                self.bump_vpn();
+                Response::VpnStatus(Box::new(status))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
         if self.is_macos_delegated_mode() {
             return Err(EventSubscribeError::Unsupported(
@@ -5158,11 +5192,17 @@ fn vpn_semantic_hash(st: &LocalVpnStatus) -> u64 {
     st.cn_bypass.hash(&mut h);
     st.adblock_enabled.hash(&mut h);
     st.ipv6_policy.hash(&mut h);
+    st.custom_rules.hash(&mut h);
+    st.active_rules.hash(&mut h);
     st.applied_rev.hash(&mut h);
     st.apply_state.hash(&mut h);
     st.apply_error.hash(&mut h);
     st.topology_loaded.hash(&mut h);
     st.last_error.hash(&mut h);
+    st.core_engine.hash(&mut h);
+    st.core_version.hash(&mut h);
+    st.core_installed.hash(&mut h);
+    st.tls_fallback_enabled.hash(&mut h);
     st.active_paths.len().hash(&mut h);
     for p in &st.active_paths {
         p.group.hash(&mut h);
@@ -5170,17 +5210,35 @@ fn vpn_semantic_hash(st: &LocalVpnStatus) -> u64 {
         p.exit_node_id.hash(&mut h);
         p.healthy.hash(&mut h);
     }
-    if let Some(groups) = st.groups.as_array() {
+    let groups_arr = st
+        .groups
+        .as_array()
+        .or_else(|| st.groups.get("groups").and_then(|v| v.as_array()));
+    if let Some(groups) = groups_arr {
         groups.len().hash(&mut h);
         for g in groups {
             g.get("name").and_then(|v| v.as_str()).hash(&mut h);
+            g.get("type")
+                .or_else(|| g.get("kind"))
+                .and_then(|v| v.as_str())
+                .hash(&mut h);
             g.get("selected").and_then(|v| v.as_str()).hash(&mut h);
             if let Some(members) = g.get("members").and_then(|v| v.as_array()) {
                 members.len().hash(&mut h);
                 for m in members {
-                    m.get("name").and_then(|v| v.as_str()).hash(&mut h);
+                    m.get("name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| m.as_str())
+                        .hash(&mut h);
                 }
             }
+        }
+    }
+    if let Some(outbounds) = st.groups.get("outbounds").and_then(|v| v.as_array()) {
+        outbounds.len().hash(&mut h);
+        for ob in outbounds {
+            ob.get("name").and_then(|v| v.as_str()).hash(&mut h);
+            ob.get("type").and_then(|v| v.as_str()).hash(&mut h);
         }
     }
     h.finish()
@@ -15568,6 +15626,130 @@ mod tests {
         let mut switched = base.clone();
         switched.active_paths[0].target = "SG-1".into();
         assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&switched));
+    }
+
+    #[test]
+    fn vpn_semantic_hash_detects_mihomo_object_group_selection_and_ignores_rtt_jitter() {
+        let base = LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            groups: serde_json::json!({
+                "groups": [
+                    {
+                        "name": "♻️ 自动选择",
+                        "type": "url-test",
+                        "selected": "HK-01",
+                        "members": [
+                            { "name": "HK-01", "rtt_ms": 25, "error": null },
+                            { "name": "JP-01", "rtt_ms": 55, "error": null }
+                        ]
+                    }
+                ],
+                "outbounds": [
+                    { "name": "HK-01", "type": "Socks5", "rtt_ms": 25 },
+                    { "name": "JP-01", "type": "Socks5", "rtt_ms": 55 }
+                ]
+            }),
+            ..Default::default()
+        };
+
+        // RTT jitter inside both `groups[*].members[*].rtt_ms` and `outbounds[*].rtt_ms`
+        // must NOT change the semantic hash.
+        let mut jittered = base.clone();
+        jittered.groups = serde_json::json!({
+            "groups": [
+                {
+                    "name": "♻️ 自动选择",
+                    "type": "url-test",
+                    "selected": "HK-01",
+                    "members": [
+                        { "name": "HK-01", "rtt_ms": 38, "error": null },
+                        { "name": "JP-01", "rtt_ms": 49, "error": null }
+                    ]
+                }
+            ],
+            "outbounds": [
+                { "name": "HK-01", "type": "Socks5", "rtt_ms": 38 },
+                { "name": "JP-01", "type": "Socks5", "rtt_ms": 49 }
+            ]
+        });
+        assert_eq!(vpn_semantic_hash(&base), vpn_semantic_hash(&jittered));
+
+        // Automatic UrlTest / Fallback selection change MUST alter the hash so `vpn_rev` bumps!
+        let mut auto_switched = base.clone();
+        auto_switched.groups["groups"][0]["selected"] = serde_json::json!("JP-01");
+        assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&auto_switched));
+
+        // Outbound topology change MUST also alter the hash.
+        let mut outbound_added = base.clone();
+        outbound_added.groups["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "name": "US-01", "type": "Socks5", "rtt_ms": 130 }));
+        assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&outbound_added));
+    }
+
+    #[test]
+    fn vpn_semantic_hash_tracks_ordered_custom_and_active_rules() {
+        let base = LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            custom_rules: Some(vec![
+                "DOMAIN-SUFFIX,a.example,DIRECT".into(),
+                "DOMAIN-SUFFIX,b.example,REJECT".into(),
+            ]),
+            active_rules: vec![
+                "DOMAIN-SUFFIX,a.example,DIRECT".into(),
+                "DOMAIN-SUFFIX,b.example,REJECT".into(),
+                "MATCH,🐟 漏网之鱼".into(),
+            ],
+            ..Default::default()
+        };
+
+        // Counter/RTT noise with identical rules must not alter the hash.
+        let mut noisy = base.clone();
+        noisy.bytes_tx = 42_000;
+        noisy.bytes_rx = 99_000;
+        noisy.active_flows_tcp = 7;
+        assert_eq!(vpn_semantic_hash(&base), vpn_semantic_hash(&noisy));
+
+        // Adding a custom rule must alter the hash.
+        let mut custom_added = base.clone();
+        custom_added
+            .custom_rules
+            .as_mut()
+            .unwrap()
+            .push("MATCH,DIRECT".into());
+        assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&custom_added));
+
+        // Reordering custom rules must alter the hash (rule precedence is order-sensitive).
+        let mut custom_reordered = base.clone();
+        custom_reordered.custom_rules = Some(vec![
+            "DOMAIN-SUFFIX,b.example,REJECT".into(),
+            "DOMAIN-SUFFIX,a.example,DIRECT".into(),
+        ]);
+        assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&custom_reordered));
+
+        // `None` vs `Some([])` custom rules must be distinguished.
+        let mut custom_none = base.clone();
+        custom_none.custom_rules = None;
+        let mut custom_empty = base.clone();
+        custom_empty.custom_rules = Some(vec![]);
+        assert_ne!(
+            vpn_semantic_hash(&custom_none),
+            vpn_semantic_hash(&custom_empty)
+        );
+
+        // Mutating or reordering active rules alone must alter the hash.
+        let mut active_changed = base.clone();
+        active_changed.active_rules[2] = "MATCH,DIRECT".into();
+        assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&active_changed));
+
+        let mut active_reordered = base.clone();
+        active_reordered.active_rules.swap(0, 1);
+        assert_ne!(vpn_semantic_hash(&base), vpn_semantic_hash(&active_reordered));
     }
 
     /// P1-3-01 — A state transition occurring immediately after

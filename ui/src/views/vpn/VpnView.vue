@@ -2,96 +2,146 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
   <v-container fluid class="pa-3 pa-md-5 vpn-view">
-    <!-- Single-Line Apple Native + Clash Verge Rev Top Bar -->
-    <div class="vpn-top-header mb-4">
-      <div class="d-flex align-center flex-wrap ga-3">
-        <div class="d-flex align-center ga-2">
-          <h1 class="text-h5 font-weight-semibold vpn-page-title">
-            {{ t('mh.vpn.title') }}
-          </h1>
-          <v-chip
-            v-if="vpnStore.isAdmin"
-            size="x-small"
-            variant="tonal"
-            color="primary"
-          >
-            {{ t('mh.vpn.badge.admin') }}
-          </v-chip>
+    <!-- 2-Tier MeshHarbor Native Header (Matches GpuServersView & DevicesView) -->
+    <header class="vpn-header mb-4">
+      <!-- Tier 1: Title, Presence, Zone, Admin + Actions -->
+      <div class="vpn-header-row">
+        <div class="vpn-title-block">
+          <div class="d-flex align-center flex-wrap ga-2">
+            <h1 class="mh-page-title vpn-page-title">
+              {{ t('mh.vpn.title') }}
+            </h1>
+            <span
+              v-if="tenantId"
+              class="mh-presence vpn-live-pill mh-tabular"
+              :class="onlineExitCount > 0 ? 'mh-presence--online vpn-live-pill--online' : 'mh-presence--offline'"
+            >
+              <span class="mh-presence__dot" />
+              {{ t('mh.vpn.home.onlineExitsBadge', { online: onlineExitCount, total: vpnStore.exits.length }) }}
+            </span>
+            <span
+              v-if="tenantId"
+              class="vpn-zone-pill mh-mono"
+              :class="{ 'vpn-zone-pill--active': Boolean(vpnStore.clientRegionCode) }"
+              data-testid="vpn-client-zone-badge"
+            >
+              <v-icon size="13">mdi-map-marker-radius-outline</v-icon>
+              <span>
+                {{
+                  vpnStore.clientRegionCode
+                    ? t('mh.vpn.home.zoneBadge', { zone: vpnStore.clientRegionCode })
+                    : t('mh.vpn.home.zoneAuto')
+                }}
+              </span>
+            </span>
+            <v-chip
+              v-if="vpnStore.isAdmin"
+              size="x-small"
+              variant="tonal"
+              color="primary"
+            >
+              {{ t('mh.vpn.badge.admin') }}
+            </v-chip>
+          </div>
+          <p class="vpn-page-subtitle">
+            {{ t('mh.vpn.subtitle') }}
+          </p>
         </div>
 
-        <!-- Exact 5 Clash Verge Rev Module Tabs: 首页 | 代理 | 连接 | 规则 | 设置 -->
+        <div v-if="tenantId" class="vpn-header-actions">
+          <v-chip
+            v-if="vpnStore.savingProfile"
+            size="small"
+            variant="tonal"
+            color="primary"
+            prepend-icon="mdi-cloud-sync-outline"
+          >
+            {{ t('mh.vpn.profile.saving') }}
+          </v-chip>
+          <v-chip
+            v-else-if="profileSavedNotice"
+            size="small"
+            variant="tonal"
+            color="success"
+            prepend-icon="mdi-check"
+            closable
+            @click:close="profileSavedNotice = null"
+          >
+            {{ profileSavedNotice }}
+          </v-chip>
+          <v-btn
+            variant="outlined"
+            size="small"
+            prepend-icon="mdi-refresh"
+            :loading="vpnStore.loadingTopology || vpnStore.loadingTemplate"
+            @click="refreshAll"
+          >
+            {{ t('common.refresh') }}
+          </v-btn>
+        </div>
+      </div>
+
+      <!-- Tier 2: Full-Width Clean Navigation Tabs -->
+      <div v-if="tenantId" class="vpn-tabs-bar">
         <v-tabs
-          v-if="tenantId"
           v-model="activeTab"
           color="primary"
-          density="compact"
+          density="comfortable"
           class="vpn-module-tabs"
+          data-testid="vpn-module-tabs"
         >
-          <v-tab value="home" prepend-icon="mdi-home-variant-outline">
+          <v-tab
+            value="home"
+            prepend-icon="mdi-home-variant-outline"
+            data-testid="vpn-tab-home"
+          >
             {{ t('mh.vpn.tabs.home') }}
           </v-tab>
-          <v-tab value="proxies" prepend-icon="mdi-earth">
+          <v-tab
+            value="proxies"
+            prepend-icon="mdi-earth"
+            data-testid="vpn-tab-proxies"
+          >
             {{ t('mh.vpn.tabs.proxies') }}
           </v-tab>
-          <v-tab value="connections" prepend-icon="mdi-lan-connect">
+          <v-tab
+            value="connections"
+            prepend-icon="mdi-lan-connect"
+            data-testid="vpn-tab-connections"
+          >
             {{ t('mh.vpn.tabs.connections') }}
-            <v-chip
-              v-if="vpnStore.activePaths.length"
-              size="x-small"
-              variant="tonal"
-              class="ml-1 clash-tabular"
-            >
-              {{ vpnStore.activePaths.length }}
-            </v-chip>
+            <span v-if="connectionsTabBadgeCount > 0" class="vpn-tab-count mh-tabular">
+              {{ connectionsTabBadgeCount }}
+            </span>
           </v-tab>
-          <v-tab value="rules" prepend-icon="mdi-format-list-bulleted-type">
+          <v-tab
+            value="rules"
+            prepend-icon="mdi-format-list-bulleted-type"
+            data-testid="vpn-tab-rules"
+          >
             {{ t('mh.vpn.tabs.rules') }}
-            <v-chip
-              size="x-small"
-              variant="tonal"
-              class="ml-1 clash-tabular"
-            >
+            <span class="vpn-tab-count mh-tabular">
               {{ totalRuleCount }}
-            </v-chip>
+            </span>
           </v-tab>
-          <v-tab value="settings" prepend-icon="mdi-cog-outline">
+          <v-tab
+            value="settings"
+            prepend-icon="mdi-cog-outline"
+            data-testid="vpn-tab-settings"
+          >
             {{ t('mh.vpn.tabs.settings') }}
+          </v-tab>
+          <v-tab
+            v-if="vpnStore.isAdmin"
+            value="admin"
+            prepend-icon="mdi-shield-crown-outline"
+            data-testid="vpn-tab-admin"
+          >
+            {{ t('mh.vpn.tabs.admin') }}
           </v-tab>
         </v-tabs>
       </div>
-
-      <div v-if="tenantId" class="d-flex align-center ga-2">
-        <v-chip
-          v-if="vpnStore.savingProfile"
-          size="small"
-          variant="tonal"
-          color="primary"
-          prepend-icon="mdi-cloud-sync-outline"
-        >
-          {{ t('mh.vpn.profile.saving') }}
-        </v-chip>
-        <v-chip
-          v-else-if="profileSavedNotice"
-          size="small"
-          variant="tonal"
-          color="success"
-          prepend-icon="mdi-check"
-          closable
-          @click:close="profileSavedNotice = null"
-        >
-          {{ profileSavedNotice }}
-        </v-chip>
-        <v-btn
-          variant="outlined"
-          size="small"
-          prepend-icon="mdi-refresh"
-          :loading="vpnStore.loadingTopology || vpnStore.loadingTemplate"
-          @click="refreshAll"
-        >
-          {{ t('common.refresh') }}
-        </v-btn>
-      </div>
-    </div>
+    </header>
 
     <v-alert
       v-if="!tenantId"
@@ -114,205 +164,520 @@
       </v-alert>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 1: 首页 (HOME)
+           TAB 1: HOME — CLASH VERGE REV v2.6.0 3-ROW LAYOUT (NO SUBSCRIPTION, NO CLASH INFO)
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-if="activeTab === 'home'">
-        <div class="vpn-bento-grid mb-4">
-          <!-- Mode & MeshHarbor Smart Route Chain Card -->
-          <div class="vpn-apple-card">
-            <div class="d-flex align-center justify-space-between ga-2 mb-3">
-              <div>
-                <div class="text-caption text-medium-emphasis text-uppercase vpn-overline">
-                  {{ t('mh.vpn.controls.routeMode') }}
+        <div class="vpn-home-layout">
+          <!-- ROW 1: 2 Balanced Cards — Current Proxy & Quick Selector | Proxy Mode & Core Runtime -->
+          <div class="vpn-home-row-2">
+            <!-- CARD 1: Current Proxy & Inline Quick Group/Node Selector -->
+            <section
+              class="vpn-surface vpn-bento-card vpn-mode-card"
+              :class="{ 'vpn-mode-card--online': onlineExitCount > 0 }"
+              data-testid="vpn-home-mode-card"
+            >
+              <div class="vpn-card-head">
+                <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+                  <h2 class="vpn-card-title">
+                    {{ t('mh.vpn.home.currentNodeTitle') }}
+                  </h2>
+                  <span
+                    class="mh-presence vpn-inline-status mh-tabular"
+                    :class="onlineExitCount > 0 ? 'mh-presence--online' : 'mh-presence--offline'"
+                  >
+                    <span class="mh-presence__dot" />
+                    <span>{{ t('mh.vpn.home.onlineExitsBadge', { online: onlineExitCount, total: vpnStore.exits.length }) }}</span>
+                  </span>
                 </div>
-                <div class="text-subtitle-1 font-weight-semibold mt-1">
-                  {{ routeModeTitle }}
+
+                <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+                  <span
+                    class="d-inline-flex"
+                    :title="!canTestAllProxies && testAllDisabledReason ? testAllDisabledReason : undefined"
+                  >
+                    <v-btn
+                      size="x-small"
+                      variant="outlined"
+                      prepend-icon="mdi-flash"
+                      :loading="probingAll"
+                      :disabled="!canTestAllProxies"
+                      data-testid="vpn-home-test-all-btn"
+                      @click="testAllProxies()"
+                    >
+                      {{ t('mh.vpn.actions.probeAll') }}
+                    </v-btn>
+                  </span>
+                  <v-btn
+                    size="x-small"
+                    variant="tonal"
+                    color="primary"
+                    append-icon="mdi-chevron-right"
+                    data-testid="vpn-home-open-proxies-btn"
+                    @click="activeTab = 'proxies'"
+                  >
+                    {{ t('mh.vpn.home.openProxies') }}
+                  </v-btn>
                 </div>
               </div>
-              <v-btn-toggle
-                :model-value="profileDraft.route_mode"
-                mandatory
-                density="compact"
-                color="primary"
-                variant="outlined"
-                divided
-                @update:model-value="(val) => val && onRouteModeChange(String(val) as VpnRouteMode)"
-              >
-                <v-btn value="rule" size="small">{{ t('mh.vpn.routeMode.rule') }}</v-btn>
-                <v-btn value="global" size="small">{{ t('mh.vpn.routeMode.global') }}</v-btn>
-                <v-btn value="direct" size="small">{{ t('mh.vpn.routeMode.direct') }}</v-btn>
-              </v-btn-toggle>
-            </div>
 
-            <!-- MeshHarbor Superpower: Real-Time Smart Route Chain Badge -->
-            <div class="vpn-smart-chain-box" data-testid="vpn-active-path-card">
-              <div class="d-flex align-center justify-space-between ga-2 mb-1">
-                <span class="text-caption text-medium-emphasis d-flex align-center ga-1">
-                  <v-icon size="15" color="primary">mdi-transit-connection-variant</v-icon>
-                  {{ t('mh.vpn.home.smartRouteLabel') }}
+              <!-- Active Exit Hero Line -->
+              <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+                <span
+                  class="vpn-hero-selection text-truncate"
+                  :title="currentMainSelection"
+                  data-testid="vpn-home-active-selection"
+                >
+                  {{ currentMainSelection }}
                 </span>
-                <v-chip
+                <span
                   v-if="primaryActivePath"
-                  size="x-small"
-                  :color="primaryActivePath.healthy ? 'success' : 'error'"
-                  variant="tonal"
-                  class="clash-tabular"
+                  class="vpn-rtt-pill mh-tabular"
+                  :class="rttTierClass(primaryActivePath.rtt_ms)"
                   data-testid="vpn-active-path-rtt"
                 >
                   {{ formatRttMs(primaryActivePath.rtt_ms) }}
-                </v-chip>
-              </div>
-              <div
-                v-if="primaryActivePath"
-                class="text-body-2 font-weight-medium text-mono text-truncate"
-                data-testid="vpn-active-path-summary"
-              >
-                {{ formatSmartChainBadge(primaryActivePath) }}
-              </div>
-              <div v-else class="text-body-2 text-medium-emphasis">
-                {{ t('mh.vpn.home.smartRouteIdle', { online: onlineExitCount, total: vpnStore.exits.length }) }}
-              </div>
-            </div>
-
-            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mt-3">
-              <div class="d-flex align-center ga-3 text-caption text-medium-emphasis clash-tabular">
-                <span>
-                  {{ t('mh.vpn.home.exitsSummary', { online: onlineExitCount, total: vpnStore.exits.length }) }}
                 </span>
-                <span>·</span>
-                <span>
-                  {{ t('mh.vpn.home.currentSelector', { target: currentMainSelection }) }}
+                <span
+                  v-if="primaryActivePath?.traffic_class"
+                  class="vpn-subtle-tag"
+                >
+                  {{ trafficClassMeta(primaryActivePath.traffic_class).label }}
                 </span>
               </div>
-              <v-btn
-                size="small"
-                variant="tonal"
-                color="primary"
-                append-icon="mdi-arrow-right"
-                @click="activeTab = 'proxies'"
-              >
-                {{ t('mh.vpn.home.openProxies') }}
-              </v-btn>
-            </div>
-          </div>
 
-          <!-- Active Server-Hosted Template Card -->
-          <div class="vpn-apple-card">
-            <div class="d-flex align-center justify-space-between ga-2 mb-3">
-              <div>
-                <div class="text-caption text-medium-emphasis text-uppercase vpn-overline">
-                  {{ t('mh.vpn.templates.activeLabel') }}
-                </div>
-                <div class="d-flex align-center ga-2 mt-1">
-                  <span class="text-subtitle-1 font-weight-semibold">
-                    {{ activeTemplateDisplayName }}
-                  </span>
-                  <v-chip
-                    v-if="activeTemplateShaShort"
-                    size="x-small"
-                    variant="outlined"
-                    class="text-mono"
+              <!-- Inline Quick Policy Group + Node Selectors (Updates group_selections immediately) -->
+              <div class="vpn-quick-selector-grid mt-3">
+                <v-select
+                  v-model="quickSelectedGroupName"
+                  :items="quickGroupItems"
+                  item-title="title"
+                  item-value="value"
+                  :label="t('mh.vpn.home.quickGroupLabel')"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  :disabled="!quickGroupItems.length"
+                  data-testid="vpn-home-quick-group-select"
+                />
+                <v-select
+                  :model-value="quickSelectedNodeValue"
+                  :items="quickNodeItems"
+                  item-title="title"
+                  item-value="value"
+                  :label="t('mh.vpn.home.quickNodeLabel')"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  :disabled="!quickActiveGroup || !quickActiveGroup.editable || !quickNodeItems.length"
+                  data-testid="vpn-home-quick-node-select"
+                  @update:model-value="(val) => val && onQuickNodeSelect(String(val))"
+                />
+              </div>
+
+              <!-- Active Route Summary Breadcrumb (Entry hops shown to Admins only) -->
+              <div class="vpn-hero-chain vpn-card-foot-chain" data-testid="vpn-active-path-card">
+                <v-icon size="14" class="text-medium-emphasis flex-shrink-0">
+                  mdi-transit-connection-variant
+                </v-icon>
+                <span
+                  v-if="primaryActivePath"
+                  class="mh-mono text-truncate"
+                  :title="formatHomeActivePathLine(primaryActivePath)"
+                  data-testid="vpn-active-path-summary"
+                >
+                  {{ formatHomeActivePathLine(primaryActivePath) }}
+                </span>
+                <span
+                  v-else
+                  class="text-medium-emphasis"
+                  data-testid="vpn-active-path-summary"
+                >
+                  {{ t('mh.vpn.home.smartRouteIdle', { online: onlineExitCount, total: vpnStore.exits.length }) }}
+                </span>
+              </div>
+            </section>
+
+            <!-- CARD 2: Proxy Mode & Core Runtime -->
+            <section class="vpn-surface vpn-bento-card" data-testid="vpn-home-network-card">
+              <div class="vpn-card-head">
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.home.proxyModeRuntimeTitle') }}
+                </h2>
+                <span class="vpn-subtle-meta">
+                  {{ routeModeLabel }}
+                </span>
+              </div>
+
+              <!-- Clean .mh-segmented [Rule | Global | Direct] + 1-line Description -->
+              <div class="vpn-mode-segment-block">
+                <v-btn-toggle
+                  :model-value="profileDraft.route_mode"
+                  mandatory
+                  density="compact"
+                  variant="outlined"
+                  divided
+                  class="mh-segmented vpn-mode-segmented-full"
+                  data-testid="vpn-route-mode-toggle"
+                  @update:model-value="(val) => val && onRouteModeChange(String(val) as VpnRouteMode)"
+                >
+                  <v-btn value="rule" size="small" class="flex-grow-1">
+                    {{ t('mh.vpn.routeMode.rule') }}
+                  </v-btn>
+                  <v-btn value="global" size="small" class="flex-grow-1">
+                    {{ t('mh.vpn.routeMode.global') }}
+                  </v-btn>
+                  <v-btn value="direct" size="small" class="flex-grow-1">
+                    {{ t('mh.vpn.routeMode.direct') }}
+                  </v-btn>
+                </v-btn-toggle>
+                <p class="vpn-mode-desc">
+                  {{ routeModeTitle }}
+                </p>
+              </div>
+
+              <!-- Clean Compact Runtime Hairline Rows -->
+              <div class="vpn-runtime-list">
+                <div class="vpn-runtime-row" data-testid="vpn-home-core-engine-row">
+                  <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.coreEngineRow') }}</span>
+                  <span
+                    class="mh-presence mh-mono vpn-runtime-engine"
+                    :class="vpnStore.coreInfo.installed ? 'mh-presence--online' : 'mh-presence--stale'"
+                    data-testid="vpn-home-core-badge"
                   >
-                    #{{ activeTemplateShaShort }}
-                  </v-chip>
+                    <span class="mh-presence__dot" />
+                    <span class="text-high-emphasis">{{ coreEngineBadgeLabel }}</span>
+                  </span>
+                </div>
+
+                <div
+                  v-if="showTlsFallbackBadge"
+                  class="vpn-runtime-row"
+                  data-testid="vpn-home-tls-fallback-row"
+                >
+                  <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.tlsFallbackRow') }}</span>
+                  <span class="vpn-tls-pill" data-testid="vpn-home-tls-fallback-badge">
+                    <v-icon size="12">mdi-shield-sync-outline</v-icon>
+                    <span>{{ t('mh.vpn.home.tlsFallbackBadge') }}</span>
+                  </span>
+                </div>
+
+                <div class="vpn-runtime-row">
+                  <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.clientZoneRow') }}</span>
+                  <span class="vpn-runtime-row-val mh-mono">
+                    {{ vpnStore.clientRegionCode || t('mh.vpn.home.zoneAuto') }}
+                  </span>
+                </div>
+
+                <div class="vpn-runtime-row">
+                  <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.activeTemplateRow') }}</span>
+                  <button
+                    type="button"
+                    class="vpn-template-link mh-tabular"
+                    data-testid="vpn-home-template-link"
+                    @click="activeTab = 'proxies'"
+                  >
+                    <span>
+                      {{
+                        t('mh.vpn.home.templateSummaryValue', {
+                          name: activeTemplateDisplayName,
+                          rules: activeTemplateRuleCount,
+                        })
+                      }}
+                    </span>
+                    <v-icon size="14">mdi-arrow-top-right</v-icon>
+                  </button>
+                </div>
+
+                <div class="vpn-runtime-row">
+                  <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.protectionRow') }}</span>
+                  <div class="vpn-runtime-policy-inline">
+                    <span class="vpn-subtle-tag">{{ activeIpv6PolicyLabel }}</span>
+                    <span
+                      class="mh-presence vpn-protection-item"
+                      :class="profileDraft.cn_bypass ? 'mh-presence--online' : 'mh-presence--offline'"
+                    >
+                      <span class="mh-presence__dot" />
+                      <span class="text-high-emphasis">{{ t('mh.vpn.controls.cnBypass') }}</span>
+                    </span>
+                    <span
+                      class="mh-presence vpn-protection-item"
+                      :class="profileDraft.adblock_enabled ? 'mh-presence--online' : 'mh-presence--offline'"
+                    >
+                      <span class="mh-presence__dot" />
+                      <span class="text-high-emphasis">{{ t('mh.vpn.controls.adblock') }}</span>
+                    </span>
+                  </div>
                 </div>
               </div>
-              <v-btn
-                size="small"
-                variant="outlined"
-                prepend-icon="mdi-sync"
-                :loading="vpnStore.loadingTemplate"
-                @click="syncActiveTemplate"
+            </section>
+          </div>
+
+          <!-- ROW 2: Full-Width Traffic & Quota Card -->
+          <section
+            class="vpn-surface vpn-traffic-full-card"
+            data-testid="vpn-quota-bar"
+          >
+            <div class="vpn-card-head">
+              <div class="d-flex align-center flex-wrap ga-2">
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.home.trafficTitle') }}
+                </h2>
+                <span
+                  v-if="liveThroughput.hasLive"
+                  class="vpn-subtle-tag vpn-subtle-tag--primary mh-mono mh-tabular"
+                >
+                  ↓ {{ formatThroughputBps(liveThroughput.rxBps) }} · ↑ {{ formatThroughputBps(liveThroughput.txBps) }}
+                </span>
+              </div>
+              <div class="d-flex align-center flex-wrap ga-2">
+                <v-chip
+                  v-if="usageSummary?.suspended"
+                  size="x-small"
+                  color="error"
+                  variant="tonal"
+                >
+                  {{ t('mh.vpn.quota.suspended') }}
+                </v-chip>
+                <v-chip
+                  v-if="usageSummary?.quota_exceeded"
+                  size="x-small"
+                  color="error"
+                  variant="tonal"
+                >
+                  {{ t('mh.vpn.quota.exceeded') }}
+                </v-chip>
+                <span
+                  v-if="usageExpiryText"
+                  class="vpn-subtle-meta mh-mono mh-tabular"
+                >
+                  {{ t('mh.vpn.quota.expires', { date: usageExpiryText }) }}
+                </span>
+              </div>
+            </div>
+
+            <!-- Wide Sleek Frameless SVG Sparkline (Zero rAF loops) -->
+            <div class="vpn-sparkline-canvas vpn-sparkline-canvas--wide" data-testid="vpn-throughput-sparkline">
+              <svg
+                viewBox="0 0 640 72"
+                preserveAspectRatio="none"
+                class="vpn-sparkline-svg"
+                role="img"
+                :aria-label="t('mh.vpn.home.trafficTitle')"
               >
-                {{ t('mh.vpn.templates.syncBtn') }}
+                <defs>
+                  <linearGradient :id="sparklineGradientId" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="currentColor" stop-opacity="0.18" />
+                    <stop offset="100%" stop-color="currentColor" stop-opacity="0" />
+                  </linearGradient>
+                </defs>
+                <line x1="0" y1="18" x2="640" y2="18" stroke="currentColor" stroke-opacity="0.08" stroke-width="1" />
+                <line x1="0" y1="38" x2="640" y2="38" stroke="currentColor" stroke-opacity="0.08" stroke-width="1" />
+                <line x1="0" y1="58" x2="640" y2="58" stroke="currentColor" stroke-opacity="0.1" stroke-width="1" />
+                <path :d="sparklineGeometry.areaPath" :fill="`url(#${sparklineGradientId})`" />
+                <path
+                  :d="sparklineGeometry.linePath"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <circle
+                  v-if="sparklineGeometry.lastPoint"
+                  :cx="sparklineGeometry.lastPoint.x"
+                  :cy="sparklineGeometry.lastPoint.y"
+                  r="2.8"
+                  fill="currentColor"
+                />
+              </svg>
+            </div>
+
+            <!-- 6-Tile Crisp KPI Grid -->
+            <div class="vpn-kpi-6-grid" data-testid="vpn-home-kpi-grid">
+              <div class="vpn-kpi-tile">
+                <div class="vpn-metric-label">{{ t('mh.vpn.home.usedQuotaLabel') }}</div>
+                <div class="vpn-metric-value mh-tabular" :title="usedQuotaKpi">{{ usedQuotaKpi }}</div>
+              </div>
+              <div class="vpn-kpi-tile">
+                <div class="vpn-metric-label">{{ t('mh.vpn.home.speedLimitLabel') }}</div>
+                <div class="vpn-metric-value mh-tabular">{{ speedLimitKpi }}</div>
+              </div>
+              <div class="vpn-kpi-tile">
+                <div class="vpn-metric-label">{{ t('mh.vpn.home.devicesLabel') }}</div>
+                <div class="vpn-metric-value mh-tabular">{{ devicesKpi }}</div>
+              </div>
+              <div class="vpn-kpi-tile">
+                <div class="vpn-metric-label">
+                  {{ liveThroughput.hasLive ? t('mh.vpn.home.throughputLabel') : t('mh.vpn.home.activePathsLabel') }}
+                </div>
+                <div class="vpn-metric-value mh-tabular">
+                  {{
+                    liveThroughput.hasLive
+                      ? `↓ ${formatThroughputBps(liveThroughput.rxBps)} · ↑ ${formatThroughputBps(liveThroughput.txBps)}`
+                      : t('mh.vpn.home.activePathsCount', { count: vpnStore.activePaths.length })
+                  }}
+                </div>
+              </div>
+              <div class="vpn-kpi-tile">
+                <div class="vpn-metric-label">{{ t('mh.vpn.home.onlineExitsKpiLabel') }}</div>
+                <div class="vpn-metric-value mh-tabular">{{ onlineExitCount }} / {{ vpnStore.exits.length }}</div>
+              </div>
+              <div class="vpn-kpi-tile">
+                <div class="vpn-metric-label">
+                  {{
+                    vpnStore.isAdmin
+                      ? t('mh.vpn.home.authorizedEntriesRow')
+                      : t('mh.vpn.home.availableRegionsKpiLabel')
+                  }}
+                </div>
+                <div class="vpn-metric-value mh-tabular">
+                  {{
+                    vpnStore.isAdmin
+                      ? `${onlineAuthorizedEntryCount} / ${vpnStore.entries.length}`
+                      : vpnStore.regions.length
+                  }}
+                </div>
+              </div>
+            </div>
+
+            <!-- Hairline Quota Footer & Multipliers -->
+            <div class="vpn-card-foot">
+              <div class="d-flex align-center justify-space-between ga-2 text-caption text-medium-emphasis mh-tabular">
+                <span class="text-truncate">{{ quotaSummaryText || t('mh.vpn.quota.unlimited') }}</span>
+                <span v-if="quotaPercent !== null" class="font-weight-semibold text-high-emphasis flex-shrink-0">
+                  {{ quotaPercent }}%
+                </span>
+              </div>
+              <v-progress-linear
+                v-if="quotaPercent !== null"
+                :model-value="quotaPercent"
+                :color="quotaStatusColor"
+                height="5"
+                rounded
+                class="mt-2"
+              />
+              <div v-if="multipliedNodes.length" class="d-flex align-center flex-wrap ga-2 mt-2">
+                <span class="text-caption text-medium-emphasis">
+                  {{ t('mh.vpn.home.multipliersLabel') }}
+                </span>
+                <span
+                  v-for="node in multipliedNodes"
+                  :key="node.node_id"
+                  class="vpn-multiplier-tag mh-mono mh-tabular"
+                >
+                  {{ node.name }} · {{ formatMultiplierBadge(node.traffic_multiplier) }}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          <!-- ROW 3: Full-Width Website Reachability & Active Exit Region Overview (Pure User-Facing Clash Verge Module) -->
+          <section
+            class="vpn-surface vpn-bento-card"
+            data-testid="vpn-home-site-test-card"
+          >
+            <div class="vpn-card-head">
+              <h2 class="vpn-card-title">
+                {{ t('mh.vpn.home.siteTestTitle') }}
+              </h2>
+              <v-btn
+                size="x-small"
+                variant="outlined"
+                prepend-icon="mdi-radar"
+                :loading="testingAllSites"
+                data-testid="vpn-home-site-test-all-btn"
+                @click="testAllSites"
+              >
+                {{ t('mh.vpn.home.siteTestRunAll') }}
               </v-btn>
             </div>
 
-            <div class="text-caption text-medium-emphasis mb-3">
-              {{ activeTemplateDescription }}
-            </div>
+            <div class="vpn-site-geo-split">
+              <!-- Left Panel: 5-Tile Website Quick Check -->
+              <div class="vpn-site-panel">
+                <div class="vpn-site-grid" data-testid="vpn-home-site-grid">
+                  <button
+                    v-for="site in SITE_CHECK_TARGETS"
+                    :key="site.id"
+                    type="button"
+                    class="vpn-site-tile"
+                    :class="{ 'vpn-site-tile--checking': siteCheckState[site.id].status === 'checking' }"
+                    :data-testid="`vpn-home-site-tile-${site.id}`"
+                    @click="testSiteReachability(site.id)"
+                  >
+                    <div class="vpn-site-tile-head">
+                      <v-icon size="16" class="vpn-site-icon">{{ site.icon }}</v-icon>
+                      <span class="vpn-site-name text-truncate">{{ site.name }}</span>
+                    </div>
+                    <span
+                      class="vpn-site-latency mh-tabular"
+                      :class="siteLatencyClass(site.id)"
+                    >
+                      {{ formatSiteStatus(site.id) }}
+                    </span>
+                  </button>
+                </div>
 
-            <div class="d-flex align-center justify-space-between flex-wrap ga-2">
-              <v-btn-toggle
-                :model-value="normalizedPreset"
-                mandatory
-                density="compact"
-                color="primary"
-                variant="outlined"
-                divided
-                @update:model-value="(val) => val && onTemplatePresetChange(String(val))"
-              >
-                <v-btn value="xboard" size="small">{{ t('mh.vpn.preset.xboard') }}</v-btn>
-                <v-btn value="none" size="small">{{ t('mh.vpn.preset.none') }}</v-btn>
-              </v-btn-toggle>
-              <span class="text-caption text-medium-emphasis clash-tabular">
-                {{ t('mh.vpn.templates.stats', { groups: activeTemplateGroupCount, rules: activeTemplateRuleCount }) }}
-              </span>
-            </div>
-          </div>
-        </div>
+                <p class="vpn-site-note" data-testid="vpn-home-site-browser-note">
+                  <v-icon size="13" class="flex-shrink-0">mdi-information-outline</v-icon>
+                  <span>{{ t('mh.vpn.home.siteTestBrowserNote') }}</span>
+                </p>
+              </div>
 
-        <!-- Traffic & Quota Strip (Preserves data-testid="vpn-quota-bar") -->
-        <div
-          v-if="vpnStore.topology"
-          class="vpn-apple-card"
-          data-testid="vpn-quota-bar"
-        >
-          <div class="d-flex align-center justify-space-between flex-wrap ga-2">
-            <div class="d-flex align-center flex-wrap ga-2">
-              <v-icon size="18" :color="quotaStatusColor">mdi-gauge</v-icon>
-              <span class="text-body-2 font-weight-medium clash-tabular">{{ quotaSummaryText }}</span>
-              <v-chip
-                v-if="usageSummary?.suspended"
-                size="x-small"
-                color="error"
-                variant="tonal"
-              >
-                {{ t('mh.vpn.quota.suspended') }}
-              </v-chip>
-              <v-chip
-                v-if="usageSummary?.quota_exceeded"
-                size="x-small"
-                color="error"
-                variant="tonal"
-              >
-                {{ t('mh.vpn.quota.exceeded') }}
-              </v-chip>
-              <v-chip
-                v-if="usageExpiryText"
-                size="x-small"
-                variant="outlined"
-                class="text-mono"
-              >
-                {{ t('mh.vpn.quota.expires', { date: usageExpiryText }) }}
-              </v-chip>
+              <!-- Right Panel: Active Exit Geo / Region Summary -->
+              <div class="vpn-exit-geo-panel" data-testid="vpn-home-exit-geo-summary">
+                <div class="d-flex align-center justify-space-between ga-2 mb-2">
+                  <span class="vpn-exit-geo-heading">{{ t('mh.vpn.home.exitSummaryTitle') }}</span>
+                  <span class="vpn-subtle-meta mh-tabular">
+                    {{
+                      t('mh.vpn.home.exitSummaryRegionsCount', {
+                        regions: vpnStore.regions.length,
+                        online: onlineExitCount,
+                        total: vpnStore.exits.length,
+                      })
+                    }}
+                  </span>
+                </div>
+                <div class="vpn-exit-geo-rows">
+                  <div class="vpn-exit-geo-row">
+                    <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.exitSummaryRegion') }}</span>
+                    <span class="vpn-runtime-row-val text-truncate">
+                      {{ activeExitGeoSummary.regionLabel }}
+                    </span>
+                  </div>
+                  <div class="vpn-exit-geo-row">
+                    <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.exitSummaryRtt') }}</span>
+                    <span
+                      class="vpn-conn-rtt mh-tabular"
+                      :class="rttTierClass(activeExitGeoSummary.rttMs)"
+                    >
+                      {{ formatRttMs(activeExitGeoSummary.rttMs) }}
+                    </span>
+                  </div>
+                  <div class="vpn-exit-geo-row">
+                    <span class="vpn-runtime-row-key">
+                      {{
+                        vpnStore.isAdmin
+                          ? t('mh.vpn.home.exitSummaryChain')
+                          : t('mh.vpn.home.exitSummaryRoute')
+                      }}
+                    </span>
+                    <span
+                      class="vpn-runtime-row-val mh-mono text-truncate"
+                      :title="activeExitGeoSummary.routeText"
+                    >
+                      {{ activeExitGeoSummary.routeText }}
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div v-if="multipliedNodes.length" class="d-flex align-center flex-wrap ga-1">
-              <v-chip
-                v-for="node in multipliedNodes"
-                :key="node.node_id"
-                size="x-small"
-                variant="tonal"
-                color="warning"
-                class="text-mono"
-              >
-                {{ node.name }} · {{ formatMultiplierBadge(node.traffic_multiplier) }}
-              </v-chip>
-            </div>
-          </div>
-          <v-progress-linear
-            v-if="quotaPercent !== null"
-            :model-value="quotaPercent"
-            :color="quotaStatusColor"
-            height="6"
-            rounded
-            class="mt-3"
-          />
+          </section>
         </div>
       </template>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 2: 代理 (PROXIES — PURE CLASH VERGE REV CLICKABLE CARDS)
+           TAB 2: PROXIES — UNIQUE HOME OF ROUTING TEMPLATE + CLASH CARDS
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-else-if="activeTab === 'proxies'">
         <vpn-template-groups-card
@@ -320,325 +685,514 @@
           :preset="normalizedPreset"
           :template-payload="activeTemplatePayload"
           :templates="vpnStore.templates"
+          :template-sha="activeTemplateShaShort"
+          :show-sync="true"
+          :show-probe="true"
+          :probing="probingAll"
+          :probe-disabled="!canTestAllProxies"
+          :probe-hint="testAllDisabledReason"
           :group-selections="profileDraft.group_selections"
           :latencies-by-name="latenciesByOptionName"
           :loading-template="vpnStore.loadingTemplate"
           @update:preset="onTemplatePresetChange"
           @update:group-selections="onGroupSelectionsChange"
+          @sync-template="syncActiveTemplate"
+          @probe="testAllProxies()"
+          @probe-group="testAllProxies"
         />
       </template>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 3: 连接 (CONNECTIONS — SMART ROUTE PATHS & CHAIN HOPS)
+           TAB 3: CONNECTIONS — LIVE MIHOMO CONNECTIONS + ENTRY LOAD + PATHS
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-else-if="activeTab === 'connections'">
-        <div class="vpn-apple-card mb-4" data-testid="vpn-active-path-card">
-          <div class="d-flex align-center justify-space-between ga-2 mb-3">
-            <div class="d-flex align-center ga-2">
-              <v-icon size="18" color="primary">mdi-transit-connection-variant</v-icon>
-              <span class="text-subtitle-1 font-weight-semibold">
-                {{ t('mh.vpn.connections.activePathsTitle') }}
-              </span>
-              <v-chip size="x-small" variant="tonal" class="clash-tabular">
-                {{ vpnStore.activePaths.length }}
-              </v-chip>
-            </div>
-            <v-btn
-              size="small"
-              variant="outlined"
-              prepend-icon="mdi-refresh"
-              :loading="vpnStore.loadingTopology"
-              @click="refreshAll"
-            >
-              {{ t('common.refresh') }}
-            </v-btn>
-          </div>
-
-          <div v-if="vpnStore.activePaths.length" class="d-flex flex-column ga-2">
-            <div
-              v-for="path in vpnStore.activePaths"
-              :key="path.key"
-              class="vpn-conn-row"
-            >
-              <div class="min-width-0">
-                <div class="d-flex align-center flex-wrap ga-2">
-                  <span class="text-body-2 font-weight-semibold">{{ path.target }}</span>
-                  <v-chip v-if="path.group" size="x-small" variant="tonal">
-                    {{ path.group }}
-                  </v-chip>
-                  <v-chip v-if="path.chain_name" size="x-small" color="primary" variant="tonal">
-                    {{ path.chain_name }}
-                  </v-chip>
-                  <v-chip v-if="path.sourceLabel" size="x-small" variant="outlined">
-                    {{ path.sourceLabel }}
-                  </v-chip>
-                </div>
-                <div
-                  class="text-caption text-medium-emphasis text-mono mt-1"
-                  data-testid="vpn-active-path-summary"
-                >
-                  {{ formatActivePathLine(path) }}
-                </div>
-              </div>
-              <div class="d-flex align-center ga-2 flex-shrink-0">
-                <span
-                  class="vpn-conn-rtt clash-tabular"
-                  :class="rttTierClass(path.rtt_ms)"
-                  data-testid="vpn-active-path-rtt"
-                >
-                  {{ formatRttMs(path.rtt_ms) }}
-                </span>
-                <v-chip
-                  size="x-small"
-                  :color="path.healthy ? 'success' : 'error'"
-                  variant="tonal"
-                >
-                  {{ path.healthy ? t('mh.vpn.status.healthy') : t('mh.vpn.status.degraded') }}
-                </v-chip>
-              </div>
-            </div>
-          </div>
-          <div v-else class="text-body-2 text-medium-emphasis py-6 text-center">
-            {{ t('mh.vpn.connections.empty') }}
-          </div>
-        </div>
-
-        <!-- Configured Multi-Hop Chains -->
-        <div v-if="effectiveTransitChains.length" class="vpn-apple-card">
-          <div class="d-flex align-center justify-space-between mb-3">
-            <div class="d-flex align-center ga-2">
-              <v-icon size="18" color="secondary">mdi-routes</v-icon>
-              <span class="text-subtitle-2 font-weight-semibold">
-                {{ t('mh.vpn.activePath.configuredChains') }}
-              </span>
-            </div>
-            <v-chip size="x-small" variant="tonal" class="clash-tabular">
-              {{ effectiveTransitChains.length }}
-            </v-chip>
-          </div>
-          <div class="d-flex flex-column ga-2">
-            <div
-              v-for="item in effectiveTransitChains"
-              :key="item.key"
-              class="vpn-conn-row"
-            >
+        <div class="d-flex flex-column ga-4">
+          <!-- Searchable Clash Verge Live Mihomo Connections Table -->
+          <section
+            v-if="vpnStore.liveConnections.length > 0"
+            class="vpn-surface vpn-surface--table"
+            data-testid="vpn-live-connections-card"
+          >
+            <div class="vpn-section-header">
               <div class="d-flex align-center flex-wrap ga-2">
-                <v-chip
-                  size="x-small"
-                  :color="item.index === 0 ? 'primary' : 'secondary'"
-                  variant="tonal"
-                >
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.connections.liveConnectionsTitle') }}
+                </h2>
+                <span class="vpn-count-badge mh-tabular">
                   {{
-                    item.index === 0
-                      ? t('mh.vpn.transit.primaryBadge', { index: 1 })
-                      : t('mh.vpn.transit.backupBadge', { index: item.index + 1 })
+                    filteredLiveConnections.length === vpnStore.liveConnections.length
+                      ? vpnStore.liveConnections.length
+                      : `${filteredLiveConnections.length} / ${vpnStore.liveConnections.length}`
                   }}
-                </v-chip>
-                <span class="text-body-2 font-weight-medium">{{ item.name }}</span>
-                <span class="text-caption text-mono text-medium-emphasis">{{ item.pathText }}</span>
+                </span>
+                <span class="vpn-subtle-meta mh-mono mh-tabular">
+                  ↑ {{ formatTrafficBytes(liveConnectionsTotals.upload) }} · ↓ {{ formatTrafficBytes(liveConnectionsTotals.download) }}
+                </span>
               </div>
-              <div class="d-flex align-center flex-wrap ga-1">
-                <template v-if="item.regions.length">
-                  <v-chip
-                    v-for="reg in item.regions"
-                    :key="reg"
-                    size="x-small"
-                    variant="outlined"
-                    class="text-mono"
-                  >
-                    {{ reg }}
-                  </v-chip>
-                </template>
-                <v-chip v-else size="x-small" variant="tonal" class="text-mono">
-                  {{ t('mh.vpn.transit.allRegions') }}
-                </v-chip>
-                <v-chip
-                  size="x-small"
-                  :color="item.fallbackToAuto ? 'warning' : 'info'"
-                  variant="outlined"
+              <v-text-field
+                v-model="connectionSearch"
+                density="compact"
+                variant="outlined"
+                hide-details
+                clearable
+                prepend-inner-icon="mdi-magnify"
+                :placeholder="t('mh.vpn.connections.searchPlaceholder')"
+                class="vpn-conn-search-input"
+                data-testid="vpn-live-connections-search"
+              />
+            </div>
+
+            <v-table v-if="filteredLiveConnections.length" density="compact" class="vpn-clean-table">
+              <thead>
+                <tr>
+                  <th>{{ t('mh.vpn.connections.colHost') }}</th>
+                  <th>{{ t('mh.vpn.connections.colRule') }}</th>
+                  <th>{{ t('mh.vpn.connections.colChain') }}</th>
+                  <th style="width: 150px">{{ t('mh.vpn.connections.colProcess') }}</th>
+                  <th style="width: 185px" class="text-right">{{ t('mh.vpn.connections.colTraffic') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="conn in filteredLiveConnections"
+                  :key="conn.key"
+                  data-testid="vpn-live-connection-row"
                 >
-                  {{
-                    item.fallbackToAuto
-                      ? t('mh.vpn.transit.autoFallbackChip')
-                      : t('mh.vpn.transit.strictFailClosedChip')
-                  }}
+                  <td class="mh-mono text-caption vpn-rule-payload">
+                    <div class="d-flex align-center flex-wrap ga-2">
+                      <span
+                        v-if="conn.network"
+                        class="vpn-proto-tag mh-mono"
+                        :class="{ 'vpn-proto-tag--udp': conn.network === 'UDP' }"
+                      >
+                        {{ conn.network }}
+                      </span>
+                      <span class="font-weight-semibold text-high-emphasis">{{ conn.hostPort }}</span>
+                    </div>
+                  </td>
+                  <td class="mh-mono text-caption">
+                    <span class="vpn-rule-target-pill">{{ conn.rule }}</span>
+                  </td>
+                  <td class="text-caption">
+                    <div class="d-flex align-center flex-wrap ga-2">
+                      <span :title="conn.displayChain" data-testid="vpn-live-connection-chain">{{ conn.displayChain }}</span>
+                      <span v-if="conn.sourceLabel" class="vpn-subtle-tag">
+                        {{ conn.sourceLabel }}
+                      </span>
+                    </div>
+                  </td>
+                  <td class="mh-mono text-caption text-medium-emphasis">
+                    {{ conn.process || '—' }}
+                  </td>
+                  <td class="mh-mono text-caption text-right mh-tabular text-no-wrap">
+                    ↑ {{ formatTrafficBytes(conn.uploadBytes) }} · ↓ {{ formatTrafficBytes(conn.downloadBytes) }}
+                  </td>
+                </tr>
+              </tbody>
+            </v-table>
+            <div v-else class="text-caption text-medium-emphasis py-6 text-center">
+              {{ t('mh.vpn.connections.searchEmpty') }}
+            </div>
+          </section>
+
+          <!-- Multi-Entry Load Balancing (Admin-Only, Grouped Cleanly By Zone Partition) -->
+          <section
+            v-if="vpnStore.isAdmin"
+            class="vpn-surface"
+            data-testid="vpn-connections-entry-loads"
+          >
+            <div class="vpn-card-head">
+              <div class="d-flex align-center flex-wrap ga-2">
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.connections.entryLoadsTitle') }}
+                </h2>
+                <v-chip size="x-small" variant="tonal" color="primary">
+                  {{ t('mh.vpn.tabs.admin') }}
                 </v-chip>
+              </div>
+              <span class="vpn-count-badge mh-tabular" data-testid="vpn-connections-entry-loads-count">
+                {{ onlineEntryCount }} / {{ vpnStore.entryLoads.length }}
+              </span>
+            </div>
+
+            <p class="vpn-card-hint">
+              {{ t('mh.vpn.connections.entryLoadsAdminHint') }}
+            </p>
+
+            <div v-if="entryLoadsByZone.length" class="vpn-zone-partitions">
+              <div
+                v-for="partition in entryLoadsByZone"
+                :key="partition.zone"
+                class="vpn-entry-zone-group"
+                :data-zone="partition.zone"
+                data-testid="vpn-entry-zone-group"
+              >
+                <div class="vpn-entry-zone-head">
+                  <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+                    <span class="vpn-zone-code-tag mh-mono">
+                      {{ partition.zone === 'OTHER' ? '—' : partition.zone }}
+                    </span>
+                    <span class="vpn-entry-zone-title text-truncate">
+                      {{ partition.label }}
+                    </span>
+                    <span
+                      v-if="partition.isClientZone"
+                      class="vpn-subtle-tag vpn-subtle-tag--primary"
+                    >
+                      {{ t('mh.vpn.connections.zoneClientTag') }}
+                    </span>
+                  </div>
+                  <div class="d-flex align-center ga-3 flex-shrink-0 mh-tabular">
+                    <span
+                      v-if="partition.totalActiveFlows !== null"
+                      class="vpn-subtle-meta"
+                    >
+                      {{ t('mh.vpn.connections.zoneFlows', { count: partition.totalActiveFlows }) }}
+                    </span>
+                    <span class="vpn-count-badge" data-testid="vpn-entry-zone-count">
+                      {{ partition.onlineCount }} / {{ partition.totalCount }}
+                    </span>
+                  </div>
+                </div>
+
+                <div class="vpn-entry-load-grid">
+                  <div
+                    v-for="entry in partition.entries"
+                    :key="entry.node_id"
+                    class="vpn-load-card"
+                    :class="entry.online ? 'vpn-load-card--online' : 'vpn-load-card--offline'"
+                    data-testid="vpn-connections-entry-tile"
+                  >
+                    <div class="d-flex align-center justify-space-between ga-2">
+                      <div class="d-flex align-center ga-2 min-width-0">
+                        <span class="text-body-2 font-weight-semibold text-truncate">{{ entry.name }}</span>
+                        <span v-if="entry.region" class="vpn-entry-region mh-mono">{{ entry.region }}</span>
+                      </div>
+                      <span class="vpn-conn-rtt mh-tabular flex-shrink-0" :class="rttTierClass(entry.rttMs)">
+                        {{ formatRttMs(entry.rttMs) }}
+                      </span>
+                    </div>
+
+                    <div class="d-flex align-center justify-space-between ga-2 text-caption text-medium-emphasis mh-tabular">
+                      <span class="text-truncate">
+                        <template v-if="entry.activeFlows !== null">
+                          {{ t('mh.vpn.home.entryFlows', { count: entry.activeFlows }) }}
+                        </template>
+                        <template v-else-if="entry.protocolCount > 0">
+                          {{ t('mh.vpn.connections.protocolsCount', { count: entry.protocolCount }) }}
+                        </template>
+                        <template v-else>
+                          {{ entry.online ? t('mh.vpn.home.entryReady') : t('mh.vpn.home.entryOffline') }}
+                        </template>
+                      </span>
+                      <span v-if="entry.loadPercent !== null" class="flex-shrink-0">
+                        {{ entry.loadPercent }}%
+                      </span>
+                    </div>
+
+                    <div v-if="entry.loadPercent !== null" class="vpn-load-track">
+                      <span class="vpn-load-fill" :style="{ width: `${entry.loadPercent}%` }" />
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
+            <div v-else class="text-caption text-medium-emphasis py-2">
+              {{ t('mh.vpn.connections.entryLoadsEmpty') }}
+            </div>
+          </section>
+
+          <!-- Active Paths (User-facing Exit/Group/RTT; Entry hops shown to Admins only) -->
+          <section class="vpn-surface" data-testid="vpn-active-path-card">
+            <div class="vpn-card-head">
+              <h2 class="vpn-card-title">
+                {{ t('mh.vpn.connections.activePathsTitle') }}
+              </h2>
+              <span class="vpn-count-badge mh-tabular">
+                {{ vpnStore.activePaths.length }}
+              </span>
+            </div>
+
+            <div v-if="vpnStore.activePaths.length" class="vpn-path-list">
+              <div
+                v-for="path in vpnStore.activePaths"
+                :key="path.key"
+                class="vpn-path-row"
+                :class="path.healthy ? 'vpn-path-row--healthy' : 'vpn-path-row--degraded'"
+                data-testid="vpn-connection-path-row"
+              >
+                <div class="min-width-0">
+                  <div class="d-flex align-center flex-wrap ga-2">
+                    <span class="text-body-2 font-weight-semibold">{{ path.target }}</span>
+                    <span
+                      v-if="path.traffic_class"
+                      class="vpn-tc-tag"
+                      :class="`vpn-tc-tag--${trafficClassMeta(path.traffic_class).color}`"
+                      data-testid="vpn-path-traffic-class"
+                    >
+                      {{ trafficClassMeta(path.traffic_class).label }}
+                    </span>
+                    <span v-if="path.group" class="vpn-subtle-tag">
+                      {{ path.group }}
+                    </span>
+                    <span
+                      v-if="vpnStore.isAdmin && path.chain_name"
+                      class="vpn-subtle-tag vpn-subtle-tag--primary"
+                    >
+                      {{ path.chain_name }}
+                    </span>
+                    <span v-if="path.sourceLabel" class="vpn-subtle-meta">
+                      {{ path.sourceLabel }}
+                    </span>
+                  </div>
+
+                  <div class="vpn-path-meta mh-mono mt-1">
+                    <template v-if="vpnStore.isAdmin">
+                      <span>{{ t('mh.vpn.connections.entryLabel') }}: {{ resolvePathEntryLabel(path) }}</span>
+                      <span class="vpn-meta-sep">·</span>
+                    </template>
+                    <span>{{ t('mh.vpn.connections.exitLabel') }}: {{ path.target }}</span>
+                    <template v-if="path.transport">
+                      <span class="vpn-meta-sep">·</span>
+                      <span>{{ formatProtocolLabel(path.transport) }}</span>
+                    </template>
+                  </div>
+
+                  <div
+                    class="text-caption text-medium-emphasis mh-mono mt-1"
+                    data-testid="vpn-active-path-summary"
+                  >
+                    {{ formatConnectionPathSummary(path) }}
+                  </div>
+                </div>
+
+                <div class="d-flex align-center ga-3 flex-shrink-0">
+                  <span
+                    class="vpn-conn-rtt mh-tabular"
+                    :class="rttTierClass(path.rtt_ms)"
+                    data-testid="vpn-active-path-rtt"
+                  >
+                    {{ formatRttMs(path.rtt_ms) }}
+                  </span>
+                  <span
+                    class="mh-presence"
+                    :class="path.healthy ? 'mh-presence--online' : 'vpn-presence--error'"
+                  >
+                    <span class="mh-presence__dot" />
+                    {{ path.healthy ? t('mh.vpn.status.healthy') : t('mh.vpn.status.degraded') }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div v-else class="text-body-2 text-medium-emphasis py-6 text-center">
+              {{ t('mh.vpn.connections.empty') }}
+            </div>
+          </section>
+
+          <!-- Configured Multi-Hop Chains (Admin-Only) -->
+          <section v-if="vpnStore.isAdmin && effectiveTransitChains.length" class="vpn-surface">
+            <div class="vpn-card-head">
+              <h2 class="vpn-card-title">
+                {{ t('mh.vpn.activePath.configuredChains') }}
+              </h2>
+              <span class="vpn-count-badge mh-tabular">
+                {{ effectiveTransitChains.length }}
+              </span>
+            </div>
+            <div class="vpn-path-list">
+              <div
+                v-for="item in effectiveTransitChains"
+                :key="item.key"
+                class="vpn-path-row"
+              >
+                <div class="d-flex align-center flex-wrap ga-2 min-width-0">
+                  <span
+                    class="vpn-subtle-tag"
+                    :class="{ 'vpn-subtle-tag--primary': item.index === 0 }"
+                  >
+                    {{
+                      item.index === 0
+                        ? t('mh.vpn.transit.primaryBadge', { index: 1 })
+                        : t('mh.vpn.transit.backupBadge', { index: item.index + 1 })
+                    }}
+                  </span>
+                  <span class="text-body-2 font-weight-semibold">{{ item.name }}</span>
+                  <span class="text-caption mh-mono text-medium-emphasis">{{ item.pathText }}</span>
+                </div>
+                <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
+                  <span v-if="item.regions.length" class="vpn-subtle-meta mh-mono">
+                    {{ item.regions.join(', ') }}
+                  </span>
+                  <span v-else class="vpn-subtle-meta mh-mono">
+                    {{ t('mh.vpn.transit.allRegions') }}
+                  </span>
+                  <span
+                    class="vpn-subtle-tag"
+                    :class="item.fallbackToAuto ? 'vpn-subtle-tag--warn' : ''"
+                  >
+                    {{
+                      item.fallbackToAuto
+                        ? t('mh.vpn.transit.autoFallbackChip')
+                        : t('mh.vpn.transit.strictFailClosedChip')
+                    }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
         </div>
       </template>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 4: 规则 (RULES — SEARCHABLE TABLE + SURGE RULE TESTER)
+           TAB 4: RULES — SEARCHABLE TABLE + SURGE RULE TESTER
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-else-if="activeTab === 'rules'">
-        <div class="vpn-apple-card mb-4">
-          <div class="vpn-rules-toolbar mb-3">
-            <v-text-field
-              v-model="ruleSearch"
-              density="compact"
-              variant="outlined"
-              hide-details
-              clearable
-              prepend-inner-icon="mdi-magnify"
-              :placeholder="t('mh.vpn.rules.searchPlaceholder')"
-              class="flex-grow-1"
-            />
-            <!-- Surge-Grade Killer Detail: Instant Client-Side Domain Rule Tester -->
-            <v-text-field
-              v-model="ruleTestInput"
-              density="compact"
-              variant="outlined"
-              hide-details
-              clearable
-              maxlength="512"
-              prepend-inner-icon="mdi-flask-outline"
-              :placeholder="t('mh.vpn.rules.testPlaceholder')"
-              class="flex-grow-1 text-mono"
-              data-testid="vpn-rule-tester-input"
-            />
-          </div>
-
-          <!-- Instant Rule Match Result Banner -->
-          <div
-            v-if="ruleTestResult"
-            class="vpn-rule-test-result mb-3"
-            :class="{ 'vpn-rule-test-result--warn': ruleTestResult.status === 'unsupported' }"
-            data-testid="vpn-rule-tester-result"
-          >
-            <div v-if="ruleTestResult.status === 'unsupported'" class="d-flex align-center flex-wrap ga-2">
-              <v-icon size="16" color="warning">mdi-help-circle-outline</v-icon>
-              <span class="text-caption font-weight-semibold text-mono">{{ ruleTestResult.query }}</span>
-              <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
-              <v-chip size="small" color="warning" variant="tonal" class="font-weight-semibold">
-                {{
-                  ruleTestResult.reason === 'server_side_geoip'
-                    ? t('mh.vpn.rules.testServerSideGeoip')
-                    : t('mh.vpn.rules.testServerSideGeosite')
-                }}
-              </v-chip>
-              <v-chip
-                v-if="ruleTestResult.rule"
-                size="x-small"
+        <section class="vpn-surface vpn-surface--table">
+          <div class="vpn-rules-controls">
+            <!-- Side-by-Side Search + Instant Domain/IP Tester -->
+            <div class="vpn-rules-toolbar">
+              <v-text-field
+                v-model="ruleSearch"
+                density="compact"
                 variant="outlined"
-                class="text-mono"
-              >
-                {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }} → {{ ruleTestResult.rule.target }}
-              </v-chip>
-              <span
-                v-if="ruleTestResult.fallbackTarget"
-                class="text-caption text-medium-emphasis"
-              >
-                {{ t('mh.vpn.rules.testFallbackHint', { target: ruleTestResult.fallbackTarget }) }}
-              </span>
+                hide-details
+                clearable
+                prepend-inner-icon="mdi-magnify"
+                :placeholder="t('mh.vpn.rules.searchPlaceholder')"
+              />
+              <v-text-field
+                v-model="ruleTestInput"
+                density="compact"
+                variant="outlined"
+                hide-details
+                clearable
+                maxlength="512"
+                prepend-inner-icon="mdi-flask-outline"
+                :placeholder="t('mh.vpn.rules.testPlaceholder')"
+                class="mh-mono"
+                data-testid="vpn-rule-tester-input"
+              />
             </div>
-            <div v-else class="d-flex align-center flex-wrap ga-2">
-              <v-icon size="16" color="primary">mdi-target</v-icon>
-              <span class="text-caption font-weight-semibold text-mono">{{ ruleTestResult.query }}</span>
-              <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
-              <v-chip
-                size="small"
-                :color="ruleTestResult.target === 'REJECT' ? 'error' : ruleTestResult.target === 'DIRECT' ? 'success' : 'primary'"
-                variant="tonal"
-                class="font-weight-semibold"
-              >
-                {{ ruleTestResult.target }}
-              </v-chip>
-              <v-chip
-                v-if="ruleTestResult.rule"
-                size="x-small"
-                variant="outlined"
-                class="text-mono"
-              >
-                {{ ruleTestResult.rule.source === 'custom' ? t('mh.vpn.rules.sourceCustom') : t('mh.vpn.rules.sourceTemplate') }}
-                · {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }}
-              </v-chip>
-              <v-chip
-                v-else-if="ruleTestReasonLabel"
-                size="x-small"
-                variant="outlined"
-              >
-                {{ ruleTestReasonLabel }}
-              </v-chip>
-            </div>
-          </div>
 
-          <!-- Inline Add Custom Rule Bar -->
-          <div class="d-flex align-start ga-2 mb-3">
-            <v-text-field
-              v-model="newCustomRule"
-              density="compact"
-              variant="outlined"
-              :hide-details="!customRuleError"
-              :error-messages="customRuleError || undefined"
-              :placeholder="t('mh.vpn.rules.placeholder')"
-              class="text-mono flex-grow-1"
-              data-testid="vpn-custom-rule-input"
-              @update:model-value="customRuleError = null"
-              @keyup.enter="addCustomRule"
-            />
-            <v-btn
-              size="small"
-              color="primary"
-              variant="tonal"
-              prepend-icon="mdi-plus"
-              class="mt-1"
-              :disabled="!newCustomRule.trim()"
-              @click="addCustomRule"
+            <!-- Instant Rule Match Result Banner -->
+            <div
+              v-if="ruleTestResult"
+              class="vpn-rule-test-result"
+              :class="{ 'vpn-rule-test-result--warn': ruleTestResult.status === 'unsupported' }"
+              data-testid="vpn-rule-tester-result"
             >
-              {{ t('mh.vpn.rules.add') }}
-            </v-btn>
+              <div v-if="ruleTestResult.status === 'unsupported'" class="d-flex align-center flex-wrap ga-2">
+                <v-icon size="16" color="warning">mdi-help-circle-outline</v-icon>
+                <span class="text-caption font-weight-semibold mh-mono">{{ ruleTestResult.query }}</span>
+                <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
+                <span class="vpn-rule-target-pill vpn-rule-target-pill--warn">
+                  {{
+                    ruleTestResult.reason === 'server_side_geoip'
+                      ? t('mh.vpn.rules.testServerSideGeoip')
+                      : t('mh.vpn.rules.testServerSideGeosite')
+                  }}
+                </span>
+                <span v-if="ruleTestResult.rule" class="text-caption mh-mono text-medium-emphasis">
+                  {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }} → {{ ruleTestResult.rule.target }}
+                </span>
+                <span
+                  v-if="ruleTestResult.fallbackTarget"
+                  class="text-caption text-medium-emphasis"
+                >
+                  {{ t('mh.vpn.rules.testFallbackHint', { target: ruleTestResult.fallbackTarget }) }}
+                </span>
+              </div>
+              <div v-else class="d-flex align-center flex-wrap ga-2">
+                <v-icon size="16" color="primary">mdi-target</v-icon>
+                <span class="text-caption font-weight-semibold mh-mono">{{ ruleTestResult.query }}</span>
+                <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
+                <span class="vpn-rule-target-pill" :class="ruleTargetClass(ruleTestResult.target)">
+                  {{ ruleTestResult.target }}
+                </span>
+                <span v-if="ruleTestResult.rule" class="text-caption mh-mono text-medium-emphasis">
+                  {{ ruleTestResult.rule.source === 'custom' ? t('mh.vpn.rules.sourceCustom') : t('mh.vpn.rules.sourceTemplate') }}
+                  · {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }}
+                </span>
+                <span v-else-if="ruleTestReasonLabel" class="text-caption text-medium-emphasis">
+                  {{ ruleTestReasonLabel }}
+                </span>
+              </div>
+            </div>
+
+            <!-- Integrated + Add Rule Bar -->
+            <div class="d-flex align-start ga-2">
+              <v-text-field
+                v-model="newCustomRule"
+                density="compact"
+                variant="outlined"
+                :hide-details="!customRuleError"
+                :error-messages="customRuleError || undefined"
+                :placeholder="t('mh.vpn.rules.placeholder')"
+                class="mh-mono flex-grow-1"
+                data-testid="vpn-custom-rule-input"
+                @update:model-value="customRuleError = null"
+                @keyup.enter="addCustomRule"
+              />
+              <v-btn
+                color="primary"
+                variant="tonal"
+                height="40"
+                prepend-icon="mdi-plus"
+                :disabled="!newCustomRule.trim()"
+                @click="addCustomRule"
+              >
+                {{ t('mh.vpn.rules.add') }}
+              </v-btn>
+            </div>
           </div>
 
-          <!-- Searchable Rules Table -->
-          <div class="vpn-rules-table-wrap">
-            <table class="vpn-rules-table">
-              <thead>
-                <tr>
-                  <th style="width: 110px">{{ t('mh.vpn.rules.colSource') }}</th>
-                  <th style="width: 145px">{{ t('mh.vpn.rules.colType') }}</th>
-                  <th>{{ t('mh.vpn.rules.colPayload') }}</th>
-                  <th style="width: 210px">{{ t('mh.vpn.rules.colPolicy') }}</th>
-                  <th style="width: 44px" />
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="(row, idx) in visibleRuleRows" :key="`${row.source}:${idx}:${row.raw}`">
-                  <td>
-                    <v-chip
-                      size="x-small"
-                      :color="row.source === 'custom' ? 'primary' : 'default'"
-                      variant="tonal"
-                    >
-                      {{ row.source === 'custom' ? t('mh.vpn.rules.sourceCustom') : t('mh.vpn.rules.sourceTemplate') }}
-                    </v-chip>
-                  </td>
-                  <td class="text-mono text-caption font-weight-semibold">{{ row.type }}</td>
-                  <td class="text-mono text-caption vpn-rule-payload">{{ row.payload }}</td>
-                  <td>
-                    <span class="vpn-rule-target-pill">{{ row.target }}</span>
-                  </td>
-                  <td class="text-right">
-                    <v-btn
-                      v-if="row.source === 'custom'"
-                      icon="mdi-delete-outline"
-                      size="x-small"
-                      variant="text"
-                      color="error"
-                      @click="removeCustomRule(row.raw)"
-                    />
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <!-- Crisp Hairline Rules Table -->
+          <v-table density="compact" class="vpn-clean-table">
+            <thead>
+              <tr>
+                <th style="width: 100px">{{ t('mh.vpn.rules.colSource') }}</th>
+                <th style="width: 145px">{{ t('mh.vpn.rules.colType') }}</th>
+                <th>{{ t('mh.vpn.rules.colPayload') }}</th>
+                <th style="width: 1%">{{ t('mh.vpn.rules.colPolicy') }}</th>
+                <th style="width: 44px" />
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, idx) in visibleRuleRows" :key="`${row.source}:${idx}:${row.raw}`">
+                <td>
+                  <span
+                    class="vpn-subtle-tag"
+                    :class="{ 'vpn-subtle-tag--primary': row.source === 'custom' }"
+                  >
+                    {{ row.source === 'custom' ? t('mh.vpn.rules.sourceCustom') : t('mh.vpn.rules.sourceTemplate') }}
+                  </span>
+                </td>
+                <td class="mh-mono text-caption font-weight-semibold text-no-wrap">{{ row.type }}</td>
+                <td class="mh-mono text-caption vpn-rule-payload">{{ row.payload }}</td>
+                <td class="text-no-wrap">
+                  <span class="vpn-rule-target-pill" :class="ruleTargetClass(row.target)">
+                    {{ row.target }}
+                  </span>
+                </td>
+                <td class="text-right">
+                  <v-btn
+                    v-if="row.source === 'custom'"
+                    icon="mdi-delete-outline"
+                    size="x-small"
+                    variant="text"
+                    color="error"
+                    @click="removeCustomRule(row.raw)"
+                  />
+                </td>
+              </tr>
+            </tbody>
+          </v-table>
 
           <div
             v-if="filteredRuleRows.length > ruleDisplayLimit"
-            class="d-flex align-center justify-space-between mt-3"
+            class="vpn-table-foot"
           >
-            <span class="text-caption text-medium-emphasis clash-tabular">
+            <span class="text-caption text-medium-emphasis mh-tabular">
               {{ t('mh.vpn.rules.showingCount', { shown: visibleRuleRows.length, total: filteredRuleRows.length }) }}
             </span>
             <v-btn
@@ -650,245 +1204,344 @@
               {{ t('common.loadMore') }}
             </v-btn>
           </div>
+        </section>
+      </template>
+
+      <!-- ═══════════════════════════════════════════════════════════════════════
+           TAB 5: SETTINGS — APPLE MACOS SYSTEM SETTINGS GROUPED INSET LIST
+      ═══════════════════════════════════════════════════════════════════════ -->
+      <template v-else-if="activeTab === 'settings'">
+        <div class="vpn-settings-layout">
+          <!-- Pure Client Preferences (max-width: 820px) -->
+          <section class="vpn-settings-shell" data-testid="vpn-settings-preferences-card">
+            <div class="vpn-settings-section-head">
+              <div>
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.profile.title') }}
+                </h2>
+                <p class="vpn-card-hint mb-0">
+                  {{ t('mh.vpn.profile.subtitle') }}
+                </p>
+              </div>
+              <v-btn
+                color="primary"
+                size="small"
+                prepend-icon="mdi-content-save"
+                :loading="vpnStore.savingProfile"
+                data-testid="vpn-settings-save-btn"
+                @click="onSaveProfileClick"
+              >
+                {{ t('mh.vpn.profile.saveBtn') }}
+              </v-btn>
+            </div>
+
+            <!-- Group 1: Routing & Protection -->
+            <div class="vpn-settings-group-block">
+              <h3 class="vpn-settings-group-label">
+                {{ t('mh.vpn.settings.groupRouting') }}
+              </h3>
+              <div class="vpn-settings-group">
+                <!-- Row 1: IPv6 Policy -->
+                <div class="vpn-setting-row">
+                  <div class="vpn-setting-copy">
+                    <div class="vpn-setting-title">{{ t('mh.vpn.controls.ipv6Policy') }}</div>
+                    <div class="vpn-setting-desc">{{ t('mh.vpn.settings.ipv6Desc') }}</div>
+                  </div>
+                  <v-select
+                    v-model="profileDraft.ipv6_policy"
+                    :items="ipv6PolicyItems"
+                    item-title="title"
+                    item-value="value"
+                    density="compact"
+                    variant="outlined"
+                    hide-details
+                    class="vpn-setting-select"
+                    :aria-label="t('mh.vpn.controls.ipv6Policy')"
+                    @update:model-value="markDraftEdited"
+                  />
+                </div>
+
+                <!-- Row 2: CN Direct Bypass -->
+                <div class="vpn-setting-row">
+                  <div class="vpn-setting-copy">
+                    <div class="vpn-setting-title">{{ t('mh.vpn.controls.cnBypass') }}</div>
+                    <div class="vpn-setting-desc">{{ t('mh.vpn.settings.cnBypassDesc') }}</div>
+                  </div>
+                  <v-switch
+                    v-model="profileDraft.cn_bypass"
+                    color="primary"
+                    density="compact"
+                    hide-details
+                    class="flex-shrink-0"
+                    :aria-label="t('mh.vpn.controls.cnBypass')"
+                    @update:model-value="markDraftEdited"
+                  />
+                </div>
+
+                <!-- Row 3: AdBlock -->
+                <div class="vpn-setting-row">
+                  <div class="vpn-setting-copy">
+                    <div class="vpn-setting-title">{{ t('mh.vpn.controls.adblock') }}</div>
+                    <div class="vpn-setting-desc">{{ t('mh.vpn.settings.adblockDesc') }}</div>
+                  </div>
+                  <v-switch
+                    v-model="profileDraft.adblock_enabled"
+                    color="primary"
+                    density="compact"
+                    hide-details
+                    class="flex-shrink-0"
+                    :aria-label="t('mh.vpn.controls.adblock')"
+                    @update:model-value="markDraftEdited"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Group 2: Client Diagnostics & Core Defaults -->
+            <div class="vpn-settings-group-block mt-5" data-testid="vpn-settings-diagnostics-card">
+              <h3 class="vpn-settings-group-label">
+                {{ t('mh.vpn.settings.groupDiagnostics') }}
+              </h3>
+              <div class="vpn-settings-group">
+                <!-- Row 1: Unified Delay -->
+                <div class="vpn-setting-row" data-testid="vpn-setting-unified-delay">
+                  <div class="vpn-setting-copy">
+                    <div class="vpn-setting-title">{{ t('mh.vpn.settings.unifiedDelayTitle') }}</div>
+                    <div class="vpn-setting-desc">{{ t('mh.vpn.settings.unifiedDelayDesc') }}</div>
+                  </div>
+                  <span class="vpn-subtle-tag vpn-subtle-tag--primary flex-shrink-0">
+                    {{ t('mh.vpn.settings.syncedDefaultBadge') }}
+                  </span>
+                </div>
+
+                <!-- Row 2: TCP Concurrent -->
+                <div class="vpn-setting-row" data-testid="vpn-setting-tcp-concurrent">
+                  <div class="vpn-setting-copy">
+                    <div class="vpn-setting-title">{{ t('mh.vpn.settings.tcpConcurrentTitle') }}</div>
+                    <div class="vpn-setting-desc">{{ t('mh.vpn.settings.tcpConcurrentDesc') }}</div>
+                  </div>
+                  <span class="vpn-subtle-tag vpn-subtle-tag--primary flex-shrink-0">
+                    {{ t('mh.vpn.settings.syncedDefaultBadge') }}
+                  </span>
+                </div>
+
+                <!-- Row 3: DNS Fake-IP -->
+                <div class="vpn-setting-row" data-testid="vpn-setting-dns-fakeip">
+                  <div class="vpn-setting-copy">
+                    <div class="vpn-setting-title">{{ t('mh.vpn.settings.dnsFakeIpTitle') }}</div>
+                    <div class="vpn-setting-desc">{{ t('mh.vpn.settings.dnsFakeIpDesc') }}</div>
+                  </div>
+                  <span class="vpn-subtle-tag mh-mono flex-shrink-0">
+                    {{ t('mh.vpn.settings.dnsFakeIpBadge') }}
+                  </span>
+                </div>
+
+                <!-- Row 4: Core Engine Runtime Indicator -->
+                <div class="vpn-setting-row" data-testid="vpn-setting-core-runtime">
+                  <div class="vpn-setting-copy">
+                    <div class="vpn-setting-title">{{ t('mh.vpn.settings.coreRuntimeTitle') }}</div>
+                    <div class="vpn-setting-desc">{{ t('mh.vpn.settings.coreRuntimeDesc') }}</div>
+                  </div>
+                  <div class="d-flex align-center flex-wrap justify-end ga-2 flex-shrink-0">
+                    <span
+                      class="mh-presence mh-mono vpn-runtime-engine"
+                      :class="vpnStore.coreInfo.installed ? 'mh-presence--online' : 'mh-presence--stale'"
+                    >
+                      <span class="mh-presence__dot" />
+                      <span class="text-high-emphasis">{{ coreEngineBadgeLabel }}</span>
+                    </span>
+                    <span v-if="showTlsFallbackBadge" class="vpn-tls-pill">
+                      <v-icon size="12">mdi-shield-sync-outline</v-icon>
+                      <span>{{ t('mh.vpn.home.tlsFallbackBadge') }}</span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Router Gateways (Rendered ONLY when user actually has manageable gateways) -->
+          <section
+            v-if="vpnStore.manageableGateways.length > 0"
+            class="vpn-surface mt-5"
+            data-testid="vpn-settings-gateways-card"
+          >
+            <div class="vpn-card-head">
+              <div class="d-flex align-center ga-2">
+                <v-icon size="18" color="primary">mdi-router-wireless</v-icon>
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.tabs.gateways') }}
+                </h2>
+                <span class="vpn-count-badge mh-tabular">
+                  {{ vpnStore.manageableGateways.length }}
+                </span>
+              </div>
+            </div>
+            <vpn-gateway-tab :tenant-id="tenantId" />
+          </section>
         </div>
       </template>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 5: 设置 (SETTINGS — TEMPLATES, PREFERENCES, GATEWAYS, ADMIN)
+           TAB 6: ADMIN — STRICTLY VPN ADMINS ONLY
       ═══════════════════════════════════════════════════════════════════════ -->
-      <template v-else-if="activeTab === 'settings'">
-        <!-- 5.1 Server-Hosted Routing Templates -->
-        <div class="vpn-apple-card mb-4">
-          <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-            <div>
-              <div class="text-subtitle-1 font-weight-semibold">
-                {{ t('mh.vpn.templates.title') }}
-              </div>
-              <div class="text-caption text-medium-emphasis">
-                {{ t('mh.vpn.templates.subtitle') }}
-              </div>
-            </div>
-            <v-btn
-              size="small"
-              variant="outlined"
-              prepend-icon="mdi-sync"
-              :loading="vpnStore.loadingTemplate"
-              @click="syncAllTemplates"
-            >
-              {{ t('mh.vpn.templates.syncBtn') }}
-            </v-btn>
-          </div>
-
-          <div class="vpn-template-grid">
-            <button
-              v-for="tpl in templateCards"
-              :key="tpl.id"
-              type="button"
-              class="vpn-template-card"
-              :class="{ 'vpn-template-card--active': normalizedPreset === tpl.id }"
-              @click="onTemplatePresetChange(tpl.id)"
-            >
-              <div class="d-flex align-center justify-space-between ga-2 mb-1">
-                <span class="text-body-2 font-weight-semibold">{{ tpl.name }}</span>
-                <v-icon
-                  v-if="normalizedPreset === tpl.id"
-                  size="16"
-                  color="primary"
-                >
-                  mdi-check-circle
-                </v-icon>
-              </div>
-              <div class="text-caption text-medium-emphasis mb-2">
-                {{ tpl.description }}
-              </div>
-              <div class="d-flex align-center flex-wrap ga-2 text-caption text-mono text-medium-emphasis clash-tabular">
-                <span>{{ t('mh.vpn.templates.stats', { groups: tpl.group_count, rules: tpl.rule_count }) }}</span>
-                <span v-if="tpl.sha256">· #{{ tpl.sha256.slice(0, 8) }}</span>
-              </div>
-            </button>
-          </div>
-
-          <!-- Admin-Only: Upload / Update Server ClashMeta YAML Template -->
-          <div v-if="vpnStore.isAdmin" class="mt-4 pt-3 border-t">
-            <div class="d-flex align-center justify-space-between mb-2">
-              <span class="text-subtitle-2 font-weight-semibold">
-                {{ t('mh.vpn.templates.adminUploadTitle') }}
-              </span>
-              <v-btn
-                size="x-small"
-                variant="text"
-                color="primary"
-                @click="showAdminTemplateEditor = !showAdminTemplateEditor"
-              >
-                {{ showAdminTemplateEditor ? t('common.close') : t('common.edit') }}
-              </v-btn>
-            </div>
-            <div v-if="showAdminTemplateEditor" class="d-flex flex-column ga-2">
-              <v-row dense>
-                <v-col cols="12" sm="4">
-                  <v-text-field
-                    v-model="adminTemplateDraft.id"
-                    :label="t('mh.vpn.templates.adminIdLabel')"
-                    density="compact"
-                    variant="outlined"
-                    hide-details
-                  />
-                </v-col>
-                <v-col cols="12" sm="4">
-                  <v-text-field
-                    v-model="adminTemplateDraft.name"
-                    :label="t('mh.vpn.templates.adminNameLabel')"
-                    density="compact"
-                    variant="outlined"
-                    hide-details
-                  />
-                </v-col>
-                <v-col cols="12" sm="4">
-                  <v-text-field
-                    v-model="adminTemplateDraft.description"
-                    :label="t('mh.vpn.templates.adminDescLabel')"
-                    density="compact"
-                    variant="outlined"
-                    hide-details
-                  />
-                </v-col>
-              </v-row>
-              <v-textarea
-                v-model="adminTemplateDraft.raw_yaml"
-                :label="t('mh.vpn.templates.adminYamlLabel')"
-                rows="6"
-                density="compact"
-                variant="outlined"
-                hide-details
-                class="text-mono"
-              />
-              <div class="d-flex align-center justify-space-between ga-2">
-                <span v-if="adminTemplateNotice" class="text-caption text-success">
-                  {{ adminTemplateNotice }}
-                </span>
-                <span v-else />
-                <v-btn
-                  size="small"
-                  color="primary"
-                  prepend-icon="mdi-upload"
-                  :loading="vpnStore.savingTemplate"
-                  :disabled="!adminTemplateDraft.id.trim() || !adminTemplateDraft.raw_yaml.trim()"
-                  @click="uploadAdminTemplate"
-                >
-                  {{ t('mh.vpn.templates.adminUploadBtn') }}
-                </v-btn>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 5.2 Personal Routing Preferences -->
-        <div class="vpn-apple-card mb-4">
-          <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-            <div>
-              <div class="text-subtitle-1 font-weight-semibold">
-                {{ t('mh.vpn.profile.title') }}
-              </div>
-              <div class="text-caption text-medium-emphasis">
-                {{ t('mh.vpn.profile.subtitle') }}
-              </div>
-            </div>
-            <v-btn
-              color="primary"
-              size="small"
-              prepend-icon="mdi-content-save"
-              :loading="vpnStore.savingProfile"
-              @click="onSaveProfileClick"
-            >
-              {{ t('mh.vpn.profile.saveBtn') }}
-            </v-btn>
-          </div>
-
-          <v-row dense>
-            <v-col cols="12" sm="6" md="4">
-              <v-select
-                v-model="profileDraft.ipv6_policy"
-                :label="t('mh.vpn.controls.ipv6Policy')"
-                :items="ipv6PolicyItems"
-                item-title="title"
-                item-value="value"
-                density="compact"
-                variant="outlined"
-                hide-details
-                @update:model-value="markDraftEdited"
-              />
-            </v-col>
-            <v-col cols="6" sm="6" md="4" class="d-flex align-center">
-              <v-switch
-                v-model="profileDraft.cn_bypass"
-                :label="t('mh.vpn.controls.cnBypass')"
-                color="primary"
-                density="compact"
-                hide-details
-                @update:model-value="markDraftEdited"
-              />
-            </v-col>
-            <v-col cols="6" sm="6" md="4" class="d-flex align-center">
-              <v-switch
-                v-model="profileDraft.adblock_enabled"
-                :label="t('mh.vpn.controls.adblock')"
-                color="primary"
-                density="compact"
-                hide-details
-                @update:model-value="markDraftEdited"
-              />
-            </v-col>
-          </v-row>
-        </div>
-
-        <!-- 5.3 Router Gateways (when available or always accessible inside Settings) -->
-        <div class="vpn-apple-card mb-4">
-          <div class="d-flex align-center justify-space-between mb-3">
-            <div class="d-flex align-center ga-2">
-              <v-icon size="18" color="primary">mdi-router-wireless</v-icon>
-              <span class="text-subtitle-1 font-weight-semibold">
-                {{ t('mh.vpn.tabs.gateways') }}
-              </span>
-              <v-chip
-                v-if="vpnStore.manageableGateways.length"
-                size="x-small"
-                variant="tonal"
-                class="clash-tabular"
-              >
-                {{ vpnStore.manageableGateways.length }}
-              </v-chip>
-            </div>
-          </div>
-          <vpn-gateway-tab :tenant-id="tenantId" />
-        </div>
-
-        <!-- 5.4 Admin Management Sub-Section (Visible ONLY to VPN Admins) -->
-        <div v-if="vpnStore.isAdmin" class="vpn-apple-card">
-          <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+      <template v-else-if="activeTab === 'admin' && vpnStore.isAdmin">
+        <section class="vpn-surface" data-testid="vpn-admin-panel">
+          <div class="vpn-card-head vpn-admin-head">
             <div class="d-flex align-center ga-2">
               <v-icon size="18" color="primary">mdi-shield-crown-outline</v-icon>
-              <span class="text-subtitle-1 font-weight-semibold">
+              <h2 class="vpn-card-title">
                 {{ t('mh.vpn.settings.adminSectionTitle') }}
-              </span>
+              </h2>
             </div>
             <v-btn-toggle
               v-model="adminSubTab"
               mandatory
               density="compact"
-              color="primary"
               variant="outlined"
               divided
+              class="mh-segmented"
+              data-testid="vpn-admin-subtabs"
             >
-              <v-btn value="nodes" size="small">{{ t('mh.vpn.tabs.adminNodes') }}</v-btn>
-              <v-btn value="transit" size="small">{{ t('mh.vpn.tabs.adminTransit') }}</v-btn>
-              <v-btn value="grants" size="small">{{ t('mh.vpn.tabs.adminGrants') }}</v-btn>
+              <v-btn value="nodes" size="small" data-testid="vpn-admin-subtab-nodes">
+                {{ t('mh.vpn.tabs.adminNodes') }}
+              </v-btn>
+              <v-btn value="transit" size="small" data-testid="vpn-admin-subtab-transit">
+                {{ t('mh.vpn.tabs.adminTransit') }}
+              </v-btn>
+              <v-btn value="grants" size="small" data-testid="vpn-admin-subtab-grants">
+                {{ t('mh.vpn.tabs.adminGrants') }}
+              </v-btn>
+              <v-btn value="templates" size="small" data-testid="vpn-admin-subtab-templates">
+                {{ t('mh.vpn.tabs.adminTemplates') }}
+              </v-btn>
             </v-btn-toggle>
           </div>
 
           <vpn-admin-nodes-tab v-if="adminSubTab === 'nodes'" :tenant-id="tenantId" />
           <vpn-admin-transit-tab v-else-if="adminSubTab === 'transit'" :tenant-id="tenantId" />
-          <vpn-admin-grants-tab v-else :tenant-id="tenantId" />
-        </div>
+          <vpn-admin-grants-tab v-else-if="adminSubTab === 'grants'" :tenant-id="tenantId" />
+
+          <!-- Admin Sub-Tab 4: Server-Hosted Routing Templates & YAML Editor -->
+          <div v-else data-testid="vpn-admin-templates-panel">
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+              <div>
+                <div class="text-subtitle-2 font-weight-semibold">
+                  {{ t('mh.vpn.templates.title') }}
+                </div>
+                <div class="text-caption text-medium-emphasis">
+                  {{ t('mh.vpn.templates.subtitle') }}
+                </div>
+              </div>
+              <v-btn
+                size="small"
+                variant="outlined"
+                prepend-icon="mdi-sync"
+                :loading="vpnStore.loadingTemplate"
+                @click="syncAllTemplates"
+              >
+                {{ t('mh.vpn.templates.syncBtn') }}
+              </v-btn>
+            </div>
+
+            <div class="vpn-template-grid mb-4">
+              <div
+                v-for="tpl in templateCards"
+                :key="tpl.id"
+                class="vpn-template-card"
+                :class="{ 'vpn-template-card--active': normalizedPreset === tpl.id }"
+              >
+                <div class="d-flex align-center justify-space-between ga-2 mb-1">
+                  <span class="text-body-2 font-weight-semibold">{{ templateCardLabel(tpl) }}</span>
+                  <v-btn
+                    v-if="tpl.id !== NONE_TEMPLATE_PRESET"
+                    size="x-small"
+                    variant="text"
+                    color="primary"
+                    :data-testid="`vpn-admin-template-edit-${tpl.id}`"
+                    @click="selectTemplateForEdit(tpl)"
+                  >
+                    {{ t('mh.vpn.templates.adminSelectToEdit') }}
+                  </v-btn>
+                </div>
+                <div class="text-caption text-medium-emphasis mb-2">
+                  {{ tpl.description }}
+                </div>
+                <div class="d-flex align-center flex-wrap ga-2 text-caption mh-mono text-medium-emphasis mh-tabular">
+                  <span>{{ tpl.id }}</span>
+                  <span>·</span>
+                  <span>{{ t('mh.vpn.templates.stats', { groups: tpl.group_count, rules: tpl.rule_count }) }}</span>
+                  <span v-if="tpl.sha256 && tpl.sha256 !== 'builtin-none'">· #{{ tpl.sha256.slice(0, 8) }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Upload / Edit ClashMeta YAML Template Editor -->
+            <div class="vpn-admin-editor-wrap" data-testid="vpn-admin-template-editor">
+              <div class="text-subtitle-2 font-weight-semibold mb-3">
+                {{ t('mh.vpn.templates.adminUploadTitle') }}
+              </div>
+              <div class="d-flex flex-column ga-3">
+                <v-row dense>
+                  <v-col cols="12" sm="4">
+                    <v-text-field
+                      v-model="adminTemplateDraft.id"
+                      :label="t('mh.vpn.templates.adminIdLabel')"
+                      density="compact"
+                      variant="outlined"
+                      hide-details
+                    />
+                  </v-col>
+                  <v-col cols="12" sm="4">
+                    <v-text-field
+                      v-model="adminTemplateDraft.name"
+                      :label="t('mh.vpn.templates.adminNameLabel')"
+                      density="compact"
+                      variant="outlined"
+                      hide-details
+                    />
+                  </v-col>
+                  <v-col cols="12" sm="4">
+                    <v-text-field
+                      v-model="adminTemplateDraft.description"
+                      :label="t('mh.vpn.templates.adminDescLabel')"
+                      density="compact"
+                      variant="outlined"
+                      hide-details
+                    />
+                  </v-col>
+                </v-row>
+                <v-textarea
+                  v-model="adminTemplateDraft.raw_yaml"
+                  :label="t('mh.vpn.templates.adminYamlLabel')"
+                  rows="7"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  class="mh-mono"
+                  data-testid="vpn-admin-template-yaml-input"
+                />
+                <div class="d-flex align-center justify-space-between ga-2">
+                  <span v-if="adminTemplateNotice" class="text-caption text-success">
+                    {{ adminTemplateNotice }}
+                  </span>
+                  <span v-else />
+                  <v-btn
+                    size="small"
+                    color="primary"
+                    prepend-icon="mdi-upload"
+                    :loading="vpnStore.savingTemplate"
+                    :disabled="!adminTemplateDraft.id.trim() || !adminTemplateDraft.raw_yaml.trim()"
+                    data-testid="vpn-admin-template-upload-btn"
+                    @click="uploadAdminTemplate"
+                  >
+                    {{ t('mh.vpn.templates.adminUploadBtn') }}
+                  </v-btn>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
       </template>
     </template>
   </v-container>
@@ -903,19 +1556,24 @@ import {
   DEFAULT_TEMPLATE_PRESET,
   GROUP_NODE_SELECT,
   NONE_TEMPLATE_PRESET,
+  buildVisibleTemplateGroups,
   evaluateVpnRuleMatch,
   formatActivePathSummary,
   formatMultiplierBadge,
+  formatProtocolLabel,
   formatRttMs,
+  formatThroughputBps,
   formatTrafficBytes,
   normalizeClientRegions,
   normalizeTemplatePreset,
   parseVpnRuleLine,
+  regionLabelForCode,
   sortTransitChains,
   validateVpnCustomRuleLine,
   type CustomRuleValidationErrorCode,
   type ParsedVpnRuleRow,
   type PutVpnProfileRequest,
+  type ResolvedTemplateGroup,
   type VpnRouteMode,
   type VpnTemplatePayload,
   type VpnTemplateSummary,
@@ -929,6 +1587,9 @@ import VpnAdminNodesTab from '@/views/vpn/VpnAdminNodesTab.vue'
 import VpnAdminTransitTab from '@/views/vpn/VpnAdminTransitTab.vue'
 import VpnAdminGrantsTab from '@/views/vpn/VpnAdminGrantsTab.vue'
 
+type VpnMainTab = 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
+type VpnAdminSubTab = 'nodes' | 'transit' | 'grants' | 'templates'
+
 const { t } = useI18n()
 const route = useRoute()
 const tenantStore = useTenantStore()
@@ -938,25 +1599,52 @@ const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
 
-// Exact 5 Clash Verge Rev top modules: home | proxies | connections | rules | settings
-const activeTab = ref<'home' | 'proxies' | 'connections' | 'rules' | 'settings'>('home')
-const adminSubTab = ref<'nodes' | 'transit' | 'grants'>('nodes')
+// 5 user modules + 6th Admin-only module
+const activeTab = ref<VpnMainTab>('home')
+const adminSubTab = ref<VpnAdminSubTab>('nodes')
 const profileSavedNotice = ref<string | null>(null)
+const probingAll = ref(false)
 
+// Auto-reset admin tab, cached admin state, and editor draft cleanly if admin privilege flips false
+watch(
+  () => vpnStore.isAdmin,
+  (isAdmin) => {
+    if (!isAdmin) {
+      if (activeTab.value === 'admin') {
+        activeTab.value = 'home'
+      }
+      resetAdminTemplateDraft()
+      vpnStore.clearAdminState()
+    }
+  },
+)
+
+const connectionSearch = ref('')
 const ruleSearch = ref('')
 const ruleTestInput = ref('')
 const newCustomRule = ref('')
 const customRuleError = ref<string | null>(null)
 const ruleDisplayLimit = ref(120)
 
-const showAdminTemplateEditor = ref(false)
 const adminTemplateNotice = ref<string | null>(null)
 const adminTemplateDraft = reactive({
   id: DEFAULT_TEMPLATE_PRESET,
-  name: 'XBoard 完整分组',
+  name: 'Smart Groups',
   description: '',
   raw_yaml: '',
 })
+
+function resetAdminTemplateDraft() {
+  adminTemplateDraft.id = DEFAULT_TEMPLATE_PRESET
+  adminTemplateDraft.name = t('mh.vpn.preset.xboard')
+  adminTemplateDraft.description = ''
+  adminTemplateDraft.raw_yaml = ''
+  adminTemplateNotice.value = null
+}
+
+const sparklineGradientId = `vpn-spark-${Math.random().toString(36).slice(2, 8)}`
+const throughputSamples = ref<number[]>([])
+let lastThroughputSource: 'topology' | 'gateways' | 'paths' | 'entries' | 'none' = 'none'
 
 function defaultProfileFields(): PutVpnProfileRequest {
   // Matches Rust `VpnUserProfile::default_for` (`crates/db/src/models/vpn.rs:237-252`).
@@ -999,7 +1687,7 @@ const templateCards = computed<VpnTemplateSummary[]>(() => {
     const cached = vpnStore.templatesById[DEFAULT_TEMPLATE_PRESET]
     byId.set(DEFAULT_TEMPLATE_PRESET, {
       id: DEFAULT_TEMPLATE_PRESET,
-      name: cached?.name || t('mh.vpn.preset.xboard'),
+      name: t('mh.vpn.preset.xboard'),
       description: cached?.description || t('mh.vpn.templates.xboardFallbackDesc'),
       group_count: cached?.groups.length ?? 0,
       rule_count: cached?.rules.length ?? 0,
@@ -1023,36 +1711,44 @@ const templateCards = computed<VpnTemplateSummary[]>(() => {
     })
   }
   return [...byId.values()].sort((a, b) => {
-    if (a.id === DEFAULT_TEMPLATE_PRESET) return -1
-    if (b.id === DEFAULT_TEMPLATE_PRESET) return 1
     if (a.id === NONE_TEMPLATE_PRESET) return -1
     if (b.id === NONE_TEMPLATE_PRESET) return 1
+    if (a.id === DEFAULT_TEMPLATE_PRESET) return -1
+    if (b.id === DEFAULT_TEMPLATE_PRESET) return 1
     return a.id.localeCompare(b.id)
   })
 })
 
+function templateCardLabel(tpl: VpnTemplateSummary): string {
+  if (tpl.id === NONE_TEMPLATE_PRESET) return t('mh.vpn.preset.none')
+  if (tpl.id === DEFAULT_TEMPLATE_PRESET) return t('mh.vpn.preset.xboard')
+  return tpl.name || tpl.id
+}
+
+function selectTemplateForEdit(tpl: VpnTemplateSummary) {
+  // Always clear raw_yaml when selecting a template so a previous template's YAML
+  // can never be accidentally published under a different template ID.
+  adminTemplateDraft.id = tpl.id
+  adminTemplateDraft.name = templateCardLabel(tpl)
+  adminTemplateDraft.description = tpl.description || ''
+  adminTemplateDraft.raw_yaml = ''
+  adminTemplateNotice.value = null
+}
+
 const activeTemplateDisplayName = computed(() => {
   if (normalizedPreset.value === NONE_TEMPLATE_PRESET) return t('mh.vpn.preset.none')
+  if (normalizedPreset.value === DEFAULT_TEMPLATE_PRESET) return t('mh.vpn.preset.xboard')
   const card = templateCards.value.find((c) => c.id === normalizedPreset.value)
   return card?.name || activeTemplatePayload.value.name || t('mh.vpn.preset.xboard')
 })
 
-const activeTemplateDescription = computed(() => {
-  const card = templateCards.value.find((c) => c.id === normalizedPreset.value)
-  return card?.description || activeTemplatePayload.value.description || ''
-})
-
 const activeTemplateShaShort = computed(() => {
+  if (normalizedPreset.value === NONE_TEMPLATE_PRESET) return ''
   const sha =
     activeTemplatePayload.value.sha256 ||
     templateCards.value.find((c) => c.id === normalizedPreset.value)?.sha256 ||
     ''
   return sha && sha !== 'builtin-none' ? sha.slice(0, 8) : ''
-})
-
-const activeTemplateGroupCount = computed(() => {
-  const card = templateCards.value.find((c) => c.id === normalizedPreset.value)
-  return activeTemplatePayload.value.groups.length || card?.group_count || 0
 })
 
 const activeTemplateRuleCount = computed(() => {
@@ -1066,13 +1762,499 @@ const routeModeTitle = computed(() => {
   return t('mh.vpn.home.modeRuleDesc')
 })
 
-const currentMainSelection = computed(
-  () => profileDraft.group_selections[GROUP_NODE_SELECT] || '♻️ 自动选择',
+const routeModeLabel = computed(() => {
+  if (profileDraft.route_mode === 'global') return t('mh.vpn.routeMode.global')
+  if (profileDraft.route_mode === 'direct') return t('mh.vpn.routeMode.direct')
+  return t('mh.vpn.routeMode.rule')
+})
+
+const resolvedHomeGroups = computed<ResolvedTemplateGroup[]>(() =>
+  buildVisibleTemplateGroups(
+    vpnStore.topology,
+    activeTemplatePayload.value,
+    profileDraft.group_selections,
+  ),
 )
+
+const homeSelectableGroups = computed<ResolvedTemplateGroup[]>(() =>
+  resolvedHomeGroups.value.filter((g) => g.editable && g.options.length > 0),
+)
+
+const quickSelectedGroupName = ref<string>(GROUP_NODE_SELECT)
+
+watch(
+  homeSelectableGroups,
+  (groups) => {
+    if (!groups.length) return
+    if (!groups.some((g) => g.name === quickSelectedGroupName.value)) {
+      const main = groups.find((g) => g.name === GROUP_NODE_SELECT)
+      quickSelectedGroupName.value = main ? main.name : groups[0].name
+    }
+  },
+  { immediate: true },
+)
+
+const quickActiveGroup = computed<ResolvedTemplateGroup | null>(
+  () =>
+    homeSelectableGroups.value.find((g) => g.name === quickSelectedGroupName.value) ??
+    homeSelectableGroups.value[0] ??
+    null,
+)
+
+const quickGroupItems = computed(() =>
+  homeSelectableGroups.value.map((g) => ({
+    title: g.name,
+    value: g.name,
+  })),
+)
+
+const quickNodeItems = computed(() => {
+  const group = quickActiveGroup.value
+  if (!group) return []
+  return group.options.map((opt) => {
+    const rtt = latenciesByOptionName.value[opt] ?? latenciesByOptionName.value[opt.replace(/^📍\s*/, '').trim()]
+    const suffix = typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0 ? ` (${Math.round(rtt)} ms)` : ''
+    return {
+      title: `${opt}${suffix}`,
+      value: opt,
+    }
+  })
+})
+
+const quickSelectedNodeValue = computed(() => quickActiveGroup.value?.selected ?? '')
+
+function onQuickNodeSelect(member: string) {
+  const group = quickActiveGroup.value
+  if (!group || !group.editable || !member) return
+  if (group.selected === member && profileDraft.group_selections[group.name] === member) return
+  onGroupSelectionsChange({
+    ...profileDraft.group_selections,
+    [group.name]: member,
+  })
+}
+
+const currentMainSelection = computed(() => {
+  const mainGroup = resolvedHomeGroups.value.find((g) => g.name === GROUP_NODE_SELECT)
+  return mainGroup?.selected || profileDraft.group_selections[GROUP_NODE_SELECT] || '♻️ 自动选择'
+})
 
 const primaryActivePath = computed<VpnDisplayedActivePath | null>(
   () => vpnStore.activePaths[0] ?? null,
 )
+
+// ── Website Quick Check (5-Tile Reachability Probe) ──────────────────────────
+type SiteCheckId = 'apple' | 'github' | 'google' | 'youtube' | 'claude'
+type SiteCheckStatus = 'idle' | 'checking' | 'ok' | 'timeout' | 'error'
+
+const SITE_CHECK_TARGETS: readonly { id: SiteCheckId; name: string; icon: string; url: string }[] = [
+  { id: 'apple', name: 'Apple', icon: 'mdi-apple', url: 'https://www.apple.com/library/test/success.html' },
+  { id: 'github', name: 'GitHub', icon: 'mdi-github', url: 'https://github.com/favicon.ico' },
+  { id: 'google', name: 'Google', icon: 'mdi-google', url: 'https://www.google.com/generate_204' },
+  { id: 'youtube', name: 'YouTube', icon: 'mdi-youtube', url: 'https://www.youtube.com/favicon.ico' },
+  { id: 'claude', name: 'Claude', icon: 'mdi-creation-outline', url: 'https://claude.ai/favicon.ico' },
+]
+
+function initialSiteCheckState(): Record<SiteCheckId, { status: SiteCheckStatus; ms: number | null }> {
+  return {
+    apple: { status: 'idle', ms: null },
+    github: { status: 'idle', ms: null },
+    google: { status: 'idle', ms: null },
+    youtube: { status: 'idle', ms: null },
+    claude: { status: 'idle', ms: null },
+  }
+}
+
+const siteCheckState = reactive<Record<SiteCheckId, { status: SiteCheckStatus; ms: number | null }>>(
+  initialSiteCheckState(),
+)
+const testingAllSites = ref(false)
+const siteCheckControllers = new Map<SiteCheckId, AbortController>()
+let siteCheckEpoch = 0
+
+function resetSiteChecks() {
+  siteCheckEpoch += 1
+  for (const ctrl of siteCheckControllers.values()) {
+    ctrl.abort()
+  }
+  siteCheckControllers.clear()
+  testingAllSites.value = false
+  const fresh = initialSiteCheckState()
+  for (const key of Object.keys(fresh) as SiteCheckId[]) {
+    siteCheckState[key] = fresh[key]
+  }
+}
+
+async function testSiteReachability(id: SiteCheckId): Promise<void> {
+  const target = SITE_CHECK_TARGETS.find((s) => s.id === id)
+  if (!target) return
+  const epoch = siteCheckEpoch
+  siteCheckControllers.get(id)?.abort()
+  const controller = new AbortController()
+  siteCheckControllers.set(id, controller)
+  siteCheckState[id] = { status: 'checking', ms: null }
+
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  let timedOut = false
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 4500)
+
+  try {
+    if (typeof fetch !== 'function') {
+      if (epoch === siteCheckEpoch && !isUnmounted) {
+        siteCheckState[id] = { status: 'error', ms: null }
+      }
+      return
+    }
+    await fetch(target.url, {
+      mode: 'no-cors',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    const elapsed = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
+    )
+    if (epoch === siteCheckEpoch && !isUnmounted && siteCheckControllers.get(id) === controller) {
+      siteCheckState[id] = { status: 'ok', ms: elapsed }
+    }
+  } catch {
+    if (epoch === siteCheckEpoch && !isUnmounted && siteCheckControllers.get(id) === controller) {
+      siteCheckState[id] = { status: timedOut ? 'timeout' : 'error', ms: null }
+    }
+  } finally {
+    clearTimeout(timeoutHandle)
+    if (siteCheckControllers.get(id) === controller) {
+      siteCheckControllers.delete(id)
+    }
+  }
+}
+
+async function testAllSites(): Promise<void> {
+  const epoch = siteCheckEpoch
+  testingAllSites.value = true
+  try {
+    await Promise.all(SITE_CHECK_TARGETS.map((s) => testSiteReachability(s.id)))
+  } finally {
+    if (epoch === siteCheckEpoch && !isUnmounted) {
+      testingAllSites.value = false
+    }
+  }
+}
+
+function siteLatencyClass(id: SiteCheckId): string {
+  const st = siteCheckState[id]
+  if (st.status === 'ok') return rttTierClass(st.ms)
+  if (st.status === 'timeout' || st.status === 'error') return 'vpn-rtt--bad'
+  return 'vpn-rtt--none'
+}
+
+function formatSiteStatus(id: SiteCheckId): string {
+  const st = siteCheckState[id]
+  if (st.status === 'checking') return t('mh.vpn.home.siteTestChecking')
+  if (st.status === 'ok' && st.ms !== null) return `${st.ms} ms`
+  if (st.status === 'timeout') return t('mh.vpn.home.siteTestTimeout')
+  if (st.status === 'error') return t('mh.vpn.home.siteTestUnreachable')
+  return t('mh.vpn.home.siteTestIdle')
+}
+
+const activeExitGeoSummary = computed(() => {
+  const active = primaryActivePath.value
+  const mainSel = currentMainSelection.value
+  const strippedSel = mainSel.replace(/^📍\s*/, '').trim()
+
+  // Resolve strictly from the active path or explicit exit selection — never fall back to an unrelated exit.
+  const matchedExit =
+    (active?.exit_node_id && vpnStore.exits.find((e) => e.node_id === active.exit_node_id)) ||
+    (active?.target && vpnStore.exits.find((e) => e.name === active.target)) ||
+    vpnStore.exits.find((e) => e.name === strippedSel || `📍 ${e.name}` === mainSel) ||
+    null
+
+  const matchedRegion = vpnStore.regions.find(
+    (r) => regionLabelForCode(r.region, r.label) === mainSel,
+  )
+
+  let regionLabel: string
+  if (matchedExit) {
+    const reg = regionLabelForCode(matchedExit.region, matchedExit.region_label)
+    regionLabel = `${reg} · ${matchedExit.name}`
+  } else if (matchedRegion) {
+    regionLabel = regionLabelForCode(matchedRegion.region, matchedRegion.label)
+  } else if (mainSel.trim().toUpperCase() === 'DIRECT') {
+    regionLabel = t('mh.vpn.path.direct')
+  } else if (mainSel) {
+    regionLabel = t('mh.vpn.home.exitSummaryPending', { target: mainSel })
+  } else {
+    regionLabel = '—'
+  }
+
+  const rttMs = active
+    ? active.rtt_ms ?? (matchedExit ? latenciesByOptionName.value[matchedExit.name] ?? null : null)
+    : matchedExit
+      ? latenciesByOptionName.value[matchedExit.name] ?? null
+      : matchedRegion
+        ? latenciesByOptionName.value[mainSel] ?? null
+        : null
+
+  const routeText = active
+    ? formatHomeActivePathLine(active)
+    : t('mh.vpn.home.smartRouteIdle', {
+        online: onlineExitCount.value,
+        total: vpnStore.exits.length,
+      })
+
+  return {
+    regionLabel,
+    rttMs,
+    routeText,
+  }
+})
+
+const onlineExitCount = computed(() => vpnStore.exits.filter((e) => e.online).length)
+const onlineEntryCount = computed(() => vpnStore.entryLoads.filter((e) => e.online).length)
+const onlineAuthorizedEntryCount = computed(() => vpnStore.entries.filter((e) => e.online).length)
+
+interface EntryZonePartition {
+  zone: string
+  label: string
+  isClientZone: boolean
+  onlineCount: number
+  totalCount: number
+  totalActiveFlows: number | null
+  entries: typeof vpnStore.entryLoads
+}
+
+function zonePartitionDisplayLabel(zone: string): string {
+  if (zone === 'OTHER') return t('mh.vpn.connections.zoneUnassigned')
+  const regionDisplay = regionLabelForCode(zone, null)
+  // Avoid generic `🌍 XX` duplication when code is not in exit presets (e.g. EU, CN)
+  if (regionDisplay.startsWith('🌍 ')) {
+    return t('mh.vpn.connections.zonePartitionLabel', { zone })
+  }
+  return regionDisplay
+}
+
+// Completely general zone partitioning across all regions (CN, HK, JP, SG, US, EU, etc. + Unassigned).
+const entryLoadsByZone = computed<EntryZonePartition[]>(() => {
+  const clientZone = vpnStore.clientRegionCode
+  const buckets = new Map<string, typeof vpnStore.entryLoads>()
+  for (const entry of vpnStore.entryLoads) {
+    const zone = (entry.region || '').trim().toUpperCase() || 'OTHER'
+    const list = buckets.get(zone) ?? []
+    list.push(entry)
+    buckets.set(zone, list)
+  }
+
+  const partitions: EntryZonePartition[] = []
+  for (const [zone, entries] of buckets.entries()) {
+    const onlineCount = entries.filter((e) => e.online).length
+    const hasActiveFlowData = entries.some((e) => e.activeFlows !== null)
+    const totalActiveFlows = hasActiveFlowData
+      ? entries.reduce((sum, e) => sum + (e.activeFlows ?? 0), 0)
+      : null
+    partitions.push({
+      zone,
+      label: zonePartitionDisplayLabel(zone),
+      isClientZone: Boolean(clientZone && zone !== 'OTHER' && zone === clientZone),
+      onlineCount,
+      totalCount: entries.length,
+      totalActiveFlows,
+      entries,
+    })
+  }
+
+  return partitions.sort((a, b) => {
+    if (a.zone === 'OTHER' && b.zone !== 'OTHER') return 1
+    if (b.zone === 'OTHER' && a.zone !== 'OTHER') return -1
+    if (a.isClientZone !== b.isClientZone) return a.isClientZone ? -1 : 1
+    return a.zone.localeCompare(b.zone)
+  })
+})
+
+const onlineManageableGateway = computed(
+  () => vpnStore.manageableGateways.find((g) => g.online) ?? null,
+)
+
+const canTestAllProxies = computed(
+  () => vpnStore.exits.length > 0 && onlineManageableGateway.value !== null,
+)
+
+const testAllDisabledReason = computed<string | null>(() => {
+  if (!vpnStore.exits.length) return t('mh.vpn.groups.noExitsHint')
+  if (!onlineManageableGateway.value) return t('mh.vpn.actions.probeNoGatewayHint')
+  return null
+})
+
+const connectionsTabBadgeCount = computed(
+  () => vpnStore.liveConnections.length || vpnStore.activePaths.length,
+)
+
+const coreEngineBadgeLabel = computed(() => {
+  const info = vpnStore.coreInfo
+  const engineRaw = info.engine.trim()
+  const isMihomo = engineRaw.toLowerCase().includes('mihomo')
+  const engineDisplay = isMihomo ? 'Mihomo' : engineRaw || 'Mihomo'
+  if (info.version) {
+    const cleanedVer = info.version
+      .trim()
+      .replace(/[-+.\s]*itachi[-_]tls[-_]fallback$/i, '')
+    const verDisplay = /^v/i.test(cleanedVer) ? cleanedVer : `v${cleanedVer}`
+    if (info.isCustomTlsFallback) {
+      return `${engineDisplay} ${verDisplay} · itachi-tls-fallback`
+    }
+    return `${engineDisplay} ${verDisplay}`
+  }
+  if (info.isCustomTlsFallback) {
+    const base = `${engineDisplay} (itachi-tls-fallback)`
+    return info.reported && !info.installed
+      ? `${base} · ${t('mh.vpn.home.coreNotInstalled')}`
+      : base
+  }
+  return info.reported && !info.installed
+    ? `${engineDisplay} · ${t('mh.vpn.home.coreNotInstalled')}`
+    : engineDisplay
+})
+
+const showTlsFallbackBadge = computed(() => {
+  if (vpnStore.coreInfo.tlsFallbackEnabled === false) return false
+  return normalizedPreset.value !== NONE_TEMPLATE_PRESET
+})
+
+function ruleTargetClass(target: string): string {
+  const upper = target.trim().toUpperCase()
+  if (upper === 'DIRECT') return 'vpn-rule-target-pill--direct'
+  if (upper === 'REJECT') return 'vpn-rule-target-pill--reject'
+  return ''
+}
+
+const BUILTIN_CLASH_CHAIN_TARGETS = new Set([
+  'DIRECT',
+  'REJECT',
+  'REJECT-DROP',
+  'PASS',
+  'GLOBAL',
+  'COMPATIBLE',
+])
+
+const userVisibleChainTokens = computed(() => {
+  const allowed = new Set<string>()
+  const add = (raw?: string | null) => {
+    const s = (raw ?? '').trim()
+    if (s) allowed.add(s.toLowerCase())
+  }
+  for (const builtin of BUILTIN_CLASH_CHAIN_TARGETS) add(builtin)
+  for (const g of resolvedHomeGroups.value) add(g.name)
+  for (const key of Object.keys(profileDraft.group_selections)) add(key)
+  for (const row of allParsedRuleRows.value) {
+    if (row.target && row.target !== '—') add(row.target)
+  }
+  for (const p of vpnStore.activePaths) add(p.group)
+  for (const r of vpnStore.regions) {
+    add(regionLabelForCode(r.region, r.label))
+    add(r.label)
+  }
+  for (const e of vpnStore.exits) {
+    add(e.name)
+    add(`📍 ${e.name}`)
+    add(regionLabelForCode(e.region, e.region_label))
+  }
+  return allowed
+})
+
+// Internal relay/transit identifiers strictly hidden from non-admin users (unless also a visible exit).
+const nonAdminHiddenRelayTokens = computed(() => {
+  const exitNames = new Set(vpnStore.exits.map((e) => e.name.trim().toLowerCase()))
+  const hidden = new Set<string>()
+  const addHidden = (raw?: string | null) => {
+    const s = (raw ?? '').trim().toLowerCase()
+    if (s && !exitNames.has(s)) hidden.add(s)
+  }
+  for (const entry of vpnStore.entries) {
+    addHidden(entry.name)
+    addHidden(entry.node_id)
+  }
+  for (const load of vpnStore.entryLoads) {
+    addHidden(load.name)
+    addHidden(load.node_id)
+  }
+  for (const path of vpnStore.activePaths) {
+    addHidden(path.entry_name)
+    addHidden(path.entry_node_id)
+    addHidden(path.chain_name)
+    for (const hop of path.hop_names ?? []) addHidden(hop)
+  }
+  for (const pol of vpnStore.topologyTransitPolicies) {
+    for (const chain of pol.transit_chains ?? []) {
+      addHidden(chain.name)
+      for (const hopId of chain.hop_node_ids ?? []) {
+        addHidden(hopId)
+        addHidden(resolveNodeName(hopId))
+      }
+    }
+  }
+  return hidden
+})
+
+function sanitizeLiveConnectionChain(conn: { chain: string; chains: string[] }): string {
+  if (vpnStore.isAdmin) {
+    return conn.chain || '—'
+  }
+  const rawSegments = conn.chains.length
+    ? conn.chains
+    : conn.chain && conn.chain !== '—'
+      ? [conn.chain]
+      : []
+  const allowed = userVisibleChainTokens.value
+  const hidden = nonAdminHiddenRelayTokens.value
+  const kept: string[] = []
+  for (const seg of rawSegments) {
+    for (const part of seg.split(/\s*(?:→|->)\s*/)) {
+      const token = part.trim()
+      if (!token) continue
+      const lower = token.toLowerCase()
+      const strippedLower = token.replace(/^📍\s*/, '').trim().toLowerCase()
+      if (hidden.has(lower) || hidden.has(strippedLower)) continue
+      if (allowed.has(lower) || allowed.has(strippedLower)) {
+        if (kept[kept.length - 1] !== token) {
+          kept.push(token)
+        }
+      }
+    }
+  }
+  return kept.length ? kept.join(' → ') : '—'
+}
+
+const displayedLiveConnections = computed(() =>
+  vpnStore.liveConnections.map((c) => ({
+    ...c,
+    displayChain: sanitizeLiveConnectionChain(c),
+  })),
+)
+
+const filteredLiveConnections = computed(() => {
+  const q = (connectionSearch.value || '').trim().toLowerCase()
+  if (!q) return displayedLiveConnections.value
+  return displayedLiveConnections.value.filter(
+    (c) =>
+      c.hostPort.toLowerCase().includes(q) ||
+      c.rule.toLowerCase().includes(q) ||
+      c.displayChain.toLowerCase().includes(q) ||
+      c.process.toLowerCase().includes(q) ||
+      c.network.toLowerCase().includes(q) ||
+      (c.sourceLabel ?? '').toLowerCase().includes(q),
+  )
+})
+
+const liveConnectionsTotals = computed(() => {
+  let upload = 0
+  let download = 0
+  for (const c of filteredLiveConnections.value) {
+    upload += c.uploadBytes
+    download += c.downloadBytes
+  }
+  return { upload, download }
+})
 
 const latenciesByOptionName = computed<Record<string, number | null>>(() => {
   const map: Record<string, number | null> = {}
@@ -1083,7 +2265,148 @@ const latenciesByOptionName = computed<Record<string, number | null>>(() => {
       if (p.group) map[p.group] = p.rtt_ms
     }
   }
+  for (const probe of Object.values(vpnStore.gatewayProbesById)) {
+    for (const item of probe.results ?? []) {
+      const name = resolveNodeName(item.target_id)
+      if (item.ok && item.rtt_ms != null && Number.isFinite(item.rtt_ms)) {
+        map[name] = item.rtt_ms
+        map[`📍 ${name}`] = item.rtt_ms
+      } else if (!item.ok && map[name] === undefined) {
+        map[name] = null
+        map[`📍 ${name}`] = null
+      }
+    }
+  }
   return map
+})
+
+const liveThroughput = computed<{
+  hasLive: boolean
+  source: 'topology' | 'gateways' | 'paths' | 'entries' | 'none'
+  rxBps: number
+  txBps: number
+  totalBps: number
+}>(() => {
+  const topo = vpnStore.topology
+  const topoHasRx = typeof topo?.rx_bps === 'number' && Number.isFinite(topo.rx_bps)
+  const topoHasTx = typeof topo?.tx_bps === 'number' && Number.isFinite(topo.tx_bps)
+  if (topoHasRx || topoHasTx) {
+    const rxBps = topoHasRx ? Math.max(0, topo!.rx_bps!) : 0
+    const txBps = topoHasTx ? Math.max(0, topo!.tx_bps!) : 0
+    return { hasLive: true, source: 'topology', rxBps, txBps, totalBps: rxBps + txBps }
+  }
+
+  let gwRx = 0
+  let gwTx = 0
+  let gwLive = false
+  for (const gw of Object.values(vpnStore.gatewaysById)) {
+    if (typeof gw.rx_bps === 'number' && Number.isFinite(gw.rx_bps)) {
+      gwRx += Math.max(0, gw.rx_bps)
+      gwLive = true
+    }
+    if (typeof gw.tx_bps === 'number' && Number.isFinite(gw.tx_bps)) {
+      gwTx += Math.max(0, gw.tx_bps)
+      gwLive = true
+    }
+  }
+  if (gwLive) {
+    return { hasLive: true, source: 'gateways', rxBps: gwRx, txBps: gwTx, totalBps: gwRx + gwTx }
+  }
+
+  let pathRx = 0
+  let pathTx = 0
+  let pathLive = false
+  for (const p of vpnStore.activePaths) {
+    if (typeof p.rx_bps === 'number' && Number.isFinite(p.rx_bps)) {
+      pathRx += Math.max(0, p.rx_bps)
+      pathLive = true
+    }
+    if (typeof p.tx_bps === 'number' && Number.isFinite(p.tx_bps)) {
+      pathTx += Math.max(0, p.tx_bps)
+      pathLive = true
+    }
+  }
+  if (pathLive) {
+    return { hasLive: true, source: 'paths', rxBps: pathRx, txBps: pathTx, totalBps: pathRx + pathTx }
+  }
+
+  let entryRx = 0
+  let entryTx = 0
+  let entryLive = false
+  for (const e of vpnStore.entryLoads) {
+    if (typeof e.rxBps === 'number' && Number.isFinite(e.rxBps)) {
+      entryRx += Math.max(0, e.rxBps)
+      entryLive = true
+    }
+    if (typeof e.txBps === 'number' && Number.isFinite(e.txBps)) {
+      entryTx += Math.max(0, e.txBps)
+      entryLive = true
+    }
+  }
+  if (entryLive) {
+    return { hasLive: true, source: 'entries', rxBps: entryRx, txBps: entryTx, totalBps: entryRx + entryTx }
+  }
+
+  return { hasLive: false, source: 'none', rxBps: 0, txBps: 0, totalBps: 0 }
+})
+
+// Purely reactive throughput series strictly in bytes/sec (never mix cumulative bytes or flow counts!).
+watch(
+  liveThroughput,
+  (tp) => {
+    if (!tp.hasLive) {
+      if (lastThroughputSource !== 'none') {
+        lastThroughputSource = 'none'
+        throughputSamples.value = []
+      }
+      return
+    }
+    if (lastThroughputSource !== tp.source) {
+      lastThroughputSource = tp.source
+      throughputSamples.value = [Math.max(0, tp.totalBps)]
+      return
+    }
+    const next = [...throughputSamples.value, Math.max(0, tp.totalBps)]
+    throughputSamples.value = next.slice(-16)
+  },
+  { immediate: true },
+)
+
+const sparklineGeometry = computed(() => {
+  const width = 640
+  const height = 72
+  const padTop = 10
+  const padBottom = 10
+  const usableHeight = height - padTop - padBottom
+  const series = throughputSamples.value
+
+  // When only 0-1 samples exist, draw a calm utilization curve proportional to quota/activity.
+  const points: { x: number; y: number }[] = []
+  if (series.length >= 2) {
+    const maxVal = Math.max(...series, 1)
+    const minVal = Math.min(...series, 0)
+    const span = Math.max(maxVal - minVal, 1)
+    series.forEach((v, i) => {
+      const x = (i / (series.length - 1)) * width
+      const ratio = (v - minVal) / span
+      const y = padTop + usableHeight * (1 - Math.max(0.08, Math.min(0.95, ratio)))
+      points.push({ x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) })
+    })
+  } else {
+    const pct = quotaPercent.value !== null ? quotaPercent.value / 100 : onlineExitCount.value > 0 ? 0.25 : 0.1
+    const baseY = Number((padTop + usableHeight * (1 - Math.max(0.1, Math.min(0.9, pct)))).toFixed(1))
+    points.push({ x: 0, y: baseY }, { x: width, y: baseY })
+  }
+
+  const linePath = points
+    .map((pt, idx) => `${idx === 0 ? 'M' : 'L'}${pt.x} ${pt.y}`)
+    .join(' ')
+  const areaPath = `${linePath} L${width} ${height} L0 ${height} Z`
+  return {
+    linePath,
+    areaPath,
+    lastPoint: points[points.length - 1] ?? null,
+  }
 })
 
 const allParsedRuleRows = computed<ParsedVpnRuleRow[]>(() => {
@@ -1162,9 +2485,39 @@ const ipv6PolicyItems = computed(() => [
   { value: 'disable', title: t('mh.vpn.ipv6.disable') },
 ])
 
-const onlineExitCount = computed(() => vpnStore.exits.filter((e) => e.online).length)
+const activeIpv6PolicyLabel = computed(() => {
+  const hit = ipv6PolicyItems.value.find((item) => item.value === profileDraft.ipv6_policy)
+  return hit?.title || profileDraft.ipv6_policy
+})
 
 const usageSummary = computed(() => vpnStore.topology?.usage ?? null)
+
+const usedQuotaKpi = computed(() => {
+  const u = usageSummary.value
+  if (!u) return t('mh.vpn.quota.unlimitedShort')
+  const used = formatTrafficBytes(u.traffic_used_bytes)
+  if (u.traffic_quota_bytes && u.traffic_quota_bytes > 0) {
+    return `${used} / ${formatTrafficBytes(u.traffic_quota_bytes)}`
+  }
+  return `${used} / ∞`
+})
+
+const speedLimitKpi = computed(() => {
+  const u = usageSummary.value
+  if (u?.speed_limit_mbps && u.speed_limit_mbps > 0) {
+    return `${u.speed_limit_mbps} Mbps`
+  }
+  return t('mh.vpn.quota.unlimitedShort')
+})
+
+const devicesKpi = computed(() => {
+  const u = usageSummary.value
+  if (!u) return '—'
+  if (u.device_limit && u.device_limit > 0) {
+    return `${u.active_devices} / ${u.device_limit}`
+  }
+  return String(u.active_devices)
+})
 
 function resolveNodeName(nodeId: string): string {
   const exit = vpnStore.exits.find((e) => e.node_id === nodeId)
@@ -1174,6 +2527,45 @@ function resolveNodeName(nodeId: string): string {
   const adminNode = vpnStore.adminNodes.find((n) => n.node_id === nodeId)
   if (adminNode) return adminNode.name
   return nodeId
+}
+
+function resolvePathEntryLabel(path: VpnDisplayedActivePath): string {
+  if (Array.isArray(path.hop_names) && path.hop_names.length) {
+    return path.hop_names.join(' → ')
+  }
+  if (path.entry_name) return path.entry_name
+  if (path.entry_node_id) return resolveNodeName(path.entry_node_id)
+  return t('mh.vpn.path.direct')
+}
+
+function trafficClassMeta(raw?: string | null): { label: string; color: string; icon: string } {
+  const key = (raw ?? '').trim().toLowerCase().replace(/-/g, '_')
+  if (key === 'bulk' || key === 'download' || key === 'throughput') {
+    return {
+      label: t('mh.vpn.trafficClass.bulk'),
+      color: 'secondary',
+      icon: 'mdi-download-network-outline',
+    }
+  }
+  if (key === 'realtime_udp' || key === 'udp' || key === 'realtime' || key === 'quic' || key === 'datagram') {
+    return {
+      label: t('mh.vpn.trafficClass.udp'),
+      color: 'info',
+      icon: 'mdi-broadcast',
+    }
+  }
+  if (key === 'interactive' || key === 'low_latency' || key === 'latency') {
+    return {
+      label: t('mh.vpn.trafficClass.interactive'),
+      color: 'primary',
+      icon: 'mdi-lightning-bolt-outline',
+    }
+  }
+  return {
+    label: raw || t('mh.vpn.trafficClass.interactive'),
+    color: 'primary',
+    icon: 'mdi-lightning-bolt-outline',
+  }
 }
 
 function formatActivePathLine(path: VpnDisplayedActivePath): string {
@@ -1190,7 +2582,49 @@ function formatActivePathLine(path: VpnDisplayedActivePath): string {
   )
 }
 
+function formatConnectionPathSummary(path: VpnDisplayedActivePath): string {
+  if (vpnStore.isAdmin) {
+    return formatActivePathLine(path)
+  }
+  const parts: string[] = []
+  const exitNode =
+    (path.exit_node_id && vpnStore.exits.find((e) => e.node_id === path.exit_node_id)) ||
+    vpnStore.exits.find((e) => e.name === path.target) ||
+    null
+  const regionPrefix = exitNode ? `${regionLabelForCode(exitNode.region, exitNode.region_label)} · ` : ''
+  parts.push(path.group ? `${path.group} → ${regionPrefix}${path.target}` : `${regionPrefix}${path.target}`)
+  const proto = formatProtocolLabel(path.transport)
+  if (proto) parts.push(proto)
+  if (path.rtt_ms != null && Number.isFinite(path.rtt_ms)) {
+    parts.push(formatRttMs(path.rtt_ms))
+  }
+  return parts.join(' · ')
+}
+
+function formatHomeActivePathLine(path: VpnDisplayedActivePath): string {
+  if (vpnStore.isAdmin) {
+    return formatSmartChainBadge(path)
+  }
+  const exitNode =
+    (path.exit_node_id && vpnStore.exits.find((e) => e.node_id === path.exit_node_id)) ||
+    vpnStore.exits.find((e) => e.name === path.target) ||
+    null
+  const exitLabel = exitNode
+    ? `${regionLabelForCode(exitNode.region, exitNode.region_label)} · ${exitNode.name}`
+    : path.target
+  const parts = [exitLabel]
+  const proto = formatProtocolLabel(path.transport)
+  if (proto) parts.push(proto)
+  if (path.rtt_ms != null && Number.isFinite(path.rtt_ms)) {
+    parts.push(formatRttMs(path.rtt_ms))
+  }
+  return parts.join(' · ')
+}
+
 function formatSmartChainBadge(path: VpnDisplayedActivePath): string {
+  const zonePrefix = vpnStore.clientRegionCode
+    ? `${t('mh.vpn.home.clientPrefix')} [${vpnStore.clientRegionCode}] → `
+    : ''
   const hops =
     Array.isArray(path.hop_names) && path.hop_names.length
       ? [...path.hop_names, path.target].join(' → ')
@@ -1199,8 +2633,12 @@ function formatSmartChainBadge(path: VpnDisplayedActivePath): string {
         : path.entry_node_id
           ? `${resolveNodeName(path.entry_node_id)} → ${path.target}`
           : `${t('mh.vpn.path.direct')} → ${path.target}`
-  const parts = [hops]
-  if (path.transport) parts.push(path.transport)
+  const parts = [`${zonePrefix}${hops}`]
+  const proto = formatProtocolLabel(path.transport)
+  if (proto) parts.push(proto)
+  if (path.rtt_ms != null && Number.isFinite(path.rtt_ms)) {
+    parts.push(formatRttMs(path.rtt_ms))
+  }
   return parts.join(' · ')
 }
 
@@ -1244,7 +2682,10 @@ const effectiveTransitChains = computed(() => {
 const multipliedNodes = computed(() => {
   const seen = new Set<string>()
   const out = []
-  for (const n of [...vpnStore.exits, ...vpnStore.entries]) {
+  const sourceNodes = vpnStore.isAdmin
+    ? [...vpnStore.exits, ...vpnStore.entries]
+    : vpnStore.exits
+  for (const n of sourceNodes) {
     if (seen.has(n.node_id)) continue
     seen.add(n.node_id)
     if (formatMultiplierBadge(n.traffic_multiplier)) {
@@ -1412,8 +2853,14 @@ async function loadAll(tid: string, gen = tenantGeneration) {
     ensureActiveTemplateLoaded(tid, profileDraft.template_preset, false, gen),
   ])
   if (!isCurrentGeneration(gen, tid)) return
-  if (topo.is_admin) {
+  if (vpnStore.isAdmin) {
     await vpnStore.fetchAdminData(tid).catch(() => {})
+    if (!isCurrentGeneration(gen, tid)) return
+    if (!vpnStore.isAdmin) {
+      vpnStore.clearAdminState()
+    }
+  } else {
+    vpnStore.clearAdminState()
   }
 }
 
@@ -1422,6 +2869,30 @@ async function refreshAll() {
   const gen = tenantGeneration
   if (!pinnedTenantId || !isCurrentGeneration(gen, pinnedTenantId)) return
   await loadAll(pinnedTenantId, gen)
+}
+
+async function testAllProxies(groupName?: string) {
+  const pinnedTenantId = tenantId.value
+  const gen = tenantGeneration
+  const onlineGw = onlineManageableGateway.value
+  if (!pinnedTenantId || !onlineGw || !vpnStore.exits.length || !isCurrentGeneration(gen, pinnedTenantId)) {
+    return
+  }
+  const trimmedGroup = typeof groupName === 'string' ? groupName.trim() : ''
+  const probeReq = trimmedGroup
+    ? { group_or_exits: [trimmedGroup], timeout_ms: 5000 }
+    : { timeout_ms: 5000 }
+  probingAll.value = true
+  try {
+    await Promise.all([
+      vpnStore.fetchTopology(pinnedTenantId).catch(() => {}),
+      vpnStore.probeGateway(pinnedTenantId, onlineGw.agent_id, probeReq).catch(() => {}),
+    ])
+  } finally {
+    if (isCurrentGeneration(gen, pinnedTenantId)) {
+      probingAll.value = false
+    }
+  }
 }
 
 async function syncActiveTemplate() {
@@ -1686,9 +3157,15 @@ watch(
     draftEditSeq = 0
     saveSeq = 0
     pendingSaveTarget = null
+    probingAll.value = false
     profileSavedNotice.value = null
-    adminTemplateNotice.value = null
     customRuleError.value = null
+    connectionSearch.value = ''
+    quickSelectedGroupName.value = GROUP_NODE_SELECT
+    throughputSamples.value = []
+    lastThroughputSource = 'none'
+    resetSiteChecks()
+    resetAdminTemplateDraft()
     resetProfileDraftToDefaults()
     if (tid) {
       void loadAll(tid, tenantGeneration)
@@ -1703,62 +3180,776 @@ onUnmounted(() => {
   isUnmounted = true
   tenantGeneration += 1
   pendingSaveTarget = null
+  resetSiteChecks()
 })
 </script>
 
 <style scoped>
-.vpn-top-header {
+/* ── 2-Tier Native MeshHarbor Header ── */
+.vpn-header {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vpn-header-row {
+  display: flex;
+  align-items: flex-end;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  gap: 12px 16px;
+}
+
+.vpn-title-block {
+  min-width: 0;
 }
 
 .vpn-page-title {
-  letter-spacing: -0.02em;
+  margin: 0;
 }
 
-.vpn-bento-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 14px;
+.vpn-page-subtitle {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  line-height: 1.4;
 }
 
-.vpn-apple-card {
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 14px;
-  padding: 16px 18px;
+.vpn-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vpn-live-pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 500;
+  border: 1px solid var(--mh-hairline);
   background: rgb(var(--v-theme-surface));
 }
 
-.vpn-overline {
-  letter-spacing: 0.06em;
+.vpn-live-pill--online {
+  border-color: rgba(var(--v-theme-success), 0.28);
+  background: rgba(var(--v-theme-success), 0.08);
+}
+
+.vpn-zone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.73rem;
+  font-weight: 500;
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-zone-pill--active {
+  border-color: rgba(var(--v-theme-primary), 0.28);
+  background: rgba(var(--v-theme-primary), 0.08);
+  color: rgb(var(--v-theme-primary));
+}
+
+.vpn-tabs-bar {
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.vpn-module-tabs {
+  margin-bottom: -1px;
+}
+
+.vpn-tab-count {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.7rem;
   font-weight: 600;
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
 
-.vpn-smart-chain-box {
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-on-surface), 0.03);
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+/* ── Shared Flat Hairline Surfaces ── */
+.vpn-surface {
+  border: 1px solid var(--mh-hairline);
+  border-radius: 12px;
+  padding: 18px 20px;
+  background: rgb(var(--v-theme-surface));
+  min-width: 0;
 }
 
-.vpn-conn-row {
+.vpn-surface--table {
+  padding: 0;
+  overflow: hidden;
+}
+
+.vpn-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 14px;
+}
+
+.vpn-card-title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+
+.vpn-card-hint {
+  margin: -8px 0 14px;
+  font-size: 0.8rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  line-height: 1.4;
+}
+
+.vpn-count-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 6px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-subtle-meta {
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-subtle-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgba(var(--v-theme-on-surface), 0.78);
+}
+
+.vpn-subtle-tag--primary {
+  background: rgba(var(--v-theme-primary), 0.1);
+  color: rgb(var(--v-theme-primary));
+}
+
+.vpn-subtle-tag--warn {
+  background: rgba(var(--v-theme-warning), 0.12);
+  color: rgb(var(--v-theme-warning));
+}
+
+/* ── Home Layout: Clash Verge Rev v2.6.0 3-Row Grid ── */
+.vpn-home-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.vpn-home-row-2 {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+
+@media (min-width: 960px) {
+  .vpn-home-row-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.vpn-bento-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.vpn-mode-card {
+  box-shadow: inset 3px 0 0 rgba(var(--v-theme-on-surface), 0.16);
+}
+
+.vpn-mode-card--online {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success));
+}
+
+.vpn-inline-status {
+  font-size: 0.74rem;
+}
+
+.vpn-hero-selection {
+  font-size: 1.18rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+}
+
+.vpn-rtt-pill {
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.vpn-quick-selector-grid {
+  display: grid;
+  grid-template-columns: 1fr;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+}
+
+@media (min-width: 560px) {
+  .vpn-quick-selector-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.vpn-hero-chain {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.78rem;
+  color: rgba(var(--v-theme-on-surface), 0.76);
+  min-width: 0;
+}
+
+.vpn-card-foot-chain {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--mh-hairline);
+}
+
+/* ── Card 2: Proxy Mode & Core Runtime ── */
+.vpn-mode-segment-block {
+  margin-bottom: 12px;
+}
+
+.vpn-mode-segmented-full {
+  width: 100%;
+  display: flex;
+}
+
+.vpn-mode-desc {
+  margin: 7px 0 0;
+  font-size: 0.78rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  line-height: 1.35;
+}
+
+.vpn-runtime-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: auto;
+  border-top: 1px solid var(--mh-hairline);
+}
+
+.vpn-runtime-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.vpn-runtime-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.vpn-runtime-row-key {
+  font-size: 0.76rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  flex-shrink: 0;
+}
+
+.vpn-runtime-row-val {
+  font-size: 0.8rem;
+  font-weight: 500;
+  min-width: 0;
+}
+
+.vpn-runtime-policy-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px 10px;
+}
+
+/* ── Row 2: Full-Width Traffic, Sparkline & 6-Tile KPI Grid ── */
+.vpn-traffic-full-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.vpn-sparkline-canvas {
+  height: 56px;
+  margin-bottom: 12px;
+  color: rgb(var(--v-theme-primary));
+}
+
+.vpn-sparkline-canvas--wide {
+  height: 70px;
+  margin-bottom: 14px;
+}
+
+.vpn-sparkline-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.vpn-kpi-6-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin-bottom: 14px;
+}
+
+@media (min-width: 680px) {
+  .vpn-kpi-6-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1120px) {
+  .vpn-kpi-6-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0;
+  }
+
+  .vpn-kpi-tile {
+    padding-inline: 14px;
+    border-inline-end: 1px solid var(--mh-hairline);
+  }
+
+  .vpn-kpi-tile:first-child {
+    padding-inline-start: 0;
+  }
+
+  .vpn-kpi-tile:last-child {
+    padding-inline-end: 0;
+    border-inline-end: none;
+  }
+}
+
+.vpn-kpi-tile {
+  min-width: 0;
+}
+
+.vpn-metric-label {
+  font-size: 0.74rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  margin-bottom: 2px;
+}
+
+.vpn-metric-value {
+  font-size: 0.94rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vpn-card-foot {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--mh-hairline);
+}
+
+.vpn-multiplier-tag {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-warning), 0.12);
+  color: rgb(var(--v-theme-warning));
+}
+
+/* ── Row 3: Website Quick Check & Exit Overview (Full-Width 2-Column Split) ── */
+.vpn-site-geo-split {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+
+@media (min-width: 900px) {
+  .vpn-site-geo-split {
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .vpn-site-panel {
+    padding-inline-end: 20px;
+    border-inline-end: 1px solid var(--mh-hairline);
+  }
+
+  .vpn-exit-geo-panel {
+    padding-inline-start: 20px;
+  }
+}
+
+.vpn-site-panel,
+.vpn-exit-geo-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.vpn-site-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  gap: 8px;
+}
+
+.vpn-site-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--mh-radius, 10px);
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.vpn-site-tile:hover {
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: rgba(var(--v-theme-primary), 0.03);
+}
+
+.vpn-site-tile:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+.vpn-site-tile--checking {
+  border-color: rgba(var(--v-theme-primary), 0.35);
+}
+
+.vpn-site-tile-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.vpn-site-icon {
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  flex-shrink: 0;
+}
+
+.vpn-site-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.vpn-site-latency {
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.vpn-site-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 10px 0 0;
+  font-size: 0.73rem;
+  line-height: 1.4;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+@media (max-width: 899.98px) {
+  .vpn-exit-geo-panel {
+    padding-top: 14px;
+    border-top: 1px solid var(--mh-hairline);
+  }
+}
+
+.vpn-exit-geo-heading {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.85);
+}
+
+.vpn-exit-geo-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.vpn-exit-geo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* ── Admin Connections: Zone Partitioned Entry Load Balancing ── */
+.vpn-zone-partitions {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.vpn-entry-zone-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--mh-hairline);
+}
+
+.vpn-entry-zone-group:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.vpn-entry-zone-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.vpn-zone-code-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.04);
+  color: rgba(var(--v-theme-on-surface), 0.82);
+}
+
+.vpn-entry-zone-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.vpn-entry-region {
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-load-track {
+  flex: 1 1 auto;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  overflow: hidden;
+}
+
+.vpn-load-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: rgb(var(--v-theme-primary));
+}
+
+.vpn-template-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgb(var(--v-theme-primary));
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.vpn-template-link:hover {
+  background: rgba(var(--v-theme-primary), 0.08);
+}
+
+.vpn-template-link:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+.vpn-runtime-engine {
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.vpn-tls-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  background: rgba(var(--v-theme-info), 0.1);
+  color: rgb(var(--v-theme-info));
+}
+
+.vpn-protection-item {
+  font-size: 0.76rem;
+  gap: 5px;
+}
+
+/* ── Connections Tab ── */
+.vpn-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.vpn-conn-search-input {
+  width: 260px;
+  max-width: 100%;
+}
+
+.vpn-clean-table {
+  border-radius: 0;
+}
+
+.vpn-proto-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  color: rgba(var(--v-theme-on-surface), 0.78);
+}
+
+.vpn-proto-tag--udp {
+  background: rgba(var(--v-theme-info), 0.12);
+  color: rgb(var(--v-theme-info));
+}
+
+.vpn-entry-load-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.vpn-load-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px 11px 15px;
+  border-radius: var(--mh-radius, 10px);
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  min-width: 0;
+}
+
+.vpn-load-card--online {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success));
+}
+
+.vpn-load-card--offline {
+  box-shadow: inset 3px 0 0 rgba(var(--v-theme-on-surface), 0.2);
+  opacity: 0.78;
+}
+
+.vpn-path-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vpn-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 11px 14px 11px 16px;
+  border-radius: var(--mh-radius, 10px);
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+}
+
+.vpn-path-row--healthy {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-success));
+}
+
+.vpn-path-row--degraded {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-error));
+}
+
+.vpn-path-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 0.74rem;
+  color: rgba(var(--v-theme-on-surface), 0.76);
+}
+
+.vpn-meta-sep {
+  opacity: 0.45;
+}
+
+.vpn-tc-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+.vpn-tc-tag--primary {
+  background: rgba(var(--v-theme-primary), 0.1);
+  color: rgb(var(--v-theme-primary));
+}
+
+.vpn-tc-tag--secondary {
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: rgba(var(--v-theme-on-surface), 0.85);
+}
+
+.vpn-tc-tag--info {
+  background: rgba(var(--v-theme-info), 0.12);
+  color: rgb(var(--v-theme-info));
+}
+
+.vpn-presence--error {
+  color: rgb(var(--v-theme-error));
+}
+
+.vpn-presence--error .mh-presence__dot {
+  background: rgb(var(--v-theme-error));
 }
 
 .vpn-conn-rtt {
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   font-weight: 600;
 }
 
@@ -1778,54 +3969,38 @@ onUnmounted(() => {
   color: rgba(var(--v-theme-on-surface), 0.45);
 }
 
-.vpn-rules-toolbar {
+/* ── Rules Tab ── */
+.vpn-rules-controls {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.vpn-rules-toolbar {
+  display: grid;
+  grid-template-columns: 1fr;
   gap: 10px;
 }
 
+@media (min-width: 720px) {
+  .vpn-rules-toolbar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .vpn-rule-test-result {
-  padding: 9px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(var(--v-theme-primary), 0.35);
-  background: rgba(var(--v-theme-primary), 0.06);
+  padding: 9px 12px 9px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-primary), 0.04);
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-primary));
 }
 
 .vpn-rule-test-result--warn {
-  border-color: rgba(var(--v-theme-warning), 0.45);
-  background: rgba(var(--v-theme-warning), 0.08);
-}
-
-.vpn-rules-table-wrap {
-  overflow-x: auto;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 10px;
-}
-
-.vpn-rules-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.82rem;
-}
-
-.vpn-rules-table th {
-  text-align: left;
-  padding: 8px 12px;
-  font-size: 0.72rem;
-  font-weight: 600;
-  color: rgba(var(--v-theme-on-surface), 0.62);
-  background: rgba(var(--v-theme-on-surface), 0.03);
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-}
-
-.vpn-rules-table td {
-  padding: 7px 12px;
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  vertical-align: middle;
-}
-
-.vpn-rules-table tr:last-child td {
-  border-bottom: none;
+  background: rgba(var(--v-theme-warning), 0.06);
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-warning));
 }
 
 .vpn-rule-payload {
@@ -1833,12 +4008,137 @@ onUnmounted(() => {
 }
 
 .vpn-rule-target-pill {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   font-size: 0.75rem;
   font-weight: 500;
   background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgba(var(--v-theme-on-surface), 0.88);
+}
+
+.vpn-rule-target-pill--direct {
+  background: rgba(var(--v-theme-success), 0.12);
+  color: rgb(var(--v-theme-success));
+}
+
+.vpn-rule-target-pill--reject {
+  background: rgba(var(--v-theme-error), 0.12);
+  color: rgb(var(--v-theme-error));
+}
+
+.vpn-rule-target-pill--warn {
+  background: rgba(var(--v-theme-warning), 0.14);
+  color: rgb(var(--v-theme-warning));
+}
+
+.vpn-table-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  border-top: 1px solid var(--mh-hairline);
+}
+
+/* ── Settings Tab: Apple macOS System Settings Grouped Inset List ── */
+.vpn-settings-layout {
+  display: flex;
+  flex-direction: column;
+}
+
+.vpn-settings-shell {
+  max-width: 820px;
+  width: 100%;
+}
+
+.vpn-settings-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.vpn-settings-group-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vpn-settings-group-label {
+  margin: 0 0 0 4px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  letter-spacing: 0.01em;
+}
+
+.vpn-settings-group {
+  border: 1px solid var(--mh-hairline);
+  border-radius: 12px;
+  background: rgb(var(--v-theme-surface));
+  overflow: hidden;
+}
+
+.vpn-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 60px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--mh-hairline);
+}
+
+.vpn-setting-row:last-child {
+  border-bottom: none;
+}
+
+.vpn-setting-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.vpn-setting-title {
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.vpn-setting-desc {
+  margin-top: 2px;
+  font-size: 0.78rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  line-height: 1.35;
+}
+
+.vpn-setting-select {
+  width: 190px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 599.98px) {
+  .vpn-setting-row {
+    flex-wrap: wrap;
+  }
+
+  .vpn-setting-select {
+    width: 100%;
+  }
+
+  .vpn-conn-search-input {
+    width: 100%;
+  }
+}
+
+/* ── Admin Tab ── */
+.vpn-admin-head {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--mh-hairline);
 }
 
 .vpn-template-grid {
@@ -1849,29 +4149,31 @@ onUnmounted(() => {
 
 .vpn-template-card {
   text-align: left;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  padding: 13px 15px;
+  border-radius: var(--mh-radius, 10px);
+  border: 1px solid var(--mh-hairline);
   background: rgb(var(--v-theme-surface));
   color: inherit;
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-
-.vpn-template-card:hover {
-  border-color: rgba(var(--v-theme-primary), 0.45);
 }
 
 .vpn-template-card--active {
-  border-color: rgb(var(--v-theme-primary));
-  background: rgba(var(--v-theme-primary), 0.07);
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: rgba(var(--v-theme-primary), 0.05);
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-primary));
 }
 
-.clash-tabular {
-  font-variant-numeric: tabular-nums;
+.vpn-admin-editor-wrap {
+  padding-top: 16px;
+  border-top: 1px solid var(--mh-hairline);
 }
 
 .min-width-0 {
   min-width: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vpn-template-link {
+    transition: none;
+  }
 }
 </style>

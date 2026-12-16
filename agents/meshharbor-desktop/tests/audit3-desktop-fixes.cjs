@@ -253,6 +253,35 @@ async function testVpnDirtyLeaseAndSubtabRestore() {
   const ctx2 = vm.createContext(realm);
   vm.runInContext(fs.readFileSync(path.join(frontDir, 'vpn.js'), 'utf8'), ctx2);
   assert.equal(realm.window.MeshHarborVpn.getState().tab, 'rules', 'VPN subtab must restore after recreation');
+
+  // Switch to Admin 6th tab + Templates subtab -> reports `/vpn?tab=admin&admin=templates`!
+  await realm.window.MeshHarborVpn.refreshLive(true);
+  await flushMicrotasks();
+  realm.window.MeshHarborVpn.switchTab('admin');
+  realm.window.MeshHarborVpn.switchAdminSubTab('templates');
+  assert.ok(
+    reportedRoutes.includes('/vpn?tab=admin&admin=templates'),
+    'switching Admin Templates subtab must report /vpn?tab=admin&admin=templates',
+  );
+
+  // Tier 2 recreation with `?tab=admin&admin=templates` restores pending admin tab, and
+  // if topology resolves as non-admin, auto-switches cleanly back to `home`!
+  currentQueryStr = 'tab=admin&admin=templates';
+  const origInvoke = realm.window.MeshHarbor.invoke;
+  realm.window.MeshHarbor.invoke = async (cmd) => {
+    if (cmd === 'cmd_vpn_topology') return { is_admin: false, nodes: [], available_templates: [] };
+    return origInvoke(cmd);
+  };
+  const ctx3 = vm.createContext(realm);
+  vm.runInContext(fs.readFileSync(path.join(frontDir, 'vpn.js'), 'utf8'), ctx3);
+  assert.equal(realm.window.MeshHarborVpn.getState().adminSubTab, 'templates');
+  await realm.window.MeshHarborVpn.refreshLive(true);
+  await flushMicrotasks();
+  assert.equal(
+    realm.window.MeshHarborVpn.getState().tab,
+    'home',
+    'Non-admin topology after recreation on ?tab=admin must auto-revert cleanly to home',
+  );
 }
 
 /* ── 2. P0-1 + P1-12: Settings dirty lease + draft-preserving reconcile ─ */

@@ -91,11 +91,100 @@ fn db_template_cache() -> &'static Mutex<HashMap<DbTemplateCacheKey, CachedDbTem
     DB_TEMPLATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn hash_canonical_json(h: &mut Sha256, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => h.update(b"null"),
+        serde_json::Value::Bool(true) => h.update(b"true"),
+        serde_json::Value::Bool(false) => h.update(b"false"),
+        serde_json::Value::Number(n) => h.update(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            if let Ok(enc) = serde_json::to_vec(s) {
+                h.update(&enc);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            h.update(b"[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    h.update(b",");
+                }
+                hash_canonical_json(h, item);
+            }
+            h.update(b"]");
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            h.update(b"{");
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    h.update(b",");
+                }
+                if let Ok(enc) = serde_json::to_vec(k) {
+                    h.update(&enc);
+                }
+                h.update(b":");
+                hash_canonical_json(h, v);
+            }
+            h.update(b"}");
+        }
+    }
+}
+
+fn yaml_to_json(val: &serde_yaml::Value) -> serde_json::Value {
+    match val {
+        serde_yaml::Value::Null => serde_json::Value::Null,
+        serde_yaml::Value::Bool(b) => serde_json::Value::Bool(*b),
+        serde_yaml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                serde_json::Value::Number(i.into())
+            } else if let Some(u) = n.as_u64() {
+                serde_json::Value::Number(u.into())
+            } else if let Some(f) = n.as_f64() {
+                serde_json::Number::from_f64(f)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        serde_yaml::Value::String(s) => serde_json::Value::String(s.clone()),
+        serde_yaml::Value::Sequence(seq) => {
+            serde_json::Value::Array(seq.iter().map(yaml_to_json).collect())
+        }
+        serde_yaml::Value::Mapping(map) => {
+            let mut obj = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let key = match k {
+                    serde_yaml::Value::String(s) => s.clone(),
+                    serde_yaml::Value::Number(n) => n.to_string(),
+                    serde_yaml::Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                obj.insert(key, yaml_to_json(v));
+            }
+            serde_json::Value::Object(obj)
+        }
+        serde_yaml::Value::Tagged(tagged) => yaml_to_json(&tagged.value),
+    }
+}
+
 /// Deterministic SHA-256 matching `meshharbor_vpn_core::templates::VpnTemplatePayload::compute_sha256`.
 pub fn compute_template_sha256(
     id: &str,
     groups: &[VpnTemplateGroupDefWire],
     rules: &[String],
+) -> String {
+    compute_template_sha256_full(id, groups, rules, None, None)
+}
+
+/// Deterministic SHA-256 matching `meshharbor_vpn_core::templates::VpnTemplatePayload::compute_sha256_full`.
+pub fn compute_template_sha256_full(
+    id: &str,
+    groups: &[VpnTemplateGroupDefWire],
+    rules: &[String],
+    rule_providers: Option<&serde_json::Value>,
+    tls_fallback: Option<&serde_json::Value>,
 ) -> String {
     let mut h = Sha256::new();
     h.update(b"mh-vpn-template-v1\0");
@@ -107,6 +196,14 @@ pub fn compute_template_sha256(
     h.update(b"\0");
     if let Ok(r_bytes) = serde_json::to_vec(rules) {
         h.update(&r_bytes);
+    }
+    if let Some(rp) = rule_providers {
+        h.update(b"\0rule_providers\0");
+        hash_canonical_json(&mut h, rp);
+    }
+    if let Some(tf) = tls_fallback {
+        h.update(b"\0tls_fallback\0");
+        hash_canonical_json(&mut h, tf);
     }
     hex::encode(h.finalize())
 }
@@ -154,6 +251,8 @@ pub fn builtin_none_template() -> VpnTemplatePayloadWire {
         updated_at: None,
         groups,
         rules,
+        rule_providers: None,
+        tls_fallback: None,
     }
 }
 
@@ -1017,7 +1116,25 @@ pub fn parse_clashmeta_yaml(
         .unwrap_or(default_desc)
         .to_string();
 
-    let sha256 = compute_template_sha256(id, &groups, &rules);
+    // Preserve full Mihomo `rule-providers` and sanitized `tls-fallback` sections from ClashMeta YAML
+    // so custom Mihomo clients (`itachi-tls-fallback`) render pinned providers and fallback profiles cleanly.
+    let rule_providers = map
+        .get(serde_yaml::Value::String("rule-providers".to_string()))
+        .filter(|v| v.as_mapping().is_some_and(|m| !m.is_empty()))
+        .map(yaml_to_json);
+    let tls_fallback = map
+        .get(serde_yaml::Value::String("tls-fallback".to_string()))
+        .filter(|v| v.as_mapping().is_some_and(|m| !m.is_empty()))
+        .map(yaml_to_json)
+        .map(sanitize_template_tls_fallback);
+
+    let sha256 = compute_template_sha256_full(
+        id,
+        &groups,
+        &rules,
+        rule_providers.as_ref(),
+        tls_fallback.as_ref(),
+    );
     Ok(VpnTemplatePayloadWire {
         id: id.to_string(),
         name,
@@ -1026,7 +1143,42 @@ pub fn parse_clashmeta_yaml(
         updated_at,
         groups,
         rules,
+        rule_providers,
+        tls_fallback,
     })
+}
+
+/// Sanitize a ClashMeta template's `tls-fallback` block so it can ONLY target
+/// `🐟 漏网之鱼` (`GROUP_FINAL`) with `mode == "direct-race-proxies"`, dropping
+/// all other group profiles and forcing missing/invalid modes to `"direct-race-proxies"`.
+fn sanitize_template_tls_fallback(raw: serde_json::Value) -> serde_json::Value {
+    let mut obj = match raw {
+        serde_json::Value::Object(m) => m,
+        other => return other,
+    };
+
+    let mut final_profile = obj
+        .get("profiles")
+        .and_then(|p| p.as_object())
+        .and_then(|pm| pm.get(GROUP_FINAL))
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    final_profile.insert(
+        "mode".to_string(),
+        serde_json::Value::String("direct-race-proxies".to_string()),
+    );
+
+    let mut clean_profiles = serde_json::Map::new();
+    clean_profiles.insert(
+        GROUP_FINAL.to_string(),
+        serde_json::Value::Object(final_profile),
+    );
+    obj.insert(
+        "profiles".to_string(),
+        serde_json::Value::Object(clean_profiles),
+    );
+    serde_json::Value::Object(obj)
 }
 
 /// Locate the server template directory (`MESHHARBOR__VPN__TEMPLATES_DIR` or standard paths).
@@ -1338,6 +1490,8 @@ mod tests {
                 })
                 .collect(),
             rules: w.rules.clone(),
+            rule_providers: w.rule_providers.clone(),
+            tls_fallback: w.tls_fallback.clone(),
         }
     }
 
@@ -1356,6 +1510,7 @@ mod tests {
                     rtt_ms: Some(25),
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 VpnExitNodeInfo {
                     node_id: "e-jp".into(),
@@ -1368,6 +1523,7 @@ mod tests {
                     rtt_ms: Some(42),
                     supports_ipv6: true,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 VpnExitNodeInfo {
                     node_id: "e-us".into(),
@@ -1380,6 +1536,7 @@ mod tests {
                     rtt_ms: Some(135),
                     supports_ipv6: true,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
             ],
             granted_entries: vec![],
@@ -1407,11 +1564,49 @@ mod tests {
         assert_eq!(parsed.groups.len(), 42);
         assert!(parsed.rules.len() >= 250);
 
-        // SHA-256 matches core computation byte-for-byte
+        // SHA-256 matches core computation byte-for-byte (including rule_providers + tls_fallback!)
         let core_tpl = wire_to_core_payload(&parsed);
         assert_eq!(
             parsed.sha256,
-            VpnTemplatePayload::compute_sha256(&core_tpl.id, &core_tpl.groups, &core_tpl.rules)
+            VpnTemplatePayload::compute_sha256_full(
+                &core_tpl.id,
+                &core_tpl.groups,
+                &core_tpl.rules,
+                core_tpl.rule_providers.as_ref(),
+                core_tpl.tls_fallback.as_ref(),
+            )
+        );
+        core_tpl
+            .verify_integrity("xboard", Some(&parsed.sha256))
+            .expect("xboard template integrity must verify");
+
+        // Full xboard.yaml `rule-providers` and `tls-fallback` MUST be preserved verbatim
+        let rp = parsed
+            .rule_providers
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .expect("xboard.yaml must preserve rule-providers");
+        assert!(
+            rp.len() >= 10,
+            "expected all pinned xboard rule-providers, got {}",
+            rp.len()
+        );
+        assert!(rp.contains_key("reject"));
+        assert!(rp.contains_key("direct"));
+        assert!(rp.contains_key("gfw"));
+        assert!(rp.contains_key("rs-google"));
+        assert!(rp.contains_key("rs-openai"));
+        assert!(rp.contains_key("rs-anthropic"));
+        let tf = parsed
+            .tls_fallback
+            .as_ref()
+            .expect("xboard.yaml must preserve tls-fallback");
+        assert_eq!(
+            tf.get("profiles")
+                .and_then(|p| p.get("🐟 漏网之鱼"))
+                .and_then(|g| g.get("mode"))
+                .and_then(|m| m.as_str()),
+            Some("direct-race-proxies")
         );
 
         // Shared auth group MUST be strictly manual_only: defaults directly to `DIRECT`
@@ -1656,5 +1851,73 @@ rules:
             many_rules.push_str(&format!("  - DOMAIN,h{i}.example.com,G1\n"));
         }
         assert!(parse_clashmeta_yaml("many-rules", None, None, &many_rules, None).is_err());
+    }
+
+    #[test]
+    fn tls_fallback_sanitization_drops_other_profiles_and_enforces_direct_race_proxies_mode() {
+        let yaml = r#"
+tls-fallback:
+  enable: true
+  hedge-base: 500ms
+  profiles:
+    "🐟 漏网之鱼":
+      mode: invalid-bogus-mode
+      custom-opt: 42
+    "OpenAI · ChatGPT":
+      mode: direct-race-proxies
+    "Anthropic · Claude":
+      mode: proxy-only
+proxy-groups:
+  - { name: "🐟 漏网之鱼", type: select, proxies: [DIRECT] }
+rules:
+  - MATCH,🐟 漏网之鱼
+"#;
+        let parsed = parse_clashmeta_yaml("sanitized", None, None, yaml, None)
+            .expect("template must parse and sanitize tls-fallback");
+        let tf = parsed.tls_fallback.expect("tls-fallback must be present");
+        let profiles = tf
+            .get("profiles")
+            .and_then(|v| v.as_object())
+            .expect("profiles must be an object");
+        assert_eq!(profiles.len(), 1, "all non-final group profiles must be dropped");
+        assert!(!profiles.contains_key("OpenAI · ChatGPT"));
+        assert!(!profiles.contains_key("Anthropic · Claude"));
+        let final_prof = profiles
+            .get(GROUP_FINAL)
+            .and_then(|v| v.as_object())
+            .expect("🐟 漏网之鱼 profile must be retained");
+        assert_eq!(
+            final_prof.get("mode").and_then(|v| v.as_str()),
+            Some("direct-race-proxies"),
+            "invalid mode must be coerced to direct-race-proxies"
+        );
+        assert_eq!(
+            final_prof.get("custom-opt").and_then(|v| v.as_i64()),
+            Some(42)
+        );
+
+        // Missing profiles section inside tls-fallback still synthesizes valid GROUP_FINAL profile.
+        let yaml_missing_profiles = r#"
+tls-fallback:
+  enable: true
+proxy-groups:
+  - { name: "🐟 漏网之鱼", type: select, proxies: [DIRECT] }
+rules:
+  - MATCH,🐟 漏网之鱼
+"#;
+        let parsed2 =
+            parse_clashmeta_yaml("sanitized2", None, None, yaml_missing_profiles, None).unwrap();
+        let prof2 = parsed2
+            .tls_fallback
+            .unwrap()
+            .get("profiles")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap();
+        assert_eq!(prof2.len(), 1);
+        assert_eq!(
+            prof2[GROUP_FINAL].get("mode").and_then(|v| v.as_str()),
+            Some("direct-race-proxies")
+        );
     }
 }

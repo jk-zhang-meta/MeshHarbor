@@ -26,7 +26,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use crate::flow_proto::NodeAuthTable;
 use crate::ingress::{
     INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, INGRESS_MAX_UDP_SESSIONS,
-    IngressRouter, IngressServerHandle, relay_tcp_with_quota,
+    IngressRouter, IngressServerHandle, relay_tcp_with_quota_and_carrier,
 };
 use crate::outbounds::copy_vecdeque_to_readbuf;
 use crate::outbounds::shadowsocks::{
@@ -306,6 +306,9 @@ async fn handle_ss2022_tcp(
             return Ok(());
         }
         outbound.write_all(&init_payload).await?;
+        if !auth_table.record_carrier_bytes(init_payload.len() as u64, 0) {
+            return Ok(());
+        }
     }
 
     // Send SIP022 server response salt + encrypted fixed response header (init_len=0)
@@ -339,7 +342,14 @@ async fn handle_ss2022_tcp(
         tx_pending_pos: 0,
     };
 
-    relay_tcp_with_quota(&mut ss_stream, &mut outbound, &mut revoke, &permit).await;
+    relay_tcp_with_quota_and_carrier(
+        &mut ss_stream,
+        &mut outbound,
+        &mut revoke,
+        &permit,
+        Some(auth_table.carrier_meter().as_ref()),
+    )
+    .await;
     Ok(())
 }
 
@@ -658,6 +668,7 @@ async fn run_ss2022_udp(
         let (_gen, flow_cancel, flow_guard) = sessions.register(key, tx, sem_permit);
 
         let udp_srv = Arc::clone(&udp);
+        let auth_c = Arc::clone(&auth_table);
         let router_c = Arc::clone(&router);
         let cipher = cfg.cipher;
         let default_exit_id = cfg.default_exit_id.clone();
@@ -748,6 +759,9 @@ async fn run_ss2022_udp(
                             }
                             msg = rx.recv() => {
                                 let Some((data, dst)) = msg else { break };
+                                if auth_c.is_carrier_hard_exhausted() {
+                                    break;
+                                }
                                 idle_state.record_activity(idle_sleep.as_mut());
                                 if !permit.consume_tx(data.len()).await {
                                     break;
@@ -762,10 +776,16 @@ async fn run_ss2022_udp(
                                 ) {
                                     break;
                                 }
+                                if !auth_c.record_carrier_bytes(data.len() as u64, 0) {
+                                    break;
+                                }
                             }
                             res = egress.recv_from(&mut rbuf) => {
                                 match res {
                                     Ok((n, src)) => {
+                                        if auth_c.is_carrier_hard_exhausted() {
+                                            break;
+                                        }
                                         idle_state.record_activity(idle_sleep.as_mut());
                                         if !permit.consume_rx(n).await {
                                             break;
@@ -801,6 +821,9 @@ async fn run_ss2022_udp(
                                                 .await,
                                                 Ok(Ok(_))
                                             ) {
+                                                break;
+                                            }
+                                            if !auth_c.record_carrier_bytes(0, n as u64) {
                                                 break;
                                             }
                                         }

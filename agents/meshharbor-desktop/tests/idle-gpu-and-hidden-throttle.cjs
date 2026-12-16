@@ -173,6 +173,12 @@ function checkCssAndRustContracts() {
   const recJs = fs.readFileSync(path.join(frontDir, 'recordings.js'), 'utf8');
   assert.doesNotMatch(recJs, /setInterval\(\s*tick\s*,\s*1000\s*\)/, 'recordings.js must not arm an unconditional global 1s interval at boot');
 
+  const vpnJs = fs.readFileSync(path.join(frontDir, 'vpn.js'), 'utf8');
+  assert.doesNotMatch(vpnJs, /\brequestAnimationFrame\s*\(/, 'vpn.js Home sparkline must NEVER run a requestAnimationFrame loop');
+  assert.doesNotMatch(vpnJs, /\bsetInterval\s*\(/, 'vpn.js Home sparkline must NEVER arm a setInterval loop');
+  assert.match(vpnJs, /if\s*\(\s*!document\.hidden\s*&&\s*currentView\(\)\s*===\s*'vpn'\s*&&\s*st\.tab\s*===\s*'home'\s*\)/, 'vpn.js must only sample sparkline while visible on Home');
+  assert.match(vpnJs, /clearCopyFeedbackTimer\(\)/, 'vpn.js must clear copy feedback timer on hide/leave/reset');
+
   const accountWinRs = fs.readFileSync(path.join(desktopDir, 'src/account_window.rs'), 'utf8');
   assert.match(accountWinRs, /crate::show_webview_window\(&window\)/, 'account_window reuse must unminimize and reveal webview');
 }

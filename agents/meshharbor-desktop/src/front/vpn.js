@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 /*
- * Single-Device Clash Verge Rev + Apple Native VPN & Proxy view (`#/vpn`).
+ * Apple Native Experience × Clash Verge Rev VPN & Proxy view (`#/vpn`).
  *
- * Exact 5 top module tabs:
- *   1) home        — Power ON/OFF, Rule/Global/Direct mode, Transport, Smart Route chain badge, Quota, Active Server Template
- *   2) proxies     — Collapsible Policy Group cards with clickable 2–4 column Node Cards + latency probe
- *   3) connections — Live active Smart Route paths, TX/RX, TCP/UDP flows
+ * 5 clean user tabs + 6th Admin-only tab:
+ *   1) home        — 2×2 Bento Dashboard: Proxy & Mode Control + Copy Proxy Env,
+ *                    Real-Time Traffic & SVG Sparkline (zero RAF / zero setInterval),
+ *                    Smart Route & Multi-Entry Load Balancer, Network Info & Quota
+ *   2) proxies     — Unique home of Routing Template (Smart Groups / Single + Sync) +
+ *                    Collapsible Policy Group cards with clickable Node Cards + latency probe
+ *   3) connections — Clash Verge Live Connections (+ Close / Close All) + Multi-Entry Load Balancing + Active Smart Route Paths
  *   4) rules       — Searchable rules table (custom + downloaded server template) + Native Rust RuleEngine Tester (`cmd_vpn_eval_rule`)
- *   5) settings    — Local proxy/TUN/port/IPv6/CN/AdBlock, Server-Hosted Templates sync, Admin sub-section (hidden for non-admins)
+ *   5) settings    — 100% Pure Local Client Settings (port, IPv6, system proxy, LAN, CN bypass, AdBlock)
+ *   6) admin       — Strictly VPN Admins Only (`hidden` for non-admins): Node Roles & Protocols, Transit Policies, Account Grants, Templates
  *
  * Invariants:
  *   - ZERO hardcoded 40-group XBoard table in Desktop JS (templates downloaded from server via `cmd_vpn_templates` / `cmd_vpn_template_get`).
  *   - 100% `document.createElement` + `textContent` (zero raw HTML string injection).
+ *   - ZERO `requestAnimationFrame` loops, ZERO `setInterval` timers; sparkline updates ONLY on LocalAPI status snapshots while visible on Home.
  *   - On-demand chained `setTimeout` (5 s) ONLY while `currentView() === 'vpn' && !document.hidden && isPersonalReady()`;
  *     immediately cleared on view leave, `document.hidden`, or `identityReset`.
  *   - Active-tab-only DOM rendering on background 5 s polls; per-field dirty tracking with monotonic draft revisions.
@@ -22,7 +27,42 @@
 
   const POLL_MS = 5000;
   const RULE_TEST_DEBOUNCE_MS = 120;
+  const COPY_FEEDBACK_MS = 1800;
+  const LOCATE_HIGHLIGHT_MS = 1600;
+  const MAX_SPARKLINE_SAMPLES = 30;
   const BYTES_PER_GB = 1024 * 1024 * 1024;
+  const DEFAULT_VPN_NODE_PRIORITY = 50;
+  const DEFAULT_VPN_NODE_SOFT_LIMIT_PCT = 80;
+  const DEFAULT_VPN_NODE_HARD_LIMIT_PCT = 95;
+  const MIN_VPN_NODE_MONTHLY_QUOTA_BYTES = 1048576;
+  const DEFAULT_SYSTEM_PROXY_BYPASS = 'localhost;127.*;10.*;192.168.*;*.local;*.itachi.fans';
+  const DEFAULT_TUN_STACK = 'mixed';
+  const DEFAULT_TUN_MTU = 1500;
+  const DEFAULT_DNS_MODE = 'fake-ip';
+  const DEFAULT_LOG_LEVEL = 'info';
+  const SITE_TEST_STORAGE_KEY = 'mh_vpn_test_sites';
+  const PROXY_PREFS_STORAGE_KEY = 'mh_vpn_proxy_prefs';
+  const CLIENT_PREFS_STORAGE_KEY = 'mh_vpn_client_prefs';
+  const DEFAULT_SITE_TEST_ITEMS = [
+    { id: 'apple', name: 'Apple', url: 'https://www.apple.com', icon: 'apple', builtin: true },
+    { id: 'github', name: 'GitHub', url: 'https://github.com', icon: 'github', builtin: true },
+    { id: 'google', name: 'Google', url: 'https://www.google.com', icon: 'google', builtin: true },
+    { id: 'youtube', name: 'YouTube', url: 'https://www.youtube.com', icon: 'youtube', builtin: true },
+    { id: 'claude', name: 'Claude', url: 'https://claude.ai', icon: 'claude', builtin: true },
+  ];
+  const CARRIER_TRAFFIC_POLICIES = [
+    'all',
+    'interactive_only',
+    'bulk_preferred',
+  ];
+  const CARRIER_BILLING_MODES = [
+    'bidirectional_2x',
+    'egress_only',
+    'ingress_only',
+    'max_direction',
+    'single_leg_egress',
+    'single_leg_bidirectional',
+  ];
   const DEFAULT_TEMPLATE_PRESET = 'xboard';
   const NONE_TEMPLATE_PRESET = 'none';
   const GROUP_NODE_SELECT = '🚀 节点选择';
@@ -41,10 +81,19 @@
     'listen_port',
     'listen_port_input',
     'system_proxy',
+    'system_proxy_bypass',
     'allow_lan',
+    'tun_stack',
+    'tun_strict_route',
+    'tun_mtu',
+    'tun_mtu_input',
+    'dns_enhanced_mode',
+    'unified_delay',
+    'tcp_concurrent',
     'ipv6_policy',
     'cn_bypass',
     'adblock_enabled',
+    'log_level',
     'template_preset',
     'custom_rules',
   ];
@@ -56,6 +105,15 @@
     'listen_port_input',
     'allow_lan',
     'system_proxy',
+    'system_proxy_bypass',
+    'tun_stack',
+    'tun_strict_route',
+    'tun_mtu',
+    'tun_mtu_input',
+    'dns_enhanced_mode',
+    'unified_delay',
+    'tcp_concurrent',
+    'log_level',
   ];
 
   const SUPPORTED_RULE_TYPES = new Set([
@@ -116,8 +174,8 @@
   // Matches all 10 built-in rules from `meshharbor_vpn_core::templates::builtin_none_template()`.
   const BUILTIN_NONE_TEMPLATE = {
     id: NONE_TEMPLATE_PRESET,
-    name: 'No Groups',
-    description: 'No service groups: Core + dynamic Regions + CN Direct + Final.',
+    name: 'Single',
+    description: 'Single mode: core selection, dynamic regions, CN direct, and fallback only.',
     sha256: 'builtin-none',
     updated_at: '',
     is_default: false,
@@ -184,6 +242,224 @@
     if (!/^\d+$/.test(s)) return null;
     const n = Number(s);
     return Number.isSafeInteger(n) && n >= 1 && n <= 65535 ? n : null;
+  }
+
+  function parseStrictMtu(raw) {
+    if (typeof raw === 'number') {
+      return Number.isInteger(raw) && raw >= 576 && raw <= 9000 ? raw : null;
+    }
+    const s = String(raw == null ? '' : raw).trim();
+    if (!/^\d+$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n >= 576 && n <= 9000 ? n : null;
+  }
+
+  function normalizeTunStack(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'system' || s === 'gvisor' || s === 'mixed') return s;
+    return DEFAULT_TUN_STACK;
+  }
+
+  function normalizeDnsMode(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'redir-host' || s === 'fake-ip') return s;
+    return DEFAULT_DNS_MODE;
+  }
+
+  function normalizeLogLevel(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'info' || s === 'warning' || s === 'error' || s === 'silent' || s === 'debug') return s;
+    return DEFAULT_LOG_LEVEL;
+  }
+
+  function normalizeProxyCols(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === '2' || s === '3' || s === '4' || s === 'auto') return s;
+    return 'auto';
+  }
+
+  function utf8ByteLength(str) {
+    const s = String(str || '');
+    if (typeof TextEncoder === 'function') {
+      return new TextEncoder().encode(s).length;
+    }
+    try {
+      return encodeURIComponent(s).replace(/%[0-9A-F]{2}/gi, 'x').length;
+    } catch (_) {
+      return s.length;
+    }
+  }
+
+  function validateSiteTestUrl(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s || utf8ByteLength(s) > 256) return null;
+    if (/[\s\x00-\x1f\x7f]/.test(s)) return null;
+    if (!s.startsWith('https://') && !s.startsWith('http://')) return null;
+    try {
+      const u = new URL(s);
+      if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !u.hostname) return null;
+      return s;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function countryCodeToFlagEmoji(code) {
+    const cc = String(code || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(cc)) return '🌐';
+    return String.fromCodePoint(0x1f1e6 + cc.charCodeAt(0) - 65, 0x1f1e6 + cc.charCodeAt(1) - 65);
+  }
+
+  function maskIpAddress(ip) {
+    const s = String(ip || '').trim();
+    if (!s) return '•••.•••.•••.•••';
+    if (s.includes(':')) return '••••:••••:••••:••••';
+    return '•••.•••.•••.•••';
+  }
+
+  function stripLeadingEmojiForSort(name) {
+    const s = String(name || '').trim();
+    return s.replace(/^[^\p{L}\p{N}]+/u, '').trim() || s;
+  }
+
+  function compareProxyMemberNames(a, b) {
+    const sa = stripLeadingEmojiForSort(a);
+    const sb = stripLeadingEmojiForSort(b);
+    const cmp = sa.localeCompare(sb, undefined, { numeric: true, sensitivity: 'base' });
+    return cmp !== 0 ? cmp : String(a || '').localeCompare(String(b || ''));
+  }
+
+  function filterAndSortProxyMembers(options, opts) {
+    const list = Array.isArray(options) ? options.slice() : [];
+    const cfg = opts && typeof opts === 'object' ? opts : {};
+    const latMap = cfg.latMap || Object.create(null);
+    const failedSet = cfg.failedProbeSet instanceof Set ? cfg.failedProbeSet : new Set();
+    const exitMetaByOpt = cfg.exitMetaByOpt instanceof Map ? cfg.exitMetaByOpt : new Map();
+    const hideUnavailable = Boolean(cfg.hideUnavailable);
+
+    const filtered = hideUnavailable
+      ? list.filter((opt) => {
+          const ex = exitMetaByOpt.get(opt) || null;
+          if (ex && ex.online === false) return false;
+          if (ex && ex.schedule_hint && ex.schedule_hint.hard_exhausted === true) return false;
+          if (failedSet.has(opt) && typeof latMap[opt] !== 'number') return false;
+          return true;
+        })
+      : list;
+
+    if (cfg.sort === 'latency') {
+      return filtered.slice().sort((a, b) => {
+        const la = typeof latMap[a] === 'number' ? latMap[a] : Number.MAX_SAFE_INTEGER;
+        const lb = typeof latMap[b] === 'number' ? latMap[b] : Number.MAX_SAFE_INTEGER;
+        return la !== lb ? la - lb : compareProxyMemberNames(a, b);
+      });
+    }
+    if (cfg.sort === 'name') {
+      return filtered.slice().sort(compareProxyMemberNames);
+    }
+    return filtered;
+  }
+
+  function readStorageJson(key) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return null;
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function writeStorageJson(key, value) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function loadStoredClientPrefs() {
+    const saved = readStorageJson(CLIENT_PREFS_STORAGE_KEY);
+    const s = saved && typeof saved === 'object' ? saved : {};
+    const mtu = parseStrictMtu(s.tun_mtu) || DEFAULT_TUN_MTU;
+    return {
+      system_proxy_bypass: typeof s.system_proxy_bypass === 'string' ? s.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
+      tun_stack: normalizeTunStack(s.tun_stack),
+      tun_strict_route: typeof s.tun_strict_route === 'boolean' ? s.tun_strict_route : true,
+      tun_mtu: mtu,
+      tun_mtu_input: String(mtu),
+      dns_enhanced_mode: normalizeDnsMode(s.dns_enhanced_mode),
+      unified_delay: typeof s.unified_delay === 'boolean' ? s.unified_delay : true,
+      tcp_concurrent: typeof s.tcp_concurrent === 'boolean' ? s.tcp_concurrent : true,
+      log_level: normalizeLogLevel(s.log_level),
+    };
+  }
+
+  function saveStoredClientPrefs(draft) {
+    if (!draft || typeof draft !== 'object') return;
+    const mtu = parseStrictMtu(draft.tun_mtu) || DEFAULT_TUN_MTU;
+    writeStorageJson(CLIENT_PREFS_STORAGE_KEY, {
+      system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
+      tun_stack: normalizeTunStack(draft.tun_stack),
+      tun_strict_route: Boolean(draft.tun_strict_route),
+      tun_mtu: mtu,
+      dns_enhanced_mode: normalizeDnsMode(draft.dns_enhanced_mode),
+      unified_delay: Boolean(draft.unified_delay),
+      tcp_concurrent: Boolean(draft.tcp_concurrent),
+      log_level: normalizeLogLevel(draft.log_level),
+    });
+  }
+
+  function loadStoredProxyPrefs() {
+    const saved = readStorageJson(PROXY_PREFS_STORAGE_KEY);
+    const s = saved && typeof saved === 'object' ? saved : {};
+    return {
+      hideUnavailable: Boolean(s.hideUnavailable),
+      proxyCols: normalizeProxyCols(s.proxyCols),
+      proxyShowDetail: Boolean(s.proxyShowDetail),
+    };
+  }
+
+  function saveStoredProxyPrefs(prefs) {
+    if (!prefs || typeof prefs !== 'object') return;
+    writeStorageJson(PROXY_PREFS_STORAGE_KEY, {
+      hideUnavailable: Boolean(prefs.hideUnavailable),
+      proxyCols: normalizeProxyCols(prefs.proxyCols),
+      proxyShowDetail: Boolean(prefs.proxyShowDetail),
+    });
+  }
+
+  function loadStoredCustomSites() {
+    const saved = readStorageJson(SITE_TEST_STORAGE_KEY);
+    if (!Array.isArray(saved)) return [];
+    const out = [];
+    const seen = new Set(DEFAULT_SITE_TEST_ITEMS.map((x) => x.url.toLowerCase()));
+    for (const item of saved) {
+      if (!item || typeof item !== 'object') continue;
+      const validUrl = validateSiteTestUrl(item.url);
+      if (!validUrl) continue;
+      const key = validUrl.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const name = String(item.name || '').trim().slice(0, 40) || new URL(validUrl).hostname;
+      out.push({
+        id: String(item.id || ('custom-' + out.length + '-' + Date.now())),
+        name,
+        url: validUrl,
+        icon: 'custom',
+        builtin: false,
+      });
+    }
+    return out;
+  }
+
+  function saveStoredCustomSites(sites) {
+    const customOnly = (Array.isArray(sites) ? sites : [])
+      .filter((s) => s && !s.builtin && validateSiteTestUrl(s.url))
+      .map((s) => ({ id: s.id, name: s.name, url: s.url }));
+    writeStorageJson(SITE_TEST_STORAGE_KEY, customOnly);
   }
 
   function t(key, params, fallback) {
@@ -834,6 +1110,7 @@
   }
 
   function defaultLocalDraft() {
+    const prefs = loadStoredClientPrefs();
     return {
       kind: 'local',
       enabled: false,
@@ -842,10 +1119,19 @@
       listen_port: 7890,
       listen_port_input: '7890',
       system_proxy: false,
+      system_proxy_bypass: prefs.system_proxy_bypass,
       allow_lan: false,
+      tun_stack: prefs.tun_stack,
+      tun_strict_route: prefs.tun_strict_route,
+      tun_mtu: prefs.tun_mtu,
+      tun_mtu_input: prefs.tun_mtu_input,
+      dns_enhanced_mode: prefs.dns_enhanced_mode,
+      unified_delay: prefs.unified_delay,
+      tcp_concurrent: prefs.tcp_concurrent,
       ipv6_policy: 'prefer_ipv4',
       cn_bypass: true,
       adblock_enabled: true,
+      log_level: prefs.log_level,
       template_preset: DEFAULT_TEMPLATE_PRESET,
       group_selections: {},
       custom_rules: [],
@@ -1105,11 +1391,12 @@
       .map((item) => item.chain);
   }
 
-  function formatActivePath(pathObj, entries) {
+  function formatActivePath(pathObj, entries, opts) {
     if (!pathObj) return '—';
+    const hideEntryInfra = Boolean(opts && opts.hideEntryInfra);
     const parts = [];
     const chainName = typeof pathObj.chain_name === 'string' ? pathObj.chain_name.trim() : '';
-    if (chainName) parts.push(chainName);
+    if (!hideEntryInfra && chainName) parts.push(chainName);
 
     const hopNames = Array.isArray(pathObj.hop_names)
       ? pathObj.hop_names.map((h) => String(h || '').trim()).filter(Boolean)
@@ -1117,7 +1404,13 @@
     const entryId = pathObj.entry_id || pathObj.entry_node_id || null;
     const entryName = typeof pathObj.entry_name === 'string' ? pathObj.entry_name.trim() : '';
 
-    if (hopNames.length > 0) {
+    if (hideEntryInfra) {
+      if (hopNames.length > 0 || entryName || entryId) {
+        parts.push(t('vpn.stat.smartRoute', null, 'Smart Route'));
+      } else {
+        parts.push(t('vpn.stat.direct', null, 'Direct'));
+      }
+    } else if (hopNames.length > 0) {
       parts.push(t('vpn.stat.viaEntry', { entry: hopNames.join(' → ') }, 'via ' + hopNames.join(' → ')));
     } else if (entryName) {
       parts.push(t('vpn.stat.viaEntry', { entry: entryName }, 'via ' + entryName));
@@ -1157,6 +1450,644 @@
     return (idx === 0 ? String(Math.round(val)) : val.toFixed(1)) + ' ' + units[idx];
   }
 
+  function formatSpeedBps(bps) {
+    const v = Number(bps || 0);
+    if (!Number.isFinite(v) || v <= 0) return '0 B/s';
+    if (v >= 1024 * 1024 * 1024) return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB/s';
+    if (v >= 1024 * 1024) {
+      const mb = v / (1024 * 1024);
+      return (mb >= 10 ? mb.toFixed(1) : mb.toFixed(2)) + ' MB/s';
+    }
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KB/s';
+    return Math.round(v) + ' B/s';
+  }
+
+  function detectWindowsPlatform() {
+    try {
+      if (typeof navigator === 'undefined' || !navigator) return false;
+      const plat = String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '');
+      const ua = String(navigator.userAgent || '');
+      return /win/i.test(plat) || /windows/i.test(ua);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function buildProxyEnvCommand(port, isWindows) {
+    const p = parseStrictPort(port) || 7890;
+    const win = typeof isWindows === 'boolean' ? isWindows : detectWindowsPlatform();
+    if (win) {
+      return (
+        '$env:HTTP_PROXY="http://127.0.0.1:' + p + '"; ' +
+        '$env:HTTPS_PROXY="http://127.0.0.1:' + p + '"; ' +
+        '$env:ALL_PROXY="socks5://127.0.0.1:' + p + '"'
+      );
+    }
+    return (
+      'export http_proxy=http://127.0.0.1:' + p +
+      ' https_proxy=http://127.0.0.1:' + p +
+      ' all_proxy=socks5://127.0.0.1:' + p
+    );
+  }
+
+  function buildSmoothSvgSeries(values, width, height, padY, peak) {
+    const n = values.length;
+    if (n === 0) return { line: '', area: '' };
+    const usableH = Math.max(4, height - padY * 2);
+    const yOf = (val) => {
+      const ratio = peak > 0 ? Math.max(0, Math.min(1, (Number(val) || 0) / peak)) : 0;
+      return Number((height - padY - ratio * usableH).toFixed(2));
+    };
+    if (n === 1) {
+      const y = yOf(values[0]);
+      return {
+        line: 'M 0 ' + y + ' L ' + width + ' ' + y,
+        area: 'M 0 ' + y + ' L ' + width + ' ' + y + ' L ' + width + ' ' + height + ' L 0 ' + height + ' Z',
+      };
+    }
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const x = Number(((i / (n - 1)) * width).toFixed(2));
+      pts.push({ x, y: yOf(values[i]) });
+    }
+    let line = 'M ' + pts[0].x + ' ' + pts[0].y;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const midX = Number(((pts[i].x + pts[i + 1].x) / 2).toFixed(2));
+      const midY = Number(((pts[i].y + pts[i + 1].y) / 2).toFixed(2));
+      line += ' Q ' + pts[i].x + ' ' + pts[i].y + ' ' + midX + ' ' + midY;
+    }
+    const last = pts[pts.length - 1];
+    line += ' L ' + last.x + ' ' + last.y;
+    const area = line + ' L ' + last.x + ' ' + height + ' L ' + pts[0].x + ' ' + height + ' Z';
+    return { line, area };
+  }
+
+  function buildSparklinePaths(samples, width, height, padY) {
+    const w = typeof width === 'number' && width > 0 ? width : 300;
+    const h = typeof height === 'number' && height > 0 ? height : 68;
+    const py = typeof padY === 'number' && padY >= 0 ? padY : 6;
+    if (!Array.isArray(samples) || samples.length === 0) {
+      return { rxLine: '', rxArea: '', txLine: '', txArea: '', peakBps: 0 };
+    }
+    const rxVals = [];
+    const txVals = [];
+    let maxVal = 0;
+    for (const s of samples) {
+      const rx = Math.max(0, Number((s && s.rx) || 0) || 0);
+      const tx = Math.max(0, Number((s && s.tx) || 0) || 0);
+      rxVals.push(rx);
+      txVals.push(tx);
+      if (rx > maxVal) maxVal = rx;
+      if (tx > maxVal) maxVal = tx;
+    }
+    const scalePeak = maxVal > 0 ? maxVal : 1024;
+    const rxSvg = buildSmoothSvgSeries(rxVals, w, h, py, scalePeak);
+    const txSvg = buildSmoothSvgSeries(txVals, w, h, py, scalePeak);
+    return {
+      rxLine: rxSvg.line,
+      rxArea: rxSvg.area,
+      txLine: txSvg.line,
+      txArea: txSvg.area,
+      peakBps: maxVal,
+    };
+  }
+
+  function normalizeTrafficClass(raw) {
+    const s = String(raw || '').trim().toLowerCase().replace(/-/g, '_');
+    if (!s) return '';
+    if (s === 'interactive' || s === 'realtime' || s === 'low_latency') return 'interactive';
+    if (s === 'bulk' || s === 'throughput' || s === 'download' || s === 'stream') return 'bulk';
+    if (s === 'udp' || s === 'realtime_udp' || s === 'datagram' || s === 'quic') return 'udp';
+    return s;
+  }
+
+  function normalizeEntryLoads(localStatus, topology) {
+    const clientZone = String(
+      (localStatus && (localStatus.client_region || localStatus.client_region_code)) ||
+      (topology && (topology.client_region_code || topology.client_region)) ||
+      '',
+    ).trim().toUpperCase();
+
+    const rawLoads = localStatus && Array.isArray(localStatus.entry_loads)
+      ? localStatus.entry_loads.filter((x) => x && typeof x === 'object')
+      : [];
+
+    const topoEntries = topology && Array.isArray(topology.entries) ? topology.entries : [];
+    const topoById = new Map();
+    for (const e of topoEntries) {
+      if (e && e.node_id) topoById.set(String(e.node_id), e);
+    }
+
+    const items = [];
+    let isLive = false;
+    if (rawLoads.length > 0) {
+      isLive = true;
+      for (const item of rawLoads) {
+        const nodeId = String(item.entry_node_id || item.node_id || item.entry_id || item.entry_name || item.name || '');
+        const topoHit = topoById.get(nodeId) || null;
+        const name = String(item.entry_name || item.name || (topoHit && topoHit.name) || nodeId || '—');
+        const region = String(item.zone || item.region || item.region_code || (topoHit && (topoHit.zone || topoHit.region || topoHit.region_code)) || '').trim().toUpperCase();
+        const hasClassFields = (
+          item.active_interactive !== undefined ||
+          item.interactive_flows !== undefined ||
+          item.interactive !== undefined ||
+          item.flows_interactive !== undefined ||
+          item.active_bulk !== undefined ||
+          item.bulk_flows !== undefined ||
+          item.bulk !== undefined ||
+          item.flows_bulk !== undefined ||
+          item.active_udp !== undefined ||
+          item.udp_flows !== undefined ||
+          item.udp !== undefined ||
+          item.flows_udp !== undefined
+        );
+        const interactive = Math.max(0, Number(item.active_interactive ?? item.interactive_flows ?? item.interactive ?? item.flows_interactive ?? 0) || 0);
+        const bulk = Math.max(0, Number(item.active_bulk ?? item.bulk_flows ?? item.bulk ?? item.flows_bulk ?? 0) || 0);
+        const udp = Math.max(0, Number(item.active_udp ?? item.udp_flows ?? item.udp ?? item.flows_udp ?? 0) || 0);
+        const activeSum = interactive + bulk + udp;
+        const explicitActive = Math.max(0, Number(item.active_flows ?? 0) || 0);
+        const cumulativeTotal = Math.max(0, Number(item.total_flows ?? 0) || 0);
+        // P1-1: Never fall back to cumulative `total_flows` for active load bars!
+        const total = hasClassFields ? activeSum : explicitActive;
+        const healthy = item.healthy !== undefined
+          ? Boolean(item.healthy)
+          : (item.online !== undefined ? Boolean(item.online) : (topoHit ? topoHit.online !== false : true));
+        const rtt = typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms) ? item.rtt_ms : null;
+        const proto = String(item.transport || item.protocol || item.primary_protocol || '');
+        const sameZone = item.same_zone === true || Boolean(clientZone && region && region === clientZone);
+        items.push({
+          node_id: nodeId,
+          name,
+          region,
+          protocol: proto,
+          rtt_ms: rtt,
+          healthy,
+          interactive,
+          bulk,
+          udp,
+          total,
+          cumulativeTotal,
+          live: true,
+          same_zone: sameZone,
+        });
+      }
+    } else if (topoEntries.length > 0) {
+      const pathByEntry = new Map();
+      const paths = localStatus && Array.isArray(localStatus.active_paths) ? localStatus.active_paths : [];
+      for (const p of paths) {
+        if (!p) continue;
+        const eid = p.entry_node_id || p.entry_id;
+        if (eid && !pathByEntry.has(String(eid))) pathByEntry.set(String(eid), p);
+      }
+      for (const e of topoEntries) {
+        if (!e) continue;
+        const nodeId = String(e.node_id || e.name || '');
+        const region = String(e.zone || e.region || e.region_code || '').trim().toUpperCase();
+        const sameZone = Boolean(clientZone && region && region === clientZone);
+        const pHit = pathByEntry.get(nodeId) || null;
+        const epProto = Array.isArray(e.endpoints) && e.endpoints[0] && e.endpoints[0].protocol
+          ? String(e.endpoints[0].protocol)
+          : '';
+        items.push({
+          node_id: nodeId,
+          name: String(e.name || nodeId || '—'),
+          region,
+          protocol: (pHit && (pHit.transport || pHit.protocol)) || epProto || '',
+          rtt_ms: pHit && typeof pHit.rtt_ms === 'number' && Number.isFinite(pHit.rtt_ms) ? pHit.rtt_ms : null,
+          healthy: e.online !== false,
+          interactive: 0,
+          bulk: 0,
+          udp: 0,
+          total: 0,
+          cumulativeTotal: 0,
+          live: false,
+          same_zone: sameZone,
+        });
+      }
+      items.sort((a, b) => {
+        if (a.same_zone !== b.same_zone) return a.same_zone ? -1 : 1;
+        if (a.healthy !== b.healthy) return a.healthy ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+    }
+
+    let totalFlows = 0;
+    let maxFlows = 0;
+    for (const it of items) {
+      totalFlows += it.total;
+      if (it.total > maxFlows) maxFlows = it.total;
+    }
+    return { items, totalFlows, maxFlows, isLive, clientZone };
+  }
+
+  function groupEntryLoadsByZone(entryData) {
+    const items = entryData && Array.isArray(entryData.items) ? entryData.items : [];
+    const clientZone = String((entryData && entryData.clientZone) || '').trim().toUpperCase();
+    const byZone = new Map();
+    for (const item of items) {
+      const zoneKey = String((item && (item.zone || item.region)) || '').trim().toUpperCase();
+      let bucket = byZone.get(zoneKey);
+      if (!bucket) {
+        bucket = {
+          zone: zoneKey,
+          isClientZone: Boolean(clientZone && zoneKey && zoneKey === clientZone),
+          items: [],
+          totalFlows: 0,
+        };
+        byZone.set(zoneKey, bucket);
+      }
+      bucket.items.push(item);
+      bucket.totalFlows += Math.max(0, Number(item.total || 0) || 0);
+    }
+    const groups = [...byZone.values()];
+    // Strictly neutral alphabetical ordering across ALL zones (unassigned last).
+    // Never hardcode any single region (e.g. CN) as the global default.
+    groups.sort((a, b) => {
+      if (!a.zone && b.zone) return 1;
+      if (a.zone && !b.zone) return -1;
+      return a.zone.localeCompare(b.zone);
+    });
+    for (const g of groups) {
+      g.items.sort((a, b) => {
+        if (a.healthy !== b.healthy) return a.healthy ? -1 : 1;
+        if (a.total !== b.total) return b.total - a.total;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+    }
+    return groups;
+  }
+
+  function formatCoreEngineLabel(localStatus, opts) {
+    const ls = localStatus && typeof localStatus === 'object' ? localStatus : null;
+    const verbose = Boolean(opts && opts.verbose);
+    const rawEngine = String((ls && ls.core_engine) || '').trim();
+    const rawVer = String((ls && ls.core_version) || '').trim();
+    const installed = ls && typeof ls.core_installed === 'boolean' ? ls.core_installed : null;
+    const lowerEngine = rawEngine.toLowerCase();
+    const isMihomo = !rawEngine || lowerEngine.startsWith('mihomo') || /mihomo/i.test(rawVer);
+    const isItachi = lowerEngine === 'mihomo-itachi' || /itachi|tls-fallback/i.test(rawVer);
+
+    if (rawVer) {
+      if (isMihomo) {
+        if (!verbose) {
+          // Compact display for Home info row: strip prerelease/build tags
+          // (e.g. `-agg-v3-discovery-dns`, `linux amd64 with go1.24...`) and keep crisp edition tag.
+          const semverMatch = /\bv?(\d+\.\d+\.\d+)(?:[-+][a-zA-Z0-9._-]+)?\b/.exec(rawVer);
+          const shortVer = semverMatch ? 'v' + semverMatch[1] : '';
+          const suffix = isItachi ? ' · itachi' : '';
+          return shortVer ? 'Mihomo ' + shortVer + suffix : 'Mihomo' + suffix;
+        }
+        // Verbose display (Home tooltip & Settings tab): preserve full prerelease tag & edition
+        // while trimming OS/Go build banners.
+        const hasVerboseBuild = /\b(?:linux|darwin|windows|amd64|arm64|with\s+go\d)/i.test(rawVer);
+        if (hasVerboseBuild) {
+          const fullVerMatch = /\bv?(\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._-]+)?)\b/.exec(rawVer);
+          const verTok = fullVerMatch ? 'v' + fullVerMatch[1] : '';
+          const suffix = isItachi ? ' (itachi-tls-fallback)' : '';
+          return verTok ? 'Mihomo ' + verTok + suffix : 'Mihomo' + suffix;
+        }
+        if (/mihomo/i.test(rawVer)) {
+          const suffix = lowerEngine === 'mihomo-itachi' && !/itachi|tls/i.test(rawVer)
+            ? ' (itachi-tls-fallback)'
+            : '';
+          return rawVer + suffix;
+        }
+        const suffix = lowerEngine === 'mihomo-itachi' && !/itachi|tls/i.test(rawVer)
+          ? ' (itachi-tls-fallback)'
+          : '';
+        return 'Mihomo ' + rawVer + suffix;
+      }
+      if (lowerEngine === 'rust-builtin') {
+        return rawVer.toLowerCase().includes('rust') ? rawVer : 'Rust Built-in ' + rawVer;
+      }
+      return rawVer.toLowerCase().startsWith(lowerEngine) ? rawVer : rawEngine + ' ' + rawVer;
+    }
+    if (installed === false) {
+      return t('vpn.core.downloadOnStart', null, 'Mihomo (download on start)');
+    }
+    if (lowerEngine === 'mihomo-itachi') {
+      return verbose ? 'Mihomo · itachi-tls-fallback' : 'Mihomo · itachi';
+    }
+    if (lowerEngine === 'mihomo') {
+      return installed === true
+        ? 'Mihomo'
+        : t('vpn.core.downloadOnStart', null, 'Mihomo (download on start)');
+    }
+    if (lowerEngine === 'rust-builtin') {
+      return 'Rust Built-in';
+    }
+    if (rawEngine) return rawEngine;
+    return t('vpn.core.downloadOnStart', null, 'Mihomo (download on start)');
+  }
+
+  function bytesToDisplayGbStr(bytes) {
+    if (bytes == null || !Number.isFinite(Number(bytes)) || Number(bytes) <= 0) return '';
+    const gb = Number(bytes) / BYTES_PER_GB;
+    const rounded = Math.round(gb * 100) / 100;
+    if (rounded > 0) return String(rounded);
+    const fine = Math.round(gb * 10000) / 10000;
+    return fine > 0 ? String(fine) : '';
+  }
+
+  function parseStrictInt(raw) {
+    if (raw === null || raw === undefined) return null;
+    const s = String(raw).trim();
+    if (!s) return null;
+    const n = Number(s);
+    if (!Number.isFinite(n) || !Number.isInteger(n)) return null;
+    return n;
+  }
+
+  function validateAndBuildCarrierConfig(ccDraft) {
+    const cc = ccDraft && typeof ccDraft === 'object' ? ccDraft : {};
+    const isBlank = (v) => v === null || v === undefined || String(v).trim() === '';
+
+    const priorityRaw = isBlank(cc.priority) ? DEFAULT_VPN_NODE_PRIORITY : parseStrictInt(cc.priority);
+    if (priorityRaw === null || priorityRaw < 0 || priorityRaw > 100) {
+      return {
+        ok: false,
+        error: t('vpn.admin.cap.errPriority', null, 'Priority must be an integer between 0 and 100.'),
+      };
+    }
+
+    let cpuCores = null;
+    if (!isBlank(cc.cpu_cores)) {
+      const parsed = parseStrictInt(cc.cpu_cores);
+      if (parsed === null || parsed < 1 || parsed > 512) {
+        return {
+          ok: false,
+          error: t('vpn.admin.cap.errCpu', null, 'CPU cores must be between 1 and 512 (or blank for auto).'),
+        };
+      }
+      cpuCores = parsed;
+    }
+
+    let memoryMb = null;
+    if (!isBlank(cc.memory_mb)) {
+      const parsed = parseStrictInt(cc.memory_mb);
+      if (parsed === null || parsed < 128 || parsed > 4194304) {
+        return {
+          ok: false,
+          error: t('vpn.admin.cap.errMem', null, 'RAM must be between 128 and 4194304 MB (or blank for auto).'),
+        };
+      }
+      memoryMb = parsed;
+    }
+
+    let maxBandwidthMbps = null;
+    if (!isBlank(cc.max_bandwidth_mbps)) {
+      const parsed = parseStrictInt(cc.max_bandwidth_mbps);
+      if (parsed === null || parsed < 1 || parsed > 100000) {
+        return {
+          ok: false,
+          error: t('vpn.admin.cap.errBw', null, 'Max bandwidth must be between 1 and 100000 Mbps (or blank for unlimited).'),
+        };
+      }
+      maxBandwidthMbps = parsed;
+    }
+
+    let monthlyQuotaBytes = null;
+    if (cc.monthly_quota_edited === false && cc.raw_monthly_quota_bytes !== undefined) {
+      monthlyQuotaBytes = cc.raw_monthly_quota_bytes != null && Number(cc.raw_monthly_quota_bytes) > 0
+        ? Math.floor(Number(cc.raw_monthly_quota_bytes))
+        : null;
+    } else if (!isBlank(cc.monthly_quota_gb)) {
+      const gb = Number(String(cc.monthly_quota_gb).trim());
+      if (!Number.isFinite(gb) || gb < 0) {
+        return {
+          ok: false,
+          error: t('vpn.admin.cap.errQuota', null, 'Monthly quota must be at least 0.001 GB (1 MiB), or blank / 0 for unlimited.'),
+        };
+      }
+      if (gb > 0) {
+        const bytes = Math.round(gb * BYTES_PER_GB);
+        if (!Number.isSafeInteger(bytes) || bytes < MIN_VPN_NODE_MONTHLY_QUOTA_BYTES) {
+          return {
+            ok: false,
+            error: t('vpn.admin.cap.errQuota', null, 'Monthly quota must be at least 0.001 GB (1 MiB), or blank / 0 for unlimited.'),
+          };
+        }
+        monthlyQuotaBytes = bytes;
+      }
+    }
+
+    const resetDay = isBlank(cc.quota_reset_day) ? 1 : parseStrictInt(cc.quota_reset_day);
+    if (resetDay === null || resetDay < 1 || resetDay > 28) {
+      return {
+        ok: false,
+        error: t('vpn.admin.cap.errResetDay', null, 'Reset day must be an integer between 1 and 28.'),
+      };
+    }
+
+    const softPct = isBlank(cc.soft_limit_pct) ? DEFAULT_VPN_NODE_SOFT_LIMIT_PCT : parseStrictInt(cc.soft_limit_pct);
+    const hardPct = isBlank(cc.hard_limit_pct) ? DEFAULT_VPN_NODE_HARD_LIMIT_PCT : parseStrictInt(cc.hard_limit_pct);
+    if (
+      softPct === null ||
+      hardPct === null ||
+      softPct < 1 ||
+      softPct > 99 ||
+      hardPct <= softPct ||
+      hardPct > 100
+    ) {
+      return {
+        ok: false,
+        error: t('vpn.admin.cap.errSoftHard', null, 'Soft limit must be 1–99% and strictly lower than Hard limit (≤100%).'),
+      };
+    }
+
+    const billingMode = CARRIER_BILLING_MODES.includes(cc.billing_mode)
+      ? cc.billing_mode
+      : 'bidirectional_2x';
+    const trafficPolicy = CARRIER_TRAFFIC_POLICIES.includes(cc.traffic_policy)
+      ? cc.traffic_policy
+      : 'all';
+
+    return {
+      ok: true,
+      value: {
+        priority: priorityRaw,
+        cpu_cores: cpuCores,
+        memory_mb: memoryMb,
+        max_bandwidth_mbps: maxBandwidthMbps,
+        billing_mode: billingMode,
+        monthly_quota_bytes: monthlyQuotaBytes,
+        quota_reset_day: resetDay,
+        soft_limit_pct: softPct,
+        hard_limit_pct: hardPct,
+        traffic_policy: trafficPolicy,
+      },
+    };
+  }
+
+  function normalizeLiveConnection(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const meta = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {};
+    const id = String(raw.id || '').trim();
+    const host = String(
+      raw.host ||
+      meta.host ||
+      raw.dst_ip ||
+      raw.destination_ip ||
+      meta.destinationIP ||
+      meta.remoteDestination ||
+      '',
+    ).trim();
+    const portRaw = raw.dst_port ?? raw.port ?? raw.destination_port ?? meta.destinationPort ?? '';
+    const port = portRaw !== '' && portRaw !== null && portRaw !== undefined && Number(portRaw) !== 0
+      ? String(portRaw).trim()
+      : '';
+    const hostPort = host
+      ? (port ? (host.includes(':') && !host.startsWith('[') ? '[' + host + ']:' + port : host + ':' + port) : host)
+      : (port ? ':' + port : '—');
+    const network = String(raw.network || meta.network || '').trim().toUpperCase();
+    const rule = String(raw.rule || '').trim();
+    const rulePayload = String(raw.rule_payload ?? raw.rulePayload ?? '').trim();
+    let chains = [];
+    if (Array.isArray(raw.chains)) {
+      chains = raw.chains.map((c) => String(c || '').trim()).filter(Boolean);
+    } else if (typeof raw.chain === 'string' && raw.chain.trim()) {
+      chains = [raw.chain.trim()];
+    }
+    const chainText = chains.length ? chains.join(' → ') : '—';
+    const process = String(raw.process || raw.process_name || meta.process || '').trim();
+    const upload = Math.max(0, Number(raw.upload ?? raw.upload_bytes ?? raw.bytes_tx ?? 0) || 0);
+    const download = Math.max(0, Number(raw.download ?? raw.download_bytes ?? raw.bytes_rx ?? 0) || 0);
+    const start = String(raw.start || raw.started_at || '').trim();
+    return {
+      id,
+      host,
+      port,
+      hostPort,
+      network,
+      rule,
+      rulePayload,
+      ruleText: rule ? (rulePayload ? rule + ' · ' + rulePayload : rule) : (rulePayload || '—'),
+      chains,
+      chainText,
+      process,
+      upload,
+      download,
+      start,
+    };
+  }
+
+  const INTERNAL_TRANSIT_HOP_RE = /^(?:via\s+|entry[:_-]|relay[:_-]|transit[:_-]|hop[:_-]|chain[:_-]|mh-(?:entry|relay|transit|chain)-)/i;
+  const USER_ACTION_HOPS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP']);
+
+  function sanitizeConnectionChainForUser(conn, isAdmin, knownEntryNamesOrOpts) {
+    const rawChains = Array.isArray(conn && conn.chains)
+      ? conn.chains.map((c) => String(c || '').trim()).filter(Boolean)
+      : (typeof (conn && conn.chain) === 'string' && conn.chain.trim() ? [conn.chain.trim()] : []);
+    if (isAdmin) {
+      return {
+        chains: rawChains,
+        chainText: rawChains.length ? rawChains.join(' → ') : '—',
+      };
+    }
+
+    let knownEntries = new Set();
+    let allowedLabels = null;
+    if (knownEntryNamesOrOpts instanceof Set || Array.isArray(knownEntryNamesOrOpts)) {
+      for (const n of knownEntryNamesOrOpts) {
+        const s = String(n || '').trim().toLowerCase();
+        if (s) knownEntries.add(s);
+      }
+    } else if (knownEntryNamesOrOpts && typeof knownEntryNamesOrOpts === 'object') {
+      const srcEntries = knownEntryNamesOrOpts.knownEntryNames;
+      if (srcEntries instanceof Set || Array.isArray(srcEntries)) {
+        for (const n of srcEntries) {
+          const s = String(n || '').trim().toLowerCase();
+          if (s) knownEntries.add(s);
+        }
+      }
+      const srcAllowed = knownEntryNamesOrOpts.allowedLabels;
+      if (srcAllowed instanceof Set || Array.isArray(srcAllowed)) {
+        const set = new Set();
+        for (const lbl of srcAllowed) {
+          const s = String(lbl || '').trim().toLowerCase();
+          if (s) set.add(s);
+        }
+        if (set.size > 0) allowedLabels = set;
+      }
+    }
+
+    const matchesKnownEntry = (seg) => {
+      if (!knownEntries.size) return false;
+      const low = seg.toLowerCase();
+      const bare = seg.startsWith('📍 ') ? seg.slice('📍 '.length).trim().toLowerCase() : low;
+      if (knownEntries.has(low) || knownEntries.has(bare)) return true;
+      if (allowedLabels && (allowedLabels.has(low) || allowedLabels.has(bare))) return false;
+      for (const entryName of knownEntries) {
+        if (entryName.length >= 3 && (low.includes(entryName) || bare.includes(entryName))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const sanitized = [];
+    for (const hop of rawChains) {
+      const parts = hop.split(/\s*(?:→|->)\s*/).map((p) => p.trim()).filter(Boolean);
+      for (const seg of parts) {
+        if (INTERNAL_TRANSIT_HOP_RE.test(seg)) continue;
+        if (matchesKnownEntry(seg)) continue;
+        const up = seg.toUpperCase();
+        const isBuiltinAction = USER_ACTION_HOPS.has(up);
+        const isAllowed =
+          isBuiltinAction ||
+          (allowedLabels
+            ? (allowedLabels.has(seg.toLowerCase()) ||
+                (seg.startsWith('📍 ') && allowedLabels.has(seg.slice('📍 '.length).trim().toLowerCase())))
+            : true);
+        if (!isAllowed) continue;
+        if (sanitized.length === 0 || sanitized[sanitized.length - 1] !== seg) {
+          sanitized.push(seg);
+        }
+      }
+    }
+
+    if (!sanitized.length && rawChains.length > 0) {
+      const fallback = t('vpn.stat.smartRoute', null, 'Smart Route');
+      return { chains: [fallback], chainText: fallback };
+    }
+    return {
+      chains: sanitized,
+      chainText: sanitized.length ? sanitized.join(' → ') : '—',
+    };
+  }
+
+  function normalizeLiveConnections(localStatus, opts) {
+    const rawList = localStatus && Array.isArray(localStatus.live_connections)
+      ? localStatus.live_connections
+      : [];
+    const hasPrivacyOpts = Boolean(opts && typeof opts === 'object' && typeof opts.isAdmin === 'boolean');
+    const out = [];
+    for (const item of rawList) {
+      const norm = normalizeLiveConnection(item);
+      if (!norm) continue;
+      if (hasPrivacyOpts) {
+        const clean = sanitizeConnectionChainForUser(norm, opts.isAdmin, opts);
+        norm.chains = clean.chains;
+        norm.chainText = clean.chainText;
+      }
+      out.push(norm);
+    }
+    return out;
+  }
+
+  function filterLiveConnections(list, rawQuery) {
+    const q = String(rawQuery || '').trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((c) => (
+      c.hostPort.toLowerCase().includes(q) ||
+      c.ruleText.toLowerCase().includes(q) ||
+      c.chainText.toLowerCase().includes(q) ||
+      c.process.toLowerCase().includes(q) ||
+      c.network.toLowerCase().includes(q) ||
+      c.id.toLowerCase().includes(q)
+    ));
+  }
+
   function formatMultiplierBadge(mult) {
     if (mult == null || !Number.isFinite(Number(mult))) return null;
     const n = Number(mult);
@@ -1194,6 +2125,7 @@
       pinned_entry_node_ids: [],
       protocol_order: [],
       forbid_direct_udp: false,
+      editRev: 0,
     };
   }
 
@@ -1204,8 +2136,13 @@
       DEFAULT_TEMPLATE_PRESET,
       NONE_TEMPLATE_PRESET,
       BUILTIN_NONE_TEMPLATE,
+      DEFAULT_SYSTEM_PROXY_BYPASS,
+      DEFAULT_SITE_TEST_ITEMS,
+      SITE_TEST_STORAGE_KEY,
       VPN_PROTOCOLS,
       REGION_PRESETS,
+      CARRIER_TRAFFIC_POLICIES,
+      CARRIER_BILLING_MODES,
       GROUP_NODE_SELECT,
       GROUP_AUTO_SELECT,
       GROUP_FAILOVER,
@@ -1218,6 +2155,16 @@
       normalizeIpv6Policy,
       normalizeGatewayMode,
       parseStrictPort,
+      parseStrictMtu,
+      normalizeTunStack,
+      normalizeDnsMode,
+      normalizeLogLevel,
+      normalizeProxyCols,
+      validateSiteTestUrl,
+      countryCodeToFlagEmoji,
+      maskIpAddress,
+      compareProxyMemberNames,
+      filterAndSortProxyMembers,
       regionLabelForCode,
       extractLocalGroupSelections,
       deriveFallbackTopologyFromStatus,
@@ -1235,7 +2182,19 @@
       formatActivePath,
       parseListenPort,
       formatTrafficBytes,
+      formatSpeedBps,
       formatMultiplierBadge,
+      buildProxyEnvCommand,
+      buildSparklinePaths,
+      normalizeTrafficClass,
+      normalizeEntryLoads,
+      groupEntryLoadsByZone,
+      formatCoreEngineLabel,
+      validateAndBuildCarrierConfig,
+      normalizeLiveConnection,
+      normalizeLiveConnections,
+      sanitizeConnectionChainForUser,
+      filterLiveConnections,
     };
   }
 
@@ -1282,18 +2241,39 @@
     }
   }
 
+  const initialProxyPrefs = loadStoredProxyPrefs();
+
   const st = {
     tab: 'home',
     adminSubTab: 'nodes',
+    homeQuickGroup: GROUP_NODE_SELECT,
     groupSearch: '',
     groupSort: 'default',
+    hideUnavailable: initialProxyPrefs.hideUnavailable,
+    proxyCols: initialProxyPrefs.proxyCols,
+    proxyShowDetail: initialProxyPrefs.proxyShowDetail,
+    locatedNode: null,
+    locateHighlightTimer: null,
     expandedGroups: { [GROUP_NODE_SELECT]: true },
+    connSearch: '',
     ruleSearch: '',
     ruleTestQuery: '',
     ruleTestResult: null,
     ruleTestLoading: false,
     ruleEvalSeq: 0,
     ruleEvalTimer: null,
+    siteTests: DEFAULT_SITE_TEST_ITEMS.concat(loadStoredCustomSites()),
+    siteTestResults: Object.create(null),
+    siteTestAllRunning: false,
+    siteTestSeq: 0,
+    siteAddOpen: false,
+    ipInfo: null,
+    ipInfoLoading: false,
+    ipInfoError: null,
+    ipInfoFetchedOnce: false,
+    ipInfoExitKey: null,
+    ipInfoSeq: 0,
+    ipMasked: true,
     topology: null,
     localStatus: null,
     hasStatus: false,
@@ -1306,14 +2286,16 @@
     templates: [],
     templatesById: Object.assign(Object.create(null), { [NONE_TEMPLATE_PRESET]: BUILTIN_NONE_TEMPLATE }),
     templateInFlight: Object.create(null),
-    templateSyncSeq: 0,
-    templateSwitchSeq: 0,
+    templateOpSeq: 0,
     probes: [],
     probeUpdatedAt: 0,
+    probingGroup: null,
+    probingNodeKey: null,
     adminNodes: [],
     adminGrants: [],
     adminTransit: [],
     adminNodeDrafts: Object.create(null),
+    adminNodeCalibrateGb: Object.create(null),
     adminGrantDrafts: Object.create(null),
     transitFormDraft: defaultTransitFormDraft(),
     adminFetchSeq: 0,
@@ -1325,8 +2307,17 @@
     groupSelectRollback: Object.create(null),
     timer: null,
     pollSeq: 0,
+    copyFeedbackTimer: null,
+    speedHistory: [],
+    sparklineNeedsClear: false,
+    lastTrafficSample: null,
+    currentSpeedTx: 0,
+    currentSpeedRx: 0,
     saving: false,
     probing: false,
+    syncingCore: false,
+    updatingGeo: false,
+    closingConns: false,
     statusLoadError: null,
     topologyLoadError: null,
     actionError: null,
@@ -1393,6 +2384,148 @@
     if (st.ruleEvalTimer !== null) {
       clearTimeout(st.ruleEvalTimer);
       st.ruleEvalTimer = null;
+    }
+  }
+
+  function clearCopyFeedbackTimer() {
+    if (st.copyFeedbackTimer !== null) {
+      clearTimeout(st.copyFeedbackTimer);
+      st.copyFeedbackTimer = null;
+    }
+    const copyBtn = $('vpn-btn-copy-env');
+    if (copyBtn) {
+      copyBtn.classList.remove('is-copied');
+      copyBtn.textContent = t('vpn.home.copyEnv', null, 'Copy Proxy Env');
+    }
+  }
+
+  function clearLocateHighlightTimer() {
+    if (st.locateHighlightTimer !== null) {
+      clearTimeout(st.locateHighlightTimer);
+      st.locateHighlightTimer = null;
+    }
+    st.locatedNode = null;
+  }
+
+  function createSvgEl(tag, attrs) {
+    const el = typeof document.createElementNS === 'function'
+      ? document.createElementNS('http://www.w3.org/2000/svg', tag)
+      : document.createElement(tag);
+    if (attrs && typeof attrs === 'object') {
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, String(v));
+      }
+    }
+    return el;
+  }
+
+  function createSiteIconSvg(kind) {
+    const svg = createSvgEl('svg', {
+      viewBox: '0 0 24 24',
+      width: '18',
+      height: '18',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.8',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+      class: 'vpn-site-svg',
+    });
+    if (kind === 'apple') {
+      svg.appendChild(createSvgEl('path', { d: 'M12 7c1.6-2 4-2 5.2-.5 1.3 1.5 1.4 4.2.5 6.8-.9 2.6-2.4 4.7-3.9 4.7-.8 0-1.3-.4-1.8-.4s-1 .4-1.8.4c-1.5 0-3-2.1-3.9-4.7-.9-2.6-.8-5.3.5-6.8C8 5 10.4 5 12 7Z' }));
+      svg.appendChild(createSvgEl('path', { d: 'M12 6.5c.2-1.8 1.3-3.2 2.9-3.7' }));
+    } else if (kind === 'github') {
+      svg.appendChild(createSvgEl('path', { d: 'M9 19c-4 1.3-4-2-6-2.5' }));
+      svg.appendChild(createSvgEl('path', { d: 'M15 21v-3.5a3 3 0 0 0-.9-2.3c3-.3 6.2-1.5 6.2-6.7a5.2 5.2 0 0 0-1.4-3.6 4.8 4.8 0 0 0-.1-3.5s-1.1-.4-3.6 1.3a12.4 12.4 0 0 0-6.4 0C6.3 1 5.2 1.4 5.2 1.4a4.8 4.8 0 0 0-.1 3.5A5.2 5.2 0 0 0 3.7 8.5c0 5.2 3.2 6.4 6.2 6.7a3 3 0 0 0-.9 2.3V21' }));
+    } else if (kind === 'google') {
+      svg.appendChild(createSvgEl('path', { d: 'M20 12.2c0-.6-.1-1.2-.2-1.7H12v3.3h4.5a3.9 3.9 0 0 1-1.7 2.5v2.1h2.7c1.6-1.5 2.5-3.7 2.5-6.2Z' }));
+      svg.appendChild(createSvgEl('path', { d: 'M12 20a8 8 0 1 1 5.4-13.9' }));
+      svg.appendChild(createSvgEl('path', { d: 'M12 20a8 8 0 0 0 5.5-2.1' }));
+    } else if (kind === 'youtube') {
+      svg.appendChild(createSvgEl('rect', { x: '2.5', y: '5.5', width: '19', height: '13', rx: '4' }));
+      svg.appendChild(createSvgEl('polygon', { points: '10,9.2 15.5,12 10,14.8', fill: 'currentColor', stroke: 'none' }));
+    } else if (kind === 'claude') {
+      svg.appendChild(createSvgEl('path', { d: 'M12 3v18' }));
+      svg.appendChild(createSvgEl('path', { d: 'M4.2 7.5l15.6 9' }));
+      svg.appendChild(createSvgEl('path', { d: 'M19.8 7.5l-15.6 9' }));
+      svg.appendChild(createSvgEl('circle', { cx: '12', cy: '12', r: '2.2', fill: 'currentColor', stroke: 'none' }));
+    } else {
+      svg.appendChild(createSvgEl('circle', { cx: '12', cy: '12', r: '9' }));
+      svg.appendChild(createSvgEl('path', { d: 'M3 12h18' }));
+      svg.appendChild(createSvgEl('path', { d: 'M12 3a13.5 13.5 0 0 1 0 18' }));
+      svg.appendChild(createSvgEl('path', { d: 'M12 3a13.5 13.5 0 0 0 0 18' }));
+    }
+    return svg;
+  }
+
+  function createEyeIconSvg(masked) {
+    const svg = createSvgEl('svg', {
+      viewBox: '0 0 24 24',
+      width: '15',
+      height: '15',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.9',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+      class: 'vpn-eye-svg',
+    });
+    if (masked) {
+      svg.appendChild(createSvgEl('path', { d: 'M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z' }));
+      svg.appendChild(createSvgEl('circle', { cx: '12', cy: '12', r: '2.8' }));
+    } else {
+      svg.appendChild(createSvgEl('path', { d: 'M3 3l18 18' }));
+      svg.appendChild(createSvgEl('path', { d: 'M10.6 6.2A10.7 10.7 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a16.8 16.8 0 0 1-3.3 4' }));
+      svg.appendChild(createSvgEl('path', { d: 'M6.5 7.4A16.5 16.5 0 0 0 2 12s3.8 6.5 10 6.5a9.7 9.7 0 0 0 4.2-.9' }));
+    }
+    return svg;
+  }
+
+  // Record a real-time throughput sample ONLY on incoming LocalAPI status snapshots.
+  // ZERO requestAnimationFrame loops, ZERO setInterval timers.
+  function recordTrafficSample(ls, nowMs) {
+    const active = Boolean(ls && ls.running && normalizeGatewayMode(ls.gateway_mode) !== 'off');
+    if (!active) {
+      st.speedHistory = [];
+      st.lastTrafficSample = null;
+      st.currentSpeedTx = 0;
+      st.currentSpeedRx = 0;
+      return;
+    }
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const bytesTx = Math.max(0, Number(ls.bytes_tx ?? ls.tx_bytes ?? 0) || 0);
+    const bytesRx = Math.max(0, Number(ls.bytes_rx ?? ls.rx_bytes ?? 0) || 0);
+
+    let txBps = 0;
+    let rxBps = 0;
+    const hasExplicitTx = typeof ls.tx_bps === 'number' && Number.isFinite(ls.tx_bps) && ls.tx_bps >= 0;
+    const hasExplicitRx = typeof ls.rx_bps === 'number' && Number.isFinite(ls.rx_bps) && ls.rx_bps >= 0;
+
+    if (hasExplicitTx) {
+      txBps = ls.tx_bps;
+    } else if (st.lastTrafficSample && now > st.lastTrafficSample.ts) {
+      const dtSec = Math.max(0.2, (now - st.lastTrafficSample.ts) / 1000);
+      txBps = Math.max(0, bytesTx - st.lastTrafficSample.bytesTx) / dtSec;
+    }
+
+    if (hasExplicitRx) {
+      rxBps = ls.rx_bps;
+    } else if (st.lastTrafficSample && now > st.lastTrafficSample.ts) {
+      const dtSec = Math.max(0.2, (now - st.lastTrafficSample.ts) / 1000);
+      rxBps = Math.max(0, bytesRx - st.lastTrafficSample.bytesRx) / dtSec;
+    }
+
+    st.lastTrafficSample = { ts: now, bytesTx, bytesRx };
+    st.currentSpeedTx = txBps;
+    st.currentSpeedRx = rxBps;
+
+    if (!document.hidden && currentView() === 'vpn' && st.tab === 'home') {
+      st.speedHistory.push({ tx: txBps, rx: rxBps });
+      if (st.speedHistory.length > MAX_SPARKLINE_SAMPLES) {
+        st.speedHistory.splice(0, st.speedHistory.length - MAX_SPARKLINE_SAMPLES);
+      }
     }
   }
 
@@ -1532,6 +2665,7 @@
     st.localStatus = status;
     st.hasStatus = true;
     st.statusUpdatedAt = Date.now();
+    recordTrafficSample(status, st.statusUpdatedAt);
     updateRuntimeErrorFromStatus();
     const rawMode = normalizeGatewayMode(status.gateway_mode);
     if (rawMode === 'proxy' || rawMode === 'tun') {
@@ -1579,11 +2713,33 @@
 
   function renderAdminTabVisibility() {
     const admin = isAdminTopology(st.topology);
-    const sec = $('vpn-settings-admin-section');
-    if (sec) sec.hidden = !admin;
     document.querySelectorAll('[data-vpn-admin-tab="1"]').forEach((btn) => {
       btn.hidden = !admin;
     });
+    // Home never renders Multi-Entry Load Balancing to ordinary users (or clutters Home).
+    const homeEntriesEl = $('vpn-home-entry-loads');
+    if (homeEntriesEl) {
+      homeEntriesEl.hidden = true;
+      homeEntriesEl.replaceChildren();
+    }
+    // Connections Multi-Entry Load Balancing card is strictly Admin-only.
+    const connEntriesCard = $('vpn-conn-entries-card');
+    if (connEntriesCard) {
+      connEntriesCard.hidden = !admin;
+    }
+    if (!admin) {
+      const connEntriesList = $('vpn-conn-entry-loads');
+      if (connEntriesList) connEntriesList.replaceChildren();
+      const adminEntriesList = $('vpn-admin-entry-loads');
+      if (adminEntriesList) adminEntriesList.replaceChildren();
+    }
+    const adminPanel = $('vpn-panel-admin');
+    if (!admin && adminPanel) {
+      adminPanel.hidden = true;
+    }
+    if (!admin && st.tab === 'admin' && st.initialLoadSettled) {
+      switchTab('home');
+    }
   }
 
   function isValidTemplatePayload(tpl) {
@@ -1599,17 +2755,81 @@
 
   function renderSaveButtonState() {
     const locked = !isHydratedForSave() || isUnsupportedRuntime();
+    const draft = drafts.get('local');
+    const isDirty = Boolean(draft && draft.dirty && !locked);
     const saveBtn = $('vpn-btn-save');
     if (saveBtn) {
       saveBtn.disabled = st.saving || locked;
+      saveBtn.classList.toggle('primary', isDirty);
+      saveBtn.classList.toggle('secondary', !isDirty);
+      saveBtn.classList.toggle('is-dirty', isDirty);
     }
     const probeBtn = $('vpn-btn-probe');
     if (probeBtn) {
       probeBtn.disabled = st.probing || locked;
     }
+    const probeHomeBtn = $('vpn-btn-probe-home');
+    if (probeHomeBtn) {
+      probeHomeBtn.disabled = st.probing || locked;
+    }
+    const syncTplBtn = $('vpn-btn-sync-tpl');
+    if (syncTplBtn) {
+      syncTplBtn.disabled = !isPersonalReady() || isUnsupportedRuntime();
+    }
+    const syncTplAdminBtn = $('vpn-btn-sync-tpl-admin');
+    if (syncTplAdminBtn) {
+      syncTplAdminBtn.disabled = !isPersonalReady() || isUnsupportedRuntime();
+    }
     const addRuleBtn = $('vpn-rule-add');
     if (addRuleBtn) {
       addRuleBtn.disabled = locked;
+    }
+    const syncCoreBtn = $('vpn-btn-sync-core');
+    if (syncCoreBtn) {
+      syncCoreBtn.disabled = st.syncingCore || st.updatingGeo || locked;
+    }
+    const updateGeoBtn = $('vpn-btn-update-geo');
+    if (updateGeoBtn) {
+      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || locked;
+    }
+  }
+
+  function renderHeroPresence() {
+    const pill = $('vpn-hero-status-pill');
+    const pillDot = $('vpn-hero-status-dot');
+    const pillText = $('vpn-hero-status-text');
+    const heroDot = $('vpn-hero-dot');
+    const heroCard = $('vpn-hero-card');
+    const ls = st.localStatus;
+    const mode = ls ? normalizeGatewayMode(ls.gateway_mode) : 'off';
+    const lState = ls ? String(ls.apply_state || '').toLowerCase() : '';
+    const isWarn = lState === 'unsupported' || lState === 'failed' || Boolean(ls && ls.apply_error);
+    const isConnected = !isWarn && Boolean(ls && ls.running && mode !== 'off');
+
+    let pillCls = 'chip chip-muted vpn-presence-pill';
+    let dotCls = 'dot dot-off';
+    let label = t('vpn.hero.standby', null, 'Standby');
+    if (isWarn) {
+      pillCls = 'chip chip-warn vpn-presence-pill';
+      dotCls = 'dot dot-warn';
+      label = lState === 'unsupported'
+        ? t('vpn.state.unsupported', null, 'Unsupported')
+        : t('vpn.state.failed', null, 'Failed');
+    } else if (isConnected) {
+      pillCls = 'chip chip-ok vpn-presence-pill';
+      dotCls = 'dot dot-on';
+      label = mode === 'tun'
+        ? t('vpn.hero.connectedTun', null, 'Connected · TUN')
+        : t('vpn.hero.connectedProxy', null, 'Connected · Proxy');
+    }
+
+    if (pill) pill.className = pillCls;
+    if (pillDot) pillDot.className = dotCls;
+    if (pillText) pillText.textContent = label;
+    if (heroDot) heroDot.className = dotCls + ' vpn-hero-dot';
+    if (heroCard) {
+      heroCard.classList.toggle('is-connected', isConnected);
+      heroCard.classList.toggle('is-warn', isWarn);
     }
   }
 
@@ -1650,6 +2870,7 @@
 
   function renderHeaderChrome() {
     renderAdminTabVisibility();
+    renderHeroPresence();
     renderConvergenceChip();
     renderSaveButtonState();
     renderErrorBanner();
@@ -1662,16 +2883,27 @@
     const multEl = $('vpn-quota-multipliers');
     const progEl = $('vpn-quota-progress');
     const fillEl = $('vpn-quota-fill');
-    if (!bar) return;
+    const quotaKpiEl = $('vpn-stat-quota-kpi');
+    if (!bar && !quotaKpiEl) return;
 
     const topo = st.topology;
     if (!topo) {
-      bar.hidden = true;
+      if (bar) bar.hidden = true;
+      if (quotaKpiEl) quotaKpiEl.textContent = '—';
       return;
     }
-    bar.hidden = false;
+    if (bar) bar.hidden = false;
 
     const u = topo.usage || null;
+    if (quotaKpiEl) {
+      if (u && u.traffic_quota_bytes && u.traffic_quota_bytes > 0) {
+        quotaKpiEl.textContent = formatTrafficBytes(u.traffic_used_bytes) + ' / ' + formatTrafficBytes(u.traffic_quota_bytes);
+      } else if (u && u.traffic_used_bytes && u.traffic_used_bytes > 0) {
+        quotaKpiEl.textContent = formatTrafficBytes(u.traffic_used_bytes);
+      } else {
+        quotaKpiEl.textContent = t('vpn.home.quotaUnlimitedShort', null, 'Unlimited');
+      }
+    }
     if (textEl) {
       if (topo.is_admin && (!u || (!u.traffic_quota_bytes && !u.speed_limit_mbps && !u.device_limit))) {
         textEl.textContent = t('vpn.quota.unlimitedAdmin', null, 'Unlimited speed · Unlimited traffic (Admin)');
@@ -1744,7 +2976,10 @@
     if (multEl) {
       multEl.replaceChildren();
       const seen = new Set();
-      const nodes = [].concat(topo.exits || [], topo.entries || []);
+      // Ordinary users must never see internal entry relay node names.
+      const nodes = isAdminTopology(topo)
+        ? [].concat(topo.exits || [], topo.entries || [])
+        : (topo.exits || []).slice();
       for (const n of nodes) {
         if (!n || seen.has(n.node_id)) continue;
         seen.add(n.node_id);
@@ -1769,71 +3004,768 @@
     }
   }
 
-  function renderSummaryAndHomeTemplate() {
+  function trafficClassDisplayLabel(tc) {
+    const norm = normalizeTrafficClass(tc);
+    if (norm === 'interactive') return t('vpn.tc.interactive', null, 'Interactive');
+    if (norm === 'bulk') return t('vpn.tc.bulk', null, 'Bulk');
+    if (norm === 'udp') return t('vpn.tc.udp', null, 'UDP');
+    return tc ? String(tc) : '';
+  }
+
+  function buildEntryLoadCardElement(item, totalFlowsRef, compact) {
+    const card = document.createElement('div');
+    card.className =
+      'vpn-entry-load-item' +
+      (compact ? '' : ' is-card') +
+      (item.healthy ? ' is-healthy' : ' is-degraded');
+
+    const head = document.createElement('div');
+    head.className = 'vpn-entry-load-head';
+
+    const left = document.createElement('div');
+    left.className = 'vpn-entry-load-left';
+    const nm = document.createElement('span');
+    nm.className = 'vpn-entry-load-name';
+    nm.textContent = item.name;
+    nm.title = item.name;
+    left.appendChild(nm);
+
+    const protoLbl = formatProtocolLabel(item.protocol);
+    if (protoLbl) {
+      const pTxt = document.createElement('span');
+      pTxt.className = 'vpn-entry-proto mono';
+      pTxt.textContent = protoLbl;
+      left.appendChild(pTxt);
+    }
+    if (item.same_zone && !item.live) {
+      const zTag = document.createElement('span');
+      zTag.className = 'vpn-entry-zone-tag';
+      zTag.textContent = t('vpn.home.entrySameZone', null, 'Same Zone');
+      left.appendChild(zTag);
+    }
+
+    const right = document.createElement('div');
+    right.className = 'vpn-entry-load-right';
+    if (typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms)) {
+      const rttEl = document.createElement('span');
+      rttEl.className = 'clash-rtt ' + rttTierClass(item.rtt_ms);
+      rttEl.textContent = formatRttMs(item.rtt_ms);
+      right.appendChild(rttEl);
+    }
+
+    const statsEl = document.createElement('span');
+    statsEl.className = 'vpn-entry-load-stats mono';
+    let statsText = '';
+    if ((item.live || item.total > 0) && item.total > 0) {
+      const classSum = item.interactive + item.bulk + item.udp;
+      statsText = classSum > 0
+        ? t(
+            'vpn.home.entryActiveStats',
+            { active: item.total, i: item.interactive, b: item.bulk, u: item.udp },
+            item.total + ' active · I:' + item.interactive + ' B:' + item.bulk + ' U:' + item.udp,
+          )
+        : t('vpn.home.entryActiveCountOnly', { active: item.total }, item.total + ' active');
+    } else {
+      statsText = item.healthy
+        ? t('vpn.home.entryReady', null, 'Ready')
+        : t('vpn.conn.degraded', null, 'Degraded');
+    }
+    if (!compact && item.cumulativeTotal > 0) {
+      statsText += ' · ' + t(
+        'vpn.connections.cumulativeFlows',
+        { count: item.cumulativeTotal },
+        item.cumulativeTotal + ' total',
+      );
+    }
+    statsEl.textContent = statsText;
+    statsEl.title = statsText;
+
+    if (compact) {
+      right.appendChild(statsEl);
+      head.append(left, right);
+      card.appendChild(head);
+    } else {
+      head.append(left, right);
+      const subRow = document.createElement('div');
+      subRow.className = 'vpn-entry-load-sub';
+      subRow.appendChild(statsEl);
+      card.append(head, subRow);
+    }
+
+    const track = document.createElement('div');
+    track.className = 'vpn-load-track';
+    const fill = document.createElement('div');
+    fill.className = 'vpn-load-fill';
+    const pct = totalFlowsRef > 0 && item.total > 0
+      ? Math.max(6, Math.min(100, Math.round((item.total / totalFlowsRef) * 100)))
+      : 0;
+    if (fill.style) fill.style.width = pct + '%';
+    if (pct > 0) {
+      const classSum = item.interactive + item.bulk + item.udp;
+      if (classSum > 0) {
+        for (const [cls, cnt] of [
+          ['interactive', item.interactive],
+          ['bulk', item.bulk],
+          ['udp', item.udp],
+        ]) {
+          if (cnt > 0) {
+            const seg = document.createElement('span');
+            seg.className = 'vpn-load-seg is-' + cls;
+            if (seg.style) seg.style.flexGrow = String(cnt);
+            fill.appendChild(seg);
+          }
+        }
+      } else {
+        const seg = document.createElement('span');
+        seg.className = 'vpn-load-seg is-interactive';
+        if (seg.style) seg.style.flexGrow = '1';
+        fill.appendChild(seg);
+      }
+    }
+    track.appendChild(fill);
+    card.appendChild(track);
+    return card;
+  }
+
+  function renderEntryLoadsByZoneInto(container, entryData) {
+    if (!container) return;
+    container.replaceChildren();
+    const zoneGroups = groupEntryLoadsByZone(entryData);
+    if (!zoneGroups.length) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small vpn-empty-inline';
+      empty.textContent = t('vpn.home.noEntries', null, 'Direct exit mode (no entry relays assigned).');
+      container.appendChild(empty);
+      return;
+    }
+
+    for (const zg of zoneGroups) {
+      const section = document.createElement('div');
+      section.className = 'vpn-entry-zone-group';
+      section.dataset.vpnEntryZone = zg.zone || 'UNASSIGNED';
+
+      const zHead = document.createElement('div');
+      zHead.className = 'vpn-entry-zone-head';
+      const zLeft = document.createElement('div');
+      zLeft.className = 'vpn-head-actions';
+      const zTitle = document.createElement('span');
+      zTitle.className = 'vpn-entry-zone-title';
+      zTitle.textContent = zg.zone
+        ? t('vpn.connections.zoneHeader', { zone: zg.zone }, 'Zone ' + zg.zone)
+        : t('vpn.connections.zoneUnassigned', null, 'Unassigned Zone');
+      zLeft.appendChild(zTitle);
+      if (zg.isClientZone) {
+        const curChip = document.createElement('span');
+        curChip.className = 'chip chip-ok vpn-compact-chip';
+        curChip.textContent = t('vpn.home.entrySameZone', null, 'Same Zone');
+        zLeft.appendChild(curChip);
+      }
+      const zMeta = document.createElement('span');
+      zMeta.className = 'muted small mono';
+      zMeta.textContent = t(
+        'vpn.connections.zoneSummary',
+        { entries: zg.items.length, active: zg.totalFlows },
+        zg.items.length + ' entries · ' + zg.totalFlows + ' active',
+      );
+      zHead.append(zLeft, zMeta);
+
+      const grid = document.createElement('div');
+      grid.className = 'vpn-entry-loads-grid';
+      const flowDenom = zg.totalFlows > 0 ? zg.totalFlows : (entryData.totalFlows || 0);
+      for (const item of zg.items) {
+        grid.appendChild(buildEntryLoadCardElement(item, flowDenom, false));
+      }
+
+      section.append(zHead, grid);
+      container.appendChild(section);
+    }
+  }
+
+  function clearSparklineSvg() {
+    for (const id of ['vpn-spark-rx-area', 'vpn-spark-rx-line', 'vpn-spark-tx-area', 'vpn-spark-tx-line']) {
+      const el = $(id);
+      if (el) el.setAttribute('d', '');
+    }
+  }
+
+  function renderTrafficCard() {
+    const ls = st.localStatus;
+    const active = Boolean(ls && ls.running && normalizeGatewayMode(ls.gateway_mode) !== 'off');
+
+    const upEl = $('vpn-stat-up-speed');
+    if (upEl) upEl.textContent = active ? formatSpeedBps(st.currentSpeedTx) : '0 B/s';
+
+    const downEl = $('vpn-stat-down-speed');
+    if (downEl) downEl.textContent = active ? formatSpeedBps(st.currentSpeedRx) : '0 B/s';
+
+    const totalUpEl = $('vpn-stat-total-up');
+    if (totalUpEl) {
+      totalUpEl.textContent = ls && fmtBytes ? fmtBytes(ls.bytes_tx) : '—';
+    }
+
+    const totalDownEl = $('vpn-stat-total-down');
+    if (totalDownEl) {
+      totalDownEl.textContent = ls && fmtBytes ? fmtBytes(ls.bytes_rx) : '—';
+    }
+
+    const trafficEl = $('vpn-stat-traffic');
+    if (trafficEl) {
+      trafficEl.textContent = ls && fmtBytes
+        ? '↑ ' + fmtBytes(ls.bytes_tx) + ' · ↓ ' + fmtBytes(ls.bytes_rx)
+        : '—';
+    }
+
+    const flowsEl = $('vpn-stat-flows');
+    if (flowsEl) {
+      flowsEl.textContent = ls
+        ? t(
+            'vpn.stat.flowsFmt',
+            { tcp: ls.active_flows_tcp || 0, udp: ls.active_flows_udp || 0 },
+            'TCP ' + (ls.active_flows_tcp || 0) + ' · UDP ' + (ls.active_flows_udp || 0),
+          )
+        : '—';
+    }
+
+    const peakEl = $('vpn-spark-peak');
+    // P2-11: Only touch SVG DOM attributes while Home is genuinely visible (never mutate hidden SVG on teardown).
+    if (!document.hidden && currentView() === 'vpn' && st.tab === 'home' && isPersonalReady()) {
+      if (!active || st.speedHistory.length === 0) {
+        clearSparklineSvg();
+        st.sparklineNeedsClear = false;
+        if (peakEl) {
+          peakEl.textContent = active
+            ? t('vpn.home.sparkIdle', null, 'Waiting for live traffic…')
+            : t('vpn.home.sparkOff', null, 'VPN is off');
+        }
+      } else {
+        const paths = buildSparklinePaths(st.speedHistory, 600, 96, 8);
+        const rxArea = $('vpn-spark-rx-area');
+        const rxLine = $('vpn-spark-rx-line');
+        const txArea = $('vpn-spark-tx-area');
+        const txLine = $('vpn-spark-tx-line');
+        if (rxArea) rxArea.setAttribute('d', paths.rxArea);
+        if (rxLine) rxLine.setAttribute('d', paths.rxLine);
+        if (txArea) txArea.setAttribute('d', paths.txArea);
+        if (txLine) txLine.setAttribute('d', paths.txLine);
+        st.sparklineNeedsClear = false;
+        if (peakEl) {
+          peakEl.textContent = paths.peakBps > 0
+            ? t('vpn.home.sparkPeak', { speed: formatSpeedBps(paths.peakBps) }, 'Peak ' + formatSpeedBps(paths.peakBps))
+            : t('vpn.home.sparkIdle', null, 'Waiting for live traffic…');
+        }
+      }
+    }
+  }
+
+  function renderHomeQuickSelectors() {
+    const groupSel = $('vpn-home-quick-group');
+    const nodeSel = $('vpn-home-quick-node');
+    if (!groupSel && !nodeSel) return;
+
+    const draft = drafts.get('local');
+    const norm = normalizeTemplatePreset(draft.template_preset);
+    const tpl = activeTemplatePayload();
+    const allGroups = buildVisibleTemplateGroups(
+      st.topology,
+      tpl || norm,
+      draft.group_selections || {},
+      st.localStatus,
+    );
+    const editableGroups = allGroups.filter((g) => g.editable && g.options.length > 0);
+    const pool = editableGroups.length ? editableGroups : allGroups;
+    const locked = !isHydratedForSave() || isUnsupportedRuntime();
+
+    let chosenGroup = pool.find((g) => g.name === st.homeQuickGroup) || null;
+    if (!chosenGroup) {
+      chosenGroup = pool.find((g) => g.name === GROUP_NODE_SELECT) || pool[0] || null;
+    }
+    if (chosenGroup) st.homeQuickGroup = chosenGroup.name;
+
+    if (groupSel) {
+      groupSel.replaceChildren();
+      if (!pool.length) {
+        const o = document.createElement('option');
+        o.value = '';
+        o.textContent = '—';
+        groupSel.appendChild(o);
+        groupSel.value = '';
+        groupSel.disabled = true;
+      } else {
+        for (const g of pool) {
+          const o = document.createElement('option');
+          o.value = g.name;
+          o.textContent = g.name;
+          if (chosenGroup && g.name === chosenGroup.name) o.selected = true;
+          groupSel.appendChild(o);
+        }
+        groupSel.value = chosenGroup ? chosenGroup.name : pool[0].name;
+        groupSel.disabled = locked;
+      }
+    }
+
+    if (nodeSel) {
+      nodeSel.replaceChildren();
+      if (!chosenGroup || !chosenGroup.options.length) {
+        const o = document.createElement('option');
+        o.value = '';
+        o.textContent = '—';
+        nodeSel.appendChild(o);
+        nodeSel.value = '';
+        nodeSel.disabled = true;
+      } else {
+        const latMap = buildLatencyMap();
+        for (const opt of chosenGroup.options) {
+          const o = document.createElement('option');
+          o.value = opt;
+          const rtt = typeof latMap[opt] === 'number' ? latMap[opt] : null;
+          o.textContent = rtt !== null ? opt + ' · ' + formatRttMs(rtt) : opt;
+          if (opt === chosenGroup.selected) o.selected = true;
+          nodeSel.appendChild(o);
+        }
+        nodeSel.value = chosenGroup.selected;
+        nodeSel.disabled = locked || !chosenGroup.editable;
+      }
+    }
+  }
+
+  function renderSmartRouteAndEntries() {
     const exitEl = $('vpn-stat-exit');
     const pathEl = $('vpn-stat-path');
-    const trafficEl = $('vpn-stat-traffic');
-    const flowsEl = $('vpn-stat-flows');
-    const entries = (st.topology && st.topology.entries) || [];
+    const zoneEl = $('vpn-client-zone-chip');
+    const entryBox = $('vpn-home-entry-loads');
+    const isAdmin = isAdminTopology(st.topology);
+    const entries = isAdmin ? ((st.topology && st.topology.entries) || []) : [];
     const ls = st.localStatus;
 
     const firstPath = ls && Array.isArray(ls.active_paths) && ls.active_paths[0]
       ? ls.active_paths[0]
       : (ls && ls.active_path ? ls.active_path : null);
-    if (exitEl) exitEl.textContent = firstPath ? (firstPath.target || firstPath.exit_id || firstPath.exit_node_id || '—') : '—';
+    if (exitEl) {
+      const active = Boolean(ls && ls.running && normalizeGatewayMode(ls.gateway_mode) !== 'off');
+      if (firstPath) {
+        exitEl.textContent = firstPath.target || firstPath.exit_id || firstPath.exit_node_id || '—';
+      } else if (active) {
+        const localSel = extractLocalGroupSelections(ls);
+        exitEl.textContent = localSel[GROUP_NODE_SELECT] || '—';
+      } else {
+        exitEl.textContent = t('vpn.hero.exitStandby', null, 'Not connected');
+      }
+    }
     if (pathEl) {
-      const formatted = formatActivePath(firstPath, entries);
+      // Ordinary users never see internal entry relay infrastructure names.
+      const formatted = formatActivePath(firstPath, entries, { hideEntryInfra: !isAdmin });
       pathEl.textContent = formatted;
       pathEl.title = formatted;
     }
-    if (trafficEl) {
-      trafficEl.textContent = ls && fmtBytes
-        ? fmtBytes(ls.bytes_tx) + ' / ' + fmtBytes(ls.bytes_rx)
-        : '—';
+
+    const entryData = normalizeEntryLoads(ls, st.topology);
+    if (zoneEl) {
+      if (entryData.clientZone) {
+        zoneEl.hidden = false;
+        zoneEl.textContent = t('vpn.home.clientZone', { zone: entryData.clientZone }, 'Zone ' + entryData.clientZone);
+      } else {
+        zoneEl.hidden = true;
+        zoneEl.textContent = '';
+      }
     }
-    if (flowsEl) {
-      flowsEl.textContent = ls
-        ? t('vpn.stat.flowsFmt', { tcp: ls.active_flows_tcp || 0, udp: ls.active_flows_udp || 0 }, 'TCP ' + (ls.active_flows_tcp || 0) + ' · UDP ' + (ls.active_flows_udp || 0))
-        : '—';
+    // Keep Home pure Clash Verge Rev (Multi-Entry Load Balancing lives strictly in Admin / admin-only Connections).
+    if (entryBox) {
+      entryBox.hidden = true;
+      entryBox.replaceChildren();
+    }
+    renderHomeQuickSelectors();
+  }
+
+  function resolveDiagnosticProxyPort() {
+    const ls = st.localStatus;
+    if (!ls || !ls.running || normalizeGatewayMode(ls.gateway_mode) === 'off') return null;
+    if (typeof ls.listen_addr === 'string' && ls.listen_addr.trim()) {
+      const m = /:(\d+)$/.exec(ls.listen_addr.trim());
+      const livePort = m ? parseStrictPort(m[1]) : null;
+      if (livePort !== null) return livePort;
+    }
+    if (normalizeGatewayMode(ls.gateway_mode) === 'proxy') {
+      return resolveActiveProxyPort();
+    }
+    return null;
+  }
+
+  function renderSiteTestCard() {
+    const grid = $('vpn-site-test-grid');
+    const addBar = $('vpn-site-add-bar');
+    const testAllBtn = $('vpn-btn-site-test-all');
+    if (addBar) addBar.hidden = !st.siteAddOpen;
+    if (testAllBtn) {
+      testAllBtn.disabled = st.siteTestAllRunning || !st.siteTests.length;
+      testAllBtn.textContent = st.siteTestAllRunning
+        ? t('vpn.home.siteTesting', null, 'Testing…')
+        : t('vpn.home.siteTestAll', null, 'Test All');
+    }
+    if (!grid) return;
+    grid.replaceChildren();
+
+    for (const site of st.siteTests) {
+      const wrap = document.createElement('div');
+      wrap.className = 'vpn-site-item';
+
+      const tile = document.createElement('button');
+      tile.type = 'button';
+      tile.className = 'vpn-site-tile';
+      tile.dataset.vpnSiteId = site.id;
+      tile.title = site.url;
+
+      const res = st.siteTestResults[site.id] || null;
+      if (res && res.loading) tile.classList.add('is-testing');
+
+      const iconWrap = document.createElement('span');
+      iconWrap.className = 'vpn-site-icon';
+      iconWrap.appendChild(createSiteIconSvg(site.icon || 'custom'));
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'vpn-site-name';
+      nameEl.textContent = site.name;
+
+      const latEl = document.createElement('span');
+      if (res && res.loading) {
+        latEl.className = 'vpn-site-lat mono clash-rtt-none';
+        latEl.textContent = '…';
+      } else if (res && res.ok && typeof res.latency_ms === 'number') {
+        latEl.className = 'vpn-site-lat mono ' + rttTierClass(res.latency_ms);
+        latEl.textContent = formatRttMs(res.latency_ms);
+      } else if (res && res.ok === false) {
+        latEl.className = 'vpn-site-lat mono clash-rtt-bad';
+        latEl.textContent = t('vpn.home.siteTimeout', null, 'Timeout');
+        if (res.error) tile.title = site.url + ' — ' + res.error;
+      } else {
+        latEl.className = 'vpn-site-lat mono clash-rtt-none';
+        latEl.textContent = '—';
+      }
+
+      tile.append(iconWrap, nameEl, latEl);
+      const siteId = site.id;
+      tile.addEventListener('click', () => void runSiteTest(siteId));
+      wrap.appendChild(tile);
+
+      if (!site.builtin) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'vpn-site-remove';
+        delBtn.dataset.vpnSiteRemove = siteId;
+        delBtn.textContent = '×';
+        delBtn.title = t('vpn.home.siteRemove', null, 'Remove site');
+        delBtn.setAttribute('aria-label', t('vpn.home.siteRemove', null, 'Remove site'));
+        delBtn.addEventListener('click', (e) => {
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          removeCustomSiteTest(siteId);
+        });
+        wrap.appendChild(delBtn);
+      }
+
+      grid.appendChild(wrap);
+    }
+  }
+
+  async function runSiteTest(siteId) {
+    if (!isPersonalReady()) return null;
+    const site = st.siteTests.find((s) => s.id === siteId);
+    if (!site) return null;
+    const seq = st.siteTestSeq;
+    const epoch = currentAuthEpoch();
+    const proxyPort = resolveDiagnosticProxyPort();
+    st.siteTestResults[siteId] = { loading: true };
+    if (st.tab === 'home') renderSiteTestCard();
+    try {
+      const res = await invoke('cmd_vpn_site_test', { url: site.url, proxyPort });
+      if (seq !== st.siteTestSeq || !isSessionStillValid(epoch)) return null;
+      if (res && res.ok && typeof res.latency_ms === 'number' && Number.isFinite(res.latency_ms)) {
+        st.siteTestResults[siteId] = {
+          loading: false,
+          ok: true,
+          latency_ms: res.latency_ms,
+          status: res.status || 200,
+        };
+      } else {
+        st.siteTestResults[siteId] = {
+          loading: false,
+          ok: false,
+          latency_ms: null,
+          error: (res && res.error) ? String(res.error) : t('vpn.home.siteTimeout', null, 'Timeout'),
+        };
+      }
+    } catch (err) {
+      if (seq !== st.siteTestSeq || !isSessionStillValid(epoch)) return null;
+      st.siteTestResults[siteId] = {
+        loading: false,
+        ok: false,
+        latency_ms: null,
+        error: parseErr(err),
+      };
+    }
+    if (st.tab === 'home') renderSiteTestCard();
+    return st.siteTestResults[siteId] || null;
+  }
+
+  async function runAllSiteTests() {
+    if (!isPersonalReady() || st.siteTestAllRunning || !st.siteTests.length) return;
+    st.siteTestAllRunning = true;
+    const seq = st.siteTestSeq;
+    const epoch = currentAuthEpoch();
+    if (st.tab === 'home') renderSiteTestCard();
+    try {
+      const ids = st.siteTests.map((s) => s.id);
+      await Promise.allSettled(ids.map((id) => runSiteTest(id)));
+    } finally {
+      if (seq === st.siteTestSeq) {
+        st.siteTestAllRunning = false;
+        if (isSessionStillValid(epoch) && st.tab === 'home') renderSiteTestCard();
+      }
+    }
+  }
+
+  function addCustomSiteTest() {
+    const nameEl = $('vpn-site-add-name');
+    const urlEl = $('vpn-site-add-url');
+    const rawUrl = urlEl ? String(urlEl.value || '').trim() : '';
+    const validUrl = validateSiteTestUrl(rawUrl);
+    if (!validUrl) {
+      setActionError(t('vpn.home.siteInvalidUrl', null, 'Enter a valid http:// or https:// URL (max 256 chars).'));
+      return false;
+    }
+    const rawName = nameEl ? String(nameEl.value || '').trim() : '';
+    let hostFallback = validUrl;
+    try {
+      hostFallback = new URL(validUrl).hostname.replace(/^www\./, '');
+    } catch (_) {
+      /* ignore */
+    }
+    const name = (rawName || hostFallback).slice(0, 40);
+    if (!st.siteTests.some((s) => s.url.toLowerCase() === validUrl.toLowerCase())) {
+      st.siteTests = st.siteTests.concat([
+        {
+          id: 'custom-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+          name,
+          url: validUrl,
+          icon: 'custom',
+          builtin: false,
+        },
+      ]);
+      saveStoredCustomSites(st.siteTests);
+    }
+    if (nameEl) nameEl.value = '';
+    if (urlEl) urlEl.value = '';
+    st.siteAddOpen = false;
+    setActionError(null);
+    renderSiteTestCard();
+    return true;
+  }
+
+  function removeCustomSiteTest(siteId) {
+    const target = st.siteTests.find((s) => s.id === siteId && !s.builtin);
+    if (!target) return;
+    st.siteTests = st.siteTests.filter((s) => s.id !== siteId);
+    delete st.siteTestResults[siteId];
+    saveStoredCustomSites(st.siteTests);
+    renderSiteTestCard();
+  }
+
+  function renderIpInfoCard() {
+    const flagEl = $('vpn-ip-flag');
+    const countryEl = $('vpn-ip-country');
+    const addrEl = $('vpn-ip-addr');
+    const maskBtn = $('vpn-btn-ip-mask');
+    const asnEl = $('vpn-ip-asn');
+    const ispEl = $('vpn-ip-isp');
+    const orgEl = $('vpn-ip-org');
+    const locEl = $('vpn-ip-loc');
+    const tzEl = $('vpn-ip-tz');
+    const refreshBtn = $('vpn-btn-ip-refresh');
+
+    if (refreshBtn) {
+      refreshBtn.disabled = st.ipInfoLoading;
     }
 
+    const info = st.ipInfo;
+    if (flagEl) {
+      flagEl.textContent = info && info.country_code ? countryCodeToFlagEmoji(info.country_code) : '🌐';
+    }
+    if (countryEl) {
+      if (st.ipInfoLoading && !info) {
+        countryEl.textContent = t('vpn.home.ipLoading', null, 'Detecting…');
+      } else if (info && info.country) {
+        countryEl.textContent = info.country;
+      } else if (st.ipInfoError) {
+        countryEl.textContent = t('vpn.home.ipFailed', null, 'Lookup failed');
+      } else {
+        countryEl.textContent = t('vpn.home.ipUnknown', null, 'Not detected');
+      }
+    }
+    if (addrEl) {
+      const ipStr = info && info.ip ? String(info.ip) : '';
+      addrEl.textContent = ipStr ? (st.ipMasked ? maskIpAddress(ipStr) : ipStr) : '•••.•••.•••.•••';
+    }
+    if (maskBtn) {
+      const revealLabel = st.ipMasked
+        ? t('vpn.home.ipReveal', null, 'Show IP address')
+        : t('vpn.home.ipHide', null, 'Hide IP address');
+      maskBtn.setAttribute('aria-pressed', st.ipMasked ? 'false' : 'true');
+      maskBtn.setAttribute('aria-label', revealLabel);
+      maskBtn.title = revealLabel;
+      maskBtn.replaceChildren(createEyeIconSvg(st.ipMasked));
+    }
+    if (asnEl) {
+      const asnStr = info && info.asn ? String(info.asn) : '';
+      asnEl.hidden = !asnStr;
+      asnEl.textContent = asnStr;
+    }
+    if (ispEl) ispEl.textContent = (info && info.isp) ? String(info.isp) : '—';
+    if (orgEl) orgEl.textContent = (info && info.org) ? String(info.org) : '—';
+    if (locEl) {
+      const locParts = [];
+      if (info && info.city) locParts.push(String(info.city));
+      if (info && info.region && info.region !== info.city) locParts.push(String(info.region));
+      locEl.textContent = locParts.length ? locParts.join(', ') : ((info && info.country) ? String(info.country) : '—');
+    }
+    if (tzEl) tzEl.textContent = (info && info.timezone) ? String(info.timezone) : '—';
+  }
+
+  function currentExitKeyForIpInfo() {
+    const ls = st.localStatus;
+    if (!ls || !ls.running) return null;
+    const mode = normalizeGatewayMode(ls.gateway_mode);
+    if (mode === 'off') return null;
+    const routeMode = String(ls.route_mode || 'rule').trim().toLowerCase();
+    const firstPath = Array.isArray(ls.active_paths) && ls.active_paths[0]
+      ? ls.active_paths[0]
+      : (ls.active_path || null);
+    const pathTarget = firstPath ? String(firstPath.target || firstPath.exit_id || firstPath.exit_node_id || '') : '';
+    const localSel = extractLocalGroupSelections(ls);
+    const draftSel = (drafts.get('local').group_selections || {})[GROUP_NODE_SELECT] || '';
+    const mainSel = String(localSel[GROUP_NODE_SELECT] || draftSel || '');
+    return mode + '|' + routeMode + '|' + pathTarget + '|' + mainSel;
+  }
+
+  async function fetchIpInfo(manual, exitKey) {
+    if (!isPersonalReady()) return null;
+    const resolvedKey = exitKey !== undefined ? exitKey : currentExitKeyForIpInfo();
+    if (st.ipInfoLoading && !manual && resolvedKey === st.ipInfoExitKey) return null;
+    st.ipInfoLoading = true;
+    if (manual) st.ipInfoError = null;
+    st.ipInfoFetchedOnce = true;
+    st.ipInfoExitKey = resolvedKey;
+    const seq = ++st.ipInfoSeq;
+    const epoch = currentAuthEpoch();
+    if (st.tab === 'home') renderIpInfoCard();
+    try {
+      const res = await invoke('cmd_vpn_ip_info', { proxyPort: resolveDiagnosticProxyPort() });
+      if (seq !== st.ipInfoSeq || !isSessionStillValid(epoch)) return null;
+      if (res && typeof res === 'object' && typeof res.ip === 'string' && res.ip.trim()) {
+        st.ipInfo = res;
+        st.ipInfoError = null;
+      } else if (manual) {
+        st.ipInfoError = t('vpn.home.ipFailed', null, 'Lookup failed');
+      }
+    } catch (err) {
+      if (seq !== st.ipInfoSeq || !isSessionStillValid(epoch)) return null;
+      st.ipInfoError = parseErr(err);
+    } finally {
+      if (seq === st.ipInfoSeq) {
+        st.ipInfoLoading = false;
+        if (isSessionStillValid(epoch) && st.tab === 'home') renderIpInfoCard();
+      }
+    }
+    return st.ipInfo;
+  }
+
+  function maybeLazyFetchIpInfo() {
+    if (currentView() !== 'vpn' || document.hidden || st.tab !== 'home' || !isPersonalReady()) return;
+    const exitKey = currentExitKeyForIpInfo();
+    if (!exitKey) return;
+    if (st.ipInfoFetchedOnce && st.ipInfoExitKey === exitKey) return;
+    if (st.ipInfoLoading && st.ipInfoExitKey === exitKey) return;
+    void fetchIpInfo(false, exitKey);
+  }
+
+  function renderNetworkInfoCard() {
     const draft = drafts.get('local');
+    const ls = st.localStatus;
+    const mode = normalizeGatewayMode(draft.gateway_mode);
+    const port = parseStrictPort(draft.listen_port) || 7890;
     const norm = normalizeTemplatePreset(draft.template_preset);
-    const tpl = activeTemplatePayload();
-    const summaryMeta = st.templates.find((x) => x && normalizeTemplatePreset(x.id) === norm);
-    const tplNameEl = $('vpn-home-tpl-name');
-    const tplShaEl = $('vpn-home-tpl-sha');
-    const tplDescEl = $('vpn-home-tpl-desc');
-    const tplStatsEl = $('vpn-home-tpl-stats');
 
-    if (tplNameEl) {
-      tplNameEl.textContent = norm === NONE_TEMPLATE_PRESET
-        ? t('vpn.preset.none', null, 'No Groups')
-        : ((summaryMeta && summaryMeta.name) || (tpl && tpl.name) || t('vpn.preset.xboard', null, 'XBoard Full Groups'));
+    const coreEl = $('vpn-info-core');
+    if (coreEl) {
+      const compactLabel = formatCoreEngineLabel(ls);
+      const verboseLabel = formatCoreEngineLabel(ls, { verbose: true });
+      coreEl.textContent = compactLabel;
+      coreEl.title = verboseLabel;
     }
-    const sha = (tpl && tpl.sha256) || (summaryMeta && summaryMeta.sha256) || (ls && ls.template_sha256) || '';
-    if (tplShaEl) {
-      const cleanSha = sha && sha !== 'builtin-none' ? sha.slice(0, 8) : '';
-      tplShaEl.hidden = !cleanSha;
-      tplShaEl.textContent = cleanSha ? '#' + cleanSha : '';
+
+    const tlsFallbackEl = $('vpn-info-tls-fallback');
+    if (tlsFallbackEl) {
+      const tlsActive = norm !== NONE_TEMPLATE_PRESET || Boolean(ls && ls.tls_fallback_enabled);
+      tlsFallbackEl.hidden = !tlsActive;
+      tlsFallbackEl.textContent = t('vpn.home.tlsFallbackPill', null, 'TLS · 🐟 漏网之鱼');
     }
-    if (tplDescEl) {
-      tplDescEl.textContent = norm === NONE_TEMPLATE_PRESET
-        ? t('vpn.preset.noneDesc', null, BUILTIN_NONE_TEMPLATE.description)
-        : ((summaryMeta && summaryMeta.description) || (tpl && tpl.description) || '');
+
+    const listenEl = $('vpn-info-listen');
+    if (listenEl) {
+      if (!draft.enabled || mode === 'off') {
+        listenEl.textContent = t('vpn.home.listenOff', null, 'Stopped');
+      } else if (mode === 'tun') {
+        listenEl.textContent = t('vpn.home.listenTun', null, 'TUN Interface');
+      } else {
+        listenEl.textContent = (ls && ls.listen_addr) || ((draft.allow_lan ? '0.0.0.0:' : '127.0.0.1:') + port);
+      }
     }
-    if (tplStatsEl) {
-      const gCount = (tpl && tpl.groups ? tpl.groups.length : 0) || (summaryMeta ? summaryMeta.group_count : 0);
-      const rCount = (tpl && tpl.rules ? tpl.rules.length : 0) || (summaryMeta ? summaryMeta.rule_count : 0);
-      tplStatsEl.textContent = t('vpn.templates.stats', { groups: gCount, rules: rCount }, gCount + ' groups · ' + rCount + ' rules');
+
+    const tplLink = $('vpn-info-tpl-link');
+    if (tplLink) {
+      const tpl = activeTemplatePayload();
+      const summaryMeta = st.templates.find((x) => x && normalizeTemplatePreset(x.id) === norm);
+      const tplLabel = norm === NONE_TEMPLATE_PRESET
+        ? t('vpn.preset.none', null, 'Single')
+        : t('vpn.preset.xboard', null, 'Smart Groups');
+      const tplRules = resolveTemplateRulesForDisplay(tpl, ls, draft.template_preset);
+      const customCount = Array.isArray(draft.custom_rules) ? draft.custom_rules.length : 0;
+      const ruleCount = (tplRules.length || (summaryMeta ? summaryMeta.rule_count : 0) || 0) + customCount;
+      tplLink.textContent = t(
+        'vpn.home.tplRulesPill',
+        { name: tplLabel, rules: ruleCount },
+        tplLabel + ' · ' + ruleCount + ' rules →',
+      );
     }
-    const locked = !isHydratedForSave() || isUnsupportedRuntime();
-    document.querySelectorAll('#vpn-home-preset .vpn-seg-btn').forEach((btn) => {
-      const active = btn.dataset.vpnPreset === norm;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-      btn.disabled = locked;
-    });
+
+    const pillsBox = $('vpn-info-policy-pills');
+    if (pillsBox) {
+      pillsBox.replaceChildren();
+      const ipv6 = normalizeIpv6Policy(draft.ipv6_policy || 'prefer_ipv4');
+      const ipv6Chip = document.createElement('span');
+      ipv6Chip.className = 'chip chip-muted vpn-compact-chip';
+      ipv6Chip.textContent = ipv6 === 'dual_stack'
+        ? t('vpn.home.policyIpv6Dual', null, 'IPv6: Dual-Stack')
+        : ipv6 === 'disable'
+          ? t('vpn.home.policyIpv6Block', null, 'IPv6: Block')
+          : t('vpn.home.policyIpv6Prefer4', null, 'IPv6: Direct');
+      pillsBox.appendChild(ipv6Chip);
+
+      const cnOn = draft.cn_bypass !== false;
+      const cnChip = document.createElement('span');
+      cnChip.className = 'chip vpn-compact-chip ' + (cnOn ? 'chip-ok' : 'chip-muted');
+      const cnName = t('vpn.controls.cnBypass', null, 'CN direct bypass');
+      cnChip.textContent = cnOn
+        ? t('vpn.home.policyOn', { name: cnName }, cnName + ': ON')
+        : t('vpn.home.policyOff', { name: cnName }, cnName + ': OFF');
+      pillsBox.appendChild(cnChip);
+
+      const adOn = Boolean(draft.adblock_enabled);
+      const adChip = document.createElement('span');
+      adChip.className = 'chip vpn-compact-chip ' + (adOn ? 'chip-ok' : 'chip-muted');
+      const adName = t('vpn.controls.adblock', null, 'AdBlock');
+      adChip.textContent = adOn
+        ? t('vpn.home.policyOn', { name: adName }, adName + ': ON')
+        : t('vpn.home.policyOff', { name: adName }, adName + ': OFF');
+      pillsBox.appendChild(adChip);
+    }
   }
 
   function renderControls() {
@@ -1854,12 +3786,41 @@
       btn.disabled = locked;
     });
 
+    const displayPort = parseStrictPort(draft.listen_port) || 7890;
+    const activeLocalMode = draft.gateway_mode || 'off';
+    const activeRouteMode = draft.route_mode || 'rule';
     document.querySelectorAll('#vpn-local-mode .vpn-seg-btn').forEach((btn) => {
-      const active = btn.dataset.vpnLocalMode === (draft.gateway_mode || 'off');
+      const modeVal = btn.dataset.vpnLocalMode;
+      const active = modeVal === activeLocalMode;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       btn.disabled = locked;
+      if (modeVal === 'proxy') {
+        btn.textContent = t('vpn.local.modeProxyPort', { port: displayPort }, 'Proxy :' + displayPort);
+      }
     });
+
+    const localHintEl = $('vpn-local-mode-hint');
+    if (localHintEl) {
+      if (activeLocalMode === 'tun') {
+        localHintEl.textContent = t('vpn.home.hintLocalTun', null, 'Virtual TUN interface intercepts all device TCP/UDP traffic.');
+      } else if (activeLocalMode === 'proxy') {
+        localHintEl.textContent = t('vpn.home.hintLocalProxy', { port: displayPort }, 'Local HTTP & SOCKS5 mixed proxy listening on port ' + displayPort + '.');
+      } else {
+        localHintEl.textContent = t('vpn.home.hintLocalOff', null, 'Local proxy and TUN interface are stopped.');
+      }
+    }
+
+    const routeHintEl = $('vpn-route-mode-hint');
+    if (routeHintEl) {
+      if (activeRouteMode === 'global') {
+        routeHintEl.textContent = t('vpn.home.hintRouteGlobal', null, 'Send all outbound traffic through the selected proxy node.');
+      } else if (activeRouteMode === 'direct') {
+        routeHintEl.textContent = t('vpn.home.hintRouteDirect', null, 'Send all traffic directly without going through any proxy.');
+      } else {
+        routeHintEl.textContent = t('vpn.home.hintRouteRule', null, 'Route automatically using active split-routing rules and policy groups.');
+      }
+    }
 
     const portEl = $('vpn-listen-port');
     if (portEl) {
@@ -1868,6 +3829,62 @@
         portEl.value = draft.listen_port_input != null ? String(draft.listen_port_input) : String(draft.listen_port || 7890);
       }
       portEl.disabled = locked;
+    }
+
+    const bypassEl = $('vpn-system-bypass');
+    if (bypassEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== bypassEl) {
+        bypassEl.value = typeof draft.system_proxy_bypass === 'string'
+          ? draft.system_proxy_bypass
+          : DEFAULT_SYSTEM_PROXY_BYPASS;
+      }
+      bypassEl.disabled = locked;
+    }
+
+    const tunStackEl = $('vpn-tun-stack');
+    if (tunStackEl) {
+      tunStackEl.value = normalizeTunStack(draft.tun_stack);
+      tunStackEl.disabled = locked;
+    }
+
+    const tunStrictEl = $('vpn-tun-strict-route');
+    if (tunStrictEl) {
+      tunStrictEl.checked = draft.tun_strict_route !== false;
+      tunStrictEl.disabled = locked;
+    }
+
+    const tunMtuEl = $('vpn-tun-mtu');
+    if (tunMtuEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== tunMtuEl) {
+        tunMtuEl.value = draft.tun_mtu_input != null ? String(draft.tun_mtu_input) : String(draft.tun_mtu || DEFAULT_TUN_MTU);
+      }
+      tunMtuEl.disabled = locked;
+    }
+
+    const dnsModeEl = $('vpn-dns-mode');
+    if (dnsModeEl) {
+      dnsModeEl.value = normalizeDnsMode(draft.dns_enhanced_mode);
+      dnsModeEl.disabled = locked;
+    }
+
+    const unifiedDelayEl = $('vpn-unified-delay');
+    if (unifiedDelayEl) {
+      unifiedDelayEl.checked = draft.unified_delay !== false;
+      unifiedDelayEl.disabled = locked;
+    }
+
+    const tcpConcEl = $('vpn-tcp-concurrent');
+    if (tcpConcEl) {
+      tcpConcEl.checked = draft.tcp_concurrent !== false;
+      tcpConcEl.disabled = locked;
+    }
+
+    const logLevelEl = $('vpn-log-level');
+    if (logLevelEl) {
+      logLevelEl.value = normalizeLogLevel(draft.log_level);
+      logLevelEl.disabled = locked;
     }
 
     const ipv6El = $('vpn-ipv6-policy');
@@ -1892,6 +3909,11 @@
       lanEl.checked = Boolean(draft.allow_lan);
       lanEl.disabled = locked;
     }
+    const lanQuickEl = $('vpn-allow-lan-quick');
+    if (lanQuickEl) {
+      lanQuickEl.checked = Boolean(draft.allow_lan);
+      lanQuickEl.disabled = locked;
+    }
     const cnEl = $('vpn-cn-bypass');
     if (cnEl) {
       cnEl.checked = draft.cn_bypass !== false;
@@ -1902,18 +3924,60 @@
       adEl.checked = Boolean(draft.adblock_enabled);
       adEl.disabled = locked;
     }
+
+    const settingsCoreVal = $('vpn-settings-core-val');
+    if (settingsCoreVal) {
+      const verboseLabel = formatCoreEngineLabel(st.localStatus, { verbose: true });
+      settingsCoreVal.textContent = verboseLabel;
+      settingsCoreVal.title = verboseLabel;
+    }
+    const syncCoreBtn = $('vpn-btn-sync-core');
+    if (syncCoreBtn) {
+      syncCoreBtn.disabled = st.syncingCore || st.updatingGeo || locked;
+      syncCoreBtn.textContent = st.syncingCore
+        ? t('vpn.settings.syncingCore', null, 'Updating Core…')
+        : t('vpn.settings.syncCore', null, 'Check / Update Core');
+    }
+    const updateGeoBtn = $('vpn-btn-update-geo');
+    if (updateGeoBtn) {
+      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || locked;
+      updateGeoBtn.textContent = st.updatingGeo
+        ? t('vpn.settings.updatingGeo', null, 'Updating GeoData…')
+        : t('vpn.settings.updateGeo', null, 'Update GeoData');
+    }
+  }
+
+  function buildFailedProbeSet(latMap) {
+    const failed = new Set();
+    for (const item of st.probes || []) {
+      if (!item || item.ok !== false) continue;
+      const nm = item.target || item.target_id;
+      if (!nm) continue;
+      const pref = nm.startsWith('📍 ') ? nm : '📍 ' + nm;
+      if (typeof latMap[nm] === 'number' || typeof latMap[pref] === 'number') continue;
+      failed.add(nm);
+      failed.add(pref);
+    }
+    return failed;
   }
 
   function buildLatencyMap() {
     const map = Object.create(null);
     const applyProbes = () => {
       for (const item of st.probes || []) {
-        if (item && item.ok && typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms)) {
-          const nm = item.target || item.target_id;
-          if (nm) {
-            map[nm] = item.rtt_ms;
-            map['📍 ' + nm] = item.rtt_ms;
-          }
+        if (!item) continue;
+        const nm = item.target || item.target_id;
+        if (!nm) continue;
+        const bare = nm.startsWith('📍 ') ? nm.slice('📍 '.length).trim() : nm;
+        const pref = '📍 ' + bare;
+        if (item.ok && typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms)) {
+          map[nm] = item.rtt_ms;
+          map[bare] = item.rtt_ms;
+          map[pref] = item.rtt_ms;
+        } else if (item.ok === false) {
+          delete map[nm];
+          delete map[bare];
+          delete map[pref];
         }
       }
     };
@@ -2000,6 +4064,7 @@
           st.localStatus = nextStatus;
           st.hasStatus = true;
           st.statusUpdatedAt = Date.now();
+          recordTrafficSample(nextStatus, st.statusUpdatedAt);
           updateRuntimeErrorFromStatus();
           delete st.groupSelectRollback[group];
           const confirmed = extractLocalGroupSelections(nextStatus)[group];
@@ -2035,7 +4100,11 @@
     st.groupSelectSeq[groupName] = reqSeq;
 
     const updated = drafts.setGroupSelection('local', groupName, opt);
-    renderGroupsGrid();
+    if (st.tab === 'proxies') {
+      renderGroupsGrid();
+    } else if (st.tab === 'home') {
+      renderSmartRouteAndEntries();
+    }
     renderHeaderChrome();
 
     if (st.localStatus && st.localStatus.running) {
@@ -2044,6 +4113,73 @@
     } else {
       delete st.groupSelectRollback[groupName];
     }
+  }
+
+  function buildProxyExitMetaMap() {
+    const exitMetaByOpt = new Map();
+    for (const ex of (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : []) {
+      if (!ex || !ex.name) continue;
+      exitMetaByOpt.set('📍 ' + ex.name, ex);
+      exitMetaByOpt.set(ex.name, ex);
+    }
+    return exitMetaByOpt;
+  }
+
+  function locateActiveNodeInGroup(groupName, selectedMember) {
+    // If active node is filtered out by hideUnavailable or group search, clear the conflicting filter so Locate always reveals it!
+    if (st.hideUnavailable && selectedMember) {
+      const latMap = buildLatencyMap();
+      const failedProbeSet = buildFailedProbeSet(latMap);
+      const exitMetaByOpt = buildProxyExitMetaMap();
+      const kept = filterAndSortProxyMembers([selectedMember], {
+        hideUnavailable: true,
+        latMap,
+        failedProbeSet,
+        exitMetaByOpt,
+      });
+      if (!kept.length) {
+        st.hideUnavailable = false;
+        saveStoredProxyPrefs(st);
+      }
+    }
+    if ((st.groupSearch || '').trim()) {
+      const draft = drafts.get('local');
+      const allGroups = buildVisibleTemplateGroups(
+        st.topology,
+        activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
+        draft.group_selections || {},
+        st.localStatus,
+      );
+      const visible = filterVisibleGroups(allGroups, st.groupSearch);
+      if (!visible.some((g) => g.name === groupName)) {
+        st.groupSearch = '';
+        const searchEl = $('vpn-group-search');
+        if (searchEl) searchEl.value = '';
+      }
+    }
+    st.expandedGroups[groupName] = true;
+    clearLocateHighlightTimer();
+    st.locatedNode = { group: groupName, member: selectedMember };
+    renderGroupsGrid();
+    const grid = $('vpn-groups-grid');
+    if (grid && typeof grid.querySelector === 'function') {
+      const hit = grid.querySelector('.clash-node-card.is-located');
+      if (hit && typeof hit.scrollIntoView === 'function') {
+        try {
+          hit.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    }
+    const epoch = currentAuthEpoch();
+    st.locateHighlightTimer = setTimeout(() => {
+      st.locateHighlightTimer = null;
+      st.locatedNode = null;
+      if (isSessionStillValid(epoch) && currentView() === 'vpn' && !document.hidden && st.tab === 'proxies') {
+        renderGroupsGrid();
+      }
+    }, LOCATE_HIGHLIGHT_MS);
   }
 
   function renderGroupsGrid() {
@@ -2065,8 +4201,41 @@
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    document.querySelectorAll('#vpn-proxy-cols .vpn-seg-btn').forEach((btn) => {
+      const active = btn.dataset.vpnCols === st.proxyCols;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    const hideBtn = $('vpn-btn-hide-unavail');
+    if (hideBtn) {
+      hideBtn.classList.toggle('is-active', st.hideUnavailable);
+      hideBtn.setAttribute('aria-pressed', st.hideUnavailable ? 'true' : 'false');
+      hideBtn.textContent = st.hideUnavailable
+        ? t('vpn.groups.showAllNodes', null, 'Available Only')
+        : t('vpn.groups.hideUnavail', null, 'Hide Unavailable');
+    }
+
+    const detailBtn = $('vpn-btn-detail-toggle');
+    if (detailBtn) {
+      detailBtn.classList.toggle('is-active', st.proxyShowDetail);
+      detailBtn.setAttribute('aria-pressed', st.proxyShowDetail ? 'true' : 'false');
+      detailBtn.textContent = st.proxyShowDetail
+        ? t('vpn.groups.detailFull', null, 'Detail')
+        : t('vpn.groups.detailBasic', null, 'Basic');
+    }
 
     const tpl = activeTemplatePayload();
+    const summaryMeta = st.templates.find((x) => x && normalizeTemplatePreset(x.id) === norm);
+    const shaEl = $('vpn-proxies-tpl-sha');
+    if (shaEl) {
+      const sha = norm === NONE_TEMPLATE_PRESET
+        ? ''
+        : ((tpl && tpl.sha256) || (summaryMeta && summaryMeta.sha256) || (st.localStatus && st.localStatus.template_sha256) || '');
+      const cleanSha = sha && sha !== 'builtin-none' ? sha.slice(0, 8) : '';
+      shaEl.hidden = !cleanSha;
+      shaEl.textContent = cleanSha ? '#' + cleanSha : '';
+    }
     const allGroups = buildVisibleTemplateGroups(
       st.topology,
       tpl || norm,
@@ -2082,7 +4251,14 @@
     }
 
     const regionNames = new Set(allGroups.filter((g) => g.category === 'region').map((g) => g.name));
+    const exitMetaByOpt = new Map();
+    for (const ex of (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : []) {
+      if (!ex || !ex.name) continue;
+      exitMetaByOpt.set('📍 ' + ex.name, ex);
+      exitMetaByOpt.set(ex.name, ex);
+    }
     const latMap = buildLatencyMap();
+    const failedProbeSet = buildFailedProbeSet(latMap);
     const visible = filterVisibleGroups(allGroups, st.groupSearch);
 
     const expandAllBtn = $('vpn-btn-expand-all');
@@ -2110,14 +4286,23 @@
       const isOpen = st.expandedGroups[g.name] === true;
       const card = document.createElement('div');
       card.className = 'clash-group-card' + (isOpen ? ' is-open' : '');
+      card.dataset.vpnGroupName = g.name;
 
-      const header = document.createElement('button');
-      header.type = 'button';
+      const header = document.createElement('div');
       header.className = 'clash-group-header';
+      header.setAttribute('role', 'button');
+      header.setAttribute('tabindex', '0');
       header.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-      header.addEventListener('click', () => {
+      const toggleOpen = () => {
         st.expandedGroups[g.name] = !st.expandedGroups[g.name];
         renderGroupsGrid();
+      };
+      header.addEventListener('click', toggleOpen);
+      header.addEventListener('keydown', (e) => {
+        if (e && (e.key === 'Enter' || e.key === ' ')) {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          toggleOpen();
+        }
       });
 
       const left = document.createElement('div');
@@ -2145,13 +4330,53 @@
       selPill.title = g.selected;
       right.appendChild(selPill);
 
-      const selRtt = latMap[g.selected];
-      if (typeof selRtt === 'number' && Number.isFinite(selRtt)) {
-        const rttEl = document.createElement('span');
-        rttEl.className = 'clash-rtt ' + rttTierClass(selRtt);
-        rttEl.textContent = formatRttMs(selRtt);
-        right.appendChild(rttEl);
+      const selExit = exitMetaByOpt.get(g.selected) || null;
+      const selHardExhausted = Boolean(selExit && selExit.schedule_hint && selExit.schedule_hint.hard_exhausted === true);
+      if (selHardExhausted) {
+        const qEl = document.createElement('span');
+        qEl.className = 'clash-node-quota-full';
+        qEl.dataset.vpnQuotaFull = '1';
+        qEl.textContent = t('vpn.groups.quotaFull', null, 'Quota full');
+        right.appendChild(qEl);
+      } else {
+        const selRtt = latMap[g.selected];
+        if (typeof selRtt === 'number' && Number.isFinite(selRtt)) {
+          const rttEl = document.createElement('span');
+          rttEl.className = 'clash-rtt ' + rttTierClass(selRtt);
+          rttEl.textContent = formatRttMs(selRtt);
+          right.appendChild(rttEl);
+        }
       }
+
+      const locateBtn = document.createElement('button');
+      locateBtn.type = 'button';
+      locateBtn.className = 'ghost sm clash-group-action-btn clash-group-locate-btn';
+      locateBtn.dataset.vpnGroupLocate = g.name;
+      const locateTitle = t('vpn.groups.locateActive', null, 'Locate active node');
+      locateBtn.textContent = '◎';
+      locateBtn.title = locateTitle;
+      locateBtn.setAttribute('aria-label', locateTitle);
+      locateBtn.disabled = !g.options.length;
+      locateBtn.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        locateActiveNodeInGroup(g.name, g.selected);
+      });
+      right.appendChild(locateBtn);
+
+      const groupProbeBtn = document.createElement('button');
+      groupProbeBtn.type = 'button';
+      groupProbeBtn.className = 'ghost sm clash-group-action-btn clash-group-probe-btn';
+      groupProbeBtn.dataset.vpnGroupProbe = g.name;
+      const groupProbeTitle = t('vpn.groups.probeGroup', { group: g.name }, 'Test latency for ' + g.name);
+      groupProbeBtn.textContent = st.probing && st.probingGroup === g.name ? '…' : '⚡';
+      groupProbeBtn.title = groupProbeTitle;
+      groupProbeBtn.setAttribute('aria-label', groupProbeTitle);
+      groupProbeBtn.disabled = st.probing || locked;
+      groupProbeBtn.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        void runProbe(g.name);
+      });
+      right.appendChild(groupProbeBtn);
 
       header.append(left, right);
       card.appendChild(header);
@@ -2166,56 +4391,144 @@
           empty.textContent = t('vpn.groups.noExits', null, 'No visible exits granted for this account.');
           body.appendChild(empty);
         } else {
-          const nodeGrid = document.createElement('div');
-          nodeGrid.className = 'clash-node-grid';
-          const opts = st.groupSort === 'latency'
-            ? g.options.slice().sort((a, b) => {
-                const la = typeof latMap[a] === 'number' ? latMap[a] : Number.MAX_SAFE_INTEGER;
-                const lb = typeof latMap[b] === 'number' ? latMap[b] : Number.MAX_SAFE_INTEGER;
-                return la - lb;
-              })
-            : g.options;
+          const opts = filterAndSortProxyMembers(g.options, {
+            sort: st.groupSort,
+            hideUnavailable: st.hideUnavailable,
+            latMap,
+            failedProbeSet,
+            exitMetaByOpt,
+          });
+          if (!opts.length) {
+            const empty = document.createElement('div');
+            empty.className = 'muted small';
+            empty.textContent = t('vpn.groups.allHiddenUnavail', null, 'All nodes in this group are currently unavailable.');
+            body.appendChild(empty);
+          } else {
+            const nodeGrid = document.createElement('div');
+            nodeGrid.className =
+              'clash-node-grid cols-' +
+              normalizeProxyCols(st.proxyCols) +
+              (st.proxyShowDetail ? ' is-detail' : '');
 
-          for (const opt of opts) {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            const selected = g.selected === opt;
-            btn.className = 'clash-node-card' + (selected ? ' is-selected' : '');
-            btn.disabled = !g.editable || locked;
-            btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+            for (const opt of opts) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              const selected = g.selected === opt;
+              const located = Boolean(st.locatedNode && st.locatedNode.group === g.name && st.locatedNode.member === opt);
+              const exitMeta = exitMetaByOpt.get(opt) || null;
+              const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
+              const isOffline = Boolean(exitMeta && exitMeta.online === false);
+              const isTimedOut = failedProbeSet.has(opt) && typeof latMap[opt] !== 'number';
+              btn.className =
+                'clash-node-card' +
+                (selected ? ' is-selected' : '') +
+                (located ? ' is-located' : '') +
+                (hardExhausted ? ' is-quota-full' : '') +
+                (isOffline ? ' is-offline' : '');
+              btn.disabled = !g.editable || locked;
+              btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
 
-            const top = document.createElement('div');
-            top.className = 'clash-node-top';
-            const nm = document.createElement('span');
-            nm.className = 'clash-node-name';
-            nm.textContent = opt;
-            nm.title = opt;
-            top.appendChild(nm);
-            if (selected) {
-              const chk = document.createElement('span');
-              chk.className = 'small';
-              chk.textContent = '✓';
-              top.appendChild(chk);
+              const top = document.createElement('div');
+              top.className = 'clash-node-top';
+              const nm = document.createElement('span');
+              nm.className = 'clash-node-name';
+              nm.textContent = opt;
+              nm.title = opt;
+              top.appendChild(nm);
+              if (selected) {
+                const chk = document.createElement('span');
+                chk.className = 'clash-node-check';
+                chk.textContent = '✓';
+                top.appendChild(chk);
+              }
+
+              const meta = document.createElement('div');
+              meta.className = 'clash-node-meta';
+              const kEl = document.createElement('span');
+              kEl.className = 'clash-node-kind';
+              kEl.textContent = optionKindLabel(opt, regionNames);
+              if (hardExhausted) {
+                const qEl = document.createElement('span');
+                qEl.className = 'clash-node-quota-full';
+                qEl.dataset.vpnQuotaFull = '1';
+                qEl.textContent = t('vpn.groups.quotaFull', null, 'Quota full');
+                meta.append(kEl, qEl);
+              } else {
+                const rtt = typeof latMap[opt] === 'number' ? latMap[opt] : null;
+                const nodeKey = g.name + '::' + opt;
+                const isNodeProbing = st.probing && st.probingNodeKey === nodeKey;
+                const rEl = document.createElement('span');
+                rEl.className =
+                  'clash-rtt clash-rtt-pill ' +
+                  (isNodeProbing ? 'clash-rtt-none' : (isTimedOut ? 'clash-rtt-bad' : rttTierClass(rtt)));
+                rEl.dataset.vpnNodePing = opt;
+                rEl.setAttribute('role', 'button');
+                rEl.setAttribute('tabindex', '0');
+                rEl.title = t('vpn.groups.pingNode', null, 'Click to test latency');
+                rEl.textContent = isNodeProbing
+                  ? '…'
+                  : (isTimedOut ? t('vpn.groups.nodeTimeout', null, 'Timeout') : formatRttMs(rtt));
+                const pingNode = (e) => {
+                  if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+                  if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                  void runSingleNodeProbe(g.name, opt);
+                };
+                rEl.addEventListener('click', pingNode);
+                rEl.addEventListener('keydown', (e) => {
+                  if (e && (e.key === 'Enter' || e.key === ' ')) pingNode(e);
+                });
+                meta.append(kEl, rEl);
+              }
+
+              btn.append(top, meta);
+
+              if (st.proxyShowDetail) {
+                const detRow = document.createElement('div');
+                detRow.className = 'clash-node-detail-row';
+                const protoList = [];
+                if (exitMeta && Array.isArray(exitMeta.endpoints)) {
+                  for (const ep of exitMeta.endpoints) {
+                    const pl = formatProtocolLabel(ep && ep.protocol);
+                    if (pl) pushUnique(protoList, pl);
+                  }
+                }
+                if (protoList.length) {
+                  const pChip = document.createElement('span');
+                  pChip.className = 'vpn-detail-badge mono';
+                  pChip.textContent = protoList.slice(0, 2).join('/');
+                  detRow.appendChild(pChip);
+                }
+                if (exitMeta && exitMeta.region) {
+                  const regChip = document.createElement('span');
+                  regChip.className = 'vpn-detail-badge mono';
+                  regChip.textContent = String(exitMeta.region).toUpperCase();
+                  detRow.appendChild(regChip);
+                }
+                const mult = exitMeta ? formatMultiplierBadge(exitMeta.traffic_multiplier) : null;
+                if (mult) {
+                  const mChip = document.createElement('span');
+                  mChip.className = 'vpn-detail-badge is-warn mono';
+                  mChip.textContent = mult;
+                  detRow.appendChild(mChip);
+                }
+                if (isOffline) {
+                  const offChip = document.createElement('span');
+                  offChip.className = 'vpn-detail-badge is-err';
+                  offChip.textContent = t('vpn.groups.nodeOffline', null, 'Offline');
+                  detRow.appendChild(offChip);
+                }
+                if (detRow.children.length > 0) {
+                  btn.appendChild(detRow);
+                }
+              }
+
+              if (g.editable) {
+                btn.addEventListener('click', () => handleGroupMemberClick(g.name, opt, g.selected));
+              }
+              nodeGrid.appendChild(btn);
             }
-
-            const meta = document.createElement('div');
-            meta.className = 'clash-node-meta';
-            const kEl = document.createElement('span');
-            kEl.className = 'clash-node-kind';
-            kEl.textContent = optionKindLabel(opt, regionNames);
-            const rtt = typeof latMap[opt] === 'number' ? latMap[opt] : null;
-            const rEl = document.createElement('span');
-            rEl.className = 'clash-rtt ' + rttTierClass(rtt);
-            rEl.textContent = formatRttMs(rtt);
-            meta.append(kEl, rEl);
-
-            btn.append(top, meta);
-            if (g.editable) {
-              btn.addEventListener('click', () => handleGroupMemberClick(g.name, opt, g.selected));
-            }
-            nodeGrid.appendChild(btn);
+            body.appendChild(nodeGrid);
           }
-          body.appendChild(nodeGrid);
         }
         card.appendChild(body);
       }
@@ -2223,18 +4536,357 @@
     }
   }
 
+  async function closeVpnConnections(connectionId) {
+    if (!isPersonalReady() || !isHydratedForSave() || isUnsupportedRuntime() || st.closingConns) return;
+    const epoch = currentAuthEpoch();
+    st.closingConns = true;
+    st.pollSeq += 1;
+    clearPollTimer();
+    setActionError(null);
+    if (st.tab === 'connections') renderLiveConnections();
+    try {
+      const idParam = connectionId ? String(connectionId) : null;
+      const nextStatus = await invoke('cmd_vpn_close_connections', { connectionId: idParam });
+      if (!isSessionStillValid(epoch)) return;
+      if (nextStatus && typeof nextStatus === 'object' && Object.prototype.hasOwnProperty.call(nextStatus, 'running')) {
+        st.localStatus = nextStatus;
+        st.hasStatus = true;
+        st.statusUpdatedAt = Date.now();
+        recordTrafficSample(nextStatus, st.statusUpdatedAt);
+        updateRuntimeErrorFromStatus();
+      } else if (st.localStatus && Array.isArray(st.localStatus.live_connections)) {
+        st.localStatus = Object.assign({}, st.localStatus, {
+          live_connections: idParam
+            ? st.localStatus.live_connections.filter((c) => c && String(c.id || '') !== idParam)
+            : [],
+        });
+      }
+      setNotice(
+        idParam
+          ? t('vpn.notice.connClosed', null, 'Connection closed.')
+          : t('vpn.notice.allConnsClosed', null, 'All active connections closed.'),
+      );
+      if (st.tab === 'connections') renderConnections();
+      else renderActiveTab(false);
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return;
+      setActionError(t('vpn.err.closeConn', { err: parseErr(err) }, 'Failed to close connection: ' + parseErr(err)));
+    } finally {
+      st.closingConns = false;
+      if (isSessionStillValid(epoch)) {
+        if (st.tab === 'connections') renderLiveConnections();
+        scheduleNextPoll();
+      }
+    }
+  }
+
+  async function syncVpnCore() {
+    if (!isPersonalReady() || st.syncingCore || st.updatingGeo || !isHydratedForSave() || isUnsupportedRuntime()) return;
+    st.syncingCore = true;
+    st.pollSeq += 1;
+    clearPollTimer();
+    const epoch = currentAuthEpoch();
+    setActionError(null);
+    setNotice(null);
+    const btn = $('vpn-btn-sync-core');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = t('vpn.settings.syncingCore', null, 'Updating Core…');
+    }
+    try {
+      const nextStatus = await invoke('cmd_vpn_sync_core');
+      if (!isSessionStillValid(epoch)) return;
+      if (nextStatus && typeof nextStatus === 'object' && Object.prototype.hasOwnProperty.call(nextStatus, 'running')) {
+        st.localStatus = nextStatus;
+        st.hasStatus = true;
+        st.statusUpdatedAt = Date.now();
+        recordTrafficSample(nextStatus, st.statusUpdatedAt);
+        updateRuntimeErrorFromStatus();
+      }
+      setNotice(
+        t(
+          'vpn.notice.coreSynced',
+          { core: formatCoreEngineLabel(st.localStatus) },
+          'Core engine ready: ' + formatCoreEngineLabel(st.localStatus),
+        ),
+      );
+      renderActiveTab(false);
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return;
+      setActionError(t('vpn.err.syncCore', { err: parseErr(err) }, 'Core update failed: ' + parseErr(err)));
+    } finally {
+      st.syncingCore = false;
+      if (btn) {
+        btn.textContent = t('vpn.settings.syncCore', null, 'Check / Update Core');
+      }
+      renderSaveButtonState();
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
+    }
+  }
+
+  async function updateVpnGeoData() {
+    if (!isPersonalReady() || st.updatingGeo || st.syncingCore || !isHydratedForSave() || isUnsupportedRuntime()) return;
+    st.updatingGeo = true;
+    st.pollSeq += 1;
+    clearPollTimer();
+    const epoch = currentAuthEpoch();
+    setActionError(null);
+    setNotice(null);
+    const btn = $('vpn-btn-update-geo');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = t('vpn.settings.updatingGeo', null, 'Updating GeoData…');
+    }
+    try {
+      const nextStatus = await invoke('cmd_vpn_sync_core');
+      if (!isSessionStillValid(epoch)) return;
+      if (nextStatus && typeof nextStatus === 'object' && Object.prototype.hasOwnProperty.call(nextStatus, 'running')) {
+        st.localStatus = nextStatus;
+        st.hasStatus = true;
+        st.statusUpdatedAt = Date.now();
+        recordTrafficSample(nextStatus, st.statusUpdatedAt);
+        updateRuntimeErrorFromStatus();
+      }
+      setNotice(t('vpn.notice.geoUpdated', null, 'GeoIP & GeoSite databases refreshed.'));
+      renderActiveTab(false);
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return;
+      setActionError(t('vpn.err.syncCore', { err: parseErr(err) }, 'Core update failed: ' + parseErr(err)));
+    } finally {
+      st.updatingGeo = false;
+      if (btn) {
+        btn.textContent = t('vpn.settings.updateGeo', null, 'Update GeoData');
+      }
+      renderSaveButtonState();
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
+    }
+  }
+
+  function buildLiveConnectionPrivacyContext() {
+    const isAdmin = isAdminTopology(st.topology);
+    if (isAdmin) return { isAdmin: true };
+    const knownEntryNames = new Set();
+    const allowedLabels = new Set(['direct', 'reject', 'reject-drop']);
+
+    const ls = st.localStatus;
+    const topo = st.topology;
+    for (const e of (topo && Array.isArray(topo.entries)) ? topo.entries : []) {
+      if (e && e.name) knownEntryNames.add(String(e.name).trim().toLowerCase());
+      if (e && e.node_id) knownEntryNames.add(String(e.node_id).trim().toLowerCase());
+    }
+    for (const el of (ls && Array.isArray(ls.entry_loads)) ? ls.entry_loads : []) {
+      if (!el) continue;
+      for (const k of ['entry_name', 'name', 'entry_id', 'entry_node_id']) {
+        if (el[k]) knownEntryNames.add(String(el[k]).trim().toLowerCase());
+      }
+    }
+    for (const p of (ls && Array.isArray(ls.active_paths)) ? ls.active_paths : []) {
+      if (!p) continue;
+      if (p.entry_name) knownEntryNames.add(String(p.entry_name).trim().toLowerCase());
+      if (p.entry_node_id) knownEntryNames.add(String(p.entry_node_id).trim().toLowerCase());
+      if (p.entry_id) knownEntryNames.add(String(p.entry_id).trim().toLowerCase());
+      if (p.chain_name) knownEntryNames.add(String(p.chain_name).trim().toLowerCase());
+      for (const h of Array.isArray(p.hop_names) ? p.hop_names : []) {
+        if (h) knownEntryNames.add(String(h).trim().toLowerCase());
+      }
+      if (p.group) allowedLabels.add(String(p.group).trim().toLowerCase());
+      if (p.target) {
+        const tgt = String(p.target).trim();
+        allowedLabels.add(tgt.toLowerCase());
+        allowedLabels.add(('📍 ' + tgt).toLowerCase());
+      }
+    }
+
+    const draft = drafts.get('local');
+    const visibleGroups = buildVisibleTemplateGroups(
+      topo,
+      activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
+      draft.group_selections || {},
+      ls,
+    );
+    for (const g of visibleGroups) {
+      if (g && g.name) allowedLabels.add(String(g.name).trim().toLowerCase());
+      for (const opt of (g && Array.isArray(g.options)) ? g.options : []) {
+        if (opt) allowedLabels.add(String(opt).trim().toLowerCase());
+      }
+    }
+    for (const ex of (topo && Array.isArray(topo.exits)) ? topo.exits : []) {
+      if (!ex || !ex.name) continue;
+      const nm = String(ex.name).trim();
+      allowedLabels.add(nm.toLowerCase());
+      allowedLabels.add(('📍 ' + nm).toLowerCase());
+    }
+    for (const ex of extractLocalMeshExitNodes(ls)) {
+      const nm = typeof ex === 'string' ? ex.trim() : String((ex && ex.name) || '').trim();
+      if (!nm) continue;
+      allowedLabels.add(nm.toLowerCase());
+      allowedLabels.add(('📍 ' + nm).toLowerCase());
+    }
+    return { isAdmin: false, knownEntryNames, allowedLabels };
+  }
+
+  function renderLiveConnections() {
+    const list = $('vpn-live-conns-list');
+    const emptyEl = $('vpn-live-conns-empty');
+    const countEl = $('vpn-live-conns-count');
+    const closeAllBtn = $('vpn-btn-close-all-conns');
+    const ls = st.localStatus;
+    const active = Boolean(ls && ls.running && normalizeGatewayMode(ls.gateway_mode) !== 'off');
+    const privacyCtx = buildLiveConnectionPrivacyContext();
+    const allConns = active ? normalizeLiveConnections(ls, privacyCtx) : [];
+    const filtered = filterLiveConnections(allConns, st.connSearch);
+    const locked = !isHydratedForSave() || isUnsupportedRuntime();
+
+    if (countEl) countEl.textContent = String(allConns.length);
+    if (closeAllBtn) {
+      closeAllBtn.disabled = locked || !active || allConns.length === 0 || st.closingConns;
+    }
+    if (emptyEl) {
+      emptyEl.hidden = filtered.length > 0;
+      if (!active) {
+        emptyEl.textContent = t('vpn.connections.liveEmptyStopped', null, 'VPN is stopped — no active connections.');
+      } else if ((st.connSearch || '').trim()) {
+        emptyEl.textContent = t(
+          'vpn.connections.liveSearchEmpty',
+          { query: st.connSearch.trim() },
+          'No connections match “' + st.connSearch.trim() + '”.',
+        );
+      } else {
+        emptyEl.textContent = t('vpn.connections.liveEmpty', null, 'No active connections.');
+      }
+    }
+    if (!list) return;
+    list.replaceChildren();
+    if (!filtered.length) return;
+
+    const head = document.createElement('div');
+    head.className = 'vpn-live-conn-row is-head';
+    for (const [k, fb] of [
+      ['vpn.connections.colHost', 'Host'],
+      ['vpn.connections.colRule', 'Rule'],
+      ['vpn.connections.colChain', 'Chain'],
+      ['vpn.connections.colProcess', 'Process'],
+      ['vpn.connections.colTraffic', 'Traffic'],
+    ]) {
+      const hCell = document.createElement('span');
+      hCell.textContent = t(k, null, fb);
+      head.appendChild(hCell);
+    }
+    head.appendChild(document.createElement('span'));
+    list.appendChild(head);
+
+    const maxShow = 200;
+    const shown = filtered.slice(0, maxShow);
+    for (const conn of shown) {
+      const row = document.createElement('div');
+      row.className = 'vpn-live-conn-row';
+
+      const hostCell = document.createElement('div');
+      hostCell.className = 'vpn-live-conn-host';
+      if (conn.network) {
+        const netChip = document.createElement('span');
+        netChip.className = 'vpn-tc-badge ' + (conn.network === 'UDP' ? 'is-udp' : 'is-interactive');
+        netChip.textContent = conn.network;
+        hostCell.appendChild(netChip);
+      }
+      const hostTxt = document.createElement('span');
+      hostTxt.className = 'mono vpn-live-conn-host-text';
+      hostTxt.textContent = conn.hostPort;
+      hostTxt.title = conn.hostPort;
+      hostCell.appendChild(hostTxt);
+
+      const ruleCell = document.createElement('span');
+      ruleCell.className = 'mono vpn-live-conn-rule';
+      ruleCell.textContent = conn.ruleText;
+      ruleCell.title = conn.ruleText;
+
+      const chainCell = document.createElement('span');
+      chainCell.className = 'vpn-live-conn-chain';
+      chainCell.textContent = conn.chainText;
+      chainCell.title = conn.chainText;
+
+      const procCell = document.createElement('span');
+      procCell.className = 'mono muted vpn-live-conn-proc';
+      procCell.textContent = conn.process || '—';
+      procCell.title = conn.process || '';
+
+      const trafficCell = document.createElement('span');
+      trafficCell.className = 'mono vpn-live-conn-traffic';
+      trafficCell.textContent = '↑ ' + formatTrafficBytes(conn.upload) + ' / ↓ ' + formatTrafficBytes(conn.download);
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'ghost sm vpn-conn-close-btn';
+      const closeLabel = t('vpn.connections.close', null, 'Close');
+      closeBtn.textContent = '×';
+      closeBtn.title = closeLabel;
+      closeBtn.setAttribute('aria-label', closeLabel);
+      closeBtn.disabled = locked || !conn.id || st.closingConns;
+      const cid = conn.id;
+      closeBtn.addEventListener('click', () => void closeVpnConnections(cid));
+
+      row.append(hostCell, ruleCell, chainCell, procCell, trafficCell, closeBtn);
+      list.appendChild(row);
+    }
+
+    if (filtered.length > maxShow) {
+      const foot = document.createElement('div');
+      foot.className = 'muted small vpn-rules-footer';
+      foot.textContent = t(
+        'vpn.connections.truncated',
+        { shown: shown.length, total: filtered.length },
+        'Showing ' + shown.length + ' of ' + filtered.length + ' connections — filter to narrow.',
+      );
+      list.appendChild(foot);
+    }
+  }
+
   function renderConnections() {
+    renderLiveConnections();
     const list = $('vpn-connections-list');
     const summaryEl = $('vpn-conn-summary');
-    if (!list) return;
+    const entriesCard = $('vpn-conn-entries-card');
+    const entriesBox = $('vpn-conn-entry-loads');
+    const entriesCountEl = $('vpn-conn-entries-count');
+    const pathsTitleEl = $('vpn-conn-paths-title');
     const ls = st.localStatus;
-    const entries = (st.topology && st.topology.entries) || [];
+    const isAdmin = isAdminTopology(st.topology);
+    const entries = isAdmin ? ((st.topology && st.topology.entries) || []) : [];
+
+    // Strictly hide Multi-Entry Load Balancing from ordinary users; render zone-grouped for Admins.
+    if (entriesCard) entriesCard.hidden = !isAdmin;
+    if (isAdmin) {
+      const entryData = normalizeEntryLoads(ls, st.topology);
+      if (entriesCountEl) {
+        entriesCountEl.textContent = t(
+          'vpn.connections.entriesCount',
+          { count: entryData.items.length },
+          entryData.items.length + ' entries',
+        );
+      }
+      renderEntryLoadsByZoneInto(entriesBox, entryData);
+    } else {
+      if (entriesCountEl) entriesCountEl.textContent = '0';
+      if (entriesBox) entriesBox.replaceChildren();
+    }
+
+    if (pathsTitleEl) {
+      pathsTitleEl.textContent = isAdmin
+        ? t('vpn.connections.title', null, 'Active Smart Route Paths')
+        : t('vpn.connections.exitPathsTitle', null, 'Active Exit Paths');
+    }
+
+    if (!list) return;
     if (summaryEl) {
       const flowsText = ls
         ? t('vpn.stat.flowsFmt', { tcp: ls.active_flows_tcp || 0, udp: ls.active_flows_udp || 0 }, 'TCP ' + (ls.active_flows_tcp || 0) + ' · UDP ' + (ls.active_flows_udp || 0))
         : '';
+      const active = Boolean(ls && ls.running && normalizeGatewayMode(ls.gateway_mode) !== 'off');
+      const speedText = active && (st.currentSpeedTx > 0 || st.currentSpeedRx > 0)
+        ? '↑ ' + formatSpeedBps(st.currentSpeedTx) + ' · ↓ ' + formatSpeedBps(st.currentSpeedRx) + ' · '
+        : '';
       summaryEl.textContent = ls
-        ? (fmtBytes ? fmtBytes(ls.bytes_tx) + ' ↑ / ' + fmtBytes(ls.bytes_rx) + ' ↓ · ' : '') + flowsText
+        ? speedText + (fmtBytes ? fmtBytes(ls.bytes_tx) + ' ↑ / ' + fmtBytes(ls.bytes_rx) + ' ↓ · ' : '') + flowsText
         : '—';
     }
     list.replaceChildren();
@@ -2248,35 +4900,54 @@
     }
     for (const p of paths) {
       const row = document.createElement('div');
-      row.className = 'vpn-admin-row';
+      row.className = 'vpn-path-row ' + (p.healthy ? 'is-healthy' : 'is-degraded');
       const head = document.createElement('div');
-      head.className = 'vpn-admin-row-head';
+      head.className = 'vpn-path-row-head';
       const left = document.createElement('div');
-      left.className = 'vpn-head-actions';
+      left.className = 'vpn-path-row-left';
       const grp = document.createElement('strong');
+      grp.className = 'vpn-path-title';
       grp.textContent = (p.group || GROUP_NODE_SELECT) + ' → ' + (p.target || '—');
       left.appendChild(grp);
-      if (p.chain_name) {
+      if (isAdmin && p.chain_name) {
         const ch = document.createElement('span');
-        ch.className = 'chip chip-ok';
+        ch.className = 'vpn-path-meta muted small';
         ch.textContent = p.chain_name;
         left.appendChild(ch);
       }
+      const tcNorm = normalizeTrafficClass(p.traffic_class);
+      if (tcNorm) {
+        const tcEl = document.createElement('span');
+        tcEl.className = 'vpn-tc-badge' + (['interactive', 'bulk', 'udp'].includes(tcNorm) ? ' is-' + tcNorm : '');
+        tcEl.textContent = trafficClassDisplayLabel(tcNorm);
+        left.appendChild(tcEl);
+      }
+      const flowCount = p.active_flows != null ? Number(p.active_flows) : null;
+      if (flowCount != null && Number.isFinite(flowCount) && flowCount > 0) {
+        const flEl = document.createElement('span');
+        flEl.className = 'vpn-path-meta muted small mono';
+        flEl.textContent = t('vpn.connections.activeFlows', { count: flowCount }, flowCount + ' flows');
+        left.appendChild(flEl);
+      }
       const right = document.createElement('div');
-      right.className = 'vpn-head-actions';
+      right.className = 'vpn-path-row-right';
       const rtt = document.createElement('span');
       rtt.className = 'clash-rtt ' + rttTierClass(p.rtt_ms);
       rtt.textContent = formatRttMs(p.rtt_ms);
       const health = document.createElement('span');
-      health.className = 'chip ' + (p.healthy ? 'chip-ok' : 'chip-warn');
-      health.textContent = p.healthy
+      health.className = 'vpn-path-health ' + (p.healthy ? 'is-ok' : 'is-warn');
+      const hDot = document.createElement('span');
+      hDot.className = 'dot ' + (p.healthy ? 'dot-on' : 'dot-warn');
+      const hTxt = document.createElement('span');
+      hTxt.textContent = p.healthy
         ? t('vpn.conn.healthy', null, 'Healthy')
         : t('vpn.conn.degraded', null, 'Degraded');
+      health.append(hDot, hTxt);
       right.append(rtt, health);
       head.append(left, right);
       const detail = document.createElement('div');
-      detail.className = 'muted small mono';
-      detail.textContent = formatActivePath(p, entries);
+      detail.className = 'muted small mono vpn-path-detail';
+      detail.textContent = formatActivePath(p, entries, { hideEntryInfra: !isAdmin });
       row.append(head, detail);
       list.appendChild(row);
     }
@@ -2469,7 +5140,7 @@
       const tr = document.createElement('div');
       tr.className = 'vpn-rules-row';
       const srcEl = document.createElement('span');
-      srcEl.className = 'chip ' + (row.source === 'custom' ? 'chip-ok' : 'chip-muted');
+      srcEl.className = 'chip vpn-rules-src ' + (row.source === 'custom' ? 'chip-ok' : 'chip-muted');
       srcEl.textContent = row.source === 'custom'
         ? t('vpn.rules.sourceCustom', null, 'Custom')
         : t('vpn.rules.sourceTemplate', null, 'Template');
@@ -2536,7 +5207,7 @@
       const c = st.templatesById[DEFAULT_TEMPLATE_PRESET];
       byId.set(DEFAULT_TEMPLATE_PRESET, {
         id: DEFAULT_TEMPLATE_PRESET,
-        name: (c && c.name) || t('vpn.preset.xboard', null, 'XBoard Full Groups'),
+        name: (c && c.name) || t('vpn.preset.xboard', null, 'Smart Groups'),
         description: (c && c.description) || '',
         group_count: (c && c.groups ? c.groups.length : 0),
         rule_count: (c && c.rules ? c.rules.length : 0),
@@ -2546,7 +5217,7 @@
     if (!byId.has(NONE_TEMPLATE_PRESET)) {
       byId.set(NONE_TEMPLATE_PRESET, {
         id: NONE_TEMPLATE_PRESET,
-        name: t('vpn.preset.none', null, 'No Groups'),
+        name: t('vpn.preset.none', null, 'Single'),
         description: t('vpn.preset.noneDesc', null, BUILTIN_NONE_TEMPLATE.description),
         group_count: BUILTIN_NONE_TEMPLATE.groups.length,
         rule_count: BUILTIN_NONE_TEMPLATE.rules.length,
@@ -2564,7 +5235,7 @@
       const top = document.createElement('div');
       top.className = 'clash-node-top';
       const nm = document.createElement('strong');
-      nm.textContent = id === NONE_TEMPLATE_PRESET ? t('vpn.preset.none', null, 'No Groups') : (tpl.name || id);
+      nm.textContent = id === NONE_TEMPLATE_PRESET ? t('vpn.preset.none', null, 'Single') : (tpl.name || id);
       top.appendChild(nm);
       if (activeId === id) {
         const chk = document.createElement('span');
@@ -2586,7 +5257,20 @@
     }
   }
 
+  function markAdminDraftDirty(draftObj) {
+    if (!draftObj) return;
+    draftObj.dirty = true;
+    draftObj.editRev = (draftObj.editRev || 0) + 1;
+    syncVpnDraftLease();
+  }
+
   function makeAdminNodeDraftFromServer(node) {
+    const cc = node && node.carrier_config && typeof node.carrier_config === 'object'
+      ? node.carrier_config
+      : null;
+    const rawQuotaBytes = cc && cc.monthly_quota_bytes != null && Number.isFinite(Number(cc.monthly_quota_bytes))
+      ? Number(cc.monthly_quota_bytes)
+      : null;
     return {
       vpn_role: node.vpn_role || 'none',
       vpn_region: node.vpn_region || '',
@@ -2599,7 +5283,34 @@
           : 1.0,
       enabled_protocols: (node.enabled_protocols || []).slice(),
       vpn_endpoints: (node.vpn_endpoints || []).map((ep) => Object.assign({}, ep)),
+      carrier_config: {
+        priority: cc && typeof cc.priority === 'number' && Number.isFinite(cc.priority)
+          ? String(cc.priority)
+          : String(DEFAULT_VPN_NODE_PRIORITY),
+        cpu_cores: cc && cc.cpu_cores != null ? String(cc.cpu_cores) : '',
+        memory_mb: cc && cc.memory_mb != null ? String(cc.memory_mb) : '',
+        max_bandwidth_mbps: cc && cc.max_bandwidth_mbps != null ? String(cc.max_bandwidth_mbps) : '',
+        billing_mode: (cc && CARRIER_BILLING_MODES.includes(cc.billing_mode))
+          ? cc.billing_mode
+          : 'bidirectional_2x',
+        monthly_quota_gb: bytesToDisplayGbStr(rawQuotaBytes),
+        raw_monthly_quota_bytes: rawQuotaBytes,
+        monthly_quota_edited: false,
+        quota_reset_day: cc && typeof cc.quota_reset_day === 'number' && Number.isFinite(cc.quota_reset_day)
+          ? String(cc.quota_reset_day)
+          : '1',
+        soft_limit_pct: cc && typeof cc.soft_limit_pct === 'number' && Number.isFinite(cc.soft_limit_pct)
+          ? String(cc.soft_limit_pct)
+          : String(DEFAULT_VPN_NODE_SOFT_LIMIT_PCT),
+        hard_limit_pct: cc && typeof cc.hard_limit_pct === 'number' && Number.isFinite(cc.hard_limit_pct)
+          ? String(cc.hard_limit_pct)
+          : String(DEFAULT_VPN_NODE_HARD_LIMIT_PCT),
+        traffic_policy: (cc && CARRIER_TRAFFIC_POLICIES.includes(cc.traffic_policy))
+          ? cc.traffic_policy
+          : 'all',
+      },
       dirty: false,
+      editRev: 0,
     };
   }
 
@@ -2641,6 +5352,7 @@
       expires_at_edited: false,
       suspended: Boolean(m.suspended),
       dirty: false,
+      editRev: 0,
     };
   }
 
@@ -2661,8 +5373,23 @@
         st.adminNodeDrafts[node.node_id] = makeAdminNodeDraftFromServer(node);
       }
       const nd = st.adminNodeDrafts[node.node_id];
+      if (!nd.carrier_config || typeof nd.carrier_config !== 'object') {
+        nd.carrier_config = makeAdminNodeDraftFromServer(node).carrier_config;
+      }
+      const cc = nd.carrier_config;
+      const usage = node.carrier_usage && typeof node.carrier_usage === 'object' ? node.carrier_usage : null;
+      const softLimitPct =
+        node.carrier_config && typeof node.carrier_config.soft_limit_pct === 'number'
+          ? node.carrier_config.soft_limit_pct
+          : DEFAULT_VPN_NODE_SOFT_LIMIT_PCT;
+      const hardLimitPct =
+        node.carrier_config && typeof node.carrier_config.hard_limit_pct === 'number'
+          ? node.carrier_config.hard_limit_pct
+          : DEFAULT_VPN_NODE_HARD_LIMIT_PCT;
+
       const row = document.createElement('div');
       row.className = 'vpn-admin-row';
+      row.dataset.vpnAdminNodeId = node.node_id;
 
       const head = document.createElement('div');
       head.className = 'vpn-admin-row-head';
@@ -2682,6 +5409,17 @@
         mChip.className = 'chip chip-warn mono';
         mChip.textContent = multBadge;
         left.appendChild(mChip);
+      }
+      if (usage && usage.hard_exhausted) {
+        const hChip = document.createElement('span');
+        hChip.className = 'chip chip-err mono';
+        hChip.textContent = t('vpn.admin.cap.statusHard', { pct: hardLimitPct }, 'Hard ≥' + hardLimitPct + '%');
+        left.appendChild(hChip);
+      } else if (usage && usage.soft_throttled) {
+        const sChip = document.createElement('span');
+        sChip.className = 'chip chip-warn mono';
+        sChip.textContent = t('vpn.admin.cap.statusSoft', { pct: softLimitPct }, 'Soft ≥' + softLimitPct + '%');
+        left.appendChild(sChip);
       }
 
       const saveBtn = document.createElement('button');
@@ -2708,7 +5446,7 @@
         if (nd.vpn_role === rVal) o.selected = true;
         roleSel.appendChild(o);
       }
-      roleSel.addEventListener('change', () => { nd.vpn_role = roleSel.value; nd.dirty = true; syncVpnDraftLease(); });
+      roleSel.addEventListener('change', () => { nd.vpn_role = roleSel.value; markAdminDraftDirty(nd); });
       roleWrap.append(roleLbl, roleSel);
 
       const regWrap = document.createElement('div');
@@ -2739,16 +5477,15 @@
       regLblInput.type = 'text';
       regLblInput.value = nd.vpn_region_label || '';
       regLblInput.placeholder = '🇯🇵 日本';
-      regLblInput.addEventListener('input', () => { nd.vpn_region_label = regLblInput.value; nd.dirty = true; syncVpnDraftLease(); });
+      regLblInput.addEventListener('input', () => { nd.vpn_region_label = regLblInput.value; markAdminDraftDirty(nd); });
       regSel.addEventListener('change', () => {
         nd.vpn_region = regSel.value;
-        nd.dirty = true;
         const found = REGION_PRESETS.find((r) => r.code === regSel.value);
         if (found) {
           nd.vpn_region_label = found.label;
           regLblInput.value = found.label;
         }
-        syncVpnDraftLease();
+        markAdminDraftDirty(nd);
       });
       regLblWrap.append(regLblTitle, regLblInput);
 
@@ -2761,7 +5498,7 @@
       hostInput.type = 'text';
       hostInput.value = nd.vpn_public_host || '';
       hostInput.placeholder = 'jp1.example.com';
-      hostInput.addEventListener('input', () => { nd.vpn_public_host = hostInput.value; nd.dirty = true; syncVpnDraftLease(); });
+      hostInput.addEventListener('input', () => { nd.vpn_public_host = hostInput.value; markAdminDraftDirty(nd); });
       hostWrap.append(hostLbl, hostInput);
 
       const portWrap = document.createElement('div');
@@ -2775,7 +5512,7 @@
       portInput.max = '65535';
       portInput.value = nd.vpn_flow_port ? String(nd.vpn_flow_port) : '';
       portInput.placeholder = '18443';
-      portInput.addEventListener('input', () => { nd.vpn_flow_port = portInput.value; nd.dirty = true; syncVpnDraftLease(); });
+      portInput.addEventListener('input', () => { nd.vpn_flow_port = portInput.value; markAdminDraftDirty(nd); });
       portWrap.append(portLbl, portInput);
 
       const multWrap = document.createElement('div');
@@ -2790,7 +5527,7 @@
       multInput.step = '0.1';
       multInput.value = String(nd.vpn_traffic_multiplier ?? 1.0);
       multInput.placeholder = '1.0';
-      multInput.addEventListener('input', () => { nd.vpn_traffic_multiplier = multInput.value; nd.dirty = true; syncVpnDraftLease(); });
+      multInput.addEventListener('input', () => { nd.vpn_traffic_multiplier = multInput.value; markAdminDraftDirty(nd); });
       multWrap.append(multLbl, multInput);
 
       ctrl.append(roleWrap, regWrap, regLblWrap, hostWrap, portWrap, multWrap);
@@ -2809,7 +5546,6 @@
         cb.type = 'checkbox';
         cb.checked = nd.enabled_protocols.includes(proto.id);
         cb.addEventListener('change', () => {
-          nd.dirty = true;
           if (cb.checked) {
             if (!nd.enabled_protocols.includes(proto.id)) nd.enabled_protocols.push(proto.id);
             if (!nd.vpn_endpoints.some((e) => e.protocol === proto.id)) {
@@ -2819,7 +5555,7 @@
             nd.enabled_protocols = nd.enabled_protocols.filter((p) => p !== proto.id);
             nd.vpn_endpoints = nd.vpn_endpoints.filter((e) => e.protocol !== proto.id);
           }
-          syncVpnDraftLease();
+          markAdminDraftDirty(nd);
         });
         const span = document.createElement('span');
         span.textContent = proto.label;
@@ -2827,11 +5563,277 @@
         protoRow.appendChild(lbl);
       }
       row.appendChild(protoRow);
+
+      // Grouped "Capacity & Carrier Quota" sub-section (Admin Nodes only — zero user clutter).
+      const capSec = document.createElement('div');
+      capSec.className = 'vpn-admin-cap-section';
+
+      const capHead = document.createElement('div');
+      capHead.className = 'vpn-admin-cap-head';
+      const capTitle = document.createElement('span');
+      capTitle.className = 'vpn-admin-cap-title';
+      capTitle.textContent = t('vpn.admin.cap.title', null, 'Capacity & Carrier Quota');
+      capHead.appendChild(capTitle);
+
+      const statusChip = document.createElement('span');
+      if (usage && usage.hard_exhausted) {
+        statusChip.className = 'chip chip-err mono';
+        statusChip.textContent = t('vpn.admin.cap.statusHard', { pct: hardLimitPct }, 'Hard ≥' + hardLimitPct + '%');
+      } else if (usage && usage.soft_throttled) {
+        statusChip.className = 'chip chip-warn mono';
+        statusChip.textContent = t('vpn.admin.cap.statusSoft', { pct: softLimitPct }, 'Soft ≥' + softLimitPct + '%');
+      } else {
+        statusChip.className = 'chip chip-ok mono';
+        statusChip.textContent = t('vpn.admin.cap.statusNormal', null, 'Normal');
+      }
+      capHead.appendChild(statusChip);
+      capSec.appendChild(capHead);
+
+      // Live carrier usage bar + inline calibration & reset controls.
+      const usageBox = document.createElement('div');
+      usageBox.className = 'vpn-admin-cap-usage';
+
+      const usageRow = document.createElement('div');
+      usageRow.className = 'vpn-admin-cap-usage-row';
+      const usageMain = document.createElement('span');
+      usageMain.className = 'vpn-admin-cap-usage-main mono';
+      const billedBytes = usage ? Number(usage.used_bytes_billed || 0) : 0;
+      const quotaBytes = usage && usage.monthly_quota_bytes && usage.monthly_quota_bytes > 0
+        ? Number(usage.monthly_quota_bytes)
+        : (node.carrier_config && node.carrier_config.monthly_quota_bytes > 0
+            ? Number(node.carrier_config.monthly_quota_bytes)
+            : 0);
+      const rawPct = usage && typeof usage.used_pct === 'number' && Number.isFinite(usage.used_pct)
+        ? Math.max(0, usage.used_pct)
+        : (quotaBytes > 0 ? Math.max(0, (billedBytes / quotaBytes) * 100) : null);
+      if (quotaBytes > 0 && rawPct !== null) {
+        const pctStr = rawPct.toFixed(1).replace(/\.0$/, '');
+        usageMain.textContent = t(
+          'vpn.admin.cap.usageOf',
+          { used: formatTrafficBytes(billedBytes), quota: formatTrafficBytes(quotaBytes), pct: pctStr },
+          formatTrafficBytes(billedBytes) + ' / ' + formatTrafficBytes(quotaBytes) + ' (' + pctStr + '%)',
+        );
+      } else {
+        usageMain.textContent = t(
+          'vpn.admin.cap.usageUnlimited',
+          { used: formatTrafficBytes(billedBytes) },
+          formatTrafficBytes(billedBytes) + ' billed (Unlimited)',
+        );
+      }
+      usageRow.appendChild(usageMain);
+
+      if (usage) {
+        const usageMeta = document.createElement('span');
+        usageMeta.className = 'muted small mono';
+        usageMeta.textContent = t(
+          'vpn.admin.cap.txRxDays',
+          {
+            tx: formatTrafficBytes(usage.used_tx_bytes || 0),
+            rx: formatTrafficBytes(usage.used_rx_bytes || 0),
+            days: usage.days_remaining != null ? usage.days_remaining : 0,
+          },
+          'TX ' + formatTrafficBytes(usage.used_tx_bytes || 0) + ' · RX ' + formatTrafficBytes(usage.used_rx_bytes || 0) + ' · ' + (usage.days_remaining != null ? usage.days_remaining : 0) + 'd left',
+        );
+        usageRow.appendChild(usageMeta);
+      }
+      usageBox.appendChild(usageRow);
+
+      if (quotaBytes > 0 && rawPct !== null) {
+        const barTrack = document.createElement('div');
+        barTrack.className = 'vpn-quota-track';
+        const barFill = document.createElement('div');
+        barFill.className =
+          'vpn-quota-fill' +
+          (usage && usage.hard_exhausted
+            ? ' is-err'
+            : ((usage && usage.soft_throttled) || rawPct >= softLimitPct ? ' is-warn' : ''));
+        if (barFill.style) barFill.style.width = Math.min(100, Math.max(0, Math.round(rawPct))) + '%';
+        barTrack.appendChild(barFill);
+        usageBox.appendChild(barTrack);
+      }
+
+      const calRow = document.createElement('div');
+      calRow.className = 'vpn-admin-cap-cal-row';
+      const calLbl = document.createElement('span');
+      calLbl.className = 'vpn-field-label';
+      calLbl.textContent = t('vpn.admin.cap.calibrateGb', null, 'Calibrate (GB)');
+      const calInput = document.createElement('input');
+      calInput.type = 'number';
+      calInput.min = '0';
+      calInput.step = '0.1';
+      calInput.className = 'vpn-admin-cal-input';
+      calInput.dataset.vpnCapCalInput = node.node_id;
+      calInput.placeholder = t('vpn.admin.cap.calibratePlaceholder', null, 'e.g. 120.5');
+      calInput.value = st.adminNodeCalibrateGb[node.node_id] || '';
+      calInput.addEventListener('input', () => {
+        st.adminNodeCalibrateGb[node.node_id] = calInput.value;
+      });
+      const calBtn = document.createElement('button');
+      calBtn.type = 'button';
+      calBtn.className = 'secondary sm';
+      calBtn.dataset.vpnCapCalApply = node.node_id;
+      calBtn.textContent = t('vpn.admin.cap.calibrateBtn', null, 'Calibrate');
+      calBtn.addEventListener('click', () => void calibrateAdminNodeQuota(node.node_id, { usedGb: calInput.value }));
+      const resetCalBtn = document.createElement('button');
+      resetCalBtn.type = 'button';
+      resetCalBtn.className = 'secondary sm';
+      resetCalBtn.dataset.vpnCapCalReset = node.node_id;
+      resetCalBtn.textContent = t('vpn.admin.cap.resetBtn', null, 'Reset');
+      resetCalBtn.addEventListener('click', () => void calibrateAdminNodeQuota(node.node_id, { reset: true }));
+      calRow.append(calLbl, calInput, calBtn, resetCalBtn);
+      usageBox.appendChild(calRow);
+      capSec.appendChild(usageBox);
+
+      const mkCapNumberField = (fieldKey, labelKey, fallbackLabel, opts) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'vpn-field vpn-field-sm';
+        const lbl = document.createElement('span');
+        lbl.className = 'vpn-field-label';
+        lbl.textContent = t(labelKey, null, fallbackLabel);
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.dataset.vpnCapField = fieldKey;
+        if (opts.min !== undefined) inp.min = String(opts.min);
+        if (opts.max !== undefined) inp.max = String(opts.max);
+        if (opts.step !== undefined) inp.step = String(opts.step);
+        if (opts.placeholder !== undefined) inp.placeholder = opts.placeholder;
+        inp.value = cc[fieldKey] != null ? String(cc[fieldKey]) : '';
+        inp.addEventListener('input', () => {
+          cc[fieldKey] = inp.value;
+          if (fieldKey === 'monthly_quota_gb') cc.monthly_quota_edited = true;
+          markAdminDraftDirty(nd);
+        });
+        wrap.append(lbl, inp);
+        return wrap;
+      };
+
+      // Row A: Priority, Traffic Policy, CPU Cores, RAM (MB), Max Bandwidth (Mbps).
+      const capRowA = document.createElement('div');
+      capRowA.className = 'vpn-control-row vpn-admin-cap-row';
+
+      const prioWrap = mkCapNumberField('priority', 'vpn.admin.cap.priority', 'Priority (0–100)', {
+        min: 0,
+        max: 100,
+        step: 1,
+        placeholder: String(DEFAULT_VPN_NODE_PRIORITY),
+      });
+
+      const polWrap = document.createElement('div');
+      polWrap.className = 'vpn-field';
+      const polLbl = document.createElement('span');
+      polLbl.className = 'vpn-field-label';
+      polLbl.textContent = t('vpn.admin.cap.trafficPolicy', null, 'Traffic Policy');
+      const polSel = document.createElement('select');
+      polSel.dataset.vpnCapField = 'traffic_policy';
+      for (const pVal of CARRIER_TRAFFIC_POLICIES) {
+        const o = document.createElement('option');
+        o.value = pVal;
+        o.textContent = t('vpn.admin.cap.policy.' + pVal, null, pVal);
+        if (cc.traffic_policy === pVal) o.selected = true;
+        polSel.appendChild(o);
+      }
+      polSel.value = cc.traffic_policy;
+      polSel.addEventListener('change', () => {
+        cc.traffic_policy = polSel.value;
+        markAdminDraftDirty(nd);
+      });
+      polWrap.append(polLbl, polSel);
+
+      const autoPh = t('vpn.admin.cap.autoPlaceholder', null, 'Auto');
+      const unlimPh = t('vpn.admin.cap.unlimitedPlaceholder', null, 'Unlimited');
+      const cpuWrap = mkCapNumberField('cpu_cores', 'vpn.admin.cap.cpuCores', 'CPU Cores', {
+        min: 1,
+        max: 512,
+        step: 1,
+        placeholder: autoPh,
+      });
+      const memWrap = mkCapNumberField('memory_mb', 'vpn.admin.cap.memoryMb', 'RAM (MB)', {
+        min: 128,
+        max: 4194304,
+        step: 128,
+        placeholder: autoPh,
+      });
+      const bwWrap = mkCapNumberField('max_bandwidth_mbps', 'vpn.admin.cap.maxBandwidthMbps', 'Max Bandwidth (Mbps)', {
+        min: 1,
+        max: 100000,
+        step: 1,
+        placeholder: unlimPh,
+      });
+      capRowA.append(prioWrap, polWrap, cpuWrap, memWrap, bwWrap);
+      capSec.appendChild(capRowA);
+
+      // Row B: Monthly Quota (GB), Billing Mode (all 6), Reset Day (1-28), Soft Limit %, Hard Limit %.
+      const capRowB = document.createElement('div');
+      capRowB.className = 'vpn-control-row vpn-admin-cap-row';
+
+      const quotaWrap = mkCapNumberField('monthly_quota_gb', 'vpn.admin.cap.monthlyQuotaGb', 'Monthly Quota (GB)', {
+        min: 0,
+        step: 0.1,
+        placeholder: unlimPh,
+      });
+
+      const billWrap = document.createElement('div');
+      billWrap.className = 'vpn-field vpn-field-billing';
+      const billLbl = document.createElement('span');
+      billLbl.className = 'vpn-field-label';
+      billLbl.textContent = t('vpn.admin.cap.billingMode', null, 'Billing Mode');
+      const billSel = document.createElement('select');
+      billSel.dataset.vpnCapField = 'billing_mode';
+      for (const bVal of CARRIER_BILLING_MODES) {
+        const o = document.createElement('option');
+        o.value = bVal;
+        o.textContent = t('vpn.admin.cap.billing.' + bVal, null, bVal);
+        if (cc.billing_mode === bVal) o.selected = true;
+        billSel.appendChild(o);
+      }
+      billSel.value = cc.billing_mode;
+      billSel.addEventListener('change', () => {
+        cc.billing_mode = billSel.value;
+        markAdminDraftDirty(nd);
+      });
+      billWrap.append(billLbl, billSel);
+
+      const resetDayWrap = mkCapNumberField('quota_reset_day', 'vpn.admin.cap.resetDay', 'Reset Day (1–28)', {
+        min: 1,
+        max: 28,
+        step: 1,
+        placeholder: '1',
+      });
+      const softWrap = mkCapNumberField('soft_limit_pct', 'vpn.admin.cap.softLimitPct', 'Soft Limit (%)', {
+        min: 1,
+        max: 99,
+        step: 1,
+        placeholder: String(DEFAULT_VPN_NODE_SOFT_LIMIT_PCT),
+      });
+      const hardWrap = mkCapNumberField('hard_limit_pct', 'vpn.admin.cap.hardLimitPct', 'Hard Limit (%)', {
+        min: 2,
+        max: 100,
+        step: 1,
+        placeholder: String(DEFAULT_VPN_NODE_HARD_LIMIT_PCT),
+      });
+      capRowB.append(quotaWrap, billWrap, resetDayWrap, softWrap, hardWrap);
+      capSec.appendChild(capRowB);
+
+      row.appendChild(capSec);
       list.appendChild(row);
     }
   }
 
   function renderAdminTransit() {
+    const adminEntryBox = $('vpn-admin-entry-loads');
+    const adminEntryCountEl = $('vpn-admin-entries-count');
+    if (adminEntryBox || adminEntryCountEl) {
+      const entryData = normalizeEntryLoads(st.localStatus, st.topology);
+      if (adminEntryCountEl) {
+        adminEntryCountEl.textContent = t(
+          'vpn.connections.entriesCount',
+          { count: entryData.items.length },
+          entryData.items.length + ' entries',
+        );
+      }
+      if (adminEntryBox) renderEntryLoadsByZoneInto(adminEntryBox, entryData);
+    }
+
     const exitSel = $('vpn-transit-exit');
     const userSel = $('vpn-transit-user');
     const modeSel = $('vpn-transit-mode');
@@ -2894,6 +5896,7 @@
           } else {
             tf.pinned_entry_node_ids = tf.pinned_entry_node_ids.filter((id) => id !== n.node_id);
           }
+          tf.editRev = (tf.editRev || 0) + 1;
           syncVpnDraftLease();
         });
         const sp = document.createElement('span');
@@ -2918,6 +5921,7 @@
           } else {
             tf.protocol_order = tf.protocol_order.filter((id) => id !== p.id);
           }
+          tf.editRev = (tf.editRev || 0) + 1;
           syncVpnDraftLease();
         });
         const sp = document.createElement('span');
@@ -3064,13 +6068,12 @@
           cb.type = 'checkbox';
           cb.checked = gd.allowed_exit_node_ids.includes(n.node_id);
           cb.addEventListener('change', () => {
-            gd.dirty = true;
             if (cb.checked) {
               if (!gd.allowed_exit_node_ids.includes(n.node_id)) gd.allowed_exit_node_ids.push(n.node_id);
             } else {
               gd.allowed_exit_node_ids = gd.allowed_exit_node_ids.filter((x) => x !== n.node_id);
             }
-            syncVpnDraftLease();
+            markAdminDraftDirty(gd);
           });
           const sp = document.createElement('span');
           sp.textContent = n.name;
@@ -3093,13 +6096,12 @@
           cb.type = 'checkbox';
           cb.checked = gd.allowed_entry_node_ids.includes(n.node_id);
           cb.addEventListener('change', () => {
-            gd.dirty = true;
             if (cb.checked) {
               if (!gd.allowed_entry_node_ids.includes(n.node_id)) gd.allowed_entry_node_ids.push(n.node_id);
             } else {
               gd.allowed_entry_node_ids = gd.allowed_entry_node_ids.filter((x) => x !== n.node_id);
             }
-            syncVpnDraftLease();
+            markAdminDraftDirty(gd);
           });
           const sp = document.createElement('span');
           sp.textContent = n.name;
@@ -3113,7 +6115,7 @@
         const dirCb = document.createElement('input');
         dirCb.type = 'checkbox';
         dirCb.checked = Boolean(gd.allow_direct_exit);
-        dirCb.addEventListener('change', () => { gd.allow_direct_exit = dirCb.checked; gd.dirty = true; syncVpnDraftLease(); });
+        dirCb.addEventListener('change', () => { gd.allow_direct_exit = dirCb.checked; markAdminDraftDirty(gd); });
         const dirSp = document.createElement('span');
         dirSp.textContent = t('vpn.grants.allowDirect', null, 'Allow Direct Exit');
         dirWrap.append(dirCb, dirSp);
@@ -3127,20 +6129,26 @@
   }
 
   function renderActiveAdminSubTab() {
-    if (!isAdminTopology(st.topology) || st.tab !== 'settings') return;
+    if (!isAdminTopology(st.topology) || st.tab !== 'admin') return;
     if (st.adminSubTab === 'nodes') renderAdminNodes();
     else if (st.adminSubTab === 'transit') renderAdminTransit();
     else if (st.adminSubTab === 'grants') renderAdminGrants();
+    else if (st.adminSubTab === 'templates') renderTemplatesList();
   }
 
   // Render ONLY the currently active tab + always-visible header chrome.
-  // Never rebuild hidden tabs (Proxies / Rules / Connections / Settings) during 5 s polls.
+  // Never rebuild hidden tabs (Proxies / Rules / Connections / Settings / Admin) during 5 s polls.
   function renderActiveTab(includeAdmin) {
     renderHeaderChrome();
     if (st.tab === 'home') {
-      renderQuotaBar();
-      renderSummaryAndHomeTemplate();
       renderControls();
+      renderTrafficCard();
+      renderSmartRouteAndEntries();
+      renderNetworkInfoCard();
+      renderQuotaBar();
+      renderSiteTestCard();
+      renderIpInfoCard();
+      maybeLazyFetchIpInfo();
     } else if (st.tab === 'proxies') {
       renderProbeResults();
       renderGroupsGrid();
@@ -3150,8 +6158,10 @@
       renderRules();
     } else if (st.tab === 'settings') {
       renderControls();
-      renderTemplatesList();
-      if (includeAdmin) renderActiveAdminSubTab();
+    } else if (st.tab === 'admin') {
+      if (isAdminTopology(st.topology) && (includeAdmin || st.adminSubTab === 'templates')) {
+        renderActiveAdminSubTab();
+      }
     }
   }
 
@@ -3163,7 +6173,7 @@
       (st.tab !== 'home'
         ? '?tab=' +
           st.tab +
-          (st.tab === 'settings' && st.adminSubTab !== 'nodes' ? '&admin=' + st.adminSubTab : '')
+          (st.tab === 'admin' && st.adminSubTab !== 'nodes' ? '&admin=' + st.adminSubTab : '')
         : '');
     if (R && typeof R.reportRoute === 'function' && currentView && currentView() === 'vpn') {
       R.reportRoute(route);
@@ -3178,8 +6188,8 @@
   }
 
   function restoreVpnSubtabFromRouteOrStorage() {
-    const allowed = ['home', 'proxies', 'connections', 'rules', 'settings'];
-    const adminAllowed = ['nodes', 'transit', 'grants'];
+    const allowed = ['home', 'proxies', 'connections', 'rules', 'settings', 'admin'];
+    const adminAllowed = ['nodes', 'transit', 'grants', 'templates'];
     let tab = null;
     let adminSub = null;
     try {
@@ -3211,13 +6221,17 @@
       switchAdminSubTab(adminSub, { skipPersist: true });
     }
     if (tab && tab !== st.tab) {
-      switchTab(tab, { skipPersist: true });
+      switchTab(tab, { skipPersist: true, allowPendingAdmin: !st.initialLoadSettled });
     }
   }
 
   function switchTab(next, opts) {
-    const allowed = ['home', 'proxies', 'connections', 'rules', 'settings'];
-    const tab = allowed.includes(next) ? next : 'home';
+    const allowed = ['home', 'proxies', 'connections', 'rules', 'settings', 'admin'];
+    let tab = allowed.includes(next) ? next : 'home';
+    const isAdmin = isAdminTopology(st.topology);
+    if (tab === 'admin' && !isAdmin && !(opts && opts.allowPendingAdmin && !st.initialLoadSettled)) {
+      tab = 'home';
+    }
     st.tab = tab;
     document.querySelectorAll('#vpn-subtabs .vpn-subtab').forEach((btn) => {
       const active = btn.dataset.vpnTab === tab;
@@ -3226,22 +6240,24 @@
     });
     for (const id of allowed) {
       const panel = $('vpn-panel-' + id);
-      if (panel) panel.hidden = id !== tab;
+      if (panel) panel.hidden = id !== tab || (id === 'admin' && !isAdmin);
     }
     if (!(opts && opts.skipPersist)) {
       persistVpnSubtab();
     }
-    renderActiveTab(true);
-    if (tab === 'rules' && (st.ruleTestQuery || '').trim()) {
-      scheduleRuleTestEval(0);
-    }
-    if (tab === 'settings' && isPersonalReady() && isAdminTopology(st.topology)) {
-      void fetchAdminData();
+    if (!(opts && opts.skipRender)) {
+      renderActiveTab(true);
+      if (tab === 'rules' && (st.ruleTestQuery || '').trim()) {
+        scheduleRuleTestEval(0);
+      }
+      if (tab === 'admin' && isPersonalReady() && isAdmin) {
+        void fetchAdminData();
+      }
     }
   }
 
   function switchAdminSubTab(next, opts) {
-    const allowed = ['nodes', 'transit', 'grants'];
+    const allowed = ['nodes', 'transit', 'grants', 'templates'];
     const sub = allowed.includes(next) ? next : 'nodes';
     st.adminSubTab = sub;
     document.querySelectorAll('#vpn-admin-subtabs .vpn-seg-btn').forEach((btn) => {
@@ -3256,7 +6272,7 @@
     if (!(opts && opts.skipPersist)) {
       persistVpnSubtab();
     }
-    if (isPersonalReady() && isAdminTopology(st.topology)) {
+    if (!(opts && opts.skipRender) && isPersonalReady() && isAdminTopology(st.topology)) {
       renderActiveAdminSubTab();
     }
   }
@@ -3302,7 +6318,8 @@
     if (!isHydratedForSave() || isUnsupportedRuntime()) return;
     const norm = normalizeTemplatePreset(nextId);
     const epoch = currentAuthEpoch();
-    const switchSeq = ++st.templateSwitchSeq;
+    // P1-7: Single monotonic templateOpSeq shared with syncServerTemplates().
+    const opSeq = ++st.templateOpSeq;
     st.pollSeq += 1;
     clearPollTimer();
 
@@ -3312,10 +6329,12 @@
     let tpl = null;
     if (norm !== NONE_TEMPLATE_PRESET) {
       tpl = await ensureTemplateLoaded(norm, false);
-      if (switchSeq !== st.templateSwitchSeq || !isSessionStillValid(epoch)) return;
+      if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
     }
 
     if (st.hasStatus && !isUnsupportedRuntime()) {
+      const currentPreset = normalizeTemplatePreset(drafts.get('local').template_preset);
+      if (opSeq !== st.templateOpSeq || currentPreset !== norm || !isSessionStillValid(epoch)) return;
       const pushReq = {
         template_preset: norm,
         force_template_sync: true,
@@ -3325,17 +6344,19 @@
       }
       try {
         const nextStatus = await invoke('cmd_vpn_apply', { req: pushReq });
-        if (switchSeq !== st.templateSwitchSeq || !isSessionStillValid(epoch)) return;
+        if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
         st.localStatus = nextStatus;
         st.statusUpdatedAt = Date.now();
+        recordTrafficSample(nextStatus, st.statusUpdatedAt);
         updateRuntimeErrorFromStatus();
         setActionError(null);
       } catch (err) {
-        if (switchSeq !== st.templateSwitchSeq || !isSessionStillValid(epoch)) return;
+        if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
         setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
       }
     }
 
+    if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
     if (currentView() === 'vpn' && !document.hidden) {
       renderActiveTab(false);
       if (st.tab === 'rules' && (st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);
@@ -3346,7 +6367,8 @@
   async function syncServerTemplates() {
     if (!isPersonalReady()) return;
     const epoch = currentAuthEpoch();
-    const syncSeq = ++st.templateSyncSeq;
+    // P1-7: Single monotonic templateOpSeq prevents stale sync from overwriting a newer preset switch.
+    const opSeq = ++st.templateOpSeq;
     st.pollSeq += 1;
     clearPollTimer();
     setActionError(null);
@@ -3355,22 +6377,24 @@
     const norm = normalizeTemplatePreset(draft.template_preset);
     try {
       const res = await invoke('cmd_vpn_templates');
-      if (syncSeq !== st.templateSyncSeq || !isSessionStillValid(epoch)) return;
+      if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
       if (res && Array.isArray(res.templates)) {
         st.templates = res.templates;
       }
     } catch (err) {
-      if (syncSeq !== st.templateSyncSeq || !isSessionStillValid(epoch)) return;
+      if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.load', { err: parseErr(err) }, 'VPN load error: ' + parseErr(err)));
     }
 
     let tpl = null;
     if (norm !== NONE_TEMPLATE_PRESET) {
       tpl = await ensureTemplateLoaded(norm, true);
-      if (syncSeq !== st.templateSyncSeq || !isSessionStillValid(epoch)) return;
+      if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
     }
 
     if (st.hasStatus && !isUnsupportedRuntime()) {
+      const currentPreset = normalizeTemplatePreset(drafts.get('local').template_preset);
+      if (opSeq !== st.templateOpSeq || currentPreset !== norm || !isSessionStillValid(epoch)) return;
       const pushReq = {
         template_preset: norm,
         force_template_sync: true,
@@ -3380,17 +6404,19 @@
       }
       try {
         const nextStatus = await invoke('cmd_vpn_apply', { req: pushReq });
-        if (syncSeq !== st.templateSyncSeq || !isSessionStillValid(epoch)) return;
+        if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
         st.localStatus = nextStatus;
         st.statusUpdatedAt = Date.now();
+        recordTrafficSample(nextStatus, st.statusUpdatedAt);
         updateRuntimeErrorFromStatus();
         setNotice(t('vpn.notice.templateSynced', null, 'Routing template synced and applied.'));
       } catch (err) {
-        if (syncSeq !== st.templateSyncSeq || !isSessionStillValid(epoch)) return;
+        if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
         setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
       }
     }
 
+    if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
     if (currentView() === 'vpn' && !document.hidden) {
       renderActiveTab(false);
       if (st.tab === 'rules' && (st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);
@@ -3436,7 +6462,7 @@
       st.adminGrantDrafts = nextGrantDrafts;
       syncVpnDraftLease();
 
-      if (st.tab === 'settings') renderActiveAdminSubTab();
+      if (st.tab === 'admin') renderActiveAdminSubTab();
     } catch (err) {
       if (fetchSeq !== st.adminFetchSeq || !isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.load', { err: parseErr(err) }, 'VPN load error: ' + parseErr(err)));
@@ -3480,7 +6506,10 @@
           st.adminGrants = [];
           st.adminTransit = [];
           st.adminNodeDrafts = Object.create(null);
+          st.adminNodeCalibrateGb = Object.create(null);
           st.adminGrantDrafts = Object.create(null);
+          // P2-1: Clear transitFormDraft on admin revoke so dirty lease cannot leak.
+          st.transitFormDraft = defaultTransitFormDraft();
           st.adminLoaded = false;
           syncVpnDraftLease();
         }
@@ -3493,6 +6522,7 @@
         st.hasStatus = true;
         st.statusUpdatedAt = now;
         st.statusLoadError = null;
+        recordTrafficSample(statusRes.value, now);
         updateRuntimeErrorFromStatus();
       } else if (statusRes.status === 'rejected') {
         st.statusLoadError = t('vpn.err.load', { err: parseErr(statusRes.reason) }, 'VPN load error: ' + parseErr(statusRes.reason));
@@ -3500,6 +6530,14 @@
 
       st.initialLoadSettled = true;
       st.hydrating = false;
+
+      // Auto-switch cleanly back to Home if non-admin or admin flipped false while on Admin tab.
+      if (st.tab === 'admin' && !isAdminTopology(st.topology)) {
+        switchTab('home');
+      } else if (st.tab === 'admin' && isAdminTopology(st.topology)) {
+        const adminPanel = $('vpn-panel-admin');
+        if (adminPanel) adminPanel.hidden = false;
+      }
 
       hydrateLocalDraft(Boolean(forceHydrate));
 
@@ -3521,7 +6559,7 @@
       renderActiveTab(false);
 
       if (
-        st.tab === 'settings' &&
+        st.tab === 'admin' &&
         isAdminTopology(st.topology) &&
         (adminTransitionedTrue || !st.adminLoaded)
       ) {
@@ -3545,6 +6583,12 @@
     const validPort = parseStrictPort(portSource);
     if (validPort === null) {
       setActionError(t('vpn.err.invalidPort', null, 'Proxy port must be an integer between 1 and 65535.'));
+      return;
+    }
+    const mtuSource = draft.tun_mtu_input != null ? draft.tun_mtu_input : draft.tun_mtu;
+    const validMtu = parseStrictMtu(mtuSource);
+    if (validMtu === null) {
+      setActionError(t('vpn.err.invalidMtu', null, 'TUN MTU must be an integer between 576 and 9000.'));
       return;
     }
 
@@ -3613,6 +6657,14 @@
         listen_port: validPort,
         allow_lan: Boolean(draft.allow_lan),
         system_proxy: effectiveSysProxy,
+        system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
+        tun_stack: normalizeTunStack(draft.tun_stack),
+        tun_strict_route: draft.tun_strict_route !== false,
+        tun_mtu: validMtu,
+        dns_enhanced_mode: normalizeDnsMode(draft.dns_enhanced_mode),
+        unified_delay: draft.unified_delay !== false,
+        tcp_concurrent: draft.tcp_concurrent !== false,
+        log_level: normalizeLogLevel(draft.log_level),
         template_preset: normPreset,
         group_selections: Object.assign({}, draft.group_selections || {}),
         custom_rules: (draft.custom_rules || []).slice(),
@@ -3620,6 +6672,7 @@
         adblock_enabled: Boolean(draft.adblock_enabled),
         ipv6_policy: effectiveIpv6,
       };
+      saveStoredClientPrefs(Object.assign({}, draft, { tun_mtu: validMtu }));
       if (needTplSync) applyReq.force_template_sync = true;
       if (normPreset !== NONE_TEMPLATE_PRESET && isValidTemplatePayload(tplPayload)) {
         applyReq.template_payload_json = tplPayload;
@@ -3668,45 +6721,90 @@
     }
   }
 
-  async function runProbe() {
+  function mergeProbeSamples(existing, incoming) {
+    const byTarget = new Map();
+    for (const item of Array.isArray(existing) ? existing : []) {
+      const k = item && (item.target || item.target_id);
+      if (k) byTarget.set(String(k), item);
+    }
+    for (const item of Array.isArray(incoming) ? incoming : []) {
+      const k = item && (item.target || item.target_id);
+      if (k) byTarget.set(String(k), item);
+    }
+    return [...byTarget.values()];
+  }
+
+  async function runProbe(targetGroup, singleMember) {
     if (!isPersonalReady() || st.probing || !isHydratedForSave() || isUnsupportedRuntime()) return;
+    const groupName = typeof targetGroup === 'string' && targetGroup.trim() ? targetGroup.trim() : GROUP_NODE_SELECT;
     st.probing = true;
+    st.probingGroup = groupName;
+    st.probingNodeKey = singleMember ? (groupName + '::' + singleMember) : null;
     st.pollSeq += 1;
     clearPollTimer();
     const epoch = currentAuthEpoch();
     setActionError(null);
-    const btn = $('vpn-btn-probe');
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = t('vpn.btn.probing', null, 'Probing…');
+    const probeBtns = [$('vpn-btn-probe'), $('vpn-btn-probe-home')].filter(Boolean);
+    for (const b of probeBtns) {
+      b.disabled = true;
+      b.textContent = t('vpn.btn.probing', null, 'Probing…');
     }
+    if (st.tab === 'proxies') renderGroupsGrid();
     try {
-      const items = await invoke('cmd_vpn_probe', { group: GROUP_NODE_SELECT });
+      const items = await invoke('cmd_vpn_probe', { group: groupName });
       if (!isSessionStillValid(epoch)) return;
-      st.probes = Array.isArray(items) ? items : [];
+      const incoming = Array.isArray(items) ? items : [];
+      st.probes = groupName === GROUP_NODE_SELECT && !singleMember
+        ? incoming
+        : mergeProbeSamples(st.probes, incoming);
       st.probeUpdatedAt = Date.now();
       if (st.tab === 'proxies') {
         renderProbeResults();
         renderGroupsGrid();
+      } else if (st.tab === 'home') {
+        renderSmartRouteAndEntries();
       }
     } catch (err) {
       if (!isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.probe', { err: parseErr(err) }, 'VPN probe error: ' + parseErr(err)));
     } finally {
       st.probing = false;
-      if (btn) {
-        btn.disabled = !isHydratedForSave() || isUnsupportedRuntime();
-        btn.textContent = t('vpn.btn.probeAll', null, '⚡ Test All');
+      st.probingGroup = null;
+      st.probingNodeKey = null;
+      const locked = !isHydratedForSave() || isUnsupportedRuntime();
+      const mainProbeBtn = $('vpn-btn-probe');
+      if (mainProbeBtn) {
+        mainProbeBtn.disabled = locked;
+        mainProbeBtn.textContent = t('vpn.btn.probeAll', null, '⚡ Test All');
       }
-      if (isSessionStillValid(epoch)) scheduleNextPoll();
+      const homeProbeBtn = $('vpn-btn-probe-home');
+      if (homeProbeBtn) {
+        homeProbeBtn.disabled = locked;
+        homeProbeBtn.textContent = t('vpn.home.quickProbeShort', null, '⚡ Test');
+      }
+      if (isSessionStillValid(epoch)) {
+        if (st.tab === 'proxies') renderGroupsGrid();
+        scheduleNextPoll();
+      }
     }
+  }
+
+  async function runSingleNodeProbe(groupName, memberName) {
+    return runProbe(groupName, memberName);
   }
 
   async function saveAdminNode(nodeId) {
     const nd = st.adminNodeDrafts[nodeId];
     if (!nd) return;
+    const capRes = validateAndBuildCarrierConfig(nd.carrier_config);
+    if (!capRes.ok) {
+      setActionError(capRes.error);
+      return;
+    }
     const epoch = currentAuthEpoch();
+    const savedRev = nd.editRev || 0;
     st.pollSeq += 1;
+    clearPollTimer();
     setActionError(null);
     setNotice(null);
     try {
@@ -3725,10 +6823,14 @@
           protocol: ep.protocol,
           port: parseStrictPort(ep.port) || 443,
         })),
+        carrier_config: capRes.value,
       };
       await invoke('cmd_vpn_admin_node_update', { nodeId, update });
       if (!isSessionStillValid(epoch)) return;
-      nd.dirty = false;
+      // P2-3: Only clear dirty if no concurrent edit advanced editRev during save.
+      if (st.adminNodeDrafts[nodeId] === nd && (nd.editRev || 0) === savedRev) {
+        nd.dirty = false;
+      }
       syncVpnDraftLease();
       setNotice(t('vpn.notice.nodeSaved', null, 'Node VPN configuration saved.'));
       await fetchAdminData();
@@ -3737,16 +6839,84 @@
     } catch (err) {
       if (!isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+    } finally {
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
+    }
+  }
+
+  async function calibrateAdminNodeQuota(nodeId, opts) {
+    if (!nodeId) return;
+    const isReset = Boolean(opts && opts.reset === true);
+    let usedBytesBilled = null;
+    if (!isReset) {
+      if (opts && typeof opts.usedBytesBilled === 'number') {
+        if (!Number.isSafeInteger(opts.usedBytesBilled) || opts.usedBytesBilled < 0) {
+          setActionError(t('vpn.admin.cap.errCalibrate', null, 'Enter a valid non-negative GB value to calibrate.'));
+          return;
+        }
+        usedBytesBilled = opts.usedBytesBilled;
+      } else {
+        const raw = String(
+          opts && opts.usedGb !== undefined && opts.usedGb !== null
+            ? opts.usedGb
+            : (st.adminNodeCalibrateGb[nodeId] || ''),
+        ).trim();
+        const gb = Number(raw);
+        if (!raw || !Number.isFinite(gb) || gb < 0) {
+          setActionError(t('vpn.admin.cap.errCalibrate', null, 'Enter a valid non-negative GB value to calibrate.'));
+          return;
+        }
+        const bytes = Math.round(gb * BYTES_PER_GB);
+        if (!Number.isSafeInteger(bytes) || bytes < 0) {
+          setActionError(t('vpn.admin.cap.errCalibrate', null, 'Enter a valid non-negative GB value to calibrate.'));
+          return;
+        }
+        usedBytesBilled = bytes;
+      }
+    }
+
+    const epoch = currentAuthEpoch();
+    st.pollSeq += 1;
+    clearPollTimer();
+    setActionError(null);
+    setNotice(null);
+    try {
+      const updated = await invoke('cmd_vpn_admin_node_calibrate_quota', {
+        nodeId,
+        usedBytesBilled: isReset ? null : usedBytesBilled,
+        reset: isReset ? true : null,
+      });
+      if (!isSessionStillValid(epoch)) return;
+      st.adminNodeCalibrateGb[nodeId] = '';
+      if (updated && typeof updated === 'object' && updated.node_id) {
+        const idx = st.adminNodes.findIndex((n) => n.node_id === updated.node_id);
+        if (idx >= 0) st.adminNodes.splice(idx, 1, updated);
+      }
+      setNotice(
+        isReset
+          ? t('vpn.notice.nodeQuotaReset', null, 'Node carrier usage reset to 0.')
+          : t('vpn.notice.nodeQuotaCalibrated', null, 'Node carrier usage calibrated.'),
+      );
+      await fetchAdminData();
+      if (!isSessionStillValid(epoch)) return;
+      await refreshLive(false);
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return;
+      setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+    } finally {
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
   }
 
   async function saveTransitPolicy() {
     const epoch = currentAuthEpoch();
+    const tf = st.transitFormDraft;
+    const savedRev = (tf && tf.editRev) || 0;
     st.pollSeq += 1;
+    clearPollTimer();
     setActionError(null);
     setNotice(null);
     try {
-      const tf = st.transitFormDraft;
       const mode = tf.mode || 'auto';
       const policy = {
         target_exit_node_id: tf.target_exit_node_id ? tf.target_exit_node_id : null,
@@ -3760,19 +6930,26 @@
       const res = await invoke('cmd_vpn_admin_transit_upsert', { policy });
       if (!isSessionStillValid(epoch)) return;
       st.adminTransit = (res && res.policies) || [];
-      st.transitFormDraft = defaultTransitFormDraft();
+      // P2-3: Only reset transitFormDraft if no concurrent edit advanced editRev during save.
+      if (st.transitFormDraft === tf && (tf.editRev || 0) === savedRev) {
+        st.transitFormDraft = defaultTransitFormDraft();
+      }
       syncVpnDraftLease();
       setNotice(t('vpn.notice.transitSaved', null, 'Transit policy updated.'));
       renderAdminTransit();
     } catch (err) {
       if (!isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+    } finally {
+      // P2-2: Always resume live polling after mutating admin transit policies.
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
   }
 
   async function deleteTransitPolicy(pol) {
     const epoch = currentAuthEpoch();
     st.pollSeq += 1;
+    clearPollTimer();
     setActionError(null);
     setNotice(null);
     try {
@@ -3795,6 +6972,9 @@
     } catch (err) {
       if (!isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+    } finally {
+      // P2-2: Always resume live polling after deleting a transit policy.
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
   }
 
@@ -3802,7 +6982,9 @@
     const gd = st.adminGrantDrafts[userId];
     if (!gd) return;
     const epoch = currentAuthEpoch();
+    const savedRev = gd.editRev || 0;
     st.pollSeq += 1;
+    clearPollTimer();
     setActionError(null);
     setNotice(null);
     try {
@@ -3849,19 +7031,26 @@
         },
       });
       if (!isSessionStillValid(epoch)) return;
-      gd.dirty = false;
+      // P2-3: Only clear dirty if no concurrent edit advanced editRev during save.
+      if (st.adminGrantDrafts[userId] === gd && (gd.editRev || 0) === savedRev) {
+        gd.dirty = false;
+      }
       syncVpnDraftLease();
       setNotice(t('vpn.notice.grantSaved', { rev: updated.credential_rev || 0 }, 'Account grant saved (rev ' + (updated.credential_rev || 0) + ').'));
       await fetchAdminData();
     } catch (err) {
       if (!isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+    } finally {
+      // P2-2: Always resume live polling after saving an admin grant.
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
   }
 
   async function resetAdminGrantTraffic(userId) {
     const epoch = currentAuthEpoch();
     st.pollSeq += 1;
+    clearPollTimer();
     setActionError(null);
     setNotice(null);
     try {
@@ -3874,6 +7063,8 @@
     } catch (err) {
       if (!isSessionStillValid(epoch)) return;
       setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+    } finally {
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
   }
 
@@ -3881,10 +7072,13 @@
     st.pollSeq += 1;
     st.adminFetchSeq += 1;
     st.ruleEvalSeq += 1;
-    st.templateSyncSeq += 1;
-    st.templateSwitchSeq += 1;
+    st.templateOpSeq += 1;
+    st.siteTestSeq += 1;
+    st.ipInfoSeq += 1;
     clearPollTimer();
     clearRuleEvalTimer();
+    clearCopyFeedbackTimer();
+    clearLocateHighlightTimer();
 
     st.topology = null;
     st.localStatus = null;
@@ -3895,6 +7089,27 @@
     st.statusUpdatedAt = 0;
     st.topologyUpdatedAt = 0;
     st.lastNonOffGatewayMode = 'proxy';
+    st.homeQuickGroup = GROUP_NODE_SELECT;
+    st.speedHistory = [];
+    // P2-11: Defer SVG path clearing until the next visible Home render (avoid hidden DOM writes on teardown).
+    st.sparklineNeedsClear = true;
+    st.lastTrafficSample = null;
+    st.currentSpeedTx = 0;
+    st.currentSpeedRx = 0;
+    st.syncingCore = false;
+    st.updatingGeo = false;
+    st.closingConns = false;
+    st.probingGroup = null;
+    st.probingNodeKey = null;
+    st.siteTestResults = Object.create(null);
+    st.siteTestAllRunning = false;
+    st.siteAddOpen = false;
+    st.ipInfo = null;
+    st.ipInfoLoading = false;
+    st.ipInfoError = null;
+    st.ipInfoFetchedOnce = false;
+    st.ipInfoExitKey = null;
+    st.ipMasked = true;
     st.templates = [];
     st.templatesById = Object.assign(Object.create(null), { [NONE_TEMPLATE_PRESET]: BUILTIN_NONE_TEMPLATE });
     st.templateInFlight = Object.create(null);
@@ -3904,6 +7119,7 @@
     st.adminGrants = [];
     st.adminTransit = [];
     st.adminNodeDrafts = Object.create(null);
+    st.adminNodeCalibrateGb = Object.create(null);
     st.adminGrantDrafts = Object.create(null);
     st.transitFormDraft = defaultTransitFormDraft();
     st.adminLoaded = false;
@@ -3914,6 +7130,7 @@
     st.groupSelectRollback = Object.create(null);
     st.expandedGroups = { [GROUP_NODE_SELECT]: true };
     st.groupSearch = '';
+    st.connSearch = '';
     st.ruleSearch = '';
     st.ruleTestQuery = '';
     st.ruleTestResult = null;
@@ -3931,7 +7148,15 @@
     for (const id of [
       'vpn-groups-grid',
       'vpn-probe-results',
+      'vpn-live-conns-list',
       'vpn-connections-list',
+      'vpn-conn-entry-loads',
+      'vpn-admin-entry-loads',
+      'vpn-home-entry-loads',
+      'vpn-home-quick-group',
+      'vpn-home-quick-node',
+      'vpn-site-test-grid',
+      'vpn-info-policy-pills',
       'vpn-rules-list',
       'vpn-rule-test-result',
       'vpn-templates-list',
@@ -3944,19 +7169,69 @@
       const el = $(id);
       if (el) el.replaceChildren();
     }
-    for (const id of ['vpn-probe-results', 'vpn-rule-test-result', 'vpn-quota-bar', 'vpn-convergence-chip']) {
+    for (const id of [
+      'vpn-probe-results',
+      'vpn-rule-test-result',
+      'vpn-quota-bar',
+      'vpn-convergence-chip',
+      'vpn-client-zone-chip',
+      'vpn-proxies-tpl-sha',
+      'vpn-info-tls-fallback',
+      'vpn-site-add-bar',
+      'vpn-ip-asn',
+      'vpn-conn-entries-card',
+      'vpn-home-entry-loads',
+    ]) {
       const el = $(id);
       if (el) el.hidden = true;
     }
-    for (const id of ['vpn-stat-exit', 'vpn-stat-path', 'vpn-stat-traffic', 'vpn-stat-flows', 'vpn-conn-summary']) {
+    for (const id of [
+      'vpn-stat-exit',
+      'vpn-stat-path',
+      'vpn-stat-traffic',
+      'vpn-stat-total-up',
+      'vpn-stat-total-down',
+      'vpn-stat-quota-kpi',
+      'vpn-stat-flows',
+      'vpn-spark-peak',
+      'vpn-info-core',
+      'vpn-settings-core-val',
+      'vpn-info-listen',
+      'vpn-info-tpl-link',
+      'vpn-conn-summary',
+      'vpn-ip-isp',
+      'vpn-ip-org',
+      'vpn-ip-loc',
+      'vpn-ip-tz',
+    ]) {
       const el = $(id);
       if (el) el.textContent = '—';
     }
+    const ipFlag = $('vpn-ip-flag');
+    if (ipFlag) ipFlag.textContent = '🌐';
+    const ipCountry = $('vpn-ip-country');
+    if (ipCountry) ipCountry.textContent = t('vpn.home.ipUnknown', null, 'Not detected');
+    const ipAddr = $('vpn-ip-addr');
+    if (ipAddr) ipAddr.textContent = '•••.•••.•••.•••';
+    for (const id of ['vpn-stat-up-speed', 'vpn-stat-down-speed']) {
+      const el = $(id);
+      if (el) el.textContent = '0 B/s';
+    }
+    const connEntriesCount = $('vpn-conn-entries-count');
+    if (connEntriesCount) connEntriesCount.textContent = '0';
+    const adminEntriesCount = $('vpn-admin-entries-count');
+    if (adminEntriesCount) adminEntriesCount.textContent = '0';
+    const liveConnsCount = $('vpn-live-conns-count');
+    if (liveConnsCount) liveConnsCount.textContent = '0';
+    const closeAllConnsBtn = $('vpn-btn-close-all-conns');
+    if (closeAllConnsBtn) closeAllConnsBtn.disabled = true;
+    const liveConnsEmpty = $('vpn-live-conns-empty');
+    if (liveConnsEmpty) liveConnsEmpty.hidden = false;
     const quotaTxt = $('vpn-quota-text');
     if (quotaTxt) quotaTxt.textContent = '';
     const rulesCount = $('vpn-rules-count');
     if (rulesCount) rulesCount.textContent = '0';
-    for (const id of ['vpn-group-search', 'vpn-rule-search', 'vpn-rule-test-input', 'vpn-rule-input']) {
+    for (const id of ['vpn-group-search', 'vpn-conn-search', 'vpn-rule-search', 'vpn-rule-test-input', 'vpn-rule-input', 'vpn-site-add-name', 'vpn-site-add-url']) {
       const el = $(id);
       if (el) el.value = '';
     }
@@ -3969,8 +7244,8 @@
     } catch (_) {
       /* ignore */
     }
-    switchTab('home', { skipPersist: true });
-    switchAdminSubTab('nodes', { skipPersist: true });
+    switchTab('home', { skipPersist: true, skipRender: true });
+    switchAdminSubTab('nodes', { skipPersist: true, skipRender: true });
     renderHeaderChrome();
   }
 
@@ -4007,12 +7282,73 @@
     return true;
   }
 
+  // P2-4: Prefer the LIVE active listen_addr port when VPN is running, falling back
+  // to saved/draft port only when stopped or unbound (e.g. TUN mode).
+  function resolveActiveProxyPort() {
+    const ls = st.localStatus;
+    if (ls && ls.running && typeof ls.listen_addr === 'string' && ls.listen_addr.trim()) {
+      const m = /:(\d+)$/.exec(ls.listen_addr.trim());
+      const livePort = m ? parseStrictPort(m[1]) : null;
+      if (livePort !== null) return livePort;
+    }
+    const draft = drafts.get('local');
+    const draftPort = parseStrictPort(draft && draft.listen_port);
+    if (draftPort !== null) return draftPort;
+    if (ls && ls.listen_addr) return parseListenPort(ls.listen_addr);
+    return 7890;
+  }
+
+  async function copyProxyEnv() {
+    const port = resolveActiveProxyPort();
+    const cmd = buildProxyEnvCommand(port);
+    let ok = false;
+    try {
+      if (R && typeof R.copyText === 'function') {
+        ok = Boolean(await R.copyText(cmd));
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(cmd);
+        ok = true;
+      }
+    } catch (_) {
+      ok = false;
+    }
+    const btn = $('vpn-btn-copy-env');
+    if (btn) {
+      clearCopyFeedbackTimer();
+      btn.classList.toggle('is-copied', ok);
+      btn.textContent = ok
+        ? t('vpn.home.copiedEnv', null, 'Copied!')
+        : t('vpn.home.copyFailed', null, 'Copy failed');
+      st.copyFeedbackTimer = setTimeout(() => {
+        st.copyFeedbackTimer = null;
+        btn.classList.remove('is-copied');
+        btn.textContent = t('vpn.home.copyEnv', null, 'Copy Proxy Env');
+      }, COPY_FEEDBACK_MS);
+    }
+    return ok;
+  }
+
   function wire() {
+    // P2-10: Header Refresh must preserve unsaved local form drafts (`refreshLive(false)`).
     const refreshBtn = $('vpn-btn-refresh');
-    if (refreshBtn) refreshBtn.addEventListener('click', () => void refreshLive(true));
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', () => {
+        st.actionError = null;
+        void refreshLive(false);
+      });
+    }
 
     const connRefreshBtn = $('vpn-conn-refresh');
     if (connRefreshBtn) connRefreshBtn.addEventListener('click', () => void refreshLive(false));
+
+    const closeAllConnsBtn = $('vpn-btn-close-all-conns');
+    if (closeAllConnsBtn) closeAllConnsBtn.addEventListener('click', () => void closeVpnConnections(null));
+
+    const syncCoreBtn = $('vpn-btn-sync-core');
+    if (syncCoreBtn) syncCoreBtn.addEventListener('click', () => void syncVpnCore());
+
+    const updateGeoBtn = $('vpn-btn-update-geo');
+    if (updateGeoBtn) updateGeoBtn.addEventListener('click', () => void updateVpnGeoData());
 
     const saveBtn = $('vpn-btn-save');
     if (saveBtn) saveBtn.addEventListener('click', () => void saveLocalSettings());
@@ -4020,11 +7356,86 @@
     const probeBtn = $('vpn-btn-probe');
     if (probeBtn) probeBtn.addEventListener('click', () => void runProbe());
 
+    const probeHomeBtn = $('vpn-btn-probe-home');
+    if (probeHomeBtn) probeHomeBtn.addEventListener('click', () => void runProbe());
+
+    const quickGroupSel = $('vpn-home-quick-group');
+    if (quickGroupSel) {
+      quickGroupSel.addEventListener('change', () => {
+        st.homeQuickGroup = quickGroupSel.value || GROUP_NODE_SELECT;
+        renderHomeQuickSelectors();
+      });
+    }
+
+    const quickNodeSel = $('vpn-home-quick-node');
+    if (quickNodeSel) {
+      quickNodeSel.addEventListener('change', () => {
+        const nextMember = quickNodeSel.value || '';
+        const groupName = st.homeQuickGroup || GROUP_NODE_SELECT;
+        if (!nextMember) return;
+        const draft = drafts.get('local');
+        const prevSelected = (draft.group_selections && draft.group_selections[groupName]) || '';
+        handleGroupMemberClick(groupName, nextMember, prevSelected);
+      });
+    }
+
+    const siteTestAllBtn = $('vpn-btn-site-test-all');
+    if (siteTestAllBtn) siteTestAllBtn.addEventListener('click', () => void runAllSiteTests());
+
+    const siteAddBtn = $('vpn-btn-site-add');
+    if (siteAddBtn) {
+      siteAddBtn.addEventListener('click', () => {
+        st.siteAddOpen = !st.siteAddOpen;
+        renderSiteTestCard();
+      });
+    }
+
+    const siteAddConfirmBtn = $('vpn-site-add-confirm');
+    if (siteAddConfirmBtn) siteAddConfirmBtn.addEventListener('click', () => addCustomSiteTest());
+
+    const siteAddCancelBtn = $('vpn-site-add-cancel');
+    if (siteAddCancelBtn) {
+      siteAddCancelBtn.addEventListener('click', () => {
+        st.siteAddOpen = false;
+        renderSiteTestCard();
+      });
+    }
+
+    const siteAddUrlEl = $('vpn-site-add-url');
+    if (siteAddUrlEl) {
+      siteAddUrlEl.addEventListener('keydown', (e) => {
+        if (e && e.key === 'Enter') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          addCustomSiteTest();
+        }
+      });
+    }
+
+    const ipRefreshBtn = $('vpn-btn-ip-refresh');
+    if (ipRefreshBtn) ipRefreshBtn.addEventListener('click', () => void fetchIpInfo(true));
+
+    const ipMaskBtn = $('vpn-btn-ip-mask');
+    if (ipMaskBtn) {
+      ipMaskBtn.addEventListener('click', () => {
+        st.ipMasked = !st.ipMasked;
+        renderIpInfoCard();
+      });
+    }
+
+    const goProxiesBtn = $('vpn-btn-go-proxies');
+    if (goProxiesBtn) goProxiesBtn.addEventListener('click', () => switchTab('proxies'));
+
+    const infoTplLink = $('vpn-info-tpl-link');
+    if (infoTplLink) infoTplLink.addEventListener('click', () => switchTab('proxies'));
+
+    const copyEnvBtn = $('vpn-btn-copy-env');
+    if (copyEnvBtn) copyEnvBtn.addEventListener('click', () => void copyProxyEnv());
+
     const syncTplBtn = $('vpn-btn-sync-tpl');
     if (syncTplBtn) syncTplBtn.addEventListener('click', () => void syncServerTemplates());
 
-    const syncTplSetBtn = $('vpn-btn-sync-tpl-settings');
-    if (syncTplSetBtn) syncTplSetBtn.addEventListener('click', () => void syncServerTemplates());
+    const syncTplAdminBtn = $('vpn-btn-sync-tpl-admin');
+    if (syncTplAdminBtn) syncTplAdminBtn.addEventListener('click', () => void syncServerTemplates());
 
     const signInBtn = $('vpn-btn-signin-own');
     if (signInBtn) signInBtn.addEventListener('click', () => navigate('onboarding'));
@@ -4058,6 +7469,7 @@
           drafts.edit('local', { enabled: false, gateway_mode: 'off' });
         }
         renderControls();
+        if (st.tab === 'home') renderNetworkInfoCard();
         renderHeaderChrome();
       });
     }
@@ -4085,6 +7497,7 @@
           drafts.edit('local', patch);
         }
         renderControls();
+        if (st.tab === 'home') renderNetworkInfoCard();
         renderHeaderChrome();
       });
     });
@@ -4124,13 +7537,51 @@
     bindInput('vpn-ipv6-policy', 'ipv6_policy', normalizeIpv6Policy);
     bindInput('vpn-system-proxy', 'system_proxy', null);
     bindInput('vpn-system-proxy-quick', 'system_proxy', null);
-    bindInput('vpn-allow-lan', 'allow_lan', null);
+    bindInput('vpn-allow-lan', 'allow_lan', null, () => {
+      if (st.tab === 'home') renderNetworkInfoCard();
+    });
+    bindInput('vpn-allow-lan-quick', 'allow_lan', null, () => {
+      if (st.tab === 'home') renderNetworkInfoCard();
+    });
     bindInput('vpn-cn-bypass', 'cn_bypass', null);
     bindInput('vpn-adblock', 'adblock_enabled', null, () => {
       if ((st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);
     });
 
-    document.querySelectorAll('#vpn-preset .vpn-seg-btn, #vpn-home-preset .vpn-seg-btn').forEach((btn) => {
+    const bypassEl = $('vpn-system-bypass');
+    if (bypassEl) {
+      bypassEl.addEventListener('input', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const val = String(bypassEl.value || '');
+        const updated = drafts.edit('local', { system_proxy_bypass: val });
+        saveStoredClientPrefs(updated);
+        renderHeaderChrome();
+      });
+    }
+    const tunMtuEl = $('vpn-tun-mtu');
+    if (tunMtuEl) {
+      tunMtuEl.addEventListener('input', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const raw = tunMtuEl.value;
+        const parsed = parseStrictMtu(raw);
+        const patch = { tun_mtu_input: raw };
+        if (parsed !== null) {
+          patch.tun_mtu = parsed;
+          setActionError(null);
+        }
+        const updated = drafts.edit('local', patch);
+        if (parsed !== null) saveStoredClientPrefs(updated);
+        renderHeaderChrome();
+      });
+    }
+    bindInput('vpn-tun-stack', 'tun_stack', normalizeTunStack, () => saveStoredClientPrefs(drafts.get('local')));
+    bindInput('vpn-tun-strict-route', 'tun_strict_route', null, () => saveStoredClientPrefs(drafts.get('local')));
+    bindInput('vpn-dns-mode', 'dns_enhanced_mode', normalizeDnsMode, () => saveStoredClientPrefs(drafts.get('local')));
+    bindInput('vpn-unified-delay', 'unified_delay', null, () => saveStoredClientPrefs(drafts.get('local')));
+    bindInput('vpn-tcp-concurrent', 'tcp_concurrent', null, () => saveStoredClientPrefs(drafts.get('local')));
+    bindInput('vpn-log-level', 'log_level', normalizeLogLevel, () => saveStoredClientPrefs(drafts.get('local')));
+
+    document.querySelectorAll('#vpn-preset .vpn-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         void onTemplatePresetSelected(btn.dataset.vpnPreset || DEFAULT_TEMPLATE_PRESET);
       });
@@ -4138,7 +7589,34 @@
 
     document.querySelectorAll('#vpn-group-sort .vpn-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        st.groupSort = btn.dataset.vpnSort === 'latency' ? 'latency' : 'default';
+        const s = btn.dataset.vpnSort;
+        st.groupSort = (s === 'latency' || s === 'name') ? s : 'default';
+        renderGroupsGrid();
+      });
+    });
+
+    const hideUnavailBtn = $('vpn-btn-hide-unavail');
+    if (hideUnavailBtn) {
+      hideUnavailBtn.addEventListener('click', () => {
+        st.hideUnavailable = !st.hideUnavailable;
+        saveStoredProxyPrefs(st);
+        renderGroupsGrid();
+      });
+    }
+
+    const detailToggleBtn = $('vpn-btn-detail-toggle');
+    if (detailToggleBtn) {
+      detailToggleBtn.addEventListener('click', () => {
+        st.proxyShowDetail = !st.proxyShowDetail;
+        saveStoredProxyPrefs(st);
+        renderGroupsGrid();
+      });
+    }
+
+    document.querySelectorAll('#vpn-proxy-cols .vpn-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        st.proxyCols = normalizeProxyCols(btn.dataset.vpnCols);
+        saveStoredProxyPrefs(st);
         renderGroupsGrid();
       });
     });
@@ -4165,6 +7643,14 @@
       searchEl.addEventListener('input', () => {
         st.groupSearch = searchEl.value || '';
         renderGroupsGrid();
+      });
+    }
+
+    const connSearchEl = $('vpn-conn-search');
+    if (connSearchEl) {
+      connSearchEl.addEventListener('input', () => {
+        st.connSearch = connSearchEl.value || '';
+        renderLiveConnections();
       });
     }
 
@@ -4219,6 +7705,7 @@
     if (transitExitEl) {
       transitExitEl.addEventListener('change', () => {
         st.transitFormDraft.target_exit_node_id = transitExitEl.value || '';
+        st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
         syncVpnDraftLease();
       });
     }
@@ -4226,6 +7713,7 @@
     if (transitUserEl) {
       transitUserEl.addEventListener('change', () => {
         st.transitFormDraft.target_user_id = transitUserEl.value || '';
+        st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
         syncVpnDraftLease();
       });
     }
@@ -4233,6 +7721,7 @@
     if (transitModeEl) {
       transitModeEl.addEventListener('change', () => {
         st.transitFormDraft.mode = transitModeEl.value || 'auto';
+        st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
         syncVpnDraftLease();
       });
     }
@@ -4240,6 +7729,7 @@
     if (transitNoUdpEl) {
       transitNoUdpEl.addEventListener('change', () => {
         st.transitFormDraft.forbid_direct_udp = Boolean(transitNoUdpEl.checked);
+        st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
         syncVpnDraftLease();
       });
     }
@@ -4271,8 +7761,11 @@
       } else {
         st.pollSeq += 1;
         st.ruleEvalSeq += 1;
+        st.lastTrafficSample = null;
         clearPollTimer();
         clearRuleEvalTimer();
+        clearCopyFeedbackTimer();
+        clearLocateHighlightTimer();
       }
     });
 
@@ -4288,8 +7781,11 @@
       if (document.hidden) {
         st.pollSeq += 1;
         st.ruleEvalSeq += 1;
+        st.lastTrafficSample = null;
         clearPollTimer();
         clearRuleEvalTimer();
+        clearCopyFeedbackTimer();
+        clearLocateHighlightTimer();
       } else if (currentView() === 'vpn' && syncAccessGate(false)) {
         renderActiveTab(false);
         void refreshLive(false);
@@ -4297,6 +7793,7 @@
     });
 
     document.addEventListener('meshharbor:lang', () => {
+      clearCopyFeedbackTimer();
       if (currentView() === 'vpn') renderActiveTab(true);
     });
 
@@ -4308,11 +7805,27 @@
       refreshLive,
       saveLocalSettings,
       syncServerTemplates,
+      onTemplatePresetSelected,
+      copyProxyEnv,
       runRuleTestEval,
+      closeVpnConnections,
+      syncVpnCore,
+      updateVpnGeoData,
+      runProbe,
+      runSingleNodeProbe,
+      runSiteTest,
+      runAllSiteTests,
+      addCustomSiteTest,
+      removeCustomSiteTest,
+      fetchIpInfo,
+      saveAdminNode,
+      calibrateAdminNodeQuota,
+      saveTransitPolicy,
+      deleteTransitPolicy,
       saveAdminGrant,
       renderActiveTab,
       hasDirtyDrafts: hasDirtyVpnDrafts,
-      hasActiveTimer: () => st.timer !== null || st.ruleEvalTimer !== null,
+      hasActiveTimer: () => st.timer !== null || st.ruleEvalTimer !== null || st.copyFeedbackTimer !== null || st.locateHighlightTimer !== null,
     };
   }
 

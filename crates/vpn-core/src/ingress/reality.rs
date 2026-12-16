@@ -30,7 +30,7 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 use crate::flow_proto::NodeAuthTable;
 use crate::ingress::{
     INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, IngressRouter, IngressServerHandle,
-    relay_tcp_with_quota,
+    RELAY_TCP_BUF_SIZE, relay_tcp_with_quota_and_carrier,
 };
 use crate::outbounds::vless::{
     RealityTlsStream, TLS_CS_AES_128_GCM_SHA256, Tls13CipherSuite, TrafficCipher, VLESS_CMD_TCP,
@@ -237,7 +237,13 @@ async fn transparent_fallback(mut client: TcpStream, raw_initial: &[u8], fallbac
                 return;
             }
         }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        let _ = tokio::io::copy_bidirectional_with_sizes(
+            &mut client,
+            &mut upstream,
+            RELAY_TCP_BUF_SIZE,
+            RELAY_TCP_BUF_SIZE,
+        )
+        .await;
     }
 }
 
@@ -544,7 +550,14 @@ async fn handle_reality_conn(
             // Send VLESS v0 response header `[version=0, addons_len=0]`
             tls_stream.write_all(&[0x00, 0x00]).await?;
             tls_stream.flush().await?;
-            relay_tcp_with_quota(&mut tls_stream, &mut outbound, &mut revoke, &permit).await;
+            relay_tcp_with_quota_and_carrier(
+                &mut tls_stream,
+                &mut outbound,
+                &mut revoke,
+                &permit,
+                Some(auth_table.carrier_meter().as_ref()),
+            )
+            .await;
         }
         VLESS_CMD_UDP => {
             let udp = router
@@ -564,6 +577,9 @@ async fn handle_reality_conn(
 
             let upstream = async {
                 loop {
+                    if auth_table.is_carrier_hard_exhausted() {
+                        break;
+                    }
                     let mut lb = [0u8; 2];
                     if rd.read_exact(&mut lb).await.is_err() {
                         break;
@@ -581,11 +597,17 @@ async fn handle_reality_conn(
                     if udp.send_to(&data, &target).await.is_err() {
                         break;
                     }
+                    if !auth_table.record_carrier_bytes(data.len() as u64, 0) {
+                        break;
+                    }
                 }
             };
             let downstream = async {
                 let mut rbuf = vec![0u8; 4096];
                 loop {
+                    if auth_table.is_carrier_hard_exhausted() {
+                        break;
+                    }
                     match udp.recv_from(&mut rbuf).await {
                         Ok((n, _src)) => {
                             last_activity_ms
@@ -601,6 +623,9 @@ async fn handle_reality_conn(
                                     break;
                                 }
                                 let _ = wr.flush().await;
+                                if !auth_table.record_carrier_bytes(0, n as u64) {
+                                    break;
+                                }
                             }
                         }
                         Err(_) => break,

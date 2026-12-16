@@ -74,6 +74,7 @@ pub mod ssh_grant_acks;
 pub mod tunnel;
 pub mod turn_usage;
 pub mod vpn;
+pub mod vpn_cores;
 pub mod vpn_templates;
 pub mod routes {
     pub mod agent_ssh;
@@ -765,6 +766,10 @@ impl Module for NetworkState {
                 "/admin/nodes/{node_id}",
                 put(routes::vpn::update_admin_node),
             )
+            .route(
+                "/admin/nodes/{node_id}/calibrate-quota",
+                post(routes::vpn::calibrate_admin_node_quota),
+            )
             .route("/admin/grants", get(routes::vpn::list_admin_grants))
             .route(
                 "/admin/grants/{user_id}",
@@ -853,6 +858,17 @@ impl Module for NetworkState {
             .route(
                 "/agent/self/vpn/templates/{template_id}",
                 get(routes::vpn::get_agent_self_template),
+            )
+            // Public read-only distribution for GPG-signed custom Mihomo VPN
+            // cores (`manifest.json` + `.gz` + `.asc`). Matches fleet's
+            // `/api/agent/latest-release` & `/api/agent/artifacts/{tag}/{name}`:
+            // no user JWT required because `meshharbord` cryptographically
+            // verifies the detached GPG signature against its pinned release
+            // subkey before extraction.
+            .route("/vpn/core/manifest", get(vpn_cores::get_manifest))
+            .route(
+                "/vpn/core/artifacts/{filename}",
+                get(vpn_cores::get_artifact),
             )
             .route(
                 "/agent/self/services",
@@ -1382,6 +1398,7 @@ impl Module for NetworkState {
             overlay::flush_pending_watermarks(&state).await;
             let _ = org_relay::flush_pending_denial_audits(&state).await;
             derp::flush_derp_usage_once(&state).await;
+            vpn::flush_pending_carrier_usage(&state).await;
         }
     }
 }

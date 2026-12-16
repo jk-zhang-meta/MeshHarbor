@@ -19,13 +19,14 @@ use tokio::sync::{Notify, Semaphore};
 use crate::flow_proto::{
     MHVF_MAX_UDP_PAYLOAD, MHVF_UDP_IDLE_TIMEOUT, MhvfChainHeader, MhvfCmd, MhvfRejectionError,
     MhvfRequest, MhvfResponse, MhvfStatus, MhvfUdpFrameReader, NodeAuthTable,
-    encode_mhvf_udp_frame, mhvf_client_handshake_tcp, mhvf_client_handshake_udp,
+    encode_mhvf_udp_frame, mhvf_client_handshake_udp,
 };
 use crate::ingress::{
-    INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, IngressRouter, IngressServerHandle,
-    relay_tcp_with_quota, relay_tcp_with_revocation,
+    DispatchedTcpStream, INGRESS_HANDSHAKE_TIMEOUT, INGRESS_MAX_CONCURRENT_CONNS, IngressRouter,
+    IngressServerHandle, mhvf_client_handshake_tcp_dispatched,
+    relay_dispatched_tcp_with_quota, relay_dispatched_tcp_with_revocation,
 };
-use crate::quota::ActiveFlowPermit;
+use crate::quota::{ActiveFlowPermit, NodeCarrierMeter};
 use crate::topology::MAX_TRANSIT_CHAIN_HOPS;
 use crate::types::CancelToken;
 
@@ -349,6 +350,9 @@ where
                 MhvfStatus::DeviceLimitExceeded => "simultaneous device/IP limit exceeded",
                 MhvfStatus::Suspended => "account is suspended",
                 MhvfStatus::FlowLimitExceeded => "concurrent flow limit exceeded",
+                MhvfStatus::DialFailed if auth_table.is_carrier_hard_exhausted() => {
+                    "node carrier traffic quota hard-exhausted"
+                }
                 _ => "rejected",
             };
             tracing::debug!(
@@ -391,7 +395,7 @@ where
     match req.cmd {
         MhvfCmd::TcpDial | MhvfCmd::TransitTcp => {
             let mut outbound = match router
-                .dispatch_tcp_checked(
+                .dispatch_tcp_checked_dispatched(
                     &user,
                     req.target_exit_id.as_deref(),
                     &req.target,
@@ -417,7 +421,14 @@ where
             };
             stream.write_all(&MhvfResponse::ok().encode()).await?;
             stream.flush().await?;
-            relay_tcp_with_quota(&mut stream, &mut outbound, &mut revoke, &permit).await;
+            relay_dispatched_tcp_with_quota(
+                &mut stream,
+                &mut outbound,
+                &mut revoke,
+                &permit,
+                Some(auth_table.carrier_meter().as_ref()),
+            )
+            .await;
         }
         MhvfCmd::UdpAssoc | MhvfCmd::TransitUdp => {
             let udp = match router
@@ -447,7 +458,14 @@ where
             };
             stream.write_all(&MhvfResponse::ok().encode()).await?;
             stream.flush().await?;
-            relay_mhvf_udp(stream, udp, &mut revoke, Some(&permit)).await;
+            relay_mhvf_udp(
+                stream,
+                udp,
+                &mut revoke,
+                Some(&permit),
+                Some(auth_table.carrier_meter().as_ref()),
+            )
+            .await;
         }
         MhvfCmd::ChainTcp | MhvfCmd::ChainUdp => unreachable!("handled above"),
     }
@@ -478,8 +496,17 @@ async fn relay_mhvf_udp<S: AsyncRead + AsyncWrite + Unpin>(
     udp: Box<dyn crate::outbounds::OutboundUdpSocket>,
     revoke: &mut crate::flow_proto::FlowRevokeWatch,
     permit: Option<&ActiveFlowPermit>,
+    carrier: Option<&NodeCarrierMeter>,
 ) {
-    relay_mhvf_udp_with_idle_timeout(stream, udp, revoke, permit, MHVF_UDP_IDLE_TIMEOUT).await;
+    relay_mhvf_udp_with_idle_timeout(
+        stream,
+        udp,
+        revoke,
+        permit,
+        carrier,
+        MHVF_UDP_IDLE_TIMEOUT,
+    )
+    .await;
 }
 
 async fn relay_mhvf_udp_with_idle_timeout<S: AsyncRead + AsyncWrite + Unpin>(
@@ -487,6 +514,7 @@ async fn relay_mhvf_udp_with_idle_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     udp: Box<dyn crate::outbounds::OutboundUdpSocket>,
     revoke: &mut crate::flow_proto::FlowRevokeWatch,
     permit: Option<&ActiveFlowPermit>,
+    carrier: Option<&NodeCarrierMeter>,
     idle_timeout: Duration,
 ) {
     let (rd, mut wr) = tokio::io::split(stream);
@@ -497,6 +525,11 @@ async fn relay_mhvf_udp_with_idle_timeout<S: AsyncRead + AsyncWrite + Unpin>(
 
     let upstream = async {
         loop {
+            if let Some(cm) = carrier {
+                if cm.is_carrier_hard_exhausted() {
+                    break;
+                }
+            }
             let (dst, payload) = match frame_reader.read_frame().await {
                 Ok(pair) => pair,
                 Err(_) => break,
@@ -510,12 +543,22 @@ async fn relay_mhvf_udp_with_idle_timeout<S: AsyncRead + AsyncWrite + Unpin>(
             if udp.send_to(&payload, &dst).await.is_err() {
                 break;
             }
+            if let Some(cm) = carrier {
+                if !cm.record_carrier_bytes(payload.len() as u64, 0) {
+                    break;
+                }
+            }
         }
     };
 
     let downstream = async {
         let mut rbuf = vec![0u8; MHVF_MAX_UDP_PAYLOAD + 64];
         loop {
+            if let Some(cm) = carrier {
+                if cm.is_carrier_hard_exhausted() {
+                    break;
+                }
+            }
             let (n, src) = match udp.recv_from(&mut rbuf).await {
                 Ok(pair) => pair,
                 Err(_) => break,
@@ -532,6 +575,11 @@ async fn relay_mhvf_udp_with_idle_timeout<S: AsyncRead + AsyncWrite + Unpin>(
                     break;
                 }
                 let _ = wr.flush().await;
+                if let Some(cm) = carrier {
+                    if !cm.record_carrier_bytes(0, clamped as u64) {
+                        break;
+                    }
+                }
             }
         }
     };
@@ -732,6 +780,9 @@ where
                 MhvfStatus::DeviceLimitExceeded => "simultaneous device/IP limit exceeded",
                 MhvfStatus::Suspended => "account is suspended",
                 MhvfStatus::FlowLimitExceeded => "concurrent flow limit exceeded",
+                MhvfStatus::DialFailed if auth_table.is_carrier_hard_exhausted() => {
+                    "node carrier traffic quota hard-exhausted"
+                }
                 _ => "rejected",
             };
             send_mhvf_err(&mut stream, status, msg).await;
@@ -817,8 +868,8 @@ where
         let permit = owned_permit.as_ref().expect("final exit always owns flow permit");
         match req.cmd {
             MhvfCmd::ChainTcp => {
-                let mut outbound = match router.dial_local_egress_tcp(&req.target).await {
-                    Ok(s) => s,
+                let mut outbound = match router.dial_local_egress_tcp_raw(&req.target).await {
+                    Ok(s) => DispatchedTcpStream::Tcp(s),
                     Err(e) => {
                         send_mhvf_err(&mut stream, MhvfStatus::DialFailed, e.to_string()).await;
                         return Ok(());
@@ -826,7 +877,14 @@ where
                 };
                 stream.write_all(&MhvfResponse::ok().encode()).await?;
                 stream.flush().await?;
-                relay_tcp_with_quota(&mut stream, &mut outbound, &mut revoke, permit).await;
+                relay_dispatched_tcp_with_quota(
+                    &mut stream,
+                    &mut outbound,
+                    &mut revoke,
+                    permit,
+                    Some(auth_table.carrier_meter().as_ref()),
+                )
+                .await;
             }
             MhvfCmd::ChainUdp => {
                 let udp = match router.open_local_egress_udp(&req.target).await {
@@ -838,7 +896,14 @@ where
                 };
                 stream.write_all(&MhvfResponse::ok().encode()).await?;
                 stream.flush().await?;
-                relay_mhvf_udp(stream, udp, &mut revoke, Some(permit)).await;
+                relay_mhvf_udp(
+                    stream,
+                    udp,
+                    &mut revoke,
+                    Some(permit),
+                    Some(auth_table.carrier_meter().as_ref()),
+                )
+                .await;
             }
             _ => unreachable!(),
         }
@@ -864,7 +929,7 @@ where
         .await;
         return Ok(());
     };
-    let next_stream = match router.dial_verified_overlay_tcp(next_addr).await {
+    let next_stream = match router.dial_verified_overlay_tcp_dispatched(next_addr).await {
         Ok(s) => s,
         Err(e) => {
             send_mhvf_err(&mut stream, MhvfStatus::DialFailed, e.to_string()).await;
@@ -888,17 +953,18 @@ where
     match req.cmd {
         MhvfCmd::ChainTcp => {
             // Wait for downstream `Ok` BEFORE returning `Ok` upstream!
-            let mut downstream = match mhvf_client_handshake_tcp(next_stream, &next_req).await {
-                Ok(s) => s,
-                Err(e) => {
-                    if let Some(rej) = e.downcast_ref::<MhvfRejectionError>() {
-                        send_mhvf_err(&mut stream, rej.status, rej.message.clone()).await;
-                    } else {
-                        send_mhvf_err(&mut stream, MhvfStatus::DialFailed, e.to_string()).await;
+            let mut downstream =
+                match mhvf_client_handshake_tcp_dispatched(next_stream, &next_req).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Some(rej) = e.downcast_ref::<MhvfRejectionError>() {
+                            send_mhvf_err(&mut stream, rej.status, rej.message.clone()).await;
+                        } else {
+                            send_mhvf_err(&mut stream, MhvfStatus::DialFailed, e.to_string()).await;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-            };
+                };
             if !revoke.is_valid() {
                 send_mhvf_err(
                     &mut stream,
@@ -911,24 +977,38 @@ where
             stream.write_all(&MhvfResponse::ok().encode()).await?;
             stream.flush().await?;
             if let Some(ref permit) = owned_permit {
-                relay_tcp_with_quota(&mut stream, &mut downstream, &mut revoke, permit).await;
+                // Direct MHVF1 intermediate hop (including hop-0 via MHVF1 and hops 1..N):
+                // meter independent physical carrier bytes even though user `permit.billable == false`!
+                relay_dispatched_tcp_with_quota(
+                    &mut stream,
+                    &mut downstream,
+                    &mut revoke,
+                    permit,
+                    Some(auth_table.carrier_meter().as_ref()),
+                )
+                .await;
             } else {
-                relay_tcp_with_revocation(&mut stream, &mut downstream, &mut revoke).await;
+                // In-memory duplex handoff from outer public Entry listener (VLESS/Hy2/SS2022),
+                // which already accounts the exact physical bytes once on the outer stream.
+                relay_dispatched_tcp_with_revocation(&mut stream, &mut downstream, &mut revoke)
+                    .await;
             }
         }
         MhvfCmd::ChainUdp => {
             // Wait for downstream `Ok` BEFORE returning `Ok` upstream!
-            let downstream_udp = match mhvf_client_handshake_udp(next_stream, &next_req).await {
-                Ok(u) => u,
-                Err(e) => {
-                    if let Some(rej) = e.downcast_ref::<MhvfRejectionError>() {
-                        send_mhvf_err(&mut stream, rej.status, rej.message.clone()).await;
-                    } else {
-                        send_mhvf_err(&mut stream, MhvfStatus::DialFailed, e.to_string()).await;
+            let downstream_udp =
+                match mhvf_client_handshake_udp(next_stream.into_outbound_stream(), &next_req).await
+                {
+                    Ok(u) => u,
+                    Err(e) => {
+                        if let Some(rej) = e.downcast_ref::<MhvfRejectionError>() {
+                            send_mhvf_err(&mut stream, rej.status, rej.message.clone()).await;
+                        } else {
+                            send_mhvf_err(&mut stream, MhvfStatus::DialFailed, e.to_string()).await;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-            };
+                };
             if !revoke.is_valid() {
                 send_mhvf_err(
                     &mut stream,
@@ -940,7 +1020,17 @@ where
             }
             stream.write_all(&MhvfResponse::ok().encode()).await?;
             stream.flush().await?;
-            relay_mhvf_udp(stream, downstream_udp, &mut revoke, owned_permit.as_ref()).await;
+            let carrier_ref = owned_permit
+                .as_ref()
+                .map(|_| auth_table.carrier_meter().as_ref());
+            relay_mhvf_udp(
+                stream,
+                downstream_udp,
+                &mut revoke,
+                owned_permit.as_ref(),
+                carrier_ref,
+            )
+            .await;
         }
         _ => unreachable!(),
     }
@@ -951,7 +1041,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow_proto::{UserVpnGrant, now_unix_ms};
+    use crate::flow_proto::{UserVpnGrant, mhvf_client_handshake_tcp, now_unix_ms};
     use crate::ingress::IngressNodeRole;
     use crate::outbounds::Outbound;
     use crate::outbounds::mesh_exit::{
@@ -2215,7 +2305,7 @@ mod tests {
         // Non-overlay public IP next-hop MUST fail closed!
         assert!(
             hop0_router
-                .dial_verified_overlay_tcp("203.0.113.5:18443".parse().unwrap())
+                .dial_verified_overlay_tcp_dispatched("203.0.113.5:18443".parse().unwrap())
                 .await
                 .is_err(),
             "non-overlay public IP next-hop must be rejected fail-closed"
@@ -3013,6 +3103,7 @@ mod tests {
                 downstream_udp,
                 &mut revoke,
                 None,
+                None,
                 idle_timeout,
             )
             .await;
@@ -3041,5 +3132,170 @@ mod tests {
             .expect("truly idle UDP relay must exit via bidirectional watchdog")
             .unwrap();
         exit_task.abort();
+    }
+
+    #[tokio::test]
+    async fn entry_relay_meters_physical_carrier_bytes_without_user_double_billing_and_trips_local_hard_breaker() {
+        use crate::flow_proto::{MhvfCmd, MhvfRequest, MhvfStatus};
+        use crate::topology::CarrierBillingMode;
+
+        // 1. Target TCP echo server
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let token = [0x77u8; 32];
+        let exit_auth = NodeAuthTable::new();
+        let entry_auth = NodeAuthTable::new();
+        let grant = UserVpnGrant {
+            user_id: "u-carrier".to_string(),
+            credential_rev: 1,
+            allowed_exit_ids: HashSet::from(["exit-1".to_string()]),
+            allow_direct_exit: true,
+            expires_at_ms: now_unix_ms() + 120_000,
+            vless_uuid: None,
+            ss2022_user_psk: None,
+            hy2_auth_token: None,
+        };
+        exit_auth.upsert_with_raw_token(&token, grant.clone());
+        entry_auth.upsert_with_raw_token(&token, grant);
+
+        // Set VPS-local hard breaker on Entry: Bidirectional2x with 16_384 remaining bytes
+        // (1st 2 KiB roundtrip = 2*(2048+2048) = 8_192 billed -> healthy;
+        //  2nd 3 KiB roundtrip = +2*(3072+3072) = +12_288 -> exceeds 16_384 -> trips locally!).
+        entry_auth.update_carrier_quota(CarrierBillingMode::Bidirectional2x, Some(16_384), false);
+        exit_auth.update_carrier_quota(CarrierBillingMode::SingleLegBidirectional, None, false);
+
+        // 2. Exit MeshFlowServer
+        let exit_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-1".to_string(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let exit_srv = MeshFlowServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&exit_auth),
+            exit_router,
+        )
+        .await
+        .unwrap();
+        let exit_addr = exit_srv.local_addr();
+
+        // 3. Entry-only MeshFlowServer relaying TransitTcp -> Exit
+        let entry_endpoints = Arc::new(RwLock::new(HashMap::from([(
+            "exit-1".to_string(),
+            exit_addr,
+        )])));
+        let entry_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "entry-1".to_string(),
+                exit_endpoints: entry_endpoints,
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let entry_srv = MeshFlowServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&entry_auth),
+            entry_router,
+        )
+        .await
+        .unwrap();
+        let entry_addr = entry_srv.local_addr();
+
+        // Flow 1: 2 KiB roundtrip through Entry -> Exit -> Echo
+        let req1 = MhvfRequest {
+            cmd: MhvfCmd::TransitTcp,
+            cred_rev: 1,
+            user_token: token,
+            target: TargetAddr::Socket(echo_addr),
+            target_exit_id: Some("exit-1".to_string()),
+            chain: None,
+        };
+        let raw1 = tokio::net::TcpStream::connect(entry_addr).await.unwrap();
+        let mut s1 = mhvf_client_handshake_tcp(Box::new(raw1), &req1)
+            .await
+            .expect("first Entry transit handshake should succeed");
+        let p1 = vec![0x33u8; 2048];
+        s1.write_all(&p1).await.unwrap();
+        let mut r1 = vec![0u8; 2048];
+        s1.read_exact(&mut r1).await.unwrap();
+        assert_eq!(r1, p1);
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Entry MUST have ZERO user billing deltas, yet EXACT non-zero physical carrier bytes!
+        assert!(
+            entry_auth.drain_usage_deltas().is_empty(),
+            "Entry relay must NOT double-bill user quota"
+        );
+        let entry_carrier_1 = entry_auth
+            .drain_carrier_delta()
+            .expect("Entry relay MUST meter physical carrier bytes independently of user billing");
+        assert_eq!(entry_carrier_1, (2048, 2048));
+        assert!(!entry_auth.is_carrier_hard_exhausted());
+
+        // Exit MUST have BOTH user usage delta AND physical carrier delta!
+        let exit_user_deltas = exit_auth.drain_usage_deltas();
+        assert_eq!(exit_user_deltas.len(), 1);
+        assert_eq!(exit_user_deltas[0].tx_bytes, 2048);
+        assert_eq!(exit_user_deltas[0].rx_bytes, 2048);
+        assert_eq!(exit_auth.drain_carrier_delta(), Some((2048, 2048)));
+
+        // Flow 2: 3 KiB burst pushes Entry past 16_384 Bidirectional2x hard remaining limit!
+        let raw2 = tokio::net::TcpStream::connect(entry_addr).await.unwrap();
+        let mut s2 = mhvf_client_handshake_tcp(Box::new(raw2), &req1)
+            .await
+            .expect("second Entry transit handshake should still be admitted");
+        let p2 = vec![0x44u8; 3072];
+        let _ = s2.write_all(&p2).await;
+        let mut r2 = vec![0u8; 3072];
+        let _ = s2.read_exact(&mut r2).await;
+        drop(s2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            entry_auth.is_carrier_hard_exhausted(),
+            "VPS-local 95% carrier hard circuit breaker MUST trip immediately on burst"
+        );
+        assert!(entry_auth.drain_carrier_delta().is_some());
+
+        // Flow 3: New flow to exhausted Entry MUST be rejected immediately with DialFailed
+        // (NOT user QuotaExceeded, so clients fail over cleanly to another node!).
+        let raw3 = tokio::net::TcpStream::connect(entry_addr).await.unwrap();
+        let err = mhvf_client_handshake_tcp(Box::new(raw3), &req1)
+            .await
+            .err()
+            .expect("hard-exhausted Entry must reject new flows");
+        let rej = err
+            .downcast_ref::<crate::flow_proto::MhvfRejectionError>()
+            .expect("error must preserve MhvfRejectionError status");
+        assert_eq!(rej.status, MhvfStatus::DialFailed);
+        assert!(
+            !rej.status.is_auth_or_quota_denial(),
+            "node carrier exhaustion must NOT suppress client failover as a user quota denial"
+        );
+
+        entry_srv.stop().await;
+        exit_srv.stop().await;
+        echo_task.abort();
     }
 }

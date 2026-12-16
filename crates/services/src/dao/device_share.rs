@@ -124,6 +124,35 @@ impl DeviceShareDao {
         rows.iter().map(row_to_grant).collect()
     }
 
+    /// All currently active (unrevoked, unexpired) grants across a batch of devices.
+    /// Used by the platform-admin cross-tenant device list so account filtering
+    /// includes devices actively shared to an account in one batched query (never N+1).
+    pub async fn list_active_for_devices(
+        &self,
+        device_ids: &[ObjectId],
+        now: DateTime<Utc>,
+    ) -> DaoResult<Vec<DeviceShareGrant>> {
+        if device_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {SELECT_COLS} \
+             FROM device_share_grants \
+             WHERE device_id = ANY($1) \
+               AND revoked_at IS NULL \
+               AND created_at <= $2 \
+               AND expires_at > $2 \
+             ORDER BY created_at DESC, id DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(device_ids)
+            .bind(now)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_grant).collect()
+    }
+
     /// Paginated shares sent by `owner_user_id`, newest first (`created_at DESC, id DESC`).
     pub async fn list_for_owner(
         &self,

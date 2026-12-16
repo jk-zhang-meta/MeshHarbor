@@ -525,6 +525,7 @@ mod tests {
                 rtt_ms: Some(25),
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -559,6 +560,7 @@ mod tests {
                 rtt_ms: Some(25),
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -598,6 +600,7 @@ mod tests {
                 rtt_ms: Some(25),
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -814,6 +817,7 @@ mod tests {
                 },
             ],
             rules: vec![format!("MATCH,{GROUP_FINAL}")],
+            ..Default::default()
         };
         let xboard_profile = compile_dynamic_template(&topo, &tpl, &HashMap::new(), &[]);
         assert!(xboard_profile.groups.len() > none_profile.groups.len());
@@ -891,6 +895,7 @@ mod tests {
                 rtt_ms: Some(30),
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,

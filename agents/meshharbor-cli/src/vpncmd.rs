@@ -18,6 +18,42 @@ use crate::localclient;
 const DASH: &str = "—";
 const DEFAULT_PROBE_GROUP: &str = "🚀 节点选择";
 
+/// Subcommands under `mh vpn core`.
+#[derive(Debug, Subcommand)]
+pub enum VpnCoreAction {
+    /// Show active/installed VPN core engine and version.
+    Status {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check, download, or update the GPG-signed Mihomo core binary on demand.
+    Sync {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `mh vpn connections`.
+#[derive(Debug, Subcommand)]
+pub enum VpnConnectionsAction {
+    /// List live active Mihomo connections.
+    List {
+        /// Emit raw JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close one active connection by ID, or all active connections when ID is omitted.
+    Close {
+        /// Optional connection ID to close (omit to close all connections).
+        id: Option<String>,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Subcommands under `mh vpn template`.
 #[derive(Debug, Subcommand)]
 pub enum VpnTemplateAction {
@@ -27,9 +63,9 @@ pub enum VpnTemplateAction {
         #[arg(long)]
         json: bool,
     },
-    /// Switch the local VPN routing template (`xboard` or `none`; accepts `full` / `minimal` aliases).
+    /// Switch the local VPN routing template (`xboard` or `none`; accepts `smart` / `smart-groups` / `single` / `full` / `minimal` aliases).
     Set {
-        /// Target template ID (`xboard` | `none` | custom server template slug).
+        /// Target template ID (`xboard` | `none` | `smart` | `smart-groups` | `single` | custom slug).
         template: String,
         /// Emit raw JSON instead of a human-readable summary.
         #[arg(long)]
@@ -143,7 +179,7 @@ pub enum VpnAction {
     },
     /// One-stop local VPN settings setter (critical for headless Linux & OpenWrt routers).
     Set {
-        /// Routing template: `xboard` (default, alias `full`) or `none` (alias `minimal`).
+        /// Routing template: `xboard` (aliases `smart`, `smart-groups`, `full`) or `none` (aliases `single`, `minimal`).
         #[arg(long)]
         template: Option<String>,
         /// Routing mode: `rule`, `global`, or `direct`.
@@ -201,6 +237,22 @@ pub enum VpnAction {
         #[arg(long)]
         json: bool,
     },
+    /// Manage the local Mihomo VPN core engine (`status`, `sync`).
+    Core {
+        #[command(subcommand)]
+        action: Option<VpnCoreAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn core --json`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or close live VPN connections (`list`, `close [ID]`).
+    Connections {
+        #[command(subcommand)]
+        action: Option<VpnConnectionsAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn connections --json`).
+        #[arg(long)]
+        json: bool,
+    },
     /// Emit raw `LocalVpnStatus` JSON (shorthand for `mh vpn status --json`).
     Json,
 }
@@ -240,13 +292,16 @@ pub fn normalize_transport(raw: &str) -> Result<String> {
 }
 
 /// Validate and normalize a VPN template preset/ID (`xboard` | `none` | custom slug),
-/// mapping legacy aliases `"full"` / `"essential"` → `"xboard"` and `"minimal"` → `"none"`.
+/// mapping friendly & legacy aliases `"smart"` / `"smart-groups"` / `"full"` / `"essential"` →
+/// `"xboard"` and `"single"` / `"minimal"` → `"none"`.
 pub fn normalize_template_preset(raw: &str) -> Result<String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
-        "xboard" | "full" | "essential" => Ok("xboard".to_string()),
-        "none" | "minimal" => Ok("none".to_string()),
-        "" => bail!("template preset cannot be empty: expected xboard or none"),
+        "xboard" | "full" | "essential" | "smart" | "smart-groups" | "smart_groups" => {
+            Ok("xboard".to_string())
+        }
+        "none" | "minimal" | "single" => Ok("none".to_string()),
+        "" => bail!("template preset cannot be empty: expected xboard (smart) or none (single)"),
         slug if slug.len() <= 64
             && slug
                 .as_bytes()
@@ -298,6 +353,7 @@ pub fn normalize_custom_rule(raw: &str) -> Result<String> {
             if parts.len() != 2 || parts[1].is_empty() {
                 bail!("invalid {kind} rule {trimmed:?}: expected {kind},<TARGET>");
             }
+            return Ok(format!("MATCH,{}", parts[1]));
         }
         "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-GLOB" | "DOMAIN-REGEX"
         | "GEOSITE" => {
@@ -334,7 +390,7 @@ pub fn normalize_custom_rule(raw: &str) -> Result<String> {
         }
         other => {
             bail!(
-                "unsupported rule type {other:?}: expected DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-GLOB, DOMAIN-REGEX, IP-CIDR, IP-CIDR6, GEOIP, GEOSITE, or MATCH"
+                "unsupported rule type {other:?}: expected DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-GLOB, DOMAIN-REGEX, IP-CIDR, IP-CIDR6, GEOIP, GEOSITE, MATCH, or FINAL"
             );
         }
     }
@@ -364,11 +420,25 @@ pub fn compute_rules_after_add(status: &LocalVpnStatus, raw_rule: &str) -> Resul
 /// mutate when an older daemon omitted `custom_rules` from status.
 pub fn compute_rules_after_rm(status: &LocalVpnStatus, raw_rule: &str) -> Result<Vec<String>> {
     let target = raw_rule.trim();
+    let normalized_target = normalize_custom_rule(raw_rule).ok();
     let current = require_daemon_custom_rules(status)?;
     let before = current.len();
     let rules: Vec<String> = current
         .into_iter()
-        .filter(|r| r.trim() != target)
+        .filter(|r| {
+            let rt = r.trim();
+            if rt == target {
+                return false;
+            }
+            if let Some(ref norm) = normalized_target {
+                if rt == norm.as_str()
+                    || normalize_custom_rule(rt).ok().as_deref() == Some(norm.as_str())
+                {
+                    return false;
+                }
+            }
+            true
+        })
         .collect();
     if rules.len() == before {
         bail!("custom rule {target:?} not found");
@@ -684,6 +754,103 @@ pub async fn run_vpn(action: VpnAction) -> Result<()> {
             }
             Ok(())
         }
+        VpnAction::Core { action, json } => match action {
+            None | Some(VpnCoreAction::Status { .. }) => {
+                let want_json = match action {
+                    Some(VpnCoreAction::Status { json: j }) => j || json,
+                    _ => json,
+                };
+                let status = localclient::vpn_status_raw().await?;
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "core_engine": status.core_engine,
+                            "core_version": status.core_version,
+                            "core_installed": status.core_installed,
+                            "tls_fallback_enabled": status.tls_fallback_enabled,
+                        }))?
+                    );
+                } else {
+                    print!("{}", format_vpn_core(&status));
+                }
+                Ok(())
+            }
+            Some(VpnCoreAction::Sync { json: j }) => {
+                let status = vpn_sync_core_raw().await?;
+                print_vpn_status(&status, j || json)
+            }
+        },
+        VpnAction::Connections { action, json } => match action {
+            None | Some(VpnConnectionsAction::List { .. }) => {
+                let want_json = match action {
+                    Some(VpnConnectionsAction::List { json: j }) => j || json,
+                    _ => json,
+                };
+                let status = localclient::vpn_status_raw().await?;
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status.live_connections)?
+                    );
+                } else {
+                    print!("{}", format_vpn_connections(&status));
+                }
+                Ok(())
+            }
+            Some(VpnConnectionsAction::Close { id, json: j }) => {
+                let clean_id = normalize_close_connection_id(id.as_deref())?;
+                let status = vpn_close_connections_raw(clean_id).await?;
+                print_vpn_status(&status, j || json)
+            }
+        },
+    }
+}
+
+/// Validate an optional connection ID passed to `mh vpn connections close [ID]`.
+///
+/// Omitting `ID` (`None`) closes all active connections; an explicit blank or
+/// whitespace-only ID (`Some("")` / `Some("   ")`) is rejected fail-closed so an
+/// empty shell variable never accidentally closes all connections.
+pub fn normalize_close_connection_id(id: Option<&str>) -> Result<Option<String>> {
+    match id {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("connection_id must not be blank; omit ID to close all");
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+async fn vpn_sync_core_raw() -> Result<LocalVpnStatus> {
+    let mut client = tunnel_core::localapi::connect()
+        .await
+        .map_err(localclient::daemon_err)?;
+    match client
+        .request(&tunnel_core::localapi::Request::VpnSyncCore)
+        .await
+        .map_err(localclient::daemon_err)?
+    {
+        tunnel_core::localapi::Response::VpnStatus(status) => Ok(*status),
+        other => bail!("unexpected LocalAPI response: {other:?}"),
+    }
+}
+
+async fn vpn_close_connections_raw(connection_id: Option<String>) -> Result<LocalVpnStatus> {
+    let mut client = tunnel_core::localapi::connect()
+        .await
+        .map_err(localclient::daemon_err)?;
+    let req = tunnel_core::localapi::Request::VpnCloseConnections { connection_id };
+    match client
+        .request(&req)
+        .await
+        .map_err(localclient::daemon_err)?
+    {
+        tunnel_core::localapi::Response::VpnStatus(status) => Ok(*status),
+        other => bail!("unexpected LocalAPI response: {other:?}"),
     }
 }
 
@@ -746,11 +913,187 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Format throughput rate compactly (`0 B/s`, `12.5 KiB/s`, `2.10 MiB/s`).
+pub fn format_rate_bps(bps: u64) -> String {
+    format!("{}/s", format_bytes(bps))
+}
+
+/// Format active VPN core engine + version summary for CLI output.
+pub fn format_core_label(st: &LocalVpnStatus) -> String {
+    let engine = st
+        .core_engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let version = st
+        .core_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut label = match (engine, version) {
+        (Some(e), Some(v)) => {
+            let el = e.to_ascii_lowercase();
+            let vl = v.to_ascii_lowercase();
+            if vl.contains(&el) || (el.starts_with("mihomo") && vl.contains("mihomo")) {
+                v.to_string()
+            } else {
+                format!("{e} {v}")
+            }
+        }
+        (None, Some(v)) => v.to_string(),
+        (Some(e), None) => {
+            if st.core_installed {
+                e.to_string()
+            } else {
+                format!("{e} (not installed)")
+            }
+        }
+        (None, None) => {
+            if st.core_installed {
+                "installed".to_string()
+            } else {
+                "mihomo (download on start)".to_string()
+            }
+        }
+    };
+    if st.tls_fallback_enabled {
+        label.push_str(" [tls-fallback]");
+    }
+    label
+}
+
+/// Pure human-readable formatter for `mh vpn core [status]`.
+pub fn format_vpn_core(st: &LocalVpnStatus) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "core:           {}", format_core_label(st));
+    let _ = writeln!(
+        out,
+        "engine:         {}",
+        st.core_engine
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DASH)
+    );
+    let _ = writeln!(
+        out,
+        "version:        {}",
+        st.core_version
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DASH)
+    );
+    let _ = writeln!(
+        out,
+        "installed:      {}",
+        if st.core_installed { "yes" } else { "no" }
+    );
+    let _ = writeln!(
+        out,
+        "tls fallback:   {}",
+        if st.tls_fallback_enabled { "on" } else { "off" }
+    );
+    out
+}
+
+/// Pure human-readable formatter for `mh vpn connections [list]`.
+pub fn format_vpn_connections(st: &LocalVpnStatus) -> String {
+    let mut out = String::new();
+    if st.live_connections.is_empty() {
+        let _ = writeln!(out, "No live connections.");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<10} {:<6} {:<28} {:<26} {:<24} {:<16} TRAFFIC",
+        "ID", "NET", "HOST", "RULE", "CHAIN", "PROCESS"
+    );
+    for conn in &st.live_connections {
+        let v = serde_json::to_value(conn).unwrap_or(serde_json::Value::Null);
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or(DASH);
+        let short_id: String = id.chars().take(8).collect();
+        let net = v
+            .get("network")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DASH);
+        let host = v
+            .get("host")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                v.get("dst_ip")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(DASH);
+        let port = match v.get("dst_port") {
+            Some(serde_json::Value::Number(n)) if n.as_u64().unwrap_or(0) > 0 => {
+                format!(":{n}")
+            }
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() && s.trim() != "0" => {
+                format!(":{}", s.trim())
+            }
+            _ => String::new(),
+        };
+        let host_port = if host == DASH {
+            DASH.to_string()
+        } else if !port.is_empty() && host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]{port}")
+        } else {
+            format!("{host}{port}")
+        };
+        let rule_kind = v.get("rule").and_then(|x| x.as_str()).unwrap_or("");
+        let rule_payload = v
+            .get("rule_payload")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let rule = match (rule_kind.is_empty(), rule_payload.is_empty()) {
+            (false, false) => format!("{rule_kind} · {rule_payload}"),
+            (false, true) => rule_kind.to_string(),
+            (true, false) => rule_payload.to_string(),
+            (true, true) => DASH.to_string(),
+        };
+        let chain = v
+            .get("chains")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DASH.to_string());
+        let process = v
+            .get("process")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DASH);
+        let up = v.get("upload").and_then(|x| x.as_u64()).unwrap_or(0);
+        let down = v.get("download").and_then(|x| x.as_u64()).unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "{:<10} {:<6} {:<28} {:<26} {:<24} {:<16} ↑{} / ↓{}",
+            short_id,
+            net,
+            host_port,
+            rule,
+            chain,
+            process,
+            format_bytes(up),
+            format_bytes(down)
+        );
+    }
+    out
+}
+
 /// Pure human-readable formatter for `LocalVpnStatus`.
 pub fn format_vpn_status(st: &LocalVpnStatus) -> String {
     let mut out = String::new();
     let state = if st.running { "running" } else { "stopped" };
     let _ = writeln!(out, "state:          {state}");
+    let _ = writeln!(out, "core:           {}", format_core_label(st));
     let _ = writeln!(
         out,
         "gateway mode:   {}",
@@ -828,6 +1171,17 @@ pub fn format_vpn_status(st: &LocalVpnStatus) -> String {
     );
     let _ = writeln!(
         out,
+        "connections:    {} live",
+        st.live_connections.len()
+    );
+    let _ = writeln!(
+        out,
+        "speed:          tx {} / rx {}",
+        format_rate_bps(st.tx_bps),
+        format_rate_bps(st.rx_bps)
+    );
+    let _ = writeln!(
+        out,
         "traffic:        tx {} / rx {}",
         format_bytes(st.bytes_tx),
         format_bytes(st.bytes_rx)
@@ -844,6 +1198,40 @@ pub fn format_vpn_status(st: &LocalVpnStatus) -> String {
     );
     if let Some(err) = st.apply_error.as_deref().or(st.last_error.as_deref()) {
         let _ = writeln!(out, "last error:     {err}");
+    }
+    if !st.entry_loads.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{:<22} {:<16} {:<8} {:<24} {:<8} HEALTH",
+            "ENTRY", "PROTOCOL", "RTT", "ACTIVE (I/B/U)", "TOTAL"
+        );
+        for el in &st.entry_loads {
+            let rtt = el
+                .rtt_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| DASH.to_string());
+            let health = if el.healthy { "ok" } else { "degraded" };
+            let active_col = format!(
+                "i:{} b:{} u:{}",
+                el.active_interactive, el.active_bulk, el.active_udp
+            );
+            let name = if el.entry_name.is_empty() {
+                el.entry_id.as_str()
+            } else {
+                el.entry_name.as_str()
+            };
+            let proto = if el.protocol.is_empty() {
+                DASH
+            } else {
+                el.protocol.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "{:<22} {:<16} {:<8} {:<24} {:<8} {health}",
+                name, proto, rtt, active_col, el.total_flows
+            );
+        }
     }
     if !st.active_paths.is_empty() {
         let _ = writeln!(out);
@@ -1086,8 +1474,12 @@ mod tests {
         assert_eq!(normalize_template_preset("xboard").unwrap(), "xboard");
         assert_eq!(normalize_template_preset("full").unwrap(), "xboard");
         assert_eq!(normalize_template_preset("essential").unwrap(), "xboard");
+        assert_eq!(normalize_template_preset("smart").unwrap(), "xboard");
+        assert_eq!(normalize_template_preset("smart-groups").unwrap(), "xboard");
+        assert_eq!(normalize_template_preset("smart_groups").unwrap(), "xboard");
         assert_eq!(normalize_template_preset("none").unwrap(), "none");
         assert_eq!(normalize_template_preset("minimal").unwrap(), "none");
+        assert_eq!(normalize_template_preset("single").unwrap(), "none");
         assert_eq!(normalize_template_preset("corp-custom").unwrap(), "corp-custom");
         assert!(normalize_template_preset("../evil").is_err());
         assert!(normalize_template_preset("").is_err());
@@ -1113,6 +1505,18 @@ mod tests {
             "IP-CIDR6,2001:db8::/32,DIRECT"
         );
         assert_eq!(normalize_custom_rule("MATCH,DIRECT").unwrap(), "MATCH,DIRECT");
+        assert_eq!(normalize_custom_rule("FINAL,DIRECT").unwrap(), "MATCH,DIRECT");
+        assert_eq!(
+            normalize_custom_rule(" final , DIRECT ").unwrap(),
+            "MATCH,DIRECT"
+        );
+        assert_eq!(
+            normalize_custom_rule("match, 🚀 节点选择").unwrap(),
+            "MATCH,🚀 节点选择"
+        );
+        assert!(normalize_custom_rule("FINAL,").is_err());
+        assert!(normalize_custom_rule("FINAL,DIRECT,extra").is_err());
+        assert!(normalize_custom_rule("MATCH,").is_err());
         assert!(normalize_custom_rule("# comment").is_err());
         assert!(normalize_custom_rule("bad").is_err());
         assert!(normalize_custom_rule("UNKNOWN-TYPE,foo,DIRECT").is_err());
@@ -1159,6 +1563,25 @@ mod tests {
         };
         let removed = compute_rules_after_rm(&after_add, "DOMAIN,example.com,DIRECT").unwrap();
         assert!(removed.is_empty());
+
+        // `FINAL` normalizes to `MATCH` on add, deduplicates against `MATCH`, and matches on rm.
+        let with_final = compute_rules_after_add(&modern_empty, "FINAL,DIRECT").unwrap();
+        assert_eq!(with_final, vec!["MATCH,DIRECT".to_string()]);
+        let after_final = LocalVpnStatus {
+            custom_rules: Some(with_final),
+            ..Default::default()
+        };
+        let deduped = compute_rules_after_add(&after_final, "MATCH,DIRECT").unwrap();
+        assert_eq!(deduped, vec!["MATCH,DIRECT".to_string()]);
+        let removed_via_final = compute_rules_after_rm(&after_final, "FINAL,DIRECT").unwrap();
+        assert!(removed_via_final.is_empty());
+
+        let legacy_final = LocalVpnStatus {
+            custom_rules: Some(vec!["FINAL,DIRECT".into()]),
+            ..Default::default()
+        };
+        let removed_via_match = compute_rules_after_rm(&legacy_final, "MATCH,DIRECT").unwrap();
+        assert!(removed_via_match.is_empty());
     }
 
     #[test]
@@ -1207,6 +1630,169 @@ mod tests {
         .unwrap();
         assert_eq!(off_req.enabled, Some(false));
         assert_eq!(off_req.gateway_mode.as_deref(), Some("off"));
+
+        // Friendly aliases `--template single` and `--template smart` / `smart-groups`.
+        let single_req = build_set_apply_req(
+            Some("single"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(single_req.template_preset.as_deref(), Some("none"));
+
+        let smart_req = build_set_apply_req(
+            Some("smart-groups"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(smart_req.template_preset.as_deref(), Some("xboard"));
+    }
+
+    #[test]
+    fn cli_subcommands_parse_core_sync_connections_close_and_friendly_templates() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestVpnCli {
+            #[command(subcommand)]
+            action: VpnAction,
+        }
+
+        let core_sync = TestVpnCli::try_parse_from(["vpn", "core", "sync"]).unwrap();
+        assert!(matches!(
+            core_sync.action,
+            VpnAction::Core {
+                action: Some(VpnCoreAction::Sync { json: false }),
+                json: false,
+            }
+        ));
+
+        let close_all = TestVpnCli::try_parse_from(["vpn", "connections", "close"]).unwrap();
+        assert!(matches!(
+            close_all.action,
+            VpnAction::Connections {
+                action: Some(VpnConnectionsAction::Close { id: None, json: false }),
+                json: false,
+            }
+        ));
+
+        let close_one =
+            TestVpnCli::try_parse_from(["vpn", "connections", "close", "conn-42"]).unwrap();
+        match close_one.action {
+            VpnAction::Connections {
+                action: Some(VpnConnectionsAction::Close { id, json: false }),
+                json: false,
+            } => assert_eq!(id.as_deref(), Some("conn-42")),
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+
+        // Blank/whitespace ID must NEVER coerce to close-all (`None`).
+        assert_eq!(normalize_close_connection_id(None).unwrap(), None);
+        assert_eq!(
+            normalize_close_connection_id(Some("  conn-42  ")).unwrap(),
+            Some("conn-42".to_string())
+        );
+        for blank in ["", "   ", "\t\n "] {
+            let err = normalize_close_connection_id(Some(blank))
+                .expect_err("blank connection_id must fail validation");
+            assert!(
+                err.to_string()
+                    .contains("connection_id must not be blank; omit ID to close all"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let set_single =
+            TestVpnCli::try_parse_from(["vpn", "set", "--template", "single"]).unwrap();
+        match set_single.action {
+            VpnAction::Set { template, .. } => {
+                assert_eq!(
+                    normalize_template_preset(template.as_deref().unwrap()).unwrap(),
+                    "none"
+                );
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_vpn_status_and_connections_render_core_speed_entry_loads_and_live_connections() {
+        let status: LocalVpnStatus = serde_json::from_value(serde_json::json!({
+            "running": true,
+            "gateway_mode": "proxy",
+            "route_mode": "rule",
+            "listen_addr": "127.0.0.1:7890",
+            "core_engine": "mihomo-itachi",
+            "core_version": "v1.19.32 · itachi-tls-fallback",
+            "core_installed": true,
+            "tls_fallback_enabled": true,
+            "tx_bps": 4096,
+            "rx_bps": 2 * 1024 * 1024,
+            "entry_loads": [
+                {
+                    "entry_id": "en1",
+                    "entry_name": "po0-gz",
+                    "protocol": "vless_reality",
+                    "rtt_ms": 19,
+                    "active_interactive": 4,
+                    "active_bulk": 1,
+                    "active_udp": 2,
+                    "total_flows": 99,
+                    "healthy": true
+                }
+            ],
+            "live_connections": [
+                {
+                    "id": "conn-12345678",
+                    "host": "claude.ai",
+                    "dst_ip": "160.79.104.10",
+                    "dst_port": 443,
+                    "network": "tcp",
+                    "rule": "DOMAIN-SUFFIX",
+                    "rule_payload": "claude.ai",
+                    "chains": ["Anthropic · Claude", "📍 jp-01"],
+                    "upload": 2048,
+                    "download": 16384,
+                    "start": "2026-12-16T01:00:00Z",
+                    "process": "chrome"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let rendered = format_vpn_status(&status);
+        assert!(rendered.contains("mihomo-itachi v1.19.32 · itachi-tls-fallback [tls-fallback]"));
+        assert!(rendered.contains("connections:    1 live"));
+        assert!(rendered.contains("speed:          tx 4.0 KiB/s / rx 2.00 MiB/s"));
+        assert!(rendered.contains("po0-gz"));
+        assert!(rendered.contains("i:4 b:1 u:2"));
+        assert!(rendered.contains("99"));
+
+        let core_text = format_vpn_core(&status);
+        assert!(core_text.contains("installed:      yes"));
+        assert!(core_text.contains("tls fallback:   on"));
+
+        let conn_text = format_vpn_connections(&status);
+        assert!(conn_text.contains("claude.ai:443"));
+        assert!(conn_text.contains("DOMAIN-SUFFIX · claude.ai"));
+        assert!(conn_text.contains("Anthropic · Claude → 📍 jp-01"));
+        assert!(conn_text.contains("chrome"));
+        assert!(conn_text.contains("↑2.0 KiB / ↓16.0 KiB"));
     }
 
     #[test]
@@ -1246,6 +1832,7 @@ mod tests {
                 transport: "hysteria2".into(),
                 rtt_ms: Some(38),
                 healthy: true,
+                ..Default::default()
             }],
             groups: serde_json::json!({
                 "groups": [
@@ -1259,6 +1846,7 @@ mod tests {
             }),
             topology_loaded: true,
             last_error: None,
+            ..Default::default()
         };
 
         let s_text = format_vpn_status(&status);
@@ -1361,5 +1949,23 @@ mod tests {
         assert!(e_text.contains("100.64.0.1"));
         assert!(e_text.contains("smart vpn:      running (proxy, mode=rule)"));
         assert!(e_text.contains("HK-Exit-01"));
+    }
+
+    #[tokio::test]
+    async fn run_vpn_connections_close_rejects_blank_id_before_connecting_daemon() {
+        let err = run_vpn(VpnAction::Connections {
+            action: Some(VpnConnectionsAction::Close {
+                id: Some("   ".to_string()),
+                json: false,
+            }),
+            json: false,
+        })
+        .await
+        .expect_err("explicit blank connection_id must fail CLI validation");
+        assert!(
+            err.to_string()
+                .contains("connection_id must not be blank; omit ID to close all"),
+            "unexpected error: {err}"
+        );
     }
 }

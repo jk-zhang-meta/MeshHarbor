@@ -16,19 +16,23 @@
 //!   their [`StickyFlowBinding`] until closed, dead, or revoked.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use crate::topology::{
-    AdminTransitPolicy, MAX_TRANSIT_CHAIN_HOPS, TransitPolicyMode, VpnEntryNodeInfo,
-    VpnExitNodeInfo, VpnProtocolEndpoint, VpnTopologySnapshot, VpnTransitChainSpec,
-    compute_transit_route_id,
+    AdminTransitPolicy, CarrierBillingMode, MAX_TRANSIT_CHAIN_HOPS, NodeScheduleHint,
+    TrafficPolicy, TransitPolicyMode, VpnEntryNodeInfo, VpnExitNodeInfo, VpnProtocolEndpoint,
+    VpnTopologySnapshot, VpnTransitChainSpec, compute_transit_route_id,
 };
-use crate::types::{SelectedPathSummary, TransportCaps, is_mesh_overlay_ip};
+use crate::types::{EntryLoadSummary, SelectedPathSummary, TransportCaps, is_mesh_overlay_ip};
 
 /// Duration an unhealthy path is suppressed from selection when healthy alternatives exist.
 const UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(30);
@@ -41,6 +45,472 @@ const CROSS_ZONE_DIRECT_PENALTY_MS: u64 = 400;
 /// Smaller penalty applied to out-of-zone Entry relays that also cross the partitioned
 /// boundary when a same-zone Entry exists, keeping same-zone Entry first without stranding failover.
 const CROSS_ZONE_OUT_OF_ZONE_ENTRY_PENALTY_MS: u64 = 200;
+/// Peak-EWMA decay time constant (10 seconds): latency spikes jump immediately,
+/// recovery decays smoothly over τ = 10s.
+const PEAK_EWMA_TAU_SECS: f64 = 10.0;
+/// Maximum number of destination-affinity cache entries retained per selector.
+const MAX_AFFINITY_ENTRIES: usize = 512;
+/// Destination-affinity TTL for `Interactive` and `RealtimeUdp` flows.
+const AFFINITY_TTL: Duration = Duration::from_secs(60);
+/// Minimum weight ratio (`candidate_weight / max_weight`) for an affinity target to retain
+/// its pin before shedding new flows.
+const AFFINITY_MIN_WEIGHT_RATIO: f64 = 0.50;
+/// Near-optimal weight floor ratios relative to the tier's best weight.
+const INTERACTIVE_POOL_WEIGHT_FLOOR: f64 = 0.25;
+const BULK_POOL_WEIGHT_FLOOR: f64 = 0.05;
+
+/// High-throughput media, CDN, package-mirror, and object-storage host suffixes classified
+/// as [`TrafficClass::Bulk`] for multi-entry load spreading and interactive traffic isolation.
+const BULK_HOST_SUFFIXES: &[&str] = &[
+    "googlevideo.com",
+    "nflxvideo.net",
+    "ttvnw.net",
+    "jtvnw.net",
+    "bilivideo.com",
+    "hdslb.com",
+    "akamaized.net",
+    "vimeocdn.com",
+    "fbcdn.net",
+    "cdninstagram.com",
+    "twimg.com",
+    "steamcontent.com",
+    "steamstatic.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+    "cdn-lfs.huggingface.co",
+    "cdn-lfs-us-1.huggingface.co",
+    "registry-1.docker.io",
+    "production.cloudflare.docker.com",
+    "r2.cloudflarestorage.com",
+    "s3.amazonaws.com",
+    "storage.googleapis.com",
+    "mzstatic.com",
+    "icloud-content.com",
+    "dl.google.com",
+    "archive.ubuntu.com",
+    "deb.debian.org",
+];
+
+/// Coarse traffic class used by [`SmartPathSelector`] to isolate latency-sensitive
+/// interactive/realtime sessions from parallel bulk media/download flows across entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficClass {
+    Interactive,
+    Bulk,
+    RealtimeUdp,
+}
+
+impl TrafficClass {
+    /// Pure, zero-allocation flow classifier.
+    ///
+    /// - All UDP flows map to [`TrafficClass::RealtimeUdp`] so UDP transport capability
+    ///   requirements remain strictly coupled.
+    /// - Latency-critical TCP ports (`22, 53, 853, 5222, 5228`) always classify as
+    ///   [`TrafficClass::Interactive`].
+    /// - Known high-throughput media/CDN/download host suffixes classify as [`TrafficClass::Bulk`].
+    /// - Remaining TCP flows default to [`TrafficClass::Interactive`].
+    pub fn classify(dst_host: Option<&str>, dst_port: u16, is_udp: bool) -> Self {
+        if is_udp {
+            return Self::RealtimeUdp;
+        }
+        if matches!(dst_port, 22 | 53 | 853 | 5222 | 5228) {
+            return Self::Interactive;
+        }
+        if let Some(raw) = dst_host {
+            let host = raw.trim().trim_end_matches('.');
+            if !host.is_empty()
+                && BULK_HOST_SUFFIXES
+                    .iter()
+                    .any(|suffix| host_matches_suffix_ascii(host, suffix))
+            {
+                return Self::Bulk;
+            }
+        }
+        Self::Interactive
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Bulk => "bulk",
+            Self::RealtimeUdp => "realtime_udp",
+        }
+    }
+}
+
+#[inline]
+fn host_matches_suffix_ascii(host: &str, suffix: &str) -> bool {
+    let h = host.as_bytes();
+    let s = suffix.as_bytes();
+    if h.len() < s.len() {
+        return false;
+    }
+    let start = h.len() - s.len();
+    if start > 0 && h[start - 1] != b'.' {
+        return false;
+    }
+    h[start..].eq_ignore_ascii_case(s)
+}
+
+#[inline]
+fn hash_str_u64(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+#[inline]
+fn hash_host_ascii_lower_u64(host: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for &b in host.trim().trim_end_matches('.').as_bytes() {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    h.finish()
+}
+
+#[inline]
+fn wrv_uniform_open01(seed: u64, dst_hash: u64, nonce: u64, candidate_id: &str) -> f64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&seed.to_le_bytes());
+    hasher.update(&dst_hash.to_le_bytes());
+    hasher.update(&nonce.to_le_bytes());
+    hasher.update(candidate_id.as_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_le_bytes(digest.as_bytes()[0..8].try_into().unwrap());
+    // Map top 53 bits strictly into (0.0, 1.0) so -ln(U) is always finite and positive.
+    let mantissa = (raw >> 11) as f64;
+    (mantissa + 0.5) / ((1u64 << 53) as f64)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PathBottleneckFactors {
+    headroom: f64,
+    wcap: f64,
+    priority_factor: f64,
+    quota_factor: f64,
+    interactive_only: bool,
+    bulk_preferred: bool,
+}
+
+fn node_schedule_factors(
+    hint: &NodeScheduleHint,
+    active_flows: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if hint.is_hard_exhausted() {
+        return None;
+    }
+    let c = hint.cpu_cores.unwrap_or(2).max(1) as f64;
+    let m = hint.memory_mb.unwrap_or(2048).max(128) as f64;
+    let b = hint.max_bandwidth_mbps.unwrap_or(100).max(1) as f64;
+    let f = (256.0 * c).min(m / 4.0).max(16.0);
+    let bw_util = (hint.bw_util_pct.min(100) as f64) / 100.0;
+    let cpu_util = (hint.cpu_util_pct.min(100) as f64) / 100.0;
+    let mem_util = (hint.mem_util_pct.min(100) as f64) / 100.0;
+    let h = (1.0 - bw_util)
+        .min(1.0 - cpu_util)
+        .min(1.0 - mem_util)
+        .min(1.0 / (1.0 + (active_flows / f).powi(2)))
+        .clamp(0.02, 1.0);
+    let wcap = b * h;
+    let p = 2.0_f64.powf((hint.priority.clamp(0, 100) as f64 - 50.0) / 25.0);
+    let q = match hint.quota_used_pct {
+        None => {
+            if hint.soft_throttled {
+                0.25
+            } else {
+                1.0
+            }
+        }
+        Some(used_pct) => {
+            let u = (used_pct.min(100) as f64) / 100.0;
+            let hard = (hint.hard_limit_pct.clamp(1, 100) as f64) / 100.0;
+            let t = (hint.quota_elapsed_pct.min(100) as f64) / 100.0;
+            let soft = ((hint.soft_limit_pct.min(100) as f64) / 100.0)
+                .min((hard - 0.01).max(0.0));
+            let span = (hard - soft).max(0.01);
+            let z = ((u - soft) / span).clamp(0.0, 1.0);
+            let smooth = 1.0 - 3.0 * z * z + 2.0 * z * z * z;
+            let r = ((hard - u) / (hard * (1.0 - t).max(1e-3))).clamp(0.0, 1.0);
+            (smooth * r.powf(1.5)).max(0.001)
+        }
+    };
+    Some((h, wcap, p, q))
+}
+
+fn path_bottleneck_factors(g: &SelectorInner, c: &CandidatePath) -> Option<PathBottleneckFactors> {
+    let mut h_min = 1.0_f64;
+    let mut wcap_min = f64::INFINITY;
+    let mut p_prod = 1.0_f64;
+    let mut q_min = 1.0_f64;
+    let mut interactive_only = false;
+    let mut bulk_preferred = false;
+    let mut any_hop = false;
+
+    let mut apply_hint = |hint: &NodeScheduleHint, active_flows: f64| -> bool {
+        let Some((h, wcap, p, q)) = node_schedule_factors(hint, active_flows) else {
+            return false;
+        };
+        any_hop = true;
+        h_min = h_min.min(h);
+        wcap_min = wcap_min.min(wcap);
+        p_prod *= p;
+        q_min = q_min.min(q);
+        match hint.traffic_policy {
+            TrafficPolicy::InteractiveOnly => interactive_only = true,
+            TrafficPolicy::BulkPreferred => bulk_preferred = true,
+            TrafficPolicy::All => {}
+        }
+        true
+    };
+
+    // 1. Entry hop(s)
+    match &c.kind {
+        CandidatePathKind::EntryTransit { entry_id, .. } => {
+            if let Some(en) = g
+                .topology
+                .granted_entries
+                .iter()
+                .find(|e| e.node_id == *entry_id)
+            {
+                let (i, b, u, _) = g
+                    .entry_load_counters
+                    .get(entry_id)
+                    .map(|cnt| cnt.snapshot())
+                    .unwrap_or((0, 0, 0, 0));
+                if !apply_hint(&en.schedule_hint, (i + b + u) as f64) {
+                    return None;
+                }
+            }
+        }
+        CandidatePathKind::ChainTransit { hop_node_ids, .. } => {
+            let mut seen: Vec<&str> = Vec::with_capacity(hop_node_ids.len());
+            for hid in hop_node_ids {
+                if seen.contains(&hid.as_str()) {
+                    continue;
+                }
+                seen.push(hid.as_str());
+                if let Some(en) = g.topology.granted_entries.iter().find(|e| e.node_id == *hid) {
+                    let (i, b, u, _) = g
+                        .entry_load_counters
+                        .get(hid)
+                        .map(|cnt| cnt.snapshot())
+                        .unwrap_or((0, 0, 0, 0));
+                    if !apply_hint(&en.schedule_hint, (i + b + u) as f64) {
+                        return None;
+                    }
+                }
+            }
+        }
+        CandidatePathKind::DirectOverlayMhvf { .. }
+        | CandidatePathKind::DirectExitEndpoint { .. } => {}
+    }
+
+    // 2. Final Exit node
+    if let Some(ex) = g
+        .topology
+        .visible_exits
+        .iter()
+        .find(|e| e.node_id == c.exit_id)
+    {
+        let exit_flows: u32 = g
+            .candidates_by_exit
+            .get(&c.exit_id)
+            .map(|list| {
+                list.iter()
+                    .map(|cand| {
+                        g.load_counters
+                            .get(&cand.id)
+                            .map(|cnt| {
+                                let (i, b, u, _) = cnt.snapshot();
+                                i.saturating_add(b).saturating_add(u)
+                            })
+                            .unwrap_or(0)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0);
+        if !apply_hint(&ex.schedule_hint, exit_flows as f64) {
+            return None;
+        }
+    }
+
+    if !any_hop {
+        return Some(PathBottleneckFactors {
+            headroom: 1.0,
+            wcap: 100.0,
+            priority_factor: 1.0,
+            quota_factor: 1.0,
+            interactive_only: false,
+            bulk_preferred: false,
+        });
+    }
+
+    Some(PathBottleneckFactors {
+        headroom: h_min,
+        wcap: if wcap_min.is_finite() { wcap_min } else { 100.0 },
+        priority_factor: p_prod,
+        quota_factor: q_min,
+        interactive_only,
+        bulk_preferred: !interactive_only && bulk_preferred,
+    })
+}
+
+fn candidate_weight(
+    c: &CandidatePath,
+    m: &PathHealthMetrics,
+    factors: PathBottleneckFactors,
+    traffic_class: TrafficClass,
+    local_active_bulk: u32,
+) -> f64 {
+    let peak_rtt = m.effective_peak_rtt_ms();
+    let loss_fraction = (m.loss_ppm.min(1_000_000) as f64) / 1_000_000.0;
+    let jitter = m.jitter_ms;
+    let fail_penalty = (m.consecutive_failures as f64) * 150.0;
+    let rank_penalty = (c.policy_rank as f64) * 2.0;
+    let bulk_isolation_ms = match traffic_class {
+        TrafficClass::Interactive => (local_active_bulk as f64) * 20.0,
+        TrafficClass::RealtimeUdp => (local_active_bulk as f64) * 15.0,
+        TrafficClass::Bulk => 0.0,
+    };
+    let l = peak_rtt * (1.0 + 4.0 * loss_fraction)
+        + 2.0 * jitter
+        + (c.cross_zone_penalty_ms as f64)
+        + fail_penalty
+        + rank_penalty
+        + bulk_isolation_ms;
+
+    let raw = match traffic_class {
+        TrafficClass::Interactive => {
+            factors.priority_factor
+                * factors.headroom.sqrt()
+                * (0.5 + 0.5 * factors.quota_factor.sqrt())
+                / (20.0 + l).powf(1.5)
+        }
+        TrafficClass::RealtimeUdp => {
+            factors.priority_factor
+                * factors.headroom.sqrt()
+                * (0.5 + 0.5 * factors.quota_factor.sqrt())
+                / (20.0 + l + 3.0 * jitter + 500.0 * loss_fraction).powi(2)
+        }
+        TrafficClass::Bulk => {
+            let policy_bonus = if factors.bulk_preferred { 1.5 } else { 1.0 };
+            factors.wcap
+                * factors.quota_factor
+                * factors.priority_factor.powf(0.15)
+                * policy_bonus
+                / (1.0 + l / 300.0)
+        }
+    };
+    if raw.is_finite() {
+        raw.max(1e-12)
+    } else {
+        1e-12
+    }
+}
+
+/// Lock-free atomic active-flow load counters tracked per candidate `path_id` and per `entry_id`.
+#[derive(Debug, Default)]
+struct PathLoadCounter {
+    active_interactive: AtomicU32,
+    active_bulk: AtomicU32,
+    active_udp: AtomicU32,
+    total_flows: AtomicU64,
+}
+
+impl PathLoadCounter {
+    #[inline]
+    fn increment(&self, traffic_class: TrafficClass) {
+        match traffic_class {
+            TrafficClass::Interactive => {
+                self.active_interactive.fetch_add(1, Ordering::Relaxed);
+            }
+            TrafficClass::Bulk => {
+                self.active_bulk.fetch_add(1, Ordering::Relaxed);
+            }
+            TrafficClass::RealtimeUdp => {
+                self.active_udp.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.total_flows.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn decrement(&self, traffic_class: TrafficClass) {
+        match traffic_class {
+            TrafficClass::Interactive => {
+                self.active_interactive.fetch_sub(1, Ordering::Relaxed);
+            }
+            TrafficClass::Bulk => {
+                self.active_bulk.fetch_sub(1, Ordering::Relaxed);
+            }
+            TrafficClass::RealtimeUdp => {
+                self.active_udp.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> (u32, u32, u32, u64) {
+        (
+            self.active_interactive.load(Ordering::Relaxed),
+            self.active_bulk.load(Ordering::Relaxed),
+            self.active_udp.load(Ordering::Relaxed),
+            self.total_flows.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// RAII lease accounting for one active flow on its bound candidate path (and optional Entry node).
+///
+/// Always held inside `Arc<FlowLoadLease>` so cloning [`StickyFlowBinding`] never
+/// double-decrements, and dropping the last clone (on EOF, error, failover, or abort)
+/// decrements the atomic counter cleanly.
+#[derive(Debug)]
+pub struct FlowLoadLease {
+    path_id: String,
+    traffic_class: TrafficClass,
+    path_counter: Arc<PathLoadCounter>,
+    entry_counters: Vec<Arc<PathLoadCounter>>,
+}
+
+impl FlowLoadLease {
+    fn acquire(
+        path_id: String,
+        traffic_class: TrafficClass,
+        path_counter: Arc<PathLoadCounter>,
+        entry_counters: Vec<Arc<PathLoadCounter>>,
+    ) -> Arc<Self> {
+        path_counter.increment(traffic_class);
+        for ec in &entry_counters {
+            ec.increment(traffic_class);
+        }
+        Arc::new(Self {
+            path_id,
+            traffic_class,
+            path_counter,
+            entry_counters,
+        })
+    }
+
+    pub fn path_id(&self) -> &str {
+        &self.path_id
+    }
+
+    pub fn traffic_class(&self) -> TrafficClass {
+        self.traffic_class
+    }
+}
+
+impl Drop for FlowLoadLease {
+    fn drop(&mut self) {
+        self.path_counter.decrement(self.traffic_class);
+        for ec in &self.entry_counters {
+            ec.decrement(self.traffic_class);
+        }
+    }
+}
 
 /// Hysteresis parameters preventing route flapping under noisy latency probes.
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +603,51 @@ impl CandidatePath {
             _ => None,
         }
     }
+
+    /// Return all distinct intermediate transit hop node IDs traversed by this candidate path
+    /// (empty for direct paths, 1 entry for `EntryTransit`, and every deduplicated hop in
+    /// `hop_node_ids` for `ChainTransit`).
+    pub(crate) fn distinct_transit_hop_ids(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        match &self.kind {
+            CandidatePathKind::ChainTransit { hop_node_ids, .. } => {
+                for hid in hop_node_ids {
+                    let s = hid.as_str();
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+            CandidatePathKind::EntryTransit { entry_id, .. } => {
+                out.push(entry_id.as_str());
+            }
+            CandidatePathKind::DirectOverlayMhvf { .. }
+            | CandidatePathKind::DirectExitEndpoint { .. } => {}
+        }
+        if out.is_empty() {
+            if let Some(ref eid) = self.entry_id {
+                out.push(eid.as_str());
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn candidate_supports_transport(
+    c: &CandidatePath,
+    overlay_reachable: bool,
+    forbid_direct_udp: bool,
+    require_udp: bool,
+    require_ipv6: bool,
+) -> bool {
+    if !overlay_reachable && is_overlay_mhvf_candidate(c) {
+        return false;
+    }
+    if require_udp && forbid_direct_udp && c.is_direct {
+        return false;
+    }
+    c.caps.can_handle(require_udp, true, require_ipv6)
 }
 
 /// Failover hint passed by `PolicyGroupManager` when retrying failed dial attempts so
@@ -154,6 +669,12 @@ pub struct SmartFailoverHint {
 pub struct PathHealthMetrics {
     pub measured_rtt_ms: Option<u32>,
     pub estimated_rtt_ms: Option<u32>,
+    /// Peak-EWMA RTT in ms (`τ = 10s`): jumps immediately on spikes, decays smoothly on recovery.
+    pub peak_rtt_ms: Option<f64>,
+    /// EWMA of inter-sample RTT jitter `|sample - last_rtt|` in ms.
+    pub jitter_ms: f64,
+    /// Last raw measured RTT sample (ms), used to compute jitter delta on the next observation.
+    pub last_rtt_ms: Option<u32>,
     /// Packet loss in parts-per-million (`0` = 0%, `1_000_000` = 100%).
     pub loss_ppm: u32,
     pub consecutive_failures: u32,
@@ -167,6 +688,9 @@ impl Default for PathHealthMetrics {
         Self {
             measured_rtt_ms: None,
             estimated_rtt_ms: None,
+            peak_rtt_ms: None,
+            jitter_ms: 0.0,
+            last_rtt_ms: None,
             loss_ppm: 0,
             consecutive_failures: 0,
             healthy: true,
@@ -177,16 +701,24 @@ impl Default for PathHealthMetrics {
 }
 
 impl PathHealthMetrics {
+    #[inline]
+    pub fn effective_peak_rtt_ms(&self) -> f64 {
+        self.peak_rtt_ms.unwrap_or_else(|| {
+            self.measured_rtt_ms
+                .or(self.estimated_rtt_ms)
+                .unwrap_or(120)
+                .max(1) as f64
+        })
+    }
+
     /// Composite latency-equivalent score in milliseconds (lower is better).
     pub fn score_ms(&self, policy_rank: u32) -> u64 {
-        let base_rtt = self
-            .measured_rtt_ms
-            .or(self.estimated_rtt_ms)
-            .unwrap_or(120)
-            .max(1) as u64;
-        // 10% loss => +40% effective penalty; 50% loss => +200% penalty
-        let loss_mult = 1_000_000u64 + (self.loss_ppm.min(1_000_000) as u64) * 4;
-        let weighted = (base_rtt * loss_mult) / 1_000_000;
+        let base_rtt = self.effective_peak_rtt_ms();
+        let loss_frac = (self.loss_ppm.min(1_000_000) as f64) / 1_000_000.0;
+        // 10% loss => +40% effective penalty; 50% loss => +200% penalty + 2x jitter
+        let weighted = (base_rtt * (1.0 + 4.0 * loss_frac) + 2.0 * self.jitter_ms)
+            .round()
+            .max(1.0) as u64;
         let fail_penalty = (self.consecutive_failures as u64) * 150;
         // Small deterministic tie-breaker for admin protocol order (2ms per rank step)
         weighted + fail_penalty + (policy_rank as u64) * 2
@@ -215,6 +747,11 @@ pub struct StickyFlowBinding {
     pub credential_rev: u64,
     pub user_token: [u8; 32],
     pub bound_at: Instant,
+    pub traffic_class: TrafficClass,
+    pub load_lease: Option<Arc<FlowLoadLease>>,
+    /// `SmartPathSelector::topology_epoch` captured atomically when this candidate was bound,
+    /// enabling P2-6 epoch-fenced dial outcome recording.
+    pub topology_epoch: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -224,10 +761,27 @@ struct ActiveSlotState {
     challenger_since: Option<Instant>,
 }
 
+#[derive(Debug, Clone)]
+struct AffinityEntry {
+    path_id: String,
+    last_used: Instant,
+}
+
 struct SelectorInner {
     topology: VpnTopologySnapshot,
     candidates_by_exit: HashMap<String, Vec<CandidatePath>>,
     metrics: HashMap<String, PathHealthMetrics>,
+    /// Per-candidate lock-free active flow load counters keyed by `path_id`.
+    load_counters: HashMap<String, Arc<PathLoadCounter>>,
+    /// Per-entry aggregate lock-free active flow load counters keyed by `entry_id`.
+    entry_load_counters: HashMap<String, Arc<PathLoadCounter>>,
+    /// Bounded destination-affinity cache keyed by `(exit_id_hash, traffic_class, dst_host_hash)`.
+    affinity_cache: HashMap<(u64, TrafficClass, u64), AffinityEntry>,
+    /// Monotonic flow nonce fed into Efraimidis-Spirakis Weighted Rendezvous hashing.
+    lb_cursor: u64,
+    /// Per-instance random seed for Efraimidis-Spirakis Weighted Rendezvous so independent
+    /// clients smoothly spread load without thundering-herd synchronization.
+    wrv_seed: u64,
     /// Keyed by `(exit_id, is_udp)` so TCP and UDP can independently respect `forbid_direct_udp` / `TransportCaps`.
     active_slots: HashMap<(String, bool), ActiveSlotState>,
     /// Whether this host can reach overlay `100.64.0.0/10` TCP endpoints directly
@@ -245,6 +799,11 @@ impl Default for SelectorInner {
             topology: VpnTopologySnapshot::default(),
             candidates_by_exit: HashMap::new(),
             metrics: HashMap::new(),
+            load_counters: HashMap::new(),
+            entry_load_counters: HashMap::new(),
+            affinity_cache: HashMap::new(),
+            lb_cursor: 0,
+            wrv_seed: rand::rng().next_u64(),
             active_slots: HashMap::new(),
             overlay_reachable: true,
             next_flow_id: 0,
@@ -282,6 +841,13 @@ impl SmartPathSelector {
         g.candidates_by_exit.shrink_to_fit();
         g.metrics.clear();
         g.metrics.shrink_to_fit();
+        g.load_counters.clear();
+        g.load_counters.shrink_to_fit();
+        g.entry_load_counters.clear();
+        g.entry_load_counters.shrink_to_fit();
+        g.affinity_cache.clear();
+        g.affinity_cache.shrink_to_fit();
+        g.lb_cursor = 0;
         g.active_slots.clear();
         g.active_slots.shrink_to_fit();
     }
@@ -292,10 +858,25 @@ impl SmartPathSelector {
         let mut g = self.inner.write();
         g.topology_epoch = g.topology_epoch.wrapping_add(1).max(1);
         let mut candidates_by_exit: HashMap<String, Vec<CandidatePath>> = HashMap::new();
+        let mut valid_path_ids: HashSet<String> = HashSet::new();
+        let mut valid_entry_ids: HashSet<String> = HashSet::new();
+
+        for entry in &topology.granted_entries {
+            valid_entry_ids.insert(entry.node_id.clone());
+            g.entry_load_counters
+                .entry(entry.node_id.clone())
+                .or_default();
+        }
 
         for exit in &topology.visible_exits {
             let paths = build_candidates_for_exit(&topology, exit);
             for p in &paths {
+                valid_path_ids.insert(p.id.clone());
+                g.load_counters.entry(p.id.clone()).or_default();
+                for hid in p.distinct_transit_hop_ids() {
+                    valid_entry_ids.insert(hid.to_string());
+                    g.entry_load_counters.entry(hid.to_string()).or_default();
+                }
                 g.metrics.entry(p.id.clone()).or_insert_with(|| {
                     // Cold-start scoring estimate ONLY — NEVER exposed in `SelectedPathSummary.rtt_ms`!
                     let estimated_rtt = match &p.kind {
@@ -324,6 +905,9 @@ impl SmartPathSelector {
                     PathHealthMetrics {
                         measured_rtt_ms: None,
                         estimated_rtt_ms: estimated_rtt,
+                        peak_rtt_ms: None,
+                        jitter_ms: 0.0,
+                        last_rtt_ms: None,
                         loss_ppm: 0,
                         consecutive_failures: 0,
                         healthy: exit.online,
@@ -335,6 +919,11 @@ impl SmartPathSelector {
             candidates_by_exit.insert(exit.node_id.clone(), paths);
         }
 
+        g.metrics.retain(|id, _| valid_path_ids.contains(id));
+        g.load_counters.retain(|id, _| valid_path_ids.contains(id));
+        g.entry_load_counters
+            .retain(|id, _| valid_entry_ids.contains(id));
+
         let policy_changed = g.topology.transit_policy != topology.transit_policy
             || g.topology.exit_transit_policies != topology.exit_transit_policies
             || g.topology.client_region_code != topology.client_region_code
@@ -345,6 +934,7 @@ impl SmartPathSelector {
             // Admin changed transit mode, explicit chains, pinned entries, protocol order,
             // or client region changed -> apply immediately without forcing a 20 s hysteresis wait!
             g.active_slots.clear();
+            g.affinity_cache.clear();
         } else {
             let valid_cands = g.candidates_by_exit.clone();
             g.active_slots.retain(|(exit_id, _), slot| {
@@ -352,6 +942,8 @@ impl SmartPathSelector {
                     .get(exit_id)
                     .is_some_and(|list| list.iter().any(|c| c.id == slot.active_path_id))
             });
+            g.affinity_cache
+                .retain(|_, entry| valid_path_ids.contains(&entry.path_id));
         }
     }
 
@@ -372,6 +964,13 @@ impl SmartPathSelector {
                     .get(exit_id)
                     .and_then(|list| list.iter().find(|c| c.id == slot.active_path_id))
                     .is_some_and(|c| !is_overlay_mhvf_candidate(c))
+            });
+            g.affinity_cache.retain(|_, entry| {
+                !candidates_by_exit.values().any(|list| {
+                    list.iter()
+                        .find(|c| c.id == entry.path_id)
+                        .is_some_and(is_overlay_mhvf_candidate)
+                })
             });
         }
     }
@@ -410,12 +1009,16 @@ impl SmartPathSelector {
     /// real measurements only.
     pub fn record_probe(&self, path_id: &str, rtt_ms: Option<u32>, loss_ppm: u32, now: Instant) {
         let mut g = self.inner.write();
+        // Guard against recreating pruned metrics after a topology shrink (P2-6).
+        if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
+            return;
+        }
         Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now);
     }
 
     /// Epoch-fenced variant of [`Self::record_probe`] that silently discards late probe
-    /// observations if `update_topology` or `purge_idle_state` advanced `topology_epoch`
-    /// while the probe was in flight (P1-11).
+    /// or dial observations if `update_topology` or `purge_idle_state` advanced `topology_epoch`
+    /// while the probe/dial was in flight (P1-11, P2-6).
     pub fn record_probe_for_epoch(
         &self,
         expected_epoch: u64,
@@ -428,8 +1031,22 @@ impl SmartPathSelector {
         if g.topology_epoch != expected_epoch {
             return false;
         }
+        if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
+            return false;
+        }
         Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now);
         true
+    }
+
+    /// Epoch-fenced variant of [`Self::mark_unhealthy`] preventing late dial failures after a
+    /// topology reload from recreating pruned metrics (P2-6).
+    pub fn mark_unhealthy_for_epoch(
+        &self,
+        expected_epoch: u64,
+        path_id: &str,
+        now: Instant,
+    ) -> bool {
+        self.record_probe_for_epoch(expected_epoch, path_id, None, 1_000_000, now)
     }
 
     fn record_probe_locked(
@@ -442,12 +1059,37 @@ impl SmartPathSelector {
         let entry = g.metrics.entry(path_id.to_string()).or_default();
         match rtt_ms {
             Some(ms) => {
+                let sample = ms.max(1) as f64;
+                let dt_secs = entry
+                    .last_updated
+                    .map(|prev_t| now.saturating_duration_since(prev_t).as_secs_f64())
+                    .unwrap_or(0.0);
+                let prev_last = entry.last_rtt_ms;
                 entry.measured_rtt_ms = Some(match entry.measured_rtt_ms {
                     // 1st real observation replaces seed completely!
                     None => ms,
                     // Subsequent real observations use EWMA over real measurements only.
                     Some(prev) => (prev + ms) / 2,
                 });
+                entry.peak_rtt_ms = Some(match entry.peak_rtt_ms {
+                    None => sample,
+                    Some(old) => {
+                        let decay = (-dt_secs / PEAK_EWMA_TAU_SECS).exp();
+                        let ewma = old * decay + sample * (1.0 - decay);
+                        sample.max(ewma)
+                    }
+                });
+                if let Some(prev_sample) = prev_last {
+                    let diff = (ms as f64 - prev_sample as f64).abs();
+                    entry.jitter_ms = if entry.measurement_gen <= 1 {
+                        diff
+                    } else {
+                        entry.jitter_ms * 0.75 + diff * 0.25
+                    };
+                } else {
+                    entry.jitter_ms = 0.0;
+                }
+                entry.last_rtt_ms = Some(ms);
                 entry.estimated_rtt_ms = None;
                 entry.loss_ppm = loss_ppm;
                 entry.consecutive_failures = 0;
@@ -456,6 +1098,9 @@ impl SmartPathSelector {
             }
             None => {
                 entry.measured_rtt_ms = None;
+                entry.peak_rtt_ms = None;
+                entry.last_rtt_ms = None;
+                entry.jitter_ms = 0.0;
                 entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
                 entry.loss_ppm = 1_000_000;
                 entry.healthy = false;
@@ -485,6 +1130,9 @@ impl SmartPathSelector {
             PathHealthMetrics {
                 measured_rtt_ms: rtt_ms,
                 estimated_rtt_ms: None,
+                peak_rtt_ms: rtt_ms.map(|ms| ms.max(1) as f64),
+                jitter_ms: 0.0,
+                last_rtt_ms: rtt_ms,
                 loss_ppm,
                 consecutive_failures: if healthy { 0 } else { 3 },
                 healthy,
@@ -492,6 +1140,79 @@ impl SmartPathSelector {
                 measurement_gen: next_gen,
             },
         );
+    }
+
+    /// Returns `true` when `exit_id` (or every TCP/IPv4-eligible candidate path reaching
+    /// `exit_id`) is marked hard-exhausted in `schedule_hint`.
+    pub fn is_exit_hard_exhausted(&self, exit_id: &str) -> bool {
+        self.is_exit_hard_exhausted_for_transport(exit_id, false, false)
+    }
+
+    /// Transport-specific exhaustion check: returns `true` when `exit_id` itself is
+    /// `hard_exhausted` OR when at least one candidate path is permitted & capable for
+    /// `(require_udp, require_ipv6)` (honoring `overlay_reachable`, `forbid_direct_udp`,
+    /// and `TransportCaps`) and EVERY such transport-eligible candidate is hard-exhausted.
+    ///
+    /// A TCP-capable direct candidate therefore NEVER masks exhaustion of the only
+    /// permitted UDP relay for `exit_id`!
+    pub fn is_exit_hard_exhausted_for_transport(
+        &self,
+        exit_id: &str,
+        require_udp: bool,
+        require_ipv6: bool,
+    ) -> bool {
+        let g = self.inner.read();
+        if let Some(ex) = g
+            .topology
+            .visible_exits
+            .iter()
+            .find(|e| e.node_id == exit_id)
+        {
+            if ex.schedule_hint.is_hard_exhausted() {
+                return true;
+            }
+        }
+        let Some(cands) = g.candidates_by_exit.get(exit_id) else {
+            return false;
+        };
+        if cands.is_empty() {
+            return false;
+        }
+        let policy = g.topology.effective_transit_policy_for_exit(exit_id);
+        let forbid_direct_udp = policy.forbid_direct_udp;
+        let overlay_reachable = g.overlay_reachable;
+        let mut any_transport_eligible = false;
+        for c in cands {
+            if !candidate_supports_transport(
+                c,
+                overlay_reachable,
+                forbid_direct_udp,
+                require_udp,
+                require_ipv6,
+            ) {
+                continue;
+            }
+            any_transport_eligible = true;
+            if path_bottleneck_factors(&g, c).is_some() {
+                return false;
+            }
+        }
+        any_transport_eligible
+    }
+
+    /// Acquire a deferred [`FlowLoadLease`] for an already-selected `path_id` once flow-mode
+    /// forwarding is confirmed (P2-2).
+    pub fn acquire_lease_for_path(
+        &self,
+        path_id: &str,
+        traffic_class: TrafficClass,
+    ) -> Option<Arc<FlowLoadLease>> {
+        let mut g = self.inner.write();
+        let path = g
+            .candidates_by_exit
+            .values()
+            .find_map(|list| list.iter().find(|c| c.id == path_id).cloned())?;
+        Some(Self::acquire_lease_locked(&mut g, &path, traffic_class))
     }
 
     /// Inspect the current [`PathHealthMetrics`] for `path_id` (primarily for diagnostics/tests).
@@ -523,9 +1244,11 @@ impl SmartPathSelector {
         let mut norm = g.topology.clone();
         for ex in &mut norm.visible_exits {
             ex.rtt_ms = None;
+            ex.schedule_hint.clear_dynamic_telemetry();
         }
         for en in &mut norm.granted_entries {
             en.rtt_ms = None;
+            en.schedule_hint.clear_dynamic_telemetry();
         }
         let mut h = Sha256::new();
         h.update(b"mh-smart-topo-fp-v1\0");
@@ -609,6 +1332,28 @@ impl SmartPathSelector {
         now: Instant,
     ) -> Option<CandidatePath> {
         let mut g = self.inner.write();
+        self.evaluate_and_select_with_failover_locked(
+            &mut g,
+            exit_id,
+            require_udp,
+            require_ipv6,
+            excluded,
+            hint,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_and_select_with_failover_locked(
+        &self,
+        g: &mut SelectorInner,
+        exit_id: &str,
+        require_udp: bool,
+        require_ipv6: bool,
+        excluded: &HashSet<String>,
+        hint: &SmartFailoverHint,
+        now: Instant,
+    ) -> Option<CandidatePath> {
         let policy = g.topology.effective_transit_policy_for_exit(exit_id).clone();
         let transit_mode = policy.mode;
         let forbid_direct_udp = policy.forbid_direct_udp;
@@ -617,19 +1362,25 @@ impl SmartPathSelector {
         let overlay_reachable = g.overlay_reachable;
         let candidates = g.candidates_by_exit.get(exit_id)?.clone();
 
-        let all_eligible: Vec<CandidatePath> = candidates
+        let all_eligible: Vec<(CandidatePath, PathBottleneckFactors)> = candidates
             .into_iter()
-            .filter(|c| {
+            .filter_map(|c| {
                 if excluded.contains(&c.id) {
-                    return false;
+                    return None;
                 }
-                if !overlay_reachable && is_overlay_mhvf_candidate(c) {
-                    return false;
+                if !candidate_supports_transport(
+                    &c,
+                    overlay_reachable,
+                    forbid_direct_udp,
+                    require_udp,
+                    require_ipv6,
+                ) {
+                    return None;
                 }
-                if require_udp && forbid_direct_udp && c.is_direct {
-                    return false;
-                }
-                c.caps.can_handle(require_udp, true, require_ipv6)
+                // Strictly exclude any candidate whose Entry hop(s) or Exit is hard-exhausted
+                // (even for pinned routes!).
+                let factors = path_bottleneck_factors(g, &c)?;
+                Some((c, factors))
             })
             .collect();
 
@@ -637,16 +1388,23 @@ impl SmartPathSelector {
             return None;
         }
 
-        let score_of = |c: &CandidatePath, metrics: &HashMap<String, PathHealthMetrics>| -> (bool, u64) {
+        let score_of = |c: &CandidatePath,
+                        factors: PathBottleneckFactors,
+                        metrics: &HashMap<String, PathHealthMetrics>|
+         -> (bool, u64) {
             let m = metrics.get(&c.id).cloned().unwrap_or_default();
             let eff_healthy = m.healthy
                 || m.last_updated
                     .is_some_and(|t| now.saturating_duration_since(t) >= UNHEALTHY_COOLDOWN);
-            (
-                eff_healthy,
-                m.score_ms(c.policy_rank)
-                    .saturating_add(c.cross_zone_penalty_ms),
-            )
+            let base = m
+                .score_ms(c.policy_rank)
+                .saturating_add(c.cross_zone_penalty_ms);
+            let mult = (factors.priority_factor
+                * factors.headroom.sqrt()
+                * (0.5 + 0.5 * factors.quota_factor.sqrt()))
+            .max(1e-3);
+            let eff_score = ((base as f64) / mult).round().max(1.0) as u64;
+            (eff_healthy, eff_score)
         };
 
         // Failover route-diversity narrowing:
@@ -655,14 +1413,15 @@ impl SmartPathSelector {
         //    authorized Auto fallback) before trying yet another transport on the same broken chain.
         // 2. Otherwise, when reserving a final failover attempt for Direct in Auto mode (only
         //    when NOT governed by explicit chains!), narrow to healthy Direct candidates.
-        let eligible: Vec<CandidatePath> = if !hint.avoid_route_ids.is_empty() {
-            let distinct_healthy: Vec<CandidatePath> = all_eligible
+        let eligible: Vec<(CandidatePath, PathBottleneckFactors)> = if !hint.avoid_route_ids.is_empty()
+        {
+            let distinct_healthy: Vec<(CandidatePath, PathBottleneckFactors)> = all_eligible
                 .iter()
-                .filter(|c| {
+                .filter(|(c, f)| {
                     let is_avoided = c
                         .failover_route_key()
                         .is_some_and(|rid| hint.avoid_route_ids.contains(rid));
-                    !is_avoided && score_of(c, &g.metrics).0
+                    !is_avoided && score_of(c, *f, &g.metrics).0
                 })
                 .cloned()
                 .collect();
@@ -675,9 +1434,9 @@ impl SmartPathSelector {
             && transit_mode == TransitPolicyMode::Auto
             && !explicit_chains_active
         {
-            let healthy_direct: Vec<CandidatePath> = all_eligible
+            let healthy_direct: Vec<(CandidatePath, PathBottleneckFactors)> = all_eligible
                 .iter()
-                .filter(|c| c.is_direct && score_of(c, &g.metrics).0)
+                .filter(|(c, f)| c.is_direct && score_of(c, *f, &g.metrics).0)
                 .cloned()
                 .collect();
             if !healthy_direct.is_empty() {
@@ -701,8 +1460,8 @@ impl SmartPathSelector {
         // of the least-recently-failed candidate after `ALL_UNHEALTHY_RETRY_COOLDOWN`.
         let best = eligible
             .iter()
-            .filter_map(|c| {
-                let (healthy, score) = score_of(c, metrics);
+            .filter_map(|(c, f)| {
+                let (healthy, score) = score_of(c, *f, metrics);
                 if healthy {
                     Some((c, c.chain_tier, score))
                 } else {
@@ -713,17 +1472,12 @@ impl SmartPathSelector {
             .or_else(|| {
                 eligible
                     .iter()
-                    .filter_map(|c| {
+                    .filter_map(|(c, f)| {
                         let m = metrics.get(&c.id)?;
                         let updated = m.last_updated?;
                         if now.saturating_duration_since(updated) >= ALL_UNHEALTHY_RETRY_COOLDOWN {
-                            Some((
-                                c,
-                                c.chain_tier,
-                                updated,
-                                m.score_ms(c.policy_rank)
-                                    .saturating_add(c.cross_zone_penalty_ms),
-                            ))
+                            let (_, score) = score_of(c, *f, metrics);
+                            Some((c, c.chain_tier, updated, score))
                         } else {
                             None
                         }
@@ -747,8 +1501,8 @@ impl SmartPathSelector {
             }
             Some(slot) => {
                 // Check if current active path is still eligible and healthy
-                let cur_eligible = eligible.iter().find(|c| c.id == slot.active_path_id);
-                let cur_status = cur_eligible.map(|c| (c.chain_tier, score_of(c, metrics)));
+                let cur_eligible = eligible.iter().find(|(c, _)| c.id == slot.active_path_id);
+                let cur_status = cur_eligible.map(|(c, f)| (c.chain_tier, score_of(c, *f, metrics)));
 
                 match cur_status {
                     Some((cur_tier, (true, cur_score))) => {
@@ -808,7 +1562,7 @@ impl SmartPathSelector {
                         }
                     }
                     _ => {
-                        // Active path became unhealthy, excluded on failover, or removed by policy -> immediate failover!
+                        // Active path became unhealthy, hard-exhausted, excluded on failover, or removed by policy -> immediate failover!
                         slot.active_path_id = best.0.id.clone();
                         slot.challenger_path_id = None;
                         slot.challenger_since = None;
@@ -818,7 +1572,86 @@ impl SmartPathSelector {
             }
         };
 
-        eligible.into_iter().find(|c| c.id == chosen_id)
+        eligible
+            .into_iter()
+            .find(|(c, _)| c.id == chosen_id)
+            .map(|(c, _)| c)
+    }
+
+    fn acquire_lease_locked(
+        g: &mut SelectorInner,
+        path: &CandidatePath,
+        traffic_class: TrafficClass,
+    ) -> Arc<FlowLoadLease> {
+        let path_counter = Arc::clone(g.load_counters.entry(path.id.clone()).or_default());
+        let hop_ids: Vec<String> = path
+            .distinct_transit_hop_ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let entry_counters = hop_ids
+            .into_iter()
+            .map(|hid| Arc::clone(g.entry_load_counters.entry(hid).or_default()))
+            .collect();
+        FlowLoadLease::acquire(path.id.clone(), traffic_class, path_counter, entry_counters)
+    }
+
+    fn denial_reason_locked(g: &SelectorInner, exit_id: &str, require_udp: bool) -> String {
+        let policy = g.topology.effective_transit_policy_for_exit(exit_id);
+        if policy.mode != TransitPolicyMode::DirectOnly && !policy.fallback_to_auto {
+            format!(
+                "strict transit chain policy denied exit '{exit_id}': no eligible healthy transit chain and fallback_to_auto=false"
+            )
+        } else if !g.topology.allow_direct_exit {
+            format!(
+                "transit policy denied exit '{exit_id}': allow_direct_exit=false and no eligible healthy entry relay"
+            )
+        } else if require_udp && policy.forbid_direct_udp {
+            format!(
+                "transit policy denied UDP for exit '{exit_id}': forbid_direct_udp=true and no eligible UDP relay"
+            )
+        } else {
+            format!("no eligible healthy path available for exit '{exit_id}'")
+        }
+    }
+
+    /// Side-effect-free (no load-lease or `total_flows` bump) route evaluation returning
+    /// [`SmartRouteDecision`] for metadata/status inspection (`PolicyGroupManager::resolve`).
+    pub(crate) fn evaluate_decision_unleased(
+        &self,
+        exit_id: &str,
+        require_udp: bool,
+        require_ipv6: bool,
+        now: Instant,
+    ) -> SmartRouteDecision {
+        let governed = {
+            let g = self.inner.read();
+            g.candidates_by_exit.contains_key(exit_id)
+                || g.topology.visible_exits.iter().any(|e| e.node_id == exit_id)
+        };
+        if !governed {
+            return SmartRouteDecision::NoPolicy;
+        }
+        if let Some(path) = self.evaluate_and_select(exit_id, require_udp, require_ipv6, now) {
+            let g = self.inner.read();
+            let traffic_class = if require_udp {
+                TrafficClass::RealtimeUdp
+            } else {
+                TrafficClass::Interactive
+            };
+            return SmartRouteDecision::Selected(StickyFlowBinding {
+                flow_id: 0,
+                path,
+                credential_rev: g.topology.credential_rev,
+                user_token: g.topology.user_vpn_token,
+                bound_at: now,
+                traffic_class,
+                load_lease: None,
+                topology_epoch: g.topology_epoch,
+            });
+        }
+        let g = self.inner.read();
+        SmartRouteDecision::Denied(Self::denial_reason_locked(&g, exit_id, require_udp))
     }
 
     /// Evaluate and bind a sticky flow returning an explicit [`SmartRouteDecision`] that
@@ -870,23 +1703,79 @@ impl SmartPathSelector {
             return SmartRouteDecision::Selected(binding);
         }
         let g = self.inner.read();
-        let policy = g.topology.effective_transit_policy_for_exit(exit_id);
-        let reason = if policy.mode != TransitPolicyMode::DirectOnly && !policy.fallback_to_auto {
-            format!(
-                "strict transit chain policy denied exit '{exit_id}': no eligible healthy transit chain and fallback_to_auto=false"
-            )
-        } else if !g.topology.allow_direct_exit {
-            format!(
-                "transit policy denied exit '{exit_id}': allow_direct_exit=false and no eligible healthy entry relay"
-            )
-        } else if require_udp && policy.forbid_direct_udp {
-            format!(
-                "transit policy denied UDP for exit '{exit_id}': forbid_direct_udp=true and no eligible UDP relay"
-            )
-        } else {
-            format!("no eligible healthy path available for exit '{exit_id}'")
+        SmartRouteDecision::Denied(Self::denial_reason_locked(&g, exit_id, require_udp))
+    }
+
+    /// Traffic-class-aware variant of [`Self::bind_sticky_flow_decision`] combining
+    /// multi-factor Peak-EWMA + capacity/quota/priority scoring, Efraimidis-Spirakis
+    /// Weighted Rendezvous, destination affinity, and fail-closed policy enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_sticky_flow_decision_classified(
+        &self,
+        exit_id: &str,
+        traffic_class: TrafficClass,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        require_udp: bool,
+        require_ipv6: bool,
+        excluded: &HashSet<String>,
+        hint: &SmartFailoverHint,
+        now: Instant,
+    ) -> SmartRouteDecision {
+        self.bind_sticky_flow_decision_classified_ex(
+            exit_id,
+            traffic_class,
+            dst_host,
+            dst_port,
+            require_udp,
+            require_ipv6,
+            excluded,
+            hint,
+            true,
+            now,
+        )
+    }
+
+    /// Extended variant allowing deferred [`FlowLoadLease`] acquisition (`acquire_lease = false`)
+    /// so TUN UDP resolution can check native L3 fast-path before committing a flow lease (P2-2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_sticky_flow_decision_classified_ex(
+        &self,
+        exit_id: &str,
+        traffic_class: TrafficClass,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        require_udp: bool,
+        require_ipv6: bool,
+        excluded: &HashSet<String>,
+        hint: &SmartFailoverHint,
+        acquire_lease: bool,
+        now: Instant,
+    ) -> SmartRouteDecision {
+        let governed = {
+            let g = self.inner.read();
+            g.candidates_by_exit.contains_key(exit_id)
+                || g.topology.visible_exits.iter().any(|e| e.node_id == exit_id)
         };
-        SmartRouteDecision::Denied(reason)
+        if !governed {
+            return SmartRouteDecision::NoPolicy;
+        }
+        if let Some(binding) = self.bind_sticky_flow_classified_inner(
+            exit_id,
+            traffic_class,
+            dst_host,
+            dst_port,
+            require_udp,
+            require_ipv6,
+            excluded,
+            hint,
+            acquire_lease,
+            now,
+        ) {
+            return SmartRouteDecision::Selected(binding);
+        }
+        let g = self.inner.read();
+        SmartRouteDecision::Denied(Self::denial_reason_locked(&g, exit_id, require_udp))
     }
 
     /// Create a sticky binding for a newly initiated TCP/UDP flow.
@@ -946,6 +1835,9 @@ impl SmartPathSelector {
     }
 
     /// Create a sticky binding with rich [`SmartFailoverHint`] route-diversity options.
+    ///
+    /// Evaluates candidate selection and acquires the [`FlowLoadLease`] inside a single
+    /// write lock so concurrent topology updates cannot observe a TOCTOU gap (P2-12).
     pub fn bind_sticky_flow_with_failover(
         &self,
         exit_id: &str,
@@ -955,7 +1847,9 @@ impl SmartPathSelector {
         hint: &SmartFailoverHint,
         now: Instant,
     ) -> Option<StickyFlowBinding> {
-        let path = self.evaluate_and_select_with_failover(
+        let mut g = self.inner.write();
+        let path = self.evaluate_and_select_with_failover_locked(
+            &mut g,
             exit_id,
             require_udp,
             require_ipv6,
@@ -963,25 +1857,595 @@ impl SmartPathSelector {
             hint,
             now,
         )?;
-        let mut g = self.inner.write();
+        let traffic_class = if require_udp {
+            TrafficClass::RealtimeUdp
+        } else {
+            TrafficClass::Interactive
+        };
         g.next_flow_id = g.next_flow_id.saturating_add(1);
+        let lease = Self::acquire_lease_locked(&mut g, &path, traffic_class);
         Some(StickyFlowBinding {
             flow_id: g.next_flow_id,
             path,
             credential_rev: g.topology.credential_rev,
             user_token: g.topology.user_vpn_token,
             bound_at: now,
+            traffic_class,
+            load_lease: Some(lease),
+            topology_epoch: g.topology_epoch,
         })
+    }
+
+    /// Traffic-class-aware Peak-EWMA + Jitter EWMA + multi-factor capacity/quota/priority
+    /// scoring + Efraimidis-Spirakis Weighted Rendezvous + destination affinity.
+    ///
+    /// Preserves 100% of Admin `TransitPolicy` rules (`PinChain`, `DirectOnly`,
+    /// `allow_direct_exit`, `forbid_direct_udp`, `fallback_to_auto`, `TransportCaps`,
+    /// `overlay_reachable`, and cross-zone penalties), while strictly excluding
+    /// `hard_exhausted` hops even on pinned routes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_sticky_flow_classified(
+        &self,
+        exit_id: &str,
+        traffic_class: TrafficClass,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        require_udp: bool,
+        require_ipv6: bool,
+        excluded: &HashSet<String>,
+        hint: &SmartFailoverHint,
+        now: Instant,
+    ) -> Option<StickyFlowBinding> {
+        self.bind_sticky_flow_classified_inner(
+            exit_id,
+            traffic_class,
+            dst_host,
+            dst_port,
+            require_udp,
+            require_ipv6,
+            excluded,
+            hint,
+            true,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_sticky_flow_classified_inner(
+        &self,
+        exit_id: &str,
+        traffic_class: TrafficClass,
+        dst_host: Option<&str>,
+        dst_port: u16,
+        require_udp: bool,
+        require_ipv6: bool,
+        excluded: &HashSet<String>,
+        hint: &SmartFailoverHint,
+        acquire_lease: bool,
+        now: Instant,
+    ) -> Option<StickyFlowBinding> {
+        let mut g = self.inner.write();
+        let policy = g.topology.effective_transit_policy_for_exit(exit_id).clone();
+        let transit_mode = policy.mode;
+        let forbid_direct_udp = policy.forbid_direct_udp;
+        let explicit_chains_active = transit_mode != TransitPolicyMode::DirectOnly
+            && (!policy.transit_chains.is_empty() || !policy.fallback_to_auto);
+        let overlay_reachable = g.overlay_reachable;
+        let candidates = g.candidates_by_exit.get(exit_id)?.clone();
+
+        let all_eligible: Vec<(CandidatePath, PathBottleneckFactors)> = candidates
+            .into_iter()
+            .filter_map(|c| {
+                if excluded.contains(&c.id) {
+                    return None;
+                }
+                if !candidate_supports_transport(
+                    &c,
+                    overlay_reachable,
+                    forbid_direct_udp,
+                    require_udp,
+                    require_ipv6,
+                ) {
+                    return None;
+                }
+                // Strictly exclude candidates with any hard-exhausted Entry hop or Exit!
+                let factors = path_bottleneck_factors(&g, &c)?;
+                Some((c, factors))
+            })
+            .collect();
+
+        if all_eligible.is_empty() {
+            return None;
+        }
+
+        let is_healthy_at = |c: &CandidatePath, metrics: &HashMap<String, PathHealthMetrics>| -> bool {
+            let m = metrics.get(&c.id);
+            m.map_or(true, |m| {
+                m.healthy
+                    || m.last_updated
+                        .is_some_and(|t| now.saturating_duration_since(t) >= UNHEALTHY_COOLDOWN)
+            })
+        };
+
+        // Preserve identical failover route-diversity narrowing.
+        let eligible: Vec<(CandidatePath, PathBottleneckFactors)> = if !hint.avoid_route_ids.is_empty()
+        {
+            let distinct_healthy: Vec<(CandidatePath, PathBottleneckFactors)> = all_eligible
+                .iter()
+                .filter(|(c, _)| {
+                    let is_avoided = c
+                        .failover_route_key()
+                        .is_some_and(|rid| hint.avoid_route_ids.contains(rid));
+                    !is_avoided && is_healthy_at(c, &g.metrics)
+                })
+                .cloned()
+                .collect();
+            if !distinct_healthy.is_empty() {
+                distinct_healthy
+            } else {
+                all_eligible
+            }
+        } else if hint.prefer_direct_fallback
+            && transit_mode == TransitPolicyMode::Auto
+            && !explicit_chains_active
+        {
+            let healthy_direct: Vec<(CandidatePath, PathBottleneckFactors)> = all_eligible
+                .iter()
+                .filter(|(c, _)| c.is_direct && is_healthy_at(c, &g.metrics))
+                .cloned()
+                .collect();
+            if !healthy_direct.is_empty() {
+                healthy_direct
+            } else {
+                all_eligible
+            }
+        } else {
+            all_eligible
+        };
+
+        let healthy_indices: Vec<usize> = eligible
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (c, _))| is_healthy_at(c, &g.metrics).then_some(idx))
+            .collect();
+
+        let chosen_idx: usize = if healthy_indices.is_empty() {
+            // Unchanged half-open retry when EVERY eligible candidate is unhealthy.
+            eligible
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (c, _))| {
+                    let m = g.metrics.get(&c.id)?;
+                    let updated = m.last_updated?;
+                    if now.saturating_duration_since(updated) >= ALL_UNHEALTHY_RETRY_COOLDOWN {
+                        Some((
+                            idx,
+                            c.chain_tier,
+                            updated,
+                            m.score_ms(c.policy_rank)
+                                .saturating_add(c.cross_zone_penalty_ms),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|&(_, tier, updated, score)| (tier, updated, score))
+                .map(|(idx, _, _, _)| idx)?
+        } else {
+            // 1. Honor strict chain priority tier first (Primary -> Backup -> Auto fallback).
+            let min_tier = healthy_indices
+                .iter()
+                .map(|&idx| eligible[idx].0.chain_tier)
+                .min()?;
+            let mut tier_indices: Vec<usize> = healthy_indices
+                .into_iter()
+                .filter(|&idx| eligible[idx].0.chain_tier == min_tier)
+                .collect();
+
+            // 2. For Bulk traffic: exclude `InteractiveOnly` hops whenever ANY non-`InteractiveOnly`
+            //    eligible candidate exists in this tier!
+            if traffic_class == TrafficClass::Bulk
+                && tier_indices.iter().any(|&idx| !eligible[idx].1.interactive_only)
+            {
+                tier_indices.retain(|&idx| !eligible[idx].1.interactive_only);
+            }
+
+            // 3. Cross-zone preference: when healthy same-zone (zero cross-zone penalty) candidates
+            //    with usable headroom & quota exist, keep traffic inside the same-zone tier rather
+            //    than leaking Bulk/Interactive directly across partitioned borders.
+            if tier_indices.iter().any(|&idx| {
+                eligible[idx].0.cross_zone_penalty_ms == 0
+                    && eligible[idx].1.headroom > 0.10
+                    && eligible[idx].1.quota_factor > 0.05
+            }) {
+                tier_indices.retain(|&idx| eligible[idx].0.cross_zone_penalty_ms == 0);
+            }
+
+            // 4. Compute multi-factor class weight for each candidate in `tier_indices`.
+            let scored_all: Vec<(usize, f64)> = tier_indices
+                .into_iter()
+                .map(|idx| {
+                    let (ref c, factors) = eligible[idx];
+                    let m = g.metrics.get(&c.id).cloned().unwrap_or_default();
+                    let local_bulk = {
+                        let hops = c.distinct_transit_hop_ids();
+                        if hops.is_empty() {
+                            g.load_counters
+                                .get(&c.id)
+                                .map(|cnt| cnt.snapshot().1)
+                                .unwrap_or(0)
+                        } else {
+                            hops.into_iter()
+                                .map(|hid| {
+                                    g.entry_load_counters
+                                        .get(hid)
+                                        .map(|cnt| cnt.snapshot().1)
+                                        .unwrap_or(0)
+                                })
+                                .max()
+                                .unwrap_or(0)
+                        }
+                    };
+                    let w = candidate_weight(c, &m, factors, traffic_class, local_bulk);
+                    (idx, w)
+                })
+                .collect();
+
+            let max_weight = scored_all
+                .iter()
+                .map(|&(_, w)| w)
+                .fold(0.0_f64, f64::max);
+
+            let affinity_key = if traffic_class != TrafficClass::Bulk {
+                dst_host
+                    .map(|h| h.trim().trim_end_matches('.'))
+                    .filter(|h| !h.is_empty())
+                    .map(|h| {
+                        (
+                            hash_str_u64(exit_id),
+                            traffic_class,
+                            hash_host_ascii_lower_u64(h),
+                        )
+                    })
+            } else {
+                None
+            };
+
+            // 5. Destination affinity reuse (60s TTL for Interactive / RealtimeUdp, never for Bulk)
+            //    as long as the cached path remains eligible and >= 50% of the best candidate weight.
+            let affinity_hit = affinity_key.and_then(|key| {
+                let cached = g.affinity_cache.get(&key)?;
+                if now.saturating_duration_since(cached.last_used) > AFFINITY_TTL {
+                    return None;
+                }
+                scored_all.iter().find_map(|&(idx, w)| {
+                    if eligible[idx].0.id == cached.path_id
+                        && w >= max_weight * AFFINITY_MIN_WEIGHT_RATIO
+                    {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            let picked_idx = if let Some(hit_idx) = affinity_hit {
+                hit_idx
+            } else {
+                // 6. Deduplicate multiple protocols per physical node/route so an Entry exposing
+                //    3 protocols does not receive 3x weight over a 1-protocol Entry.
+                let mut best_by_node: HashMap<String, (usize, f64)> =
+                    HashMap::with_capacity(scored_all.len());
+                for &(idx, w) in &scored_all {
+                    let c = &eligible[idx].0;
+                    let node_key = match &c.kind {
+                        CandidatePathKind::ChainTransit { route_id, .. } => {
+                            format!("chain:{route_id}")
+                        }
+                        CandidatePathKind::EntryTransit { entry_id, .. } => {
+                            format!("entry:{entry_id}")
+                        }
+                        CandidatePathKind::DirectOverlayMhvf { .. }
+                        | CandidatePathKind::DirectExitEndpoint { .. } => "direct".to_string(),
+                    };
+                    match best_by_node.get_mut(&node_key) {
+                        None => {
+                            best_by_node.insert(node_key, (idx, w));
+                        }
+                        Some(cur) => {
+                            let replace = w > cur.1 + 1e-12
+                                || ((w - cur.1).abs() <= 1e-12
+                                    && (c.policy_rank < eligible[cur.0].0.policy_rank
+                                        || (c.policy_rank == eligible[cur.0].0.policy_rank
+                                            && c.id < eligible[cur.0].0.id)));
+                            if replace {
+                                *cur = (idx, w);
+                            }
+                        }
+                    }
+                }
+
+                // 7. Near-optimal weight pool filter.
+                let pool_floor = match traffic_class {
+                    TrafficClass::Bulk => BULK_POOL_WEIGHT_FLOOR,
+                    TrafficClass::Interactive | TrafficClass::RealtimeUdp => {
+                        INTERACTIVE_POOL_WEIGHT_FLOOR
+                    }
+                };
+                let mut pool: Vec<(usize, f64)> = best_by_node
+                    .into_values()
+                    .filter(|&(_, w)| w >= max_weight * pool_floor)
+                    .collect();
+                if pool.is_empty() {
+                    pool = scored_all;
+                }
+                pool.sort_by(|&(a, _), &(b, _)| {
+                    eligible[a]
+                        .0
+                        .policy_rank
+                        .cmp(&eligible[b].0.policy_rank)
+                        .then_with(|| eligible[a].0.id.cmp(&eligible[b].0.id))
+                });
+
+                if pool.len() == 1 {
+                    pool[0].0
+                } else {
+                    // 8. Efraimidis-Spirakis Weighted Rendezvous: argmin_i(-ln(U_i) / weight_i)
+                    //    O(N), deterministic per flow, smooth anti-flapping across independent clients!
+                    let flow_nonce = g.lb_cursor;
+                    g.lb_cursor = g.lb_cursor.wrapping_add(1);
+                    let dst_hash = dst_host.map(hash_host_ascii_lower_u64).unwrap_or(0)
+                        ^ (dst_port as u64).rotate_left(17);
+                    let seed = g.wrv_seed;
+
+                    let mut best_idx = pool[0].0;
+                    let mut best_key = f64::INFINITY;
+                    for &(idx, weight) in &pool {
+                        let u = wrv_uniform_open01(seed, dst_hash, flow_nonce, &eligible[idx].0.id);
+                        let key = -u.ln() / weight.max(1e-12);
+                        if key < best_key {
+                            best_key = key;
+                            best_idx = idx;
+                        }
+                    }
+                    best_idx
+                }
+            };
+
+            if let Some(key) = affinity_key {
+                if !g.affinity_cache.contains_key(&key)
+                    && g.affinity_cache.len() >= MAX_AFFINITY_ENTRIES
+                {
+                    g.affinity_cache
+                        .retain(|_, v| now.saturating_duration_since(v.last_used) <= AFFINITY_TTL);
+                    if g.affinity_cache.len() >= MAX_AFFINITY_ENTRIES {
+                        if let Some(oldest_key) = g
+                            .affinity_cache
+                            .iter()
+                            .min_by_key(|(_, v)| v.last_used)
+                            .map(|(&k, _)| k)
+                        {
+                            g.affinity_cache.remove(&oldest_key);
+                        }
+                    }
+                }
+                g.affinity_cache.insert(
+                    key,
+                    AffinityEntry {
+                        path_id: eligible[picked_idx].0.id.clone(),
+                        last_used: now,
+                    },
+                );
+            }
+
+            picked_idx
+        };
+
+        let (path, _) = eligible.into_iter().nth(chosen_idx)?;
+        g.next_flow_id = g.next_flow_id.saturating_add(1);
+        let lease = if acquire_lease {
+            Some(Self::acquire_lease_locked(&mut g, &path, traffic_class))
+        } else {
+            None
+        };
+        Some(StickyFlowBinding {
+            flow_id: g.next_flow_id,
+            path,
+            credential_rev: g.topology.credential_rev,
+            user_token: g.topology.user_vpn_token,
+            bound_at: now,
+            traffic_class,
+            load_lease: lease,
+            topology_epoch: g.topology_epoch,
+        })
+    }
+
+    /// Return current atomic load counts `(interactive, bulk, udp, total_flows)` for `path_id`.
+    pub fn load_counts_for_path(&self, path_id: &str) -> (u32, u32, u32, u64) {
+        self.inner
+            .read()
+            .load_counters
+            .get(path_id)
+            .map(|c| c.snapshot())
+            .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Return current aggregate atomic load counts `(interactive, bulk, udp, total_flows)` for `entry_id`.
+    pub fn entry_load_counts(&self, entry_id: &str) -> (u32, u32, u32, u64) {
+        self.inner
+            .read()
+            .entry_load_counters
+            .get(entry_id)
+            .map(|c| c.snapshot())
+            .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Return the currently known client region code from the active topology snapshot (if any).
+    pub fn client_region_code(&self) -> Option<String> {
+        self.inner
+            .read()
+            .topology
+            .client_region_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Return live per-entry concurrency, RTT, and health telemetry for LocalAPI / Desktop UI.
+    pub fn entry_load_summaries(&self) -> Vec<EntryLoadSummary> {
+        let g = self.inner.read();
+        let now = Instant::now();
+        let mut out = Vec::with_capacity(g.topology.granted_entries.len());
+
+        struct EntryCandAgg {
+            best_healthy_proto: Option<(u64, String)>,
+            best_any_proto: Option<(u32, String)>,
+            best_healthy_rtt: Option<u32>,
+            best_any_rtt: Option<u32>,
+            any_candidate: bool,
+            any_healthy: bool,
+        }
+
+        let mut agg_by_entry: HashMap<&str, EntryCandAgg> = HashMap::new();
+        for cands in g.candidates_by_exit.values() {
+            for c in cands {
+                let Some(eid) = c.entry_id.as_deref() else {
+                    continue;
+                };
+                if !g.overlay_reachable && is_overlay_mhvf_candidate(c) {
+                    continue;
+                }
+                let agg = agg_by_entry.entry(eid).or_insert(EntryCandAgg {
+                    best_healthy_proto: None,
+                    best_any_proto: None,
+                    best_healthy_rtt: None,
+                    best_any_rtt: None,
+                    any_candidate: false,
+                    any_healthy: false,
+                });
+                agg.any_candidate = true;
+                let m = g.metrics.get(&c.id);
+                let eff_healthy = m.map_or(true, |m| {
+                    m.healthy
+                        || m.last_updated
+                            .is_some_and(|t| now.saturating_duration_since(t) >= UNHEALTHY_COOLDOWN)
+                });
+                let score = m
+                    .map(|m| m.score_ms(c.policy_rank))
+                    .unwrap_or_else(|| PathHealthMetrics::default().score_ms(c.policy_rank));
+                let measured_rtt = m.and_then(|m| m.measured_rtt_ms);
+
+                if agg
+                    .best_any_proto
+                    .as_ref()
+                    .is_none_or(|(pr, _)| c.policy_rank < *pr)
+                {
+                    agg.best_any_proto = Some((c.policy_rank, c.protocol.clone()));
+                }
+                if let Some(rtt) = measured_rtt {
+                    agg.best_any_rtt = Some(agg.best_any_rtt.map_or(rtt, |prev| prev.min(rtt)));
+                }
+                if eff_healthy {
+                    agg.any_healthy = true;
+                    if agg
+                        .best_healthy_proto
+                        .as_ref()
+                        .is_none_or(|(sc, _)| score < *sc)
+                    {
+                        agg.best_healthy_proto = Some((score, c.protocol.clone()));
+                    }
+                    if let Some(rtt) = measured_rtt {
+                        agg.best_healthy_rtt =
+                            Some(agg.best_healthy_rtt.map_or(rtt, |prev| prev.min(rtt)));
+                    }
+                }
+            }
+        }
+
+        for entry in &g.topology.granted_entries {
+            let agg = agg_by_entry.get(entry.node_id.as_str());
+            let protocol = agg
+                .and_then(|a| {
+                    a.best_healthy_proto
+                        .as_ref()
+                        .map(|(_, p)| p.clone())
+                        .or_else(|| a.best_any_proto.as_ref().map(|(_, p)| p.clone()))
+                })
+                .or_else(|| entry.endpoints.first().map(|ep| ep.protocol.clone()))
+                .unwrap_or_default();
+            let rtt_ms = agg.and_then(|a| a.best_healthy_rtt.or(a.best_any_rtt));
+            let (active_interactive, active_bulk, active_udp, total_flows) = g
+                .entry_load_counters
+                .get(&entry.node_id)
+                .map(|c| c.snapshot())
+                .unwrap_or((0, 0, 0, 0));
+            let healthy = entry.online
+                && !entry.schedule_hint.is_hard_exhausted()
+                && agg.map_or(true, |a| !a.any_candidate || a.any_healthy);
+
+            out.push(EntryLoadSummary {
+                entry_id: entry.node_id.clone(),
+                entry_name: entry.name.clone(),
+                protocol,
+                rtt_ms,
+                active_interactive,
+                active_bulk,
+                active_udp,
+                total_flows,
+                healthy,
+            });
+        }
+
+        out
     }
 
     /// Return clean UI summary for `exit_id` (TCP primary path).
     ///
-    /// Exposes ONLY real `measured_rtt_ms` (`None` until an actual probe or dial succeeds).
+    /// Exposes ONLY real `measured_rtt_ms` (`None` until an actual probe or dial succeeds),
+    /// and scopes `active_flows` & dominant `traffic_class` strictly to the `chosen`
+    /// candidate/entry (never summing across different entries for the same exit — P2-5).
     pub fn selected_path_summary(&self, exit_id: &str) -> Option<SelectedPathSummary> {
         let now = Instant::now();
         let chosen = self.evaluate_and_select(exit_id, false, false, now)?;
         let g = self.inner.read();
         let rtt_ms = g.metrics.get(&chosen.id).and_then(|m| m.measured_rtt_ms);
+        let (act_i, act_b, act_u) = if let Some(ref eid) = chosen.entry_id {
+            let (mut i_sum, mut b_sum, mut u_sum) = (0u32, 0u32, 0u32);
+            if let Some(cands) = g.candidates_by_exit.get(exit_id) {
+                for c in cands {
+                    if c.entry_id.as_deref() == Some(eid.as_str())
+                        && c.chain_name == chosen.chain_name
+                    {
+                        if let Some(cnt) = g.load_counters.get(&c.id) {
+                            let (i, b, u, _) = cnt.snapshot();
+                            i_sum = i_sum.saturating_add(i);
+                            b_sum = b_sum.saturating_add(b);
+                            u_sum = u_sum.saturating_add(u);
+                        }
+                    }
+                }
+            }
+            (i_sum, b_sum, u_sum)
+        } else {
+            g.load_counters
+                .get(&chosen.id)
+                .map(|cnt| {
+                    let (i, b, u, _) = cnt.snapshot();
+                    (i, b, u)
+                })
+                .unwrap_or((0, 0, 0))
+        };
+        let active_flows = act_i.saturating_add(act_b).saturating_add(act_u);
+        let traffic_class = if active_flows == 0 {
+            None
+        } else if act_b >= act_i && act_b >= act_u && act_b > 0 {
+            Some(TrafficClass::Bulk.as_str().to_string())
+        } else if act_u > act_i && act_u > 0 {
+            Some(TrafficClass::RealtimeUdp.as_str().to_string())
+        } else {
+            Some(TrafficClass::Interactive.as_str().to_string())
+        };
         Some(SelectedPathSummary {
             exit_id: chosen.exit_id,
             entry_id: chosen.entry_id,
@@ -991,6 +2455,8 @@ impl SmartPathSelector {
             mode: chosen.mode_label,
             hop_names: chosen.hop_names,
             chain_name: chosen.chain_name,
+            traffic_class,
+            active_flows,
         })
     }
 
@@ -1443,6 +2909,7 @@ mod tests {
                 rtt_ms: Some(180),
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![VpnEntryNodeInfo {
                 node_id: "entry-hk".into(),
@@ -1484,6 +2951,7 @@ mod tests {
                         supports_udp: true,
                     },
                 ],
+                schedule_hint: Default::default(),
             }],
             allow_direct_exit: true,
             transit_policy: policy,
@@ -1721,6 +3189,7 @@ mod tests {
                     supports_ipv6: false,
                     supports_udp: true,
                 }],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![VpnEntryNodeInfo {
                 node_id: "entry-cn-gz".into(),
@@ -1745,6 +3214,7 @@ mod tests {
                     supports_ipv6: false,
                     supports_udp: true,
                 }],
+                schedule_hint: Default::default(),
             }],
             allow_direct_exit: true,
             transit_policy: policy,
@@ -1890,6 +3360,7 @@ mod tests {
                 supports_ipv6: false,
                 supports_udp: true,
             }],
+            schedule_hint: Default::default(),
         };
 
         let sel = SmartPathSelector::new(HysteresisConfig::default());
@@ -1933,6 +3404,7 @@ mod tests {
                 rtt_ms: Some(30),
                 supports_ipv6: false,
                 direct_endpoints: vec![],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![
                 mk_entry("hop0-gz", "po0-gz", "100.64.0.10"),
@@ -2065,6 +3537,7 @@ mod tests {
                     supports_ipv6: false,
                     supports_udp: true,
                 }],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -2111,5 +3584,1102 @@ mod tests {
             }
             other => panic!("expected Denied when allow_direct_exit=false, got {other:?}"),
         }
+    }
+
+    fn multi_entry_cn_topology(policy: AdminTransitPolicy) -> VpnTopologySnapshot {
+        let mk_entry = |id: &str, name: &str, ip: &str, pub_ip: &str, rtt: u32| VpnEntryNodeInfo {
+            node_id: id.into(),
+            name: name.into(),
+            overlay_ip: ip.into(),
+            flow_port: 18443,
+            region_code: "CN".into(),
+            online: true,
+            rtt_ms: Some(rtt),
+            endpoints: vec![VpnProtocolEndpoint {
+                protocol: "vless-reality".into(),
+                host: pub_ip.into(),
+                port: 18445,
+                sni: Some("www.apple.com".into()),
+                public_key: Some("pk-entry".into()),
+                short_id: Some("0102".into()),
+                server_ipsk_b64: None,
+                obfs: None,
+                obfs_password: None,
+                alpn: vec![],
+                skip_cert_verify: false,
+                supports_ipv6: false,
+                supports_udp: true,
+            }],
+            schedule_hint: Default::default(),
+        };
+
+        VpnTopologySnapshot {
+            tenant_id: "t-lb".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-jp".into(),
+                name: "Tokyo Exit".into(),
+                overlay_ip: "100.64.0.90".into(),
+                flow_port: 18443,
+                region_code: "JP".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: Some(70),
+                supports_ipv6: false,
+                direct_endpoints: vec![],
+                schedule_hint: Default::default(),
+            }],
+            granted_entries: vec![
+                mk_entry("entry-gz", "po0-gz", "100.64.0.11", "198.51.100.11", 25),
+                mk_entry("entry-sh", "po0-sh", "100.64.0.12", "198.51.100.12", 28),
+                mk_entry("entry-sz", "po0-sz", "100.64.0.13", "198.51.100.13", 30),
+            ],
+            allow_direct_exit: true,
+            transit_policy: policy,
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x99u8; 32],
+            credential_rev: 5,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: Some("CN".into()),
+        }
+    }
+
+    #[test]
+    fn traffic_class_classify_interactive_bulk_and_realtime_udp() {
+        // Low-latency interactive TCP ports & AI/web APIs -> Interactive
+        assert_eq!(
+            TrafficClass::classify(Some("git.example.com"), 22, false),
+            TrafficClass::Interactive
+        );
+        assert_eq!(
+            TrafficClass::classify(Some("codeload.github.com"), 22, false),
+            TrafficClass::Interactive
+        );
+        assert_eq!(
+            TrafficClass::classify(Some("dns.google"), 853, false),
+            TrafficClass::Interactive
+        );
+        assert_eq!(
+            TrafficClass::classify(Some("api.openai.com"), 443, false),
+            TrafficClass::Interactive
+        );
+        assert_eq!(
+            TrafficClass::classify(Some("claude.ai"), 443, false),
+            TrafficClass::Interactive
+        );
+        assert_eq!(
+            TrafficClass::classify(None, 443, false),
+            TrafficClass::Interactive
+        );
+
+        // Bulk media / CDN / GitHub release / HuggingFace / Docker / apt hosts -> Bulk
+        for host in [
+            "rr2---sn-4g5ednsd.googlevideo.com",
+            "GOOGLEVIDEO.COM.",
+            "ipv4-c001.nflxvideo.net",
+            "video-weaver.ttvnw.net",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "codeload.github.com",
+            "cdn-lfs.huggingface.co",
+            "cdn-lfs-us-1.huggingface.co",
+            "registry-1.docker.io",
+            "production.cloudflare.docker.com",
+            "my-bucket.s3.amazonaws.com",
+            "storage.googleapis.com",
+            "archive.ubuntu.com",
+            "deb.debian.org",
+            "dl.google.com",
+        ] {
+            assert_eq!(
+                TrafficClass::classify(Some(host), 443, false),
+                TrafficClass::Bulk,
+                "expected Bulk for host {host}"
+            );
+        }
+
+        // Non-dot-boundary suffix must NOT false-match Bulk
+        assert_eq!(
+            TrafficClass::classify(Some("notgooglevideo.com"), 443, false),
+            TrafficClass::Interactive
+        );
+
+        // All UDP (including DNS UDP 53 and QUIC 443) -> RealtimeUdp
+        assert_eq!(
+            TrafficClass::classify(Some("1.1.1.1"), 53, true),
+            TrafficClass::RealtimeUdp
+        );
+        assert_eq!(
+            TrafficClass::classify(Some("rr2.googlevideo.com"), 443, true),
+            TrafficClass::RealtimeUdp
+        );
+    }
+
+    #[test]
+    fn multi_entry_bulk_load_balancing_spreads_across_near_optimal_same_zone_entries() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(multi_entry_cn_topology(AdminTransitPolicy::default()));
+        let t0 = Instant::now();
+
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        let p_sh = "relay:exit-jp:entry-sh:vless-reality:18445";
+        let p_sz = "relay:exit-jp:entry-sz:vless-reality:18445";
+        sel.set_metrics(p_gz, Some(30), 0, true, t0);
+        sel.set_metrics(p_sh, Some(34), 0, true, t0);
+        sel.set_metrics(p_sz, Some(38), 0, true, t0);
+        // Direct exit has cross-zone +400ms penalty so it stays outside the near-optimal pool.
+        sel.set_metrics("direct:exit-jp:mhvf1", Some(50), 0, true, t0);
+
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        let mut active_bulk_flows = Vec::new();
+        let mut counts_by_entry: HashMap<String, usize> = HashMap::new();
+        for _ in 0..90 {
+            let b = sel
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Bulk,
+                    Some("rr1.googlevideo.com"),
+                    443,
+                    false,
+                    false,
+                    &empty,
+                    &hint,
+                    t0,
+                )
+                .expect("bulk flow should bind");
+            assert_eq!(b.traffic_class, TrafficClass::Bulk);
+            assert!(b.load_lease.is_some());
+            let eid = b.path.entry_id.clone().expect("must choose CN entry");
+            *counts_by_entry.entry(eid).or_insert(0) += 1;
+            active_bulk_flows.push(b);
+        }
+
+        // 90 concurrent Bulk flows to the same CDN host MUST spread cleanly across all 3 entries
+        // via Weighted Rendezvous — proving Bulk NEVER sticky-pins to one entry!
+        for eid in ["entry-gz", "entry-sh", "entry-sz"] {
+            let c = counts_by_entry.get(eid).copied().unwrap_or(0);
+            assert!(
+                c >= 12,
+                "expected Weighted Rendezvous to spread Bulk across {eid}, got {counts_by_entry:?}"
+            );
+        }
+        assert_eq!(counts_by_entry.values().sum::<usize>(), 90);
+
+        let summaries = sel.entry_load_summaries();
+        assert_eq!(summaries.len(), 3);
+        for s in &summaries {
+            let expected = counts_by_entry.get(&s.entry_id).copied().unwrap_or(0) as u32;
+            assert_eq!(s.active_bulk, expected);
+            assert_eq!(s.active_interactive, 0);
+            assert_eq!(s.total_flows, expected as u64);
+            assert!(s.healthy);
+        }
+
+        drop(active_bulk_flows);
+        for s in sel.entry_load_summaries() {
+            let expected = counts_by_entry.get(&s.entry_id).copied().unwrap_or(0) as u64;
+            assert_eq!(s.active_bulk, 0);
+            assert_eq!(s.total_flows, expected);
+        }
+    }
+
+    #[test]
+    fn interactive_flows_steer_away_from_entry_carrying_bulk_downloads() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(multi_entry_cn_topology(AdminTransitPolicy::default()));
+        let t0 = Instant::now();
+
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        let p_sh = "relay:exit-jp:entry-sh:vless-reality:18445";
+        let p_sz = "relay:exit-jp:entry-sz:vless-reality:18445";
+        // entry-gz is slightly faster at idle (28ms vs 35ms vs 160ms out-of-pool)
+        sel.set_metrics(p_gz, Some(28), 0, true, t0);
+        sel.set_metrics(p_sh, Some(35), 0, true, t0);
+        sel.set_metrics(p_sz, Some(160), 0, true, t0);
+
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        // Place 6 concurrent Bulk downloads onto `entry-gz` (excluding sh & sz to pin the bulk load).
+        let mut only_gz_excl = HashSet::new();
+        only_gz_excl.insert(p_sh.to_string());
+        only_gz_excl.insert(p_sz.to_string());
+        let mut bulk_holds = Vec::new();
+        for _ in 0..6 {
+            let b = sel
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Bulk,
+                    Some("objects.githubusercontent.com"),
+                    443,
+                    false,
+                    false,
+                    &only_gz_excl,
+                    &hint,
+                    t0,
+                )
+                .unwrap();
+            assert_eq!(b.path.entry_id.as_deref(), Some("entry-gz"));
+            bulk_holds.push(b);
+        }
+
+        // Now Interactive SSH / AI requests arrive:
+        // entry-gz effective L = 28 + 6*20 = 148ms vs entry-sh L = 35ms ->
+        // weight_gz / weight_sh = (55 / 168)^1.5 = 0.187 < 0.25 floor -> MUST steer to entry-sh!
+        let ssh = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Interactive,
+                Some("api.openai.com"),
+                443,
+                false,
+                false,
+                &empty,
+                &hint,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(
+            ssh.path.entry_id.as_deref(),
+            Some("entry-sh"),
+            "Interactive flow must steer away from entry-gz carrying Bulk downloads"
+        );
+        assert_eq!(sel.entry_load_counts("entry-gz").1, 6);
+        assert_eq!(sel.entry_load_counts("entry-sh").0, 1);
+
+        drop(bulk_holds);
+        assert_eq!(sel.entry_load_counts("entry-gz").1, 0);
+        drop(ssh);
+        assert_eq!(sel.entry_load_counts("entry-sh").0, 0);
+    }
+
+    #[test]
+    fn flow_load_lease_raii_decrement_and_clone_safety() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(multi_entry_cn_topology(AdminTransitPolicy::default()));
+        let t0 = Instant::now();
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        sel.set_metrics(p_gz, Some(20), 0, true, t0);
+        sel.set_metrics("relay:exit-jp:entry-sh:vless-reality:18445", Some(120), 0, true, t0);
+        sel.set_metrics("relay:exit-jp:entry-sz:vless-reality:18445", Some(120), 0, true, t0);
+
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        let b1 = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::RealtimeUdp,
+                Some("meet.example.com"),
+                3478,
+                true,
+                false,
+                &empty,
+                &hint,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(b1.path.id, p_gz);
+        assert_eq!(sel.load_counts_for_path(p_gz), (0, 0, 1, 1));
+        assert_eq!(sel.entry_load_counts("entry-gz"), (0, 0, 1, 1));
+
+        // Cloning StickyFlowBinding shares Arc<FlowLoadLease>: dropping clones MUST NOT decrement!
+        let b1_clone_a = b1.clone();
+        let b1_clone_b = b1.clone();
+        drop(b1_clone_a);
+        assert_eq!(sel.load_counts_for_path(p_gz), (0, 0, 1, 1));
+        drop(b1_clone_b);
+        assert_eq!(sel.load_counts_for_path(p_gz), (0, 0, 1, 1));
+
+        // Dropping final owner decrements exactly once (zero underflow, total_flows preserved).
+        drop(b1);
+        assert_eq!(sel.load_counts_for_path(p_gz), (0, 0, 0, 1));
+        assert_eq!(sel.entry_load_counts("entry-gz"), (0, 0, 0, 1));
+    }
+
+    #[test]
+    fn interactive_destination_affinity_pins_same_host_and_sheds_when_degraded() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(multi_entry_cn_topology(AdminTransitPolicy::default()));
+        let t0 = Instant::now();
+
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        let p_sh = "relay:exit-jp:entry-sh:vless-reality:18445";
+        let p_sz = "relay:exit-jp:entry-sz:vless-reality:18445";
+        sel.set_metrics(p_gz, Some(30), 0, true, t0);
+        sel.set_metrics(p_sh, Some(30), 0, true, t0);
+        sel.set_metrics(p_sz, Some(150), 0, true, t0);
+
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        // First Interactive flow to api.openai.com picks one of the tied entries and caches affinity.
+        let f1 = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Interactive,
+                Some("API.OpenAI.com."),
+                443,
+                false,
+                false,
+                &empty,
+                &hint,
+                t0,
+            )
+            .unwrap();
+        let pinned_path = f1.path.id.clone();
+
+        // Subsequent Interactive flows to the SAME host within 60s reuse the pinned entry
+        // (even though the other entry has 0 active flows, load delta = 3ms <= 25ms margin!).
+        let f2 = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Interactive,
+                Some("api.openai.com"),
+                443,
+                false,
+                false,
+                &empty,
+                &hint,
+                t0 + Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(
+            f2.path.id, pinned_path,
+            "same-host Interactive flows within TTL & margin must preserve destination affinity"
+        );
+
+        // Now pinned entry degrades severely (200ms -> exits near-optimal pool) -> MUST shed immediately!
+        let t1 = t0 + Duration::from_secs(15);
+        sel.set_metrics(&pinned_path, Some(200), 0, true, t1);
+        let f3 = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Interactive,
+                Some("api.openai.com"),
+                443,
+                false,
+                false,
+                &empty,
+                &hint,
+                t1,
+            )
+            .unwrap();
+        assert_ne!(
+            f3.path.id, pinned_path,
+            "degraded entry must immediately lose destination affinity"
+        );
+
+        // Also test unhealthy exclusion: mark f3's path unhealthy -> sheds to remaining healthy entry.
+        let t2 = t1 + Duration::from_secs(1);
+        sel.mark_unhealthy(&f3.path.id, t2);
+        let f4 = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Interactive,
+                Some("api.openai.com"),
+                443,
+                false,
+                false,
+                &empty,
+                &hint,
+                t2,
+            )
+            .unwrap();
+        assert_ne!(f4.path.id, f3.path.id);
+    }
+
+    #[test]
+    fn admin_pin_chain_strictly_overrides_auto_load_balancing() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        let policy = AdminTransitPolicy {
+            mode: TransitPolicyMode::PinChain,
+            pinned_entries: vec!["entry-gz".into()],
+            protocol_order: vec!["vless-reality".into()],
+            forbid_direct_udp: false,
+            transit_chains: vec![],
+            fallback_to_auto: true,
+            policy_rev: 7,
+        };
+        sel.update_topology(multi_entry_cn_topology(policy));
+        let t0 = Instant::now();
+
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        sel.set_metrics(p_gz, Some(45), 0, true, t0);
+        // Even if entry-sh and entry-sz would be faster, PinChain strictly restricts candidates to entry-gz.
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        let mut holds = Vec::new();
+        for _ in 0..5 {
+            let b = sel
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Bulk,
+                    Some("rr1.googlevideo.com"),
+                    443,
+                    false,
+                    false,
+                    &empty,
+                    &hint,
+                    t0,
+                )
+                .unwrap();
+            assert_eq!(b.path.entry_id.as_deref(), Some("entry-gz"));
+            assert_eq!(b.path.mode_label, "pin_chain");
+            holds.push(b);
+        }
+        // Even with 5 active Bulk flows on entry-gz, Interactive STILL obeys PinChain!
+        let ssh = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Interactive,
+                Some("api.openai.com"),
+                443,
+                false,
+                false,
+                &empty,
+                &hint,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(ssh.path.entry_id.as_deref(), Some("entry-gz"));
+        assert_eq!(sel.entry_load_counts("entry-gz"), (1, 5, 0, 6));
+        assert_eq!(sel.entry_load_counts("entry-sh"), (0, 0, 0, 0));
+
+        // Explicit multi-hop chain priority tiers also strictly supersede load balancing:
+        // Primary chain (priority 0) keeps all traffic over Backup chain (priority 1) while healthy.
+        let chain_policy = AdminTransitPolicy {
+            mode: TransitPolicyMode::PinChain,
+            pinned_entries: vec![],
+            protocol_order: vec!["vless-reality".into()],
+            forbid_direct_udp: false,
+            transit_chains: vec![
+                VpnTransitChainSpec {
+                    name: "Primary GZ".into(),
+                    hop_node_ids: vec!["entry-gz".into()],
+                    client_regions: vec!["CN".into()],
+                    priority: 0,
+                },
+                VpnTransitChainSpec {
+                    name: "Backup SH".into(),
+                    hop_node_ids: vec!["entry-sh".into()],
+                    client_regions: vec!["CN".into()],
+                    priority: 1,
+                },
+            ],
+            fallback_to_auto: false,
+            policy_rev: 8,
+        };
+        sel.update_topology(multi_entry_cn_topology(chain_policy));
+        let mut chain_holds = Vec::new();
+        for _ in 0..4 {
+            let b = sel
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Bulk,
+                    Some("registry-1.docker.io"),
+                    443,
+                    false,
+                    false,
+                    &empty,
+                    &hint,
+                    t0,
+                )
+                .unwrap();
+            assert_eq!(b.path.chain_name.as_deref(), Some("Primary GZ"));
+            assert_eq!(b.path.entry_id.as_deref(), Some("entry-gz"));
+            chain_holds.push(b);
+        }
+    }
+
+    #[test]
+    fn selected_path_summary_scopes_loads_to_chosen_entry_and_update_topology_prunes_metrics() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(multi_entry_cn_topology(AdminTransitPolicy::default()));
+        let t0 = Instant::now();
+
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        let p_sh = "relay:exit-jp:entry-sh:vless-reality:18445";
+        let p_sz = "relay:exit-jp:entry-sz:vless-reality:18445";
+        // entry-gz is strictly fastest so evaluate_and_select chooses entry-gz.
+        sel.set_metrics(p_gz, Some(20), 0, true, t0);
+        sel.set_metrics(p_sh, Some(22), 0, true, t0);
+        sel.set_metrics(p_sz, Some(150), 0, true, t0);
+
+        let mut excl_for_gz = HashSet::new();
+        excl_for_gz.insert(p_sh.to_string());
+        excl_for_gz.insert(p_sz.to_string());
+        let hint = SmartFailoverHint::default();
+        // Put 1 interactive flow on entry-gz, then put 3 bulk flows on entry-sh.
+        let f_gz = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Interactive,
+                Some("api.openai.com"),
+                443,
+                false,
+                false,
+                &excl_for_gz,
+                &hint,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(f_gz.path.id, p_gz);
+
+        let mut excl_for_sh = HashSet::new();
+        excl_for_sh.insert(p_gz.to_string());
+        excl_for_sh.insert(p_sz.to_string());
+        let mut sh_holds = Vec::new();
+        for _ in 0..3 {
+            let b = sel
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Bulk,
+                    Some("rr1.googlevideo.com"),
+                    443,
+                    false,
+                    false,
+                    &excl_for_sh,
+                    &hint,
+                    t0,
+                )
+                .unwrap();
+            assert_eq!(b.path.id, p_sh);
+            sh_holds.push(b);
+        }
+
+        // P2-5: selected_path_summary("exit-jp") picks entry-gz and MUST report ONLY
+        // entry-gz's 1 interactive flow (NOT summing entry-sh's 3 bulk flows!).
+        let summary = sel.selected_path_summary("exit-jp").unwrap();
+        assert_eq!(summary.entry_id.as_deref(), Some("entry-gz"));
+        assert_eq!(summary.active_flows, 1);
+        assert_eq!(summary.traffic_class.as_deref(), Some("interactive"));
+        drop(f_gz);
+        drop(sh_holds);
+
+        // P2-6: update_topology removes entry-sz -> stale metric key MUST be pruned from `metrics`.
+        assert!(sel.metrics_for(p_sz).is_some());
+        let mut shrunk = multi_entry_cn_topology(AdminTransitPolicy::default());
+        shrunk.granted_entries.retain(|e| e.node_id != "entry-sz");
+        sel.update_topology(shrunk);
+        assert!(
+            sel.metrics_for(p_sz).is_none(),
+            "removed candidate path_id must be pruned from metrics"
+        );
+        assert!(
+            sel.metrics_for(p_gz).is_some(),
+            "retained candidate path_id metrics must be preserved"
+        );
+    }
+
+    #[test]
+    fn peak_ewma_rtt_and_jitter_ewma_track_spikes_and_decay() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(multi_entry_cn_topology(AdminTransitPolicy::default()));
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        let t0 = Instant::now();
+
+        sel.record_probe(p_gz, Some(20), 0, t0);
+        let m0 = sel.metrics_for(p_gz).unwrap();
+        assert_eq!(m0.peak_rtt_ms, Some(20.0));
+        assert_eq!(m0.jitter_ms, 0.0);
+
+        // Spike to 200 ms: Peak-EWMA jumps immediately to 200 ms, jitter reflects |200 - 20| = 180 ms
+        let t1 = t0 + Duration::from_secs(1);
+        sel.record_probe(p_gz, Some(200), 0, t1);
+        let m1 = sel.metrics_for(p_gz).unwrap();
+        assert_eq!(m1.peak_rtt_ms, Some(200.0));
+        assert!((m1.jitter_ms - 180.0).abs() < 1e-6);
+
+        // Recovery to 20 ms after dt = 10 s (= tau): Peak-EWMA decays smoothly to ~86.2 ms
+        let t2 = t1 + Duration::from_secs(10);
+        sel.record_probe(p_gz, Some(20), 0, t2);
+        let m2 = sel.metrics_for(p_gz).unwrap();
+        let peak = m2.peak_rtt_ms.unwrap();
+        let expected = 200.0 * (-1.0_f64).exp() + 20.0 * (1.0 - (-1.0_f64).exp());
+        assert!(
+            (peak - expected).abs() < 0.5,
+            "Peak-EWMA at dt=tau=10s should be ~{expected:.2}ms, got {peak:.2}ms"
+        );
+        assert!(m2.jitter_ms > 100.0, "jitter EWMA should stay elevated after spike");
+    }
+
+    #[test]
+    fn multifactor_scheduling_priority_bulk_policy_quota_burn_and_interactive_rtt() {
+        use crate::topology::{NodeScheduleHint, TrafficPolicy};
+
+        // 1. Priority boost on equal RTT & capacity
+        let mut topo_prio = multi_entry_cn_topology(AdminTransitPolicy::default());
+        topo_prio.granted_entries.retain(|e| e.node_id != "entry-sz");
+        for e in &mut topo_prio.granted_entries {
+            if e.node_id == "entry-gz" {
+                e.schedule_hint.priority = 90;
+            } else if e.node_id == "entry-sh" {
+                e.schedule_hint.priority = 20;
+            }
+        }
+        let sel_prio = SmartPathSelector::new(HysteresisConfig::default());
+        sel_prio.update_topology(topo_prio);
+        let t0 = Instant::now();
+        let p_gz = "relay:exit-jp:entry-gz:vless-reality:18445";
+        let p_sh = "relay:exit-jp:entry-sh:vless-reality:18445";
+        sel_prio.set_metrics(p_gz, Some(30), 0, true, t0);
+        sel_prio.set_metrics(p_sh, Some(30), 0, true, t0);
+        sel_prio.set_metrics("direct:exit-jp:mhvf1", Some(80), 0, true, t0);
+
+        let empty = HashSet::new();
+        let hint = SmartFailoverHint::default();
+        let mut gz_hits = 0usize;
+        let mut sh_hits = 0usize;
+        for i in 0..200 {
+            let host = format!("app-{i}.example.com");
+            let b = sel_prio
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Interactive,
+                    Some(&host),
+                    443,
+                    false,
+                    false,
+                    &empty,
+                    &hint,
+                    t0,
+                )
+                .unwrap();
+            match b.path.entry_id.as_deref() {
+                Some("entry-gz") => gz_hits += 1,
+                Some("entry-sh") => sh_hits += 1,
+                other => panic!("unexpected entry {other:?}"),
+            }
+        }
+        assert!(
+            gz_hits > 140 && gz_hits > sh_hits * 2,
+            "priority=90 entry must dominate equal-RTT priority=20 entry: gz={gz_hits}, sh={sh_hits}"
+        );
+
+        // 2. Bulk avoids InteractiveOnly & high-burn/saturated nodes; Interactive prefers low RTT
+        let mut topo = multi_entry_cn_topology(AdminTransitPolicy::default());
+        for e in &mut topo.granted_entries {
+            match e.node_id.as_str() {
+                "entry-gz" => {
+                    // Low-RTT InteractiveOnly node
+                    e.schedule_hint = NodeScheduleHint {
+                        traffic_policy: TrafficPolicy::InteractiveOnly,
+                        max_bandwidth_mbps: Some(200),
+                        ..Default::default()
+                    };
+                }
+                "entry-sh" => {
+                    // High-burn-rate + heavily utilized All node
+                    e.schedule_hint = NodeScheduleHint {
+                        traffic_policy: TrafficPolicy::All,
+                        max_bandwidth_mbps: Some(200),
+                        bw_util_pct: 90,
+                        quota_used_pct: Some(85),
+                        quota_elapsed_pct: 10,
+                        soft_limit_pct: 80,
+                        hard_limit_pct: 95,
+                        ..Default::default()
+                    };
+                }
+                "entry-sz" => {
+                    // Healthy BulkPreferred high-headroom node with higher RTT
+                    e.schedule_hint = NodeScheduleHint {
+                        traffic_policy: TrafficPolicy::BulkPreferred,
+                        max_bandwidth_mbps: Some(1000),
+                        bw_util_pct: 10,
+                        quota_used_pct: Some(15),
+                        quota_elapsed_pct: 50,
+                        soft_limit_pct: 80,
+                        hard_limit_pct: 95,
+                        ..Default::default()
+                    };
+                }
+                _ => {}
+            }
+        }
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(topo.clone());
+        let p_sz = "relay:exit-jp:entry-sz:vless-reality:18445";
+        sel.set_metrics(p_gz, Some(10), 0, true, t0);
+        sel.set_metrics(p_sh, Some(30), 0, true, t0);
+        sel.set_metrics(p_sz, Some(90), 0, true, t0);
+        sel.set_metrics("direct:exit-jp:mhvf1", Some(100), 0, true, t0);
+
+        let mut bulk_counts: HashMap<String, usize> = HashMap::new();
+        for _ in 0..100 {
+            let b = sel
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Bulk,
+                    Some("rr1.googlevideo.com"),
+                    443,
+                    false,
+                    false,
+                    &empty,
+                    &hint,
+                    t0,
+                )
+                .unwrap();
+            *bulk_counts
+                .entry(b.path.entry_id.clone().unwrap_or_default())
+                .or_default() += 1;
+        }
+        assert_eq!(
+            bulk_counts.get("entry-gz").copied().unwrap_or(0),
+            0,
+            "Bulk MUST avoid InteractiveOnly entry when non-InteractiveOnly entries exist"
+        );
+        let sz_bulk = bulk_counts.get("entry-sz").copied().unwrap_or(0);
+        let sh_bulk = bulk_counts.get("entry-sh").copied().unwrap_or(0);
+        assert!(
+            sz_bulk > 85 && sz_bulk > sh_bulk * 5,
+            "Bulk must strongly prefer high-headroom BulkPreferred entry over high-burn saturated entry: sz={sz_bulk}, sh={sh_bulk}"
+        );
+
+        let mut inter_gz = 0usize;
+        for i in 0..80 {
+            let host = format!("api-{i}.openai.com");
+            let b = sel
+                .bind_sticky_flow_classified(
+                    "exit-jp",
+                    TrafficClass::Interactive,
+                    Some(&host),
+                    443,
+                    false,
+                    false,
+                    &empty,
+                    &hint,
+                    t0,
+                )
+                .unwrap();
+            if b.path.entry_id.as_deref() == Some("entry-gz") {
+                inter_gz += 1;
+            }
+        }
+        assert!(
+            inter_gz > 65,
+            "Interactive traffic must strongly prefer low Peak-EWMA RTT entry-gz (10ms vs 90ms), got {inter_gz}/80"
+        );
+
+        // Fallback check: when ALL entries are InteractiveOnly, Bulk still selects cleanly!
+        let mut all_inter = topo;
+        for e in &mut all_inter.granted_entries {
+            e.schedule_hint.traffic_policy = TrafficPolicy::InteractiveOnly;
+        }
+        sel.update_topology(all_inter);
+        let b_fallback = sel.bind_sticky_flow_classified(
+            "exit-jp",
+            TrafficClass::Bulk,
+            Some("rr1.googlevideo.com"),
+            443,
+            false,
+            false,
+            &empty,
+            &hint,
+            t0,
+        );
+        assert!(
+            b_fallback.is_some(),
+            "Bulk must fall back cleanly when every candidate is InteractiveOnly"
+        );
+    }
+
+    #[test]
+    fn hard_exhausted_strictly_excluded_even_for_pinned_route_and_telemetry_preserves_fingerprint() {
+        let mut policy = AdminTransitPolicy::default();
+        policy.mode = TransitPolicyMode::PinChain;
+        policy.pinned_entries = vec!["entry-gz".to_string()];
+
+        let base_topo = multi_entry_cn_topology(policy.clone());
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(base_topo.clone());
+        let fp_initial = sel.effective_routing_fingerprint();
+        let t0 = Instant::now();
+
+        // Initially pinned entry-gz is selected
+        let b0 = sel.bind_sticky_flow_decision_classified(
+            "exit-jp",
+            TrafficClass::Interactive,
+            Some("api.example.com"),
+            443,
+            false,
+            false,
+            &HashSet::new(),
+            &SmartFailoverHint::default(),
+            t0,
+        );
+        match b0 {
+            SmartRouteDecision::Selected(b) => {
+                assert_eq!(b.path.entry_id.as_deref(), Some("entry-gz"));
+            }
+            other => panic!("expected pinned entry-gz selected, got {other:?}"),
+        }
+
+        // Update dynamic telemetry fields (utilization, quota_used_pct, soft_throttled, hard_exhausted):
+        // effective_routing_fingerprint() MUST remain 100% unchanged!
+        let mut exhausted_topo = base_topo.clone();
+        for e in &mut exhausted_topo.granted_entries {
+            if e.node_id == "entry-gz" {
+                e.schedule_hint.bw_util_pct = 94;
+                e.schedule_hint.cpu_util_pct = 88;
+                e.schedule_hint.mem_util_pct = 75;
+                e.schedule_hint.quota_used_pct = Some(95);
+                e.schedule_hint.quota_elapsed_pct = 40;
+                e.schedule_hint.soft_throttled = true;
+                e.schedule_hint.hard_exhausted = true;
+            }
+        }
+        sel.update_topology(exhausted_topo);
+        assert_eq!(
+            sel.effective_routing_fingerprint(),
+            fp_initial,
+            "live telemetry & quota hint updates MUST NOT alter effective_routing_fingerprint()"
+        );
+
+        // Even on PinChain, hard_exhausted hop MUST be strictly excluded!
+        assert!(sel.evaluate_and_select("exit-jp", false, false, t0).is_none());
+        let denied = sel.bind_sticky_flow_decision_classified(
+            "exit-jp",
+            TrafficClass::Interactive,
+            Some("api.example.com"),
+            443,
+            false,
+            false,
+            &HashSet::new(),
+            &SmartFailoverHint::default(),
+            t0,
+        );
+        assert!(
+            matches!(denied, SmartRouteDecision::Denied(_)),
+            "hard_exhausted pinned entry must be strictly excluded (Denied), got {denied:?}"
+        );
+
+        // Also verify explicit transit_chain with fallback_to_auto=false excludes hard_exhausted hop!
+        let mut chain_topo = base_topo.clone();
+        chain_topo.transit_policy = AdminTransitPolicy {
+            mode: TransitPolicyMode::Auto,
+            pinned_entries: vec![],
+            protocol_order: vec![],
+            forbid_direct_udp: false,
+            transit_chains: vec![crate::topology::VpnTransitChainSpec {
+                name: "Pinned Chain".into(),
+                hop_node_ids: vec!["entry-gz".into()],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            fallback_to_auto: false,
+            policy_rev: 2,
+        };
+        for e in &mut chain_topo.granted_entries {
+            if e.node_id == "entry-gz" {
+                e.schedule_hint.hard_exhausted = true;
+            }
+        }
+        sel.update_topology(chain_topo);
+        assert!(
+            sel.evaluate_and_select("exit-jp", false, false, t0).is_none(),
+            "hard_exhausted explicit transit chain hop must be strictly excluded"
+        );
+
+        // When two pinned entries exist and entry-gz is authoritatively hard_exhausted,
+        // traffic MUST immediately exclude entry-gz and select entry-sh!
+        let mut two_pin = base_topo;
+        two_pin.transit_policy.pinned_entries =
+            vec!["entry-gz".to_string(), "entry-sh".to_string()];
+        for e in &mut two_pin.granted_entries {
+            if e.node_id == "entry-gz" {
+                e.schedule_hint.quota_used_pct = Some(95);
+                e.schedule_hint.hard_limit_pct = 95;
+                e.schedule_hint.hard_exhausted = true;
+            }
+        }
+        sel.update_topology(two_pin);
+        let b2 = sel.bind_sticky_flow_decision_classified(
+            "exit-jp",
+            TrafficClass::Interactive,
+            Some("api.example.com"),
+            443,
+            false,
+            false,
+            &HashSet::new(),
+            &SmartFailoverHint::default(),
+            t0,
+        );
+        match b2 {
+            SmartRouteDecision::Selected(b) => {
+                assert_eq!(b.path.entry_id.as_deref(), Some("entry-sh"));
+            }
+            other => panic!("expected failover to non-exhausted entry-sh, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rounded_95_pct_quota_bucket_without_hard_exhausted_stays_eligible() {
+        let mut topo = multi_entry_cn_topology(AdminTransitPolicy {
+            mode: TransitPolicyMode::PinChain,
+            pinned_entries: vec!["entry-gz".to_string()],
+            protocol_order: vec![],
+            forbid_direct_udp: false,
+            transit_chains: vec![],
+            fallback_to_auto: true,
+            policy_rev: 1,
+        });
+        for e in &mut topo.granted_entries {
+            if e.node_id == "entry-gz" {
+                // Simulates 94% actual usage rounded into 95% display bucket while still usable.
+                e.schedule_hint.quota_used_pct = Some(95);
+                e.schedule_hint.hard_limit_pct = 95;
+                e.schedule_hint.hard_exhausted = false;
+            }
+        }
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(topo);
+        let t0 = Instant::now();
+
+        assert!(
+            !sel.is_exit_hard_exhausted("exit-jp"),
+            "rounded 95% bucket with hard_exhausted=false must NOT mark exit hard-exhausted"
+        );
+        assert!(
+            sel.evaluate_and_select("exit-jp", false, false, t0).is_some(),
+            "rounded 95% bucket with hard_exhausted=false must remain selectable"
+        );
+        match sel.bind_sticky_flow_decision_classified(
+            "exit-jp",
+            TrafficClass::Bulk,
+            Some("dl.google.com"),
+            443,
+            false,
+            false,
+            &HashSet::new(),
+            &SmartFailoverHint::default(),
+            t0,
+        ) {
+            SmartRouteDecision::Selected(b) => {
+                assert_eq!(b.path.entry_id.as_deref(), Some("entry-gz"));
+            }
+            other => panic!("expected usable entry-gz to stay eligible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_hop_chain_lease_tracks_and_releases_all_distinct_transit_hops() {
+        let mut topo = multi_entry_cn_topology(AdminTransitPolicy {
+            mode: TransitPolicyMode::Auto,
+            pinned_entries: vec![],
+            protocol_order: vec![],
+            forbid_direct_udp: false,
+            transit_chains: vec![crate::topology::VpnTransitChainSpec {
+                name: "3-Hop Chain".into(),
+                hop_node_ids: vec![
+                    "entry-gz".into(),
+                    "entry-sh".into(),
+                    "entry-sz".into(),
+                ],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            fallback_to_auto: false,
+            policy_rev: 1,
+        });
+        topo.allow_direct_exit = false;
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(topo);
+        let t0 = Instant::now();
+
+        let binding = sel
+            .bind_sticky_flow_classified(
+                "exit-jp",
+                TrafficClass::Bulk,
+                Some("dl.google.com"),
+                443,
+                false,
+                false,
+                &HashSet::new(),
+                &SmartFailoverHint::default(),
+                t0,
+            )
+            .expect("3-hop chain must be selected");
+        assert!(binding.load_lease.is_some());
+
+        // ALL THREE distinct transit hops (hop0=entry-gz, hop1=entry-sh, hop2=entry-sz)
+        // must show 1 active Bulk flow while the lease is held!
+        for hop in ["entry-gz", "entry-sh", "entry-sz"] {
+            assert_eq!(
+                sel.entry_load_counts(hop),
+                (0, 1, 0, 1),
+                "transit hop {hop} must acquire active Bulk flow lease"
+            );
+        }
+
+        // Dropping the binding releases the lease on EVERY distinct transit hop cleanly!
+        drop(binding);
+        for hop in ["entry-gz", "entry-sh", "entry-sz"] {
+            assert_eq!(
+                sel.entry_load_counts(hop),
+                (0, 0, 0, 1),
+                "transit hop {hop} must release active Bulk flow lease on drop"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_hard_exhaustion_is_transport_specific_for_udp_vs_tcp() {
+        let mut topo = multi_entry_cn_topology(AdminTransitPolicy {
+            mode: TransitPolicyMode::Auto,
+            pinned_entries: vec![],
+            protocol_order: vec![],
+            forbid_direct_udp: true,
+            transit_chains: vec![],
+            fallback_to_auto: true,
+            policy_rev: 1,
+        });
+        topo.allow_direct_exit = true;
+        // Keep a single entry (entry-gz) with a UDP-capable endpoint and mark it hard_exhausted.
+        topo.granted_entries.retain(|e| e.node_id == "entry-gz");
+        topo.granted_entries[0].endpoints[0].supports_udp = true;
+        topo.granted_entries[0].schedule_hint.hard_exhausted = true;
+
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(topo);
+
+        // Direct path to exit-jp is healthy & TCP-capable -> TCP is NOT exhausted!
+        assert!(
+            !sel.is_exit_hard_exhausted_for_transport("exit-jp", false, false),
+            "healthy direct TCP candidate keeps TCP non-exhausted"
+        );
+        // Because forbid_direct_udp=true, direct path is ineligible for UDP, and the ONLY
+        // permitted UDP relay (entry-gz) is hard_exhausted -> UDP MUST report exhausted!
+        assert!(
+            sel.is_exit_hard_exhausted_for_transport("exit-jp", true, false),
+            "TCP-capable direct candidate must NOT mask exhaustion of the only permitted UDP relay"
+        );
+    }
+
+    #[test]
+    fn epoch_fenced_probe_and_unhealthy_never_recreate_pruned_metrics_p2_6() {
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.update_topology(multi_entry_cn_topology(AdminTransitPolicy::default()));
+        let p_sz = "relay:exit-jp:entry-sz:vless-reality:18445";
+        let old_epoch = sel.topology_epoch();
+        let t0 = Instant::now();
+        assert!(sel.metrics_for(p_sz).is_some());
+
+        // Reload topology removing entry-sz -> prunes p_sz and advances topology_epoch
+        let mut shrunk = multi_entry_cn_topology(AdminTransitPolicy::default());
+        shrunk.granted_entries.retain(|e| e.node_id != "entry-sz");
+        sel.update_topology(shrunk);
+        assert!(sel.topology_epoch() > old_epoch);
+        assert!(sel.metrics_for(p_sz).is_none());
+
+        // Late dial success & late dial failure from old_epoch MUST be dropped and NEVER recreate p_sz!
+        assert!(!sel.record_probe_for_epoch(old_epoch, p_sz, Some(15), 0, t0));
+        assert!(!sel.mark_unhealthy_for_epoch(old_epoch, p_sz, t0));
+        // Even with the new epoch, a pruned unknown path_id MUST NOT be recreated!
+        assert!(!sel.record_probe_for_epoch(sel.topology_epoch(), p_sz, Some(15), 0, t0));
+        assert!(
+            sel.metrics_for(p_sz).is_none(),
+            "pruned path metric MUST NEVER be recreated by late dial completions"
+        );
     }
 }

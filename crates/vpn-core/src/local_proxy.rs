@@ -5,19 +5,23 @@
 //! on `127.0.0.1:1053`, single-port mixed proxy on `127.0.0.1:7890` or `0.0.0.0:7890`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use parking_lot::RwLock;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use subtle::ConstantTimeEq as _;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::dns::{RoutingSnapshot, SplitDnsEngine};
 use crate::fake_ip::{FakeIpPinGuard, FakeIpPool, is_fake_ip_v4};
-use crate::outbounds::TargetAddr;
+use crate::outbounds::{OutboundStream, TargetAddr};
 use crate::policy_group::{PolicyGroupManager, ResolvedDialPlan};
 use crate::rules::RuleActionRef;
 #[cfg(target_os = "linux")]
@@ -275,6 +279,126 @@ async fn handle_mixed_connection(
     }
 }
 
+/// RAII counter tracking live active TCP/UDP proxy flows in `TunStats` without racing `tun_loop`.
+struct ProxyFlowGuard {
+    stats: Arc<TunStats>,
+    is_udp: bool,
+}
+
+impl ProxyFlowGuard {
+    fn tcp(stats: &Arc<TunStats>) -> Self {
+        stats.proxy_tcp_flows.fetch_add(1, Ordering::Relaxed);
+        Self {
+            stats: Arc::clone(stats),
+            is_udp: false,
+        }
+    }
+
+    fn udp(stats: &Arc<TunStats>) -> Self {
+        stats.proxy_udp_flows.fetch_add(1, Ordering::Relaxed);
+        Self {
+            stats: Arc::clone(stats),
+            is_udp: true,
+        }
+    }
+}
+
+impl Drop for ProxyFlowGuard {
+    fn drop(&mut self) {
+        if self.is_udp {
+            self.stats.proxy_udp_flows.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.stats.proxy_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Live byte-counting wrapper around an [`OutboundStream`] so `tx_bytes` / `rx_bytes`
+/// update continuously during long-lived proxy streams (and not only on EOF), while
+/// preserving ownership of any inner [`crate::FlowLoadLease`].
+struct StatsCountingStream {
+    inner: OutboundStream,
+    stats: Arc<TunStats>,
+}
+
+impl StatsCountingStream {
+    fn new(inner: OutboundStream, stats: &Arc<TunStats>) -> Self {
+        Self {
+            inner,
+            stats: Arc::clone(stats),
+        }
+    }
+}
+
+impl AsyncRead for StatsCountingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0 {
+                self.stats
+                    .rx_bytes
+                    .fetch_add(delta as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for StatsCountingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.stats
+                    .tx_bytes
+                    .fetch_add(*n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.stats
+                    .tx_bytes
+                    .fetch_add(*n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 /// Resolve a target via Fake-IP pin (if Fake-IP), RuleEngine, and PolicyGroupManager
 /// into a failover-capable [`ResolvedDialPlan`].
 fn resolve_proxy_target(
@@ -304,9 +428,13 @@ fn resolve_proxy_target(
     let plan = match action {
         RuleActionRef::Reject => bail!("blocked by rule (REJECT)"),
         RuleActionRef::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
-        RuleActionRef::Target(name) => deps
-            .policy_groups
-            .resolve_dial_plan(name, is_udp, target.is_ipv6_literal())?,
+        RuleActionRef::Target(name) => deps.policy_groups.resolve_dial_plan_for_target(
+            name,
+            domain_opt.as_deref(),
+            target.port(),
+            is_udp,
+            target.is_ipv6_literal(),
+        )?,
     };
     if matches!(plan, ResolvedDialPlan::Reject) {
         bail!("blocked by policy group (REJECT)");
@@ -395,7 +523,7 @@ async fn handle_socks5_connection(
                 }
             };
 
-            let mut remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
+            let remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = send_socks5_reply(&mut stream, 0x05, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await;
@@ -403,6 +531,8 @@ async fn handle_socks5_connection(
                     return Err(e);
                 }
             };
+            let _flow_guard = ProxyFlowGuard::tcp(&deps.stats);
+            let mut remote = StatsCountingStream::new(remote, &deps.stats);
 
             send_socks5_reply(
                 &mut stream,
@@ -413,10 +543,13 @@ async fn handle_socks5_connection(
 
             // Established TCP relays intentionally stay alive without a blanket idle timeout
             // (so quiet SSH/IM/DB sessions survive; server stop cancels cleanly via outer select!).
-            if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
-                deps.stats.tx_bytes.fetch_add(up, std::sync::atomic::Ordering::Relaxed);
-                deps.stats.rx_bytes.fetch_add(down, std::sync::atomic::Ordering::Relaxed);
-            }
+            let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut stream,
+                &mut remote,
+                64 * 1024,
+                64 * 1024,
+            )
+            .await;
             Ok(())
         }
         // UDP ASSOCIATE
@@ -534,12 +667,14 @@ async fn run_socks5_udp_associate(
                 let (_gen, flow_cancel, flow_guard) = flows.register(key, tx, permit);
                 let relay_clone = Arc::clone(&relay_sock);
                 let policy_groups = Arc::clone(&deps.policy_groups);
+                let stats = Arc::clone(&deps.stats);
                 let cli_addr = src;
                 let init_target = target.clone();
                 tokio::spawn(async move {
                     let _guard = flow_guard;
                     let _router_permit = router_permit;
                     let _pin = pin_guard;
+                    let _udp_count = ProxyFlowGuard::udp(&stats);
                     // P1-6 + P1-7: Race flow_cancel against the ENTIRE dial + relay lifecycle
                     // and bound both outbound dial and send_to so cancellation always releases
                     // permits, sockets, and Fake-IP pins promptly!
@@ -547,9 +682,14 @@ async fn run_socks5_udp_associate(
                         biased;
                         _ = flow_cancel.cancelled() => {}
                         _ = async {
+                            let dial_deadline = std::time::Instant::now() + UDP_DIAL_TIMEOUT;
                             let Ok(Ok(out_sock)) = tokio::time::timeout(
                                 UDP_DIAL_TIMEOUT,
-                                policy_groups.dial_udp_plan(&plan, &init_target),
+                                policy_groups.dial_udp_plan_with_deadline(
+                                    &plan,
+                                    &init_target,
+                                    dial_deadline,
+                                ),
                             )
                             .await
                             else {
@@ -565,20 +705,26 @@ async fn run_socks5_udp_associate(
                                     msg = rx.recv() => {
                                         let Some((data, _)) = msg else { break };
                                         idle_state.record_activity(idle_sleep.as_mut());
-                                        if !matches!(
-                                            tokio::time::timeout(
-                                                UDP_SEND_TIMEOUT,
-                                                out_sock.send_to(&data, &init_target),
-                                            )
-                                            .await,
-                                            Ok(Ok(_))
-                                        ) {
-                                            break;
+                                        match tokio::time::timeout(
+                                            UDP_SEND_TIMEOUT,
+                                            out_sock.send_to(&data, &init_target),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(sent)) => {
+                                                stats
+                                                    .tx_bytes
+                                                    .fetch_add(sent as u64, Ordering::Relaxed);
+                                            }
+                                            _ => break,
                                         }
                                     }
                                     resp = out_sock.recv_from(&mut rbuf) => {
                                         match resp {
                                             Ok((rn, from_addr)) => {
+                                                stats
+                                                    .rx_bytes
+                                                    .fetch_add(rn as u64, Ordering::Relaxed);
                                                 idle_state.record_activity(idle_sleep.as_mut());
                                                 let mut frame = Vec::with_capacity(3 + 32 + rn);
                                                 frame.extend_from_slice(&[0x00, 0x00, 0x00]);
@@ -690,7 +836,7 @@ async fn handle_http_proxy_connection(
             }
         };
 
-        let mut remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
+        let remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
             Ok(s) => s,
             Err(e) => {
                 let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
@@ -698,6 +844,8 @@ async fn handle_http_proxy_connection(
                 return Err(e);
             }
         };
+        let _flow_guard = ProxyFlowGuard::tcp(&deps.stats);
+        let mut remote = StatsCountingStream::new(remote, &deps.stats);
 
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -705,14 +853,13 @@ async fn handle_http_proxy_connection(
         if !leftover.is_empty() {
             remote.write_all(leftover).await?;
         }
-        if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
-            deps.stats
-                .tx_bytes
-                .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
-            deps.stats
-                .rx_bytes
-                .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
-        }
+        let _ = tokio::io::copy_bidirectional_with_sizes(
+            &mut stream,
+            &mut remote,
+            64 * 1024,
+            64 * 1024,
+        )
+        .await;
         Ok(())
     } else {
         // Plain HTTP forward proxy (e.g. `GET http://example.com/path HTTP/1.1`)
@@ -761,7 +908,7 @@ async fn handle_http_proxy_connection(
             }
         };
 
-        let mut remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
+        let remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
             Ok(s) => s,
             Err(e) => {
                 let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
@@ -769,6 +916,8 @@ async fn handle_http_proxy_connection(
                 return Err(e);
             }
         };
+        let _flow_guard = ProxyFlowGuard::tcp(&deps.stats);
+        let mut remote = StatsCountingStream::new(remote, &deps.stats);
 
         // Reconstruct origin-form request stripping hop-by-hop proxy headers
         let mut rebuilt = format!("{method} {origin_path} {version}\r\n");
@@ -792,14 +941,13 @@ async fn handle_http_proxy_connection(
         if !leftover.is_empty() {
             remote.write_all(leftover).await?;
         }
-        if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
-            deps.stats
-                .tx_bytes
-                .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
-            deps.stats
-                .rx_bytes
-                .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
-        }
+        let _ = tokio::io::copy_bidirectional_with_sizes(
+            &mut stream,
+            &mut remote,
+            64 * 1024,
+            64 * 1024,
+        )
+        .await;
         Ok(())
     }
 }
@@ -1234,20 +1382,32 @@ pub mod linux_transparent {
         let plan = match action {
             RuleActionRef::Reject => return Ok(()),
             RuleActionRef::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
-            RuleActionRef::Target(name) => deps
-                .policy_groups
-                .resolve_dial_plan(name, false, orig_dst.is_ipv6())?,
+            RuleActionRef::Target(name) => deps.policy_groups.resolve_dial_plan_for_target(
+                name,
+                dom_ref,
+                orig_dst.port(),
+                false,
+                orig_dst.is_ipv6(),
+            )?,
         };
         if matches!(plan, ResolvedDialPlan::Reject) {
             return Ok(());
         }
 
-        let mut remote = deps.policy_groups.dial_tcp_plan(&plan, &target).await?;
+        let remote = deps.policy_groups.dial_tcp_plan(&plan, &target).await?;
+        let _flow_guard = ProxyFlowGuard::tcp(&deps.stats);
+        let mut remote = StatsCountingStream::new(remote, &deps.stats);
         if !first_buf.is_empty() {
             remote.write_all(&first_buf).await?;
         }
         let _pin = pin_guard;
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut remote).await;
+        let _ = tokio::io::copy_bidirectional_with_sizes(
+            &mut stream,
+            &mut remote,
+            64 * 1024,
+            64 * 1024,
+        )
+        .await;
         Ok(())
     }
 
@@ -1401,20 +1561,28 @@ pub mod linux_transparent {
                             let _ = tx.try_send(payload);
                             let (_gen, flow_cancel, flow_guard) = flows.register(key, tx, permit);
                             let policy_groups = Arc::clone(&deps.policy_groups);
+                            let stats = Arc::clone(&deps.stats);
 
                             tokio::spawn(async move {
                                 let _guard = flow_guard;
                                 let _router_permit = router_permit;
                                 let _pin = pin_guard;
+                                let _udp_count = ProxyFlowGuard::udp(&stats);
                                 // P1-6 + P1-7: Race flow_cancel against the ENTIRE dial + relay lifecycle
                                 // and bound dial + send_to so cancellation immediately frees FDs & permits!
                                 tokio::select! {
                                     biased;
                                     _ = flow_cancel.cancelled() => {}
                                     _ = async {
+                                        let dial_deadline =
+                                            std::time::Instant::now() + UDP_DIAL_TIMEOUT;
                                         let Ok(Ok(out_sock)) = tokio::time::timeout(
                                             UDP_DIAL_TIMEOUT,
-                                            policy_groups.dial_udp_plan(&plan, &target),
+                                            policy_groups.dial_udp_plan_with_deadline(
+                                                &plan,
+                                                &target,
+                                                dial_deadline,
+                                            ),
                                         )
                                         .await
                                         else {
@@ -1434,20 +1602,28 @@ pub mod linux_transparent {
                                                 msg = rx.recv() => {
                                                     let Some(p) = msg else { break };
                                                     idle_state.record_activity(idle_sleep.as_mut());
-                                                    if !matches!(
-                                                        tokio::time::timeout(
-                                                            UDP_SEND_TIMEOUT,
-                                                            out_sock.send_to(&p, &target),
-                                                        )
-                                                        .await,
-                                                        Ok(Ok(_))
-                                                    ) {
-                                                        break;
+                                                    match tokio::time::timeout(
+                                                        UDP_SEND_TIMEOUT,
+                                                        out_sock.send_to(&p, &target),
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(Ok(sent)) => {
+                                                            stats.tx_bytes.fetch_add(
+                                                                sent as u64,
+                                                                Ordering::Relaxed,
+                                                            );
+                                                        }
+                                                        _ => break,
                                                     }
                                                 }
                                                 resp = out_sock.recv_from(&mut rbuf) => {
                                                     match resp {
                                                         Ok((rn, _)) => {
+                                                            stats.rx_bytes.fetch_add(
+                                                                rn as u64,
+                                                                Ordering::Relaxed,
+                                                            );
                                                             idle_state.record_activity(idle_sleep.as_mut());
                                                             let _ = tokio::time::timeout(
                                                                 UDP_SEND_TIMEOUT,
@@ -1602,6 +1778,459 @@ pub mod linux_transparent {
     // Keep unused import warning clean when FromRawFd isn't needed directly
     #[allow(dead_code)]
     fn _use_from_raw_fd<T: FromRawFd>() {}
+}
+
+// ─────────────────────── Loopback Smart-Exit Bridge (Mihomo -> SmartPathSelector) ───────────────────────
+
+/// Handle to a running loopback [`SmartExitBridgeServer`].
+/// Automatically cancels and aborts its listener on `Drop`.
+pub struct SmartExitBridgeHandle {
+    pub local_addr: SocketAddr,
+    cancel: CancelToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SmartExitBridgeHandle {
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    pub fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+
+    pub async fn stop_and_wait(mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+}
+
+impl Drop for SmartExitBridgeHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+/// Strictly-loopback RFC 1928 / RFC 1929 SOCKS5 bridge connecting Mihomo proxy
+/// leaves directly into MeshHarbor's [`PolicyGroupManager`] & [`crate::smart_route::SmartPathSelector`].
+///
+/// Security invariants:
+/// - Always binds strictly to `127.0.0.1:0` (ephemeral loopback port).
+/// - Requires RFC 1929 Username/Password auth (method `0x02`) ONLY; refuses no-auth (`0x00`).
+/// - Constant-time compares `password` against `ephemeral_secret` via `subtle::ConstantTimeEq`.
+/// - Uses `username` as the authorized `exit_node_id`, forwarding every TCP `CONNECT` and
+///   UDP `ASSOCIATE` flow through `dial_tcp_smart_exit_by_id` / `dial_udp_smart_exit_by_id`
+///   so traffic-class-aware same-zone multi-entry load balancing, Admin `PinChain`,
+///   `StatsCountingStream`, and `ProxyFlowGuard` run on EVERY Mihomo flow.
+pub struct SmartExitBridgeServer;
+
+impl SmartExitBridgeServer {
+    pub async fn start(
+        ephemeral_secret: String,
+        policy_groups: Arc<PolicyGroupManager>,
+        stats: Arc<TunStats>,
+    ) -> Result<SmartExitBridgeHandle> {
+        if ephemeral_secret.is_empty() || ephemeral_secret.len() > 255 {
+            bail!("smart exit bridge secret must be 1..=255 bytes");
+        }
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .context("bind loopback SmartExitBridgeServer on 127.0.0.1:0")?;
+        let local_addr = listener.local_addr()?;
+        let cancel = CancelToken::new();
+        let secret = Arc::new(ephemeral_secret.into_bytes());
+        let profile = policy_groups.memory_profile();
+        let conn_sem = Arc::new(Semaphore::new(profile.max_tcp_flows()));
+        let udp_sem = Arc::new(Semaphore::new(profile.max_udp_flows()));
+        let router_sem = policy_groups.router_flow_semaphore();
+
+        let cancel_loop = cancel.clone();
+        let task = tokio::spawn(async move {
+            let mut accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
+            loop {
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                let router_permit = if let Some(ref rsem) = router_sem {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_loop.cancelled() => break,
+                        res = Arc::clone(rsem).acquire_owned() => match res {
+                            Ok(p) => Some(p),
+                            Err(_) => break,
+                        },
+                    }
+                } else {
+                    None
+                };
+                let (stream, peer) = tokio::select! {
+                    biased;
+                    _ = cancel_loop.cancelled() => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(pair) => {
+                            accept_backoff = ACCEPT_ERR_BACKOFF_MIN;
+                            pair
+                        }
+                        Err(e) => {
+                            drop(router_permit);
+                            drop(permit);
+                            if is_fatal_listener_error(&e) {
+                                tracing::warn!(%e, "smart exit bridge listener fatal error; exiting");
+                                break;
+                            }
+                            if !sleep_accept_backoff(&cancel_loop, &mut accept_backoff).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                };
+                if !peer.ip().is_loopback() {
+                    drop(router_permit);
+                    drop(permit);
+                    continue;
+                }
+                let _ = stream.set_nodelay(true);
+                let secret_c = Arc::clone(&secret);
+                let pg_c = Arc::clone(&policy_groups);
+                let stats_c = Arc::clone(&stats);
+                let udp_sem_c = Arc::clone(&udp_sem);
+                let cancel_conn = cancel_loop.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _router_permit = router_permit;
+                    tokio::select! {
+                        biased;
+                        _ = cancel_conn.cancelled() => {}
+                        res = handle_smart_bridge_connection(
+                            stream,
+                            secret_c,
+                            pg_c,
+                            stats_c,
+                            udp_sem_c,
+                            cancel_conn.clone(),
+                        ) => {
+                            if let Err(e) = res {
+                                tracing::debug!(%peer, %e, "smart exit bridge connection ended");
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(SmartExitBridgeHandle {
+            local_addr,
+            cancel,
+            task: Some(task),
+        })
+    }
+}
+
+async fn handle_smart_bridge_connection(
+    mut stream: TcpStream,
+    expected_secret: Arc<Vec<u8>>,
+    policy_groups: Arc<PolicyGroupManager>,
+    stats: Arc<TunStats>,
+    udp_sem: Arc<Semaphore>,
+    cancel: CancelToken,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + PRE_AUTH_HANDSHAKE_TIMEOUT;
+    let (exit_node_id, cmd, target) = tokio::time::timeout_at(deadline, async {
+        // 1. Greeting: VER(1) NMETHODS(1) METHODS(NMETHODS)
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 {
+            bail!("invalid SOCKS5 version {}", hdr[0]);
+        }
+        let nmethods = hdr[1] as usize;
+        if nmethods == 0 {
+            let _ = stream.write_all(&[0x05, 0xFF]).await;
+            bail!("SOCKS5 greeting offered zero auth methods");
+        }
+        let mut methods = vec![0u8; nmethods];
+        stream.read_exact(&mut methods).await?;
+
+        // Strictly require RFC 1929 Username/Password auth (`0x02`) ONLY — reject `0x00`!
+        if !methods.contains(&0x02) {
+            let _ = stream.write_all(&[0x05, 0xFF]).await;
+            bail!("smart exit bridge requires SOCKS5 username/password auth (method 0x02)");
+        }
+        stream.write_all(&[0x05, 0x02]).await?;
+
+        // 2. RFC 1929 subnegotiation: VER(1=0x01) ULEN(1) UNAME PLEN(1) PASSWD
+        let mut ver_ulen = [0u8; 2];
+        stream.read_exact(&mut ver_ulen).await?;
+        if ver_ulen[0] != 0x01 {
+            let _ = stream.write_all(&[0x01, 0x01]).await;
+            bail!("unsupported RFC 1929 auth version {}", ver_ulen[0]);
+        }
+        let mut user = vec![0u8; ver_ulen[1] as usize];
+        stream.read_exact(&mut user).await?;
+        let mut plen = [0u8; 1];
+        stream.read_exact(&mut plen).await?;
+        let mut pass = vec![0u8; plen[0] as usize];
+        stream.read_exact(&mut pass).await?;
+
+        let secret_ok = bool::from(pass.as_slice().ct_eq(expected_secret.as_slice()));
+        let exit_id = std::str::from_utf8(&user)
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(exit_id) = exit_id else {
+            let _ = stream.write_all(&[0x01, 0x01]).await;
+            bail!("smart exit bridge missing valid exit_node_id username");
+        };
+        if !secret_ok {
+            let _ = stream.write_all(&[0x01, 0x01]).await;
+            bail!("smart exit bridge authentication failed");
+        }
+        let exit_node_id = exit_id.to_string();
+        stream.write_all(&[0x01, 0x00]).await?;
+
+        // 3. Request: VER CMD RSV ATYP DST.ADDR DST.PORT
+        let mut req_hdr = [0u8; 3];
+        stream.read_exact(&mut req_hdr).await?;
+        if req_hdr[0] != 0x05 {
+            bail!("invalid SOCKS5 request version {}", req_hdr[0]);
+        }
+        let cmd = req_hdr[1];
+        let target = TargetAddr::read_socks5(&mut stream).await?;
+        Ok::<(String, u8, TargetAddr), anyhow::Error>((exit_node_id, cmd, target))
+    })
+    .await
+    .map_err(|_| anyhow!("smart exit bridge SOCKS5 handshake timeout"))??;
+
+    match cmd {
+        // TCP CONNECT
+        0x01 => {
+            let remote = match policy_groups
+                .dial_tcp_smart_exit_by_id(&exit_node_id, &target)
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = send_socks5_reply(
+                        &mut stream,
+                        0x05,
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                    )
+                    .await;
+                    stats.set_error(Some(e.to_string()));
+                    return Err(e);
+                }
+            };
+            let _flow_guard = ProxyFlowGuard::tcp(&stats);
+            let mut remote = StatsCountingStream::new(remote, &stats);
+            send_socks5_reply(
+                &mut stream,
+                0x00,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            )
+            .await?;
+            let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut stream,
+                &mut remote,
+                64 * 1024,
+                64 * 1024,
+            )
+            .await;
+            Ok(())
+        }
+        // UDP ASSOCIATE (FullCone domain / IPv4 / IPv6)
+        0x03 => {
+            let relay_sock = Arc::new(
+                UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?,
+            );
+            let relay_addr = relay_sock.local_addr()?;
+            send_socks5_reply(&mut stream, 0x00, relay_addr).await?;
+            run_smart_bridge_udp_associate(
+                stream,
+                relay_sock,
+                exit_node_id,
+                policy_groups,
+                stats,
+                udp_sem,
+                cancel,
+            )
+            .await
+        }
+        other => {
+            let _ = send_socks5_reply(
+                &mut stream,
+                0x07,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            )
+            .await;
+            bail!("unsupported smart exit bridge SOCKS5 command 0x{other:02x}")
+        }
+    }
+}
+
+async fn run_smart_bridge_udp_associate(
+    mut ctrl_tcp: TcpStream,
+    relay_sock: Arc<UdpSocket>,
+    exit_node_id: String,
+    policy_groups: Arc<PolicyGroupManager>,
+    stats: Arc<TunStats>,
+    udp_sem: Arc<Semaphore>,
+    cancel: CancelToken,
+) -> Result<()> {
+    let mut flows: SupervisedUdpFlowTable<String, (Vec<u8>, TargetAddr)> =
+        SupervisedUdpFlowTable::new(udp_sem);
+    let mut buf = vec![0u8; 65536];
+    let mut ctrl_buf = [0u8; 32];
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = flows.recv_completed() => {}
+            ctrl = ctrl_tcp.read(&mut ctrl_buf) => {
+                match ctrl {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            recv = relay_sock.recv_from(&mut buf) => {
+                let (n, src) = recv?;
+                if !src.ip().is_loopback() || n < 4 || buf[2] != 0x00 {
+                    continue;
+                }
+                let Ok((dst, hdr_len)) = TargetAddr::decode_socks5(&buf[3..n]) else {
+                    continue;
+                };
+                let key = dst.host_port_string();
+
+                if let Some(tx) = flows.get_live(&key) {
+                    let payload = buf[3 + hdr_len..n].to_vec();
+                    let _ = tx.try_send((payload, dst));
+                    continue;
+                }
+
+                let Some(permit) = flows.try_acquire_permit() else {
+                    tracing::debug!("dropping smart bridge UDP flow: at max_udp_flows cap");
+                    continue;
+                };
+                let router_permit = if let Some(rsem) = policy_groups.router_flow_semaphore() {
+                    match rsem.try_acquire_owned() {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            drop(permit);
+                            tracing::debug!("dropping smart bridge UDP flow: at shared router FD cap");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let payload = buf[3 + hdr_len..n].to_vec();
+                let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(16);
+                let _ = tx.try_send((payload, dst.clone()));
+                let (_gen, flow_cancel, flow_guard) = flows.register(key, tx, permit);
+
+                let relay_clone = Arc::clone(&relay_sock);
+                let pg = Arc::clone(&policy_groups);
+                let stats_c = Arc::clone(&stats);
+                let exit_id = exit_node_id.clone();
+                let init_target = dst;
+                let cli_addr = src;
+                tokio::spawn(async move {
+                    let _guard = flow_guard;
+                    let _router_permit = router_permit;
+                    let _udp_count = ProxyFlowGuard::udp(&stats_c);
+                    tokio::select! {
+                        biased;
+                        _ = flow_cancel.cancelled() => {}
+                        _ = async {
+                            let dial_deadline = std::time::Instant::now() + UDP_DIAL_TIMEOUT;
+                            let Ok(Ok(out_sock)) = tokio::time::timeout(
+                                UDP_DIAL_TIMEOUT,
+                                pg.dial_udp_smart_exit_by_id_with_deadline(
+                                    &exit_id,
+                                    &init_target,
+                                    dial_deadline,
+                                ),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            let mut rbuf = vec![0u8; 4096];
+                            let (mut idle_state, deadline) =
+                                AmortizedIdleState::new(UDP_ASSOC_IDLE_TIMEOUT);
+                            let idle_sleep = tokio::time::sleep_until(deadline);
+                            tokio::pin!(idle_sleep);
+                            loop {
+                                tokio::select! {
+                                    msg = rx.recv() => {
+                                        let Some((data, target)) = msg else { break };
+                                        idle_state.record_activity(idle_sleep.as_mut());
+                                        match tokio::time::timeout(
+                                            UDP_SEND_TIMEOUT,
+                                            out_sock.send_to(&data, &target),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(sent)) => {
+                                                stats_c
+                                                    .tx_bytes
+                                                    .fetch_add(sent as u64, Ordering::Relaxed);
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                    resp = out_sock.recv_from(&mut rbuf) => {
+                                        match resp {
+                                            Ok((rn, from_addr)) => {
+                                                stats_c
+                                                    .rx_bytes
+                                                    .fetch_add(rn as u64, Ordering::Relaxed);
+                                                idle_state.record_activity(idle_sleep.as_mut());
+                                                let mut frame = Vec::with_capacity(3 + 32 + rn);
+                                                frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                                if from_addr.encode_socks5(&mut frame).is_ok() {
+                                                    frame.extend_from_slice(&rbuf[..rn]);
+                                                    let _ = tokio::time::timeout(
+                                                        UDP_SEND_TIMEOUT,
+                                                        relay_clone.send_to(&frame, cli_addr),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    _ = &mut idle_sleep => {
+                                        if idle_state.check_expired(idle_sleep.as_mut()) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } => {}
+                    }
+                });
+            }
+        }
+    }
+
+    flows.cancel_all();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2054,6 +2683,7 @@ mod tests {
                         supports_udp: true,
                     },
                 ],
+                schedule_hint: Default::default(),
             }],
             granted_entries: vec![],
             allow_direct_exit: true,
@@ -2120,5 +2750,206 @@ mod tests {
 
         mixed.stop();
         ss_srv.stop().await;
+    }
+
+    #[cfg(feature = "ingress-servers")]
+    #[tokio::test]
+    async fn smart_exit_bridge_enforces_rfc1929_auth_and_forwards_tcp_and_udp() {
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant, now_unix_ms};
+        use crate::ingress::flow_server::MeshFlowServer;
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 256];
+                    if let Ok(n) = s.read(&mut b).await {
+                        let _ = s.write_all(&b[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            while let Ok((n, src)) = udp_echo.recv_from(&mut b).await {
+                let _ = udp_echo.send_to(&b[..n], src).await;
+            }
+        });
+
+        let token = [0x61u8; 32];
+        let auth = NodeAuthTable::new();
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert("exit-bridge-1".to_string());
+        auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "u-bridge".into(),
+                credential_rev: 1,
+                allowed_exit_ids: allowed,
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 60_000,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        );
+        let router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-bridge-1".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        router.set_dns_override("bridge-echo.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let mhvf_server =
+            MeshFlowServer::start("127.0.0.1:0".parse().unwrap(), auth, router)
+                .await
+                .unwrap();
+
+        let overlay = Arc::new(LocalTestOverlay {
+            exits: Mutex::new(vec![ExitNodeCandidate {
+                node_id: "exit-bridge-1".into(),
+                name: "Bridge Exit 1".into(),
+                overlay_ip: "127.0.0.1".into(),
+                online: true,
+                rtt_ms: Some(4),
+            }]),
+            flow_ep: Mutex::new(Some(mhvf_server.local_addr())),
+            auth: Mutex::new(Some(MeshFlowClientAuth {
+                user_token: token,
+                cred_rev: 1,
+            })),
+        });
+
+        let policy_groups = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        let stats = Arc::new(TunStats::default());
+        let secret = "bridge-ephemeral-secret-42";
+        let bridge = SmartExitBridgeServer::start(
+            secret.to_string(),
+            policy_groups,
+            Arc::clone(&stats),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bridge.local_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // 1. Unauthenticated SOCKS5 (method 0x00 only) MUST be rejected with [0x05, 0xFF].
+        {
+            let mut s = TcpStream::connect(bridge.local_addr).await.unwrap();
+            s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            s.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0xFF]);
+        }
+
+        // 2. RFC 1929 with wrong password MUST be rejected with [0x01, 0x01].
+        {
+            let mut s = TcpStream::connect(bridge.local_addr).await.unwrap();
+            s.write_all(&[0x05, 0x02, 0x00, 0x02]).await.unwrap();
+            let mut m = [0u8; 2];
+            s.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+            let mut auth_req = vec![0x01, b"exit-bridge-1".len() as u8];
+            auth_req.extend_from_slice(b"exit-bridge-1");
+            auth_req.push(b"wrong-secret".len() as u8);
+            auth_req.extend_from_slice(b"wrong-secret");
+            s.write_all(&auth_req).await.unwrap();
+            let mut arep = [0u8; 2];
+            s.read_exact(&mut arep).await.unwrap();
+            assert_eq!(arep, [0x01, 0x01]);
+        }
+
+        // 3. Valid RFC 1929 auth -> TCP CONNECT routed strictly to `username` ("exit-bridge-1").
+        {
+            let mut s = TcpStream::connect(bridge.local_addr).await.unwrap();
+            s.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+            let mut m = [0u8; 2];
+            s.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+            let mut auth_req = vec![0x01, b"exit-bridge-1".len() as u8];
+            auth_req.extend_from_slice(b"exit-bridge-1");
+            auth_req.push(secret.len() as u8);
+            auth_req.extend_from_slice(secret.as_bytes());
+            s.write_all(&auth_req).await.unwrap();
+            let mut arep = [0u8; 2];
+            s.read_exact(&mut arep).await.unwrap();
+            assert_eq!(arep, [0x01, 0x00]);
+
+            let mut req = vec![0x05, 0x01, 0x00];
+            TargetAddr::Domain("bridge-echo.test".into(), tcp_port)
+                .encode_socks5(&mut req)
+                .unwrap();
+            s.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            s.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+
+            s.write_all(b"BRIDGE-TCP-OK").await.unwrap();
+            let mut echo = [0u8; 13];
+            s.read_exact(&mut echo).await.unwrap();
+            assert_eq!(&echo, b"BRIDGE-TCP-OK");
+        }
+
+        // 4. Valid RFC 1929 auth -> UDP ASSOCIATE routed strictly to `username` ("exit-bridge-1").
+        {
+            let mut uctrl = TcpStream::connect(bridge.local_addr).await.unwrap();
+            uctrl.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+            let mut m = [0u8; 2];
+            uctrl.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+            let mut auth_req = vec![0x01, b"exit-bridge-1".len() as u8];
+            auth_req.extend_from_slice(b"exit-bridge-1");
+            auth_req.push(secret.len() as u8);
+            auth_req.extend_from_slice(secret.as_bytes());
+            uctrl.write_all(&auth_req).await.unwrap();
+            let mut arep = [0u8; 2];
+            uctrl.read_exact(&mut arep).await.unwrap();
+            assert_eq!(arep, [0x01, 0x00]);
+
+            uctrl
+                .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut urep = [0u8; 10];
+            uctrl.read_exact(&mut urep).await.unwrap();
+            assert_eq!(urep[1], 0x00);
+            let relay_port = u16::from_be_bytes([urep[8], urep[9]]);
+            let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relay_port);
+
+            let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut pkt = vec![0x00, 0x00, 0x00];
+            TargetAddr::Domain("bridge-echo.test".into(), udp_port)
+                .encode_socks5(&mut pkt)
+                .unwrap();
+            pkt.extend_from_slice(b"BRIDGE-UDP-OK");
+            cli_udp.send_to(&pkt, relay_addr).await.unwrap();
+
+            let mut ubuf = [0u8; 512];
+            let (un, _) =
+                tokio::time::timeout(Duration::from_secs(3), cli_udp.recv_from(&mut ubuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (_, hdr_len) = TargetAddr::decode_socks5(&ubuf[3..un]).unwrap();
+            assert_eq!(&ubuf[3 + hdr_len..un], b"BRIDGE-UDP-OK");
+        }
+
+        assert!(stats.tx_bytes.load(Ordering::Relaxed) >= 26);
+        assert!(stats.rx_bytes.load(Ordering::Relaxed) >= 26);
+
+        bridge.stop_and_wait().await;
+        mhvf_server.stop().await;
     }
 }

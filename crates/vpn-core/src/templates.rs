@@ -193,7 +193,7 @@ pub struct VpnTemplateSummary {
 
 /// Server-hosted downloadable VPN routing template JSON payload
 /// (`GET /api/tenant/{tid}/vpn/templates/{id}` / `GET /api/agent/self/vpn/templates/{id}`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnTemplatePayload {
     pub id: String,
     pub name: String,
@@ -206,11 +206,69 @@ pub struct VpnTemplatePayload {
     pub groups: Vec<VpnTemplateGroupDef>,
     #[serde(default)]
     pub rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_providers: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fallback: Option<serde_json::Value>,
+}
+
+fn hash_canonical_json(h: &mut Sha256, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => h.update(b"null"),
+        serde_json::Value::Bool(true) => h.update(b"true"),
+        serde_json::Value::Bool(false) => h.update(b"false"),
+        serde_json::Value::Number(n) => h.update(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            if let Ok(enc) = serde_json::to_vec(s) {
+                h.update(&enc);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            h.update(b"[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    h.update(b",");
+                }
+                hash_canonical_json(h, item);
+            }
+            h.update(b"]");
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            h.update(b"{");
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    h.update(b",");
+                }
+                if let Ok(enc) = serde_json::to_vec(k) {
+                    h.update(&enc);
+                }
+                h.update(b":");
+                hash_canonical_json(h, v);
+            }
+            h.update(b"}");
+        }
+    }
 }
 
 impl VpnTemplatePayload {
     /// Compute deterministic lowercase hex SHA-256 over `(id, groups, rules)`.
     pub fn compute_sha256(id: &str, groups: &[VpnTemplateGroupDef], rules: &[String]) -> String {
+        Self::compute_sha256_full(id, groups, rules, None, None)
+    }
+
+    /// Compute deterministic lowercase hex SHA-256 over `(id, groups, rules, rule_providers, tls_fallback)`.
+    ///
+    /// When both `rule_providers` and `tls_fallback` are `None`, produces the exact same
+    /// digest as [`Self::compute_sha256`] for 100% backward compatibility.
+    pub fn compute_sha256_full(
+        id: &str,
+        groups: &[VpnTemplateGroupDef],
+        rules: &[String],
+        rule_providers: Option<&serde_json::Value>,
+        tls_fallback: Option<&serde_json::Value>,
+    ) -> String {
         let mut h = Sha256::new();
         h.update(b"mh-vpn-template-v1\0");
         h.update(id.as_bytes());
@@ -221,6 +279,14 @@ impl VpnTemplatePayload {
         h.update(b"\0");
         if let Ok(r_bytes) = serde_json::to_vec(rules) {
             h.update(&r_bytes);
+        }
+        if let Some(rp) = rule_providers {
+            h.update(b"\0rule_providers\0");
+            hash_canonical_json(&mut h, rp);
+        }
+        if let Some(tf) = tls_fallback {
+            h.update(b"\0tls_fallback\0");
+            hash_canonical_json(&mut h, tf);
         }
         hex::encode(h.finalize())
     }
@@ -360,7 +426,13 @@ impl VpnTemplatePayload {
                 self.id
             ));
         }
-        let computed = Self::compute_sha256(&self.id, &self.groups, &self.rules);
+        let computed = Self::compute_sha256_full(
+            &self.id,
+            &self.groups,
+            &self.rules,
+            self.rule_providers.as_ref(),
+            self.tls_fallback.as_ref(),
+        );
         if self.sha256.trim().is_empty() || !self.sha256.eq_ignore_ascii_case(&computed) {
             return Err(format!(
                 "template '{want_id}' SHA-256 mismatch: payload claims {:?}, computed {computed:?}",
@@ -430,6 +502,8 @@ pub fn builtin_none_template() -> VpnTemplatePayload {
         updated_at: None,
         groups,
         rules,
+        rule_providers: None,
+        tls_fallback: None,
     }
 }
 
@@ -903,6 +977,7 @@ mod tests {
                     rtt_ms: Some(28),
                     supports_ipv6: false,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 VpnExitNodeInfo {
                     node_id: "exit-jp-1".into(),
@@ -915,6 +990,7 @@ mod tests {
                     rtt_ms: Some(45),
                     supports_ipv6: true,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
                 VpnExitNodeInfo {
                     node_id: "exit-us-1".into(),
@@ -927,6 +1003,7 @@ mod tests {
                     rtt_ms: Some(140),
                     supports_ipv6: true,
                     direct_endpoints: vec![],
+                    schedule_hint: Default::default(),
                 },
             ],
             granted_entries: vec![VpnEntryNodeInfo {
@@ -952,6 +1029,7 @@ mod tests {
                     supports_ipv6: false,
                     supports_udp: true,
                 }],
+                schedule_hint: Default::default(),
             }],
             allow_direct_exit: true,
             transit_policy: AdminTransitPolicy::default(),
@@ -1104,6 +1182,8 @@ mod tests {
                 "DOMAIN-SUFFIX,antigravity.google,Google · Gemini".into(),
                 format!("MATCH,{GROUP_FINAL}"),
             ],
+            rule_providers: None,
+            tls_fallback: None,
         };
 
         let mut selections = HashMap::new();

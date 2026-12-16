@@ -797,8 +797,23 @@ pub struct ExitNodeCandidate {
     pub rtt_ms: Option<u32>,
 }
 
+/// Per-entry live concurrency and health telemetry exposed by `SmartPathSelector`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntryLoadSummary {
+    pub entry_id: String,
+    pub entry_name: String,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    pub active_interactive: u32,
+    pub active_bulk: u32,
+    pub active_udp: u32,
+    pub total_flows: u64,
+    pub healthy: bool,
+}
+
 /// Clean UI summary of the currently selected Smart Multi-Hop Path for an Exit Node.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SelectedPathSummary {
     pub exit_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -817,6 +832,10 @@ pub struct SelectedPathSummary {
     /// Admin label of the active explicit transit chain (e.g. `"广州 PO0 专线"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_class: Option<String>,
+    #[serde(default)]
+    pub active_flows: u32,
 }
 
 /// Live VPN/Overlay traffic & status snapshot serialized to Mobile / Desktop / Router UI.
