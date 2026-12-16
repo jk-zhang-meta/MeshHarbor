@@ -938,19 +938,10 @@
           <div id="vpn-panel-home">
             <!-- Band 1: Current Node (Left) + Network & Proxy Mode (Right) -->
             <div class="vpn-home-top-grid">
-              <!-- Module 1: Current Node + Quick Group/Node Selectors + Smart Route -->
+              <!-- Module 1: Current Proxy + Quick Group/Node Selectors + Core Engine Footer -->
               <div class="card vpn-hero-card" id="vpn-hero-card">
-                <div class="vpn-home-node-head">
-                  <div class="vpn-hero-identity">
-                    <span class="dot dot-off vpn-hero-dot" id="vpn-hero-dot" aria-hidden="true"></span>
-                    <div class="vpn-hero-meta">
-                      <div class="vpn-hero-title-line">
-                        <span class="vpn-hero-exit" id="vpn-stat-exit">—</span>
-                        <span id="vpn-client-zone-chip" class="chip chip-muted mono vpn-zone-pill" hidden></span>
-                      </div>
-                      <div class="vpn-hero-path mono" id="vpn-stat-path">—</div>
-                    </div>
-                  </div>
+                <div class="card-title-row vpn-card-head vpn-home-node-head">
+                  <h3 id="vpn-home-proxy-title" data-i18n="vpn.home.currentProxyTitle">Current Proxy</h3>
                   <div class="vpn-card-head-actions">
                     <button type="button" id="vpn-btn-probe-home" class="ghost sm" data-i18n="vpn.home.quickProbeShort">⚡ Test</button>
                     <button type="button" id="vpn-btn-go-proxies" class="ghost sm" data-i18n="vpn.home.goProxiesShort">Proxies ›</button>
@@ -1200,9 +1191,9 @@
                 <div class="vpn-proxies-toolbar-right">
                   <input type="search" id="vpn-group-search" class="vpn-inline-search" data-i18n-placeholder="vpn.groups.searchPlaceholder" placeholder="Search groups or nodes…" spellcheck="false" />
                   <div class="vpn-seg-group" id="vpn-group-sort" role="group">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-sort="default" data-i18n="vpn.groups.sortDefault">Default</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-sort="latency" data-i18n="vpn.groups.sortLatency">Latency</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-sort="name" data-i18n="vpn.groups.sortName">Name</button>
+                    <button type="button" class="vpn-seg-btn active" data-vpn-sort="default" data-i18n="vpn.groups.sortDefault">Router Default</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-sort="latency" data-i18n="vpn.groups.sortLatency">Delay ↑</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-sort="name" data-i18n="vpn.groups.sortName">Name A-Z</button>
                   </div>
                   <button type="button" id="vpn-btn-hide-unavail" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.hideUnavail">Hide Unavailable</button>
                   <button type="button" id="vpn-btn-detail-toggle" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.detailBasic">Basic</button>
@@ -1266,24 +1257,46 @@
             </div>
           </div>
 
-          <!-- ══════════ TAB 4: 规则 (RULES + SURGE RULE TESTER) ══════════ -->
+          <!-- ══════════ TAB 4: 规则 (YACD-META RULES + RULE PROVIDERS + RULE TESTER) ══════════ -->
           <div id="vpn-panel-rules" hidden>
-            <div class="card" id="vpn-rules-card">
-              <div class="card-title-row">
-                <h3 data-i18n="vpn.rules.title">Routing Rules</h3>
-                <span id="vpn-rules-count" class="chip chip-muted mono">0</span>
+            <div class="card vpn-rules-shell-card" id="vpn-rules-card">
+              <div class="vpn-rules-header">
+                <div class="vpn-seg-group vpn-rules-subtabs" id="vpn-rules-subtabs" role="tablist">
+                  <button type="button" class="vpn-seg-btn active" data-vpn-rules-sub="rules" role="tab" aria-selected="true">
+                    <span data-i18n="vpn.rules.subtabRules">Rules</span>
+                    <span id="vpn-rules-count" class="vpn-subtab-badge mono">0</span>
+                  </button>
+                  <button type="button" class="vpn-seg-btn" data-vpn-rules-sub="providers" role="tab" aria-selected="false">
+                    <span data-i18n="vpn.rules.subtabProviders">Rule Providers</span>
+                    <span id="vpn-rule-providers-count" class="vpn-subtab-badge mono">0</span>
+                  </button>
+                </div>
+                <div class="vpn-rules-header-actions">
+                  <button type="button" id="vpn-btn-rule-add-toggle" class="secondary sm" data-i18n="vpn.rules.addCustomBtn">+ Add Custom Rule</button>
+                  <button type="button" id="vpn-btn-providers-update-all" class="secondary sm" hidden data-i18n="vpn.rules.providersUpdateAll">Update All</button>
+                </div>
               </div>
-              <div class="vpn-rules-tools">
+              <div class="vpn-rules-tools" id="vpn-rules-tools">
                 <input type="search" id="vpn-rule-search" data-i18n-placeholder="vpn.rules.searchPlaceholder" placeholder="Search rules (domain, IP, policy)…" spellcheck="false" />
                 <input type="text" id="vpn-rule-test-input" class="mono" data-i18n-placeholder="vpn.rules.testPlaceholder" placeholder="Rule Test: type domain or IP (e.g. claude.ai)…" spellcheck="false" />
               </div>
-              <div id="vpn-rule-test-result" class="vpn-rule-test-banner" hidden></div>
-              <div class="vpn-rule-add-bar">
-                <input type="text" id="vpn-rule-input" class="mono" data-i18n-placeholder="vpn.rules.placeholder" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" spellcheck="false" />
-                <button type="button" id="vpn-rule-add" class="secondary sm" data-i18n="vpn.rules.add">Add rule</button>
+
+              <div id="vpn-rules-subpanel-rules">
+                <div id="vpn-rule-test-result" class="vpn-rule-test-banner" hidden></div>
+                <div id="vpn-rule-add-bar" class="vpn-rule-add-bar" hidden>
+                  <input type="text" id="vpn-rule-input" class="mono" data-i18n-placeholder="vpn.rules.placeholder" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" spellcheck="false" />
+                  <button type="button" id="vpn-rule-add" class="primary sm" data-i18n="vpn.rules.add">Add rule</button>
+                  <button type="button" id="vpn-rule-add-cancel" class="ghost sm" data-i18n="common.cancel">Cancel</button>
+                </div>
+                <div id="vpn-rules-list" class="vpn-rules-table-wrap"></div>
+                <p id="vpn-rules-empty" class="muted small vpn-empty-line" data-i18n="vpn.rules.empty">No rules loaded.</p>
               </div>
-              <div id="vpn-rules-list" class="vpn-rules-table-wrap"></div>
-              <p id="vpn-rules-empty" class="muted small vpn-empty-line" data-i18n="vpn.rules.empty">No rules loaded.</p>
+
+              <div id="vpn-rules-subpanel-providers" hidden>
+                <div id="vpn-rule-providers-status" class="vpn-providers-status-bar muted small" hidden></div>
+                <div id="vpn-rule-providers-list" class="vpn-providers-grid"></div>
+                <p id="vpn-rule-providers-empty" class="muted small vpn-empty-line" data-i18n="vpn.rules.providersEmpty">No rule providers configured for the active template.</p>
+              </div>
             </div>
           </div>
 
@@ -1506,12 +1519,60 @@
                 </div>
               </div>
 
-              <!-- Admin Sub-Tab 1: Node Roles & Multi-Protocol Ingress -->
+              <!-- Admin Sub-Tab 1: Node Roles & Multi-Protocol Ingress (Master-Detail) -->
               <div id="vpn-panel-admin-nodes">
                 <p class="muted small card-desc" data-i18n="vpn.admin.nodesSub">
                   Configure Exit / Entry / Both roles, region tags, public hosts, and multi-protocol listeners.
                 </p>
-                <div id="vpn-admin-nodes-list" class="vpn-admin-stack"></div>
+                <div class="vpn-admin-nodes-toolbar" id="vpn-admin-nodes-toolbar">
+                  <input type="search" id="vpn-admin-nodes-search" class="vpn-inline-search vpn-admin-nodes-search" data-i18n-placeholder="vpn.admin.nodesSearchPlaceholder" placeholder="Search servers by name, host, IP, region…" spellcheck="false" />
+                  <div class="vpn-seg-group vpn-admin-role-filter" id="vpn-admin-nodes-role-filter" role="group" data-i18n-aria-label="vpn.admin.roleFilterAria" aria-label="Filter servers by role">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-admin-role="all" data-i18n="vpn.admin.roleFilter.all">All</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="entry" data-i18n="vpn.admin.roleFilter.entry">Entry</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="exit" data-i18n="vpn.admin.roleFilter.exit">Exit</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="both" data-i18n="vpn.admin.roleFilter.both">Both</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="none" data-i18n="vpn.admin.roleFilter.none">Off</button>
+                  </div>
+                  <div class="vpn-seg-group vpn-admin-view-toggle" id="vpn-admin-nodes-view-toggle" role="group" data-i18n-aria-label="vpn.admin.viewToggleAria" aria-label="Switch server list layout">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-admin-nodes-view="cards" data-i18n="vpn.admin.viewCards">Cards</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-admin-nodes-view="list" data-i18n="vpn.admin.viewList">List</button>
+                  </div>
+                </div>
+                <div id="vpn-admin-nodes-list" class="vpn-admin-nodes-master is-cards"></div>
+
+                <!-- Slide-Over Detail Drawer for Selected Server -->
+                <div id="vpn-admin-node-drawer" class="vpn-drawer-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="vpn-admin-drawer-title">
+                  <div class="vpn-drawer-panel" id="vpn-admin-drawer-panel">
+                    <div class="vpn-drawer-head">
+                      <div class="vpn-drawer-title-group">
+                        <span class="dot dot-off" id="vpn-admin-drawer-dot" aria-hidden="true"></span>
+                        <div class="vpn-drawer-title-copy">
+                          <h4 id="vpn-admin-drawer-title" class="vpn-drawer-title">—</h4>
+                          <span id="vpn-admin-drawer-sub" class="muted small mono"></span>
+                        </div>
+                      </div>
+                      <div class="vpn-drawer-head-right">
+                        <span id="vpn-admin-drawer-status-chip" class="chip chip-muted mono" hidden></span>
+                        <button type="button" id="vpn-admin-drawer-close" class="ghost sm vpn-icon-btn" data-i18n-aria-label="vpn.admin.drawerClose" aria-label="Close server details">×</button>
+                      </div>
+                    </div>
+                    <div id="vpn-admin-drawer-discard-bar" class="vpn-drawer-discard-bar" hidden>
+                      <span class="small" data-i18n="vpn.admin.drawerUnsavedPrompt">You have unsaved changes for this server.</span>
+                      <div class="vpn-drawer-discard-actions">
+                        <button type="button" id="vpn-admin-drawer-keep" class="secondary sm" data-i18n="vpn.admin.drawerKeepEditing">Keep Editing</button>
+                        <button type="button" id="vpn-admin-drawer-discard" class="danger sm" data-i18n="vpn.admin.drawerDiscard">Discard</button>
+                      </div>
+                    </div>
+                    <div id="vpn-admin-drawer-body" class="vpn-drawer-body"></div>
+                    <div class="vpn-drawer-foot">
+                      <button type="button" id="vpn-admin-drawer-reset" class="ghost sm" data-i18n="vpn.admin.drawerResetDraft">Reset Draft</button>
+                      <div class="vpn-drawer-foot-right">
+                        <button type="button" id="vpn-admin-drawer-cancel" class="secondary sm" data-i18n="common.cancel">Cancel</button>
+                        <button type="button" id="vpn-admin-drawer-save" class="primary sm" data-i18n="common.save">Save</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <!-- Admin Sub-Tab 2: Transit Policies -->

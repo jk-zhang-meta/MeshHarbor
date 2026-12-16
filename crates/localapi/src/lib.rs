@@ -1902,6 +1902,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u32>,
     },
+    /// Smart Mesh VPN — force-refresh one (`Some(name)`) or all (`None`) rule providers on Mihomo.
+    VpnRefreshRuleProvider {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Smart Mesh VPN — close one or all active Mihomo connections (`None` = close all).
     VpnCloseConnections {
         #[serde(default)]
@@ -1972,6 +1977,19 @@ pub struct LocalVpnLiveConnection {
     pub process: String,
 }
 
+/// One rule-provider entry reported by [`LocalVpnStatus`] (either live from Mihomo
+/// `GET /providers/rules` or synthesized from the active template when stopped).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnRuleProvider {
+    pub name: String,
+    pub behavior: String,
+    pub format: String,
+    pub vehicle_type: String,
+    pub rule_count: u64,
+    pub updated_at: String,
+}
+
 /// Live Smart Mesh VPN runtime status returned by [`Client::vpn_status`],
 /// [`Client::vpn_apply`], and [`Client::vpn_select_group`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2020,6 +2038,8 @@ pub struct LocalVpnStatus {
     pub tls_fallback_enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live_connections: Vec<LocalVpnLiveConnection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_providers: Vec<LocalVpnRuleProvider>,
 }
 
 /// Declarative patch request for [`Request::VpnApply`].
@@ -4232,6 +4252,12 @@ pub trait LocalApiState: Send + Sync {
     ) -> Response {
         self.vpn_probe(group).await
     }
+    /// Smart Mesh VPN — force-refresh one (`Some(name)`) or all (`None`) rule providers.
+    async fn vpn_refresh_rule_provider(&self, _name: Option<&str>) -> Response {
+        Response::Error {
+            message: "smart VPN rule provider refresh is not supported on this daemon".into(),
+        }
+    }
     /// Smart Mesh VPN — close one or all active managed-core connections.
     async fn vpn_close_connections(&self, _connection_id: Option<&str>) -> Response {
         Response::Error {
@@ -4490,6 +4516,7 @@ pub fn person_may(req: &Request) -> bool {
         | Request::VpnApply(_)
         | Request::VpnSelectGroup { .. }
         | Request::VpnProbe { .. }
+        | Request::VpnRefreshRuleProvider { .. }
         | Request::VpnCloseConnections { .. }
         | Request::VpnSyncCore
         // Opaque monotonic revision counters only (no secrets or endpoints):
@@ -4685,6 +4712,7 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::VpnApply(_)
         | Request::VpnSelectGroup { .. }
         | Request::VpnProbe { .. }
+        | Request::VpnRefreshRuleProvider { .. }
         | Request::VpnCloseConnections { .. }
         | Request::VpnSyncCore
         | Request::SubscribeEvents => Response::Error {
@@ -5193,6 +5221,9 @@ where
                             timeout_ms,
                         )
                         .await
+                }
+                Ok(Request::VpnRefreshRuleProvider { name }) => {
+                    state.vpn_refresh_rule_provider(name.as_deref()).await
                 }
                 Ok(Request::VpnCloseConnections { connection_id }) => {
                     state.vpn_close_connections(connection_id.as_deref()).await
@@ -7408,6 +7439,18 @@ impl Client {
         };
         match self.request(&req).await? {
             Response::VpnProbe(items) => Ok(items),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Smart Mesh VPN — force-refresh one (`Some(name)`) or all (`None`) rule providers.
+    pub async fn vpn_refresh_rule_provider(
+        &mut self,
+        name: Option<String>,
+    ) -> std::io::Result<LocalVpnStatus> {
+        let req = Request::VpnRefreshRuleProvider { name };
+        match self.request(&req).await? {
+            Response::VpnStatus(status) => Ok(*status),
             other => Err(unexpected_response(other)),
         }
     }
@@ -12698,6 +12741,7 @@ mod personal_system_status_tests {
                     core_installed: true,
                     tls_fallback_enabled: true,
                     live_connections: vec![],
+                    rule_providers: vec![],
                 }))
             }
             async fn vpn_apply(&self, req: LocalVpnApplyReq) -> Response {
@@ -12752,6 +12796,20 @@ mod personal_system_status_tests {
                     core_engine: Some("mihomo-itachi".into()),
                     core_version: Some("v1.19.32-agg-v3-discovery-dns".into()),
                     core_installed: true,
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_refresh_rule_provider(&self, name: Option<&str>) -> Response {
+                Response::VpnStatus(Box::new(LocalVpnStatus {
+                    running: true,
+                    rule_providers: vec![LocalVpnRuleProvider {
+                        name: name.unwrap_or("all").into(),
+                        behavior: "domain".into(),
+                        format: "yaml".into(),
+                        vehicle_type: "HTTP".into(),
+                        rule_count: 42,
+                        updated_at: "2026-12-16T09:00:00Z".into(),
+                    }],
                     ..Default::default()
                 }))
             }
@@ -12828,6 +12886,18 @@ mod personal_system_status_tests {
             synced.core_version.as_deref(),
             Some("v1.19.32-agg-v3-discovery-dns")
         );
+
+        let refreshed_one = client
+            .vpn_refresh_rule_provider(Some("rs-openai".into()))
+            .await
+            .unwrap();
+        assert_eq!(refreshed_one.rule_providers.len(), 1);
+        assert_eq!(refreshed_one.rule_providers[0].name, "rs-openai");
+        assert_eq!(refreshed_one.rule_providers[0].rule_count, 42);
+
+        let refreshed_all = client.vpn_refresh_rule_provider(None).await.unwrap();
+        assert_eq!(refreshed_all.rule_providers.len(), 1);
+        assert_eq!(refreshed_all.rule_providers[0].name, "all");
         drop(client);
         srv.await.unwrap().unwrap();
     }
@@ -13022,6 +13092,7 @@ mod personal_system_status_tests {
         assert!(!legacy.core_installed);
         assert!(!legacy.tls_fallback_enabled);
         assert!(legacy.live_connections.is_empty());
+        assert!(legacy.rule_providers.is_empty());
 
         let mihomo = LocalVpnStatus {
             running: true,
@@ -13044,6 +13115,14 @@ mod personal_system_status_tests {
                 start: "2026-04-19T10:00:00Z".into(),
                 process: "curl".into(),
             }],
+            rule_providers: vec![LocalVpnRuleProvider {
+                name: "rs-openai".into(),
+                behavior: "domain".into(),
+                format: "yaml".into(),
+                vehicle_type: "HTTP".into(),
+                rule_count: 23,
+                updated_at: "2026-12-16T08:00:00Z".into(),
+            }],
             ..Default::default()
         };
         let enc_m = serde_json::to_string(&mihomo).unwrap();
@@ -13053,6 +13132,10 @@ mod personal_system_status_tests {
             connection_id: None
         }));
         assert!(person_may(&Request::VpnSyncCore));
+        assert!(person_may(&Request::VpnRefreshRuleProvider { name: None }));
+        assert!(person_may(&Request::VpnRefreshRuleProvider {
+            name: Some("rs-openai".into())
+        }));
     }
 
     #[test]

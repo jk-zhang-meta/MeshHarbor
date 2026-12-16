@@ -43,7 +43,8 @@ use crate::socket_protect::{
 };
 use crate::topology::VpnCompiledTransitRoute;
 use crate::types::{
-    CancelToken, OverlayTcpDialer, SharedSocketBinder, TargetAddr, is_mesh_overlay_ip,
+    CancelToken, FabricHardExhaustedError, FabricTransitDialer, OverlayTcpDialer,
+    SharedSocketBinder, TargetAddr, is_mesh_overlay_ip,
 };
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -82,6 +83,9 @@ pub struct IngressRouter {
     allow_loopback_egress: bool,
     /// Optional async overlay TCP dialer (used when running on userspace netstack without kernel TUN).
     overlay_dialer: RwLock<Option<Arc<dyn OverlayTcpDialer>>>,
+    /// Optional local HarborFabric (`fabricd`) L4 TCP transit dialer (used for kernel-routable
+    /// Entry -> Exit and multi-hop chain transit via `fabricd` `splice(2)`).
+    fabric_transit_dialer: RwLock<Option<Arc<dyn FabricTransitDialer>>>,
     /// Known authorized Entry node overlay IPs (used by `MeshFlowServer` on Exit nodes
     /// to distinguish Entry-relayed flows from direct client connections when per-user
     /// entry IP metadata is not configured on `NodeAuthTable`).
@@ -104,6 +108,7 @@ impl IngressRouter {
             dns_overrides: RwLock::new(HashMap::new()),
             allow_loopback_egress: false,
             overlay_dialer: RwLock::new(None),
+            fabric_transit_dialer: RwLock::new(None),
             authorized_entry_ips: RwLock::new(HashSet::new()),
             transit_routes: RwLock::new(Vec::new()),
             local_chain_mhvf: RwLock::new(None),
@@ -123,6 +128,7 @@ impl IngressRouter {
             dns_overrides: RwLock::new(HashMap::new()),
             allow_loopback_egress,
             overlay_dialer: RwLock::new(None),
+            fabric_transit_dialer: RwLock::new(None),
             authorized_entry_ips: RwLock::new(HashSet::new()),
             transit_routes: RwLock::new(Vec::new()),
             local_chain_mhvf: RwLock::new(None),
@@ -131,6 +137,10 @@ impl IngressRouter {
 
     pub fn set_overlay_dialer(&self, dialer: Option<Arc<dyn OverlayTcpDialer>>) {
         *self.overlay_dialer.write() = dialer;
+    }
+
+    pub fn set_fabric_transit_dialer(&self, dialer: Option<Arc<dyn FabricTransitDialer>>) {
+        *self.fabric_transit_dialer.write() = dialer;
     }
 
     pub fn set_transit_routes(&self, routes: Vec<VpnCompiledTransitRoute>) {
@@ -390,38 +400,70 @@ impl IngressRouter {
             .into_outbound_stream())
     }
 
+    async fn try_dial_fabric_transit_tcp(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<Option<tokio::net::TcpStream>> {
+        let fabric_dialer = self.fabric_transit_dialer.read().clone();
+        let Some(fd) = fabric_dialer else {
+            return Ok(None);
+        };
+        match fd.dial_fabric_tcp(addr, DEFAULT_DIAL_TIMEOUT).await {
+            Ok(Some(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                Ok(Some(tcp))
+            }
+            Ok(None) => Ok(None),
+            Err(e) if e.downcast_ref::<FabricHardExhaustedError>().is_some() => Err(e),
+            Err(e) => {
+                tracing::debug!(
+                    target = %addr,
+                    error = %e,
+                    "vpn-ingress: fabricd transit dial unavailable; falling back to direct protected TCP"
+                );
+                Ok(None)
+            }
+        }
+    }
+
     pub(crate) async fn dial_overlay_or_protected_tcp_dispatched(
         &self,
         addr: SocketAddr,
     ) -> Result<DispatchedTcpStream> {
         let dialer = self.overlay_dialer.read().clone();
-        if let Some(d) = dialer {
-            if d.handles_addr(addr) {
-                return Ok(DispatchedTcpStream::Generic(
-                    d.dial_overlay_tcp(addr, DEFAULT_DIAL_TIMEOUT).await?,
-                ));
-            }
+        if let Some(d) = dialer
+            && d.handles_addr(addr)
+        {
+            return Ok(DispatchedTcpStream::Generic(
+                d.dial_overlay_tcp(addr, DEFAULT_DIAL_TIMEOUT).await?,
+            ));
+        }
+        if let Some(tcp) = self.try_dial_fabric_transit_tcp(addr).await? {
+            return Ok(DispatchedTcpStream::Tcp(tcp));
         }
         let tcp = connect_tcp_protected(addr, &self.binder, DEFAULT_DIAL_TIMEOUT).await?;
         Ok(DispatchedTcpStream::Tcp(tcp))
     }
 
     /// Dial a next-hop `MHVF1` chain endpoint STRICTLY over verified MeshHarbor overlay
-    /// transport (`overlay_dialer` or mesh overlay `100.64.0.0/10`). NEVER falls back to
-    /// arbitrary public TCP addresses!
+    /// transport (`overlay_dialer` or mesh overlay `100.64.0.0/10`, optionally accelerated via
+    /// local `fabricd` L4 splice route). NEVER falls back to arbitrary public TCP addresses!
     pub(crate) async fn dial_verified_overlay_tcp_dispatched(
         &self,
         addr: SocketAddr,
     ) -> Result<DispatchedTcpStream> {
         let dialer = self.overlay_dialer.read().clone();
-        if let Some(d) = dialer {
-            if d.handles_addr(addr) {
-                return Ok(DispatchedTcpStream::Generic(
-                    d.dial_overlay_tcp(addr, DEFAULT_DIAL_TIMEOUT).await?,
-                ));
-            }
+        if let Some(d) = dialer
+            && d.handles_addr(addr)
+        {
+            return Ok(DispatchedTcpStream::Generic(
+                d.dial_overlay_tcp(addr, DEFAULT_DIAL_TIMEOUT).await?,
+            ));
         }
         if is_mesh_overlay_ip(addr.ip()) {
+            if let Some(tcp) = self.try_dial_fabric_transit_tcp(addr).await? {
+                return Ok(DispatchedTcpStream::Tcp(tcp));
+            }
             let tcp = connect_tcp_protected(addr, &self.binder, DEFAULT_DIAL_TIMEOUT).await?;
             return Ok(DispatchedTcpStream::Tcp(tcp));
         }

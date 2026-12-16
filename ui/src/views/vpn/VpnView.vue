@@ -177,18 +177,9 @@
               data-testid="vpn-home-mode-card"
             >
               <div class="vpn-card-head">
-                <div class="d-flex align-center flex-wrap ga-2 min-width-0">
-                  <h2 class="vpn-card-title">
-                    {{ t('mh.vpn.home.currentNodeTitle') }}
-                  </h2>
-                  <span
-                    class="mh-presence vpn-inline-status mh-tabular"
-                    :class="onlineExitCount > 0 ? 'mh-presence--online' : 'mh-presence--offline'"
-                  >
-                    <span class="mh-presence__dot" />
-                    <span>{{ t('mh.vpn.home.onlineExitsBadge', { online: onlineExitCount, total: vpnStore.exits.length }) }}</span>
-                  </span>
-                </div>
+                <h2 class="vpn-card-title">
+                  {{ t('mh.vpn.home.currentNodeTitle') }}
+                </h2>
 
                 <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
                   <span
@@ -220,7 +211,7 @@
                 </div>
               </div>
 
-              <!-- Active Exit Hero Line -->
+              <!-- Clean Active Selection Line (Zero raw exit host / zone / entry clutter) -->
               <div class="d-flex align-center flex-wrap ga-2 min-width-0">
                 <span
                   class="vpn-hero-selection text-truncate"
@@ -230,22 +221,16 @@
                   {{ currentMainSelection }}
                 </span>
                 <span
-                  v-if="primaryActivePath"
+                  v-if="primaryActivePath && primaryActivePath.rtt_ms != null"
                   class="vpn-rtt-pill mh-tabular"
                   :class="rttTierClass(primaryActivePath.rtt_ms)"
                   data-testid="vpn-active-path-rtt"
                 >
                   {{ formatRttMs(primaryActivePath.rtt_ms) }}
                 </span>
-                <span
-                  v-if="primaryActivePath?.traffic_class"
-                  class="vpn-subtle-tag"
-                >
-                  {{ trafficClassMeta(primaryActivePath.traffic_class).label }}
-                </span>
               </div>
 
-              <!-- Inline Quick Policy Group + Node Selectors (Updates group_selections immediately) -->
+              <!-- Inline Quick Policy Group + Active Node Selectors (Updates group_selections immediately) -->
               <div class="vpn-quick-selector-grid mt-3">
                 <v-select
                   v-model="quickSelectedGroupName"
@@ -274,30 +259,21 @@
                 />
               </div>
 
-              <!-- Active Route Summary Breadcrumb (Entry hops shown to Admins only) -->
-              <div class="vpn-hero-chain vpn-card-foot-chain" data-testid="vpn-active-path-card">
-                <v-icon size="14" class="text-medium-emphasis flex-shrink-0">
-                  mdi-transit-connection-variant
-                </v-icon>
+              <!-- Compact Core Engine Footer Row -->
+              <div class="vpn-runtime-row vpn-card-foot-core" data-testid="vpn-home-core-engine-row">
+                <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.coreEngineRow') }}</span>
                 <span
-                  v-if="primaryActivePath"
-                  class="mh-mono text-truncate"
-                  :title="formatHomeActivePathLine(primaryActivePath)"
-                  data-testid="vpn-active-path-summary"
+                  class="mh-presence mh-mono vpn-runtime-engine"
+                  :class="vpnStore.coreInfo.installed ? 'mh-presence--online' : 'mh-presence--stale'"
+                  data-testid="vpn-home-core-badge"
                 >
-                  {{ formatHomeActivePathLine(primaryActivePath) }}
-                </span>
-                <span
-                  v-else
-                  class="text-medium-emphasis"
-                  data-testid="vpn-active-path-summary"
-                >
-                  {{ t('mh.vpn.home.smartRouteIdle', { online: onlineExitCount, total: vpnStore.exits.length }) }}
+                  <span class="mh-presence__dot" />
+                  <span class="text-high-emphasis">{{ coreEngineBadgeLabel }}</span>
                 </span>
               </div>
             </section>
 
-            <!-- CARD 2: Proxy Mode & Core Runtime -->
+            <!-- CARD 2: Proxy Mode & Runtime -->
             <section class="vpn-surface vpn-bento-card" data-testid="vpn-home-network-card">
               <div class="vpn-card-head">
                 <h2 class="vpn-card-title">
@@ -337,18 +313,6 @@
 
               <!-- Clean Compact Runtime Hairline Rows -->
               <div class="vpn-runtime-list">
-                <div class="vpn-runtime-row" data-testid="vpn-home-core-engine-row">
-                  <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.coreEngineRow') }}</span>
-                  <span
-                    class="mh-presence mh-mono vpn-runtime-engine"
-                    :class="vpnStore.coreInfo.installed ? 'mh-presence--online' : 'mh-presence--stale'"
-                    data-testid="vpn-home-core-badge"
-                  >
-                    <span class="mh-presence__dot" />
-                    <span class="text-high-emphasis">{{ coreEngineBadgeLabel }}</span>
-                  </span>
-                </div>
-
                 <div
                   v-if="showTlsFallbackBadge"
                   class="vpn-runtime-row"
@@ -358,13 +322,6 @@
                   <span class="vpn-tls-pill" data-testid="vpn-home-tls-fallback-badge">
                     <v-icon size="12">mdi-shield-sync-outline</v-icon>
                     <span>{{ t('mh.vpn.home.tlsFallbackBadge') }}</span>
-                  </span>
-                </div>
-
-                <div class="vpn-runtime-row">
-                  <span class="vpn-runtime-row-key">{{ t('mh.vpn.home.clientZoneRow') }}</span>
-                  <span class="vpn-runtime-row-val mh-mono">
-                    {{ vpnStore.clientRegionCode || t('mh.vpn.home.zoneAuto') }}
                   </span>
                 </div>
 
@@ -1047,165 +1004,397 @@
       </template>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 4: RULES — SEARCHABLE TABLE + SURGE RULE TESTER
+           TAB 4: RULES — SHELLCRASH / YACD-META TWO-TAB LAYOUT (RULES + RULE PROVIDERS)
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-else-if="activeTab === 'rules'">
-        <section class="vpn-surface vpn-surface--table">
-          <div class="vpn-rules-controls">
-            <!-- Side-by-Side Search + Instant Domain/IP Tester -->
-            <div class="vpn-rules-toolbar">
+        <section class="vpn-surface vpn-surface--table" data-testid="vpn-rules-surface">
+          <!-- Yacd-meta Sub-Tab Header: Rules | Rule Providers -->
+          <div class="vpn-rules-subhead">
+            <v-btn-toggle
+              v-model="rulesSubTab"
+              mandatory
+              density="compact"
+              variant="outlined"
+              divided
+              class="mh-segmented"
+              data-testid="vpn-rules-subtabs"
+            >
+              <v-btn value="rules" size="small" data-testid="vpn-rules-subtab-rules">
+                {{ t('mh.vpn.rules.tabRules') }}
+                <span class="vpn-subtab-count mh-tabular">{{ totalRuleCount }}</span>
+              </v-btn>
+              <v-btn value="providers" size="small" data-testid="vpn-rules-subtab-providers">
+                {{ t('mh.vpn.rules.tabProviders') }}
+                <span class="vpn-subtab-count mh-tabular">{{ ruleProviders.length }}</span>
+              </v-btn>
+            </v-btn-toggle>
+
+            <div class="d-flex align-center flex-wrap ga-2">
+              <v-btn
+                v-if="rulesSubTab === 'rules'"
+                size="small"
+                :variant="showAddRuleForm ? 'tonal' : 'outlined'"
+                color="primary"
+                :prepend-icon="showAddRuleForm ? 'mdi-close' : 'mdi-plus'"
+                data-testid="vpn-rules-add-toggle-btn"
+                @click="showAddRuleForm = !showAddRuleForm"
+              >
+                {{ t('mh.vpn.rules.add') }}
+              </v-btn>
+              <v-btn
+                v-else
+                size="small"
+                variant="tonal"
+                color="primary"
+                prepend-icon="mdi-refresh"
+                :loading="updatingAllProviders"
+                :disabled="!ruleProviders.length"
+                data-testid="vpn-rule-providers-update-all-btn"
+                @click="updateAllRuleProviders"
+              >
+                {{ t('mh.vpn.rules.providersUpdateAll') }}
+              </v-btn>
+            </div>
+          </div>
+
+          <!-- SUB-TAB 1: RULES -->
+          <template v-if="rulesSubTab === 'rules'">
+            <div class="vpn-rules-controls">
+              <!-- Side-by-Side Search + Instant Domain/IP Tester -->
+              <div class="vpn-rules-toolbar">
+                <v-text-field
+                  v-model="ruleSearch"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  clearable
+                  prepend-inner-icon="mdi-magnify"
+                  :placeholder="t('mh.vpn.rules.searchPlaceholder')"
+                  data-testid="vpn-rules-search-input"
+                />
+                <v-text-field
+                  v-model="ruleTestInput"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  clearable
+                  maxlength="512"
+                  prepend-inner-icon="mdi-flask-outline"
+                  :placeholder="t('mh.vpn.rules.testPlaceholder')"
+                  class="mh-mono"
+                  data-testid="vpn-rule-tester-input"
+                />
+              </div>
+
+              <!-- Instant Rule Match Result Banner -->
+              <div
+                v-if="ruleTestResult"
+                class="vpn-rule-test-result"
+                :class="{ 'vpn-rule-test-result--warn': ruleTestResult.status === 'unsupported' }"
+                data-testid="vpn-rule-tester-result"
+              >
+                <div v-if="ruleTestResult.status === 'unsupported'" class="d-flex align-center flex-wrap ga-2">
+                  <v-icon size="16" color="warning">mdi-help-circle-outline</v-icon>
+                  <span class="text-caption font-weight-semibold mh-mono">{{ ruleTestResult.query }}</span>
+                  <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
+                  <span class="vpn-rule-target-pill vpn-rule-target-pill--warn">
+                    {{
+                      ruleTestResult.reason === 'server_side_geoip'
+                        ? t('mh.vpn.rules.testServerSideGeoip')
+                        : t('mh.vpn.rules.testServerSideGeosite')
+                    }}
+                  </span>
+                  <span v-if="ruleTestResult.rule" class="text-caption mh-mono text-medium-emphasis">
+                    {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }} → {{ ruleTestResult.rule.target }}
+                  </span>
+                  <span
+                    v-if="ruleTestResult.fallbackTarget"
+                    class="text-caption text-medium-emphasis"
+                  >
+                    {{ t('mh.vpn.rules.testFallbackHint', { target: ruleTestResult.fallbackTarget }) }}
+                  </span>
+                </div>
+                <div v-else class="d-flex align-center flex-wrap ga-2">
+                  <v-icon size="16" color="primary">mdi-target</v-icon>
+                  <span class="text-caption font-weight-semibold mh-mono">{{ ruleTestResult.query }}</span>
+                  <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
+                  <span class="vpn-rule-target-pill" :class="ruleTargetClass(ruleTestResult.target)">
+                    {{ ruleTestResult.target }}
+                  </span>
+                  <span v-if="ruleTestResult.rule" class="text-caption mh-mono text-medium-emphasis">
+                    {{ ruleTestResult.rule.source === 'custom' ? t('mh.vpn.rules.sourceCustom') : t('mh.vpn.rules.sourceTemplate') }}
+                    · {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }}
+                  </span>
+                  <span v-else-if="ruleTestReasonLabel" class="text-caption text-medium-emphasis">
+                    {{ ruleTestReasonLabel }}
+                  </span>
+                </div>
+              </div>
+
+              <!-- Collapsible Inline + Add Rule Composer -->
+              <div
+                v-if="showAddRuleForm"
+                class="vpn-rule-add-drawer"
+                data-testid="vpn-rules-add-form"
+              >
+                <div class="vpn-rule-add-grid">
+                  <v-select
+                    v-model="newCustomRuleType"
+                    :items="CUSTOM_RULE_TYPE_ITEMS"
+                    density="compact"
+                    variant="outlined"
+                    hide-details
+                    :label="t('mh.vpn.rules.colType')"
+                    class="mh-mono"
+                    data-testid="vpn-custom-rule-type-select"
+                  />
+                  <v-text-field
+                    v-model="newCustomRule"
+                    density="compact"
+                    variant="outlined"
+                    hide-details
+                    :disabled="newCustomRuleType === 'MATCH'"
+                    :placeholder="newCustomRuleType === 'MATCH' ? '*' : t('mh.vpn.rules.addPayloadPlaceholder')"
+                    class="mh-mono"
+                    data-testid="vpn-custom-rule-input"
+                    @update:model-value="customRuleError = null"
+                    @keyup.enter="addCustomRule"
+                  />
+                  <v-combobox
+                    v-model="newCustomRulePolicy"
+                    :items="customRulePolicyOptions"
+                    density="compact"
+                    variant="outlined"
+                    hide-details
+                    :label="t('mh.vpn.rules.colPolicy')"
+                    data-testid="vpn-custom-rule-policy-select"
+                  />
+                  <v-btn
+                    color="primary"
+                    variant="tonal"
+                    height="40"
+                    prepend-icon="mdi-plus"
+                    :disabled="!canSubmitCustomRule"
+                    data-testid="vpn-custom-rule-submit-btn"
+                    @click="addCustomRule"
+                  >
+                    {{ t('mh.vpn.rules.add') }}
+                  </v-btn>
+                </div>
+                <div v-if="customRuleError" class="text-caption text-error mt-1" data-testid="vpn-custom-rule-error">
+                  {{ customRuleError }}
+                </div>
+              </div>
+            </div>
+
+            <!-- Dense Scannable Yacd-meta Rules Table -->
+            <v-table
+              v-if="visibleRuleRows.length"
+              density="compact"
+              class="vpn-clean-table vpn-rules-dense-table"
+              data-testid="vpn-rules-table"
+            >
+              <thead>
+                <tr>
+                  <th style="width: 56px" class="text-right">#</th>
+                  <th style="width: 156px">{{ t('mh.vpn.rules.colType') }}</th>
+                  <th>{{ t('mh.vpn.rules.colPayload') }}</th>
+                  <th style="width: 1%">{{ t('mh.vpn.rules.colPolicy') }}</th>
+                  <th style="width: 44px" />
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(row, idx) in visibleRuleRows"
+                  :key="`${row.source}:${idx}:${row.raw}`"
+                  data-testid="vpn-rule-row"
+                >
+                  <td class="text-right mh-mono mh-tabular text-caption text-medium-emphasis">
+                    {{ idx + 1 }}
+                  </td>
+                  <td class="text-no-wrap">
+                    <span class="vpn-rule-type-badge mh-mono" :class="ruleTypeBadgeClass(row.type)">
+                      {{ row.type }}
+                    </span>
+                  </td>
+                  <td class="mh-mono text-caption vpn-rule-payload">
+                    <div class="d-flex align-center flex-wrap ga-2">
+                      <span class="text-high-emphasis">{{ row.payload }}</span>
+                      <span v-if="row.noResolve" class="vpn-rule-flag-tag mh-mono">no-resolve</span>
+                      <span
+                        v-if="row.source === 'custom'"
+                        class="vpn-subtle-tag vpn-subtle-tag--primary"
+                        data-testid="vpn-rule-custom-badge"
+                      >
+                        {{ t('mh.vpn.rules.sourceCustom') }}
+                      </span>
+                    </div>
+                  </td>
+                  <td class="text-no-wrap">
+                    <span class="vpn-rule-target-pill" :class="ruleTargetClass(row.target)">
+                      {{ row.target }}
+                    </span>
+                  </td>
+                  <td class="text-right">
+                    <v-btn
+                      v-if="row.source === 'custom'"
+                      icon="mdi-delete-outline"
+                      size="x-small"
+                      variant="text"
+                      color="error"
+                      :aria-label="t('mh.vpn.rules.deleteRule')"
+                      data-testid="vpn-custom-rule-delete-btn"
+                      @click="removeCustomRule(row.raw)"
+                    />
+                  </td>
+                </tr>
+              </tbody>
+            </v-table>
+            <div v-else class="text-caption text-medium-emphasis py-8 text-center">
+              {{ t('mh.vpn.rules.searchEmpty') }}
+            </div>
+
+            <div
+              v-if="filteredRuleRows.length > ruleDisplayLimit"
+              class="vpn-table-foot"
+            >
+              <span class="text-caption text-medium-emphasis mh-tabular">
+                {{ t('mh.vpn.rules.showingCount', { shown: visibleRuleRows.length, total: filteredRuleRows.length }) }}
+              </span>
+              <v-btn
+                size="small"
+                variant="text"
+                color="primary"
+                @click="ruleDisplayLimit += 200"
+              >
+                {{ t('common.loadMore') }}
+              </v-btn>
+            </div>
+          </template>
+
+          <!-- SUB-TAB 2: RULE PROVIDERS -->
+          <div
+            v-else
+            class="vpn-providers-body"
+            data-testid="vpn-rule-providers-panel"
+          >
+            <div class="vpn-providers-toolbar">
               <v-text-field
-                v-model="ruleSearch"
+                v-model="providerSearch"
                 density="compact"
                 variant="outlined"
                 hide-details
                 clearable
                 prepend-inner-icon="mdi-magnify"
-                :placeholder="t('mh.vpn.rules.searchPlaceholder')"
+                :placeholder="t('mh.vpn.rules.providersSearchPlaceholder')"
+                class="vpn-providers-search"
+                data-testid="vpn-rule-providers-search"
               />
-              <v-text-field
-                v-model="ruleTestInput"
-                density="compact"
-                variant="outlined"
-                hide-details
-                clearable
-                maxlength="512"
-                prepend-inner-icon="mdi-flask-outline"
-                :placeholder="t('mh.vpn.rules.testPlaceholder')"
-                class="mh-mono"
-                data-testid="vpn-rule-tester-input"
-              />
+              <span class="vpn-subtle-meta mh-tabular">
+                {{
+                  t('mh.vpn.rules.providersSummary', {
+                    shown: filteredRuleProviders.length,
+                    total: ruleProviders.length,
+                  })
+                }}
+              </span>
             </div>
 
-            <!-- Instant Rule Match Result Banner -->
-            <div
-              v-if="ruleTestResult"
-              class="vpn-rule-test-result"
-              :class="{ 'vpn-rule-test-result--warn': ruleTestResult.status === 'unsupported' }"
-              data-testid="vpn-rule-tester-result"
+            <v-alert
+              v-if="providerUpdateNotice"
+              type="info"
+              variant="tonal"
+              density="compact"
+              closable
+              class="mb-3"
+              data-testid="vpn-rule-providers-notice"
+              @click:close="providerUpdateNotice = null"
             >
-              <div v-if="ruleTestResult.status === 'unsupported'" class="d-flex align-center flex-wrap ga-2">
-                <v-icon size="16" color="warning">mdi-help-circle-outline</v-icon>
-                <span class="text-caption font-weight-semibold mh-mono">{{ ruleTestResult.query }}</span>
-                <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
-                <span class="vpn-rule-target-pill vpn-rule-target-pill--warn">
-                  {{
-                    ruleTestResult.reason === 'server_side_geoip'
-                      ? t('mh.vpn.rules.testServerSideGeoip')
-                      : t('mh.vpn.rules.testServerSideGeosite')
-                  }}
-                </span>
-                <span v-if="ruleTestResult.rule" class="text-caption mh-mono text-medium-emphasis">
-                  {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }} → {{ ruleTestResult.rule.target }}
-                </span>
-                <span
-                  v-if="ruleTestResult.fallbackTarget"
-                  class="text-caption text-medium-emphasis"
-                >
-                  {{ t('mh.vpn.rules.testFallbackHint', { target: ruleTestResult.fallbackTarget }) }}
-                </span>
-              </div>
-              <div v-else class="d-flex align-center flex-wrap ga-2">
-                <v-icon size="16" color="primary">mdi-target</v-icon>
-                <span class="text-caption font-weight-semibold mh-mono">{{ ruleTestResult.query }}</span>
-                <v-icon size="14" class="text-medium-emphasis">mdi-arrow-right</v-icon>
-                <span class="vpn-rule-target-pill" :class="ruleTargetClass(ruleTestResult.target)">
-                  {{ ruleTestResult.target }}
-                </span>
-                <span v-if="ruleTestResult.rule" class="text-caption mh-mono text-medium-emphasis">
-                  {{ ruleTestResult.rule.source === 'custom' ? t('mh.vpn.rules.sourceCustom') : t('mh.vpn.rules.sourceTemplate') }}
-                  · {{ ruleTestResult.rule.type }},{{ ruleTestResult.rule.payload }}
-                </span>
-                <span v-else-if="ruleTestReasonLabel" class="text-caption text-medium-emphasis">
-                  {{ ruleTestReasonLabel }}
-                </span>
-              </div>
-            </div>
+              {{ providerUpdateNotice }}
+            </v-alert>
 
-            <!-- Integrated + Add Rule Bar -->
-            <div class="d-flex align-start ga-2">
-              <v-text-field
-                v-model="newCustomRule"
-                density="compact"
-                variant="outlined"
-                :hide-details="!customRuleError"
-                :error-messages="customRuleError || undefined"
-                :placeholder="t('mh.vpn.rules.placeholder')"
-                class="mh-mono flex-grow-1"
-                data-testid="vpn-custom-rule-input"
-                @update:model-value="customRuleError = null"
-                @keyup.enter="addCustomRule"
-              />
-              <v-btn
-                color="primary"
-                variant="tonal"
-                height="40"
-                prepend-icon="mdi-plus"
-                :disabled="!newCustomRule.trim()"
-                @click="addCustomRule"
+            <div
+              v-if="filteredRuleProviders.length"
+              class="vpn-providers-grid"
+              data-testid="vpn-rule-providers-grid"
+            >
+              <div
+                v-for="provider in filteredRuleProviders"
+                :key="provider.name"
+                class="vpn-provider-card"
+                :data-provider-name="provider.name"
+                data-testid="vpn-rule-provider-card"
               >
-                {{ t('mh.vpn.rules.add') }}
-              </v-btn>
-            </div>
-          </div>
-
-          <!-- Crisp Hairline Rules Table -->
-          <v-table density="compact" class="vpn-clean-table">
-            <thead>
-              <tr>
-                <th style="width: 100px">{{ t('mh.vpn.rules.colSource') }}</th>
-                <th style="width: 145px">{{ t('mh.vpn.rules.colType') }}</th>
-                <th>{{ t('mh.vpn.rules.colPayload') }}</th>
-                <th style="width: 1%">{{ t('mh.vpn.rules.colPolicy') }}</th>
-                <th style="width: 44px" />
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(row, idx) in visibleRuleRows" :key="`${row.source}:${idx}:${row.raw}`">
-                <td>
-                  <span
-                    class="vpn-subtle-tag"
-                    :class="{ 'vpn-subtle-tag--primary': row.source === 'custom' }"
-                  >
-                    {{ row.source === 'custom' ? t('mh.vpn.rules.sourceCustom') : t('mh.vpn.rules.sourceTemplate') }}
+                <div class="vpn-provider-head">
+                  <span class="vpn-provider-name mh-mono text-truncate" :title="provider.name">
+                    {{ provider.name }}
                   </span>
-                </td>
-                <td class="mh-mono text-caption font-weight-semibold text-no-wrap">{{ row.type }}</td>
-                <td class="mh-mono text-caption vpn-rule-payload">{{ row.payload }}</td>
-                <td class="text-no-wrap">
-                  <span class="vpn-rule-target-pill" :class="ruleTargetClass(row.target)">
-                    {{ row.target }}
-                  </span>
-                </td>
-                <td class="text-right">
                   <v-btn
-                    v-if="row.source === 'custom'"
-                    icon="mdi-delete-outline"
+                    icon="mdi-refresh"
                     size="x-small"
                     variant="text"
-                    color="error"
-                    @click="removeCustomRule(row.raw)"
+                    color="primary"
+                    :loading="updatingProviders[provider.name] === true"
+                    :disabled="updatingAllProviders"
+                    :title="t('mh.vpn.rules.providersUpdateOne')"
+                    :aria-label="`${t('mh.vpn.rules.providersUpdateOne')} ${provider.name}`"
+                    :data-testid="`vpn-rule-provider-update-${provider.name}`"
+                    @click="updateRuleProvider(provider.name)"
                   />
-                </td>
-              </tr>
-            </tbody>
-          </v-table>
+                </div>
 
-          <div
-            v-if="filteredRuleRows.length > ruleDisplayLimit"
-            class="vpn-table-foot"
-          >
-            <span class="text-caption text-medium-emphasis mh-tabular">
-              {{ t('mh.vpn.rules.showingCount', { shown: visibleRuleRows.length, total: filteredRuleRows.length }) }}
-            </span>
-            <v-btn
-              size="small"
-              variant="text"
-              color="primary"
-              @click="ruleDisplayLimit += 200"
+                <div class="vpn-provider-badges">
+                  <span class="vpn-provider-badge mh-mono" :class="providerBehaviorClass(provider.behavior)">
+                    {{ provider.behavior }}
+                  </span>
+                  <span class="vpn-provider-badge vpn-provider-badge--vehicle mh-mono">
+                    {{ provider.vehicle_type }}
+                  </span>
+                  <span v-if="provider.format" class="vpn-provider-badge vpn-provider-badge--format mh-mono">
+                    {{ provider.format }}
+                  </span>
+                </div>
+
+                <div class="vpn-provider-foot mh-tabular">
+                  <span class="vpn-provider-count">
+                    {{
+                      provider.rule_count !== null
+                        ? t('mh.vpn.rules.providerRuleCount', { count: provider.rule_count })
+                        : t('mh.vpn.rules.providerCountUnknown')
+                    }}
+                  </span>
+                  <span class="vpn-provider-updated text-truncate" :title="provider.updated_at || undefined">
+                    {{
+                      provider.updated_at
+                        ? formatProviderUpdatedAt(provider.updated_at)
+                        : t('mh.vpn.rules.providerUpdatedUnknown')
+                    }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-else
+              class="vpn-providers-empty"
+              data-testid="vpn-rule-providers-empty"
             >
-              {{ t('common.loadMore') }}
-            </v-btn>
+              <v-icon size="28" class="text-medium-emphasis mb-2">mdi-database-off-outline</v-icon>
+              <div class="text-body-2 font-weight-medium">
+                {{
+                  ruleProviders.length > 0
+                    ? t('mh.vpn.rules.providersSearchEmpty')
+                    : t('mh.vpn.rules.providersEmptyTitle')
+                }}
+              </div>
+              <div class="text-caption text-medium-emphasis mt-1">
+                {{
+                  ruleProviders.length > 0
+                    ? t('mh.vpn.rules.searchEmpty')
+                    : t('mh.vpn.rules.providersEmptyHint')
+                }}
+              </div>
+            </div>
           </div>
         </section>
       </template>
@@ -1563,6 +1752,7 @@ import {
   NONE_TEMPLATE_PRESET,
   buildVisibleTemplateGroups,
   evaluateVpnRuleMatch,
+  extractVpnRuleProviders,
   formatActivePathSummary,
   formatMultiplierBadge,
   formatProtocolLabel,
@@ -1577,6 +1767,7 @@ import {
   regionLabelForCode,
   sortTransitChains,
   validateVpnCustomRuleLine,
+  vpnApi,
   type CustomRuleValidationErrorCode,
   type ParsedVpnRuleRow,
   type PutVpnProfileRequest,
@@ -1584,6 +1775,8 @@ import {
   type VpnGatewayProbeAnswer,
   type VpnGatewayProbeItem,
   type VpnRouteMode,
+  type VpnRuleProviderDisplay,
+  type VpnRuleProviderEntry,
   type VpnTemplatePayload,
   type VpnTemplateSummary,
   type VpnUserProfileWire,
@@ -1598,6 +1791,22 @@ import VpnAdminGrantsTab from '@/views/vpn/VpnAdminGrantsTab.vue'
 
 type VpnMainTab = 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
 type VpnAdminSubTab = 'nodes' | 'transit' | 'grants' | 'templates'
+type VpnRulesSubTab = 'rules' | 'providers'
+
+const CUSTOM_RULE_TYPE_ITEMS = [
+  'DOMAIN-SUFFIX',
+  'DOMAIN',
+  'DOMAIN-KEYWORD',
+  'DOMAIN-GLOB',
+  'DOMAIN-REGEX',
+  'IP-CIDR',
+  'IP-CIDR6',
+  'GEOSITE',
+  'GEOIP',
+  'MATCH',
+] as const
+
+type CustomRuleTypeOption = (typeof CUSTOM_RULE_TYPE_ITEMS)[number]
 
 const { t } = useI18n()
 const route = useRoute()
@@ -1634,11 +1843,20 @@ watch(
 )
 
 const connectionSearch = ref('')
+const rulesSubTab = ref<VpnRulesSubTab>('rules')
 const ruleSearch = ref('')
 const ruleTestInput = ref('')
+const showAddRuleForm = ref(false)
+const newCustomRuleType = ref<CustomRuleTypeOption>('DOMAIN-SUFFIX')
 const newCustomRule = ref('')
+const newCustomRulePolicy = ref<string>('DIRECT')
 const customRuleError = ref<string | null>(null)
 const ruleDisplayLimit = ref(120)
+const providerSearch = ref('')
+const liveRuleProviders = ref<Record<string, VpnRuleProviderEntry>>({})
+const updatingProviders = reactive<Record<string, boolean>>({})
+const updatingAllProviders = ref(false)
+const providerUpdateNotice = ref<string | null>(null)
 
 const adminTemplateNotice = ref<string | null>(null)
 const adminTemplateDraft = reactive({
@@ -2138,8 +2356,42 @@ const showTlsFallbackBadge = computed(() => {
 function ruleTargetClass(target: string): string {
   const upper = target.trim().toUpperCase()
   if (upper === 'DIRECT') return 'vpn-rule-target-pill--direct'
-  if (upper === 'REJECT') return 'vpn-rule-target-pill--reject'
+  if (upper === 'REJECT' || upper === 'REJECT-DROP') return 'vpn-rule-target-pill--reject'
   return ''
+}
+
+function ruleTypeBadgeClass(type: string): string {
+  const upper = type.trim().toUpperCase()
+  if (upper.startsWith('DOMAIN')) return 'vpn-rule-type--domain'
+  if (upper === 'RULE-SET' || upper === 'GEOSITE') return 'vpn-rule-type--ruleset'
+  if (upper.includes('IP-CIDR') || upper === 'GEOIP') return 'vpn-rule-type--ip'
+  if (upper === 'PROCESS-NAME' || upper.includes('PORT') || upper === 'NETWORK') {
+    return 'vpn-rule-type--process'
+  }
+  if (upper === 'MATCH' || upper === 'FINAL') return 'vpn-rule-type--match'
+  if (upper === 'INVALID') return 'vpn-rule-type--invalid'
+  return 'vpn-rule-type--default'
+}
+
+function providerBehaviorClass(behavior: string): string {
+  const lower = behavior.trim().toLowerCase()
+  if (lower === 'domain') return 'vpn-provider-badge--domain'
+  if (lower === 'ipcidr') return 'vpn-provider-badge--ipcidr'
+  if (lower === 'classical') return 'vpn-provider-badge--classical'
+  return ''
+}
+
+function formatProviderUpdatedAt(raw: string): string {
+  const d = new Date(raw)
+  if (!Number.isNaN(d.getTime())) {
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  }
+  return raw
 }
 
 const BUILTIN_CLASH_CHAIN_TARGETS = new Set([
@@ -2504,6 +2756,73 @@ const filteredRuleRows = computed(() => {
 const visibleRuleRows = computed(() =>
   filteredRuleRows.value.slice(0, ruleDisplayLimit.value),
 )
+
+const customRulePolicyOptions = computed<string[]>(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (val: string) => {
+    if (val && !seen.has(val)) {
+      seen.add(val)
+      out.push(val)
+    }
+  }
+  push('DIRECT')
+  push('REJECT')
+  push(GROUP_NODE_SELECT)
+  for (const g of resolvedHomeGroups.value) {
+    push(g.name)
+  }
+  return out
+})
+
+const canSubmitCustomRule = computed(() => {
+  const policy = String(newCustomRulePolicy.value || '').trim()
+  if (newCustomRuleType.value === 'MATCH') {
+    return Boolean(policy)
+  }
+  return Boolean(newCustomRule.value.trim())
+})
+
+const mergedLiveRuleProviders = computed<Record<string, VpnRuleProviderEntry>>(() => {
+  const merged: Record<string, VpnRuleProviderEntry> = {}
+  const ingest = (raw?: Record<string, VpnRuleProviderEntry> | null) => {
+    if (!raw || typeof raw !== 'object') return
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && typeof v === 'object') {
+        merged[k] = { ...merged[k], ...v }
+      }
+    }
+  }
+  ingest(vpnStore.topology?.rule_providers)
+  for (const gw of Object.values(vpnStore.gatewaysById)) {
+    ingest(gw.rule_providers)
+  }
+  ingest(liveRuleProviders.value)
+  return merged
+})
+
+const ruleProviders = computed<VpnRuleProviderDisplay[]>(() =>
+  extractVpnRuleProviders({
+    live: mergedLiveRuleProviders.value,
+    template:
+      normalizedPreset.value === NONE_TEMPLATE_PRESET
+        ? null
+        : activeTemplatePayload.value.rule_providers ?? null,
+    templateUpdatedAt: activeTemplatePayload.value.updated_at ?? null,
+  }),
+)
+
+const filteredRuleProviders = computed<VpnRuleProviderDisplay[]>(() => {
+  const q = (providerSearch.value || '').trim().toLowerCase()
+  if (!q) return ruleProviders.value
+  return ruleProviders.value.filter(
+    (p) =>
+      p.name.toLowerCase().includes(q) ||
+      p.behavior.toLowerCase().includes(q) ||
+      p.vehicle_type.toLowerCase().includes(q) ||
+      (p.format ?? '').toLowerCase().includes(q),
+  )
+})
 
 const ruleTestResult = computed(() =>
   evaluateVpnRuleMatch(
@@ -2891,10 +3210,15 @@ async function ensureActiveTemplateLoaded(
   templateId: string,
   force = false,
   gen = tenantGeneration,
+  throwOnError = false,
 ) {
   const norm = normalizeTemplatePreset(templateId)
   if (!tid || norm === NONE_TEMPLATE_PRESET || !isCurrentGeneration(gen, tid)) return
-  await vpnStore.fetchTemplate(tid, norm, { force }).catch(() => {})
+  if (throwOnError) {
+    await vpnStore.fetchTemplate(tid, norm, { force })
+  } else {
+    await vpnStore.fetchTemplate(tid, norm, { force }).catch(() => {})
+  }
 }
 
 async function loadAll(tid: string, gen = tenantGeneration) {
@@ -3227,13 +3551,17 @@ async function testSingleProxy(_groupName: string, memberName: string) {
   }
 }
 
-async function syncActiveTemplate() {
+async function syncActiveTemplate(throwOnError = false) {
   const pinnedTenantId = tenantId.value
   const gen = tenantGeneration
   if (!pinnedTenantId || !isCurrentGeneration(gen, pinnedTenantId)) return
-  await vpnStore.fetchTemplates(pinnedTenantId).catch(() => {})
+  if (throwOnError) {
+    await vpnStore.fetchTemplates(pinnedTenantId)
+  } else {
+    await vpnStore.fetchTemplates(pinnedTenantId).catch(() => {})
+  }
   if (!isCurrentGeneration(gen, pinnedTenantId)) return
-  await ensureActiveTemplateLoaded(pinnedTenantId, normalizedPreset.value, true, gen)
+  await ensureActiveTemplateLoaded(pinnedTenantId, normalizedPreset.value, true, gen, throwOnError)
 }
 
 async function syncAllTemplates() {
@@ -3297,8 +3625,22 @@ function formatCustomRuleError(code: CustomRuleValidationErrorCode, detail?: str
   }
 }
 
+function buildSubmittedCustomRuleLine(): string {
+  const rawInput = newCustomRule.value.trim()
+  if (rawInput.includes(',')) {
+    return rawInput
+  }
+  const type = newCustomRuleType.value.trim().toUpperCase() || 'DOMAIN-SUFFIX'
+  const policy = String(newCustomRulePolicy.value || '').trim() || 'DIRECT'
+  if (type === 'MATCH') {
+    return `MATCH,${policy}`
+  }
+  return `${type},${rawInput},${policy}`
+}
+
 function addCustomRule() {
-  const validation = validateVpnCustomRuleLine(newCustomRule.value, profileDraft.custom_rules.length)
+  const candidate = buildSubmittedCustomRuleLine()
+  const validation = validateVpnCustomRuleLine(candidate, profileDraft.custom_rules.length)
   if (!validation.ok) {
     customRuleError.value = formatCustomRuleError(validation.code, validation.detail)
     return
@@ -3316,6 +3658,156 @@ function removeCustomRule(raw: string) {
   profileDraft.custom_rules = profileDraft.custom_rules.filter((r) => r !== raw)
   markDraftEdited()
   void saveProfile().catch(() => {})
+}
+
+function applyProviderUpdatePayload(
+  name: string,
+  payload: VpnRuleProviderEntry | { providers?: Record<string, VpnRuleProviderEntry> | VpnRuleProviderEntry[]; rule_providers?: Record<string, VpnRuleProviderEntry> | VpnRuleProviderEntry[] } | void,
+) {
+  const nowIso = new Date().toISOString()
+  const next = { ...liveRuleProviders.value }
+  if (payload && typeof payload === 'object') {
+    const mapOrArr =
+      ('providers' in payload ? payload.providers : undefined) ??
+      ('rule_providers' in payload ? payload.rule_providers : undefined)
+    if (mapOrArr) {
+      const entries: [string, VpnRuleProviderEntry][] = Array.isArray(mapOrArr)
+        ? mapOrArr.map((item, idx) => [String(item?.name || `${name}-${idx}`), item])
+        : Object.entries(mapOrArr)
+      for (const [k, v] of entries) {
+        if (v && typeof v === 'object') {
+          next[k] = { ...next[k], ...v, updated_at: v.updated_at ?? v.updatedAt ?? nowIso }
+        }
+      }
+      liveRuleProviders.value = next
+      return
+    }
+    const single = payload as VpnRuleProviderEntry
+    next[name] = {
+      ...next[name],
+      ...single,
+      name: single.name || name,
+      updated_at: single.updated_at ?? single.updatedAt ?? nowIso,
+    }
+    liveRuleProviders.value = next
+    return
+  }
+  next[name] = {
+    ...next[name],
+    name,
+    updated_at: nowIso,
+  }
+  liveRuleProviders.value = next
+}
+
+async function updateRuleProvider(name: string) {
+  const pinnedTenantId = tenantId.value
+  const gen = tenantGeneration
+  if (!pinnedTenantId || !name || !isCurrentGeneration(gen, pinnedTenantId)) return
+  if (updatingProviders[name]) return
+  const onlineGw = onlineManageableGateway.value
+  if (!onlineGw) {
+    providerUpdateNotice.value = t('mh.vpn.rules.providersNoRuntimeHint')
+    return
+  }
+  updatingProviders[name] = true
+  providerUpdateNotice.value = null
+  try {
+    const res = await vpnApi.updateGatewayRuleProvider(pinnedTenantId, onlineGw.agent_id, name)
+    if (!isCurrentGeneration(gen, pinnedTenantId)) return
+    applyProviderUpdatePayload(name, res)
+    providerUpdateNotice.value = t('mh.vpn.rules.providersUpdatedOne', { name })
+  } catch (err) {
+    if (!isCurrentGeneration(gen, pinnedTenantId)) return
+    const status = (err as { status?: number } | null)?.status
+    if (status === 404 || status === 405 || status === 501) {
+      try {
+        await syncActiveTemplate(true)
+        if (!isCurrentGeneration(gen, pinnedTenantId)) return
+        providerUpdateNotice.value = t('mh.vpn.rules.providersFallbackSynced')
+      } catch (syncErr) {
+        if (!isCurrentGeneration(gen, pinnedTenantId)) return
+        providerUpdateNotice.value = syncErr instanceof Error ? syncErr.message : String(syncErr)
+      }
+    } else {
+      providerUpdateNotice.value = err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    if (isCurrentGeneration(gen, pinnedTenantId)) {
+      updatingProviders[name] = false
+    }
+  }
+}
+
+async function updateAllRuleProviders() {
+  const pinnedTenantId = tenantId.value
+  const gen = tenantGeneration
+  if (!pinnedTenantId || !ruleProviders.value.length || !isCurrentGeneration(gen, pinnedTenantId)) {
+    return
+  }
+  const onlineGw = onlineManageableGateway.value
+  if (!onlineGw) {
+    providerUpdateNotice.value = t('mh.vpn.rules.providersNoRuntimeHint')
+    return
+  }
+  updatingAllProviders.value = true
+  providerUpdateNotice.value = null
+  let fallbackUnsupported = false
+  let updatedCount = 0
+  let failedCount = 0
+  let firstError = ''
+  const names = ruleProviders.value.map((p) => p.name)
+  try {
+    for (const name of names) {
+      if (!isCurrentGeneration(gen, pinnedTenantId)) return
+      updatingProviders[name] = true
+      try {
+        const res = await vpnApi.updateGatewayRuleProvider(pinnedTenantId, onlineGw.agent_id, name)
+        if (!isCurrentGeneration(gen, pinnedTenantId)) return
+        applyProviderUpdatePayload(name, res)
+        updatedCount += 1
+      } catch (err) {
+        if (!isCurrentGeneration(gen, pinnedTenantId)) return
+        const status = (err as { status?: number } | null)?.status
+        if (status === 404 || status === 405 || status === 501) {
+          fallbackUnsupported = true
+          break
+        }
+        failedCount += 1
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : String(err)
+        }
+      } finally {
+        if (isCurrentGeneration(gen, pinnedTenantId)) {
+          updatingProviders[name] = false
+        }
+      }
+    }
+    if (!isCurrentGeneration(gen, pinnedTenantId)) return
+    if (fallbackUnsupported) {
+      try {
+        await syncActiveTemplate(true)
+        if (!isCurrentGeneration(gen, pinnedTenantId)) return
+        providerUpdateNotice.value = t('mh.vpn.rules.providersFallbackSynced')
+      } catch (syncErr) {
+        if (!isCurrentGeneration(gen, pinnedTenantId)) return
+        providerUpdateNotice.value = syncErr instanceof Error ? syncErr.message : String(syncErr)
+      }
+    } else if (failedCount > 0 && updatedCount === 0) {
+      providerUpdateNotice.value = firstError || t('mh.vpn.rules.providersUpdatedAll', { count: 0 })
+    } else if (failedCount > 0) {
+      providerUpdateNotice.value = `${t('mh.vpn.rules.providersUpdatedAll', { count: updatedCount })} (${failedCount} failed${firstError ? `: ${firstError}` : ''})`
+    } else {
+      providerUpdateNotice.value = t('mh.vpn.rules.providersUpdatedAll', { count: updatedCount })
+    }
+  } finally {
+    if (isCurrentGeneration(gen, pinnedTenantId)) {
+      for (const name of names) {
+        updatingProviders[name] = false
+      }
+      updatingAllProviders.value = false
+    }
+  }
 }
 
 async function uploadAdminTemplate() {
@@ -3497,6 +3989,18 @@ watch(
     profileSavedNotice.value = null
     customRuleError.value = null
     connectionSearch.value = ''
+    rulesSubTab.value = 'rules'
+    showAddRuleForm.value = false
+    newCustomRuleType.value = 'DOMAIN-SUFFIX'
+    newCustomRule.value = ''
+    newCustomRulePolicy.value = 'DIRECT'
+    providerSearch.value = ''
+    liveRuleProviders.value = {}
+    updatingAllProviders.value = false
+    providerUpdateNotice.value = null
+    for (const key of Object.keys(updatingProviders)) {
+      delete updatingProviders[key]
+    }
     quickSelectedGroupName.value = GROUP_NODE_SELECT
     throughputSamples.value = []
     lastThroughputSource = 'none'
@@ -3744,19 +4248,11 @@ onUnmounted(() => {
   }
 }
 
-.vpn-hero-chain {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 0.78rem;
-  color: rgba(var(--v-theme-on-surface), 0.76);
-  min-width: 0;
-}
-
-.vpn-card-foot-chain {
+.vpn-card-foot-core {
   margin-top: auto;
-  padding-top: 14px;
+  padding: 12px 0 0;
   border-top: 1px solid var(--mh-hairline);
+  border-bottom: none;
 }
 
 /* ── Card 2: Proxy Mode & Core Runtime ── */
@@ -4309,12 +4805,33 @@ onUnmounted(() => {
   color: rgba(var(--v-theme-on-surface), 0.45);
 }
 
-/* ── Rules Tab ── */
+/* ── Rules Tab (ShellCrash / Yacd-meta 2-Tab Style) ── */
+.vpn-rules-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.014);
+}
+
+.vpn-subtab-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
 .vpn-rules-controls {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 16px 18px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--mh-hairline);
 }
 
@@ -4328,6 +4845,194 @@ onUnmounted(() => {
   .vpn-rules-toolbar {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+.vpn-rule-add-drawer {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--mh-hairline);
+  background: rgba(var(--v-theme-on-surface), 0.018);
+}
+
+.vpn-rule-add-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (min-width: 820px) {
+  .vpn-rule-add-grid {
+    grid-template-columns: 170px minmax(0, 1.4fr) 190px auto;
+  }
+}
+
+.vpn-rule-type-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 0.69rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.vpn-rule-type--domain {
+  background: rgba(var(--v-theme-primary), 0.11);
+  color: rgb(var(--v-theme-primary));
+}
+
+.vpn-rule-type--ruleset {
+  background: rgba(124, 58, 237, 0.12);
+  color: #7c3aed;
+}
+
+.vpn-rule-type--ip {
+  background: rgba(var(--v-theme-info), 0.12);
+  color: rgb(var(--v-theme-info));
+}
+
+.vpn-rule-type--process {
+  background: rgba(var(--v-theme-warning), 0.14);
+  color: rgb(var(--v-theme-warning));
+}
+
+.vpn-rule-type--match,
+.vpn-rule-type--default {
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  color: rgba(var(--v-theme-on-surface), 0.78);
+}
+
+.vpn-rule-type--invalid {
+  background: rgba(var(--v-theme-error), 0.12);
+  color: rgb(var(--v-theme-error));
+}
+
+.vpn-rule-flag-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 0.66rem;
+  border: 1px solid var(--mh-hairline);
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-rules-dense-table :deep(td),
+.vpn-rules-dense-table :deep(th) {
+  height: 36px !important;
+  padding-inline: 12px !important;
+}
+
+.vpn-providers-body {
+  padding: 14px 16px 16px;
+}
+
+.vpn-providers-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 12px;
+}
+
+.vpn-providers-search {
+  width: 280px;
+  max-width: 100%;
+}
+
+.vpn-providers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.vpn-provider-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  min-width: 0;
+}
+
+.vpn-provider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vpn-provider-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.vpn-provider-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vpn-provider-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 0.69rem;
+  font-weight: 600;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgba(var(--v-theme-on-surface), 0.78);
+}
+
+.vpn-provider-badge--domain {
+  background: rgba(var(--v-theme-primary), 0.11);
+  color: rgb(var(--v-theme-primary));
+}
+
+.vpn-provider-badge--ipcidr {
+  background: rgba(var(--v-theme-info), 0.12);
+  color: rgb(var(--v-theme-info));
+}
+
+.vpn-provider-badge--classical {
+  background: rgba(var(--v-theme-warning), 0.14);
+  color: rgb(var(--v-theme-warning));
+}
+
+.vpn-provider-badge--vehicle {
+  background: rgba(var(--v-theme-success), 0.11);
+  color: rgb(var(--v-theme-success));
+}
+
+.vpn-provider-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--mh-hairline);
+  font-size: 0.72rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+
+.vpn-provider-count {
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.84);
+}
+
+.vpn-providers-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 36px 16px;
+  border-radius: 10px;
+  border: 1px dashed var(--mh-hairline);
 }
 
 .vpn-rule-test-result {

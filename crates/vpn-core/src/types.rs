@@ -44,6 +44,35 @@ pub trait OverlayTcpDialer: Send + Sync + 'static {
     async fn dial_overlay_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<OutboundStream>;
 }
 
+/// Typed error indicating that the local HarborFabric (`fabricd`) carrier quota is
+/// hard-exhausted (95% VPS circuit breaker tripped). Callers MUST fail closed and
+/// NEVER bypass via a direct kernel socket dial.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("fabricd carrier quota hard-exhausted: {0}")]
+pub struct FabricHardExhaustedError(pub String);
+
+/// Optional local HarborFabric (`fabricd`) L4 TCP transit dialer attached to `IngressRouter`.
+///
+/// Implementations resolve a pre-registered `fabricd` loopback listener (`127.0.0.1:<port>`)
+/// for `target_addr` so Linux `fabricd` forwards Entry -> Exit and multi-hop chain TCP streams
+/// through kernel zero-copy `splice(2)` under the shared VPS carrier quota ledger.
+///
+/// Return contract:
+/// - `Ok(Some(tcp))`: connected via `fabricd` (preserves concrete `TcpStream` for `splice(2)`).
+/// - `Ok(None)`: no active `fabricd` route for `target_addr` (caller falls back cleanly).
+/// - `Err(e)` wrapping [`FabricHardExhaustedError`]: 95% VPS carrier quota hard-exhausted
+///   (caller MUST fail closed).
+/// - Other `Err(e)`: transient `fabricd` transport/socket failure while NOT hard-exhausted
+///   (caller logs and falls back cleanly to direct kernel TCP dial — zero SPOF).
+#[async_trait]
+pub trait FabricTransitDialer: Send + Sync + 'static {
+    async fn dial_fabric_tcp(
+        &self,
+        target_addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Option<tokio::net::TcpStream>>;
+}
+
 /// Memory & concurrency budget profile across iOS, Android, OpenWrt Router, and Desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

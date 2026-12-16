@@ -273,6 +273,38 @@ export interface VpnTemplateGroupDef {
   manual_only?: boolean
 }
 
+export interface VpnRuleProviderEntry {
+  name?: string
+  type?: string | null
+  vehicleType?: string | null
+  vehicle_type?: string | null
+  behavior?: string | null
+  format?: string | null
+  ruleCount?: number | null
+  rule_count?: number | null
+  updatedAt?: string | null
+  updated_at?: string | null
+  url?: string | null
+  path?: string | null
+  interval?: number | null
+}
+
+export interface VpnRuleProviderDisplay {
+  name: string
+  behavior: string
+  vehicle_type: string
+  format: string | null
+  rule_count: number | null
+  updated_at: string | null
+  url: string | null
+  source: 'live' | 'template'
+}
+
+export interface VpnRuleProvidersResponse {
+  providers?: Record<string, VpnRuleProviderEntry> | VpnRuleProviderEntry[]
+  rule_providers?: Record<string, VpnRuleProviderEntry> | VpnRuleProviderEntry[]
+}
+
 export interface VpnTemplatePayload {
   id: string
   name: string
@@ -281,6 +313,7 @@ export interface VpnTemplatePayload {
   updated_at?: string | null
   groups: VpnTemplateGroupDef[]
   rules: string[]
+  rule_providers?: Record<string, VpnRuleProviderEntry> | null
 }
 
 export interface VpnTemplateListResponse {
@@ -327,6 +360,7 @@ export interface VpnTopologyPayload {
   core_installed?: boolean | null
   tls_fallback_enabled?: boolean | null
   live_connections?: VpnLiveConnection[]
+  rule_providers?: Record<string, VpnRuleProviderEntry> | null
 }
 
 export interface PutVpnProfileRequest {
@@ -344,6 +378,7 @@ export interface VpnAdminNodeView {
   node_id: string
   agent_id?: string | null
   name: string
+  display_name?: string | null
   overlay_ip: string
   online: boolean
   is_exit_node: boolean
@@ -600,6 +635,7 @@ export interface VpnGatewayStatusResponse {
   core_installed?: boolean | null
   tls_fallback_enabled?: boolean | null
   live_connections?: VpnLiveConnection[]
+  rule_providers?: Record<string, VpnRuleProviderEntry> | null
 }
 
 export interface PutVpnGatewayConfigRequest {
@@ -734,6 +770,256 @@ function pushUnique(arr: string[], val: string) {
   if (val && !arr.includes(val)) arr.push(val)
 }
 
+const META_GROUP_ORDER = new Map<string, number>([
+  [GROUP_NODE_SELECT, 0],
+  [GROUP_AUTO_SELECT, 1],
+  [GROUP_FAILOVER, 2],
+  [GROUP_LOAD_BALANCE, 3],
+])
+
+const CATCHALL_GROUP_ORDER = new Map<string, number>([
+  [GROUP_DOMESTIC, 0],
+  [GROUP_FINAL, 1],
+  [GROUP_ADBLOCK, 2],
+])
+
+const CANONICAL_REGION_ORDER = new Map<string, number>(
+  VPN_REGION_PRESETS.map((r, i) => [r.label, i]),
+)
+
+const TRAD_TO_SIMP_MAP: Record<string, string> = {
+  臺: '台',
+  灣: '湾',
+  韓: '韩',
+  國: '国',
+  門: '门',
+}
+
+function normalizeXboardZh(str: string): string {
+  let out = ''
+  for (const ch of str) {
+    out += TRAD_TO_SIMP_MAP[ch] ?? ch
+  }
+  return out
+}
+
+function xboardNodeSortKey(str: string): [number, string] {
+  const clean = str.replace(/^[^\p{L}\p{N}]+/u, '').trim() || str
+  if (/^[a-zA-Z]/.test(clean)) {
+    return [0, clean.toLowerCase()]
+  }
+  if (/^[\u4e00-\u9fa5]/.test(clean)) {
+    return [1, normalizeXboardZh(clean)]
+  }
+  return [2, clean.toLowerCase()]
+}
+
+/**
+ * Exact JS port of XBoard `ClashMeta::compareNodeNames`:
+ * English A-Z first, Chinese Pinyin A-Z second, numbers/symbols third, `DIRECT` always last.
+ */
+export function compareXboardNodeNames(a: string, b: string): number {
+  if (a === 'DIRECT' || b === 'DIRECT') {
+    return Number(a === 'DIRECT') - Number(b === 'DIRECT')
+  }
+  const ka = xboardNodeSortKey(a)
+  const kb = xboardNodeSortKey(b)
+  if (ka[0] !== kb[0]) {
+    return ka[0] - kb[0]
+  }
+  if (ka[0] === 1) {
+    const cmp = ka[1].localeCompare(kb[1], 'zh-Hans-CN-u-co-pinyin', { sensitivity: 'base' })
+    if (cmp !== 0) return cmp
+  }
+  if (ka[1] < kb[1]) return -1
+  if (ka[1] > kb[1]) return 1
+  return 0
+}
+
+export function isCountryGroupName(
+  name: string,
+  countryGroupNames?: ReadonlySet<string>,
+): boolean {
+  if (!name) return false
+  if (countryGroupNames?.has(name)) return true
+  if (CANONICAL_REGION_ORDER.has(name)) return true
+  return /^[\u{1F1E6}-\u{1F1FF}]{2}/u.test(name) || name.startsWith('🌍 ')
+}
+
+/**
+ * Exact XBoard `$choiceRank` member ranking inside `select` groups:
+ * 0: Individual proxy nodes
+ * 1: `📍` City/Exit groups/nodes
+ * 2: Country / Region groups
+ * 3: Other / Meta policy groups
+ * 4: REJECT / REJECT-DROP
+ * 5: DIRECT (always last)
+ */
+export function xboardSelectChoiceRank(
+  name: string,
+  ctx: {
+    countryGroupNames?: ReadonlySet<string>
+    allGroupNames?: ReadonlySet<string>
+  } = {},
+): number {
+  const upper = name.trim().toUpperCase()
+  if (upper === 'DIRECT') return 5
+  if (upper === 'REJECT' || upper === 'REJECT-DROP') return 4
+  if (name.startsWith('📍')) return 1
+  if (isCountryGroupName(name, ctx.countryGroupNames)) return 2
+  if (
+    META_GROUP_ORDER.has(name) ||
+    CATCHALL_GROUP_ORDER.has(name) ||
+    ctx.allGroupNames?.has(name)
+  ) {
+    return 3
+  }
+  return 0
+}
+
+export function sortXboardSelectMembers(
+  options: readonly string[],
+  ctx: {
+    countryGroupNames?: ReadonlySet<string>
+    allGroupNames?: ReadonlySet<string>
+  } = {},
+): string[] {
+  return [...options].sort((a, b) => {
+    const ra = xboardSelectChoiceRank(a, ctx)
+    const rb = xboardSelectChoiceRank(b, ctx)
+    if (ra !== rb) return ra - rb
+    if (ra === 3) {
+      const ma = META_GROUP_ORDER.get(a)
+      const mb = META_GROUP_ORDER.get(b)
+      if (ma !== undefined && mb !== undefined) return ma - mb
+      if (ma !== undefined) return -1
+      if (mb !== undefined) return 1
+    }
+    return compareXboardNodeNames(a, b)
+  })
+}
+
+/**
+ * Exact XBoard/router group ordering tier:
+ * 0: Meta (`🚀 节点选择`, `♻️ 自动选择`, `🔄 故障转移`, `⚖️ 负载均衡`)
+ * 1: Country / Region groups
+ * 2: `📍` City/Exit groups
+ * 3: Business / Service groups (declared template order preserved)
+ * 4: Catch-all / Fixed (`🧭 国内优先`, `🐟 漏网之鱼`, `🛡 广告拦截`)
+ */
+export function xboardGroupOrderTier(
+  group: Pick<ResolvedTemplateGroup, 'name' | 'category'>,
+  countryGroupNames?: ReadonlySet<string>,
+): number {
+  if (META_GROUP_ORDER.has(group.name)) return 0
+  if (CATCHALL_GROUP_ORDER.has(group.name)) return 4
+  if (group.name.startsWith('📍')) return 2
+  if (group.category === 'region' || isCountryGroupName(group.name, countryGroupNames)) return 1
+  return 3
+}
+
+export function sortXboardGroups<T extends Pick<ResolvedTemplateGroup, 'name' | 'category'>>(
+  groups: readonly T[],
+  countryGroupNames?: ReadonlySet<string>,
+): T[] {
+  return groups
+    .map((group, idx) => ({ group, idx }))
+    .sort((a, b) => {
+      const ta = xboardGroupOrderTier(a.group, countryGroupNames)
+      const tb = xboardGroupOrderTier(b.group, countryGroupNames)
+      if (ta !== tb) return ta - tb
+      if (ta === 0) {
+        return (META_GROUP_ORDER.get(a.group.name) ?? 99) - (META_GROUP_ORDER.get(b.group.name) ?? 99)
+      }
+      if (ta === 1) {
+        const ia = CANONICAL_REGION_ORDER.get(a.group.name) ?? 999
+        const ib = CANONICAL_REGION_ORDER.get(b.group.name) ?? 999
+        if (ia !== ib) return ia - ib
+        return compareXboardNodeNames(a.group.name, b.group.name)
+      }
+      if (ta === 2) {
+        return compareXboardNodeNames(a.group.name, b.group.name)
+      }
+      if (ta === 4) {
+        return (
+          (CATCHALL_GROUP_ORDER.get(a.group.name) ?? 99) -
+          (CATCHALL_GROUP_ORDER.get(b.group.name) ?? 99)
+        )
+      }
+      return a.idx - b.idx
+    })
+    .map(({ group }) => group)
+}
+
+function normalizeProviderVehicle(raw?: string | null): string {
+  const s = (raw ?? '').trim()
+  if (!s) return 'HTTP'
+  const lower = s.toLowerCase()
+  if (lower === 'http' || lower === 'https') return 'HTTP'
+  if (lower === 'file') return 'File'
+  if (lower === 'inline') return 'Inline'
+  return s.toUpperCase()
+}
+
+function normalizeProviderBehavior(raw?: string | null): string {
+  const s = (raw ?? '').trim().toLowerCase()
+  if (s === 'domain' || s === 'ipcidr' || s === 'classical') return s
+  return s || 'domain'
+}
+
+export function extractVpnRuleProviders(sources: {
+  live?: Record<string, VpnRuleProviderEntry> | VpnRuleProviderEntry[] | null
+  template?: Record<string, VpnRuleProviderEntry> | null
+  templateUpdatedAt?: string | null
+}): VpnRuleProviderDisplay[] {
+  const byName = new Map<string, VpnRuleProviderDisplay>()
+
+  const ingestMap = (
+    raw: Record<string, VpnRuleProviderEntry> | VpnRuleProviderEntry[] | null | undefined,
+    source: 'live' | 'template',
+    fallbackUpdatedAt: string | null,
+  ) => {
+    if (!raw) return
+    const entries: [string, VpnRuleProviderEntry][] = Array.isArray(raw)
+      ? raw.map((item, idx) => [String(item?.name || `provider-${idx}`), item])
+      : Object.entries(raw)
+
+    for (const [key, entry] of entries) {
+      if (!entry || typeof entry !== 'object') continue
+      const name = String(entry.name || key).trim()
+      if (!name) continue
+      const existing = byName.get(name)
+      const rawCount = entry.rule_count ?? entry.ruleCount
+      const ruleCount =
+        typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0
+          ? Math.round(rawCount)
+          : existing?.rule_count ?? null
+      const updatedAt =
+        String(entry.updated_at ?? entry.updatedAt ?? '').trim() ||
+        existing?.updated_at ||
+        fallbackUpdatedAt ||
+        null
+      const vehicleRaw = entry.vehicle_type ?? entry.vehicleType ?? entry.type
+      const formatRaw = String(entry.format ?? '').trim()
+      byName.set(name, {
+        name,
+        behavior: normalizeProviderBehavior(entry.behavior ?? existing?.behavior),
+        vehicle_type: vehicleRaw ? normalizeProviderVehicle(vehicleRaw) : existing?.vehicle_type ?? 'HTTP',
+        format: formatRaw ? formatRaw.toUpperCase() : existing?.format ?? null,
+        rule_count: ruleCount,
+        updated_at: updatedAt,
+        url: String(entry.url ?? '').trim() || existing?.url || null,
+        source: source === 'live' ? 'live' : existing?.source ?? 'template',
+      })
+    }
+  }
+
+  ingestMap(sources.template, 'template', sources.templateUpdatedAt ?? null)
+  ingestMap(sources.live, 'live', null)
+
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name))
+}
+
 /**
  * Resolve visible policy groups strictly constrained to the user's RBAC-filtered
  * exits & regions from `VpnTopologyPayload`, driven dynamically by a server-hosted
@@ -779,18 +1065,36 @@ export function buildVisibleTemplateGroups(
   })
   const visibleRegionSet = new Set(regionNames)
   const visibleExitSet = new Set(exitDisplayNames)
+  const knownDynamicNames = new Set(activeTemplate.groups.map((g) => g.name))
+  const allSelectGroupNames = new Set<string>([
+    GROUP_NODE_SELECT,
+    GROUP_AUTO_SELECT,
+    GROUP_FAILOVER,
+    GROUP_LOAD_BALANCE,
+    GROUP_DOMESTIC,
+    GROUP_ADBLOCK,
+    GROUP_FINAL,
+    ...regionNames,
+    ...knownDynamicNames,
+  ])
+  const choiceRankCtx = {
+    countryGroupNames: visibleRegionSet,
+    allGroupNames: allSelectGroupNames,
+  }
 
   const groups: ResolvedTemplateGroup[] = []
 
   // 1. Meta groups
-  const mainOpts: string[] = []
-  for (const m of [GROUP_AUTO_SELECT, GROUP_FAILOVER, GROUP_LOAD_BALANCE]) pushUnique(mainOpts, m)
-  for (const r of regionNames) pushUnique(mainOpts, r)
-  for (const e of exitDisplayNames) pushUnique(mainOpts, e)
-  pushUnique(mainOpts, 'DIRECT')
+  const mainOptsRaw: string[] = []
+  for (const m of [GROUP_AUTO_SELECT, GROUP_FAILOVER, GROUP_LOAD_BALANCE]) pushUnique(mainOptsRaw, m)
+  for (const r of regionNames) pushUnique(mainOptsRaw, r)
+  for (const e of exitDisplayNames) pushUnique(mainOptsRaw, e)
+  pushUnique(mainOptsRaw, 'DIRECT')
 
   const mainSel = selections[GROUP_NODE_SELECT]
-  const resolvedMainSel = mainSel && mainOpts.includes(mainSel) ? mainSel : mainOpts[0] || 'DIRECT'
+  const resolvedMainSel =
+    mainSel && mainOptsRaw.includes(mainSel) ? mainSel : mainOptsRaw[0] || 'DIRECT'
+  const mainOpts = sortXboardSelectMembers(mainOptsRaw, choiceRankCtx)
   groups.push({
     name: GROUP_NODE_SELECT,
     category: 'meta',
@@ -840,14 +1144,19 @@ export function buildVisibleTemplateGroups(
 
   // 3. Dynamic groups from downloaded server template (or BUILTIN_NONE_TEMPLATE)
   const emittedNames = new Set(groups.map((g) => g.name))
-  const knownDynamicNames = new Set(activeTemplate.groups.map((g) => g.name))
 
   const isCandidateAvailable = (cand: string, manualOnly: boolean): boolean => {
     if (!cand) return false
-    if (cand === 'DIRECT' || cand === 'REJECT' || cand === GROUP_NODE_SELECT) return true
-    if (cand === GROUP_AUTO_SELECT || cand === GROUP_FAILOVER || cand === GROUP_LOAD_BALANCE) {
+    if (cand === 'DIRECT' || cand === 'REJECT') return true
+    if (
+      cand === GROUP_NODE_SELECT ||
+      cand === GROUP_AUTO_SELECT ||
+      cand === GROUP_FAILOVER ||
+      cand === GROUP_LOAD_BALANCE
+    ) {
       return !manualOnly
     }
+    if (manualOnly && visibleRegionSet.has(cand)) return false
     if (visibleRegionSet.has(cand) || visibleExitSet.has(cand)) return true
     if (knownDynamicNames.has(cand)) return true
     return false
@@ -860,17 +1169,17 @@ export function buildVisibleTemplateGroups(
     const opts: string[] = []
 
     if (manualOnly) {
-      // Strictly honor manual_only candidates (matching Rust `templates.rs:341-362`):
-      // never inject auto/failover/LB or unconditionally append main selector/DIRECT/REJECT.
+      // Strictly match Rust `compile_dynamic_template` & `mihomo_config`:
+      // concrete fixed exits + valid non-auto preferred candidates + optional DIRECT/REJECT;
+      // never inject auto-switching groups (`🚀 节点选择`, `♻️ 自动选择`, regions, failover, LB).
       for (const cand of def.preferred_candidates ?? []) {
         if (cand !== def.name && isCandidateAvailable(cand, true)) {
           pushUnique(opts, cand)
         }
       }
-      if (opts.length === 0) {
-        pushUnique(opts, GROUP_NODE_SELECT)
-        if (def.offer_direct !== false) pushUnique(opts, 'DIRECT')
-      }
+      for (const e of exitDisplayNames) pushUnique(opts, e)
+      if (def.offer_direct !== false || opts.length === 0) pushUnique(opts, 'DIRECT')
+      if (def.offer_reject) pushUnique(opts, 'REJECT')
     } else if (def.name === GROUP_ADBLOCK) {
       pushUnique(opts, 'REJECT')
       pushUnique(opts, 'DIRECT')
@@ -882,7 +1191,6 @@ export function buildVisibleTemplateGroups(
       }
       pushUnique(opts, 'DIRECT')
       pushUnique(opts, GROUP_NODE_SELECT)
-      for (const r of regionNames) pushUnique(opts, r)
     } else {
       for (const cand of def.preferred_candidates ?? []) {
         if (cand !== def.name && isCandidateAvailable(cand, false)) {
@@ -898,18 +1206,17 @@ export function buildVisibleTemplateGroups(
       }
       pushUnique(opts, GROUP_NODE_SELECT)
       pushUnique(opts, GROUP_AUTO_SELECT)
-      pushUnique(opts, GROUP_FAILOVER)
-      pushUnique(opts, GROUP_LOAD_BALANCE)
       for (const r of regionNames) pushUnique(opts, r)
       for (const e of exitDisplayNames) pushUnique(opts, e)
       if (def.offer_direct !== false) pushUnique(opts, 'DIRECT')
       if (def.offer_reject) pushUnique(opts, 'REJECT')
     }
 
-    // Match Rust `templates.rs:430-437`: prefer explicit valid selection; otherwise
-    // fall back to `opts[0]` (first visible preferred candidate, then `default_target`).
+    // Match Rust `templates.rs:430-437`: compute default selection BEFORE XBoard `$choiceRank` sorting
+    // so the first visible preferred candidate (e.g. `🇯🇵 日本` or `DIRECT`) stays the default.
     const chosen = selections[def.name]
     const resolved = chosen && opts.includes(chosen) ? chosen : opts[0] || GROUP_NODE_SELECT
+    const sortedOpts = sortXboardSelectMembers(opts, choiceRankCtx)
 
     groups.push({
       name: def.name,
@@ -917,12 +1224,12 @@ export function buildVisibleTemplateGroups(
       kind: 'select',
       editable: true,
       manualOnly,
-      options: opts,
+      options: sortedOpts,
       selected: resolved,
     })
   }
 
-  return groups
+  return sortXboardGroups(groups, visibleRegionSet)
 }
 
 export const MAX_CUSTOM_RULES = 512
@@ -2092,6 +2399,26 @@ export const vpnApi = {
     return api.post<VpnGatewayProbeAnswer>(
       `/tenant/${encodeURIComponent(tenantId)}/vpn/gateway/${encodeURIComponent(agentId)}/probe`,
       body,
+    )
+  },
+
+  getGatewayRuleProviders(
+    tenantId: string,
+    agentId: string,
+  ): Promise<VpnRuleProvidersResponse> {
+    return api.get<VpnRuleProvidersResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/gateway/${encodeURIComponent(agentId)}/rule-providers`,
+    )
+  },
+
+  updateGatewayRuleProvider(
+    tenantId: string,
+    agentId: string,
+    providerName: string,
+  ): Promise<VpnRuleProviderEntry | VpnRuleProvidersResponse | void> {
+    return api.put<VpnRuleProviderEntry | VpnRuleProvidersResponse | void>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/gateway/${encodeURIComponent(agentId)}/rule-providers/${encodeURIComponent(providerName)}`,
+      {},
     )
   },
 }

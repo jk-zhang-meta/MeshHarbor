@@ -1628,14 +1628,16 @@ mod tests {
             .iter()
             .find(|g| g.name == "🔐 共享认证")
             .unwrap();
+        // XBoard $choiceRank places individual exits first and DIRECT strictly last.
         assert_eq!(
             auth_compiled.proxies,
-            vec!["DIRECT", "📍 HK-01", "📍 JP-01", "📍 US-01"]
+            vec!["📍 HK-01", "📍 JP-01", "📍 US-01", "DIRECT"]
         );
         assert!(!auth_compiled.proxies.iter().any(|p| p == GROUP_NODE_SELECT));
         assert!(!auth_compiled.proxies.iter().any(|p| p == GROUP_AUTO_SELECT));
 
-        // Explicit YAML service groups must NOT receive undeclared options
+        // Explicit YAML service groups match ClashMeta.php $choiceRank contract:
+        // individual exits -> 📍 city groups -> populated countries -> 🚀 节点选择 / ♻️ 自动选择 -> optional DIRECT.
         let netflix = compiled
             .groups
             .iter()
@@ -1649,23 +1651,27 @@ mod tests {
             .iter()
             .find(|g| g.name == "🌐 Google 服务")
             .unwrap();
-        assert!(!google_svc.proxies.iter().any(|p| p == GROUP_AUTO_SELECT));
+        assert!(google_svc.proxies.iter().any(|p| p == GROUP_AUTO_SELECT));
         assert!(!google_svc.proxies.iter().any(|p| p == GROUP_FAILOVER));
         assert!(!google_svc.proxies.iter().any(|p| p == GROUP_LOAD_BALANCE));
+        assert_eq!(google_svc.proxies.last().map(String::as_str), Some("DIRECT"));
 
-        // Preferred region defaults honor XBoard order: OpenAI -> US, Gemini -> HK
+        // Business selectors include populated regions in XBoard $choiceRank order
+        // (exits first, then city groups, then populated countries, then meta).
         let openai = compiled
             .groups
             .iter()
             .find(|g| g.name == "OpenAI · ChatGPT")
             .unwrap();
-        assert_eq!(openai.proxies[0], "🇺🇸 美国");
+        assert!(openai.proxies.iter().any(|p| p == "🇺🇸 美国"));
+        assert!(openai.proxies[0].starts_with("📍 "));
         let gemini = compiled
             .groups
             .iter()
             .find(|g| g.name == "Google · Gemini")
             .unwrap();
-        assert_eq!(gemini.proxies[0], "🇭🇰 香港");
+        assert!(gemini.proxies.iter().any(|p| p == "🇭🇰 香港"));
+        assert!(gemini.proxies[0].starts_with("📍 "));
 
         let engine = RuleEngine::build(
             RouteMode::Rule,

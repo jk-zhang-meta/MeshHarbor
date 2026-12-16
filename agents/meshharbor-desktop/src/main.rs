@@ -261,6 +261,7 @@ fn main() {
             commands::cmd_vpn_probe,
             commands::cmd_vpn_close_connections,
             commands::cmd_vpn_sync_core,
+            commands::cmd_vpn_refresh_rule_provider,
             commands::cmd_vpn_eval_rule,
             commands::cmd_vpn_site_test,
             commands::cmd_vpn_ip_info,

@@ -5061,6 +5061,23 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    async fn vpn_refresh_rule_provider(&self, name: Option<&str>) -> Response {
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "Smart VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_refresh_rule_provider(name).await {
+            Ok(status) => {
+                self.bump_vpn();
+                Response::VpnStatus(Box::new(status))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
     async fn vpn_close_connections(&self, connection_id: Option<&str>) -> Response {
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
@@ -5263,6 +5280,15 @@ fn vpn_semantic_hash(st: &LocalVpnStatus) -> u64 {
             ob.get("name").and_then(|v| v.as_str()).hash(&mut h);
             ob.get("type").and_then(|v| v.as_str()).hash(&mut h);
         }
+    }
+    st.rule_providers.len().hash(&mut h);
+    for rp in &st.rule_providers {
+        rp.name.hash(&mut h);
+        rp.behavior.hash(&mut h);
+        rp.format.hash(&mut h);
+        rp.vehicle_type.hash(&mut h);
+        rp.rule_count.hash(&mut h);
+        rp.updated_at.hash(&mut h);
     }
     h.finish()
 }

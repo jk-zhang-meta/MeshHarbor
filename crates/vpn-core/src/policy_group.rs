@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use futures::stream::{self, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
 
 use crate::flow_proto::MhvfRejectionError;
@@ -51,9 +51,12 @@ use crate::smart_route::{
     VpnTopologySnapshot, is_overlay_mhvf_candidate,
 };
 
-const DEFAULT_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
+pub const DEFAULT_PROBE_URL: &str = "http://cp.cloudflare.com/generate_204";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CANDIDATE_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MIN_PROBE_TIMEOUT_MS: u32 = 500;
+const MAX_PROBE_TIMEOUT_MS: u32 = 15_000;
+const DEFAULT_SINGLE_PROBE_TIMEOUT_MS: u32 = 5_000;
 const MAX_SMART_FAILOVER_ATTEMPTS: usize = 4;
 /// P1-6 / P1-3: Per-candidate UDP dial upper bound (4s), paired with a tighter initial
 /// primary attempt budget (<= 2.5s) and shared absolute deadline so up to 3 stalled primary
@@ -2910,20 +2913,131 @@ impl PolicyGroupManager {
         Ok(results)
     }
 
-    async fn probe_tcp_addr_reachability(&self, addr: SocketAddr) -> Result<u32> {
+    /// Probe ONLY a single member inside `group_name` (matching exact name,
+    /// case-insensitive `DIRECT`/`REJECT`, stripped `📍 ` prefix, or canonical exit
+    /// alias) using Mihomo `unified-delay` warm-RTT probing, WITHOUT calling
+    /// monolithic `probe_group_latencies` or holding any group-wide single-flight lock.
+    pub async fn probe_single_member(
+        &self,
+        group_name: &str,
+        member_name: &str,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<OutboundLatency> {
+        let req = member_name.trim();
+        if req.is_empty() {
+            bail!("member name cannot be empty for policy group '{group_name}'");
+        }
+        let clamped_ms = timeout_ms
+            .unwrap_or(DEFAULT_SINGLE_PROBE_TIMEOUT_MS)
+            .clamp(MIN_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS);
+        let timeout = Duration::from_millis(clamped_ms as u64);
+
+        let (profile_epoch, canonical_member, probe_url) = {
+            let resolve_target = || -> Result<(u64, String, String)> {
+                let st = self.inner.read();
+                let grp = st
+                    .groups
+                    .get(group_name)
+                    .ok_or_else(|| anyhow!("policy group '{group_name}' not found"))?;
+                let matched = match_group_member_name(&st, &grp.proxies, req).ok_or_else(|| {
+                    anyhow!("member '{member_name}' not found in policy group '{group_name}'")
+                })?;
+                let effective_url = sanitize_probe_url(url)
+                    .map(str::to_string)
+                    .or_else(|| grp.url.as_deref().map(str::to_string))
+                    .unwrap_or_else(|| st.default_probe_url.clone());
+                Ok((st.profile_epoch, matched, effective_url))
+            };
+            match resolve_target() {
+                Ok(found) => found,
+                Err(_) if group_name == MESHHARBOR_EXIT_GROUP => {
+                    self.sync_mesh_exit_nodes();
+                    resolve_target()?
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        let result = match self.resolve(&canonical_member) {
+            Ok(ResolvedRoute::Reject) => OutboundLatency {
+                name: canonical_member,
+                rtt_ms: None,
+                error: Some("REJECT outbound".to_string()),
+            },
+            Ok(ResolvedRoute::MeshExit { candidate, .. }) => {
+                let _permit = Arc::clone(&self.probe_sem).acquire_owned().await;
+                self.probe_mesh_exit_member_with_timeout(
+                    canonical_member,
+                    &candidate.node_id,
+                    &probe_url,
+                    timeout,
+                )
+                .await
+            }
+            Ok(ResolvedRoute::Direct(ob)) => {
+                let _permit = Arc::clone(&self.probe_sem).acquire_owned().await;
+                probe_single_outbound_timeout(canonical_member, ob, &probe_url, timeout, true).await
+            }
+            Ok(ResolvedRoute::Proxy(ob)) => {
+                let smart_exit_id = {
+                    let st = self.inner.read();
+                    st.smart_candidate_exit_id
+                        .get(ob.name())
+                        .or_else(|| st.exit_name_to_id.get(ob.name()))
+                        .cloned()
+                };
+                let _permit = Arc::clone(&self.probe_sem).acquire_owned().await;
+                if let Some(exit_id) = smart_exit_id {
+                    self.probe_mesh_exit_member_with_timeout(
+                        canonical_member,
+                        &exit_id,
+                        &probe_url,
+                        timeout,
+                    )
+                    .await
+                } else {
+                    probe_single_outbound_timeout(canonical_member, ob, &probe_url, timeout, true)
+                        .await
+                }
+            }
+            Err(e) => OutboundLatency {
+                name: canonical_member,
+                rtt_ms: None,
+                error: Some(e.to_string()),
+            },
+        };
+
+        {
+            let mut st = self.inner.write();
+            if st.profile_epoch == profile_epoch {
+                if let Some(grp) = st.groups.get_mut(group_name) {
+                    if grp.proxies.iter().any(|m| m.as_ref() == result.name) {
+                        grp.latencies.insert(result.name.clone(), result.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn probe_tcp_addr_reachability_timeout(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<u32> {
         let started = Instant::now();
         if let Some(dialer) = self.overlay.overlay_tcp_dialer() {
             if dialer.handles_addr(addr) {
-                let _s = dialer
-                    .dial_overlay_tcp(addr, CANDIDATE_PROBE_TIMEOUT)
-                    .await?;
+                let _s = dialer.dial_overlay_tcp(addr, timeout).await?;
                 return Ok(started.elapsed().as_millis().max(1) as u32);
             }
         }
         if is_mesh_overlay_ip(addr.ip()) && !self.overlay.overlay_tcp_reachable() {
             bail!("overlay endpoint {addr} unreachable (no OS TUN or userspace netstack dialer)");
         }
-        let _tcp = connect_tcp_protected(addr, &self.binder, CANDIDATE_PROBE_TIMEOUT).await?;
+        let _tcp = connect_tcp_protected(addr, &self.binder, timeout).await?;
         Ok(started.elapsed().as_millis().max(1) as u32)
     }
 
@@ -2980,6 +3094,22 @@ impl PolicyGroupManager {
         exit_id: &str,
         probe_url: &str,
     ) -> OutboundLatency {
+        self.probe_mesh_exit_member_with_timeout(
+            member_name,
+            exit_id,
+            probe_url,
+            CANDIDATE_PROBE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn probe_mesh_exit_member_with_timeout(
+        &self,
+        member_name: String,
+        exit_id: &str,
+        probe_url: &str,
+        timeout: Duration,
+    ) -> OutboundLatency {
         #[cfg(feature = "smart-route")]
         {
             let smart_epoch = self.smart_route.topology_epoch();
@@ -2992,40 +3122,55 @@ impl PolicyGroupManager {
                 .filter(|c| overlay_reachable || !is_overlay_mhvf_candidate(c))
                 .collect();
             if !candidates.is_empty() {
+                // Pre-materialize all eligible single-path outbounds (failover DISABLED so
+                // shared-entry exits report distinct real end-to-end RTTs) and probe them
+                // CONCURRENTLY with bounded concurrency so multi-candidate nodes finish in
+                // 1 RTT instead of N × timeout!
+                // Note: own `probe_url` inside `materialized` so the `.map` closure captures
+                // ZERO references (preserving HRTB `Send` for `tokio::spawn` callers).
+                let materialized: Vec<(String, Option<Arc<dyn Outbound>>, String)> = candidates
+                    .iter()
+                    .map(|cand| {
+                        let ob = self.materialize_candidate_outbound_for_probe(
+                            exit_id,
+                            &member_name,
+                            cand,
+                        );
+                        (cand.id.clone(), ob, probe_url.to_string())
+                    })
+                    .collect();
+
+                let cand_concurrency = self.memory_profile.max_concurrent_probes().clamp(2, 8);
+                let boxed_futs: Vec<
+                    std::pin::Pin<
+                        Box<dyn std::future::Future<Output = (String, Result<u32>)> + Send>,
+                    >,
+                > = materialized
+                    .into_iter()
+                    .map(|(cand_id, ob_opt, url_owned)| {
+                        Box::pin(probe_single_candidate_owned(
+                            cand_id, ob_opt, url_owned, timeout,
+                        ))
+                            as std::pin::Pin<
+                                Box<
+                                    dyn std::future::Future<Output = (String, Result<u32>)> + Send,
+                                >,
+                            >
+                    })
+                    .collect();
+                let probe_results: Vec<(String, Result<u32>)> = stream::iter(boxed_futs)
+                    .buffer_unordered(cand_concurrency)
+                    .collect()
+                    .await;
+
                 let mut last_err: Option<String> = None;
-
-                // Probe every eligible materialized candidate end-to-end (GET /generate_204)
-                // directly through the exact single-path outbound with failover DISABLED so
-                // shared-entry HK vs Tokyo exits always report distinct real end-to-end RTTs!
-                for cand in &candidates {
-                    let probe_res: Result<u32> = match self
-                        .materialize_candidate_outbound_for_probe(exit_id, &member_name, cand)
-                    {
-                        Some(ob) => {
-                            let lat = probe_single_outbound_timeout(
-                                cand.id.clone(),
-                                ob,
-                                probe_url,
-                                CANDIDATE_PROBE_TIMEOUT,
-                            )
-                            .await;
-                            match lat.rtt_ms {
-                                Some(ms) => Ok(ms),
-                                None => Err(anyhow!(
-                                    "{}",
-                                    lat.error.unwrap_or_else(|| "probe failed".into())
-                                )),
-                            }
-                        }
-                        None => Err(anyhow!("candidate '{}' outbound not initialized", cand.id)),
-                    };
-
-                    let now = Instant::now();
+                let now = Instant::now();
+                for (cand_id, probe_res) in probe_results {
                     match probe_res {
                         Ok(ms) => {
                             let _ = self.smart_route.record_probe_for_epoch(
                                 smart_epoch,
-                                &cand.id,
+                                &cand_id,
                                 Some(ms),
                                 0,
                                 now,
@@ -3034,7 +3179,7 @@ impl PolicyGroupManager {
                         Err(e) => {
                             let _ = self.smart_route.record_probe_for_epoch(
                                 smart_epoch,
-                                &cand.id,
+                                &cand_id,
                                 None,
                                 1_000_000,
                                 now,
@@ -3066,7 +3211,7 @@ impl PolicyGroupManager {
 
         let _ = probe_url;
         match self.overlay.exit_flow_endpoint(exit_id) {
-            Some(ep) => match self.probe_tcp_addr_reachability(ep).await {
+            Some(ep) => match self.probe_tcp_addr_reachability_timeout(ep, timeout).await {
                 Ok(ms) => OutboundLatency {
                     name: member_name,
                     rtt_ms: Some(ms),
@@ -3178,6 +3323,65 @@ pub enum ResolvedRoute {
         outbound: Arc<MeshExitOutbound>,
         candidate: ExitNodeCandidate,
     },
+}
+
+/// Match a requested member name against a policy group's offered `proxies` list
+/// (exact name, case-insensitive `DIRECT`/`REJECT`, stripped `📍 ` prefix, or canonical exit alias).
+fn match_group_member_name(
+    st: &PolicyGroupState,
+    offered: &[Arc<str>],
+    req: &str,
+) -> Option<String> {
+    offered
+        .iter()
+        .find(|p| p.as_ref() == req)
+        .map(|p| p.to_string())
+        .or_else(|| {
+            if req.eq_ignore_ascii_case("DIRECT") || req.eq_ignore_ascii_case("REJECT") {
+                offered
+                    .iter()
+                    .find(|p| p.eq_ignore_ascii_case(req))
+                    .map(|p| p.to_string())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let req_exit_id = resolve_canonical_exit_alias(st, req);
+            let req_stripped = req.trim_start_matches("📍").trim();
+            offered
+                .iter()
+                .find(|cand| {
+                    let cand_stripped = cand.trim_start_matches("📍").trim();
+                    if !req_stripped.is_empty() && cand_stripped.eq_ignore_ascii_case(req_stripped)
+                    {
+                        return true;
+                    }
+                    if let (Some(rid), Some(cid)) =
+                        (&req_exit_id, resolve_canonical_exit_alias(st, cand))
+                    {
+                        return rid == &cid;
+                    }
+                    false
+                })
+                .map(|p| p.to_string())
+        })
+}
+
+fn sanitize_probe_url(url: Option<&str>) -> Option<&str> {
+    let raw = url?.trim();
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str().filter(|h| !h.is_empty())?;
+    Some(raw)
 }
 
 /// Resolve a member name, `node_id`, or `"📍 <name>"` alias to its canonical Exit `node_id`.
@@ -3428,13 +3632,228 @@ fn build_protocol_endpoint_outbound(
     build_outbound(&cfg, None, binder, domestic_dns, memory_profile)
 }
 
-/// Real HTTP `GET /generate_204` latency probe over an outbound TCP dial.
+#[cfg(feature = "smart-route")]
+async fn probe_single_candidate_owned(
+    cand_id: String,
+    ob_opt: Option<Arc<dyn Outbound>>,
+    url_owned: String,
+    timeout: Duration,
+) -> (String, Result<u32>) {
+    let res = match ob_opt {
+        Some(ob) => {
+            let lat =
+                probe_single_outbound_timeout(cand_id.clone(), ob, &url_owned, timeout, true).await;
+            match lat.rtt_ms {
+                Some(ms) => Ok(ms),
+                None => Err(anyhow!(
+                    "{}",
+                    lat.error.unwrap_or_else(|| "probe failed".into())
+                )),
+            }
+        }
+        None => Err(anyhow!("candidate '{cand_id}' outbound not initialized")),
+    };
+    (cand_id, res)
+}
+
+fn shared_probe_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static CFG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    match CFG.get_or_init(|| {
+        crate::outbounds::build_rustls_client_config(&[b"http/1.1".to_vec()], false, false)
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(cfg) => Ok(Arc::clone(cfg)),
+        Err(msg) => bail!("failed to initialize probe TLS config: {msg}"),
+    }
+}
+
+/// Read an HTTP/1.x `HEAD` response header block until `\r\n\r\n` (or EOF),
+/// validating status code (`204`/`200`/`301`/`302`) and reporting whether the
+/// remote side indicated `Connection: close` (or HTTP/1.0 without keep-alive).
+async fn read_http_head_response<S: AsyncRead + Unpin + Send>(stream: &mut S) -> Result<(u16, bool)> {
+    const MAX_HEADER_BYTES: usize = 8192;
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let mut saw_eof = false;
+    let mut header_end: Option<usize> = None;
+
+    while buf.len() < MAX_HEADER_BYTES {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            saw_eof = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos);
+            break;
+        }
+    }
+
+    if buf.is_empty() {
+        bail!("empty HTTP probe response");
+    }
+
+    let head_slice = &buf[..header_end.unwrap_or(buf.len())];
+    let head_str = std::str::from_utf8(head_slice)
+        .unwrap_or_else(|_| std::str::from_utf8(&buf[..buf.len().min(256)]).unwrap_or(""));
+    let mut lines = head_str.lines();
+    let status_line = lines.next().unwrap_or("").trim();
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let status_code = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !version.starts_with("HTTP/") || !matches!(status_code, 200 | 204 | 301 | 302) {
+        bail!("unexpected probe HTTP status: '{status_line}'");
+    }
+
+    let is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
+    let mut has_conn_close = false;
+    let mut has_conn_keep_alive = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("connection")
+        {
+            for tok in v.split(',') {
+                let t = tok.trim();
+                if t.eq_ignore_ascii_case("close") {
+                    has_conn_close = true;
+                } else if t.eq_ignore_ascii_case("keep-alive") {
+                    has_conn_keep_alive = true;
+                }
+            }
+        }
+    }
+
+    let server_closed = saw_eof || has_conn_close || (is_http_10 && !has_conn_keep_alive);
+    Ok((status_code, server_closed))
+}
+
+async fn write_head_and_read_response<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: &mut S,
+    req_bytes: &[u8],
+) -> Result<(u16, bool)> {
+    stream.write_all(req_bytes).await?;
+    stream.flush().await?;
+    read_http_head_response(stream).await
+}
+
+async fn run_http_head_probe_on_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: &mut S,
+    host_header: &str,
+    path: &str,
+    started: Instant,
+    deadline: Instant,
+    unified_delay: bool,
+) -> Result<u32> {
+    let first_conn = if unified_delay { "keep-alive" } else { "close" };
+    let first_req = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: MeshHarbor/1.0\r\nConnection: {first_conn}\r\n\r\n"
+    );
+    let first_remaining = deadline.saturating_duration_since(Instant::now());
+    if first_remaining.is_zero() {
+        bail!("probe timed out before 1st HEAD");
+    }
+    let (_status1, server_closed) = tokio::time::timeout(
+        first_remaining,
+        write_head_and_read_response(stream, first_req.as_bytes()),
+    )
+    .await
+    .map_err(|_| anyhow!("probe timed out waiting for 1st HEAD response"))??;
+
+    let first_rtt = started.elapsed().as_millis().max(1) as u32;
+    if !unified_delay || server_closed {
+        return Ok(first_rtt);
+    }
+
+    // Exact Mihomo `unified-delay: true` warm-stream 2nd HEAD measurement (adapter.go:259-274):
+    // reuse the ALREADY-ESTABLISHED warm TCP/TLS/proxy stream so cold handshake inflation is removed;
+    // if the 2nd HEAD fails cleanly (e.g. server silently closed socket), fall back to `first_rtt`.
+    let second_remaining = deadline.saturating_duration_since(Instant::now());
+    if second_remaining.is_zero() {
+        return Ok(first_rtt);
+    }
+    let second_started = Instant::now();
+    let second_req = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: MeshHarbor/1.0\r\nConnection: close\r\n\r\n"
+    );
+    let second_res = tokio::time::timeout(
+        second_remaining,
+        write_head_and_read_response(stream, second_req.as_bytes()),
+    )
+    .await;
+
+    match second_res {
+        Ok(Ok(_)) => Ok(second_started.elapsed().as_millis().max(1) as u32),
+        Ok(Err(_)) | Err(_) => Ok(first_rtt),
+    }
+}
+
+/// Real HTTP `HEAD /generate_204` latency probe over an outbound TCP dial using
+/// Mihomo / Clash Verge Rev `unified-delay: true` warm 2nd-HEAD RTT measurement.
 pub async fn probe_single_outbound(
     name: String,
     outbound: Arc<dyn Outbound>,
     probe_url: &str,
 ) -> OutboundLatency {
-    probe_single_outbound_timeout(name, outbound, probe_url, PROBE_TIMEOUT).await
+    probe_single_outbound_timeout(name, outbound, probe_url, PROBE_TIMEOUT, true).await
+}
+
+async fn probe_single_outbound_timeout_inner(
+    outbound: Arc<dyn Outbound>,
+    is_https: bool,
+    bare_host: String,
+    host_header: String,
+    path: String,
+    target: TargetAddr,
+    timeout: Duration,
+    unified_delay: bool,
+) -> Result<u32> {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let dial_rem = deadline.saturating_duration_since(Instant::now());
+    if dial_rem.is_zero() {
+        bail!("probe timed out after {timeout:?}");
+    }
+    let mut stream = tokio::time::timeout(dial_rem, outbound.dial_tcp_probe(&target))
+        .await
+        .map_err(|_| anyhow!("probe timed out after {timeout:?}"))??;
+
+    if is_https {
+        let tls_cfg = shared_probe_tls_config()?;
+        let server_name = rustls::pki_types::ServerName::try_from(bare_host.clone())
+            .map_err(|_| anyhow!("invalid TLS probe server name '{bare_host}'"))?;
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let tls_rem = deadline.saturating_duration_since(Instant::now());
+        if tls_rem.is_zero() {
+            bail!("probe timed out after {timeout:?}");
+        }
+        let mut tls_stream = tokio::time::timeout(tls_rem, connector.connect(server_name, stream))
+            .await
+            .map_err(|_| anyhow!("probe timed out after {timeout:?}"))??;
+        run_http_head_probe_on_stream(
+            &mut tls_stream,
+            &host_header,
+            &path,
+            started,
+            deadline,
+            unified_delay,
+        )
+        .await
+    } else {
+        run_http_head_probe_on_stream(
+            &mut stream,
+            &host_header,
+            &path,
+            started,
+            deadline,
+            unified_delay,
+        )
+        .await
+    }
 }
 
 async fn probe_single_outbound_timeout(
@@ -3442,6 +3861,7 @@ async fn probe_single_outbound_timeout(
     outbound: Arc<dyn Outbound>,
     probe_url: &str,
     timeout: Duration,
+    unified_delay: bool,
 ) -> OutboundLatency {
     let parsed = match url::Url::parse(probe_url) {
         Ok(u) => u,
@@ -3453,6 +3873,14 @@ async fn probe_single_outbound_timeout(
             };
         }
     };
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    if !is_https && !parsed.scheme().eq_ignore_ascii_case("http") {
+        return OutboundLatency {
+            name,
+            rtt_ms: None,
+            error: Some(format!("unsupported probe url scheme '{}'", parsed.scheme())),
+        };
+    }
     let host = match parsed.host_str() {
         Some(h) => h.to_string(),
         None => {
@@ -3463,56 +3891,50 @@ async fn probe_single_outbound_timeout(
             };
         }
     };
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    let default_port = if is_https { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+    let host_header = if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
     let path = if let Some(q) = parsed.query() {
-        format!("{}?{q}", parsed.path())
+        let p = if parsed.path().is_empty() {
+            "/generate_204"
+        } else {
+            parsed.path()
+        };
+        format!("{p}?{q}")
     } else if parsed.path().is_empty() {
         "/generate_204".to_string()
     } else {
         parsed.path().to_string()
     };
 
-    let target = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    let bare_host = host.trim_matches(&['[', ']'][..]).to_string();
+    let target = if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
         TargetAddr::Socket(SocketAddr::new(ip, port))
     } else {
-        TargetAddr::Domain(host.clone(), port)
+        TargetAddr::Domain(bare_host.clone(), port)
     };
 
-    let started = Instant::now();
-    let res: Result<()> = tokio::time::timeout(timeout, async {
-        let mut stream = outbound.dial_tcp_probe(&target).await?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: MeshHarbor/1.0\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
-        let mut buf = [0u8; 256];
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            bail!("empty HTTP probe response");
-        }
-        let line = std::str::from_utf8(&buf[..n])
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("");
-        if !(line.contains(" 204")
-            || line.contains(" 200")
-            || line.contains(" 301")
-            || line.contains(" 302"))
-        {
-            bail!("unexpected probe HTTP status: '{line}'");
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| anyhow!("probe timed out after {timeout:?}"))
-    .and_then(|r| r);
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<u32>> + Send>> =
+        Box::pin(probe_single_outbound_timeout_inner(
+            outbound,
+            is_https,
+            bare_host,
+            host_header,
+            path,
+            target,
+            timeout,
+            unified_delay,
+        ));
+    let res = fut.await;
 
     match res {
-        Ok(()) => OutboundLatency {
+        Ok(rtt_ms) => OutboundLatency {
             name,
-            rtt_ms: Some(started.elapsed().as_millis().max(1) as u32),
+            rtt_ms: Some(rtt_ms),
             error: None,
         },
         Err(e) => OutboundLatency {
@@ -5693,5 +6115,525 @@ mod tests {
         assert_eq!(dispatch_exit_id(), "exit-b");
         assert_eq!(peek_exit_id(), "exit-a");
         assert_eq!(dispatch_exit_id(), "exit-a");
+    }
+
+    #[tokio::test]
+    async fn unified_delay_reports_warm_second_head_rtt_and_falls_back_on_connection_close() {
+        assert_eq!(DEFAULT_PROBE_URL, "http://cp.cloudflare.com/generate_204");
+
+        async fn read_one_http_request(sock: &mut tokio::net::TcpStream) -> Option<String> {
+            let mut req = Vec::with_capacity(256);
+            let mut chunk = [0u8; 256];
+            loop {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => {
+                        req.extend_from_slice(&chunk[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            return Some(String::from_utf8_lossy(&req).to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 1: Keep-alive server — 180ms slow 1st HEAD, ~1ms fast 2nd HEAD on SAME stream.
+        let keepalive_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keepalive_port = keepalive_listener.local_addr().unwrap().port();
+        let ka_conns = Arc::new(AtomicUsize::new(0));
+        let ka_heads = Arc::new(AtomicUsize::new(0));
+        let ka_conns_srv = Arc::clone(&ka_conns);
+        let ka_heads_srv = Arc::clone(&ka_heads);
+        let ka_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = keepalive_listener.accept().await {
+                let conns = Arc::clone(&ka_conns_srv);
+                let heads = Arc::clone(&ka_heads_srv);
+                tokio::spawn(async move {
+                    conns.fetch_add(1, Ordering::SeqCst);
+                    let Some(req1) = read_one_http_request(&mut s).await else {
+                        return;
+                    };
+                    assert!(req1.starts_with("HEAD /generate_204 HTTP/1.1"));
+                    heads.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    let _ = s.flush().await;
+                    if let Some(req2) = read_one_http_request(&mut s).await {
+                        assert!(req2.starts_with("HEAD /generate_204 HTTP/1.1"));
+                        heads.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let direct: Arc<dyn Outbound> =
+            Arc::new(DirectOutbound::new(Arc::new(NoopSocketBinder), vec![]));
+        let ka_url = format!("http://127.0.0.1:{keepalive_port}/generate_204");
+
+        let unified = probe_single_outbound_timeout(
+            "KA".into(),
+            Arc::clone(&direct),
+            &ka_url,
+            Duration::from_secs(3),
+            true,
+        )
+        .await;
+        assert!(unified.error.is_none(), "unexpected error: {:?}", unified.error);
+        let warm_rtt = unified.rtt_ms.expect("warm RTT must be measured");
+        assert!(
+            warm_rtt < 90,
+            "unified-delay=true must report fast 2nd HEAD warm RTT (<90ms), got {warm_rtt}ms"
+        );
+        assert_eq!(ka_conns.load(Ordering::SeqCst), 1);
+        assert_eq!(ka_heads.load(Ordering::SeqCst), 2);
+
+        // With unified_delay=false, 1st cold HEAD RTT (>=150ms) is reported using only 1 HEAD.
+        ka_conns.store(0, Ordering::SeqCst);
+        ka_heads.store(0, Ordering::SeqCst);
+        let cold = probe_single_outbound_timeout(
+            "KA".into(),
+            Arc::clone(&direct),
+            &ka_url,
+            Duration::from_secs(3),
+            false,
+        )
+        .await;
+        let cold_rtt = cold.rtt_ms.expect("cold RTT must be measured");
+        assert!(
+            cold_rtt >= 150,
+            "unified-delay=false must report cold 1st HEAD RTT (>=150ms), got {cold_rtt}ms"
+        );
+        assert_eq!(ka_heads.load(Ordering::SeqCst), 1);
+        ka_srv.abort();
+
+        // Case 2: Server explicitly replies `Connection: close` -> falls back cleanly to 1st HEAD.
+        let close_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let close_port = close_listener.local_addr().unwrap().port();
+        let close_heads = Arc::new(AtomicUsize::new(0));
+        let close_heads_srv = Arc::clone(&close_heads);
+        let close_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = close_listener.accept().await {
+                let heads = Arc::clone(&close_heads_srv);
+                tokio::spawn(async move {
+                    if read_one_http_request(&mut s).await.is_some() {
+                        heads.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(130)).await;
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+        let close_url = format!("http://127.0.0.1:{close_port}/generate_204");
+        let close_lat = probe_single_outbound_timeout(
+            "Close".into(),
+            Arc::clone(&direct),
+            &close_url,
+            Duration::from_secs(3),
+            true,
+        )
+        .await;
+        assert!(close_lat.error.is_none());
+        assert!(
+            close_lat.rtt_ms.unwrap() >= 110,
+            "Connection: close must fall back to 1st HEAD RTT, got {:?}",
+            close_lat.rtt_ms
+        );
+        assert_eq!(close_heads.load(Ordering::SeqCst), 1);
+        close_srv.abort();
+
+        // Case 3: Server omits `Connection: close` but drops socket after 1st response -> falls back cleanly.
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_listener.local_addr().unwrap().port();
+        let silent_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = silent_listener.accept().await {
+                tokio::spawn(async move {
+                    if read_one_http_request(&mut s).await.is_some() {
+                        tokio::time::sleep(Duration::from_millis(130)).await;
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+        let silent_url = format!("http://127.0.0.1:{silent_port}/generate_204");
+        let silent_lat = probe_single_outbound_timeout(
+            "SilentClose".into(),
+            direct,
+            &silent_url,
+            Duration::from_secs(3),
+            true,
+        )
+        .await;
+        assert!(silent_lat.error.is_none(), "silent close must fall back cleanly: {:?}", silent_lat.error);
+        assert!(silent_lat.rtt_ms.unwrap() >= 110);
+        silent_srv.abort();
+    }
+
+    #[cfg(feature = "client-outbounds")]
+    #[tokio::test]
+    async fn probe_single_member_probes_one_target_independently_of_blackholed_sibling() {
+        // Fast HTTP CONNECT proxy that answers two keep-alive HEADs immediately.
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_port = fast_listener.local_addr().unwrap().port();
+        let fast_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = fast_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                    for _ in 0..2 {
+                        let Ok(n) = s.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        // Blackholed sibling proxy: accepts TCP and stalls 10s, recording any connection hits.
+        let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_port = blackhole_listener.local_addr().unwrap().port();
+        let blackhole_hits = Arc::new(AtomicUsize::new(0));
+        let blackhole_hits_srv = Arc::clone(&blackhole_hits);
+        let blackhole_srv = tokio::spawn(async move {
+            while let Ok((s, _)) = blackhole_listener.accept().await {
+                let hits = Arc::clone(&blackhole_hits_srv);
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    drop(s);
+                });
+            }
+        });
+
+        let overlay = Arc::new(TestOverlay {
+            exits: Mutex::new(vec![]),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        let profile = CompiledProfile {
+            version: 1,
+            outbounds: vec![
+                OutboundConfig {
+                    name: "📍 FastNode".into(),
+                    protocol: OutboundProtocol::Http {
+                        server: "127.0.0.1".into(),
+                        port: fast_port,
+                        username: None,
+                        password: None,
+                        tls: false,
+                        sni: None,
+                        skip_cert_verify: false,
+                    },
+                },
+                OutboundConfig {
+                    name: "📍 BlackholeNode".into(),
+                    protocol: OutboundProtocol::Http {
+                        server: "127.0.0.1".into(),
+                        port: blackhole_port,
+                        username: None,
+                        password: None,
+                        tls: false,
+                        sni: None,
+                        skip_cert_verify: false,
+                    },
+                },
+            ],
+            groups: vec![PolicyGroupConfig {
+                name: "🚀 节点选择".into(),
+                kind: PolicyGroupKind::Select,
+                proxies: vec!["📍 FastNode".into(), "📍 BlackholeNode".into()],
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 50,
+            }],
+            rules: vec![],
+        };
+        mgr.load_profile(&profile, None, None);
+
+        // Probe ONLY "FastNode" (matching stripped `📍 ` prefix) — must finish immediately
+        // without touching "📍 BlackholeNode"!
+        let started = Instant::now();
+        let res = mgr
+            .probe_single_member(
+                "🚀 节点选择",
+                "FastNode",
+                Some("http://127.0.0.1:80/generate_204"),
+                Some(3_000),
+            )
+            .await
+            .expect("single-member probe must succeed");
+        let elapsed = started.elapsed();
+        assert_eq!(res.name, "📍 FastNode");
+        assert!(res.rtt_ms.is_some());
+        assert!(res.error.is_none());
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "fast single-member probe must not block on blackholed sibling: {elapsed:?}"
+        );
+        assert_eq!(
+            blackhole_hits.load(Ordering::SeqCst),
+            0,
+            "blackholed sibling must NEVER be contacted during single-member probe"
+        );
+
+        // Clamped timeout (100ms -> 500ms) on BlackholeNode times out cleanly in ~500ms.
+        let bh_start = Instant::now();
+        let bh_res = mgr
+            .probe_single_member(
+                "🚀 节点选择",
+                "📍 BlackholeNode",
+                Some("http://127.0.0.1:80/generate_204"),
+                Some(100),
+            )
+            .await
+            .expect("timed-out single-member probe returns Ok with error field");
+        let bh_elapsed = bh_start.elapsed();
+        assert_eq!(bh_res.rtt_ms, None);
+        assert!(bh_res.error.is_some());
+        assert!(
+            bh_elapsed >= Duration::from_millis(450) && bh_elapsed < Duration::from_millis(1500),
+            "timeout_ms clamping (100 -> 500ms) violated: {bh_elapsed:?}"
+        );
+
+        // Unknown member returns Err.
+        assert!(
+            mgr.probe_single_member("🚀 节点选择", "NoSuchNode", None, None)
+                .await
+                .is_err()
+        );
+
+        fast_srv.abort();
+        blackhole_srv.abort();
+    }
+
+    #[cfg(all(feature = "client-outbounds", feature = "smart-route"))]
+    #[tokio::test]
+    async fn probe_mesh_exit_member_probes_multiple_candidates_concurrently() {
+        use crate::smart_route::{
+            AdminTransitPolicy, TransitPolicyMode, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+
+        // 2 blackholed HTTP proxy endpoints + 1 fast HTTP proxy endpoint for the SAME exit.
+        let spawn_stalling = || async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = l.local_addr().unwrap().port();
+            let h = tokio::spawn(async move {
+                while let Ok((s, _)) = l.accept().await {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        drop(s);
+                    });
+                }
+            });
+            (p, h)
+        };
+        let (stall_port1, stall_h1) = spawn_stalling().await;
+        let (stall_port2, stall_h2) = spawn_stalling().await;
+
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_port = fast_listener.local_addr().unwrap().port();
+        let fast_h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = fast_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                    for _ in 0..2 {
+                        let Ok(n) = s.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let overlay = Arc::new(TestOverlay {
+            exits: Mutex::new(vec![ExitNodeCandidate {
+                node_id: "exit-multi".into(),
+                name: "Multi Exit".into(),
+                overlay_ip: "100.64.0.88".into(),
+                online: true,
+                rtt_ms: None,
+            }]),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        let topo = VpnTopologySnapshot {
+            tenant_id: "t-conc".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-multi".into(),
+                name: "Multi Exit".into(),
+                overlay_ip: "100.64.0.88".into(),
+                flow_port: 18443,
+                region_code: "HK".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![
+                    VpnProtocolEndpoint {
+                        protocol: "http".into(),
+                        host: "127.0.0.1".into(),
+                        port: stall_port1,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: false,
+                    },
+                    VpnProtocolEndpoint {
+                        protocol: "http".into(),
+                        host: "127.0.0.1".into(),
+                        port: stall_port2,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: false,
+                    },
+                    VpnProtocolEndpoint {
+                        protocol: "http".into(),
+                        host: "127.0.0.1".into(),
+                        port: fast_port,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: false,
+                    },
+                ],
+                schedule_hint: Default::default(),
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["http".into()],
+                forbid_direct_udp: false,
+                ..AdminTransitPolicy::default()
+            },
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x33u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        };
+        mgr.update_topology(topo);
+
+        let started = Instant::now();
+        let res = mgr
+            .probe_single_member(
+                MESHHARBOR_EXIT_GROUP,
+                "Multi Exit",
+                Some("http://127.0.0.1:80/generate_204"),
+                Some(500),
+            )
+            .await
+            .expect("concurrent multi-candidate probe must succeed");
+        let elapsed = started.elapsed();
+
+        // Serial probing of 2 stalling candidates would take >= 1000ms (2 × 500ms);
+        // concurrent probing finishes in ~1 single 500ms timeout window!
+        assert!(
+            res.rtt_ms.is_some(),
+            "healthy candidate must be selected and reported: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "multi-candidate probe must execute concurrently (~500ms), not serially ({elapsed:?})"
+        );
+
+        stall_h1.abort();
+        stall_h2.abort();
+        fast_h.abort();
+    }
+
+    #[test]
+    fn probe_futures_are_hrtb_send_safe_for_tokio_spawn_callers() {
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+        async fn caller(mgr: &PolicyGroupManager, group: &str, member: &str, url: Option<&str>) {
+            let _ = mgr.probe_group_latencies(group).await;
+            let _ = mgr.probe_single_member(group, member, url, Some(1_000)).await;
+        }
+
+        let overlay = Arc::new(TestOverlay {
+            exits: Mutex::new(vec![]),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        assert_send(caller(&mgr, MESHHARBOR_EXIT_GROUP, "DIRECT", None));
     }
 }

@@ -3298,4 +3298,284 @@ mod tests {
         exit_srv.stop().await;
         echo_task.abort();
     }
+
+    #[tokio::test]
+    async fn ingress_router_transit_and_chain_traverse_fabric_dialer_fail_closed_and_fallback() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::types::{FabricHardExhaustedError, FabricTransitDialer};
+
+        // 1. Local TCP echo target behind Exit
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let token = [0x6Bu8; 32];
+        let exit_auth = NodeAuthTable::new();
+        exit_auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "u-fabric".into(),
+                allowed_exit_ids: ["exit-1".into()].into_iter().collect(),
+                allow_direct_exit: true,
+                credential_rev: 1,
+                expires_at_ms: 0,
+                vless_uuid: None,
+                hy2_auth_token: None,
+                ss2022_user_psk: None,
+            },
+        );
+        exit_auth.set_transit_routes(vec![crate::topology::VpnCompiledTransitRoute {
+            route_id: "chain-fab".into(),
+            policy_rev: 1,
+            hop_index: 1,
+            hop_node_id: "exit-1".into(),
+            next_node_id: String::new(),
+            next_overlay_addr: None,
+            expected_prev_overlay_ip: Some("127.0.0.1".into()),
+            exit_node_id: "exit-1".into(),
+            is_final_exit: true,
+        }]);
+        let exit_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-1".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let exit_srv = MeshFlowServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&exit_auth),
+            Arc::clone(&exit_router),
+        )
+        .await
+        .unwrap();
+        let exit_addr = exit_srv.local_addr();
+
+        // 2. Mock local `fabricd` loopback splice proxy listening on its own ephemeral TCP port
+        let fabric_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fabric_listen_addr = fabric_listener.local_addr().unwrap();
+        let fabric_conns = Arc::new(AtomicUsize::new(0));
+        let fabric_bytes = Arc::new(AtomicUsize::new(0));
+        let fc = Arc::clone(&fabric_conns);
+        let fb = Arc::clone(&fabric_bytes);
+        let fabric_proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = fabric_listener.accept().await else {
+                    break;
+                };
+                fc.fetch_add(1, Ordering::SeqCst);
+                let fb_c = Arc::clone(&fb);
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(exit_addr).await {
+                        if let Ok((a, b)) =
+                            tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await
+                        {
+                            fb_c.fetch_add((a + b) as usize, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+
+        struct MockFabricDialer {
+            routed_targets: Vec<SocketAddr>,
+            fabric_listen_addr: SocketAddr,
+            hard_exhausted: AtomicBool,
+            transient_down: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl FabricTransitDialer for MockFabricDialer {
+            async fn dial_fabric_tcp(
+                &self,
+                target_addr: SocketAddr,
+                timeout: Duration,
+            ) -> Result<Option<TcpStream>> {
+                if self.hard_exhausted.load(Ordering::SeqCst) {
+                    return Err(anyhow::Error::new(FabricHardExhaustedError(
+                        "95% carrier hard limit reached".into(),
+                    )));
+                }
+                if self.transient_down.load(Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("fabricd UDS restarting"));
+                }
+                if self.routed_targets.contains(&target_addr) {
+                    let tcp = tokio::time::timeout(
+                        timeout,
+                        TcpStream::connect(self.fabric_listen_addr),
+                    )
+                    .await??;
+                    return Ok(Some(tcp));
+                }
+                Ok(None)
+            }
+        }
+
+        // Virtual 100.64.x.x next-hop for multi-hop ChainTcp (so `is_mesh_overlay_ip` is true
+        // and `dial_verified_overlay_tcp_dispatched` routes it straight through `fabricd`!)
+        let chain_overlay_exit: SocketAddr = "100.64.99.2:18443".parse().unwrap();
+        let mock_dialer = Arc::new(MockFabricDialer {
+            routed_targets: vec![exit_addr, chain_overlay_exit],
+            fabric_listen_addr,
+            hard_exhausted: AtomicBool::new(false),
+            transient_down: AtomicBool::new(false),
+        });
+
+        // 3. Entry MeshFlowServer with `FabricTransitDialer` attached
+        let entry_auth = NodeAuthTable::new();
+        entry_auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "u-fabric".into(),
+                allowed_exit_ids: ["exit-1".into()].into_iter().collect(),
+                allow_direct_exit: false,
+                credential_rev: 1,
+                expires_at_ms: 0,
+                vless_uuid: None,
+                hy2_auth_token: None,
+                ss2022_user_psk: None,
+            },
+        );
+        entry_auth.set_transit_routes(vec![crate::topology::VpnCompiledTransitRoute {
+            route_id: "chain-fab".into(),
+            policy_rev: 1,
+            hop_index: 0,
+            hop_node_id: "entry-1".into(),
+            next_node_id: "exit-1".into(),
+            next_overlay_addr: Some(chain_overlay_exit.to_string()),
+            expected_prev_overlay_ip: None,
+            exit_node_id: "exit-1".into(),
+            is_final_exit: false,
+        }]);
+        let exit_map = Arc::new(parking_lot::RwLock::new(
+            [("exit-1".to_string(), exit_addr)].into_iter().collect(),
+        ));
+        let entry_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "entry-1".into(),
+                exit_endpoints: exit_map,
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        entry_router.set_fabric_transit_dialer(Some(Arc::clone(&mock_dialer) as Arc<dyn FabricTransitDialer>));
+        let entry_srv = MeshFlowServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&entry_auth),
+            Arc::clone(&entry_router),
+        )
+        .await
+        .unwrap();
+        let entry_addr = entry_srv.local_addr();
+
+        // A. TransitTcp Entry -> Exit traverses mock `fabricd` loopback listener!
+        let transit_req = MhvfRequest {
+            cmd: MhvfCmd::TransitTcp,
+            cred_rev: 1,
+            user_token: token,
+            target: TargetAddr::Socket(echo_addr),
+            target_exit_id: Some("exit-1".into()),
+            chain: None,
+        };
+        let raw = TcpStream::connect(entry_addr).await.unwrap();
+        let mut s = mhvf_client_handshake_tcp(Box::new(raw), &transit_req)
+            .await
+            .expect("Entry->Exit TransitTcp through fabricd should succeed");
+        s.write_all(b"fabric-transit-ok").await.unwrap();
+        let mut got = [0u8; 17];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"fabric-transit-ok");
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fabric_conns.load(Ordering::SeqCst), 1);
+        assert!(fabric_bytes.load(Ordering::SeqCst) >= 34);
+
+        // B. Multi-hop ChainTcp (targeting 100.64.99.2:18443) traverses mock `fabricd`!
+        let chain_req = MhvfRequest {
+            cmd: MhvfCmd::ChainTcp,
+            cred_rev: 1,
+            user_token: token,
+            target: TargetAddr::Socket(echo_addr),
+            target_exit_id: Some("exit-1".into()),
+            chain: Some(MhvfChainHeader {
+                route_id: "chain-fab".into(),
+                policy_rev: 1,
+                hop_index: 0,
+            }),
+        };
+        let raw_chain = TcpStream::connect(entry_addr).await.unwrap();
+        let mut sc = mhvf_client_handshake_tcp(Box::new(raw_chain), &chain_req)
+            .await
+            .expect("ChainTcp through fabricd should succeed");
+        sc.write_all(b"fabric-chain-ok").await.unwrap();
+        let mut got_c = [0u8; 15];
+        sc.read_exact(&mut got_c).await.unwrap();
+        assert_eq!(&got_c, b"fabric-chain-ok");
+        drop(sc);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fabric_conns.load(Ordering::SeqCst), 2);
+
+        // C. Hard-exhausted breaker MUST fail closed (NEVER bypass directly to Exit!)
+        mock_dialer.hard_exhausted.store(true, Ordering::SeqCst);
+        let raw_exh = TcpStream::connect(entry_addr).await.unwrap();
+        let err = mhvf_client_handshake_tcp(Box::new(raw_exh), &transit_req)
+            .await
+            .err()
+            .expect("hard-exhausted fabricd MUST fail closed without bypassing to Exit");
+        let rej = err
+            .downcast_ref::<MhvfRejectionError>()
+            .expect("expected MhvfRejectionError");
+        assert_eq!(rej.status, MhvfStatus::DialFailed);
+        assert!(
+            rej.message.contains("hard-exhausted"),
+            "rejection should explain hard-exhausted breaker: {}",
+            rej.message
+        );
+        assert_eq!(fabric_conns.load(Ordering::SeqCst), 2);
+
+        // D. Transient `fabricd` outage (NOT hard-exhausted) falls back cleanly to direct Exit!
+        mock_dialer.hard_exhausted.store(false, Ordering::SeqCst);
+        mock_dialer.transient_down.store(true, Ordering::SeqCst);
+        let raw_fb = TcpStream::connect(entry_addr).await.unwrap();
+        let mut sfb = mhvf_client_handshake_tcp(Box::new(raw_fb), &transit_req)
+            .await
+            .expect("transient fabricd failure must fall back cleanly to direct Exit");
+        sfb.write_all(b"direct-fallback").await.unwrap();
+        let mut got_fb = [0u8; 15];
+        sfb.read_exact(&mut got_fb).await.unwrap();
+        assert_eq!(&got_fb, b"direct-fallback");
+        drop(sfb);
+        assert_eq!(
+            fabric_conns.load(Ordering::SeqCst),
+            2,
+            "fallback flow must have bypassed down fabricd directly to Exit"
+        );
+
+        entry_srv.stop().await;
+        exit_srv.stop().await;
+        fabric_proxy_task.abort();
+        echo_task.abort();
+    }
 }

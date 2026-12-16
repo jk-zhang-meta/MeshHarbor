@@ -22,20 +22,26 @@ import {
   BUILTIN_NONE_TEMPLATE,
   BYTES_PER_GB,
   DELAY_TESTING_SENTINEL,
+  GROUP_ADBLOCK,
   GROUP_AUTO_SELECT,
   GROUP_DOMESTIC,
+  GROUP_FAILOVER,
   GROUP_FINAL,
+  GROUP_LOAD_BALANCE,
   GROUP_NODE_SELECT,
   GROUP_SHARED_AUTH,
   buildVisibleTemplateGroups,
   calibrateVpnNodeQuota,
   classifyProxyDelay,
+  compareXboardNodeNames,
   evaluateVpnRuleMatch,
+  extractVpnRuleProviders,
   formatMultiplierBadge,
   formatTrafficBytes,
   isPresetProxyName,
   normalizeTemplatePreset,
   proxyDelayTier,
+  sortXboardSelectMembers,
   validateVpnCustomRuleLine,
   type VpnGatewayProbeAnswer,
   type VpnGatewayStatusResponse,
@@ -254,7 +260,8 @@ describe('buildVisibleTemplateGroups & rule tester', () => {
 
     const sharedAuth = dynamicGroups.find((g) => g.name === GROUP_SHARED_AUTH)
     expect(sharedAuth?.manualOnly).toBe(true)
-    expect(sharedAuth?.options).toEqual([GROUP_NODE_SELECT, 'DIRECT'])
+    expect(sharedAuth?.options).toEqual(['📍 jp-tokyo-01', 'DIRECT'])
+    expect(sharedAuth?.options).not.toContain(GROUP_NODE_SELECT)
     expect(sharedAuth?.options).not.toContain(GROUP_AUTO_SELECT)
 
     const noneGroups = buildVisibleTemplateGroups(topo, BUILTIN_NONE_TEMPLATE, {})
@@ -346,13 +353,13 @@ describe('buildVisibleTemplateGroups & rule tester', () => {
     const openai = groups.find((g) => g.name === 'OpenAI · ChatGPT')
     expect(openai?.selected).toBe('🇯🇵 日本')
 
-    // manual_only group does NOT unconditionally append main selector / DIRECT / REJECT
+    // manual_only group offers concrete fixed exits + optional DIRECT/REJECT and NEVER auto-switching groups
     const locked = groups.find((g) => g.name === 'Locked Manual Group')
     expect(locked?.manualOnly).toBe(true)
-    expect(locked?.options).toEqual(['🇯🇵 日本'])
+    expect(locked?.options).toEqual(['📍 jp-osaka-02', '📍 jp-tokyo-01', 'REJECT', 'DIRECT'])
     expect(locked?.options).not.toContain(GROUP_NODE_SELECT)
-    expect(locked?.options).not.toContain('DIRECT')
-    expect(locked?.options).not.toContain('REJECT')
+    expect(locked?.options).not.toContain(GROUP_AUTO_SELECT)
+    expect(locked?.options).not.toContain('🇯🇵 日本')
   })
 
   it('ships all 10 Rust built-in rules in BUILTIN_NONE_TEMPLATE', () => {
@@ -1333,15 +1340,17 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(w.find('[data-testid="vpn-tab-settings"]').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-tab-admin"]').exists()).toBe(false)
 
-    // 2. Home Clash Verge v2.6.0 Layout: pure user-facing modules, NO Multi-Entry Pool, NO entry names, NO Routing Template switcher!
-    expect(w.find('[data-testid="vpn-home-mode-card"]').exists()).toBe(true)
+    // 2. Home Clean Top-Left Current Proxy Card: crisp header + inline selectors + Core Engine row, ZERO raw exit/zone/entry clutter!
+    const homeModeCard = w.find('[data-testid="vpn-home-mode-card"]')
+    expect(homeModeCard.exists()).toBe(true)
+    expect(homeModeCard.find('[data-testid="vpn-home-core-engine-row"]').exists()).toBe(true)
+    expect(homeModeCard.find('[data-testid="vpn-active-path-card"]').exists()).toBe(false)
+    expect(homeModeCard.text()).not.toContain('po0-gz')
+    expect(homeModeCard.text()).not.toContain('MHVF')
     expect(w.find('[data-testid="vpn-client-zone-badge"]').text()).toContain('CN Zone')
     expect(w.find('[data-testid="vpn-quota-bar"]').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-throughput-sparkline"] svg').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-home-kpi-grid"]').exists()).toBe(true)
-    expect(w.find('[data-testid="vpn-active-path-card"]').exists()).toBe(true)
-    expect(w.find('[data-testid="vpn-active-path-summary"]').text()).toContain('jp-tokyo-01')
-    expect(w.find('[data-testid="vpn-active-path-summary"]').text()).not.toContain('po0-gz')
     expect(w.find('[data-testid="vpn-active-path-rtt"]').text()).toContain('32 ms')
     expect(w.find('[data-testid="vpn-home-smart-route-card"]').exists()).toBe(false)
     expect(w.find('[data-testid="vpn-entry-pool"]').exists()).toBe(false)
@@ -2361,17 +2370,20 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(quotaChips[0].text()).toBe('Quota full')
     expect(w.find('[data-testid="vpn-admin-node-capacity-toggle-exit-jp"]').exists()).toBe(false)
 
-    // 2. Admin -> Nodes & Protocols shows collapsible Capacity & Carrier Quota section
+    // 2. Admin -> Nodes & Protocols uses compact Master-Detail Card Grid (ZERO inline inputs!) + Slide-Over Detail Drawer
     vm.activeTab = 'admin'
     vm.adminSubTab = 'nodes'
     await flushPromises()
 
-    const toggle = w.find('[data-testid="vpn-admin-node-capacity-toggle-exit-jp"]')
-    expect(toggle.exists()).toBe(true)
-    expect(w.find('[data-testid="vpn-admin-node-capacity-panel-exit-jp"]').exists()).toBe(false)
+    const nodeCard = w.find('[data-testid="vpn-admin-node-card-exit-jp"]')
+    expect(nodeCard.exists()).toBe(true)
+    expect(nodeCard.findAll('input').length).toBe(0)
+    expect(w.find('[data-testid="vpn-admin-node-drawer"]').exists()).toBe(false)
 
-    await toggle.trigger('click')
+    // Clicking the compact server card opens the slide-over Detail Drawer
+    await nodeCard.trigger('click')
     await flushPromises()
+    expect(w.find('[data-testid="vpn-admin-node-drawer"]').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-admin-node-capacity-panel-exit-jp"]').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-admin-node-usage-badge-exit-jp"]').text()).toContain('Soft Throttled')
 
@@ -3432,5 +3444,502 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
         }),
       }),
     )
+  })
+
+  it('orders groups in exact XBoard/router order and sorts select members via $choiceRank + compareXboardNodeNames', () => {
+    // 1. compareXboardNodeNames: English A-Z -> Chinese Pinyin A-Z -> numbers/symbols -> DIRECT last
+    expect(
+      ['DIRECT', '🇸🇬 新加坡', '🇯🇵 日本', '🇺🇸 美国', '🇩🇪 德国', '🇦🇺 澳大利亚', 'Tokyo(po0-gz)', 'Frankfurt(po0-gz)'].sort(
+        compareXboardNodeNames,
+      ),
+    ).toEqual([
+      'Frankfurt(po0-gz)',
+      'Tokyo(po0-gz)',
+      '🇦🇺 澳大利亚',
+      '🇩🇪 德国',
+      '🇺🇸 美国',
+      '🇯🇵 日本',
+      '🇸🇬 新加坡',
+      'DIRECT',
+    ])
+
+    // 2. $choiceRank inside select groups: individual nodes -> 📍 city/exit -> country groups -> other/meta -> REJECT -> DIRECT
+    const countrySet = new Set(['🇯🇵 日本', '🇺🇸 美国', '🇦🇺 澳大利亚'])
+    const groupSet = new Set([GROUP_NODE_SELECT, GROUP_AUTO_SELECT, 'OpenAI · ChatGPT', ...countrySet])
+    const sortedChoices = sortXboardSelectMembers(
+      [
+        'DIRECT',
+        GROUP_AUTO_SELECT,
+        '🇯🇵 日本',
+        '📍 Tokyo',
+        'Tokyo(po0-gz)',
+        '🇦🇺 澳大利亚',
+        GROUP_NODE_SELECT,
+        '📍 Frankfurt',
+        'Frankfurt(po0-gz)',
+        'REJECT',
+        '🇺🇸 美国',
+      ],
+      { countryGroupNames: countrySet, allGroupNames: groupSet },
+    )
+    expect(sortedChoices).toEqual([
+      'Frankfurt(po0-gz)',
+      'Tokyo(po0-gz)',
+      '📍 Frankfurt',
+      '📍 Tokyo',
+      '🇦🇺 澳大利亚',
+      '🇺🇸 美国',
+      '🇯🇵 日本',
+      GROUP_NODE_SELECT,
+      GROUP_AUTO_SELECT,
+      'REJECT',
+      'DIRECT',
+    ])
+
+    // 3. Exact XBoard group order: Meta -> Country -> 📍 City/Exit -> Business -> Catch-all/Fixed (国内优先 -> 漏网之鱼 -> 广告拦截)
+    const topo = mkTopology({
+      exits: [
+        { node_id: 'ex-us', name: 'Houston', overlay_ip: '100.64.0.10', role: 'exit', region: 'US', region_label: '🇺🇸 美国', online: true, endpoints: [] },
+        { node_id: 'ex-jp', name: 'Tokyo', overlay_ip: '100.64.0.11', role: 'exit', region: 'JP', region_label: '🇯🇵 日本', online: true, endpoints: [] },
+      ],
+      regions: [
+        { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['ex-us'], online_count: 1 },
+        { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['ex-jp'], online_count: 1 },
+      ],
+    })
+    const scrambledTemplate: VpnTemplatePayload = {
+      id: 'xboard',
+      name: 'Scrambled',
+      description: 'Tests canonical XBoard ordering',
+      sha256: 'order123',
+      groups: [
+        { name: GROUP_ADBLOCK, category: 'base', default_target: 'REJECT', offer_direct: true, offer_reject: true },
+        { name: GROUP_FINAL, category: 'base', default_target: GROUP_NODE_SELECT, offer_direct: true },
+        { name: 'OpenAI · ChatGPT', category: 'ai', default_target: '🇺🇸 美国', preferred_candidates: ['🇺🇸 美国', '🇯🇵 日本'], offer_direct: true },
+        { name: '📍 Tokyo [219.62.10.238]', category: 'region', default_target: '📍 Tokyo', preferred_candidates: ['📍 Tokyo'] },
+        { name: GROUP_DOMESTIC, category: 'base', default_target: 'DIRECT', preferred_candidates: ['DIRECT'], offer_direct: true },
+        { name: 'Anthropic · Claude', category: 'ai', default_target: '🇯🇵 日本', preferred_candidates: ['🇯🇵 日本'], offer_direct: true },
+      ],
+      rules: [`MATCH,${GROUP_FINAL}`],
+    }
+
+    const groups = buildVisibleTemplateGroups(topo, scrambledTemplate, {})
+    expect(groups.map((g) => g.name)).toEqual([
+      GROUP_NODE_SELECT,
+      GROUP_AUTO_SELECT,
+      GROUP_FAILOVER,
+      GROUP_LOAD_BALANCE,
+      '🇯🇵 日本',
+      '🇺🇸 美国',
+      '📍 Tokyo [219.62.10.238]',
+      'OpenAI · ChatGPT',
+      'Anthropic · Claude',
+      GROUP_DOMESTIC,
+      GROUP_FINAL,
+      GROUP_ADBLOCK,
+    ])
+
+    // Main select group keeps ♻️ 自动选择 default while sorting options by $choiceRank!
+    const main = groups[0]
+    expect(main.selected).toBe(GROUP_AUTO_SELECT)
+    expect(main.options).toEqual([
+      '📍 Houston',
+      '📍 Tokyo',
+      '🇺🇸 美国',
+      '🇯🇵 日本',
+      GROUP_AUTO_SELECT,
+      GROUP_FAILOVER,
+      GROUP_LOAD_BALANCE,
+      'DIRECT',
+    ])
+    // OpenAI keeps first preferred candidate `🇺🇸 美国` as default while sorting options cleanly
+    const openai = groups.find((g) => g.name === 'OpenAI · ChatGPT')!
+    expect(openai.selected).toBe('🇺🇸 美国')
+    expect(openai.options[openai.options.length - 1]).toBe('DIRECT')
+    expect(openai.options.indexOf('📍 Houston')).toBeLessThan(openai.options.indexOf('🇺🇸 美国'))
+    expect(openai.options.indexOf('🇺🇸 美国')).toBeLessThan(openai.options.indexOf(GROUP_NODE_SELECT))
+  })
+
+  it('renders Yacd-meta collapsed latency dot preview strips in Proxies and allows instant dot selection', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            { node_id: 'ex-jp', name: 'jp-fast', overlay_ip: '100.64.0.10', role: 'exit', region: 'JP', region_label: '🇯🇵 日本', online: true, endpoints: [] },
+            { node_id: 'ex-us', name: 'us-slow', overlay_ip: '100.64.0.11', role: 'exit', region: 'US', region_label: '🇺🇸 美国', online: true, endpoints: [] },
+            { node_id: 'ex-de', name: 'de-dead', overlay_ip: '100.64.0.12', role: 'exit', region: 'DE', region_label: '🇩🇪 德国', online: true, endpoints: [] },
+          ],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['ex-jp'], online_count: 1 },
+            { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['ex-us'], online_count: 1 },
+            { region: 'DE', label: '🇩🇪 德国', exit_node_ids: ['ex-de'], online_count: 1 },
+          ],
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'xboard',
+            group_selections: { 'Anthropic · Claude': '📍 jp-fast' },
+            custom_rules: [],
+            adblock_enabled: false,
+            cn_bypass: true,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 2,
+          },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      return {}
+    })
+    mockApi.put.mockImplementation(async (_url, body) => ({
+      ...(body as Record<string, unknown>),
+      revision: 3,
+    }))
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const store = useVpnStore()
+    store.gatewayProbesById['gw-home'] = {
+      request_id: 'dots-1',
+      results: [
+        { target_id: 'ex-jp', ok: true, rtt_ms: 42 },
+        { target_id: 'ex-us', ok: true, rtt_ms: 480 },
+        { target_id: 'ex-de', ok: false, rtt_ms: null, error: 'timeout' },
+      ],
+    }
+
+    const vm = w.vm as unknown as { activeTab: string }
+    vm.activeTab = 'proxies'
+    await flushPromises()
+
+    // Collapsed Anthropic · Claude group renders Yacd-meta latency dot strip
+    const claudeGroup = w.find('[data-testid="vpn-proxy-group-Anthropic · Claude"]')
+    expect(claudeGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(false)
+    const dotStrip = claudeGroup.find('[data-testid="vpn-group-dot-strip"]')
+    expect(dotStrip.exists()).toBe(true)
+
+    const dotByName = (name: string) => {
+      const hit = dotStrip.findAll('[data-testid="vpn-group-dot"]').find((d) => d.attributes('data-node-name') === name)
+      expect(hit, `expected dot for ${name}`).toBeDefined()
+      return hit!
+    }
+    expect(dotByName('📍 jp-fast').classes()).toContain('yacd-dot--good')
+    expect(dotByName('📍 jp-fast').classes()).toContain('yacd-dot--selected')
+    expect(dotByName('📍 us-slow').classes()).toContain('yacd-dot--warn')
+    expect(dotByName('📍 de-dead').classes()).toContain('yacd-dot--bad')
+    expect(dotByName('DIRECT').classes()).toContain('yacd-dot--preset')
+
+    // Clicking a dot inside a collapsed editable group selects it immediately without expanding
+    await dotByName('📍 us-slow').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/profile`,
+      expect.objectContaining({
+        group_selections: expect.objectContaining({
+          'Anthropic · Claude': '📍 us-slow',
+        }),
+      }),
+    )
+
+    // Expanding hides the dot strip and renders the dense grid
+    await claudeGroup.find('.clash-group-header').trigger('click')
+    await flushPromises()
+    expect(claudeGroup.find('[data-testid="vpn-group-dot-strip"]').exists()).toBe(false)
+    expect(claudeGroup.find('[data-testid="vpn-proxy-group-grid"]').exists()).toBe(true)
+  })
+
+  it('renders ShellCrash Yacd-meta Rules + Rule Providers two-tab layout with search, add/delete, per-provider update, and empty fallback', async () => {
+    const xboardTplWithProviders: VpnTemplatePayload = {
+      ...mkServerXboardTemplate(),
+      updated_at: '2026-12-16T08:00:00Z',
+      rule_providers: {
+        'rs-openai': {
+          type: 'http',
+          behavior: 'domain',
+          format: 'yaml',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat/geo/geosite/openai.yaml',
+        },
+        cncidr: {
+          type: 'http',
+          behavior: 'ipcidr',
+          format: 'yaml',
+        },
+      },
+    }
+
+    // Pure helper unit check
+    const mergedProviders = extractVpnRuleProviders({
+      template: xboardTplWithProviders.rule_providers,
+      live: {
+        'rs-openai': {
+          behavior: 'domain',
+          vehicle_type: 'HTTP',
+          rule_count: 142,
+          updated_at: '2026-12-16T08:30:00Z',
+        },
+      },
+    })
+    expect(mergedProviders.find((p) => p.name === 'rs-openai')).toMatchObject({
+      behavior: 'domain',
+      vehicle_type: 'HTTP',
+      rule_count: 142,
+      source: 'live',
+    })
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          rule_providers: {
+            'rs-openai': {
+              behavior: 'domain',
+              vehicle_type: 'HTTP',
+              rule_count: 142,
+              updated_at: '2026-12-16T08:30:00Z',
+            },
+          },
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'xboard',
+            group_selections: {},
+            custom_rules: ['DOMAIN-SUFFIX,custom.internal,DIRECT'],
+            adblock_enabled: false,
+            cn_bypass: true,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 2,
+          },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTplWithProviders
+      return {}
+    })
+    mockApi.put.mockImplementation(async (url, body) => {
+      if (String(url).includes('/rule-providers/')) {
+        return { rule_count: 188, updated_at: '2026-12-16T09:00:00Z' }
+      }
+      return { ...(body as Record<string, unknown>), revision: 3 }
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: string
+      rulesSubTab: 'rules' | 'providers'
+      profileDraft: { template_preset: string; custom_rules: string[] }
+    }
+    vm.activeTab = 'rules'
+    await flushPromises()
+
+    // 1. Rules sub-tab: dense table with `#`, color-coded Type badge, Payload, Policy, and custom delete
+    expect(w.find('[data-testid="vpn-rules-subtab-rules"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-rules-subtab-providers"]').exists()).toBe(true)
+    const initialRows = w.findAll('[data-testid="vpn-rule-row"]')
+    expect(initialRows.length).toBeGreaterThan(1)
+    expect(initialRows[0].find('.vpn-rule-type--domain').exists()).toBe(true)
+    expect(initialRows[0].text()).toContain('custom.internal')
+    expect(initialRows[0].find('[data-testid="vpn-custom-rule-delete-btn"]').exists()).toBe(true)
+
+    // Search filters rules cleanly
+    const searchInput = w.find('[data-testid="vpn-rules-search-input"] input')
+    await searchInput.setValue('anthropic')
+    await flushPromises()
+    expect(w.findAll('[data-testid="vpn-rule-row"]')).toHaveLength(1)
+    await searchInput.setValue('')
+    await flushPromises()
+
+    // Toggle inline + Add Rule composer and add a rule
+    expect(w.find('[data-testid="vpn-rules-add-form"]').exists()).toBe(false)
+    await w.find('[data-testid="vpn-rules-add-toggle-btn"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-rules-add-form"]').exists()).toBe(true)
+    await w.find('[data-testid="vpn-custom-rule-input"] input').setValue('DOMAIN,api.added.dev,DIRECT')
+    await w.find('[data-testid="vpn-custom-rule-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(vm.profileDraft.custom_rules).toContain('DOMAIN,api.added.dev,DIRECT')
+
+    // Delete custom rule works
+    await w.find('[data-testid="vpn-custom-rule-delete-btn"]').trigger('click')
+    await flushPromises()
+    expect(vm.profileDraft.custom_rules).not.toContain('DOMAIN,api.added.dev,DIRECT')
+
+    // 2. Rule Providers sub-tab: shows merged providers (`rs-openai` with 142 rules + `cncidr`), supports Update & Update All
+    await w.find('[data-testid="vpn-rules-subtab-providers"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-rule-providers-panel"]').exists()).toBe(true)
+    const cards = w.findAll('[data-testid="vpn-rule-provider-card"]')
+    expect(cards.map((c) => c.attributes('data-provider-name'))).toEqual(['cncidr', 'rs-openai'])
+    expect(cards[1].text()).toContain('142 rules')
+    expect(cards[1].text()).toContain('domain')
+    expect(cards[1].text()).toContain('HTTP')
+
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-rule-provider-update-rs-openai"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/gw-home/rule-providers/rs-openai`,
+      {},
+    )
+    expect(w.find('[data-provider-name="rs-openai"]').text()).toContain('188 rules')
+
+    mockApi.put.mockClear()
+    await w.find('[data-testid="vpn-rule-providers-update-all-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledTimes(2)
+
+    // 3. Empty/stopped state gracefully shown when no providers exist (Single mode + no live providers)
+    const store = useVpnStore()
+    store.topology = { ...store.topology!, rule_providers: null }
+    vm.profileDraft.template_preset = 'none'
+    // Clear local updated overrides via tenant-level empty check
+    ;(w.vm as unknown as { liveRuleProviders: Record<string, unknown> }).liveRuleProviders = {}
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-rule-providers-empty"]').exists()).toBe(true)
+  })
+
+  it('renders Admin Nodes compact Master-Detail Card/List view with search, role filters, and slide-over Detail Drawer', async () => {
+    const xboardTpl = mkServerXboardTemplate()
+    const nodesFixture = [
+      {
+        node_id: 'n-exit-jp',
+        name: 'jp-raw-hostname',
+        display_name: 'Tokyo Premium',
+        overlay_ip: '100.64.0.10',
+        online: true,
+        is_exit_node: true,
+        vpn_role: 'exit' as const,
+        vpn_region: 'JP',
+        vpn_region_label: '🇯🇵 日本',
+        vpn_public_host: 'jp.example.com',
+        vpn_flow_port: 18443,
+        vpn_endpoints: [{ protocol: 'vless_reality', port: 443 }],
+        enabled_protocols: ['vless_reality'],
+        has_reality_key: true,
+        has_ss2022_psk: false,
+        has_hysteria2_obfs: false,
+        vpn_traffic_multiplier: 1.5,
+        carrier_config: {
+          priority: 80,
+          cpu_cores: 4,
+          memory_mb: 8192,
+          max_bandwidth_mbps: 1000,
+          billing_mode: 'bidirectional_2x' as const,
+          monthly_quota_bytes: 2048 * BYTES_PER_GB,
+          quota_reset_day: 1,
+          soft_limit_pct: 80,
+          hard_limit_pct: 95,
+          traffic_policy: 'all' as const,
+        },
+        carrier_usage: {
+          period_start_ms: 1_765_000_000_000,
+          used_tx_bytes: 6 * BYTES_PER_GB,
+          used_rx_bytes: 6 * BYTES_PER_GB,
+          used_bytes_billed: 12 * BYTES_PER_GB,
+          calibrated_offset_bytes: 0,
+          monthly_quota_bytes: 2048 * BYTES_PER_GB,
+          used_pct: 0.6,
+          soft_throttled: false,
+          hard_exhausted: false,
+        },
+      },
+      {
+        node_id: 'n-entry-cn',
+        name: 'po0-gz',
+        overlay_ip: '100.64.0.20',
+        online: true,
+        is_exit_node: false,
+        vpn_role: 'entry' as const,
+        vpn_region: 'CN',
+        vpn_region_label: 'CN',
+        vpn_endpoints: [],
+        enabled_protocols: ['hysteria2'],
+        has_reality_key: false,
+        has_ss2022_psk: false,
+        has_hysteria2_obfs: true,
+      },
+      {
+        node_id: 'n-off',
+        name: 'idle-box',
+        overlay_ip: '100.64.0.30',
+        online: false,
+        is_exit_node: false,
+        vpn_role: 'none' as const,
+        vpn_endpoints: [],
+        enabled_protocols: [],
+        has_reality_key: false,
+        has_ss2022_psk: false,
+        has_hysteria2_obfs: false,
+      },
+    ]
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({ tenant_id: TENANT_A, is_admin: true })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return xboardTpl
+      if (path.endsWith('/vpn/admin/nodes')) return { nodes: nodesFixture }
+      if (path.endsWith('/vpn/admin/grants')) return { members: [] }
+      if (path.endsWith('/vpn/admin/transit-policies')) return { policies: [] }
+      return {}
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A, { stubAdminNodes: false })
+    const vm = w.vm as unknown as { activeTab: string; adminSubTab: string }
+    vm.activeTab = 'admin'
+    vm.adminSubTab = 'nodes'
+    await flushPromises()
+
+    // 1. Default Card Grid view renders all 3 compact master cards with ZERO inline inputs!
+    const grid = w.find('[data-testid="vpn-admin-nodes-grid"]')
+    expect(grid.exists()).toBe(true)
+    expect(grid.findAll('input').length).toBe(0)
+    const jpCard = w.find('[data-testid="vpn-admin-node-card-n-exit-jp"]')
+    expect(jpCard.text()).toContain('Tokyo Premium')
+    expect(jpCard.text()).toContain('P80')
+    expect(jpCard.text()).toContain('12.0 GB / 2.0 TB')
+    expect(w.find('[data-testid="vpn-admin-node-card-n-entry-cn"]').text()).toContain('Unlimited')
+
+    // 2. Role filter chips filter cleanly
+    await w.find('[data-testid="vpn-admin-nodes-filter-entry"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-admin-node-card-n-entry-cn"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-admin-node-card-n-exit-jp"]').exists()).toBe(false)
+    await w.find('[data-testid="vpn-admin-nodes-filter-all"]').trigger('click')
+    await flushPromises()
+
+    // 3. Search filter matches by display_name / hostname / IP
+    const searchInput = w.find('[data-testid="vpn-admin-nodes-search"] input')
+    await searchInput.setValue('100.64.0.30')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-admin-node-card-n-off"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-admin-node-card-n-exit-jp"]').exists()).toBe(false)
+    await searchInput.setValue('')
+    await flushPromises()
+
+    // 4. Card / List view toggle switches cleanly to dense List rows
+    await w.find('[data-testid="vpn-admin-nodes-view-list"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-admin-nodes-list"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-admin-nodes-grid"]').exists()).toBe(false)
+    expect(w.find('[data-testid="vpn-admin-nodes-list"]').findAll('input').length).toBe(0)
+
+    // 5. Clicking a server row opens the Slide-Over Detail Drawer; Reset reverts draft; Close dismisses drawer
+    await w.find('[data-testid="vpn-admin-node-card-n-exit-jp"]').trigger('click')
+    await flushPromises()
+    const drawer = w.find('[data-testid="vpn-admin-node-drawer"]')
+    expect(drawer.exists()).toBe(true)
+    expect(drawer.text()).toContain('Tokyo Premium')
+    expect(drawer.text()).toContain('jp-raw-hostname')
+
+    const prioInput = w.find('[data-testid="vpn-admin-node-priority-n-exit-jp"] input')
+    await prioInput.setValue('99')
+    expect((prioInput.element as HTMLInputElement).value).toBe('99')
+    await w.find('[data-testid="vpn-admin-node-reset-n-exit-jp"]').trigger('click')
+    await flushPromises()
+    expect((prioInput.element as HTMLInputElement).value).toBe('80')
+
+    await w.find('[data-testid="vpn-admin-node-drawer-close"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="vpn-admin-node-drawer"]').exists()).toBe(false)
   })
 })

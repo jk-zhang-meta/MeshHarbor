@@ -292,7 +292,31 @@
           </div>
         </div>
 
-        <!-- Expanded Clickable 2–4 Column Node Card Grid -->
+        <!-- Collapsed Yacd-meta Colored Latency Dot Preview Strip -->
+        <div
+          v-if="!isGroupExpanded(group.name) && visibleOptionsFor(group).length"
+          class="yacd-dot-strip"
+          data-testid="vpn-group-dot-strip"
+          @click="toggleGroup(group.name)"
+        >
+          <button
+            v-for="opt in visibleOptionsFor(group)"
+            :key="`dot:${group.name}:${opt}`"
+            type="button"
+            class="yacd-dot"
+            :class="[
+              optionDotClass(opt),
+              { 'yacd-dot--selected': group.selected === opt },
+            ]"
+            :title="optionDotTooltip(opt)"
+            :aria-label="optionDotTooltip(opt)"
+            :data-node-name="opt"
+            data-testid="vpn-group-dot"
+            @click.stop="group.editable ? onSelectGroup(group, opt) : toggleGroup(group.name)"
+          />
+        </div>
+
+        <!-- Expanded Clickable Dense Yacd-meta Node Card Grid -->
         <div v-if="isGroupExpanded(group.name)" class="clash-group-body">
           <div
             v-if="visibleOptionsFor(group).length"
@@ -560,6 +584,7 @@ import {
   buildVisibleTemplateGroups,
   classifyProxyDelay,
   compareProxyDelayValues,
+  compareXboardNodeNames,
   formatMultiplierBadge,
   formatProtocolLabel,
   isPresetProxyName,
@@ -933,10 +958,6 @@ function isOptionUnavailable(opt: string): boolean {
   return isOptionTimedOut(opt)
 }
 
-function sortKeyForOption(opt: string): string {
-  return stripPinPrefix(opt)
-}
-
 function visibleOptionsFor(group: ResolvedTemplateGroup): string[] {
   const base = hideUnavailable.value
     ? group.options.filter((opt) => !isOptionUnavailable(opt))
@@ -952,14 +973,32 @@ function visibleOptionsFor(group: ResolvedTemplateGroup): string[] {
     )
   }
   if (sortMode.value === 'name') {
-    return [...base].sort((a, b) =>
-      sortKeyForOption(a).localeCompare(sortKeyForOption(b), undefined, {
-        numeric: true,
-        sensitivity: 'base',
-      }),
-    )
+    return [...base].sort((a, b) => compareXboardNodeNames(a, b))
   }
   return base
+}
+
+function optionDotClass(opt: string): string {
+  if (isOptionTesting(opt)) return 'yacd-dot--testing'
+  if (isPresetOption(opt)) return 'yacd-dot--preset'
+  if (exitHardExhausted(opt) || exitOnlineState(opt) === false || isOptionTimedOut(opt)) {
+    return 'yacd-dot--bad'
+  }
+  const ms = latencyForOption(opt)
+  if (ms !== null) {
+    return `yacd-dot--${proxyDelayTier(ms)}`
+  }
+  return 'yacd-dot--none'
+}
+
+function optionDotTooltip(opt: string): string {
+  if (isPresetOption(opt)) return opt
+  if (isOptionTesting(opt)) return `${opt} · ${t('mh.vpn.groups.testingLabel')}`
+  if (exitHardExhausted(opt)) return `${opt} · ${t('mh.vpn.groups.quotaFull')}`
+  if (latencyForOption(opt) !== null || isOptionTimedOut(opt)) {
+    return `${opt} · ${formatOptionLatency(opt)}`
+  }
+  return opt
 }
 
 function latencyTierClass(ms: number | null): string {
@@ -1137,12 +1176,12 @@ function removeRule(idx: number) {
 .clash-group-stack {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .clash-group-card {
   border: 1px solid var(--mh-hairline);
-  border-radius: 12px;
+  border-radius: 11px;
   background: rgb(var(--v-theme-surface));
   overflow: hidden;
   transition: border-color 140ms ease;
@@ -1157,8 +1196,8 @@ function removeRule(idx: number) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
+  gap: 10px;
+  padding: 9px 12px;
   background: transparent;
   border: none;
   color: inherit;
@@ -1169,6 +1208,88 @@ function removeRule(idx: number) {
 
 .clash-group-header:hover {
   background: rgba(var(--v-theme-on-surface), 0.025);
+}
+
+.yacd-dot-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 0 12px 10px 36px;
+  cursor: pointer;
+}
+
+.yacd-dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.22);
+  cursor: pointer;
+  transition: transform 110ms ease, box-shadow 110ms ease;
+}
+
+.yacd-dot:hover {
+  transform: scale(1.35);
+}
+
+.yacd-dot:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+.yacd-dot--selected {
+  width: 10px;
+  height: 10px;
+  box-shadow: 0 0 0 2px rgb(var(--v-theme-surface)), 0 0 0 3.5px rgb(var(--v-theme-primary));
+}
+
+.yacd-dot--good {
+  background: rgb(var(--v-theme-success));
+}
+
+.yacd-dot--mid {
+  background: rgb(var(--v-theme-info));
+}
+
+.yacd-dot--warn {
+  background: rgb(var(--v-theme-warning));
+}
+
+.yacd-dot--bad {
+  background: rgb(var(--v-theme-error));
+}
+
+.yacd-dot--preset {
+  background: rgba(var(--v-theme-on-surface), 0.36);
+}
+
+.yacd-dot--none {
+  background: rgba(var(--v-theme-on-surface), 0.2);
+}
+
+.yacd-dot--testing {
+  background: rgb(var(--v-theme-primary));
+  animation: yacd-dot-pulse 1s ease-in-out infinite;
+}
+
+@keyframes yacd-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .yacd-dot,
+  .yacd-dot--testing {
+    animation: none;
+    transition: none;
+  }
 }
 
 .clash-group-title {
@@ -1227,15 +1348,15 @@ function removeRule(idx: number) {
 }
 
 .clash-group-body {
-  padding: 12px 14px 14px;
+  padding: 10px 12px 12px;
   border-top: 1px solid var(--mh-hairline);
   background: rgba(var(--v-theme-on-surface), 0.012);
 }
 
 .clash-node-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(192px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 8px;
 }
 
 .clash-node-grid--cols-2 {
@@ -1274,9 +1395,10 @@ function removeRule(idx: number) {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 10px;
-  padding: 11px 13px;
-  border-radius: var(--mh-radius, 10px);
+  min-height: 52px;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
   border: 1px solid var(--mh-hairline);
   background: rgb(var(--v-theme-surface));
   color: inherit;
@@ -1286,8 +1408,9 @@ function removeRule(idx: number) {
 }
 
 .clash-node-card--basic {
+  min-height: 38px;
   gap: 0;
-  padding: 9px 12px;
+  padding: 7px 10px;
 }
 
 .clash-node-card--located {
@@ -1322,17 +1445,19 @@ function removeRule(idx: number) {
 }
 
 .clash-node-name {
-  font-size: 0.84rem;
+  font-size: 0.8125rem;
   font-weight: 600;
   letter-spacing: -0.01em;
+  line-height: 1.25;
 }
 
 .clash-node-card-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  font-size: 0.74rem;
+  gap: 6px;
+  font-size: 0.71rem;
+  line-height: 1.2;
 }
 
 .clash-node-kind {

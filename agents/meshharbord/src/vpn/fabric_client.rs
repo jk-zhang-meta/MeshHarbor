@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// HarborFabric control-plane wire protocol version.
@@ -74,6 +75,79 @@ pub fn is_valid_route_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn sanitize_route_segment(raw: &str, max_len: usize, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut prev_dash = false;
+    for b in raw.bytes() {
+        let mapped = if b.is_ascii_alphanumeric() || b == b'_' {
+            Some(b as char)
+        } else {
+            Some('-')
+        };
+        if let Some(ch) = mapped {
+            if ch == '-' {
+                if out.is_empty() || prev_dash {
+                    continue;
+                }
+                prev_dash = true;
+            } else {
+                prev_dash = false;
+            }
+            if out.len() >= max_len {
+                break;
+            }
+            out.push(ch);
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        fallback.to_owned()
+    } else {
+        out
+    }
+}
+
+/// Build a deterministic, destination-specific HarborFabric `route_id` that strictly passes
+/// [`is_valid_route_id`] for arbitrary inputs (`<prefix>-<sanitized_node_id>-<sha256_hex_8>`).
+pub fn deterministic_route_id(prefix: &str, node_id: &str, target_addr: &str) -> String {
+    let safe_prefix = sanitize_route_segment(prefix, 24, "mh");
+    let safe_node = sanitize_route_segment(node_id, 48, "node");
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(node_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(target_addr.as_bytes());
+    let digest = hasher.finalize();
+    let hash8 = hex::encode(&digest[..4]);
+    let id = format!("{safe_prefix}-{safe_node}-{hash8}");
+    debug_assert!(is_valid_route_id(&id));
+    id
+}
+
+/// Snapshot of a live L4 forwarding route currently active in local `fabricd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveFabricRoute {
+    pub route_id: String,
+    pub protocol: L4Protocol,
+    pub target_node_id: String,
+    pub target_addr: String,
+    pub local_listen_addr: SocketAddr,
+    pub kernel_fastpath: bool,
+}
+
+/// Summary of a declarative route reconciliation pass against `fabricd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub kept: usize,
+    pub registered: usize,
+    pub updated: usize,
+    pub unregistered: usize,
+    pub failed: usize,
 }
 
 // ============================================================================
@@ -617,6 +691,10 @@ impl FabricClientError {
     pub fn needs_re_register(&self) -> bool {
         self.is_business_not_found() || self.is_invalid_lease()
     }
+
+    pub fn is_generation_conflict(&self) -> bool {
+        matches!(self, Self::Api { status: 409, code, .. } if code == "generation_conflict")
+    }
 }
 
 // ============================================================================
@@ -626,14 +704,170 @@ impl FabricClientError {
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::io::ErrorKind;
+    use std::net::IpAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     use serde::de::DeserializeOwned;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::UnixStream;
     use tokio::sync::{Mutex, RwLock, watch};
     use tokio::task::JoinHandle;
+
+    /// Minimum interval between data-plane triggered background lease/route recovery runs.
+    const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2);
+    /// Overall wall-clock deadline cap for a single `reconcile_routes` pass so a slow/hung
+    /// `fabricd` with many routes can never stall callers for minutes.
+    const RECONCILE_OVERALL_DEADLINE: Duration = Duration::from_secs(10);
+    /// Overall wall-clock deadline cap for best-effort route teardown during `shutdown()`.
+    const SHUTDOWN_TEARDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
+    fn canonical_socket_addr(sa: SocketAddr) -> SocketAddr {
+        match sa.ip() {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(|v4| SocketAddr::new(IpAddr::V4(v4), sa.port()))
+                .unwrap_or(sa),
+            IpAddr::V4(_) => sa,
+        }
+    }
+
+    /// Compare functional L4 forwarding attributes of two route specs while ignoring `generation`
+    /// so unrelated auth-table revisions do not churn live `fabricd` `splice(2)` listeners.
+    fn route_spec_matches(a: &RegisterRouteRequest, b: &RegisterRouteRequest) -> bool {
+        a.business_id == b.business_id
+            && a.route_id == b.route_id
+            && a.protocol == b.protocol
+            && a.source_node_id == b.source_node_id
+            && a.target_node_id == b.target_node_id
+            && a.target_addr == b.target_addr
+            && a.traffic_class == b.traffic_class
+            && a.link_direction == b.link_direction
+            && a.stream_direction == b.stream_direction
+            && a.network_scope == b.network_scope
+            && a.pin_hops == b.pin_hops
+            && a.eligible_links == b.eligible_links
+            && a.bind_local == b.bind_local
+            && a.pool_id == b.pool_id
+            && a.tunnel_id == b.tunnel_id
+            && a.source_allowlist == b.source_allowlist
+            && a.dataplane_mode == b.dataplane_mode
+            && a.udp_workers == b.udp_workers
+    }
+
+    #[derive(Debug, Default)]
+    struct LiveRouteTable {
+        by_id: HashMap<String, ActiveFabricRoute>,
+        tcp_by_target: HashMap<SocketAddr, Vec<String>>,
+    }
+
+    impl LiveRouteTable {
+        fn remove_from_target_index(&mut self, route_id: &str, route: &ActiveFabricRoute) {
+            if route.protocol != L4Protocol::Tcp {
+                return;
+            }
+            if let Ok(sa) = route.target_addr.trim().parse::<SocketAddr>() {
+                let canon = canonical_socket_addr(sa);
+                if let Some(ids) = self.tcp_by_target.get_mut(&canon) {
+                    ids.retain(|id| id != route_id);
+                    if ids.is_empty() {
+                        self.tcp_by_target.remove(&canon);
+                    }
+                }
+            }
+        }
+
+        fn upsert(&mut self, route: ActiveFabricRoute) {
+            if let Some(prev) = self.by_id.remove(&route.route_id) {
+                self.remove_from_target_index(&prev.route_id, &prev);
+            }
+            if route.protocol == L4Protocol::Tcp
+                && let Ok(sa) = route.target_addr.trim().parse::<SocketAddr>()
+            {
+                let canon = canonical_socket_addr(sa);
+                let ids = self.tcp_by_target.entry(canon).or_default();
+                if !ids.iter().any(|id| id == &route.route_id) {
+                    ids.push(route.route_id.clone());
+                    ids.sort();
+                }
+            }
+            self.by_id.insert(route.route_id.clone(), route);
+        }
+
+        fn remove(&mut self, route_id: &str) -> Option<ActiveFabricRoute> {
+            let prev = self.by_id.remove(route_id)?;
+            self.remove_from_target_index(route_id, &prev);
+            Some(prev)
+        }
+
+        fn invalidate_if_addr_matches(
+            &mut self,
+            route_id: &str,
+            failed_addr: SocketAddr,
+        ) -> bool {
+            let matches = self
+                .by_id
+                .get(route_id)
+                .is_some_and(|r| r.local_listen_addr == failed_addr);
+            if matches {
+                self.remove(route_id);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn clear(&mut self) {
+            self.by_id.clear();
+            self.tcp_by_target.clear();
+        }
+
+        fn contains(&self, route_id: &str) -> bool {
+            self.by_id.contains_key(route_id)
+        }
+
+        fn get(&self, route_id: &str) -> Option<ActiveFabricRoute> {
+            self.by_id.get(route_id).cloned()
+        }
+
+        fn lookup_tcp_by_target(&self, target_addr: SocketAddr) -> Option<ActiveFabricRoute> {
+            self.lookup_tcp_by_target_with_prefixes(target_addr, None)
+        }
+
+        fn lookup_tcp_by_target_with_prefixes(
+            &self,
+            target_addr: SocketAddr,
+            allowed_prefixes: Option<&[&str]>,
+        ) -> Option<ActiveFabricRoute> {
+            let canon = canonical_socket_addr(target_addr);
+            let ids = self.tcp_by_target.get(&canon)?;
+            for id in ids {
+                if let Some(prefixes) = allowed_prefixes
+                    && !prefixes.iter().any(|p| id.starts_with(p))
+                {
+                    continue;
+                }
+                if let Some(route) = self.by_id.get(id) {
+                    return Some(route.clone());
+                }
+            }
+            None
+        }
+
+        fn snapshot(&self) -> Vec<ActiveFabricRoute> {
+            let mut out: Vec<ActiveFabricRoute> = self.by_id.values().cloned().collect();
+            out.sort_by(|a, b| a.route_id.cmp(&b.route_id));
+            out
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct RecoveryState {
+        in_flight: bool,
+        last_attempt: Option<Instant>,
+    }
 
     #[derive(Debug, Clone)]
     struct HttpResponse {
@@ -658,18 +892,27 @@ mod unix_impl {
         config: FabricClientConfig,
         health: HealthResponse,
         policy: RwLock<PolicyState>,
-        /// Serializes business registration, route register/unregister, heartbeat route replay,
-        /// and shutdown route teardown so concurrent lifecycle operations never race, resurrect
-        /// unregistered routes, or orphan routes after `shutdown()`.
+        /// Serializes business registration, route register/unregister/reconcile, heartbeat
+        /// route replay, and shutdown route teardown so concurrent lifecycle operations never
+        /// race, resurrect unregistered routes, or orphan routes after `shutdown()`.
         op_lock: Mutex<()>,
         lease: Mutex<LeaseState>,
+        /// Current desired routes owned by this business (replayed after `fabricd` restart).
         tracked_routes: Mutex<HashMap<String, RegisterRouteRequest>>,
+        /// Route IDs whose `DELETE` failed transiently; kept separate from `tracked_routes`
+        /// so lease replay NEVER resurrects obsolete routes while still retrying cleanup.
+        pending_deletes: Mutex<HashSet<String>>,
+        /// Hot-path thread-safe live route table (`route_id -> ActiveFabricRoute` +
+        /// `target_addr -> route_id`) updated atomically on register, replay, unregister,
+        /// lease loss, and shutdown. NEVER held across `.await`.
+        live_routes: std::sync::RwLock<LiveRouteTable>,
         hard_exhausted: AtomicBool,
         last_quota_status: std::sync::RwLock<Option<NodeQuotaStatusResponse>>,
         quota_sync_hook: std::sync::RwLock<Option<QuotaSyncHook>>,
         shutting_down: AtomicBool,
         cancel_tx: watch::Sender<bool>,
         heartbeat_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+        recovery_state: std::sync::Mutex<RecoveryState>,
     }
 
     fn validate_header_value(name: &str, value: &str) -> Result<(), FabricClientError> {
@@ -882,6 +1125,42 @@ mod unix_impl {
     }
 
     impl FabricClientInner {
+        fn upsert_live_route(&self, req: &RegisterRouteRequest, resp: &RegisterRouteResponse) {
+            let active = ActiveFabricRoute {
+                route_id: resp.route_id.clone(),
+                protocol: req.protocol,
+                target_node_id: req.target_node_id.clone(),
+                target_addr: req.target_addr.clone(),
+                local_listen_addr: resp.local_listen_addr,
+                kernel_fastpath: resp.kernel_fastpath,
+            };
+            self.live_routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .upsert(active);
+        }
+
+        fn remove_live_route(&self, route_id: &str) {
+            self.live_routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(route_id);
+        }
+
+        fn clear_live_routes(&self) {
+            self.live_routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+
+        fn has_live_route(&self, route_id: &str) -> bool {
+            self.live_routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(route_id)
+        }
+
         async fn request_empty<Resp: DeserializeOwned>(
             &self,
             method: &str,
@@ -904,10 +1183,21 @@ mod unix_impl {
             path: &str,
             payload: &Req,
         ) -> Result<Resp, FabricClientError> {
+            self.request_json_with_timeout(method, path, payload, self.config.io_timeout)
+                .await
+        }
+
+        async fn request_json_with_timeout<Req: Serialize, Resp: DeserializeOwned>(
+            &self,
+            method: &str,
+            path: &str,
+            payload: &Req,
+            timeout: Duration,
+        ) -> Result<Resp, FabricClientError> {
             let body = serde_json::to_vec(payload)?;
             exchange_unix(
                 &self.config.socket_path,
-                self.config.io_timeout,
+                timeout,
                 method,
                 path,
                 self.config.auth_token.as_deref(),
@@ -920,6 +1210,20 @@ mod unix_impl {
             &self,
             replay_routes: bool,
         ) -> Result<RegisterBusinessResponse, FabricClientError> {
+            self.register_business_locked_with_deadline(replay_routes, None)
+                .await
+        }
+
+        async fn register_business_locked_with_deadline(
+            &self,
+            replay_routes: bool,
+            deadline: Option<Instant>,
+        ) -> Result<RegisterBusinessResponse, FabricClientError> {
+            // Immediately drop stale local_listen_addr entries before re-registration & replay
+            // so hot-path dials never attempt dead ephemeral ports from a prior fabricd process.
+            if replay_routes {
+                self.clear_live_routes();
+            }
             let (policy, snap_gen) = {
                 let guard = self.policy.read().await;
                 (guard.policy.clone(), guard.policy_gen)
@@ -934,8 +1238,18 @@ mod unix_impl {
                 default_traffic_class: policy.default_traffic_class,
                 quota_share_pct: policy.quota_share_pct.min(100),
             };
+            let reg_timeout = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(FabricClientError::Timeout(RECONCILE_OVERALL_DEADLINE));
+                    }
+                    self.config.io_timeout.min(rem)
+                }
+                None => self.config.io_timeout,
+            };
             let resp: RegisterBusinessResponse = self
-                .request_json("POST", "/v1/businesses/register", &req)
+                .request_json_with_timeout("POST", "/v1/businesses/register", &req, reg_timeout)
                 .await?;
             {
                 let mut lease = self.lease.lock().await;
@@ -944,30 +1258,57 @@ mod unix_impl {
                 lease.registered_policy_gen = snap_gen;
             }
             if replay_routes && !self.shutting_down.load(Ordering::Acquire) {
-                let routes: Vec<RegisterRouteRequest> = self
+                // `fabricd` lost prior in-memory routes on restart/eviction, so any pending
+                // deletes from the old daemon instance are already gone.
+                self.pending_deletes.lock().await.clear();
+                let mut routes: Vec<RegisterRouteRequest> = self
                     .tracked_routes
                     .lock()
                     .await
                     .values()
                     .cloned()
                     .collect();
+                routes.sort_by(|a, b| a.route_id.cmp(&b.route_id));
                 for route_req in routes {
                     if self.shutting_down.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Err(e) = self
-                        .request_json::<_, RegisterRouteResponse>(
+                    let replay_timeout = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                tracing::warn!(
+                                    route_id = %route_req.route_id,
+                                    "fabric_client: reconcile deadline expired during route replay; deferring remainder to heartbeat recovery"
+                                );
+                                break;
+                            }
+                            self.config.io_timeout.min(rem)
+                        }
+                        None => self.config.io_timeout,
+                    };
+                    match self
+                        .request_json_with_timeout::<_, RegisterRouteResponse>(
                             "POST",
                             "/v1/routes/register",
                             &route_req,
+                            replay_timeout,
                         )
                         .await
                     {
-                        tracing::debug!(
-                            route_id = %route_req.route_id,
-                            error = %e,
-                            "fabric_client: failed to replay L4 route after fabricd re-registration"
-                        );
+                        Ok(route_resp) => {
+                            if !self.shutting_down.load(Ordering::Acquire) {
+                                self.upsert_live_route(&route_req, &route_resp);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                route_id = %route_req.route_id,
+                                target = %route_req.target_addr,
+                                error = %e,
+                                "fabric_client: failed to replay L4 route after fabricd re-registration"
+                            );
+                        }
                     }
                 }
             }
@@ -976,6 +1317,13 @@ mod unix_impl {
 
         async fn ensure_registered_locked(
             &self,
+        ) -> Result<RegisterBusinessResponse, FabricClientError> {
+            self.ensure_registered_locked_with_deadline(None).await
+        }
+
+        async fn ensure_registered_locked_with_deadline(
+            &self,
+            deadline: Option<Instant>,
         ) -> Result<RegisterBusinessResponse, FabricClientError> {
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err(FabricClientError::InvalidRequest(
@@ -994,7 +1342,8 @@ mod unix_impl {
                     });
                 }
             }
-            self.register_business_locked(false).await
+            self.register_business_locked_with_deadline(false, deadline)
+                .await
         }
 
         async fn ensure_registered_inner(
@@ -1004,57 +1353,183 @@ mod unix_impl {
             self.ensure_registered_locked().await
         }
 
-        async fn delete_route_request(
+        async fn delete_route_request_with_timeout(
             &self,
             route_id: &str,
+            timeout: Duration,
         ) -> Result<UnregisterRouteResponse, FabricClientError> {
             let path = format!("/v1/routes/{route_id}");
             let body = UnregisterRouteRequest {
                 business_id: self.config.business_id.clone(),
                 route_id: route_id.to_owned(),
             };
-            self.request_json("DELETE", &path, &body).await
+            let payload = serde_json::to_vec(&body)?;
+            exchange_unix(
+                &self.config.socket_path,
+                timeout,
+                "DELETE",
+                &path,
+                self.config.auth_token.as_deref(),
+                &payload,
+            )
+            .await
+        }
+
+        async fn delete_route_request(
+            &self,
+            route_id: &str,
+        ) -> Result<UnregisterRouteResponse, FabricClientError> {
+            self.delete_route_request_with_timeout(route_id, self.config.io_timeout)
+                .await
+        }
+
+        /// Re-register desired routes that are missing from `live_routes` (for example after a
+        /// data-plane `ECONNREFUSED` invalidation or a transient replay failure while the lease
+        /// remained valid) and flush any pending deletes, WITHOUT touching healthy live routes.
+        async fn heal_missing_live_routes_and_pending_deletes(&self) {
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let needs_work = {
+                let pending = !self.pending_deletes.lock().await.is_empty();
+                if pending {
+                    true
+                } else {
+                    let tracked = self.tracked_routes.lock().await;
+                    let live = self.live_routes.read().unwrap_or_else(|e| e.into_inner());
+                    tracked.keys().any(|id| !live.contains(id))
+                }
+            };
+            if !needs_work {
+                return;
+            }
+
+            let _op = self.op_lock.lock().await;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let deadline = Instant::now() + RECONCILE_OVERALL_DEADLINE;
+
+            let mut to_delete: Vec<String> = self
+                .pending_deletes
+                .lock()
+                .await
+                .iter()
+                .cloned()
+                .collect();
+            to_delete.sort();
+            for stale_id in to_delete {
+                if self.shutting_down.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break;
+                }
+                match self.delete_route_request(&stale_id).await {
+                    Ok(_) | Err(FabricClientError::Api { status: 404, .. }) => {
+                        self.pending_deletes.lock().await.remove(&stale_id);
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            route_id = %stale_id,
+                            error = %e,
+                            "fabric_client: pending route cleanup retry failed"
+                        );
+                    }
+                }
+            }
+
+            let mut missing: Vec<RegisterRouteRequest> = {
+                let tracked = self.tracked_routes.lock().await;
+                let live = self.live_routes.read().unwrap_or_else(|e| e.into_inner());
+                tracked
+                    .iter()
+                    .filter(|(id, _)| !live.contains(id))
+                    .map(|(_, req)| req.clone())
+                    .collect()
+            };
+            missing.sort_by(|a, b| a.route_id.cmp(&b.route_id));
+
+            for req in missing {
+                if self.shutting_down.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break;
+                }
+                match self
+                    .request_json::<_, RegisterRouteResponse>("POST", "/v1/routes/register", &req)
+                    .await
+                {
+                    Ok(resp) => {
+                        if !self.shutting_down.load(Ordering::Acquire) {
+                            self.upsert_live_route(&req, &resp);
+                        }
+                    }
+                    Err(err)
+                        if err.needs_re_register() && !self.shutting_down.load(Ordering::Acquire) =>
+                    {
+                        let _ = self.register_business_locked(true).await;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            route_id = %req.route_id,
+                            target = %req.target_addr,
+                            error = %e,
+                            "fabric_client: failed to restore invalidated L4 route; will retry on next heartbeat"
+                        );
+                    }
+                }
+            }
         }
 
         async fn heartbeat_once_inner(&self) -> Result<HeartbeatResponse, FabricClientError> {
             let current_lease = { self.lease.lock().await.lease_id.clone() };
-            let lease_id = match current_lease {
+            let sent_lease_id = match current_lease {
                 Some(id) => id,
                 None => self.ensure_registered_inner().await?.lease_id,
             };
 
             let req = HeartbeatRequest {
                 business_id: self.config.business_id.clone(),
-                lease_id,
+                lease_id: sent_lease_id.clone(),
             };
             match self
                 .request_json::<_, HeartbeatResponse>("POST", "/v1/businesses/heartbeat", &req)
                 .await
             {
                 Ok(resp) => {
-                    let mut lease = self.lease.lock().await;
-                    if lease.lease_id.as_deref() == Some(resp.lease_id.as_str())
-                        || lease.lease_id.is_none()
                     {
-                        lease.lease_id = Some(resp.lease_id.clone());
-                        lease.ttl_secs = resp.ttl_secs;
+                        let mut lease = self.lease.lock().await;
+                        if lease.lease_id.as_deref() == Some(resp.lease_id.as_str())
+                            || lease.lease_id.is_none()
+                        {
+                            lease.lease_id = Some(resp.lease_id.clone());
+                            lease.ttl_secs = resp.ttl_secs;
+                        }
                     }
+                    self.heal_missing_live_routes_and_pending_deletes().await;
                     Ok(resp)
                 }
                 Err(err)
                     if err.needs_re_register() && !self.shutting_down.load(Ordering::Acquire) =>
                 {
-                    tracing::info!(
-                        error = %err,
-                        business_id = %self.config.business_id,
-                        "fabric_client: fabricd lost lease (restart or eviction); re-registering"
-                    );
-                    let fresh = {
+                    // Synchronize lease-loss recovery under `op_lock` and compare `sent_lease_id`
+                    // against the current lease so overlapping periodic + data-plane heartbeats
+                    // NEVER clobber or replace routes already recovered by a sibling caller!
+                    let fresh_lease_id = {
                         let _op = self.op_lock.lock().await;
                         if self.shutting_down.load(Ordering::Acquire) {
                             return Err(err);
                         }
-                        self.register_business_locked(true).await?
+                        let active_lease = self.lease.lock().await.lease_id.clone();
+                        if let Some(ref current) = active_lease
+                            && current != &sent_lease_id
+                        {
+                            current.clone()
+                        } else {
+                            tracing::info!(
+                                error = %err,
+                                business_id = %self.config.business_id,
+                                "fabric_client: fabricd lost lease (restart or eviction); re-registering"
+                            );
+                            self.register_business_locked(true).await?.lease_id
+                        }
                     };
                     if self.shutting_down.load(Ordering::Acquire) {
                         return Err(FabricClientError::InvalidRequest(
@@ -1063,21 +1538,42 @@ mod unix_impl {
                     }
                     let retry_req = HeartbeatRequest {
                         business_id: self.config.business_id.clone(),
-                        lease_id: fresh.lease_id,
+                        lease_id: fresh_lease_id,
                     };
                     let resp: HeartbeatResponse = self
                         .request_json("POST", "/v1/businesses/heartbeat", &retry_req)
                         .await?;
-                    let mut lease = self.lease.lock().await;
-                    if lease.lease_id.as_deref() == Some(resp.lease_id.as_str())
-                        || lease.lease_id.is_none()
                     {
-                        lease.lease_id = Some(resp.lease_id.clone());
-                        lease.ttl_secs = resp.ttl_secs;
+                        let mut lease = self.lease.lock().await;
+                        if lease.lease_id.as_deref() == Some(resp.lease_id.as_str())
+                            || lease.lease_id.is_none()
+                        {
+                            lease.lease_id = Some(resp.lease_id.clone());
+                            lease.ttl_secs = resp.ttl_secs;
+                        }
                     }
+                    self.heal_missing_live_routes_and_pending_deletes().await;
                     Ok(resp)
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    if let FabricClientError::Io(ref io_err) = err
+                        && matches!(
+                            io_err.kind(),
+                            ErrorKind::ConnectionRefused
+                                | ErrorKind::NotFound
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                        )
+                    {
+                        let _op = self.op_lock.lock().await;
+                        if self.lease.lock().await.lease_id.as_deref()
+                            == Some(sent_lease_id.as_str())
+                        {
+                            self.clear_live_routes();
+                        }
+                    }
+                    Err(err)
+                }
             }
         }
 
@@ -1181,12 +1677,15 @@ mod unix_impl {
             op_lock: Mutex::new(()),
             lease: Mutex::new(LeaseState::default()),
             tracked_routes: Mutex::new(HashMap::new()),
+            pending_deletes: Mutex::new(HashSet::new()),
+            live_routes: std::sync::RwLock::new(LiveRouteTable::default()),
             hard_exhausted: AtomicBool::new(false),
             last_quota_status: std::sync::RwLock::new(None),
             quota_sync_hook: std::sync::RwLock::new(None),
             shutting_down: AtomicBool::new(false),
             cancel_tx,
             heartbeat_task: std::sync::Mutex::new(None),
+            recovery_state: std::sync::Mutex::new(RecoveryState::default()),
         }))
     }
 
@@ -1234,25 +1733,27 @@ mod unix_impl {
         };
 
         let route_id = req.route_id.clone();
+        inner.pending_deletes.lock().await.remove(&route_id);
         inner
             .tracked_routes
             .lock()
             .await
-            .insert(route_id.clone(), req);
+            .insert(route_id.clone(), req.clone());
 
         // If `shutdown()` began while `POST /v1/routes/register` was in flight, tear the
-        // freshly registered route down immediately so it can never be orphaned. Keep it in
-        // `tracked_routes` if `DELETE` fails so `shutdown()` retries cleanup once `op_lock` drops.
+        // freshly registered route down immediately so it can never be orphaned. Record it in
+        // `pending_deletes` if `DELETE` fails so `shutdown()` retries cleanup once `op_lock` drops.
         if inner.shutting_down.load(Ordering::Acquire) {
+            inner.remove_live_route(&route_id);
+            inner.tracked_routes.lock().await.remove(&route_id);
             match inner.delete_route_request(&route_id).await {
                 Ok(_)
                 | Err(FabricClientError::Api {
                     status: 404,
                     ..
-                }) => {
-                    inner.tracked_routes.lock().await.remove(&route_id);
-                }
+                }) => {}
                 Err(e) => {
+                    inner.pending_deletes.lock().await.insert(route_id.clone());
                     tracing::debug!(
                         route_id = %route_id,
                         error = %e,
@@ -1265,6 +1766,7 @@ mod unix_impl {
             ));
         }
 
+        inner.upsert_live_route(&req, &resp);
         Ok(resp)
     }
 
@@ -1276,6 +1778,10 @@ mod unix_impl {
             return Err(FabricClientError::InvalidRouteId(route_id.to_owned()));
         }
         let _op = inner.op_lock.lock().await;
+        // Stop routing new data-plane connections and remove from desired `tracked_routes`
+        // immediately so lease replay NEVER resurrects an unregistered route.
+        inner.remove_live_route(route_id);
+        inner.tracked_routes.lock().await.remove(route_id);
         let res = inner.delete_route_request(route_id).await;
         match &res {
             Ok(_)
@@ -1283,13 +1789,337 @@ mod unix_impl {
                 status: 404,
                 ..
             }) => {
-                inner.tracked_routes.lock().await.remove(route_id);
+                inner.pending_deletes.lock().await.remove(route_id);
             }
             Err(_) => {
-                // Keep route in `tracked_routes` so `shutdown()` or a later retry cleans it up.
+                // Keep route in `pending_deletes` so a later heartbeat or `shutdown()` cleans it up
+                // without replaying it on lease recovery.
+                inner.pending_deletes.lock().await.insert(route_id.to_owned());
             }
         }
         res
+    }
+
+    pub(super) async fn reconcile_routes_unix(
+        inner: &FabricClientInner,
+        managed_prefixes: Option<&[&str]>,
+        desired: Vec<RegisterRouteRequest>,
+    ) -> Result<ReconcileReport, FabricClientError> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+
+        let _op = inner.op_lock.lock().await;
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        inner.ensure_registered_locked().await?;
+
+        let deadline = Instant::now() + RECONCILE_OVERALL_DEADLINE;
+        let mut report = ReconcileReport::default();
+        let mut desired_map: BTreeMap<String, RegisterRouteRequest> = BTreeMap::new();
+        for mut req in desired {
+            if !is_valid_route_id(&req.route_id) {
+                tracing::warn!(
+                    route_id = %req.route_id,
+                    "fabric_client: skipping invalid route_id during reconcile"
+                );
+                report.failed += 1;
+                continue;
+            }
+            if let Some(prefixes) = managed_prefixes
+                && !prefixes.iter().any(|p| req.route_id.starts_with(p))
+            {
+                tracing::warn!(
+                    route_id = %req.route_id,
+                    "fabric_client: rejecting desired route outside managed prefix boundary"
+                );
+                report.failed += 1;
+                continue;
+            }
+            if req.business_id.trim().is_empty() {
+                req.business_id = inner.config.business_id.clone();
+            }
+            if let Some(existing) = desired_map.get(&req.route_id) {
+                if !route_spec_matches(existing, &req) {
+                    tracing::warn!(
+                        route_id = %req.route_id,
+                        "fabric_client: rejecting conflicting duplicate route_id during reconcile"
+                    );
+                    report.failed += 1;
+                }
+                continue;
+            }
+            desired_map.insert(req.route_id.clone(), req);
+        }
+
+        // 1. Unregister routes that are no longer in `desired_map` (scoped to `managed_prefixes`
+        //    when provided) plus any in-scope `pending_deletes`, BEFORE registering replacements.
+        let mut stale_ids: BTreeSet<String> = {
+            let tracked = inner.tracked_routes.lock().await;
+            tracked
+                .keys()
+                .filter(|id| {
+                    let in_scope = match managed_prefixes {
+                        Some(prefixes) => prefixes.iter().any(|p| id.starts_with(p)),
+                        None => true,
+                    };
+                    in_scope && !desired_map.contains_key(id.as_str())
+                })
+                .cloned()
+                .collect()
+        };
+        {
+            let pending = inner.pending_deletes.lock().await;
+            for id in pending.iter() {
+                let in_scope = match managed_prefixes {
+                    Some(prefixes) => prefixes.iter().any(|p| id.starts_with(p)),
+                    None => true,
+                };
+                if in_scope && !desired_map.contains_key(id.as_str()) {
+                    stale_ids.insert(id.clone());
+                }
+            }
+        }
+
+        let stale_list: Vec<String> = stale_ids.into_iter().collect();
+        for (idx, stale_id) in stale_list.iter().enumerate() {
+            if inner.shutting_down.load(Ordering::Acquire) {
+                return Err(FabricClientError::InvalidRequest(
+                    "fabric client is shutting down".into(),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let skipped = stale_list.len().saturating_sub(idx);
+                tracing::warn!(
+                    skipped,
+                    "fabric_client: reconcile overall deadline exceeded during stale route cleanup; deferring remainder"
+                );
+                for rem_id in &stale_list[idx..] {
+                    inner.remove_live_route(rem_id);
+                    inner.tracked_routes.lock().await.remove(rem_id);
+                    inner.pending_deletes.lock().await.insert(rem_id.clone());
+                }
+                report.failed += skipped;
+                break;
+            }
+            inner.remove_live_route(stale_id);
+            inner.tracked_routes.lock().await.remove(stale_id);
+            let rpc_timeout = inner.config.io_timeout.min(remaining);
+            match inner
+                .delete_route_request_with_timeout(stale_id, rpc_timeout)
+                .await
+            {
+                Ok(_) => {
+                    inner.pending_deletes.lock().await.remove(stale_id);
+                    report.unregistered += 1;
+                }
+                Err(ref err) if err.needs_re_register() => {
+                    // `fabricd` lost the business lease (restart/eviction): every previously
+                    // bound loopback listener is gone, so clear `live_routes`, pending deletes,
+                    // and lease state so Step 2 re-registers the business and all desired routes.
+                    inner.clear_live_routes();
+                    inner.pending_deletes.lock().await.clear();
+                    inner.lease.lock().await.lease_id = None;
+                    report.unregistered += 1;
+                }
+                Err(FabricClientError::Api { status: 404, .. }) => {
+                    inner.pending_deletes.lock().await.remove(stale_id);
+                    report.unregistered += 1;
+                }
+                Err(e) => {
+                    inner.pending_deletes.lock().await.insert(stale_id.clone());
+                    tracing::warn!(
+                        route_id = %stale_id,
+                        error = %e,
+                        "fabric_client: failed to unregister stale L4 route during reconcile; deferred to pending_deletes"
+                    );
+                    report.failed += 1;
+                }
+            }
+        }
+
+        // If Step 1 observed lease loss, re-register business before reconciling desired routes.
+        inner.ensure_registered_locked_with_deadline(Some(deadline)).await?;
+
+        // 2. Register new routes or update changed/missing-live routes; skip unchanged live routes
+        //    with zero RPCs. Tolerate per-route failures without disturbing sibling routes.
+        let desired_entries: Vec<(String, RegisterRouteRequest)> =
+            desired_map.into_iter().collect();
+        for (idx, (route_id, desired_req)) in desired_entries.iter().enumerate() {
+            if inner.shutting_down.load(Ordering::Acquire) {
+                return Err(FabricClientError::InvalidRequest(
+                    "fabric client is shutting down".into(),
+                ));
+            }
+            let existing = inner.tracked_routes.lock().await.get(route_id).cloned();
+            if let Some(ref prev) = existing
+                && route_spec_matches(prev, desired_req)
+                && inner.has_live_route(route_id)
+            {
+                report.kept += 1;
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let skipped = desired_entries.len().saturating_sub(idx);
+                tracing::warn!(
+                    skipped,
+                    "fabric_client: reconcile overall deadline exceeded during route registration; retaining desired specs for heartbeat recovery"
+                );
+                {
+                    let mut tracked = inner.tracked_routes.lock().await;
+                    let mut pending = inner.pending_deletes.lock().await;
+                    for (rem_id, rem_req) in &desired_entries[idx..] {
+                        if let Some(prev) = tracked.get(rem_id)
+                            && !route_spec_matches(prev, rem_req)
+                        {
+                            inner.remove_live_route(rem_id);
+                        }
+                        pending.remove(rem_id);
+                        tracked.insert(rem_id.clone(), rem_req.clone());
+                    }
+                }
+                report.failed += skipped;
+                break;
+            }
+            let rpc_timeout = inner.config.io_timeout.min(remaining);
+            let req_bytes = serde_json::to_vec(desired_req)?;
+
+            let rpc_res = match exchange_unix::<RegisterRouteResponse>(
+                &inner.config.socket_path,
+                rpc_timeout,
+                "POST",
+                "/v1/routes/register",
+                inner.config.auth_token.as_deref(),
+                &req_bytes,
+            )
+            .await
+            {
+                Ok(resp) => Ok(resp),
+                Err(err)
+                    if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) =>
+                {
+                    match inner
+                        .register_business_locked_with_deadline(true, Some(deadline))
+                        .await
+                    {
+                        Ok(_) => {
+                            if inner.shutting_down.load(Ordering::Acquire) {
+                                return Err(FabricClientError::InvalidRequest(
+                                    "fabric client is shutting down".into(),
+                                ));
+                            }
+                            let retry_rem = deadline.saturating_duration_since(Instant::now());
+                            if retry_rem.is_zero() {
+                                Err(FabricClientError::Timeout(RECONCILE_OVERALL_DEADLINE))
+                            } else {
+                                exchange_unix::<RegisterRouteResponse>(
+                                    &inner.config.socket_path,
+                                    inner.config.io_timeout.min(retry_rem),
+                                    "POST",
+                                    "/v1/routes/register",
+                                    inner.config.auth_token.as_deref(),
+                                    &req_bytes,
+                                )
+                                .await
+                            }
+                        }
+                        Err(re_err) => Err(re_err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            match rpc_res {
+                Ok(resp) => {
+                    inner.pending_deletes.lock().await.remove(route_id);
+                    inner
+                        .tracked_routes
+                        .lock()
+                        .await
+                        .insert(route_id.clone(), desired_req.clone());
+                    if inner.shutting_down.load(Ordering::Acquire) {
+                        inner.remove_live_route(route_id);
+                        inner.tracked_routes.lock().await.remove(route_id);
+                        if !matches!(
+                            inner.delete_route_request(route_id).await,
+                            Ok(_) | Err(FabricClientError::Api { status: 404, .. })
+                        ) {
+                            inner.pending_deletes.lock().await.insert(route_id.clone());
+                        }
+                        return Err(FabricClientError::InvalidRequest(
+                            "fabric client is shutting down".into(),
+                        ));
+                    }
+                    inner.upsert_live_route(desired_req, &resp);
+                    if existing.is_some() {
+                        report.updated += 1;
+                    } else {
+                        report.registered += 1;
+                    }
+                }
+                Err(e) if e.is_generation_conflict() => {
+                    // `fabricd` holds a newer authoritative generation for this route: preserve
+                    // any live route entry instead of disrupting traffic with a stale revision.
+                    tracing::warn!(
+                        route_id = %route_id,
+                        generation = desired_req.generation,
+                        error = %e,
+                        "fabric_client: fabricd rejected stale route generation; preserving newer live route"
+                    );
+                    report.failed += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        route_id = %route_id,
+                        target = %desired_req.target_addr,
+                        error = %e,
+                        "fabric_client: failed to register L4 route during reconcile; continuing"
+                    );
+                    let is_retryable = matches!(
+                        &e,
+                        FabricClientError::Timeout(_)
+                            | FabricClientError::Io(_)
+                            | FabricClientError::Http(_)
+                    ) || matches!(
+                        &e,
+                        FabricClientError::Api { status, .. } if *status >= 500 || *status == 429
+                    );
+                    if existing
+                        .as_ref()
+                        .is_some_and(|prev| !route_spec_matches(prev, desired_req))
+                    {
+                        inner.remove_live_route(route_id);
+                        // Replace tracked desired spec with the new desired target so a future
+                        // replay never resurrects the superseded target spec.
+                        inner.pending_deletes.lock().await.remove(route_id);
+                        inner
+                            .tracked_routes
+                            .lock()
+                            .await
+                            .insert(route_id.clone(), desired_req.clone());
+                    } else if existing.is_none() && is_retryable {
+                        // Retain retryable failed new specs so heartbeat recovery retries them
+                        // and shutdown withdraws them if registration succeeded before response loss.
+                        inner.pending_deletes.lock().await.remove(route_id);
+                        inner
+                            .tracked_routes
+                            .lock()
+                            .await
+                            .insert(route_id.clone(), desired_req.clone());
+                    }
+                    report.failed += 1;
+                }
+            }
+        }
+
+        Ok(report)
     }
 
     pub(super) fn spawn_heartbeat_loop_unix(inner: &Arc<FabricClientInner>) {
@@ -1350,6 +2180,7 @@ mod unix_impl {
 
     pub(super) async fn shutdown_unix(inner: &FabricClientInner) {
         inner.shutting_down.store(true, Ordering::Release);
+        inner.clear_live_routes();
         inner.cancel_tx.send_replace(true);
 
         let task = inner
@@ -1362,15 +2193,36 @@ mod unix_impl {
         }
 
         // Hold `op_lock` across route drain and teardown so no concurrent registration or
-        // recovery can register a route after shutdown drains `tracked_routes`.
+        // recovery can register a route after shutdown drains `tracked_routes` + `pending_deletes`.
         let _op = inner.op_lock.lock().await;
-        let route_ids: Vec<String> = {
+        // Clear `live_routes` again under `op_lock` so an in-flight registration that passed its
+        // pre-publish `shutting_down` check right before we set the flag can NEVER leave a stale
+        // entry cached after teardown!
+        inner.clear_live_routes();
+        let mut route_ids_set: BTreeSet<String> = {
             let mut routes = inner.tracked_routes.lock().await;
             routes.drain().map(|(id, _)| id).collect()
         };
+        {
+            let mut pending = inner.pending_deletes.lock().await;
+            route_ids_set.extend(pending.drain());
+        }
 
-        for route_id in route_ids {
-            match inner.delete_route_request(&route_id).await {
+        let deadline = Instant::now() + SHUTDOWN_TEARDOWN_DEADLINE;
+        for route_id in route_ids_set {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::debug!(
+                    route_id = %route_id,
+                    "fabric_client: shutdown route teardown deadline reached; stopping best-effort deletes"
+                );
+                break;
+            }
+            let rpc_timeout = inner.config.io_timeout.min(remaining);
+            match inner
+                .delete_route_request_with_timeout(&route_id, rpc_timeout)
+                .await
+            {
                 Ok(_) => {
                     tracing::debug!(route_id = %route_id, "fabric_client: unregistered L4 route on shutdown");
                 }
@@ -1458,9 +2310,156 @@ mod unix_impl {
     }
 
     pub(super) async fn tracked_route_ids_unix(inner: &FabricClientInner) -> Vec<String> {
-        let mut ids: Vec<String> = inner.tracked_routes.lock().await.keys().cloned().collect();
-        ids.sort();
-        ids
+        let mut ids: BTreeSet<String> = inner
+            .tracked_routes
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        ids.extend(inner.pending_deletes.lock().await.iter().cloned());
+        ids.into_iter().collect()
+    }
+
+    pub(super) fn lookup_local_listen_addr_unix(
+        inner: &FabricClientInner,
+        target_addr: SocketAddr,
+    ) -> Option<SocketAddr> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        inner
+            .live_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_tcp_by_target(target_addr)
+            .map(|r| r.local_listen_addr)
+    }
+
+    pub(super) fn lookup_tcp_route_by_target_unix(
+        inner: &FabricClientInner,
+        target_addr: SocketAddr,
+    ) -> Option<ActiveFabricRoute> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        inner
+            .live_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_tcp_by_target(target_addr)
+    }
+
+    pub(super) fn lookup_managed_tcp_route_by_target_unix(
+        inner: &FabricClientInner,
+        prefixes: &[&str],
+        target_addr: SocketAddr,
+    ) -> Option<ActiveFabricRoute> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        inner
+            .live_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_tcp_by_target_with_prefixes(target_addr, Some(prefixes))
+    }
+
+    pub(super) fn lookup_active_route_unix(
+        inner: &FabricClientInner,
+        route_id: &str,
+    ) -> Option<ActiveFabricRoute> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        inner
+            .live_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(route_id)
+    }
+
+    pub(super) fn active_routes_unix(inner: &FabricClientInner) -> Vec<ActiveFabricRoute> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        inner
+            .live_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    pub(super) fn invalidate_live_route_addr_unix(
+        inner: &FabricClientInner,
+        route_id: &str,
+        failed_addr: SocketAddr,
+    ) -> bool {
+        inner
+            .live_routes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_if_addr_matches(route_id, failed_addr)
+    }
+
+    struct RecoveryInFlightGuard {
+        inner: Arc<FabricClientInner>,
+    }
+
+    impl Drop for RecoveryInFlightGuard {
+        fn drop(&mut self) {
+            let mut st = self
+                .inner
+                .recovery_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.in_flight = false;
+        }
+    }
+
+    pub(super) fn trigger_background_recovery_unix(inner: &Arc<FabricClientInner>) {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut st = inner
+                .recovery_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.in_flight {
+                return;
+            }
+            if st
+                .last_attempt
+                .is_some_and(|t| t.elapsed() < RECOVERY_COOLDOWN)
+            {
+                return;
+            }
+            st.in_flight = true;
+            st.last_attempt = Some(Instant::now());
+        }
+        let inner_arc = Arc::clone(inner);
+        let mut cancel_rx = inner.cancel_tx.subscribe();
+        tokio::spawn(async move {
+            let _guard = RecoveryInFlightGuard {
+                inner: Arc::clone(&inner_arc),
+            };
+            if inner_arc.shutting_down.load(Ordering::Acquire) || *cancel_rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {}
+                res = inner_arc.heartbeat_once_inner() => {
+                    if let Err(e) = res {
+                        tracing::debug!(
+                            error = %e,
+                            "fabric_client: data-plane triggered background recovery failed"
+                        );
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1645,6 +2644,71 @@ impl FabricClientHandle {
         unix_impl::tracked_route_ids_unix(&self.inner).await
     }
 
+    /// Reconcile all tracked routes owned by this handle to match `desired` declaratively.
+    ///
+    /// Unchanged live routes are kept with zero RPCs; removed routes are unregistered; new or
+    /// changed routes are registered. Individual per-route errors are logged and tallied in
+    /// [`ReconcileReport::failed`] without disturbing other routes.
+    pub async fn reconcile_routes(
+        &self,
+        desired: Vec<RegisterRouteRequest>,
+    ) -> Result<ReconcileReport, FabricClientError> {
+        unix_impl::reconcile_routes_unix(&self.inner, None, desired).await
+    }
+
+    /// Reconcile tracked routes matching any prefix in `managed_prefixes` to match `desired`,
+    /// leaving explicitly registered routes outside those prefixes untouched.
+    pub async fn reconcile_managed_routes(
+        &self,
+        managed_prefixes: &[&str],
+        desired: Vec<RegisterRouteRequest>,
+    ) -> Result<ReconcileReport, FabricClientError> {
+        unix_impl::reconcile_routes_unix(&self.inner, Some(managed_prefixes), desired).await
+    }
+
+    /// Fast hot-path lookup of the live `fabricd` loopback listener address (`127.0.0.1:<port>`)
+    /// forwarding TCP traffic to `target_addr`.
+    pub fn lookup_local_listen_addr(&self, target_addr: SocketAddr) -> Option<SocketAddr> {
+        unix_impl::lookup_local_listen_addr_unix(&self.inner, target_addr)
+    }
+
+    /// Fast hot-path lookup of the live TCP [`ActiveFabricRoute`] forwarding to `target_addr`.
+    pub fn lookup_tcp_route_by_target(&self, target_addr: SocketAddr) -> Option<ActiveFabricRoute> {
+        unix_impl::lookup_tcp_route_by_target_unix(&self.inner, target_addr)
+    }
+
+    /// Fast hot-path lookup of a live TCP [`ActiveFabricRoute`] for `target_addr` restricted to
+    /// managed route ID prefixes (preventing unrelated manual routes from hijacking transit dials).
+    pub fn lookup_managed_tcp_route_by_target(
+        &self,
+        prefixes: &[&str],
+        target_addr: SocketAddr,
+    ) -> Option<ActiveFabricRoute> {
+        unix_impl::lookup_managed_tcp_route_by_target_unix(&self.inner, prefixes, target_addr)
+    }
+
+    /// Fast hot-path lookup of a live [`ActiveFabricRoute`] by exact `route_id`.
+    pub fn lookup_active_route(&self, route_id: &str) -> Option<ActiveFabricRoute> {
+        unix_impl::lookup_active_route_unix(&self.inner, route_id)
+    }
+
+    /// Snapshot of all currently active live routes sorted by `route_id`.
+    pub fn active_routes(&self) -> Vec<ActiveFabricRoute> {
+        unix_impl::active_routes_unix(&self.inner)
+    }
+
+    /// Remove a stale live route entry if its `local_listen_addr` still equals `failed_addr`
+    /// (called when a loopback dial fails after a `fabricd` restart before the next heartbeat).
+    pub fn invalidate_live_route_addr(&self, route_id: &str, failed_addr: SocketAddr) -> bool {
+        unix_impl::invalidate_live_route_addr_unix(&self.inner, route_id, failed_addr)
+    }
+
+    /// Trigger a bounded single-flight background heartbeat/replay recovery (debounced by cooldown)
+    /// when a hot-path loopback dial observes a dead `fabricd` ephemeral port.
+    pub fn trigger_background_recovery(&self) {
+        unix_impl::trigger_background_recovery_unix(&self.inner);
+    }
+
     /// Cancel the background heartbeat task cleanly and unregister all tracked L4 routes.
     pub async fn shutdown(&self) {
         unix_impl::shutdown_unix(&self.inner).await;
@@ -1744,6 +2808,53 @@ impl FabricClientHandle {
     }
 
     pub async fn tracked_route_ids(&self) -> Vec<String> {
+        match self._never {}
+    }
+
+    pub async fn reconcile_routes(
+        &self,
+        _desired: Vec<RegisterRouteRequest>,
+    ) -> Result<ReconcileReport, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn reconcile_managed_routes(
+        &self,
+        _managed_prefixes: &[&str],
+        _desired: Vec<RegisterRouteRequest>,
+    ) -> Result<ReconcileReport, FabricClientError> {
+        match self._never {}
+    }
+
+    pub fn lookup_local_listen_addr(&self, _target_addr: SocketAddr) -> Option<SocketAddr> {
+        match self._never {}
+    }
+
+    pub fn lookup_tcp_route_by_target(&self, _target_addr: SocketAddr) -> Option<ActiveFabricRoute> {
+        match self._never {}
+    }
+
+    pub fn lookup_managed_tcp_route_by_target(
+        &self,
+        _prefixes: &[&str],
+        _target_addr: SocketAddr,
+    ) -> Option<ActiveFabricRoute> {
+        match self._never {}
+    }
+
+    pub fn lookup_active_route(&self, _route_id: &str) -> Option<ActiveFabricRoute> {
+        match self._never {}
+    }
+
+    pub fn active_routes(&self) -> Vec<ActiveFabricRoute> {
+        match self._never {}
+    }
+
+    pub fn invalidate_live_route_addr(&self, _route_id: &str, _failed_addr: SocketAddr) -> bool {
+        match self._never {}
+    }
+
+    pub fn trigger_background_recovery(&self) {
         match self._never {}
     }
 
@@ -1881,6 +2992,7 @@ mod tests {
             register_delay_ms: AtomicU64,
             route_register_delay_ms: AtomicU64,
             fail_next_delete: AtomicBool,
+            next_ephemeral_port: AtomicU64,
         }
 
         impl MockFabricState {
@@ -1888,6 +3000,7 @@ mod tests {
                 Arc::new(Self {
                     expected_token: expected_token.map(str::to_owned),
                     lease_ttl_secs,
+                    next_ephemeral_port: AtomicU64::new(41001),
                     ..Self::default()
                 })
             }
@@ -1895,6 +3008,7 @@ mod tests {
             async fn simulate_restart(&self) {
                 self.businesses.lock().await.clear();
                 self.routes.lock().await.clear();
+                self.next_ephemeral_port.fetch_add(1000, Ordering::SeqCst);
             }
         }
 
@@ -2182,7 +3296,8 @@ mod tests {
                         return;
                     }
                     let listen_addr = req.bind_local.unwrap_or_else(|| {
-                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41001)
+                        let port = state.next_ephemeral_port.fetch_add(1, Ordering::SeqCst) as u16;
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
                     });
                     let resp = RegisterRouteResponse {
                         route_id: req.route_id.clone(),
@@ -2713,6 +3828,314 @@ mod tests {
                 "fabricd must have zero orphaned routes after concurrent register + shutdown"
             );
             assert!(client.tracked_route_ids().await.is_empty());
+
+            server.stop().await;
+        }
+
+        #[test]
+        fn deterministic_route_id_is_valid_stable_and_path_safe() {
+            let messy = [
+                ("mh-exit", "exit-hk-1", "100.64.0.22:18443"),
+                ("mh-hop", "../etc/passwd", "100.64.0.30:18443"),
+                ("mh-exit", "中文..node/name?x=1", "[fd72:6f6f:6d6c::2]:18443"),
+                ("mh-exit", "", "10.200.0.2:18443"),
+                ("mh-exit", &"a".repeat(200), "100.64.0.99:18443"),
+            ];
+            for (prefix, node, addr) in messy {
+                let id1 = deterministic_route_id(prefix, node, addr);
+                let id2 = deterministic_route_id(prefix, node, addr);
+                assert_eq!(id1, id2);
+                assert!(
+                    is_valid_route_id(&id1),
+                    "deterministic_route_id({prefix}, {node}, {addr}) produced invalid id `{id1}`"
+                );
+            }
+            let a = deterministic_route_id("mh-exit", "exit-hk-1", "100.64.0.22:18443");
+            let b = deterministic_route_id("mh-exit", "exit-hk-1", "100.64.0.23:18443");
+            assert_ne!(a, b, "distinct target addresses must produce distinct route_ids");
+        }
+
+        #[tokio::test]
+        async fn reconcile_routes_registers_once_updates_removes_stale_and_tolerates_partial_failure()
+        {
+            let state = MockFabricState::new(None, 60);
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+
+            let client = FabricClientHandle::detect_and_connect_with_config(
+                FabricClientConfig::for_socket(&server.socket_path),
+            )
+            .await
+            .unwrap();
+
+            let addr_a: SocketAddr = "100.64.0.10:18443".parse().unwrap();
+            let addr_b: SocketAddr = "100.64.0.11:18443".parse().unwrap();
+            let addr_c: SocketAddr = "100.64.0.12:18443".parse().unwrap();
+            let addr_denied: SocketAddr = "198.51.100.99:18443".parse().unwrap();
+
+            client
+                .set_policy(FabricBusinessPolicy {
+                    allowed_targets: vec![
+                        addr_a.to_string(),
+                        addr_b.to_string(),
+                        addr_c.to_string(),
+                    ],
+                    allowed_peers: vec![
+                        "exit-a".into(),
+                        "exit-b".into(),
+                        "exit-c".into(),
+                    ],
+                    ..Default::default()
+                })
+                .await;
+
+            let mk_req = |prefix: &str, node: &str, addr: SocketAddr, generation: u64| {
+                let id = deterministic_route_id(prefix, node, &addr.to_string());
+                let mut req =
+                    RegisterRouteRequest::tcp(DEFAULT_BUSINESS_ID, id, node, addr.to_string());
+                req.network_scope = NetworkScope::PrivateIntranet;
+                req.dataplane_mode = RouteDataplaneMode::Splice;
+                req.generation = generation;
+                req
+            };
+
+            // 1. Initial reconcile registers both routes once and populates live lookup map.
+            let r1 = client
+                .reconcile_routes(vec![
+                    mk_req("mh-exit", "exit-a", addr_a, 1),
+                    mk_req("mh-exit", "exit-b", addr_b, 1),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(
+                r1,
+                ReconcileReport {
+                    kept: 0,
+                    registered: 2,
+                    updated: 0,
+                    unregistered: 0,
+                    failed: 0,
+                }
+            );
+            assert_eq!(state.route_register_calls.load(Ordering::SeqCst), 2);
+            let listen_a = client
+                .lookup_local_listen_addr(addr_a)
+                .expect("route A must be live");
+            let listen_b = client
+                .lookup_local_listen_addr(addr_b)
+                .expect("route B must be live");
+            assert_ne!(listen_a, listen_b);
+
+            // 2. Second reconcile with unchanged routes (even with bumped generation) does ZERO RPCs!
+            let r2 = client
+                .reconcile_routes(vec![
+                    mk_req("mh-exit", "exit-a", addr_a, 99),
+                    mk_req("mh-exit", "exit-b", addr_b, 99),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(
+                r2,
+                ReconcileReport {
+                    kept: 2,
+                    registered: 0,
+                    updated: 0,
+                    unregistered: 0,
+                    failed: 0,
+                }
+            );
+            assert_eq!(
+                state.route_register_calls.load(Ordering::SeqCst),
+                2,
+                "steady-state reconcile must NOT re-register unchanged live routes"
+            );
+
+            // 3. Topology change: remove A, keep B, add C + one policy-denied target.
+            //    Denied route fails gracefully without blocking B or C!
+            let r3 = client
+                .reconcile_routes(vec![
+                    mk_req("mh-exit", "exit-b", addr_b, 100),
+                    mk_req("mh-exit", "exit-c", addr_c, 100),
+                    mk_req("mh-exit", "exit-c", addr_denied, 100),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(
+                r3,
+                ReconcileReport {
+                    kept: 1,
+                    registered: 1,
+                    updated: 0,
+                    unregistered: 1,
+                    failed: 1,
+                }
+            );
+            assert_eq!(client.lookup_local_listen_addr(addr_a), None);
+            assert_eq!(client.lookup_local_listen_addr(addr_b), Some(listen_b));
+            assert!(client.lookup_local_listen_addr(addr_c).is_some());
+            assert_eq!(client.lookup_local_listen_addr(addr_denied), None);
+
+            client.shutdown().await;
+            assert!(client.active_routes().is_empty());
+            server.stop().await;
+        }
+
+        #[tokio::test]
+        async fn replay_routes_after_fabricd_restart_refreshes_live_ephemeral_local_listen_addr() {
+            let state = MockFabricState::new(Some("tok-replay"), 60);
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+
+            let mut cfg = FabricClientConfig::for_socket(&server.socket_path);
+            cfg.auth_token = Some("tok-replay".into());
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .unwrap();
+
+            let target: SocketAddr = "100.64.0.55:18443".parse().unwrap();
+            client
+                .set_policy(FabricBusinessPolicy {
+                    allowed_targets: vec![target.to_string()],
+                    allowed_peers: vec!["exit-sg-2".into()],
+                    ..Default::default()
+                })
+                .await;
+
+            let reg = client
+                .register_tcp_route(
+                    "mh-exit-sg2",
+                    "exit-sg-2",
+                    target.to_string(),
+                    None,
+                    LinkDirection::Unidirectional,
+                    NetworkScope::PrivateIntranet,
+                )
+                .await
+                .unwrap();
+            let first_listen = reg.local_listen_addr;
+            assert_eq!(client.lookup_local_listen_addr(target), Some(first_listen));
+
+            // Simulate `fabricd` restart: loses all businesses/routes and allocates new ephemeral
+            // ports (+1000 offset) on subsequent route registration.
+            state.simulate_restart().await;
+            let hb = client.heartbeat_once().await.unwrap();
+            assert_eq!(hb.active_routes, 1);
+
+            let refreshed_listen = client
+                .lookup_local_listen_addr(target)
+                .expect("live route table must be repopulated after replay");
+            assert_ne!(
+                refreshed_listen, first_listen,
+                "replay_routes MUST refresh local_listen_addr to the newly bound ephemeral port"
+            );
+            let active = client.lookup_active_route("mh-exit-sg2").unwrap();
+            assert_eq!(active.local_listen_addr, refreshed_listen);
+            assert!(active.kernel_fastpath);
+
+            // Stopping mock fabricd completely -> next heartbeat gets ConnectionRefused ->
+            // immediately clears stale live_routes so data plane never dials dead loopback ports.
+            server.stop().await;
+            let _ = client.heartbeat_once().await;
+            assert_eq!(
+                client.lookup_local_listen_addr(target),
+                None,
+                "stale live route entries must be cleared immediately when fabricd becomes unreachable"
+            );
+
+            client.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn codex_audit_regressions_heal_invalidated_route_prevent_replay_resurrection_and_enforce_prefix()
+        {
+            let state = MockFabricState::new(None, 60);
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+
+            let client = FabricClientHandle::detect_and_connect_with_config(
+                FabricClientConfig::for_socket(&server.socket_path),
+            )
+            .await
+            .unwrap();
+
+            let target_a: SocketAddr = "100.64.0.61:18443".parse().unwrap();
+            let target_b: SocketAddr = "100.64.0.62:18443".parse().unwrap();
+
+            // 1. Register manual route + managed route for the SAME target_a:
+            //    `lookup_managed_tcp_route_by_target(&["mh-exit-"], target_a)` must pick ONLY
+            //    the managed route even though `"aaa-manual"` sorts lexicographically earlier!
+            let manual_resp = client
+                .register_tcp_route(
+                    "aaa-manual",
+                    "exit-a",
+                    target_a.to_string(),
+                    None,
+                    LinkDirection::Unidirectional,
+                    NetworkScope::PrivateIntranet,
+                )
+                .await
+                .unwrap();
+            let managed_id = deterministic_route_id("mh-exit", "exit-a", &target_a.to_string());
+            let mut managed_req = RegisterRouteRequest::tcp(
+                DEFAULT_BUSINESS_ID,
+                managed_id.clone(),
+                "exit-a",
+                target_a.to_string(),
+            );
+            managed_req.network_scope = NetworkScope::PrivateIntranet;
+
+            // Prefix boundary enforcement on additions: desired route outside `["mh-exit-"]`
+            // must be rejected as `failed` without touching `"aaa-manual"`!
+            let mut out_of_scope = RegisterRouteRequest::tcp(
+                DEFAULT_BUSINESS_ID,
+                "other-prefix-route",
+                "exit-b",
+                target_b.to_string(),
+            );
+            out_of_scope.network_scope = NetworkScope::PrivateIntranet;
+            let rep = client
+                .reconcile_managed_routes(&["mh-exit-"], vec![managed_req.clone(), out_of_scope])
+                .await
+                .unwrap();
+            assert_eq!(rep.registered, 1);
+            assert_eq!(rep.failed, 1);
+            assert!(client.lookup_active_route("other-prefix-route").is_none());
+
+            let picked = client
+                .lookup_managed_tcp_route_by_target(&["mh-exit-"], target_a)
+                .expect("managed lookup must find mh-exit-* route");
+            assert_eq!(picked.route_id, managed_id);
+            assert_ne!(picked.local_listen_addr, manual_resp.local_listen_addr);
+
+            // 2. Finding #3: invalidating a live route while lease is STILL valid must be healed
+            //    by a successful `heartbeat_once()`!
+            let old_listen = picked.local_listen_addr;
+            assert!(client.invalidate_live_route_addr(&managed_id, old_listen));
+            assert!(client.lookup_active_route(&managed_id).is_none());
+            client.heartbeat_once().await.unwrap();
+            let healed = client
+                .lookup_active_route(&managed_id)
+                .expect("healthy heartbeat must restore invalidated live route");
+            assert_ne!(healed.local_listen_addr, old_listen);
+
+            // 3. Finding #8: a route whose DELETE failed transiently must NOT be resurrected
+            //    when `fabricd` restarts and lease replay runs!
+            state.fail_next_delete.store(true, Ordering::SeqCst);
+            let _ = client.unregister_route("aaa-manual").await.unwrap_err();
+            assert!(client.lookup_active_route("aaa-manual").is_none());
+            state.simulate_restart().await;
+            client.heartbeat_once().await.unwrap();
+            assert!(
+                !state.routes.lock().await.contains_key("aaa-manual"),
+                "obsolete route with prior failed DELETE must NOT be resurrected by lease replay"
+            );
+            assert!(
+                state.routes.lock().await.contains_key(&managed_id),
+                "desired managed route must survive lease replay"
+            );
+
+            // 4. Finding #9: after shutdown, all live lookups immediately return None/empty.
+            client.shutdown().await;
+            assert!(client.lookup_active_route(&managed_id).is_none());
+            assert!(client.lookup_local_listen_addr(target_a).is_none());
+            assert!(client.active_routes().is_empty());
 
             server.stop().await;
         }

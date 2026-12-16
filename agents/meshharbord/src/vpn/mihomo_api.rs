@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures::stream::{self, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -370,20 +370,90 @@ pub struct MihomoConnectionsSnapshot {
     pub connections: Vec<LocalVpnLiveConnection>,
 }
 
-#[derive(Debug, Deserialize)]
-struct MihomoRuleWire {
+fn default_rule_size() -> i64 {
+    -1
+}
+
+/// Typed compiled routing rule entry returned by Mihomo `GET /rules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoRuleEntry {
     #[serde(rename = "type", default)]
-    kind: String,
+    pub rule_type: String,
     #[serde(default)]
-    payload: String,
+    pub payload: String,
     #[serde(default)]
-    proxy: String,
+    pub proxy: String,
+    #[serde(default = "default_rule_size")]
+    pub size: i64,
+}
+
+impl MihomoRuleEntry {
+    pub fn to_rule_string(&self) -> String {
+        let canonical_type: std::borrow::Cow<'_, str> = match self.rule_type.trim() {
+            "Domain" => "DOMAIN".into(),
+            "DomainSuffix" => "DOMAIN-SUFFIX".into(),
+            "DomainKeyword" => "DOMAIN-KEYWORD".into(),
+            "DomainRegex" => "DOMAIN-REGEX".into(),
+            "DomainWildcard" => "DOMAIN-WILDCARD".into(),
+            "GeoSite" => "GEOSITE".into(),
+            "GeoIP" => "GEOIP".into(),
+            "IPCIDR" => "IP-CIDR".into(),
+            "IPCIDR6" => "IP-CIDR6".into(),
+            "SrcIPCIDR" => "SRC-IP-CIDR".into(),
+            "SrcPort" => "SRC-PORT".into(),
+            "DstPort" => "DST-PORT".into(),
+            "ProcessName" => "PROCESS-NAME".into(),
+            "ProcessPath" => "PROCESS-PATH".into(),
+            "RuleSet" => "RULE-SET".into(),
+            "Network" => "NETWORK".into(),
+            "Match" => "MATCH".into(),
+            other => other.to_ascii_uppercase().into(),
+        };
+        if self.payload.is_empty() {
+            format!("{canonical_type},{}", self.proxy)
+        } else {
+            format!("{canonical_type},{},{}", self.payload, self.proxy)
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct MihomoRulesWire {
     #[serde(default)]
-    rules: Vec<MihomoRuleWire>,
+    rules: Vec<MihomoRuleEntry>,
+}
+
+/// Typed rule-provider metadata entry returned by Mihomo `GET /providers/rules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MihomoRuleProviderEntry {
+    pub name: String,
+    pub behavior: String,
+    pub format: String,
+    pub vehicle_type: String,
+    pub rule_count: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoRuleProviderWire {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    behavior: String,
+    #[serde(default)]
+    format: String,
+    #[serde(rename = "vehicleType", default)]
+    vehicle_type: String,
+    #[serde(rename = "ruleCount", default)]
+    rule_count: u64,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoRuleProvidersWire {
+    #[serde(default)]
+    providers: HashMap<String, MihomoRuleProviderWire>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -593,6 +663,8 @@ impl MihomoRuntimeHandle {
         let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
         let url = format!("{}/version", self.ctrl_base_url);
         let mut last_err = String::from("controller not ready yet");
+        let mut version_ready = false;
+        let mut version_display: Option<String> = None;
 
         while Instant::now() < deadline {
             if let Some(reason) = self.try_check_exited() {
@@ -605,39 +677,61 @@ impl MihomoRuntimeHandle {
                 }
             }
 
-            match self
-                .http
-                .get(&url)
-                .bearer_auth(&self.ctrl_secret)
-                .timeout(Duration::from_millis(800))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    let parsed = resp.json::<MihomoVersionResp>().await.ok();
-                    let display = parsed.and_then(|v| {
-                        let ver = v.version.trim();
-                        if ver.is_empty() {
-                            return None;
-                        }
-                        if let Some(ed) = v.edition.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                            Some(format!("{ver} ({ed})"))
-                        } else if v.meta {
-                            Some(format!("{ver} (itachi-tls-fallback)"))
-                        } else {
-                            Some(ver.to_string())
-                        }
-                    });
-                    return Ok(display);
-                }
-                Ok(resp) => {
-                    last_err = format!("HTTP {}", resp.status());
-                }
-                Err(e) => {
-                    last_err = e.to_string();
+            if !version_ready {
+                match self
+                    .http
+                    .get(&url)
+                    .bearer_auth(&self.ctrl_secret)
+                    .timeout(Duration::from_millis(800))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let parsed = resp.json::<MihomoVersionResp>().await.ok();
+                        version_display = parsed.and_then(|v| {
+                            let ver = v.version.trim();
+                            if ver.is_empty() {
+                                return None;
+                            }
+                            if let Some(ed) =
+                                v.edition.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                Some(format!("{ver} ({ed})"))
+                            } else if v.meta {
+                                Some(format!("{ver} (itachi-tls-fallback)"))
+                            } else {
+                                Some(ver.to_string())
+                            }
+                        });
+                        version_ready = true;
+                    }
+                    Ok(resp) => {
+                        last_err = format!("HTTP {}", resp.status());
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // Mihomo's `hub.ApplyConfig` starts the HTTP controller (`applyRoute`) BEFORE
+            // `executor.ApplyConfig` finishes `ca.ResetCertificate()` and calls
+            // `tunnel.UpdateRulesAndProxies(...)`. Confirm `/proxies` is populated so
+            // callers never observe the transient empty-table startup window.
+            if version_ready {
+                match self.get_proxies().await {
+                    Ok(snap) if !snap.proxies.is_empty() => {
+                        return Ok(version_display);
+                    }
+                    Ok(_) => {
+                        last_err = "proxies table not populated yet".to_string();
+                    }
+                    Err(e) => {
+                        last_err = format!("GET /proxies: {e}");
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         bail!(
             "Mihomo controller on {} did not become ready within {:?}: {last_err}",
@@ -716,6 +810,7 @@ impl MihomoRuntimeHandle {
             .http
             .put(&url)
             .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(30))
             .json(&json!({ "path": config_path.to_string_lossy() }))
             .send()
             .await
@@ -1126,9 +1221,8 @@ impl MihomoRuntimeHandle {
         Ok(())
     }
 
-    /// Fetch active compiled rules from `GET /rules`.
-    #[allow(dead_code)]
-    pub async fn get_rules(&self) -> Result<Vec<String>> {
+    /// Fetch active compiled rules from `GET /rules` as typed `{ type, payload, proxy, size }` entries.
+    pub async fn get_rules(&self) -> Result<Vec<MihomoRuleEntry>> {
         let url = format!("{}/rules", self.ctrl_base_url);
         let resp = self
             .http
@@ -1138,20 +1232,75 @@ impl MihomoRuntimeHandle {
             .await
             .context("Mihomo GET /rules")?;
         if !resp.status().is_success() {
-            bail!("Mihomo GET /rules returned HTTP {}", resp.status());
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo GET /rules returned HTTP {status}: {body}");
         }
         let wire: MihomoRulesWire = resp.json().await.context("parse Mihomo /rules JSON")?;
-        Ok(wire
-            .rules
+        Ok(wire.rules)
+    }
+
+    /// Fetch live rule-provider status from `GET /providers/rules` sorted deterministically by `name`.
+    pub async fn get_rule_providers(&self) -> Result<Vec<MihomoRuleProviderEntry>> {
+        let url = format!("{}/providers/rules", self.ctrl_base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .send()
+            .await
+            .context("Mihomo GET /providers/rules")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo GET /providers/rules returned HTTP {status}: {body}");
+        }
+        let wire: MihomoRuleProvidersWire = resp
+            .json()
+            .await
+            .context("parse Mihomo /providers/rules JSON")?;
+        let mut out: Vec<MihomoRuleProviderEntry> = wire
+            .providers
             .into_iter()
-            .map(|r| {
-                if r.payload.is_empty() {
-                    format!("{},{}", r.kind, r.proxy)
+            .map(|(key, entry)| MihomoRuleProviderEntry {
+                name: if entry.name.trim().is_empty() {
+                    key
                 } else {
-                    format!("{},{},{}", r.kind, r.payload, r.proxy)
-                }
+                    entry.name
+                },
+                behavior: entry.behavior,
+                format: entry.format,
+                vehicle_type: entry.vehicle_type,
+                rule_count: entry.rule_count,
+                updated_at: entry.updated_at,
             })
-            .collect())
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Force-refresh a named rule provider via `PUT /providers/rules/{url_encoded_name}`.
+    pub async fn refresh_rule_provider(&self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            bail!("rule provider name cannot be blank");
+        }
+        let enc = percent_encode_path_segment(trimmed);
+        let url = format!("{}/providers/rules/{enc}", self.ctrl_base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("Mihomo PUT /providers/rules/{trimmed}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo refresh_rule_provider({trimmed}) returned HTTP {status}: {body}");
+        }
+        Ok(())
     }
 
     /// Gracefully terminate Mihomo (SIGTERM -> 3s wait -> hard kill) and reap child + log tasks.
@@ -1776,6 +1925,34 @@ mod tests {
         );
         assert!(rendered.tls_fallback_enabled);
 
+        // Pre-seed valid local rule-provider cache files under `home_dir/ruleset/*.yaml`
+        // matching each provider's declared behavior so Mihomo loads all 50 canonical
+        // XBoard rule-providers deterministically from disk without touching GitHub in CI.
+        let ruleset_dir = home_dir.join("ruleset");
+        std::fs::create_dir_all(&ruleset_dir).unwrap();
+        if let Some(obj) = super::super::mihomo_config::default_xboard_rule_providers().as_object()
+        {
+            for (_name, spec) in obj {
+                if let Some(rel_path) = spec.get("path").and_then(|v| v.as_str()) {
+                    let clean_rel = rel_path.trim_start_matches("./");
+                    let dest = home_dir.join(clean_rel);
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent).unwrap();
+                    }
+                    let behavior = spec
+                        .get("behavior")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("classical");
+                    let body = match behavior {
+                        "domain" => "payload:\n  - '+.example.invalid'\n",
+                        "ipcidr" => "payload:\n  - '198.51.100.0/24'\n",
+                        _ => "payload:\n  - DOMAIN-SUFFIX,example.invalid\n",
+                    };
+                    std::fs::write(&dest, body).unwrap();
+                }
+            }
+        }
+
         let cfg_path = home_dir.join("config.yaml");
         std::fs::write(&cfg_path, &rendered.yaml).unwrap();
 
@@ -1826,8 +2003,161 @@ mod tests {
             .expect("DELETE /connections");
         let rules = handle.get_rules().await.expect("GET /rules");
         assert!(!rules.is_empty());
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.rule_type.eq_ignore_ascii_case("Match") && r.proxy == "🐟 漏网之鱼"),
+            "expected terminal MATCH rule targeting 🐟 漏网之鱼"
+        );
+        let providers = handle
+            .get_rule_providers()
+            .await
+            .expect("GET /providers/rules");
+        assert_eq!(
+            providers.len(),
+            50,
+            "expected all 50 canonical XBoard rule-providers in live Mihomo"
+        );
+        assert!(
+            providers.iter().all(|p| p.rule_count >= 1),
+            "every pre-seeded canonical rule-provider must load >= 1 rule in live Mihomo: {providers:?}"
+        );
 
         handle.stop_and_wait().await;
         assert!(!handle.is_alive().await);
+    }
+
+    #[tokio::test]
+    async fn rules_and_rule_providers_api_parses_typed_entries_and_refreshes_encoded_names() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    recorded_req.lock().await.push(first_line.clone());
+
+                    let resp = if first_line.starts_with("GET /rules ") {
+                        let body = json!({
+                            "rules": [
+                                {
+                                    "index": 0,
+                                    "type": "DomainSuffix",
+                                    "payload": "itachi.fans",
+                                    "proxy": "DIRECT",
+                                    "size": -1
+                                },
+                                {
+                                    "index": 1,
+                                    "type": "RuleSet",
+                                    "payload": "rs-openai",
+                                    "proxy": "OpenAI · ChatGPT",
+                                    "size": 23
+                                }
+                            ]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if first_line.starts_with("GET /providers/rules ") {
+                        let body = json!({
+                            "providers": {
+                                "rs-openai": {
+                                    "name": "rs-openai",
+                                    "behavior": "Domain",
+                                    "format": "YamlRule",
+                                    "vehicleType": "HTTP",
+                                    "ruleCount": 23,
+                                    "updatedAt": "2026-12-16T08:00:00Z"
+                                },
+                                "cncidr": {
+                                    "behavior": "IPCIDR",
+                                    "format": "YamlRule",
+                                    "vehicleType": "HTTP",
+                                    "ruleCount": 4812,
+                                    "updatedAt": "2026-12-16T07:55:00Z"
+                                }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if first_line.starts_with("PUT /providers/rules/rs-openai ")
+                        || first_line.starts_with("PUT /providers/rules/my%20set%20%F0%9F%9B%A1 ")
+                    {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+
+        // 1. GET /rules -> typed `{ type, payload, proxy, size }`
+        let rules = handle.get_rules().await.unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].rule_type, "DomainSuffix");
+        assert_eq!(rules[0].payload, "itachi.fans");
+        assert_eq!(rules[0].proxy, "DIRECT");
+        assert_eq!(rules[0].size, -1);
+        assert_eq!(rules[0].to_rule_string(), "DOMAIN-SUFFIX,itachi.fans,DIRECT");
+        assert_eq!(rules[1].rule_type, "RuleSet");
+        assert_eq!(rules[1].payload, "rs-openai");
+        assert_eq!(rules[1].size, 23);
+        assert_eq!(
+            rules[1].to_rule_string(),
+            "RULE-SET,rs-openai,OpenAI · ChatGPT"
+        );
+        let serialized_rule = serde_json::to_value(&rules[1]).unwrap();
+        assert_eq!(serialized_rule["type"], "RuleSet");
+        assert_eq!(serialized_rule["size"], 23);
+
+        // 2. GET /providers/rules -> deterministically sorted `{ name, behavior, format, vehicle_type, rule_count, updated_at }`
+        let providers = handle.get_rule_providers().await.unwrap();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].name, "cncidr");
+        assert_eq!(providers[0].behavior, "IPCIDR");
+        assert_eq!(providers[0].vehicle_type, "HTTP");
+        assert_eq!(providers[0].rule_count, 4812);
+        assert_eq!(providers[1].name, "rs-openai");
+        assert_eq!(providers[1].rule_count, 23);
+        let serialized_prov = serde_json::to_value(&providers[1]).unwrap();
+        assert_eq!(serialized_prov["vehicle_type"], "HTTP");
+        assert_eq!(serialized_prov["rule_count"], 23);
+        assert_eq!(serialized_prov["updated_at"], "2026-12-16T08:00:00Z");
+
+        // 3. PUT /providers/rules/{encoded}
+        handle.refresh_rule_provider("rs-openai").await.unwrap();
+        handle.refresh_rule_provider("my set 🛡").await.unwrap();
+        assert!(handle.refresh_rule_provider("   ").await.is_err());
+        assert!(handle.refresh_rule_provider("missing-set").await.is_err());
+
+        let reqs = recorded.lock().await.clone();
+        assert!(reqs.iter().any(|r| r.starts_with("PUT /providers/rules/rs-openai ")));
+        assert!(reqs
+            .iter()
+            .any(|r| r.starts_with("PUT /providers/rules/my%20set%20%F0%9F%9B%A1 ")));
+        srv.abort();
     }
 }

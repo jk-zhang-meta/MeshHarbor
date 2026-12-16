@@ -10302,6 +10302,32 @@ pub async fn cmd_vpn_sync_core() -> Result<localapi::LocalVpnStatus, String> {
     res
 }
 
+/// Smart Mesh VPN — force-refresh one (`Some(name)`) or all (`None`) Mihomo
+/// rule providers on demand via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_refresh_rule_provider(
+    name: Option<String>,
+) -> Result<localapi::LocalVpnStatus, String> {
+    const SURFACE: &str = "vpn_refresh_rule_provider";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let res = crate::localapi_pool::with_client(|c| {
+        let name = name.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let vpn = c.vpn_refresh_rule_provider(name).await?;
+            Ok(Ok(vpn))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?;
+    res
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct VpnEvalRuleReq {

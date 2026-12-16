@@ -48,11 +48,12 @@ pub use smart_route::{FlowLoadLease, TrafficClass};
 pub use topology::{CarrierBillingMode, NodeScheduleHint, TrafficPolicy};
 pub use types::{
     AsyncStream, BufferPool, ConditionalUnixMarkBinder, EngineStatusSnapshot, EntryLoadSummary,
-    ExitNodeCandidate, Ipv6Policy, MemoryProfile, MeshFlowClientAuth, NoopProtector,
-    NoopSocketBinder, OutboundStream, OverlayBridge, OverlayTcpDialer, RouteMode,
-    SelectedPathSummary, SharedOverlayBridge, SharedSocketBinder, SharedSocketProtector,
-    SocketBinder, SocketProtector, TargetAddr, TransportCaps, UnixMarkBinder, VpnStartConfig,
-    WindowsInterfaceBinder, binder_from_protector, is_mesh_overlay_ip, probe_so_mark_supported,
+    ExitNodeCandidate, FabricHardExhaustedError, FabricTransitDialer, Ipv6Policy, MemoryProfile,
+    MeshFlowClientAuth, NoopProtector, NoopSocketBinder, OutboundStream, OverlayBridge,
+    OverlayTcpDialer, RouteMode, SelectedPathSummary, SharedOverlayBridge, SharedSocketBinder,
+    SharedSocketProtector, SocketBinder, SocketProtector, TargetAddr, TransportCaps,
+    UnixMarkBinder, VpnStartConfig, WindowsInterfaceBinder, binder_from_protector,
+    is_mesh_overlay_ip, probe_so_mark_supported,
 };
 
 use crate::dns::{RoutingSnapshot, SplitDnsEngine};
@@ -748,7 +749,8 @@ impl VpnEngine {
         subscription::parse_and_compile_to_json(input)
     }
 
-    /// Probe latency (`GET /generate_204`) with bounded concurrency for every member of `group_name`.
+    /// Probe latency (`HEAD /generate_204` with `unified-delay: true`) with bounded concurrency
+    /// for every member of `group_name`.
     pub async fn probe_group_latencies(&self, group_name: &str) -> Result<Vec<OutboundLatency>> {
         let epoch_before = self.policy_groups.profile_epoch();
         let res = self.policy_groups.probe_group_latencies(group_name).await;
@@ -756,6 +758,30 @@ impl VpnEngine {
             let _pub_guard = self.publish_lock.lock();
             // Refresh cached IPv6 capability & group target lists ONLY if profile did not change
             // or purge while the probe was in flight (P1-10 + P1-11).
+            if !self.state.read().purged && self.policy_groups.profile_epoch() == epoch_before {
+                self.publish_routing_snapshot_locked(&_pub_guard, false);
+            }
+        }
+        res
+    }
+
+    /// Probe latency (`HEAD /generate_204` with `unified-delay: true`) for ONLY a single
+    /// requested member inside `group_name` (matching exact name or stripped `📍 ` prefix)
+    /// without calling monolithic `probe_group_latencies` or holding a group-wide single-flight lock.
+    pub async fn probe_single_member(
+        &self,
+        group_name: &str,
+        member_name: &str,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<OutboundLatency> {
+        let epoch_before = self.policy_groups.profile_epoch();
+        let res = self
+            .policy_groups
+            .probe_single_member(group_name, member_name, url, timeout_ms)
+            .await;
+        if res.is_ok() {
+            let _pub_guard = self.publish_lock.lock();
             if !self.state.read().purged && self.policy_groups.profile_epoch() == epoch_before {
                 self.publish_routing_snapshot_locked(&_pub_guard, false);
             }
@@ -1740,5 +1766,76 @@ mod tests {
             "previous domain's Fake-IP must NOT be recycled to beta.example immediately after restart"
         );
         engine.stop().await;
+    }
+
+    #[cfg(feature = "client-outbounds")]
+    #[tokio::test]
+    async fn vpn_engine_probe_single_member_delegates_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_port = srv_listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = srv_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    for _ in 0..2 {
+                        let Ok(n) = s.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let engine = VpnEngine::new(
+            MemoryProfile::Desktop,
+            Arc::new(DummyOverlay),
+            Arc::new(NoopSocketBinder),
+        );
+        let profile = CompiledProfile {
+            version: 1,
+            outbounds: vec![],
+            groups: vec![subscription::PolicyGroupConfig {
+                name: "Select".into(),
+                kind: subscription::PolicyGroupKind::Select,
+                proxies: vec!["DIRECT".into()],
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 50,
+            }],
+            rules: vec![],
+        };
+        let cfg = VpnStartConfig {
+            route_mode: RouteMode::Rule,
+            ipv6_policy: Ipv6Policy::BlockOnV4Only,
+            active_group: "Select".into(),
+            active_outbound: None,
+            enable_fake_ip: false,
+            enable_adblock: false,
+            domestic_dns: vec![],
+            remote_dns: vec![],
+            compiled_profile_json: Some(serde_json::to_string(&profile).unwrap()),
+            custom_rules: vec![],
+        };
+        engine.update_config(cfg).await.unwrap();
+
+        let url = format!("http://127.0.0.1:{srv_port}/generate_204");
+        let lat = engine
+            .probe_single_member("Select", "DIRECT", Some(&url), Some(2_000))
+            .await
+            .expect("VpnEngine::probe_single_member must succeed");
+        assert_eq!(lat.name, "DIRECT");
+        assert!(lat.rtt_ms.is_some());
+        assert!(lat.error.is_none());
+        srv.abort();
     }
 }

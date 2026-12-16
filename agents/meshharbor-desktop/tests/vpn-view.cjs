@@ -60,11 +60,27 @@ function parseHtmlVpnMeta() {
   const localModes = [...sec.matchAll(/data-vpn-local-mode="([^"]+)"/g)].map((m) => m[1]);
   const sortModes = [...sec.matchAll(/data-vpn-sort="([^"]+)"/g)].map((m) => m[1]);
   const proxyCols = [...sec.matchAll(/data-vpn-cols="([^"]+)"/g)].map((m) => m[1]);
+  const rulesSubs = [...sec.matchAll(/data-vpn-rules-sub="([^"]+)"/g)].map((m) => m[1]);
+  const adminRoleFilters = [...sec.matchAll(/data-vpn-admin-role="([^"]+)"/g)].map((m) => m[1]);
+  const adminNodeViews = [...sec.matchAll(/data-vpn-admin-nodes-view="([^"]+)"/g)].map((m) => m[1]);
   const ipv6Block = sec.match(/<select[^>]*id="vpn-ipv6-policy"[^>]*>([\s\S]*?)<\/select>/);
   assert.ok(ipv6Block, 'index.html must contain #vpn-ipv6-policy select');
   const ipv6Options = [...ipv6Block[1].matchAll(/<option[^>]*value="([^"]+)"/g)].map((m) => m[1]);
   const allIds = [...sec.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
-  return { sec, tabs, adminSubs, routeModes, localModes, sortModes, proxyCols, ipv6Options, allIds };
+  return {
+    sec,
+    tabs,
+    adminSubs,
+    routeModes,
+    localModes,
+    sortModes,
+    proxyCols,
+    rulesSubs,
+    adminRoleFilters,
+    adminNodeViews,
+    ipv6Options,
+    allIds,
+  };
 }
 
 function checkStaticContracts() {
@@ -115,6 +131,9 @@ function checkStaticContracts() {
   assert.deepEqual(meta.localModes, ['off', 'proxy', 'tun']);
   assert.deepEqual(meta.sortModes, ['default', 'latency', 'name']);
   assert.deepEqual(meta.proxyCols, ['auto', '2', '3', '4']);
+  assert.deepEqual(meta.rulesSubs, ['rules', 'providers']);
+  assert.deepEqual(meta.adminRoleFilters, ['all', 'entry', 'exit', 'both', 'none']);
+  assert.deepEqual(meta.adminNodeViews, ['cards', 'list']);
   assert.deepEqual(meta.ipv6Options, ['prefer_ipv4', 'dual_stack', 'disable']);
   for (const t of meta.tabs) {
     assert.ok(meta.allIds.includes('vpn-panel-' + t), `index.html missing #vpn-panel-${t}`);
@@ -129,6 +148,11 @@ function checkStaticContracts() {
   const homeHtml = slicePanelHtml(meta.sec, 'vpn-panel-home', 'id="vpn-panel-proxies"');
   assert.ok(!homeHtml.includes('vpn-home-preset'), 'Home must NOT contain #vpn-home-preset switcher');
   assert.ok(!homeHtml.includes('vpn-home-tpl-'), 'Home must NOT contain #vpn-home-tpl-* Routing Template card');
+  assert.ok(!homeHtml.includes('vpn-hero-identity'), 'Home must NOT contain removed .vpn-hero-identity top-left block');
+  assert.ok(!homeHtml.includes('id="vpn-hero-dot"'), 'Home must NOT contain removed #vpn-hero-dot');
+  assert.ok(!homeHtml.includes('id="vpn-stat-exit"'), 'Home must NOT contain removed #vpn-stat-exit');
+  assert.ok(!homeHtml.includes('id="vpn-client-zone-chip"'), 'Home must NOT contain removed #vpn-client-zone-chip');
+  assert.ok(!homeHtml.includes('id="vpn-stat-path"'), 'Home must NOT contain removed #vpn-stat-path');
   assert.ok(meta.sec.includes('id="vpn-hero-status-pill"'), 'Header must contain #vpn-hero-status-pill presence pill');
   assert.equal((homeHtml.match(/class="card vpn-hero-card"/g) || []).length, 1, 'Home must render Current Node Hero Card');
   assert.equal((homeHtml.match(/vpn-bento-card/g) || []).length, 2, 'Home must render balanced 2-column Band 3 utility cards (Website Test + IP Info)');
@@ -160,9 +184,7 @@ function checkStaticContracts() {
     'vpn-speed-svg',
     'vpn-spark-rx-line',
     'vpn-spark-tx-line',
-    'vpn-stat-exit',
-    'vpn-stat-path',
-    'vpn-client-zone-chip',
+    'vpn-home-proxy-title',
     'vpn-home-entry-loads',
     'vpn-btn-go-proxies',
     'vpn-btn-probe-home',
@@ -236,6 +258,25 @@ function checkStaticContracts() {
   assert.equal(i18nMod.MESSAGES.en['vpn.tab.admin'], 'Admin');
   assert.equal(i18nMod.MESSAGES['zh-CN']['vpn.tab.admin'], '管理');
 
+  // Rules panel: ShellCrash Yacd-meta Rules + Rule Providers sub-tabs, inline custom rule bar, dense table.
+  const rulesHtml = slicePanelHtml(meta.sec, 'vpn-panel-rules', 'id="vpn-panel-settings"');
+  for (const rId of [
+    'vpn-rules-subtabs',
+    'vpn-rules-count',
+    'vpn-rule-providers-count',
+    'vpn-btn-rule-add-toggle',
+    'vpn-btn-providers-update-all',
+    'vpn-rule-add-bar',
+    'vpn-rule-add-cancel',
+    'vpn-rules-subpanel-rules',
+    'vpn-rules-subpanel-providers',
+    'vpn-rule-providers-status',
+    'vpn-rule-providers-list',
+    'vpn-rule-providers-empty',
+  ]) {
+    assert.ok(rulesHtml.includes(`id="${rId}"`), `Rules panel missing #${rId}`);
+  }
+
   // Settings panel: 100% pure local client settings — 3 Apple grouped cards with full Clash Verge Rev parity!
   const settingsHtml = slicePanelHtml(meta.sec, 'vpn-panel-settings', 'id="vpn-panel-admin"');
   assert.equal((settingsHtml.match(/vpn-settings-card"/g) || []).length, 3, 'Settings must render 3 grouped Apple settings cards');
@@ -275,11 +316,28 @@ function checkStaticContracts() {
     assert.ok(!settingsHtml.includes(forbidden), `Settings panel must NOT contain ${forbidden}`);
   }
 
-  // Admin panel: contains all 4 sub-tabs & panels (nodes, transit, grants, templates).
+  // Admin panel: contains all 4 sub-tabs & panels (nodes master-detail + drawer, transit, grants, templates).
   const adminHtml = slicePanelHtml(meta.sec, 'vpn-panel-admin', null);
   for (const adminId of [
     'vpn-admin-subtabs',
     'vpn-panel-admin-nodes',
+    'vpn-admin-nodes-toolbar',
+    'vpn-admin-nodes-search',
+    'vpn-admin-nodes-role-filter',
+    'vpn-admin-nodes-view-toggle',
+    'vpn-admin-nodes-list',
+    'vpn-admin-node-drawer',
+    'vpn-admin-drawer-panel',
+    'vpn-admin-drawer-title',
+    'vpn-admin-drawer-sub',
+    'vpn-admin-drawer-close',
+    'vpn-admin-drawer-discard-bar',
+    'vpn-admin-drawer-keep',
+    'vpn-admin-drawer-discard',
+    'vpn-admin-drawer-body',
+    'vpn-admin-drawer-reset',
+    'vpn-admin-drawer-cancel',
+    'vpn-admin-drawer-save',
     'vpn-panel-admin-transit',
     'vpn-panel-admin-grants',
     'vpn-panel-admin-templates',
@@ -297,6 +355,7 @@ function checkStaticContracts() {
     'cmd_vpn_probe',
     'cmd_vpn_close_connections',
     'cmd_vpn_sync_core',
+    'cmd_vpn_refresh_rule_provider',
     'cmd_vpn_eval_rule',
     'cmd_vpn_site_test',
     'cmd_vpn_ip_info',
@@ -350,7 +409,15 @@ function checkStaticContracts() {
   assert.match(cssSrc, /\.vpn-entry-load-sub\s*\{/);
   assert.match(cssSrc, /\.vpn-entry-load-item\.is-card\s+\.vpn-entry-load-head\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*justify-content:\s*space-between;/);
   assert.match(cssSrc, /\.clash-node-quota-full\s*\{/);
+  assert.match(cssSrc, /\.clash-group-dots\s*\{/);
+  assert.match(cssSrc, /\.clash-status-dot\s*\{/);
+  assert.match(cssSrc, /\.vpn-rule-type-pill\s*\{/);
+  assert.match(cssSrc, /\.vpn-provider-card\s*\{/);
+  assert.match(cssSrc, /\.vpn-admin-node-item\s*\{/);
+  assert.match(cssSrc, /\.vpn-drawer-backdrop\s*\{/);
+  assert.match(cssSrc, /\.vpn-drawer-panel\s*\{/);
   assert.match(cssSrc, /\.vpn-admin-cap-section\s*\{/);
+  assert.ok(!cssSrc.includes('.vpn-hero-identity'), 'dead .vpn-hero-identity CSS must be removed');
   assert.ok(!cssSrc.includes('.vpn-target-bar'), 'dead .vpn-target-bar CSS must be removed');
   assert.ok(!cssSrc.includes('.vpn-summary-grid'), 'dead .vpn-summary-grid CSS must be removed');
   assert.ok(!cssSrc.includes('.vpn-home-tpl-footer'), 'dead .vpn-home-tpl-footer CSS must be removed');
@@ -481,7 +548,44 @@ function checkPureHelpers() {
   assert.equal(jpRegion.editable, false, 'url_test region group must not be editable');
 
   const sharedAuth = groups.find((g) => g.name === vpnMod.GROUP_SHARED_AUTH);
-  assert.deepEqual(sharedAuth.options, [vpnMod.GROUP_NODE_SELECT, 'DIRECT']);
+  assert.deepEqual(sharedAuth.options, ['📍 jp-01', '📍 jp-02', 'DIRECT']);
+  assert.ok(!sharedAuth.options.includes(vpnMod.GROUP_NODE_SELECT));
+  assert.ok(!sharedAuth.options.includes(vpnMod.GROUP_AUTO_SELECT));
+
+  // Daemon-compiled city group (e.g. `📍 Tokyo` from `Hyonix(TYO)`) is visible when its members are authorized exits!
+  const cityGroupCheck = vpnMod.buildVisibleTemplateGroups(
+    {
+      exits: [{ node_id: 'e-tyo', name: 'Hyonix(TYO)', region: 'JP', region_label: '🇯🇵 日本' }],
+      regions: [{ region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['e-tyo'], online_count: 1 }],
+    },
+    xboardTpl,
+    {},
+    {
+      groups: {
+        groups: [
+          { name: '📍 Tokyo', type: 'url-test', selected: 'Hyonix(TYO)', members: [{ name: 'Hyonix(TYO)' }, { name: 'secret-ungranted' }] },
+        ],
+      },
+    },
+  );
+  const tokyoCity = cityGroupCheck.find((g) => g.name === '📍 Tokyo');
+  assert.ok(tokyoCity, '📍 Tokyo city group from Hyonix(TYO) must be visible');
+  assert.deepEqual(tokyoCity.options, ['Hyonix(TYO)'], 'Unauthorized exits must be stripped from city group');
+
+  // Rust-builtin fallback running=true must NOT treat synthesized 0-count rule providers as live!
+  const rustBuiltinProviders = vpnMod.extractRuleProviders(
+    {
+      running: true,
+      gateway_mode: 'proxy',
+      core_engine: 'rust-builtin',
+      rule_providers: [{ name: 'rs-openai', behavior: 'domain', format: 'yaml', vehicle_type: 'HTTP', rule_count: 0, updated_at: '' }],
+    },
+    null,
+    [],
+  );
+  assert.equal(rustBuiltinProviders.length, 1);
+  assert.equal(rustBuiltinProviders[0].live, false);
+  assert.equal(rustBuiltinProviders[0].ruleCount, null);
 
   // Daemon-compiled group metadata overrides kind & selected while respecting authorized options.
   const daemonMetaGroups = vpnMod.buildVisibleTemplateGroups(
@@ -941,7 +1045,7 @@ function makeEl(tag = 'div', id = '') {
       (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn);
     },
     dispatchEvent(ev, payload) {
-      for (const fn of listeners.get(ev) || []) fn(payload || { preventDefault() {} });
+      for (const fn of listeners.get(ev) || []) fn(payload || { target: this, preventDefault() {}, stopPropagation() {} });
     },
     click() {
       this.dispatchEvent('click');
@@ -978,10 +1082,17 @@ function createHarness(opts = {}) {
     if (
       id.includes('btn') ||
       id === 'vpn-rule-add' ||
+      id === 'vpn-rule-add-cancel' ||
       id === 'vpn-transit-save' ||
       id === 'vpn-conn-refresh' ||
       id === 'vpn-info-tpl-link' ||
-      id === 'vpn-tab-admin'
+      id === 'vpn-tab-admin' ||
+      id === 'vpn-admin-drawer-close' ||
+      id === 'vpn-admin-drawer-keep' ||
+      id === 'vpn-admin-drawer-discard' ||
+      id === 'vpn-admin-drawer-reset' ||
+      id === 'vpn-admin-drawer-cancel' ||
+      id === 'vpn-admin-drawer-save'
     ) {
       tag = 'button';
     } else if (
@@ -1020,7 +1131,8 @@ function createHarness(opts = {}) {
       id === 'vpn-conn-search' ||
       id === 'vpn-rule-search' ||
       id === 'vpn-rule-test-input' ||
-      id === 'vpn-rule-input'
+      id === 'vpn-rule-input' ||
+      id === 'vpn-admin-nodes-search'
     ) {
       tag = 'input';
     }
@@ -1055,13 +1167,19 @@ function createHarness(opts = {}) {
     }
     if (
       id === 'vpn-tab-admin' ||
-      id === 'vpn-client-zone-chip' ||
       id === 'vpn-proxies-tpl-sha' ||
       id === 'vpn-info-tls-fallback' ||
       id === 'vpn-home-entry-loads' ||
       id === 'vpn-conn-entries-card' ||
       id === 'vpn-site-add-bar' ||
       id === 'vpn-ip-asn' ||
+      id === 'vpn-rule-add-bar' ||
+      id === 'vpn-rules-subpanel-providers' ||
+      id === 'vpn-rule-providers-status' ||
+      id === 'vpn-btn-providers-update-all' ||
+      id === 'vpn-admin-node-drawer' ||
+      id === 'vpn-admin-drawer-discard-bar' ||
+      id === 'vpn-admin-drawer-status-chip' ||
       id === 'vpn-error' ||
       id === 'vpn-notice' ||
       id === 'vpn-invited-gate'
@@ -1098,6 +1216,27 @@ function createHarness(opts = {}) {
   const proxyPresetBtns = ['xboard', 'none'].map((p) => Object.assign(makeEl('button'), { dataset: { vpnPreset: p } }));
   const sortBtns = meta.sortModes.map((s) => Object.assign(makeEl('button'), { dataset: { vpnSort: s } }));
   const proxyColsBtns = meta.proxyCols.map((c) => Object.assign(makeEl('button'), { dataset: { vpnCols: c } }));
+  const rulesSubtabs = meta.rulesSubs.map((sub, i) => {
+    const b = makeEl('button');
+    b.className = 'vpn-seg-btn' + (i === 0 ? ' active' : '');
+    b.dataset.vpnRulesSub = sub;
+    b.setAttribute('aria-selected', i === 0 ? 'true' : 'false');
+    return b;
+  });
+  const adminRoleFilterBtns = meta.adminRoleFilters.map((r, i) => {
+    const b = makeEl('button');
+    b.className = 'vpn-seg-btn' + (i === 0 ? ' active' : '');
+    b.dataset.vpnAdminRole = r;
+    b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+    return b;
+  });
+  const adminViewToggleBtns = meta.adminNodeViews.map((v, i) => {
+    const b = makeEl('button');
+    b.className = 'vpn-seg-btn' + (i === 0 ? ' active' : '');
+    b.dataset.vpnAdminNodesView = v;
+    b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+    return b;
+  });
 
   const storageMap = new Map(Object.entries(opts.initialStorage || {}));
   const localStorageMock = {
@@ -1132,13 +1271,19 @@ function createHarness(opts = {}) {
       if (sel === '#vpn-preset .vpn-seg-btn') return proxyPresetBtns;
       if (sel === '#vpn-group-sort .vpn-seg-btn') return sortBtns;
       if (sel === '#vpn-proxy-cols .vpn-seg-btn') return proxyColsBtns;
+      if (sel === '#vpn-rules-subtabs .vpn-seg-btn') return rulesSubtabs;
+      if (sel === '#vpn-admin-nodes-role-filter .vpn-seg-btn') return adminRoleFilterBtns;
+      if (sel === '#vpn-admin-nodes-view-toggle .vpn-seg-btn') return adminViewToggleBtns;
       return [];
     },
     addEventListener(ev, fn) {
       (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn);
     },
     dispatch(ev, detail) {
-      for (const fn of docListeners.get(ev) || []) fn({ type: ev, detail });
+      const eventObj = (detail && typeof detail === 'object' && ('key' in detail || 'target' in detail))
+        ? Object.assign({ type: ev, preventDefault() {} }, detail)
+        : { type: ev, detail, preventDefault() {} };
+      for (const fn of docListeners.get(ev) || []) fn(eventObj);
     },
   };
 
@@ -1207,6 +1352,9 @@ function createHarness(opts = {}) {
     proxyPresetBtns,
     sortBtns,
     proxyColsBtns,
+    rulesSubtabs,
+    adminRoleFilterBtns,
+    adminViewToggleBtns,
     localStorage: localStorageMock,
     storeListeners,
     invoked,
@@ -1769,8 +1917,10 @@ async function checkPerformanceActiveTabOnlyTransitPreservationAdminGrantsAndAut
   await flushMicrotasks();
   assert.equal(h.byId.get('vpn-groups-grid').replaceCount, 0, 'Hidden Proxies tab MUST NOT render while on Home');
   assert.equal(h.byId.get('vpn-rules-list').replaceCount, 0, 'Hidden Rules tab MUST NOT render while on Home');
-  assert.ok(!h.byId.get('vpn-stat-path').textContent.includes('po0-gz'), 'Non-admin Home path must NOT leak internal entry node names');
-  assert.ok(h.byId.get('vpn-stat-path').textContent.includes('42 ms'), 'Home path still shows protocol/RTT');
+  assert.equal(h.byId.get('vpn-stat-exit'), undefined, 'Removed top-left #vpn-stat-exit must not exist');
+  assert.equal(h.byId.get('vpn-stat-path'), undefined, 'Removed top-left #vpn-stat-path must not exist');
+  assert.equal(h.byId.get('vpn-client-zone-chip'), undefined, 'Removed top-left #vpn-client-zone-chip must not exist');
+  assert.ok(!collectText(h.byId.get('vpn-home-quick-node')).includes('po0-gz'), 'Non-admin Home selectors must NOT leak internal entry node names');
   assert.ok(h.byId.get('vpn-quota-text').textContent.includes('18.4 GB'));
 
   // 5s poll on Home MUST NOT rebuild hidden Proxies or Rules tabs!
@@ -1998,11 +2148,11 @@ async function checkHomeBentoSparklineCopyEnvAndConnectionsBreakdown() {
   assert.equal(h.api.getState().speedHistory.length, 30, 'Sparkline history must cap at 30 samples');
 
   // Ordinary (non-admin) users MUST NOT see entry node names or Multi-Entry Load Balancing on Home or Connections!
-  assert.equal(h.byId.get('vpn-client-zone-chip').hidden, false);
-  assert.ok(h.byId.get('vpn-client-zone-chip').textContent.includes('CN'));
+  assert.equal(h.byId.get('vpn-client-zone-chip'), undefined, 'Removed top-left zone chip must not exist on Home');
+  assert.equal(h.byId.get('vpn-stat-path'), undefined, 'Removed top-left path summary must not exist on Home');
   assert.equal(h.byId.get('vpn-home-entry-loads').hidden, true, 'Non-admin Home must hide #vpn-home-entry-loads');
   assert.equal(h.byId.get('vpn-home-entry-loads').children.length, 0, 'Non-admin Home must not render entry load items');
-  assert.ok(!h.byId.get('vpn-stat-path').textContent.includes('po0-gz'), 'Non-admin Home path must never leak entry node name');
+  assert.ok(!collectText(h.byId.get('vpn-home-quick-node')).includes('po0-gz'), 'Non-admin Home selectors must never leak entry node name');
 
   // Runtime rows + clickable Routing Template pill jumping to Proxies.
   assert.equal(h.byId.get('vpn-info-listen').textContent, '127.0.0.1:7890');
@@ -2355,8 +2505,12 @@ async function checkCodexP1P2FixesAndMihomoLiveConnections() {
   h.api.switchTab('admin');
   await flushMicrotasks();
 
-  // P2-3 on adminNodeDrafts: concurrent edit while saveAdminNode is in flight keeps dirty=true!
-  const hostInputs = findElements(h.byId.get('vpn-admin-nodes-list'), (el) => el.tagName === 'INPUT' && el.placeholder === 'jp1.example.com');
+  // P2-3 on adminNodeDrafts: click compact Master card to open slide-over drawer, then verify concurrent edit keeps dirty=true!
+  const masterCards = findElements(h.byId.get('vpn-admin-nodes-list'), (el) => el.classList.contains('vpn-admin-node-item'));
+  assert.ok(masterCards.length >= 1, 'Admin Nodes master list must render compact clickable cards');
+  masterCards[0].click();
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false, 'Clicking master node card must open detail drawer');
+  const hostInputs = findElements(h.byId.get('vpn-admin-drawer-body'), (el) => el.tagName === 'INPUT' && el.placeholder === 'jp1.example.com');
   hostInputs[0].value = 'v1.example.com';
   hostInputs[0].dispatchEvent('input');
   adminNodeSaveDef = makeDeferred();
@@ -2371,6 +2525,7 @@ async function checkCodexP1P2FixesAndMihomoLiveConnections() {
   assert.equal(h.api.getState().adminNodeDrafts.e1.dirty, true, 'P2-3: concurrent adminNode edit must stay dirty');
   assert.equal(h.api.getState().adminNodeDrafts.e1.vpn_public_host, 'v2.example.com', 'P2-3: concurrent adminNode edit must not be clobbered');
   h.api.getState().adminNodeDrafts.e1.dirty = false;
+  h.api.closeAdminNodeDrawer(true);
 
   // P2-3 + P2-2 on adminGrantDrafts: concurrent edit stays dirty AND polling resumes!
   h.api.switchAdminSubTab('grants');
@@ -2713,12 +2868,25 @@ async function checkPlanAAdminCarrierQuotaEntryCardsCoreLabelAndHardExhausted() 
   i18nMod.setLang('en', { syncNative: false });
   h.doc.dispatch('meshharbor:lang');
 
-  // 4. Admin -> Nodes & Protocols: Capacity & Carrier Quota fields, validation, dirty-lease + editRev, save, and calibrate/reset IPC!
+  // 4. Admin -> Nodes & Protocols: Compact Master-Detail list (ZERO inline form inputs!) -> Slide-Over Drawer with Capacity & Carrier Quota!
   h.api.switchTab('admin');
   await flushMicrotasks();
   const adminNodesList = h.byId.get('vpn-admin-nodes-list');
-  const capSections = findElements(adminNodesList, (el) => el.classList.contains('vpn-admin-cap-section'));
-  assert.equal(capSections.length, 1, 'Admin node card must render grouped Capacity & Carrier Quota section');
+  assert.equal(
+    findElements(adminNodesList, (el) => el.tagName === 'INPUT' || el.tagName === 'SELECT').length,
+    0,
+    'Master Admin Nodes list must stay compact with ZERO inline <input>/<select> clutter',
+  );
+  const adminMasterItems = findElements(adminNodesList, (el) => el.classList.contains('vpn-admin-node-item'));
+  assert.equal(adminMasterItems.length, 1);
+  assert.ok(collectText(adminMasterItems[0]).includes('420.0 GB / 500.0 GB'));
+  assert.ok(collectText(adminMasterItems[0]).includes('P65'));
+  // Click the Master card to open the Slide-Over Detail Drawer!
+  adminMasterItems[0].click();
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false, 'Clicking Admin node card must open detail drawer');
+  const drawerBody = h.byId.get('vpn-admin-drawer-body');
+  const capSections = findElements(drawerBody, (el) => el.classList.contains('vpn-admin-cap-section'));
+  assert.equal(capSections.length, 1, 'Admin node detail drawer must render grouped Capacity & Carrier Quota section');
   assert.ok(collectText(capSections[0]).includes('Capacity & Carrier Quota'));
   assert.ok(collectText(capSections[0]).includes('Soft ≥80%'));
   assert.ok(collectText(capSections[0]).includes('420.0 GB / 500.0 GB'));
@@ -2801,10 +2969,10 @@ async function checkPlanAAdminCarrierQuotaEntryCardsCoreLabelAndHardExhausted() 
   assert.equal(h.api.getState().adminNodeDrafts.e1.carrier_config.priority, '92');
   h.api.getState().adminNodeDrafts.e1.dirty = false;
 
-  // Inline Calibrate GB validation (negative rejected before IPC).
-  const calInput = findElements(adminNodesList, (el) => el.dataset && el.dataset.vpnCapCalInput === 'e1')[0];
-  const calBtn = findElements(adminNodesList, (el) => el.dataset && el.dataset.vpnCapCalApply === 'e1')[0];
-  const resetBtn = findElements(adminNodesList, (el) => el.dataset && el.dataset.vpnCapCalReset === 'e1')[0];
+  // Inline Calibrate GB validation (negative rejected before IPC) inside detail drawer.
+  const calInput = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalInput === 'e1')[0];
+  const calBtn = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalApply === 'e1')[0];
+  const resetBtn = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalReset === 'e1')[0];
   assert.ok(calInput && calBtn && resetBtn);
   calInput.value = '-5';
   calInput.dispatchEvent('input');
@@ -2825,10 +2993,11 @@ async function checkPlanAAdminCarrierQuotaEntryCardsCoreLabelAndHardExhausted() 
     reset: null,
   });
   assert.equal(h.api.hasActiveTimer(), true, 'Polling must resume after calibrateAdminNodeQuota');
-  assert.ok(collectText(h.byId.get('vpn-admin-nodes-list')).includes('Hard ≥95%'), 'Calibrated usage above 95% renders Hard badge');
+  assert.ok(collectText(drawerBody).includes('Hard ≥95%'), 'Calibrated usage above 95% renders Hard badge in drawer');
+  assert.ok(collectText(h.byId.get('vpn-admin-nodes-list')).includes('480.0 GB / 500.0 GB'), 'Master list refreshes calibrated quota');
 
   // Inline Reset button -> invokes cmd_vpn_admin_node_calibrate_quota({ reset: true }) and resumes polling!
-  const resetBtn2 = findElements(h.byId.get('vpn-admin-nodes-list'), (el) => el.dataset && el.dataset.vpnCapCalReset === 'e1')[0];
+  const resetBtn2 = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalReset === 'e1')[0];
   const beforeResetPoll = statusFetchCount;
   resetBtn2.click();
   await flushMicrotasks();
@@ -2838,7 +3007,8 @@ async function checkPlanAAdminCarrierQuotaEntryCardsCoreLabelAndHardExhausted() 
     usedBytesBilled: null,
     reset: true,
   });
-  assert.ok(collectText(h.byId.get('vpn-admin-nodes-list')).includes('Normal'), 'Reset usage restores Normal status badge');
+  assert.ok(collectText(drawerBody).includes('Normal'), 'Reset usage restores Normal status badge in drawer');
+  assert.ok(collectText(h.byId.get('vpn-admin-nodes-list')).includes('0 B / 500.0 GB'), 'Master list refreshes reset quota');
   assert.equal(h.api.hasActiveTimer(), true, 'Polling must resume after reset calibration');
   h.clock.advance(5000);
   await flushMicrotasks();
@@ -3097,12 +3267,13 @@ async function checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation() {
   const selectCountBeforePing = selectCalls.length;
   const probeCountBeforeSingle = probeCalls.length;
   const rttPills = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-rtt-pill'));
-  assert.ok(rttPills.length >= 1);
-  rttPills[0].click();
+  const jpPill = rttPills.find((el) => el.dataset.vpnNodePing === '📍 jp-01') || rttPills[0];
+  assert.ok(jpPill, 'Healthy jp-01 latency pill must render');
+  jpPill.click();
   await flushMicrotasks();
   assert.equal(selectCalls.length, selectCountBeforePing, 'Clicking latency pill must NOT switch selected node');
   assert.equal(probeCalls.length, probeCountBeforeSingle + 1, 'Clicking latency pill must invoke cmd_vpn_probe once for that node');
-  assert.equal(probeCalls[probeCalls.length - 1].proxy, rttPills[0].dataset.vpnNodePing, 'Single-node probe must pass exact proxy name');
+  assert.equal(probeCalls[probeCalls.length - 1].proxy, jpPill.dataset.vpnNodePing, 'Single-node probe must pass exact proxy name');
 
   // Hide Unavailable hides offline (`sg-off`) and timed-out (`hk-01`) node cards!
   h.byId.get('vpn-btn-hide-unavail').click();
@@ -3852,6 +4023,529 @@ async function checkSerializedProfileSyncConflictRebaseAndPerTargetProbeGenerati
   assert.equal(h.api.getState().delayMap['📍 node-b'], 19, 'Stale batch probe must NEVER overwrite newer single-node result');
 }
 
+async function checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin() {
+  // 1. Pure XBoard/router ordering, rule type classes, rule providers extraction, and Admin node filtering!
+  assert.ok(vpnMod.compareNodeNamesXboard('alpha-01', '香港-01') < 0, 'English names sort before Chinese names');
+  assert.ok(vpnMod.compareNodeNamesXboard('beta-01', 'DIRECT') < 0, 'DIRECT always sorts last');
+
+  const rawMembers = [
+    'DIRECT',
+    'REJECT',
+    vpnMod.GROUP_AUTO_SELECT,
+    '🇯🇵 日本',
+    '📍 tokyo-01',
+    'hk-edge-02',
+    'hk-edge-01',
+    '🇭🇰 香港',
+  ];
+  const sortedMembers = vpnMod.sortGroupMembersXboardOrder(rawMembers, {
+    regionNames: new Set(['🇯🇵 日本', '🇭🇰 香港']),
+    otherGroupNames: new Set([vpnMod.GROUP_AUTO_SELECT, '📍 tokyo-01']),
+  });
+  assert.deepEqual(
+    sortedMembers,
+    ['hk-edge-01', 'hk-edge-02', '📍 tokyo-01', '🇯🇵 日本', '🇭🇰 香港', vpnMod.GROUP_AUTO_SELECT, 'REJECT', 'DIRECT'],
+    'XBoard $choiceRank must order leaves -> 📍 city -> country -> meta groups -> REJECT -> DIRECT last',
+  );
+
+  const rawGroups = [
+    { name: vpnMod.GROUP_FINAL, kind: 'select' },
+    { name: '📺 YouTube', kind: 'select' },
+    { name: '📍 jp-01', kind: 'url-test' },
+    { name: '🇯🇵 日本', kind: 'url-test' },
+    { name: vpnMod.GROUP_DOMESTIC, kind: 'select' },
+    { name: vpnMod.GROUP_NODE_SELECT, kind: 'select' },
+    { name: vpnMod.GROUP_AUTO_SELECT, kind: 'url-test' },
+    { name: 'Anthropic · Claude', kind: 'select' },
+    { name: '🇭🇰 香港', kind: 'url-test' },
+  ];
+  const sortedGroupNames = vpnMod.sortGroupsRouterOrder(rawGroups).map((g) => g.name);
+  assert.deepEqual(
+    sortedGroupNames,
+    [
+      vpnMod.GROUP_NODE_SELECT,
+      vpnMod.GROUP_AUTO_SELECT,
+      '🇭🇰 香港',
+      '🇯🇵 日本',
+      '📍 jp-01',
+      '📺 YouTube',
+      'Anthropic · Claude',
+      vpnMod.GROUP_DOMESTIC,
+      vpnMod.GROUP_FINAL,
+    ],
+    'Router group order must be Meta -> Country -> 📍 City/Exit -> Business -> Catch-all/Fixed',
+  );
+
+  assert.equal(vpnMod.ruleTypeClass('DOMAIN-SUFFIX'), 'is-domain');
+  assert.equal(vpnMod.ruleTypeClass('RULE-SET'), 'is-ruleset');
+  assert.equal(vpnMod.ruleTypeClass('IP-CIDR'), 'is-ip');
+  assert.equal(vpnMod.ruleTypeClass('GEOIP'), 'is-geo');
+  assert.equal(vpnMod.ruleTypeClass('PROCESS-NAME'), 'is-other');
+  assert.equal(vpnMod.ruleTypeClass('MATCH'), 'is-match');
+
+  const extractedProviders = vpnMod.extractRuleProviders(
+    {
+      rule_providers: {
+        reject_domains: { behavior: 'domain', vehicleType: 'HTTP', ruleCount: 12450, updatedAt: '2026-12-16T08:00:00Z' },
+      },
+    },
+    {
+      rule_providers: {
+        reject_domains: { type: 'http', behavior: 'domain', format: 'mrs', url: 'https://example.com/reject.mrs' },
+      },
+    },
+    ['RULE-SET,reject_domains,🛑 广告拦截', 'RULE-SET,ai_domains,Anthropic · Claude'],
+  );
+  assert.equal(extractedProviders.length, 2, 'Must merge template, live status, and RULE-SET fallback providers');
+  assert.equal(extractedProviders.find((p) => p.name === 'reject_domains').ruleCount, 12450);
+  assert.equal(extractedProviders.find((p) => p.name === 'reject_domains').live, true);
+  assert.equal(extractedProviders.find((p) => p.name === 'ai_domains').behavior, 'domain');
+
+  const sampleAdminNodes = [
+    { node_id: 'n1', name: 'po0-gz', display_name: 'Guangzhou Edge', vpn_role: 'entry', vpn_region: 'CN', vpn_region_label: '🇨🇳 中国', overlay_ip: '100.64.0.1' },
+    { node_id: 'n2', name: 'tokyo-01', display_name: 'Tokyo Exit', vpn_role: 'exit', vpn_region: 'JP', vpn_region_label: '🇯🇵 日本', overlay_ip: '100.64.0.2' },
+    { node_id: 'n3', name: 'hk-relay', vpn_role: 'both', vpn_region: 'HK', vpn_region_label: '🇭🇰 香港', overlay_ip: '100.64.0.3' },
+    { node_id: 'n4', name: 'idle-box', vpn_role: 'none', vpn_region: '', overlay_ip: '100.64.0.4' },
+  ];
+  assert.equal(vpnMod.adminNodeDisplayName(sampleAdminNodes[0]), 'Guangzhou Edge');
+  assert.equal(vpnMod.adminNodeDisplayName(sampleAdminNodes[2]), 'hk-relay');
+  assert.equal(vpnMod.filterAdminNodes(sampleAdminNodes, {}, 'tokyo', 'all').length, 1);
+  assert.equal(vpnMod.filterAdminNodes(sampleAdminNodes, {}, '', 'entry').length, 1);
+  assert.equal(vpnMod.filterAdminNodes(sampleAdminNodes, {}, '', 'both').length, 1);
+  assert.equal(vpnMod.filterAdminNodes(sampleAdminNodes, {}, '', 'none').length, 1);
+
+  // 2. Runtime tests: Streaming Test All (expanded + collapsed dot strips + Home ⚡ Test), Rules & Rule Providers, Master-Detail Admin Drawer!
+  let vpnRunning = true;
+  let providerRefreshUnsupported = false;
+  let rejectRuleCount = 12450;
+  const providerRefreshCalls = [];
+  const pendingProbes = new Map();
+
+  const adminNodesFixture = () => [
+    {
+      node_id: 'n1',
+      name: 'po0-gz',
+      display_name: 'Guangzhou Entry',
+      overlay_ip: '100.64.0.10',
+      online: true,
+      vpn_role: 'entry',
+      vpn_region: 'CN',
+      vpn_region_label: '🇨🇳 广州',
+      vpn_public_host: 'gz.example.com',
+      vpn_flow_port: 18443,
+      vpn_traffic_multiplier: 1.0,
+      enabled_protocols: ['vless_reality'],
+      carrier_config: { priority: 80, billing_mode: 'bidirectional_2x', monthly_quota_bytes: 0, quota_reset_day: 1, soft_limit_pct: 80, hard_limit_pct: 95, traffic_policy: 'all' },
+      carrier_usage: { used_bytes_billed: 5 * vpnMod.BYTES_PER_GB, monthly_quota_bytes: 0, used_pct: 0, soft_throttled: false, hard_exhausted: false, days_remaining: 20 },
+    },
+    {
+      node_id: 'n2',
+      name: 'jp-tokyo-01',
+      display_name: 'Tokyo Exit Alpha',
+      overlay_ip: '100.64.0.11',
+      online: true,
+      vpn_role: 'exit',
+      vpn_region: 'JP',
+      vpn_region_label: '🇯🇵 日本',
+      vpn_public_host: 'jp.example.com',
+      vpn_flow_port: 18443,
+      vpn_traffic_multiplier: 1.5,
+      enabled_protocols: ['vless_reality', 'hysteria2'],
+      carrier_config: { priority: 90, billing_mode: 'single_leg_egress', monthly_quota_bytes: 2048 * vpnMod.BYTES_PER_GB, quota_reset_day: 1, soft_limit_pct: 80, hard_limit_pct: 95, traffic_policy: 'all' },
+      carrier_usage: { used_bytes_billed: 12 * vpnMod.BYTES_PER_GB, monthly_quota_bytes: 2048 * vpnMod.BYTES_PER_GB, used_pct: 0.6, soft_throttled: false, hard_exhausted: false, days_remaining: 20 },
+    },
+    {
+      node_id: 'n3',
+      name: 'off-node',
+      overlay_ip: '100.64.0.12',
+      online: false,
+      vpn_role: 'none',
+      vpn_region: '',
+      vpn_region_label: '',
+      vpn_public_host: '',
+      vpn_flow_port: 18443,
+      vpn_traffic_multiplier: 1.0,
+      enabled_protocols: [],
+      carrier_config: { priority: 50, billing_mode: 'bidirectional_2x', monthly_quota_bytes: 0, quota_reset_day: 1, soft_limit_pct: 80, hard_limit_pct: 95, traffic_policy: 'all' },
+      carrier_usage: null,
+    },
+  ];
+
+  const tplWithProviders = {
+    id: 'xboard',
+    name: 'Router Smart',
+    description: 'Router Smart template',
+    sha256: 'router-sha-99',
+    updated_at: '2026-12-16T08:00:00Z',
+    is_default: true,
+    groups: [
+      { name: vpnMod.GROUP_FINAL, category: 'base', default_target: vpnMod.GROUP_NODE_SELECT, preferred_candidates: [vpnMod.GROUP_NODE_SELECT, 'DIRECT'], offer_direct: true },
+      { name: 'Anthropic · Claude', category: 'ai', default_target: '🇯🇵 日本', preferred_candidates: ['🇯🇵 日本', '🇭🇰 香港', 'DIRECT'], offer_direct: true },
+    ],
+    rule_providers: {
+      reject_domains: { type: 'http', behavior: 'domain', format: 'mrs', url: 'https://rules.example.com/reject.mrs', interval: 86400 },
+      apple_cn: { type: 'file', behavior: 'domain', format: 'yaml', path: './ruleset/apple_cn.yaml' },
+    },
+    rules: [
+      'RULE-SET,reject_domains,🛑 广告拦截',
+      'DOMAIN-SUFFIX,anthropic.com,Anthropic · Claude',
+      'IP-CIDR,198.18.0.0/16,DIRECT,no-resolve',
+      'GEOIP,CN,🎯 全球直连',
+      'MATCH,🐟 漏网之鱼',
+    ],
+  };
+
+  const makeLiveStatus = () => defaultStatus({
+    running: vpnRunning,
+    gateway_mode: vpnRunning ? 'proxy' : 'off',
+    template_preset: 'xboard',
+    template_sha256: 'router-sha-99',
+    rule_providers: vpnRunning
+      ? {
+          reject_domains: { behavior: 'domain', vehicleType: 'HTTP', format: 'mrs', ruleCount: rejectRuleCount, updatedAt: '2026-12-16T08:15:00Z' },
+          apple_cn: { behavior: 'domain', vehicleType: 'File', format: 'yaml', ruleCount: 312, updatedAt: '2026-12-15T10:00:00Z' },
+        }
+      : undefined,
+    groups: {
+      groups: [
+        {
+          name: vpnMod.GROUP_FINAL,
+          type: 'select',
+          selected: vpnMod.GROUP_NODE_SELECT,
+          members: [{ name: vpnMod.GROUP_NODE_SELECT }, { name: 'DIRECT' }],
+        },
+        {
+          name: 'Anthropic · Claude',
+          type: 'select',
+          selected: '📍 fast-jp',
+          members: [
+            { name: 'DIRECT' },
+            { name: '🇯🇵 日本' },
+            { name: '📍 fast-jp' },
+            { name: '📍 mid-hk' },
+            { name: '📍 slow-us' },
+            { name: '📍 dead-sg' },
+          ],
+        },
+        {
+          name: '🇯🇵 日本',
+          type: 'url-test',
+          selected: '📍 fast-jp',
+          members: [{ name: '📍 fast-jp' }],
+        },
+        {
+          name: vpnMod.GROUP_NODE_SELECT,
+          type: 'select',
+          selected: '📍 fast-jp',
+          members: [
+            { name: 'DIRECT' },
+            { name: '🇯🇵 日本' },
+            { name: '📍 slow-us' },
+            { name: '📍 fast-jp' },
+            { name: '📍 mid-hk' },
+            { name: '📍 dead-sg' },
+          ],
+        },
+      ],
+    },
+  });
+
+  const h = createHarness({
+    i18n: i18nMod,
+    invoke: async (cmd, payload) => {
+      if (cmd === 'cmd_vpn_topology') {
+        return defaultTopology({
+          is_admin: true,
+          exits: [
+            { node_id: 'e1', name: 'fast-jp', region: 'JP', region_label: '🇯🇵 日本', online: true },
+            { node_id: 'e2', name: 'mid-hk', region: 'HK', region_label: '🇭🇰 香港', online: true },
+            { node_id: 'e3', name: 'slow-us', region: 'US', region_label: '🇺🇸 美国', online: true },
+            { node_id: 'e4', name: 'dead-sg', region: 'SG', region_label: '🇸🇬 新加坡', online: true },
+          ],
+          regions: [{ region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['e1'], online_count: 1 }],
+        });
+      }
+      if (cmd === 'cmd_vpn_status') return makeLiveStatus();
+      if (cmd === 'cmd_vpn_template_get') return tplWithProviders;
+      if (cmd === 'cmd_vpn_probe') {
+        const d = makeDeferred();
+        const key = payload.proxy || payload.group;
+        if (!pendingProbes.has(key)) pendingProbes.set(key, []);
+        pendingProbes.get(key).push(d);
+        return d.promise;
+      }
+      if (cmd === 'cmd_vpn_refresh_rule_provider') {
+        providerRefreshCalls.push(payload);
+        if (providerRefreshUnsupported) throw new Error('Command cmd_vpn_refresh_rule_provider not found');
+        rejectRuleCount += 100;
+        return { ok: true };
+      }
+      if (cmd === 'cmd_vpn_admin_nodes') return { nodes: adminNodesFixture() };
+      if (cmd === 'cmd_vpn_admin_grants') return { members: [] };
+      if (cmd === 'cmd_vpn_admin_transit_list') return { policies: [] };
+      if (cmd === 'cmd_vpn_admin_node_update') return adminNodesFixture()[0];
+      return {};
+    },
+  });
+
+  h.setView('vpn');
+  await flushMicrotasks();
+
+  // 2a. Home card: removed top-left identity block + Home ⚡ Test streams per-node into quick selector immediately!
+  assert.equal(h.byId.get('vpn-hero-dot'), undefined);
+  assert.equal(h.byId.get('vpn-stat-exit'), undefined);
+  assert.equal(h.byId.get('vpn-client-zone-chip'), undefined);
+  assert.equal(h.byId.get('vpn-stat-path'), undefined);
+  assert.ok(h.byId.get('vpn-home-proxy-title'), 'Home card must render clean Current Proxy header');
+
+  h.byId.get('vpn-btn-probe-home').click();
+  for (let i = 0; i < 4; i++) {
+    h.clock.advance(80);
+    await flushMicrotasks();
+  }
+  assert.ok(pendingProbes.has('📍 fast-jp') && pendingProbes.has('📍 mid-hk'), 'Home ⚡ Test must fire per-node probes');
+  pendingProbes.get('📍 fast-jp')[0].resolve([{ target: '📍 fast-jp', ok: true, rtt_ms: 28 }]);
+  await flushMicrotasks();
+  const quickNodeText = collectText(h.byId.get('vpn-home-quick-node'));
+  assert.ok(quickNodeText.includes('28 ms'), 'Home quick node selector must update immediately when fast node resolves');
+  // Settle all remaining Home probes so batch finishes cleanly before Proxies Test All
+  for (let round = 0; round < 6; round++) {
+    for (const [k, defs] of pendingProbes.entries()) {
+      for (const d of defs) {
+        d.resolve([{ target: k, ok: true, rtt_ms: k === '📍 fast-jp' ? 28 : 95 }]);
+      }
+    }
+    h.clock.advance(200);
+    await flushMicrotasks();
+  }
+  assert.equal(h.api.getState().activeProbeBatches, 0, 'Home Test batch must settle cleanly');
+
+  // 2b. Proxies page: Yacd-meta group order, lowercase kind badge, collapsed status dot strip, and TRUE streaming Test All!
+  pendingProbes.clear();
+  h.api.switchTab('proxies');
+  const groupCards = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-card'));
+  assert.deepEqual(
+    groupCards.map((c) => c.dataset.vpnGroupName),
+    [
+      vpnMod.GROUP_NODE_SELECT,
+      vpnMod.GROUP_AUTO_SELECT,
+      vpnMod.GROUP_FAILOVER,
+      vpnMod.GROUP_LOAD_BALANCE,
+      '🇭🇰 香港',
+      '🇯🇵 日本',
+      '🇸🇬 新加坡',
+      '🇺🇸 美国',
+      'Anthropic · Claude',
+      vpnMod.GROUP_FINAL,
+    ],
+    'Proxies groups must render in exact router order (Meta -> Country -> Business -> Catch-all)',
+  );
+  // Lowercase Yacd-meta kind badges & right-aligned chevron
+  const kindBadges = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-kind-badge')).map((b) => b.textContent);
+  assert.ok(kindBadges.includes('select') && kindBadges.includes('url-test'), 'Group headers must show lowercase Yacd-meta kind badges');
+  assert.equal(findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-chevron')).length, 10);
+
+  // Expanded first group follows XBoard $choiceRank (📍 exits -> 🇯🇵 日本 -> DIRECT last)
+  const firstGroupNodes = findElements(groupCards[0], (el) => el.classList.contains('clash-node-card')).map((el) => el.dataset.vpnNode);
+  assert.equal(firstGroupNodes[firstGroupNodes.length - 1], 'DIRECT', 'DIRECT must sort last in expanded node grid');
+  assert.ok(firstGroupNodes.indexOf('📍 fast-jp') < firstGroupNodes.indexOf('🇯🇵 日本'), 'City/Exit nodes must sort before country groups');
+
+  // Collapsed Anthropic group renders Yacd-meta .clash-group-dots status dot strip!
+  const anthropicCard = groupCards.find((c) => c.dataset.vpnGroupName === 'Anthropic · Claude');
+  const anthropicDots = findElements(anthropicCard, (el) => el.classList.contains('clash-status-dot'));
+  assert.ok(anthropicDots.length >= 4, 'Collapsed policy group must render status dot strip for non-preset nodes');
+
+  // Click ⚡ Test All -> marks BOTH expanded pills AND collapsed status dots testing in-place (ZERO grid teardown!)
+  const gridReplaceBefore = h.byId.get('vpn-groups-grid').replaceCount;
+  h.byId.get('vpn-btn-probe').click();
+  for (let i = 0; i < 6; i++) {
+    h.clock.advance(80);
+    await flushMicrotasks();
+  }
+  assert.equal(h.byId.get('vpn-groups-grid').replaceCount, gridReplaceBefore, 'Test All must stream in-place with ZERO grid rebuild');
+  const findDot = (name) => findElements(anthropicCard, (el) => el.classList.contains('clash-status-dot') && el.dataset.vpnDotNode === name)[0];
+  const findPill = (name) => findElements(groupCards[0], (el) => el.classList.contains('clash-rtt-pill') && el.dataset.vpnNodePing === name)[0];
+  assert.ok(findDot('📍 fast-jp').classList.contains('clash-dot-testing'), 'Collapsed dot must pulse while testing');
+  assert.ok(findPill('📍 fast-jp').classList.contains('is-testing'), 'Expanded pill must spin while testing');
+
+  // Resolve ONLY fast-jp -> BOTH expanded pill AND collapsed status dot turn green IMMEDIATELY while mid-hk stays spinning!
+  pendingProbes.get('📍 fast-jp')[0].resolve([{ target: '📍 fast-jp', ok: true, rtt_ms: 44 }]);
+  await flushMicrotasks();
+  assert.equal(findPill('📍 fast-jp').textContent, '44 ms');
+  assert.ok(findPill('📍 fast-jp').classList.contains('clash-rtt-good'));
+  assert.ok(findDot('📍 fast-jp').classList.contains('clash-dot-good'), 'Collapsed status dot must update live to green (<250ms)');
+  assert.ok(findDot('📍 mid-hk').classList.contains('clash-dot-testing'), 'Unresolved node dot must remain testing');
+
+  // Resolve mid-hk (310ms -> blue), slow-us (480ms -> amber), dead-sg (timeout x2 -> red), 🇯🇵 日本 (48ms -> green)
+  pendingProbes.get('📍 mid-hk')[0].resolve([{ target: '📍 mid-hk', ok: true, rtt_ms: 310 }]);
+  pendingProbes.get('📍 slow-us')[0].resolve([{ target: '📍 slow-us', ok: true, rtt_ms: 480 }]);
+  pendingProbes.get('📍 dead-sg')[0].resolve([{ target: '📍 dead-sg', ok: false, rtt_ms: null, error: 'timeout' }]);
+  await flushMicrotasks();
+  pendingProbes.get('📍 dead-sg')[1].resolve([{ target: '📍 dead-sg', ok: false, rtt_ms: null, error: 'timeout' }]);
+  if (pendingProbes.get('🇯🇵 日本')) pendingProbes.get('🇯🇵 日本')[0].resolve([{ target: '🇯🇵 日本', ok: true, rtt_ms: 48 }]);
+  await flushMicrotasks();
+  assert.ok(findDot('📍 mid-hk').classList.contains('clash-dot-mid'), '250-399ms dot must turn blue');
+  assert.ok(findDot('📍 slow-us').classList.contains('clash-dot-warn'), '>=400ms dot must turn amber');
+  assert.ok(findDot('📍 dead-sg').classList.contains('clash-dot-bad'), 'Timeout dot must turn red');
+  assert.equal(h.byId.get('vpn-groups-grid').replaceCount, gridReplaceBefore, 'Entire Test All stream must complete with ZERO grid rebuilds');
+
+  // Drain any remaining group probes from Test All so activeProbeBatches returns to 0
+  for (let round = 0; round < 4; round++) {
+    for (const [k, defs] of pendingProbes.entries()) {
+      for (const d of defs) {
+        d.resolve([{ target: k, ok: true, rtt_ms: 88 }]);
+      }
+    }
+    h.clock.advance(200);
+    await flushMicrotasks();
+  }
+  assert.equal(h.api.getState().activeProbeBatches, 0, 'Proxies Test All batch must settle cleanly');
+
+  // 2c. Rules Page: Yacd-meta Rules table + copyable payload + Add Rule drawer + Rule Providers sub-tab!
+  h.api.switchTab('rules');
+  assert.equal(h.byId.get('vpn-rules-count').textContent, '5');
+  assert.equal(h.byId.get('vpn-rule-providers-count').textContent, '2');
+  const ruleHeaderRows = findElements(h.byId.get('vpn-rules-list'), (el) => el.classList.contains('vpn-rules-row') && el.classList.contains('is-head'));
+  assert.equal(ruleHeaderRows.length, 1, 'Rules table must render Yacd-meta column header row');
+  const ruleRows = findElements(h.byId.get('vpn-rules-list'), (el) => el.classList.contains('vpn-rules-row') && !el.classList.contains('is-head'));
+  assert.equal(ruleRows.length, 5);
+  assert.ok(findElements(ruleRows[0], (el) => el.classList.contains('vpn-rule-type-pill') && el.classList.contains('is-ruleset')).length === 1);
+  assert.ok(findElements(ruleRows[1], (el) => el.classList.contains('vpn-rule-type-pill') && el.classList.contains('is-domain')).length === 1);
+
+  // Clicking a rule payload copies it to clipboard!
+  const payloadBtn = findElements(ruleRows[1], (el) => el.classList.contains('vpn-rules-payload'))[0];
+  const copiesBefore = h.copiedTexts.length;
+  payloadBtn.click();
+  await flushMicrotasks();
+  assert.equal(h.copiedTexts.length, copiesBefore + 1);
+  assert.equal(h.copiedTexts[h.copiedTexts.length - 1], 'anthropic.com');
+
+  // Toggle + Add Custom Rule bar open and cancel cleanly!
+  assert.equal(h.byId.get('vpn-rule-add-bar').hidden, true);
+  h.byId.get('vpn-btn-rule-add-toggle').click();
+  assert.equal(h.byId.get('vpn-rule-add-bar').hidden, false);
+  h.byId.get('vpn-rule-add-cancel').click();
+  assert.equal(h.byId.get('vpn-rule-add-bar').hidden, true);
+
+  // Switch to Rule Providers sub-tab while VPN is stopped -> shows stopped status bar!
+  vpnRunning = false;
+  await h.api.refreshLive(false);
+  await flushMicrotasks();
+  h.rulesSubtabs.find((b) => b.dataset.vpnRulesSub === 'providers').click();
+  assert.equal(h.byId.get('vpn-rules-subpanel-rules').hidden, true);
+  assert.equal(h.byId.get('vpn-rules-subpanel-providers').hidden, false);
+  assert.equal(h.byId.get('vpn-btn-providers-update-all').hidden, false);
+  assert.equal(h.byId.get('vpn-rule-providers-status').hidden, false, 'Stopped Mihomo must display clear providers status hint');
+  const providerCards = findElements(h.byId.get('vpn-rule-providers-list'), (el) => el.classList.contains('vpn-provider-card'));
+  assert.equal(providerCards.length, 2);
+  const rejectProviderCard = providerCards.find((c) => collectText(c).includes('reject_domains'));
+  assert.ok(rejectProviderCard && collectText(rejectProviderCard).includes('domain'), 'reject_domains provider card must display name and behavior');
+
+  // Turn VPN running -> live ruleCount renders, per-provider Update & Update All call cmd_vpn_refresh_rule_provider!
+  vpnRunning = true;
+  await h.api.refreshLive(false);
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-rule-providers-status').hidden, true);
+  assert.ok(collectText(h.byId.get('vpn-rule-providers-list')).includes('12450 rules'));
+  const liveRejectCard = findElements(h.byId.get('vpn-rule-providers-list'), (el) => el.classList.contains('vpn-provider-card') && collectText(el).includes('reject_domains'))[0];
+  const updateBtn = findElements(liveRejectCard, (el) => el.dataset && el.dataset.vpnProviderRefresh === 'reject_domains')[0];
+  assert.ok(updateBtn, 'reject_domains card must render Update button');
+  updateBtn.click();
+  await flushMicrotasks();
+  assert.equal(providerRefreshCalls.length, 1);
+  assert.equal(providerRefreshCalls[0].name, 'reject_domains');
+  assert.ok(collectText(h.byId.get('vpn-rule-providers-list')).includes('12550 rules'));
+
+  // Update All refreshes configured providers cleanly!
+  h.byId.get('vpn-btn-providers-update-all').click();
+  await flushMicrotasks();
+  assert.ok(providerRefreshCalls.length >= 2, 'Update All should refresh rule providers');
+
+  // Graceful fallback when backend does not register cmd_vpn_refresh_rule_provider!
+  providerRefreshUnsupported = true;
+  await h.api.refreshRuleProvider('reject_domains');
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-notice').hidden, false, 'Unsupported rule provider refresh must show graceful localized notice');
+
+  // 2d. Admin -> Nodes: Compact Master-Detail (Search, Role Filter, Card/List View Toggle, Slide-Over Drawer + Unsaved Guard)!
+  h.api.switchTab('admin');
+  await flushMicrotasks();
+  const masterList = h.byId.get('vpn-admin-nodes-list');
+  assert.equal(findElements(masterList, (el) => el.tagName === 'INPUT' || el.tagName === 'SELECT').length, 0);
+  const allItems = findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item'));
+  assert.equal(allItems.length, 3);
+  assert.ok(collectText(allItems[0]).includes('Guangzhou Entry'), 'Must display display_name || name');
+  assert.ok(collectText(allItems[0]).includes('Unlimited'), 'Zero monthly quota renders Unlimited');
+  assert.ok(collectText(allItems[1]).includes('Tokyo Exit Alpha') && collectText(allItems[1]).includes('P90'));
+
+  // Search filter
+  const adminSearch = h.byId.get('vpn-admin-nodes-search');
+  adminSearch.value = 'Tokyo';
+  adminSearch.dispatchEvent('input');
+  assert.equal(findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item')).length, 1);
+  adminSearch.value = '';
+  adminSearch.dispatchEvent('input');
+
+  // Role filter chips
+  h.adminRoleFilterBtns.find((b) => b.dataset.vpnAdminRole === 'exit').click();
+  assert.equal(findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item')).length, 1);
+  h.adminRoleFilterBtns.find((b) => b.dataset.vpnAdminRole === 'all').click();
+  assert.equal(findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item')).length, 3);
+
+  // Card / List view toggle persists to localStorage!
+  assert.equal(masterList.classList.contains('is-cards'), true);
+  h.adminViewToggleBtns.find((b) => b.dataset.vpnAdminNodesView === 'list').click();
+  assert.equal(masterList.classList.contains('is-list'), true);
+  assert.equal(JSON.parse(h.localStorage.getItem('mh_vpn_admin_nodes_view')), 'list');
+  h.adminViewToggleBtns.find((b) => b.dataset.vpnAdminNodesView === 'cards').click();
+  assert.equal(masterList.classList.contains('is-cards'), true);
+
+  // Click card to open Slide-Over Drawer -> edit -> Escape shows non-blocking unsaved-change bar -> Keep Editing -> Backdrop -> Discard!
+  findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item'))[1].click();
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false);
+  assert.equal(h.byId.get('vpn-admin-drawer-title').textContent, 'Tokyo Exit Alpha');
+
+  const drawerHostInput = findElements(h.byId.get('vpn-admin-drawer-body'), (el) => el.tagName === 'INPUT' && el.placeholder === 'jp1.example.com')[0];
+  drawerHostInput.value = 'jp-edited.example.com';
+  drawerHostInput.dispatchEvent('input');
+  assert.equal(h.api.hasDirtyDrafts(), true);
+
+  // Escape while dirty reveals inline discard confirmation instead of silently dropping edits!
+  h.doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false, 'Dirty drawer must not close silently on Escape');
+  assert.equal(h.byId.get('vpn-admin-drawer-discard-bar').hidden, false, 'Dirty close attempt must show inline discard confirmation bar');
+
+  // Keep Editing hides confirmation and preserves edits
+  h.byId.get('vpn-admin-drawer-keep').click();
+  assert.equal(h.byId.get('vpn-admin-drawer-discard-bar').hidden, true);
+  assert.equal(h.api.getState().adminNodeDrafts.n2.vpn_public_host, 'jp-edited.example.com');
+
+  // Reset Draft reverts cleanly without closing drawer
+  h.byId.get('vpn-admin-drawer-reset').click();
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false);
+  assert.equal(h.api.getState().adminNodeDrafts.n2.dirty, false);
+  assert.equal(h.api.getState().adminNodeDrafts.n2.vpn_public_host, 'jp.example.com');
+
+  // Dirty again -> Backdrop click -> Discard closes drawer & resets draft!
+  const drawerHostInput2 = findElements(h.byId.get('vpn-admin-drawer-body'), (el) => el.tagName === 'INPUT' && el.placeholder === 'jp1.example.com')[0];
+  drawerHostInput2.value = 'jp-temp.example.com';
+  drawerHostInput2.dispatchEvent('input');
+  h.byId.get('vpn-admin-node-drawer').click();
+  assert.equal(h.byId.get('vpn-admin-drawer-discard-bar').hidden, false);
+  h.byId.get('vpn-admin-drawer-discard').click();
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, true, 'Discarding must close detail drawer');
+  assert.equal(h.api.hasDirtyDrafts(), false, 'Discarding must clear dirty draft lease');
+
+  // Open clean drawer -> Escape closes immediately!
+  findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item'))[0].click();
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false);
+  h.doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, true, 'Clean drawer must close immediately on Escape');
+
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0, 'Leaving VPN view must leave zero active timers');
+}
+
 async function main() {
   checkStaticContracts();
   checkPureHelpers();
@@ -3868,6 +4562,7 @@ async function main() {
   await checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation();
   await checkClashVergeAsyncDelayStreamingAndImmediateGroupSelect();
   await checkSerializedProfileSyncConflictRebaseAndPerTargetProbeGenerations();
+  await checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin();
   console.log('vpn-view.cjs: all assertions passed');
 }
 

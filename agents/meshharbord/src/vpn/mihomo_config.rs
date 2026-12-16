@@ -10,23 +10,431 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use meshharbor_vpn_core::templates::{
-    GROUP_ADBLOCK, GROUP_AUTO_SELECT, GROUP_DOMESTIC, GROUP_FAILOVER, GROUP_FINAL,
-    GROUP_LOAD_BALANCE, GROUP_NODE_SELECT, NONE_TEMPLATE_ID, VpnTemplatePayload,
+    CANONICAL_BUSINESS_GROUPS, DEFAULT_PROBE_URL, GROUP_ADBLOCK, GROUP_AUTO_SELECT, GROUP_DOMESTIC,
+    GROUP_FAILOVER, GROUP_FINAL, GROUP_LOAD_BALANCE, GROUP_NODE_SELECT, NONE_TEMPLATE_ID,
+    VpnTemplatePayload, business_group_order_index, compare_node_names,
+    fixed_bottom_group_order_index, infer_exit_city_name, normalize_group_name,
+    resolve_exit_region_group, sort_select_candidates,
 };
-use meshharbor_vpn_core::topology::{
-    CANONICAL_REGION_ORDER, VpnTopologySnapshot, region_group_name,
-};
+use meshharbor_vpn_core::topology::{CANONICAL_REGION_ORDER, VpnTopologySnapshot};
 
 use super::mihomo_core::{DEFAULT_GEOIP_URL, DEFAULT_GEOSITE_URL};
 
-/// Fixed direct group name used by XBoard ClashMeta templates.
+/// Fixed direct group name retained for legacy callers (not emitted in XBoard proxy-groups).
+#[allow(dead_code)]
 pub const GROUP_GLOBAL_DIRECT: &str = "🎯 全球直连";
 
 /// Default transparent proxy ports used when `gateway_mode == "router_mix"`.
 pub const DEFAULT_REDIR_PORT: u16 = 7892;
 pub const DEFAULT_TPROXY_PORT: u16 = 7893;
 
-const DEFAULT_TEST_URL: &str = "http://cp.cloudflare.com/generate_204";
+const DEFAULT_TEST_URL: &str = DEFAULT_PROBE_URL;
+
+/// Exact 50 pinned `rule-providers` mirrored verbatim from XBoard `custom.clashmeta.smart.yaml`.
+const DEFAULT_XBOARD_RULE_PROVIDERS: &[(&str, &str, &str, &str, u64, &str)] = &[
+    ("rs-google", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/google.yaml", 86400, "./ruleset/maintained/google.yaml"),
+    ("rs-microsoft", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/microsoft.yaml", 86400, "./ruleset/maintained/microsoft.yaml"),
+    ("rs-github-affinity", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/github.yaml", 86400, "./ruleset/maintained/github-affinity.yaml"),
+    ("rs-discord", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/discord.yaml", 86400, "./ruleset/maintained/discord.yaml"),
+    ("rs-whatsapp", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/whatsapp.yaml", 86400, "./ruleset/maintained/whatsapp.yaml"),
+    ("rs-reddit", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/reddit.yaml", 86400, "./ruleset/maintained/reddit.yaml"),
+    ("rs-twitch", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/twitch.yaml", 86400, "./ruleset/maintained/twitch.yaml"),
+    ("rs-notion", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/notion.yaml", 86400, "./ruleset/maintained/notion.yaml"),
+    ("rs-zoom", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/zoom.yaml", 86400, "./ruleset/maintained/zoom.yaml"),
+    ("rs-cursor", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/cursor.yaml", 86400, "./ruleset/maintained/cursor.yaml"),
+    ("rs-openai", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/openai.yaml", 86400, "./ruleset/maintained/openai.yaml"),
+    ("rs-anthropic", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/anthropic.yaml", 86400, "./ruleset/maintained/anthropic.yaml"),
+    ("rs-xai", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/xai.yaml", 86400, "./ruleset/maintained/xai.yaml"),
+    ("rs-perplexity", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/perplexity.yaml", 86400, "./ruleset/maintained/perplexity.yaml"),
+    ("rs-steam-cn", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/steam@cn.yaml", 86400, "./ruleset/maintained/steam-cn.yaml"),
+    ("rs-cn", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/cn.yaml", 86400, "./ruleset/maintained/cn.yaml"),
+    ("reject", "domain", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/reject.txt", 86400, "./ruleset/loyalsoldier/reject.txt"),
+    ("proxy", "domain", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/proxy.txt", 86400, "./ruleset/loyalsoldier/proxy.txt"),
+    ("direct", "domain", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/direct.txt", 86400, "./ruleset/loyalsoldier/direct.txt"),
+    ("private", "domain", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/private.txt", 86400, "./ruleset/loyalsoldier/private.txt"),
+    ("gfw", "domain", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/gfw.txt", 86400, "./ruleset/loyalsoldier/gfw.txt"),
+    ("telegramcidr", "ipcidr", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/telegramcidr.txt", 86400, "./ruleset/loyalsoldier/telegramcidr.txt"),
+    ("cncidr", "ipcidr", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/cncidr.txt", 86400, "./ruleset/loyalsoldier/cncidr.txt"),
+    ("lancidr", "ipcidr", "yaml", "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/lancidr.txt", 86400, "./ruleset/loyalsoldier/lancidr.txt"),
+    ("rs-affinity-telegram", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/telegram.yaml", 86400, "./ruleset/affinity/telegram.yaml"),
+    ("rs-affinity-apple", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/apple.yaml", 86400, "./ruleset/affinity/apple.yaml"),
+    ("rs-affinity-icloud", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/icloud.yaml", 86400, "./ruleset/affinity/icloud.yaml"),
+    ("rs-affinity-steam", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/steam.yaml", 86400, "./ruleset/affinity/steam.yaml"),
+    ("rs-affinity-twitter", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/twitter.yaml", 86400, "./ruleset/affinity/twitter.yaml"),
+    ("rs-affinity-instagram", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/instagram.yaml", 86400, "./ruleset/affinity/instagram.yaml"),
+    ("rs-affinity-facebook", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/facebook.yaml", 86400, "./ruleset/affinity/facebook.yaml"),
+    ("rs-affinity-bilibili", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/bilibili.yaml", 86400, "./ruleset/affinity/bilibili.yaml"),
+    ("rs-gemini", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/google-gemini.yaml", 86400, "./ruleset/maintained/gemini.yaml"),
+    ("rs-netflix", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/netflix.yaml", 86400, "./ruleset/maintained/netflix.yaml"),
+    ("rs-disney", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/disney.yaml", 86400, "./ruleset/maintained/disney.yaml"),
+    ("rs-hbo", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/hbo.yaml", 86400, "./ruleset/maintained/hbo.yaml"),
+    ("rs-primevideo", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/primevideo.yaml", 86400, "./ruleset/maintained/primevideo.yaml"),
+    ("rs-youtube", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/YouTube/YouTube.yaml", 86400, "./ruleset/bm7/youtube.yaml"),
+    ("rs-spotify", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Spotify/Spotify.yaml", 86400, "./ruleset/bm7/spotify.yaml"),
+    ("rs-tiktok", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/TikTok/TikTok.yaml", 86400, "./ruleset/bm7/tiktok.yaml"),
+    ("rs-bahamut", "domain", "yaml", "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/bahamut.yaml", 86400, "./ruleset/maintained/bahamut.yaml"),
+    ("rs-paypal", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/PayPal/PayPal.yaml", 86400, "./ruleset/bm7/paypal.yaml"),
+    ("rs-crypto", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Cryptocurrency/Cryptocurrency.yaml", 86400, "./ruleset/bm7/crypto.yaml"),
+    ("rs-amazon", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Amazon/Amazon.yaml", 86400, "./ruleset/bm7/amazon.yaml"),
+    ("rs-github", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/GitHub/GitHub.yaml", 86400, "./ruleset/bm7/github.yaml"),
+    ("rs-gitlab", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/GitLab/GitLab.yaml", 86400, "./ruleset/bm7/gitlab.yaml"),
+    ("rs-docker", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Docker/Docker.yaml", 86400, "./ruleset/bm7/docker.yaml"),
+    ("rs-stackexchange", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Stackexchange/Stackexchange.yaml", 86400, "./ruleset/bm7/stackexchange.yaml"),
+    ("rs-scholar", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Scholar/Scholar.yaml", 86400, "./ruleset/bm7/scholar.yaml"),
+    ("rs-bbcimg", "classical", "yaml", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/BBC/BBC.yaml", 86400, "./ruleset/bm7/bbc.yaml"),
+];
+
+/// Exact 329 routing rules mirrored verbatim from XBoard `custom.clashmeta.smart.yaml`.
+const DEFAULT_XBOARD_RULES: &[&str] = &[
+    "DOMAIN-SUFFIX,itachi.fans,DIRECT",
+    "DOMAIN,dl1.steam.clngaa.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,steamcontent.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,dl.steam.clngaa.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,st.dl.eccdnx.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,xz.pphimalayanrt.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,st.dl.bscstorage.net,🧭 国内优先",
+    "DOMAIN-SUFFIX,st.dl.pinyuncloud.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,steampowered.com.8686c.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,steamstatic.com.8686c.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,wmsjsteam.com,🧭 国内优先",
+    "DOMAIN,steamconnecttest.com,DIRECT",
+    "RULE-SET,rs-steam-cn,DIRECT",
+    "IP-CIDR,45.121.184.0/24,DIRECT,no-resolve",
+    "DOMAIN-SUFFIX,dota2.com,DIRECT",
+    "DOMAIN-SUFFIX,dota2.net,DIRECT",
+    "DOMAIN-SUFFIX,steamserver.net,DIRECT",
+    "DOMAIN,panel.itachi.fans,DIRECT",
+    "DOMAIN,iplc.itachi.fans,DIRECT",
+    "RULE-SET,private,DIRECT",
+    "RULE-SET,lancidr,DIRECT,no-resolve",
+    "GEOIP,private,DIRECT,no-resolve",
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+    "DOMAIN-SUFFIX,anthropic.com,Anthropic · Claude",
+    "DOMAIN-SUFFIX,claude.ai,Anthropic · Claude",
+    "DOMAIN-SUFFIX,claude.com,Anthropic · Claude",
+    "DOMAIN-SUFFIX,claudeusercontent.com,Anthropic · Claude",
+    "DOMAIN-SUFFIX,clau.de,Anthropic · Claude",
+    "DOMAIN-SUFFIX,claudemcpclient.com,Anthropic · Claude",
+    "DOMAIN-SUFFIX,claudemcpcontent.com,Anthropic · Claude",
+    "DOMAIN-SUFFIX,claude.app,Anthropic · Claude",
+    "DOMAIN,servd-anthropic-website.b-cdn.net,Anthropic · Claude",
+    "DOMAIN-SUFFIX,workos.com,🔐 共享认证",
+    "DOMAIN-SUFFIX,workos.dev,🔐 共享认证",
+    "DOMAIN,challenges.cloudflare.com,🔐 共享认证",
+    "DOMAIN,accounts.x.ai,🔐 共享认证",
+    "DOMAIN,accounts.spacex.ai,🔐 共享认证",
+    "DOMAIN,auth.x.ai,🔐 共享认证",
+    "DOMAIN,auth.grok.com,🔐 共享认证",
+    "DOMAIN,auth.grokusercontent.com,🔐 共享认证",
+    "DOMAIN,auth.grokipedia.com,🔐 共享认证",
+    "DOMAIN,default.exp-tas.com,Microsoft · Copilot",
+    "DOMAIN,apple-relay.cloudflare.com,🍎 Apple",
+    "DOMAIN,apple-relay.fastly-edge.com,🍎 Apple",
+    "DOMAIN,cp4.cloudflare.com,🍎 Apple",
+    "RULE-SET,rs-anthropic,Anthropic · Claude",
+    "RULE-SET,reject,🛡 广告拦截",
+    "DOMAIN-SUFFIX,chatgpt.com,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,openai.com,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,oaistatic.com,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,oaiusercontent.com,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,chatgpt.livekit.cloud,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,openaiapi-site.azureedge.net,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,openaicom.imgix.net,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,sora.com,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,crixet.com,OpenAI · ChatGPT",
+    "RULE-SET,rs-openai,OpenAI · ChatGPT",
+    "DOMAIN,chat.openai.com.cdn.cloudflare.net,OpenAI · ChatGPT",
+    "DOMAIN,openaicomproductionae4b.blob.core.windows.net,OpenAI · ChatGPT",
+    "DOMAIN,production-openaicom-storage.azureedge.net,OpenAI · ChatGPT",
+    "DOMAIN,openai-api.arkoselabs.com,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,oaistatsig.com,OpenAI · ChatGPT",
+    "DOMAIN,cdn.openaimerge.com,OpenAI · ChatGPT",
+    "DOMAIN-SUFFIX,x.ai,xAI · Grok",
+    "DOMAIN-SUFFIX,grok.com,xAI · Grok",
+    "DOMAIN-SUFFIX,grok.x.com,xAI · Grok",
+    "DOMAIN-SUFFIX,grokipedia.com,xAI · Grok",
+    "DOMAIN-SUFFIX,grokusercontent.com,xAI · Grok",
+    "RULE-SET,rs-xai,xAI · Grok",
+    "DOMAIN-SUFFIX,copilot.microsoft.com,Microsoft · Copilot",
+    "DOMAIN-SUFFIX,githubcopilot.com,Microsoft · Copilot",
+    "DOMAIN,copilot.github.com,Microsoft · Copilot",
+    "DOMAIN,copilot-proxy.githubusercontent.com,Microsoft · Copilot",
+    "DOMAIN,copilot-telemetry.githubusercontent.com,Microsoft · Copilot",
+    "DOMAIN,copilot-workspace.githubnext.com,Microsoft · Copilot",
+    "DOMAIN,origin-tracker.githubusercontent.com,Microsoft · Copilot",
+    "DOMAIN,sydney.bing.com,Microsoft · Copilot",
+    "DOMAIN-SUFFIX,bingapis.com,Microsoft · Copilot",
+    "DOMAIN-SUFFIX,edgeservices.bing.com,Microsoft · Copilot",
+    "DOMAIN,gateway.bingviz.microsoft.net,Microsoft · Copilot",
+    "DOMAIN,gateway.bingviz.microsoftapp.net,Microsoft · Copilot",
+    "DOMAIN-SUFFIX,copilot.com,Microsoft · Copilot",
+    "DOMAIN-SUFFIX,copilot.ai,Microsoft · Copilot",
+    "DOMAIN-SUFFIX,copilot.cloud.microsoft,Microsoft · Copilot",
+    "DOMAIN-SUFFIX,perplexity.ai,Perplexity",
+    "DOMAIN-SUFFIX,perplexity.com,Perplexity",
+    "DOMAIN-SUFFIX,pplx.ai,Perplexity",
+    "DOMAIN,ppl-ai-file-upload.s3.amazonaws.com,Perplexity",
+    "DOMAIN,pplx-res.cloudinary.com,Perplexity",
+    "RULE-SET,rs-perplexity,Perplexity",
+    "DOMAIN-SUFFIX,cursor.com,Cursor",
+    "DOMAIN-SUFFIX,cursor.sh,Cursor",
+    "DOMAIN-SUFFIX,cursor-cdn.com,Cursor",
+    "DOMAIN-SUFFIX,cursorapi.com,Cursor",
+    "DOMAIN-SUFFIX,cursorvm.com,Cursor",
+    "DOMAIN-SUFFIX,anysphere.co,Cursor",
+    "RULE-SET,rs-cursor,Cursor",
+    "DOMAIN,anysphere-binaries.s3.us-east-1.amazonaws.com,Cursor",
+    "DOMAIN,cloud-agent-artifacts.s3.us-east-1.amazonaws.com,Cursor",
+    "DOMAIN-SUFFIX,meta.ai,Meta · AI",
+    "DOMAIN,ai.meta.com,Meta · AI",
+    "DOMAIN,aistudio.google.com,Google · Gemini",
+    "DOMAIN,notebooklm.google.com,Google · Gemini",
+    "DOMAIN,generativelanguage.googleapis.com,Google · Gemini",
+    "DOMAIN-SUFFIX,notebooklm.google,Google · Gemini",
+    "DOMAIN-SUFFIX,notebook.google,Google · Gemini",
+    "DOMAIN-SUFFIX,jules.google,Google · Gemini",
+    "DOMAIN-SUFFIX,antigravity.google,Google · Gemini",
+    "RULE-SET,rs-gemini,Google · Gemini",
+    "DOMAIN-SUFFIX,huggingface.co,🤖 其它 AI",
+    "DOMAIN-SUFFIX,hf.co,🤖 其它 AI",
+    "DOMAIN-SUFFIX,openrouter.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,groq.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,together.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,together.xyz,🤖 其它 AI",
+    "DOMAIN-SUFFIX,fireworks.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,replicate.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,fal.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,mistral.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,cohere.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,cohere.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,character.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,poe.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,midjourney.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,runwayml.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,pika.art,🤖 其它 AI",
+    "DOMAIN-SUFFIX,elevenlabs.io,🤖 其它 AI",
+    "DOMAIN-SUFFIX,lmarena.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,lmsys.org,🤖 其它 AI",
+    "DOMAIN-SUFFIX,phind.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,genspark.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,windsurf.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,codeium.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,v0.dev,🤖 其它 AI",
+    "DOMAIN-SUFFIX,v0.app,🤖 其它 AI",
+    "DOMAIN-SUFFIX,cerebras.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,novita.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,hf.space,🤖 其它 AI",
+    "DOMAIN-SUFFIX,endpoints.huggingface.cloud,🤖 其它 AI",
+    "DOMAIN-SUFFIX,replicate.delivery,🤖 其它 AI",
+    "DOMAIN-SUFFIX,fal.run,🤖 其它 AI",
+    "DOMAIN-SUFFIX,fal.media,🤖 其它 AI",
+    "DOMAIN-SUFFIX,codeiumdata.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,windsurf.build,🤖 其它 AI",
+    "DOMAIN-SUFFIX,devin.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,arena.ai,🤖 其它 AI",
+    "DOMAIN-SUFFIX,trae.ai,🤖 其它 AI",
+    "DOMAIN,trae-api-sg.mchost.guru,🤖 其它 AI",
+    "DOMAIN-SUFFIX,marscode.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,devinenterprise.com,🤖 其它 AI",
+    "DOMAIN-SUFFIX,cnki.net,🧭 国内优先",
+    "DOMAIN-SUFFIX,wanfangdata.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,wanfangdata.com.cn,🧭 国内优先",
+    "DOMAIN-SUFFIX,cqvip.com,🧭 国内优先",
+    "DOMAIN-SUFFIX,openreview.net,🎓 学术检索",
+    "DOMAIN-SUFFIX,aclanthology.org,🎓 学术检索",
+    "DOMAIN-SUFFIX,mlr.press,🎓 学术检索",
+    "DOMAIN-SUFFIX,overleaf.com,🎓 学术检索",
+    "DOMAIN-SUFFIX,overleafusercontent.com,🎓 学术检索",
+    "DOMAIN-SUFFIX,openalex.org,🎓 学术检索",
+    "DOMAIN-SUFFIX,alphaxiv.org,🎓 学术检索",
+    "DOMAIN-SUFFIX,medrxiv.org,🎓 学术检索",
+    "DOMAIN-SUFFIX,zenodo.org,🎓 学术检索",
+    "DOMAIN-SUFFIX,elicit.com,🎓 学术检索",
+    "DOMAIN-SUFFIX,consensus.app,🎓 学术检索",
+    "DOMAIN-SUFFIX,scite.ai,🎓 学术检索",
+    "RULE-SET,rs-scholar,🎓 学术检索",
+    "DOMAIN,mavenregistryv2prod.blob.core.windows.net,🐱 GitHub",
+    "DOMAIN,npmregistryv2prod.blob.core.windows.net,🐱 GitHub",
+    "DOMAIN,nugetregistryv2prod.blob.core.windows.net,🐱 GitHub",
+    "DOMAIN,rubygemsregistryv2prod.blob.core.windows.net,🐱 GitHub",
+    "RULE-SET,rs-github-affinity,🐱 GitHub",
+    "RULE-SET,rs-github,🐱 GitHub",
+    "DOMAIN-SUFFIX,github.com,🐱 GitHub",
+    "DOMAIN-SUFFIX,githubusercontent.com,🐱 GitHub",
+    "DOMAIN-SUFFIX,githubassets.com,🐱 GitHub",
+    "DOMAIN-SUFFIX,github.io,🐱 GitHub",
+    "DOMAIN-SUFFIX,github.dev,🐱 GitHub",
+    "DOMAIN-SUFFIX,githubapp.com,🐱 GitHub",
+    "DOMAIN-SUFFIX,githubstatus.com,🐱 GitHub",
+    "DOMAIN-SUFFIX,ghcr.io,🐱 GitHub",
+    "DOMAIN-SUFFIX,git.io,🐱 GitHub",
+    "DOMAIN-SUFFIX,gh.io,🐱 GitHub",
+    "DOMAIN-SUFFIX,npmjs.com,🐱 GitHub",
+    "DOMAIN-SUFFIX,npmjs.org,🐱 GitHub",
+    "DOMAIN-SUFFIX,octocaptcha.com,🐱 GitHub",
+    "DOMAIN,github-cloud.s3.amazonaws.com,🐱 GitHub",
+    r"DOMAIN-REGEX,^github-production-release-asset-[0-9A-Za-z]{6}\.s3\.amazonaws\.com$,🐱 GitHub",
+    "RULE-SET,rs-gitlab,🐱 GitHub",
+    "DOMAIN-SUFFIX,dhi.io,🐱 GitHub",
+    "DOMAIN,docker-pinata-support.s3.amazonaws.com,🐱 GitHub",
+    "RULE-SET,rs-docker,🐱 GitHub",
+    "RULE-SET,rs-stackexchange,🐱 GitHub",
+    "DOMAIN-SUFFIX,pypi.org,🐱 GitHub",
+    "DOMAIN-SUFFIX,pythonhosted.org,🐱 GitHub",
+    "DOMAIN-SUFFIX,crates.io,🐱 GitHub",
+    "DOMAIN-SUFFIX,rust-lang.org,🐱 GitHub",
+    "DOMAIN-SUFFIX,jetbrains.com,🐱 GitHub",
+    "RULE-SET,rs-bbcimg,📰 国际媒体",
+    "DOMAIN-SUFFIX,nytimes.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,reuters.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,wsj.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,economist.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,ft.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,bloomberg.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,cnn.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,nbcnews.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,nyt.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,nyt.net,📰 国际媒体",
+    "DOMAIN-SUFFIX,nytimg.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,nyti.ms,📰 国际媒体",
+    "DOMAIN-SUFFIX,reutersmedia.net,📰 国际媒体",
+    "DOMAIN-SUFFIX,reut.rs,📰 国际媒体",
+    "DOMAIN-SUFFIX,reuters.tv,📰 国际媒体",
+    "DOMAIN-SUFFIX,wsj.net,📰 国际媒体",
+    "DOMAIN-SUFFIX,wsjplus.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,ftchinese.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,bwbx.io,📰 国际媒体",
+    "DOMAIN-SUFFIX,gotraffic.net,📰 国际媒体",
+    "DOMAIN-SUFFIX,s-nbcnews.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,cnn.io,📰 国际媒体",
+    "DOMAIN-SUFFIX,cnn.it,📰 国际媒体",
+    "DOMAIN-SUFFIX,theguardian.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,guim.co.uk,📰 国际媒体",
+    "DOMAIN-SUFFIX,guardianapis.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,gu-web.net,📰 国际媒体",
+    "DOMAIN-SUFFIX,abcnews.com,📰 国际媒体",
+    "DOMAIN,abcnews.go.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,abcnews.edgesuite.net,📰 国际媒体",
+    "DOMAIN-SUFFIX,nationalgeographic.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,nationalgeographicpartners.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,natgeomaps.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,ngeo.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,guardianapps.co.uk,📰 国际媒体",
+    "DOMAIN-SUFFIX,guimcode.co.uk,📰 国际媒体",
+    "DOMAIN-SUFFIX,theguardiandns.com,📰 国际媒体",
+    "DOMAIN-SUFFIX,gvt1.com,🌐 Google 服务",
+    "DOMAIN-SUFFIX,gvt2.com,🌐 Google 服务",
+    "DOMAIN-SUFFIX,capcut.com,🚀 节点选择",
+    "DOMAIN,www.amazon.com,🛒 Amazon",
+    "DOMAIN,fls-na.amazon.com,🛒 Amazon",
+    "DOMAIN-SUFFIX,media-amazon.com,🛒 Amazon",
+    "RULE-SET,rs-discord,💬 Discord",
+    "RULE-SET,rs-whatsapp,💬 WhatsApp",
+    "RULE-SET,rs-reddit,👽 Reddit",
+    "RULE-SET,rs-twitch,🎮 Twitch",
+    "RULE-SET,rs-notion,📝 Notion",
+    "RULE-SET,rs-zoom,📹 Zoom",
+    "DOMAIN-SUFFIX,zoomgov.com,📹 Zoom",
+    "DOMAIN,e13252.dscg.akamaiedge.net,🎬 Netflix",
+    "DOMAIN,h-netflix.online-metrix.net,🎬 Netflix",
+    "DOMAIN-SUFFIX,flxvpn.net,🎬 Netflix",
+    "DOMAIN-SUFFIX,netflix.com.au,🎬 Netflix",
+    "DOMAIN-SUFFIX,netflixstudios.com,🎬 Netflix",
+    r"DOMAIN-REGEX,(^|\.)apiproxy-device-prod-nlb-.+\.amazonaws\.com$,🎬 Netflix",
+    r"DOMAIN-REGEX,(^|\.)apiproxy-website-nlb-prod-.+\.amazonaws\.com$,🎬 Netflix",
+    r"DOMAIN-REGEX,(^|\.)dualstack\.apiproxy-.+\.amazonaws\.com$,🎬 Netflix",
+    r"DOMAIN-REGEX,(^|\.)dualstack\.ichnaea-web-.+\.amazonaws\.com$,🎬 Netflix",
+    "PROCESS-NAME,com.netflix.mediaclient,🎬 Netflix",
+    "RULE-SET,rs-netflix,🎬 Netflix",
+    "DOMAIN-SUFFIX,abcnews.edgesuite.net,🐭 Disney+",
+    "DOMAIN-SUFFIX,disney.demdex.net,🐭 Disney+",
+    "DOMAIN-SUFFIX,disney.my.sentry.io,🐭 Disney+",
+    "DOMAIN-SUFFIX,disneyplus.com.ssl.sc.omtrdc.net,🐭 Disney+",
+    "DOMAIN-SUFFIX,dlp-media.com,🐭 Disney+",
+    "DOMAIN-SUFFIX,dssedge.com,🐭 Disney+",
+    "DOMAIN-SUFFIX,espn.hb.omtrdc.net,🐭 Disney+",
+    "DOMAIN-SUFFIX,espndotcom.tt.omtrdc.net,🐭 Disney+",
+    "PROCESS-NAME,com.disney.datg.videoplatforms.android.abc,🐭 Disney+",
+    "PROCESS-NAME,com.disney.disneyplus,🐭 Disney+",
+    "RULE-SET,rs-disney,🐭 Disney+",
+    "DOMAIN-SUFFIX,bcbolthboa-a.akamaihd.net,🍿 HBO",
+    "DOMAIN-SUFFIX,dai3fd1oh325y.cloudfront.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hboasia1-i.akamaihd.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hboasia2-i.akamaihd.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hboasia3-i.akamaihd.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hboasia4-i.akamaihd.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hboasia5-i.akamaihd.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hboasialive.akamaized.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hbogeo.cust.footprint.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hbogoprod-vod.akamaized.net,🍿 HBO",
+    "DOMAIN-SUFFIX,hbolb.onwardsmg.com,🍿 HBO",
+    "DOMAIN-SUFFIX,hbounify-prod.evergent.com,🍿 HBO",
+    "DOMAIN-SUFFIX,now-ashare.com,🍿 HBO",
+    "DOMAIN-SUFFIX,now-tv.com,🍿 HBO",
+    "DOMAIN-SUFFIX,now.com,🍿 HBO",
+    "DOMAIN-SUFFIX,now.com.hk,🍿 HBO",
+    "DOMAIN-SUFFIX,nowe.com,🍿 HBO",
+    "DOMAIN-SUFFIX,nowe.hk,🍿 HBO",
+    "DOMAIN-SUFFIX,warnermediacdn.com,🍿 HBO",
+    "PROCESS-NAME,com.hbo.hbonow,🍿 HBO",
+    "RULE-SET,rs-hbo,🍿 HBO",
+    "DOMAIN,atv-ps.amazon.com,🎬 Prime Video",
+    "DOMAIN,avodmp4s3ww-a.akamaihd.net,🎬 Prime Video",
+    "DOMAIN-SUFFIX,aiv-delivery.net,🎬 Prime Video",
+    "DOMAIN-SUFFIX,pv-cdn.net,🎬 Prime Video",
+    "DOMAIN-KEYWORD,avoddashs,🎬 Prime Video",
+    "RULE-SET,rs-primevideo,🎬 Prime Video",
+    "RULE-SET,rs-youtube,📺 YouTube",
+    "RULE-SET,rs-spotify,🎵 Spotify",
+    "RULE-SET,rs-tiktok,📱 TikTok",
+    "RULE-SET,rs-bahamut,🎮 Bahamut",
+    "RULE-SET,rs-paypal,💰 PayPal",
+    "RULE-SET,rs-crypto,🪙 加密货币",
+    "RULE-SET,rs-affinity-twitter,🐦 Twitter",
+    "RULE-SET,rs-affinity-instagram,📸 Instagram",
+    "RULE-SET,rs-affinity-facebook,💬 Facebook",
+    "RULE-SET,rs-affinity-telegram,📲 Telegram",
+    "RULE-SET,telegramcidr,📲 Telegram,no-resolve",
+    "IP-CIDR,160.79.104.0/23,Anthropic · Claude,no-resolve",
+    "IP-CIDR6,2607:6bc0::/48,Anthropic · Claude,no-resolve",
+    "RULE-SET,rs-affinity-icloud,🍎 Apple",
+    "RULE-SET,rs-affinity-apple,🍎 Apple",
+    "RULE-SET,rs-microsoft,Ⓜ️ Microsoft",
+    "RULE-SET,rs-google,🌐 Google 服务",
+    "RULE-SET,rs-affinity-steam,🎮 Steam",
+    "RULE-SET,rs-amazon,🛒 Amazon",
+    "RULE-SET,rs-affinity-bilibili,📺 Bilibili",
+    "RULE-SET,direct,🧭 国内优先",
+    "RULE-SET,cncidr,🧭 国内优先,no-resolve",
+    "RULE-SET,rs-cn,🧭 国内优先",
+    "GEOIP,cn,🧭 国内优先,no-resolve",
+    "RULE-SET,gfw,🚀 节点选择",
+    "RULE-SET,proxy,🚀 节点选择",
+    "MATCH,🐟 漏网之鱼",
+];
+
+/// Build the canonical 50-entry XBoard `rule-providers` JSON block.
+pub fn default_xboard_rule_providers() -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(DEFAULT_XBOARD_RULE_PROVIDERS.len());
+    for &(name, behavior, format, url, interval, path) in DEFAULT_XBOARD_RULE_PROVIDERS {
+        map.insert(
+            name.to_string(),
+            serde_json::json!({
+                "type": "http",
+                "behavior": behavior,
+                "format": format,
+                "url": url,
+                "interval": interval,
+                "path": path,
+            }),
+        );
+    }
+    serde_json::Value::Object(map)
+}
 
 /// All inputs required to render a deterministic Mihomo `config.yaml`.
 #[derive(Debug, Clone)]
@@ -182,23 +590,21 @@ fn is_reserved_builtin(name: &str) -> bool {
     name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT")
 }
 
-/// Build deduplicated, sorted proxy entries for all visible authorized Exit nodes.
+/// Build deduplicated, ClashMeta-sorted proxy entries for all visible authorized Exit nodes.
 fn build_proxies(topology: Option<&VpnTopologySnapshot>) -> Vec<RenderedProxy> {
     let Some(topo) = topology else {
         return Vec::new();
     };
     let mut exits: Vec<_> = topo.visible_exits.iter().collect();
     exits.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.node_id.cmp(&b.node_id))
+        compare_node_names(&a.name, &b.name).then_with(|| a.node_id.cmp(&b.node_id))
     });
 
     let mut used_names: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(exits.len());
     for ex in exits {
-        let base_raw = ex.name.trim();
+        // Strip any leading `📍 ` so individual proxy leaves NEVER collide with `📍 <City>` groups.
+        let base_raw = ex.name.trim().trim_start_matches("📍").trim();
         let mut candidate = if base_raw.is_empty() || is_reserved_builtin(base_raw) {
             format!("Exit {}", ex.node_id)
         } else {
@@ -468,13 +874,13 @@ fn translate_rule_for_mihomo(
         if parts.len() != 2 || parts[1].is_empty() {
             return Vec::new();
         }
-        let raw_target = parts[1];
-        let target = if is_single_mode && raw_target == GROUP_DOMESTIC {
+        let norm_target = normalize_group_name(parts[1]);
+        let target = if is_single_mode && norm_target == GROUP_DOMESTIC {
             if cn_bypass { "DIRECT" } else { fallback_target }
-        } else if is_single_mode && raw_target == GROUP_FINAL {
+        } else if is_single_mode && norm_target == GROUP_FINAL {
             fallback_target
         } else {
-            resolve_rule_target(raw_target, valid_targets, fallback_target)
+            resolve_rule_target(&norm_target, valid_targets, fallback_target)
         };
         return vec![format!("MATCH,{target}")];
     }
@@ -483,7 +889,8 @@ fn translate_rule_for_mihomo(
     }
 
     let val = parts[1];
-    let raw_target = parts[2];
+    let norm_target = normalize_group_name(parts[2]);
+    let raw_target = norm_target.as_str();
     let no_resolve = parts
         .get(3..)
         .is_some_and(|rest| rest.iter().any(|p| p.eq_ignore_ascii_case("no-resolve")));
@@ -622,6 +1029,7 @@ fn translate_rule_for_mihomo(
         | "DOMAIN-KEYWORD"
         | "DOMAIN-WILDCARD"
         | "DOMAIN-REGEX"
+        | "PROCESS-NAME"
         | "DST-PORT"
         | "SRC-PORT"
         | "NETWORK" => vec![format!("{kind},{val},{target}")],
@@ -654,11 +1062,10 @@ fn resolve_rule_target<'a>(
 
 /// Render a complete, self-consistent Mihomo (`itachi-tls-fallback`) `config.yaml`.
 pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConfig {
-    let is_single_mode = input
-        .template_preset
-        .trim()
-        .eq_ignore_ascii_case(NONE_TEMPLATE_ID)
-        || input.template_preset.trim().eq_ignore_ascii_case("minimal");
+    let preset_trim = input.template_preset.trim();
+    let is_single_mode = preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
+        || preset_trim.eq_ignore_ascii_case("minimal")
+        || preset_trim.eq_ignore_ascii_case("single");
     let mode = normalize_mihomo_mode(input.route_mode);
     let ipv6 = ipv6_enabled(input.ipv6_policy);
     let mixed_port = if input.gateway_mode.eq_ignore_ascii_case("off") {
@@ -676,21 +1083,30 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         proxy_names_vec.clone()
     };
 
-    // Build proxy-groups cleanly for Single (`none`) vs Smart Groups (`xboard`/custom).
+    // Build proxy-groups cleanly for Single (`none`/`minimal`/`single`) vs Smart Groups (`xboard`/custom).
     let mut groups: Vec<RenderedGroup> = Vec::new();
     let mut available_providers: HashSet<String> = HashSet::new();
     let tls_fallback_val: Option<serde_json::Value>;
+    let effective_rule_providers: Option<serde_json::Value>;
 
     if is_single_mode {
         tls_fallback_val = None;
+        effective_rule_providers = None;
 
-        // `🚀 节点选择`: [♻️ 自动选择, <exits...>, DIRECT]
+        // `🚀 节点选择`: sorted via exact `$choiceRank` (`[exits A-Z..., ♻️ 自动选择, DIRECT]`)
         let mut node_select_members = Vec::new();
-        push_unique(&mut node_select_members, GROUP_AUTO_SELECT);
         for p in &proxy_names_vec {
             push_unique(&mut node_select_members, p.clone());
         }
+        push_unique(&mut node_select_members, GROUP_AUTO_SELECT);
         push_unique(&mut node_select_members, "DIRECT");
+        let empty_set: HashSet<String> = HashSet::new();
+        sort_select_candidates(
+            &mut node_select_members,
+            &proxy_names_set,
+            &empty_set,
+            &empty_set,
+        );
 
         groups.push(RenderedGroup {
             name: GROUP_NODE_SELECT.to_string(),
@@ -716,38 +1132,55 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         tls_fallback_val = Some(sanitize_tls_fallback(
             input.template.and_then(|t| t.tls_fallback.as_ref()),
         ));
-        if let Some(rp_obj) = input
+        let rp_val = input
             .template
             .and_then(|t| t.rule_providers.as_ref())
-            .and_then(|v| v.as_object())
-        {
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            .cloned()
+            .unwrap_or_else(default_xboard_rule_providers);
+        if let Some(rp_obj) = rp_val.as_object() {
             for k in rp_obj.keys() {
                 available_providers.insert(k.clone());
             }
         }
+        effective_rule_providers = Some(rp_val);
 
-        // 1. Populated country/region url-test groups (strictly omitting empty regions!).
-        let mut by_region: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
+        // 1. Populated Country/Region url-test groups (exact XBoard 31-region canonical order,
+        //    resolving BOTH legacy & unified exit names including `RuVDS(FRA)` -> `🇩🇪 德国`,
+        //    and strictly omitting empty regions!).
+        let mut by_region: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_city: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for p in &proxies {
-            if !p.region_code.is_empty() {
-                let entry = by_region
-                    .entry(p.region_code.clone())
-                    .or_insert_with(|| (None, Vec::new()));
-                if entry.0.is_none() && p.region_label.is_some() {
-                    entry.0 = p.region_label.clone();
+            let rname =
+                resolve_exit_region_group(&p.name, &p.region_code, p.region_label.as_deref());
+            by_region.entry(rname).or_default().push(p.name.clone());
+
+            if let Some(city) = infer_exit_city_name(&p.name) {
+                let city_group_name = format!("📍 {city}");
+                if !proxy_names_set.contains(&city_group_name) {
+                    by_city
+                        .entry(city_group_name)
+                        .or_default()
+                        .push(p.name.clone());
                 }
-                entry.1.push(p.name.clone());
             }
         }
+        for members in by_region.values_mut() {
+            members.sort_by(|a, b| compare_node_names(a, b));
+        }
+        for members in by_city.values_mut() {
+            members.sort_by(|a, b| compare_node_names(a, b));
+        }
+
         let mut region_groups: Vec<RenderedGroup> = Vec::new();
-        let mut seen_region_codes: HashSet<String> = HashSet::new();
-        for &code in CANONICAL_REGION_ORDER {
-            if let Some((label, members)) = by_region.get(code)
+        let mut seen_region_names: HashSet<String> = HashSet::new();
+        for &canonical_name in CANONICAL_REGION_ORDER {
+            if let Some(members) = by_region.get(canonical_name)
                 && !members.is_empty()
             {
-                seen_region_codes.insert(code.to_string());
+                seen_region_names.insert(canonical_name.to_string());
                 region_groups.push(RenderedGroup {
-                    name: region_group_name(code, label.as_deref()),
+                    name: canonical_name.to_string(),
                     kind: "url-test",
                     proxies: members.clone(),
                     url: Some(DEFAULT_TEST_URL),
@@ -758,10 +1191,10 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                 });
             }
         }
-        for (code, (label, members)) in &by_region {
-            if !seen_region_codes.contains(code) && !members.is_empty() {
+        for (rname, members) in &by_region {
+            if !seen_region_names.contains(rname) && !members.is_empty() {
                 region_groups.push(RenderedGroup {
-                    name: region_group_name(code, label.as_deref()),
+                    name: rname.clone(),
                     kind: "url-test",
                     proxies: members.clone(),
                     url: Some(DEFAULT_TEST_URL),
@@ -772,25 +1205,76 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                 });
             }
         }
-        let region_group_names: Vec<String> = region_groups.iter().map(|g| g.name.clone()).collect();
+        let region_group_names: Vec<String> =
+            region_groups.iter().map(|g| g.name.clone()).collect();
+        let country_set: HashSet<String> = region_group_names.iter().cloned().collect();
 
-        // 2. Core meta groups
-        let mut node_select_members = Vec::new();
-        push_unique(&mut node_select_members, GROUP_AUTO_SELECT);
-        push_unique(&mut node_select_members, GROUP_FAILOVER);
-        push_unique(&mut node_select_members, GROUP_LOAD_BALANCE);
-        for rg in &region_group_names {
-            push_unique(&mut node_select_members, rg.clone());
-        }
-        for p in &proxy_names_vec {
-            push_unique(&mut node_select_members, p.clone());
-        }
-        push_unique(&mut node_select_members, "DIRECT");
+        // 2. Populated City/Exit url-test groups (`📍 Frankfurt`, `📍 HongKong`, `📍 Houston`, ...),
+        //    sorted A-Z and placed immediately AFTER country groups and BEFORE business groups!
+        let mut city_group_names: Vec<String> = by_city.keys().cloned().collect();
+        city_group_names.sort_by(|a, b| compare_node_names(a, b));
+        let city_groups: Vec<RenderedGroup> = city_group_names
+            .iter()
+            .filter_map(|cname| {
+                let members = by_city.get(cname)?;
+                (!members.is_empty()).then(|| RenderedGroup {
+                    name: cname.clone(),
+                    kind: "url-test",
+                    proxies: members.clone(),
+                    url: Some(DEFAULT_TEST_URL),
+                    interval: Some(300),
+                    tolerance: Some(50),
+                    strategy: None,
+                    lazy: true,
+                })
+            })
+            .collect();
+        let city_set: HashSet<String> = city_group_names.iter().cloned().collect();
 
+        // Helper to assemble + `$choiceRank`-sort candidates for any non-fixed `select` group.
+        let build_ranked_select_members =
+            |extra_metas: &[&str], offer_direct: bool, offer_reject: bool| -> Vec<String> {
+                let mut members = Vec::with_capacity(
+                    proxy_names_vec.len()
+                        + city_group_names.len()
+                        + region_group_names.len()
+                        + extra_metas.len()
+                        + 2,
+                );
+                for p in &proxy_names_vec {
+                    push_unique(&mut members, p.clone());
+                }
+                for cg in &city_group_names {
+                    push_unique(&mut members, cg.clone());
+                }
+                for rg in &region_group_names {
+                    push_unique(&mut members, rg.clone());
+                }
+                for &meta in extra_metas {
+                    push_unique(&mut members, meta);
+                }
+                if offer_direct {
+                    push_unique(&mut members, "DIRECT");
+                }
+                if offer_reject {
+                    push_unique(&mut members, "REJECT");
+                }
+                sort_select_candidates(&mut members, &proxy_names_set, &city_set, &country_set);
+                if members.is_empty() {
+                    members.push("DIRECT".to_string());
+                }
+                members
+            };
+
+        // Section 1: Top selectors (`🚀 节点选择`, `♻️ 自动选择`, `🔄 故障转移`, `⚖️ 负载均衡`)
         groups.push(RenderedGroup {
             name: GROUP_NODE_SELECT.to_string(),
             kind: "select",
-            proxies: node_select_members,
+            proxies: build_ranked_select_members(
+                &[GROUP_LOAD_BALANCE, GROUP_FAILOVER, GROUP_AUTO_SELECT],
+                true,
+                false,
+            ),
             url: None,
             interval: None,
             tolerance: None,
@@ -828,12 +1312,165 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             lazy: true,
         });
 
-        // 3. Populated region url-test groups
+        // Section 2: Populated Country/Region url-test groups (canonical XBoard order)
         groups.extend(region_groups);
 
-        // 4. Fixed base groups (`🧭 国内优先`, `🎯 全球直连`, `🛡 广告拦截`, `🐟 漏网之鱼`)
+        // Section 3: Populated City/Exit url-test groups (`📍 <City>`, sorted A-Z)
+        groups.extend(city_groups);
+
+        // Section 4: Business/Service `select` groups (exact XBoard order!)
+        let mut emitted_names: HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
+        let build_manual_only_members = |preferred: &[String],
+                                         valid_targets: &HashSet<String>,
+                                         self_name: &str,
+                                         offer_direct: bool,
+                                         offer_reject: bool|
+         -> Vec<String> {
+            let is_auto = |cand: &str| -> bool {
+                matches!(
+                    cand,
+                    GROUP_NODE_SELECT
+                        | GROUP_AUTO_SELECT
+                        | GROUP_FAILOVER
+                        | GROUP_LOAD_BALANCE
+                ) || city_set.contains(cand)
+                    || country_set.contains(cand)
+                    || meshharbor_vpn_core::templates::is_regional_flag_group(cand)
+            };
+            let mut members = Vec::with_capacity(proxy_names_vec.len() + preferred.len() + 2);
+            for cand in preferred {
+                let nc = normalize_group_name(cand);
+                if nc != self_name && valid_targets.contains(&nc) && !is_auto(&nc) {
+                    push_unique(&mut members, nc);
+                }
+            }
+            for p in &proxy_names_vec {
+                push_unique(&mut members, p.clone());
+            }
+            if offer_direct || members.is_empty() {
+                push_unique(&mut members, "DIRECT");
+            }
+            if offer_reject {
+                push_unique(&mut members, "REJECT");
+            }
+            sort_select_candidates(&mut members, &proxy_names_set, &city_set, &country_set);
+            members
+        };
+        if let Some(tpl) = input.template {
+            let mut valid_targets: HashSet<String> = emitted_names.clone();
+            valid_targets.extend(proxy_names_set.iter().cloned());
+            valid_targets.insert("DIRECT".to_string());
+            valid_targets.insert("REJECT".to_string());
+            valid_targets.insert(GROUP_DOMESTIC.to_string());
+            valid_targets.insert(GROUP_FINAL.to_string());
+            valid_targets.insert(GROUP_ADBLOCK.to_string());
+
+            let mut ordered_biz: Vec<(usize, String, bool, bool, bool, Vec<String>)> = Vec::new();
+            for (orig_idx, g) in tpl.groups.iter().enumerate() {
+                let norm = normalize_group_name(&g.name);
+                if norm.is_empty()
+                    || emitted_names.contains(&norm)
+                    || fixed_bottom_group_order_index(&norm).is_some()
+                    || norm == GROUP_GLOBAL_DIRECT
+                {
+                    continue;
+                }
+                valid_targets.insert(norm.clone());
+                let rank = business_group_order_index(&norm)
+                    .unwrap_or(CANONICAL_BUSINESS_GROUPS.len() + orig_idx);
+                ordered_biz.push((
+                    rank,
+                    norm,
+                    g.offer_direct,
+                    g.offer_reject,
+                    g.manual_only,
+                    g.preferred_candidates.clone(),
+                ));
+            }
+            ordered_biz.sort_by_key(|(rank, _, _, _, _, _)| *rank);
+            for (_, name, offer_direct, offer_reject, manual_only, preferred) in ordered_biz {
+                if !emitted_names.insert(name.clone()) {
+                    continue;
+                }
+                let proxies = if manual_only {
+                    build_manual_only_members(
+                        &preferred,
+                        &valid_targets,
+                        &name,
+                        offer_direct,
+                        offer_reject,
+                    )
+                } else {
+                    let mut members = build_ranked_select_members(
+                        &[GROUP_NODE_SELECT, GROUP_AUTO_SELECT],
+                        offer_direct,
+                        offer_reject,
+                    );
+                    let mut added_extra = false;
+                    for cand in &preferred {
+                        let nc = normalize_group_name(cand);
+                        if nc != name
+                            && valid_targets.contains(&nc)
+                            && !members.iter().any(|m| m == &nc)
+                        {
+                            members.push(nc);
+                            added_extra = true;
+                        }
+                    }
+                    if added_extra {
+                        sort_select_candidates(
+                            &mut members,
+                            &proxy_names_set,
+                            &city_set,
+                            &country_set,
+                        );
+                    }
+                    members
+                };
+                groups.push(RenderedGroup {
+                    name,
+                    kind: "select",
+                    proxies,
+                    url: None,
+                    interval: None,
+                    tolerance: None,
+                    strategy: None,
+                    lazy: false,
+                });
+            }
+        } else {
+            // Built-in full XBoard 39 business groups when server template hasn't synced yet.
+            let empty_targets: HashSet<String> = HashSet::new();
+            for &(name, offer_direct) in CANONICAL_BUSINESS_GROUPS {
+                if !emitted_names.insert(name.to_string()) {
+                    continue;
+                }
+                let proxies = if name == "🔐 共享认证" {
+                    build_manual_only_members(&[], &empty_targets, name, offer_direct, false)
+                } else {
+                    build_ranked_select_members(
+                        &[GROUP_NODE_SELECT, GROUP_AUTO_SELECT],
+                        offer_direct,
+                        false,
+                    )
+                };
+                groups.push(RenderedGroup {
+                    name: name.to_string(),
+                    kind: "select",
+                    proxies,
+                    url: None,
+                    interval: None,
+                    tolerance: None,
+                    strategy: None,
+                    lazy: false,
+                });
+            }
+        }
+
+        // Section 5: Fixed bottom groups in exact XBoard / router ShellCrash order:
+        // `🧭 国内优先` -> `🐟 漏网之鱼` -> `🛡 广告拦截`
         let domestic_members = if input.cn_bypass {
-            vec!["DIRECT".to_string(), GROUP_NODE_SELECT.to_string()]
+            vec!["DIRECT".to_string()]
         } else {
             vec![GROUP_NODE_SELECT.to_string(), "DIRECT".to_string()]
         };
@@ -847,16 +1484,23 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             strategy: None,
             lazy: false,
         });
+
+        // `🐟 漏网之鱼`: full `$choiceRank` candidates ending in `DIRECT` for `tls-fallback` (`direct-race-proxies`)!
         groups.push(RenderedGroup {
-            name: GROUP_GLOBAL_DIRECT.to_string(),
+            name: GROUP_FINAL.to_string(),
             kind: "select",
-            proxies: vec!["DIRECT".to_string()],
+            proxies: build_ranked_select_members(
+                &[GROUP_NODE_SELECT, GROUP_AUTO_SELECT],
+                true,
+                false,
+            ),
             url: None,
             interval: None,
             tolerance: None,
             strategy: None,
             lazy: false,
         });
+
         let adblock_members = if input.adblock_enabled {
             vec!["REJECT".to_string(), "DIRECT".to_string()]
         } else {
@@ -872,91 +1516,6 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             strategy: None,
             lazy: false,
         });
-
-        // `🐟 漏网之鱼`: preserves `DIRECT` + proxies for `tls-fallback` (`direct-race-proxies`)!
-        let mut final_members = Vec::new();
-        push_unique(&mut final_members, "DIRECT");
-        for p in &proxy_names_vec {
-            push_unique(&mut final_members, p.clone());
-        }
-        push_unique(&mut final_members, GROUP_NODE_SELECT);
-        push_unique(&mut final_members, GROUP_AUTO_SELECT);
-        groups.push(RenderedGroup {
-            name: GROUP_FINAL.to_string(),
-            kind: "select",
-            proxies: final_members,
-            url: None,
-            interval: None,
-            tolerance: None,
-            strategy: None,
-            lazy: false,
-        });
-
-        // 5. Template service `select` groups
-        let mut emitted_names: HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
-        if let Some(tpl) = input.template {
-            let mut declared_service_names: HashSet<String> = emitted_names.clone();
-            for g in &tpl.groups {
-                if !g.name.trim().is_empty() {
-                    declared_service_names.insert(g.name.clone());
-                }
-            }
-            for g in &tpl.groups {
-                if g.name.trim().is_empty() || emitted_names.contains(&g.name) {
-                    continue;
-                }
-                emitted_names.insert(g.name.clone());
-                let mut members = Vec::new();
-                for cand in &g.preferred_candidates {
-                    if cand == &g.name {
-                        continue;
-                    }
-                    if is_reserved_builtin(cand)
-                        || proxy_names_set.contains(cand)
-                        || declared_service_names.contains(cand)
-                    {
-                        push_unique(&mut members, cand.clone());
-                    }
-                }
-                if g.manual_only {
-                    if g.offer_direct {
-                        push_unique(&mut members, "DIRECT");
-                    }
-                    for p in &proxy_names_vec {
-                        push_unique(&mut members, p.clone());
-                    }
-                } else {
-                    for rg in &region_group_names {
-                        push_unique(&mut members, rg.clone());
-                    }
-                    push_unique(&mut members, GROUP_NODE_SELECT);
-                    push_unique(&mut members, GROUP_AUTO_SELECT);
-                    for p in &proxy_names_vec {
-                        push_unique(&mut members, p.clone());
-                    }
-                    if g.offer_direct {
-                        push_unique(&mut members, "DIRECT");
-                    }
-                    if g.offer_reject {
-                        push_unique(&mut members, "REJECT");
-                    }
-                }
-                if members.is_empty() {
-                    push_unique(&mut members, GROUP_NODE_SELECT);
-                    push_unique(&mut members, "DIRECT");
-                }
-                groups.push(RenderedGroup {
-                    name: g.name.clone(),
-                    kind: "select",
-                    proxies: members,
-                    url: None,
-                    interval: None,
-                    tolerance: None,
-                    strategy: None,
-                    lazy: false,
-                });
-            }
-        }
     }
 
     enforce_acyclic_valid_groups(&mut groups, &proxy_names_set);
@@ -1014,6 +1573,26 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                 }
             }
         }
+        for entry in &topo.granted_entries {
+            for ep in &entry.endpoints {
+                if let Ok(ip) = ep.host.trim().parse::<IpAddr>() {
+                    match ip {
+                        IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                        IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                    }
+                }
+            }
+        }
+        for exit in &topo.visible_exits {
+            for ep in &exit.direct_endpoints {
+                if let Ok(ip) = ep.host.trim().parse::<IpAddr>() {
+                    match ip {
+                        IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                        IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                    }
+                }
+            }
+        }
     }
     for ip_s in input.extra_exclude_ips {
         if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
@@ -1067,7 +1646,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         saw_match = true;
     } else if let Some(tpl) = input.template {
         if available_providers.contains("lancidr") {
-            push_rule(format!("RULE-SET,lancidr,{GROUP_GLOBAL_DIRECT},no-resolve"));
+            push_rule("RULE-SET,lancidr,DIRECT,no-resolve".to_string());
         }
         for raw in &tpl.rules {
             if saw_match {
@@ -1092,18 +1671,29 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             }
         }
     } else {
-        // Smart Groups fallback when server template hasn't synced yet.
-        push_rule(format!("GEOSITE,private,{GROUP_GLOBAL_DIRECT}"));
-        push_rule(format!("GEOIP,PRIVATE,{GROUP_GLOBAL_DIRECT},no-resolve"));
-        push_rule(format!("IP-CIDR,127.0.0.0/8,{GROUP_GLOBAL_DIRECT},no-resolve"));
-        push_rule(format!("IP-CIDR,10.0.0.0/8,{GROUP_GLOBAL_DIRECT},no-resolve"));
-        push_rule(format!("IP-CIDR,172.16.0.0/12,{GROUP_GLOBAL_DIRECT},no-resolve"));
-        push_rule(format!("IP-CIDR,192.168.0.0/16,{GROUP_GLOBAL_DIRECT},no-resolve"));
-        if input.adblock_enabled {
-            push_rule(format!("GEOSITE,category-ads-all,{GROUP_ADBLOCK}"));
+        // Built-in full XBoard rules when server template hasn't synced yet.
+        for &raw in DEFAULT_XBOARD_RULES {
+            if saw_match {
+                break;
+            }
+            for translated in translate_rule_for_mihomo(
+                raw,
+                &valid_targets,
+                &available_providers,
+                GROUP_NODE_SELECT,
+                input.adblock_enabled,
+                input.cn_bypass,
+                false,
+                false,
+            ) {
+                if translated.starts_with("MATCH,") {
+                    push_rule(terminal_match_rule.clone());
+                    saw_match = true;
+                    break;
+                }
+                push_rule(translated);
+            }
         }
-        push_rule(format!("GEOSITE,cn,{GROUP_DOMESTIC}"));
-        push_rule(format!("GEOIP,CN,{GROUP_DOMESTIC},no-resolve"));
     }
     if !saw_match {
         push_rule(terminal_match_rule);
@@ -1212,13 +1802,8 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         emit_json_as_yaml(&mut yaml, tf, 2);
     }
 
-    // `rule-providers` in Smart Groups mode when present.
-    if !is_single_mode
-        && let Some(rp) = input
-            .template
-            .and_then(|t| t.rule_providers.as_ref())
-            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-    {
+    // `rule-providers` in Smart Groups mode when present (server template OR canonical XBoard defaults).
+    if let Some(ref rp) = effective_rule_providers {
         yaml.push_str("rule-providers:\n");
         emit_json_as_yaml(&mut yaml, rp, 2);
     }
@@ -1911,12 +2496,13 @@ mod tests {
         let topo = sample_topo();
         let tpl = sample_xboard_template();
 
-        for (label, preset, gw_mode) in [
-            ("none-proxy", "none", "proxy"),
-            ("none-tun", "none", "tun"),
-            ("xboard-proxy", "xboard", "proxy"),
-            ("xboard-tun", "xboard", "tun"),
-            ("xboard-router-mix", "xboard", "router_mix"),
+        for (label, preset, gw_mode, use_tpl) in [
+            ("none-proxy", "none", "proxy", true),
+            ("none-tun", "none", "tun", true),
+            ("xboard-proxy", "xboard", "proxy", true),
+            ("xboard-tun", "xboard", "tun", true),
+            ("xboard-router-mix", "xboard", "router_mix", true),
+            ("smart-builtin-50providers", "smart", "proxy", false),
         ] {
             let rendered = render_mihomo_config(&MihomoConfigInput {
                 gateway_mode: gw_mode,
@@ -1933,7 +2519,7 @@ mod tests {
                 template_preset: preset,
                 custom_rules: &[],
                 topology: Some(&topo),
-                template: Some(&tpl),
+                template: use_tpl.then_some(&tpl),
                 bridge_port: 41234,
                 bridge_secret: "secret-bridge",
                 ctrl_port: 49090,
@@ -2040,5 +2626,184 @@ mod tests {
             !rendered.yaml.contains("https://www.gstatic.com/generate_204"),
             "rendered YAML must not inflate latency with HTTPS gstatic URL"
         );
+    }
+
+    #[test]
+    fn xboard_builtin_renders_exact_router_group_order_choice_rank_ruvds_germany_and_all_50_providers() {
+        let mk_exit = |id: &str, name: &str, rc: &str| VpnExitNodeInfo {
+            node_id: id.into(),
+            name: name.into(),
+            overlay_ip: "100.64.0.10".into(),
+            flow_port: 18443,
+            region_code: rc.into(),
+            region_label: None,
+            online: true,
+            rtt_ms: Some(30),
+            supports_ipv6: false,
+            direct_endpoints: vec![],
+            schedule_hint: Default::default(),
+        };
+        let topo = VpnTopologySnapshot {
+            tenant_id: "t-router".into(),
+            visible_exits: vec![
+                mk_exit("e-isv", "Isvoro(HK)", ""),
+                mk_exit("e-po0", "PO0(HK)", ""),
+                mk_exit("e-hy-hk", "Hyonix(HK)", ""),
+                mk_exit("e-dw", "DataWave(HK)", ""),
+                mk_exit("e-yt", "Yuntu(HK)", ""),
+                mk_exit("e-hy-tyo", "Hyonix(TYO)", ""),
+                mk_exit("e-vps-tyo", "V.PS(TYO)", ""),
+                mk_exit("e-tyo-home", "Tokyo(Home)", ""),
+                mk_exit("e-hy-sg", "Hyonix(SG)", ""),
+                mk_exit("e-leg-sg", "LegendVPS(SG)", ""),
+                mk_exit("e-hy-la", "Hyonix(LA)", ""),
+                mk_exit("e-hou-host", "Houston(Host)", ""),
+                mk_exit("e-hou-mush", "Houston(mushroom)", ""),
+                // Deliberately pass erroneous `"FR"` to prove `RuVDS(FRA)` ALWAYS maps to `🇩🇪 德国`!
+                mk_exit("e-ruvds", "RuVDS(FRA)", "FR"),
+                mk_exit("e-hy-syd", "Hyonix(SYD)", ""),
+            ],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: Default::default(),
+            user_vpn_token: [0x55u8; 32],
+            credential_rev: 1,
+            control_plane_hosts: vec!["www.itachi.fans".into()],
+            transport_bypass_ips: vec!["203.0.113.99".into()],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: Some("CN".into()),
+        };
+
+        let rendered = render_mihomo_config(&MihomoConfigInput {
+            gateway_mode: "proxy",
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: None,
+            allow_lan: true,
+            ipv6_policy: "prefer_ipv4",
+            cn_bypass: true,
+            adblock_enabled: true,
+            template_preset: "smart",
+            custom_rules: &[],
+            topology: Some(&topo),
+            template: None,
+            bridge_port: 41234,
+            bridge_secret: "secret-bridge",
+            ctrl_port: 49090,
+            ctrl_secret: "secret-ctrl",
+            extra_exclude_ips: &[],
+        });
+
+        // 1. Exact 5-section group order:
+        //    4 Meta + 6 Populated Countries (canonical order!) + 7 City groups (A-Z!)
+        //    + 39 Business groups (exact XBoard order!) + 3 Fixed bottom groups = 59 groups.
+        let mut expected_groups: Vec<String> = vec![
+            GROUP_NODE_SELECT.into(),
+            GROUP_AUTO_SELECT.into(),
+            GROUP_FAILOVER.into(),
+            GROUP_LOAD_BALANCE.into(),
+            "🇭🇰 香港".into(),
+            "🇯🇵 日本".into(),
+            "🇸🇬 新加坡".into(),
+            "🇺🇸 美国".into(),
+            "🇩🇪 德国".into(),
+            "🇦🇺 澳大利亚".into(),
+            "📍 Frankfurt".into(),
+            "📍 HongKong".into(),
+            "📍 Houston".into(),
+            "📍 LosAngeles".into(),
+            "📍 Singapore".into(),
+            "📍 Sydney".into(),
+            "📍 Tokyo".into(),
+        ];
+        for &(biz, _) in CANONICAL_BUSINESS_GROUPS {
+            expected_groups.push(biz.to_string());
+        }
+        expected_groups.push(GROUP_DOMESTIC.into());
+        expected_groups.push(GROUP_FINAL.into());
+        expected_groups.push(GROUP_ADBLOCK.into());
+        assert_eq!(rendered.group_names, expected_groups);
+        assert!(
+            !rendered.yaml.contains("🇫🇷 法国"),
+            "RuVDS(FRA) must NEVER create a France group!"
+        );
+        assert!(
+            !rendered.yaml.contains(GROUP_GLOBAL_DIRECT),
+            "legacy 🎯 全球直连 must not be emitted in XBoard proxy-groups"
+        );
+
+        // 2. Verify all 50 rule-providers and key rules + top bypasses are present
+        let rp = default_xboard_rule_providers();
+        assert_eq!(rp.as_object().unwrap().len(), 50);
+        for &(pname, _, _, _, _, _) in DEFAULT_XBOARD_RULE_PROVIDERS {
+            assert!(
+                rendered.yaml.contains(&format!("  \"{pname}\":\n")),
+                "missing rule-provider {pname} in rendered YAML"
+            );
+        }
+        assert_eq!(rendered.effective_rules[0], "DOMAIN-SUFFIX,itachi.fans,DIRECT");
+        assert_eq!(rendered.effective_rules[1], "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve");
+        assert_eq!(rendered.effective_rules[2], "IP-CIDR6,fd72:6f6f:6d6c::/48,DIRECT,no-resolve");
+        assert!(rendered.effective_rules.contains(&"IP-CIDR,203.0.113.99/32,DIRECT,no-resolve".to_string()));
+        assert!(rendered.effective_rules.contains(&"RULE-SET,rs-openai,OpenAI · ChatGPT".to_string()));
+        assert!(rendered.effective_rules.contains(&"RULE-SET,rs-anthropic,Anthropic · Claude".to_string()));
+        assert!(rendered.effective_rules.contains(&"RULE-SET,telegramcidr,📲 Telegram,no-resolve".to_string()));
+        assert!(rendered.effective_rules.contains(&"RULE-SET,rs-microsoft,Ⓜ️ Microsoft".to_string()));
+        assert_eq!(rendered.effective_rules.last().map(String::as_str), Some("MATCH,🐟 漏网之鱼"));
+        assert!(rendered.yaml.contains("unified-delay: true\n"));
+
+        // 3. Verify fixed policies (`🧭 国内优先` -> `[DIRECT]`, `🛡 广告拦截` -> `[REJECT, DIRECT]`)
+        let dom_section = rendered
+            .yaml
+            .split(&format!("  - name: \"{}\"\n", GROUP_DOMESTIC))
+            .nth(1)
+            .unwrap()
+            .split(&format!("  - name: \"{}\"\n", GROUP_FINAL))
+            .next()
+            .unwrap();
+        assert!(dom_section.contains("      - \"DIRECT\"\n"));
+        assert!(!dom_section.contains(GROUP_NODE_SELECT));
+
+        // 4. Verify `$choiceRank` order inside `OpenAI · ChatGPT`:
+        //    DataWave(HK) (Rank 0) < 📍 Frankfurt (Rank 1) < 🇦🇺 澳大利亚 (Rank 2)
+        //    < 🚀 节点选择 (Rank 3) < ♻️ 自动选择 (Rank 3) < DIRECT (Rank 4)
+        let openai_section = rendered
+            .yaml
+            .split("  - name: \"OpenAI · ChatGPT\"\n")
+            .nth(1)
+            .unwrap()
+            .split("  - name: \"Anthropic · Claude\"\n")
+            .next()
+            .unwrap();
+        let pos_node = openai_section.find("\"DataWave(HK)\"").unwrap();
+        let pos_city = openai_section.find("\"📍 Frankfurt\"").unwrap();
+        let pos_au = openai_section.find("\"🇦🇺 澳大利亚\"").unwrap();
+        let pos_de = openai_section.find("\"🇩🇪 德国\"").unwrap();
+        let pos_us = openai_section.find("\"🇺🇸 美国\"").unwrap();
+        let pos_jp = openai_section.find("\"🇯🇵 日本\"").unwrap();
+        let pos_hk = openai_section.find("\"🇭🇰 香港\"").unwrap();
+        let pos_sg = openai_section.find("\"🇸🇬 新加坡\"").unwrap();
+        let pos_sel = openai_section.find(&format!("\"{GROUP_NODE_SELECT}\"")).unwrap();
+        let pos_auto = openai_section.find(&format!("\"{GROUP_AUTO_SELECT}\"")).unwrap();
+        let pos_direct = openai_section.find("\"DIRECT\"").unwrap();
+        assert!(pos_node < pos_city);
+        assert!(pos_city < pos_au);
+        assert!(pos_au < pos_de && pos_de < pos_us && pos_us < pos_jp && pos_jp < pos_hk && pos_hk < pos_sg);
+        assert!(pos_sg < pos_sel && pos_sel < pos_auto && pos_auto < pos_direct);
+
+        // 5. Verify `🎬 Netflix` omits `DIRECT`
+        let netflix_section = rendered
+            .yaml
+            .split("  - name: \"🎬 Netflix\"\n")
+            .nth(1)
+            .unwrap()
+            .split("  - name: \"🐭 Disney+\"\n")
+            .next()
+            .unwrap();
+        assert!(!netflix_section.contains("\"DIRECT\""));
     }
 }
