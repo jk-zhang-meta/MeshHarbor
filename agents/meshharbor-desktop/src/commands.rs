@@ -264,6 +264,7 @@ pub(crate) fn reconcile_reload_pending_with_daemon_and_invites(
     node: Option<&NodeStatus>,
     invites_info: Option<&localapi::InvitationsInfo>,
 ) -> bool {
+    update_app_mode_from_node_status(node);
     if !RELOAD_PENDING.load(Ordering::Acquire) {
         return false;
     }
@@ -358,11 +359,11 @@ pub(crate) fn update_app_mode_from_node_status(node: Option<&NodeStatus>) {
     }
 }
 
-/// Convenience wrapper when only [`NodeStatus`] is available (e.g. tray status
-/// poll); topology expectations that require [`localapi::InvitationsInfo`]
-/// stay pending until confirmed by an invitations-aware reconcile.
+/// Convenience wrapper when only [`NodeStatus`] is available; topology
+/// expectations that require [`localapi::InvitationsInfo`] stay pending until
+/// confirmed by an invitations-aware reconcile.
+#[cfg(test)]
 pub(crate) fn reconcile_reload_pending_with_daemon(node: Option<&NodeStatus>) -> bool {
-    update_app_mode_from_node_status(node);
     reconcile_reload_pending_with_daemon_and_invites(node, None)
 }
 
@@ -2911,14 +2912,18 @@ pub(crate) fn invitations_from_localapi(info: localapi::InvitationsInfo) -> Invi
 }
 
 #[tauri::command]
-pub async fn cmd_invitations() -> Result<Option<Invitations>, String> {
+pub async fn cmd_invitations(app: tauri::AppHandle) -> Result<Option<Invitations>, String> {
     if let Ok(mut client) = localapi::connect().await {
         match client.invitations_list().await {
             Ok(info) => {
                 if is_reload_pending()
                     && let Ok(st) = client.status().await
+                    && reconcile_reload_pending_with_daemon_and_invites(Some(&st), Some(&info))
                 {
-                    let _ = reconcile_reload_pending_with_daemon_and_invites(Some(&st), Some(&info));
+                    bump_auth_revision();
+                    crate::tray::wake_account_watch();
+                    let snap = build_account_state_snapshot().await;
+                    emit_auth_changed(&app, &snap);
                 }
                 return Ok(Some(invitations_from_localapi(info)));
             }
@@ -3032,6 +3037,7 @@ pub async fn cmd_invite_features(
 
         if let Some(res) = edit_res {
             let mut reload_pending = false;
+            let mut reload_verified = false;
             let mut reload_error = None;
             let mut restart_triggered = res.restart_triggered;
             let reload_exp = PendingReloadExpectation {
@@ -3053,6 +3059,7 @@ pub async fn cmd_invite_features(
                             reload_pending = true;
                             reload_error = Some(err);
                         } else {
+                            reload_verified = true;
                             clear_reload_pending();
                         }
                     }
@@ -3067,6 +3074,7 @@ pub async fn cmd_invite_features(
                     reload_pending = true;
                     reload_error = Some(err);
                 } else {
+                    reload_verified = true;
                     clear_reload_pending();
                 }
             } else {
@@ -3079,7 +3087,14 @@ pub async fn cmd_invite_features(
             crate::tray::wake_account_watch();
             let snap = build_account_state_snapshot().await;
             emit_auth_changed(&app, &snap);
-            let message = if !res.message.is_empty() {
+            let revocation_pending = if reload_verified && !res.cleanup_pending {
+                false
+            } else {
+                res.revocation_pending
+            };
+            let message = if reload_verified && res.revocation_pending && !res.cleanup_pending {
+                String::new()
+            } else if !res.message.is_empty() {
                 res.message
             } else {
                 res.features.clone()
@@ -3088,7 +3103,7 @@ pub async fn cmd_invite_features(
                 invite_id: res.invite_id,
                 features: res.features,
                 features_revision: res.features_revision,
-                revocation_pending: res.revocation_pending,
+                revocation_pending,
                 enrollment_removed: res.enrollment_removed,
                 cleanup_pending: res.cleanup_pending,
                 restart_triggered,
@@ -3517,31 +3532,46 @@ async fn wait_after_leave_invite_verified(
     restart_expected: bool,
     expectation: &PendingReloadExpectation,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    if restart_expected {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    } else {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    while Instant::now() < deadline {
-        match localapi::connect().await {
-            Ok(mut client) => {
-                if let Ok(st) = client.status().await {
-                    let invites = client.invitations_list().await.ok();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let settle = async {
+        if restart_expected {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        loop {
+            let attempt = tokio::time::timeout(Duration::from_secs(4), async {
+                match localapi::connect().await {
+                    Ok(mut client) => match client.status().await {
+                        Ok(st) => {
+                            let invites = client.invitations_list().await.ok();
+                            Ok(Some((st, invites)))
+                        }
+                        Err(_) => Ok(None),
+                    },
+                    Err(e) => Err(e),
+                }
+            })
+            .await;
+            match attempt {
+                Ok(Ok(Some((st, invites)))) => {
                     if daemon_satisfies_reload_expectation(&st, invites.as_ref(), expectation) {
                         return Ok(());
                     }
                 }
+                Ok(Err(_)) if signed_out && !restart_expected => return Ok(()),
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
             }
-            Err(_) if signed_out && !restart_expected => return Ok(()),
-            Err(_) => {}
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    match tokio::time::timeout_at(deadline, settle).await {
+        Ok(res) => res,
+        Err(_) => Err(
+            "The invitation change was saved locally, but the device service has not finished reloading yet."
+                .to_string(),
+        ),
     }
-    Err(
-        "The invitation change was saved locally, but the device service has not finished reloading yet."
-            .to_string(),
-    )
 }
 
 fn is_localapi_transport_disconnect(e: &std::io::Error) -> bool {
@@ -10181,21 +10211,31 @@ pub async fn cmd_vpn_select_group(
     res
 }
 
-/// Smart Mesh VPN — probe member latencies in a policy group on the local daemon.
+/// Smart Mesh VPN — probe member latencies in a policy group (or a single proxy
+/// when `proxy` is provided) on the local daemon.
 #[tauri::command]
-pub async fn cmd_vpn_probe(group: String) -> Result<Vec<localapi::LocalVpnProbeItem>, String> {
+pub async fn cmd_vpn_probe(
+    group: String,
+    proxy: Option<String>,
+    url: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<Vec<localapi::LocalVpnProbeItem>, String> {
     const SURFACE: &str = "vpn_probe";
     if is_sign_out_in_progress() {
         return Err(unauthorized_directory_failure(SURFACE));
     }
     let res = crate::localapi_pool::with_client(|c| {
         let group = group.clone();
+        let proxy = proxy.clone();
+        let url = url.clone();
         Box::pin(async move {
             let status = c.status().await?;
             if !is_personal_access_allowed(&status) {
                 return Ok(Err(unauthorized_directory_failure(SURFACE)));
             }
-            let items = c.vpn_probe(group).await?;
+            let items = c
+                .vpn_probe_with_options(group, proxy, url, timeout_ms)
+                .await?;
             Ok(Ok(items))
         })
     })

@@ -2993,38 +2993,41 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                     } else {
                         Vec::new()
                     };
-                    let daemon_invites =
-                        crate::localapi_pool::opt_non_transport(c.invitations_list().await)?
-                            .map(crate::commands::invitations_from_localapi);
+                    let daemon_invites_raw =
+                        crate::localapi_pool::opt_non_transport(c.invitations_list().await)?;
+                    let daemon_invites = daemon_invites_raw
+                        .clone()
+                        .map(crate::commands::invitations_from_localapi);
                     let daemon_profiles = crate::localapi_pool::opt_non_transport(
                         crate::commands::load_profiles_state_from_client(c).await,
                     )?
                     .map(|(_, _, items)| items);
-                    Ok((node, peers, daemon_invites, daemon_profiles))
+                    Ok((node, peers, daemon_invites_raw, daemon_invites, daemon_profiles))
                 })
             })
             .await
             .ok();
 
-            let (node, peers, daemon_invites, saved_profiles) = match live_bundle {
-                Some((node, peers, daemon_invites, daemon_profiles)) => {
-                    crate::commands::record_live_service_state(&node);
-                    let saved = match daemon_profiles {
-                        Some(items) => items,
-                        None => crate::commands::cmd_profiles_list()
+            let (node, peers, daemon_invites_raw, daemon_invites, saved_profiles) =
+                match live_bundle {
+                    Some((node, peers, daemon_invites_raw, daemon_invites, daemon_profiles)) => {
+                        crate::commands::record_live_service_state(&node);
+                        let saved = match daemon_profiles {
+                            Some(items) => items,
+                            None => crate::commands::cmd_profiles_list()
+                                .await
+                                .unwrap_or_default(),
+                        };
+                        (Some(node), peers, daemon_invites_raw, daemon_invites, saved)
+                    }
+                    None => {
+                        crate::commands::invalidate_live_service_on_disconnect();
+                        let saved = crate::commands::cmd_profiles_list()
                             .await
-                            .unwrap_or_default(),
-                    };
-                    (Some(node), peers, daemon_invites, saved)
-                }
-                None => {
-                    crate::commands::invalidate_live_service_on_disconnect();
-                    let saved = crate::commands::cmd_profiles_list()
-                        .await
-                        .unwrap_or_default();
-                    (None, Vec::new(), None, saved)
-                }
-            };
+                            .unwrap_or_default();
+                        (None, Vec::new(), None, None, saved)
+                    }
+                };
 
             // Derive enrollment / server / invites from live daemon metadata
             // whenever complete (zero disk reads, zero subprocesses!). Fall back
@@ -3210,7 +3213,10 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
             // token revocation, or replacement daemon confirmation) and broadcast
             // `meshharbor:auth-changed` to the main window.
             let reload_cleared =
-                crate::commands::reconcile_reload_pending_with_daemon(node.as_ref());
+                crate::commands::reconcile_reload_pending_with_daemon_and_invites(
+                    node.as_ref(),
+                    daemon_invites_raw.as_ref(),
+                );
             let observed = observed_tray_state(node.as_ref(), &server, &view);
             if let Some(prev) = last_observed.as_ref() {
                 if crate::commands::active_auth_operation().is_none() {

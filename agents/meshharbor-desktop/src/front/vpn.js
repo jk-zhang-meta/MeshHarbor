@@ -40,6 +40,22 @@
   const DEFAULT_TUN_MTU = 1500;
   const DEFAULT_DNS_MODE = 'fake-ip';
   const DEFAULT_LOG_LEVEL = 'info';
+  const DEFAULT_LATENCY_TEST_URL = 'http://cp.cloudflare.com/generate_204';
+  const DEFAULT_DELAY_TIMEOUT_MS = 5000;
+  const DELAY_TESTING = -2;
+  const DELAY_UNTESTED = -1;
+  const DELAY_IMPLAUSIBLE = 1e5;
+  const DELAY_ERROR = 1e6;
+  const DELAY_CACHE_TTL_MS = 30 * 60 * 1000;
+  const DELAY_PROBE_CONCURRENCY = 8;
+  const DELAY_PROBE_JITTER_MS = 100;
+  const PRESET_PROXY_NAMES = new Set([
+    'DIRECT',
+    'REJECT',
+    'REJECT-DROP',
+    'PASS',
+    'COMPATIBLE',
+  ]);
   const SITE_TEST_STORAGE_KEY = 'mh_vpn_test_sites';
   const PROXY_PREFS_STORAGE_KEY = 'mh_vpn_proxy_prefs';
   const CLIENT_PREFS_STORAGE_KEY = 'mh_vpn_client_prefs';
@@ -94,6 +110,8 @@
     'cn_bypass',
     'adblock_enabled',
     'log_level',
+    'latency_test_url',
+    'latency_timeout_ms',
     'template_preset',
     'custom_rules',
   ];
@@ -114,6 +132,8 @@
     'unified_delay',
     'tcp_concurrent',
     'log_level',
+    'latency_test_url',
+    'latency_timeout_ms',
   ];
 
   const SUPPORTED_RULE_TYPES = new Set([
@@ -329,19 +349,109 @@
     return cmp !== 0 ? cmp : String(a || '').localeCompare(String(b || ''));
   }
 
+  function isPresetProxyName(name) {
+    const s = String(name || '').trim();
+    return Boolean(s && PRESET_PROXY_NAMES.has(s));
+  }
+
+  function canonicalDelayKey(name) {
+    const s = String(name || '').trim();
+    if (!s) return '';
+    return s.startsWith('📍 ') ? s.slice('📍 '.length).trim() : s;
+  }
+
+  function normalizeDelayKeyVariants(name) {
+    const s = String(name || '').trim();
+    if (!s) return [];
+    const bare = s.startsWith('📍 ') ? s.slice('📍 '.length).trim() : s;
+    const out = [s];
+    if (bare && bare !== s) out.push(bare);
+    const pref = '📍 ' + bare;
+    if (bare && pref !== s) out.push(pref);
+    return out;
+  }
+
+  function classifyDelay(delay, timeoutMs) {
+    const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_DELAY_TIMEOUT_MS;
+    if (delay == null || typeof delay !== 'number' || !Number.isFinite(delay)) return 'untested';
+    if (delay === DELAY_TESTING) return 'testing';
+    if (delay < 0) return 'untested';
+    if (delay > DELAY_IMPLAUSIBLE) return 'error';
+    if (delay === 0 || delay >= timeout) return 'timeout';
+    return 'measured';
+  }
+
+  function delayStateRank(state) {
+    if (state === 'measured') return 0;
+    if (state === 'timeout') return 1;
+    if (state === 'error') return 2;
+    if (state === 'testing') return 3;
+    return 4;
+  }
+
+  function compareByDelay(a, b, timeoutMs) {
+    const aState = classifyDelay(a, timeoutMs);
+    const bState = classifyDelay(b, timeoutMs);
+    const diff = delayStateRank(aState) - delayStateRank(bState);
+    if (diff !== 0) return diff;
+    if (aState !== 'measured') return 0;
+    return a - b;
+  }
+
+  function probeItemToDelay(item, timeoutMs) {
+    const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_DELAY_TIMEOUT_MS;
+    if (!item || typeof item !== 'object') return DELAY_ERROR;
+    if (item.ok === true && typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms)) {
+      const rounded = Math.round(item.rtt_ms);
+      if (rounded > 0 && rounded < timeout) return rounded;
+      return 0;
+    }
+    if (item.ok === false) {
+      const err = String(item.error || '').trim();
+      if (!err || /timeout|timed\s*out|deadline/i.test(err)) return 0;
+      return DELAY_ERROR;
+    }
+    if (typeof item.delay === 'number' && Number.isFinite(item.delay)) {
+      return item.delay;
+    }
+    return 0;
+  }
+
   function filterAndSortProxyMembers(options, opts) {
     const list = Array.isArray(options) ? options.slice() : [];
     const cfg = opts && typeof opts === 'object' ? opts : {};
     const latMap = cfg.latMap || Object.create(null);
+    const delayMap = cfg.delayMap || null;
+    const timeoutMs = typeof cfg.timeoutMs === 'number' && Number.isFinite(cfg.timeoutMs) && cfg.timeoutMs > 0
+      ? cfg.timeoutMs
+      : DEFAULT_DELAY_TIMEOUT_MS;
     const failedSet = cfg.failedProbeSet instanceof Set ? cfg.failedProbeSet : new Set();
     const exitMetaByOpt = cfg.exitMetaByOpt instanceof Map ? cfg.exitMetaByOpt : new Map();
     const hideUnavailable = Boolean(cfg.hideUnavailable);
+
+    const resolveMemberDelay = (opt) => {
+      if (isPresetProxyName(opt)) return DELAY_UNTESTED;
+      if (delayMap && typeof delayMap[opt] === 'number' && Number.isFinite(delayMap[opt])) {
+        return delayMap[opt];
+      }
+      if (typeof latMap[opt] === 'number' && Number.isFinite(latMap[opt])) {
+        return latMap[opt];
+      }
+      if (failedSet.has(opt)) return 0;
+      return DELAY_UNTESTED;
+    };
 
     const filtered = hideUnavailable
       ? list.filter((opt) => {
           const ex = exitMetaByOpt.get(opt) || null;
           if (ex && ex.online === false) return false;
           if (ex && ex.schedule_hint && ex.schedule_hint.hard_exhausted === true) return false;
+          const dState = classifyDelay(resolveMemberDelay(opt), timeoutMs);
+          if (dState === 'timeout' || dState === 'error') return false;
           if (failedSet.has(opt) && typeof latMap[opt] !== 'number') return false;
           return true;
         })
@@ -349,9 +459,8 @@
 
     if (cfg.sort === 'latency') {
       return filtered.slice().sort((a, b) => {
-        const la = typeof latMap[a] === 'number' ? latMap[a] : Number.MAX_SAFE_INTEGER;
-        const lb = typeof latMap[b] === 'number' ? latMap[b] : Number.MAX_SAFE_INTEGER;
-        return la !== lb ? la - lb : compareProxyMemberNames(a, b);
+        const cmp = compareByDelay(resolveMemberDelay(a), resolveMemberDelay(b), timeoutMs);
+        return cmp !== 0 ? cmp : compareProxyMemberNames(a, b);
       });
     }
     if (cfg.sort === 'name') {
@@ -384,6 +493,10 @@
     const saved = readStorageJson(CLIENT_PREFS_STORAGE_KEY);
     const s = saved && typeof saved === 'object' ? saved : {};
     const mtu = parseStrictMtu(s.tun_mtu) || DEFAULT_TUN_MTU;
+    const rawTimeout = s.latency_timeout_ms != null ? Number(s.latency_timeout_ms) : NaN;
+    const latencyTimeout = Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 60000
+      ? Math.round(rawTimeout)
+      : DEFAULT_DELAY_TIMEOUT_MS;
     return {
       system_proxy_bypass: typeof s.system_proxy_bypass === 'string' ? s.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
       tun_stack: normalizeTunStack(s.tun_stack),
@@ -394,12 +507,18 @@
       unified_delay: typeof s.unified_delay === 'boolean' ? s.unified_delay : true,
       tcp_concurrent: typeof s.tcp_concurrent === 'boolean' ? s.tcp_concurrent : true,
       log_level: normalizeLogLevel(s.log_level),
+      latency_test_url: validateSiteTestUrl(s.latency_test_url) || DEFAULT_LATENCY_TEST_URL,
+      latency_timeout_ms: latencyTimeout,
     };
   }
 
   function saveStoredClientPrefs(draft) {
     if (!draft || typeof draft !== 'object') return;
     const mtu = parseStrictMtu(draft.tun_mtu) || DEFAULT_TUN_MTU;
+    const rawTimeout = draft.latency_timeout_ms != null ? Number(draft.latency_timeout_ms) : NaN;
+    const latencyTimeout = Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 60000
+      ? Math.round(rawTimeout)
+      : DEFAULT_DELAY_TIMEOUT_MS;
     writeStorageJson(CLIENT_PREFS_STORAGE_KEY, {
       system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
       tun_stack: normalizeTunStack(draft.tun_stack),
@@ -409,6 +528,8 @@
       unified_delay: Boolean(draft.unified_delay),
       tcp_concurrent: Boolean(draft.tcp_concurrent),
       log_level: normalizeLogLevel(draft.log_level),
+      latency_test_url: validateSiteTestUrl(draft.latency_test_url) || DEFAULT_LATENCY_TEST_URL,
+      latency_timeout_ms: latencyTimeout,
     });
   }
 
@@ -720,6 +841,14 @@
 
     const groups = [];
 
+    const matchOptionName = (candidate, options) => {
+      if (!candidate || !Array.isArray(options) || !options.length) return null;
+      if (options.includes(candidate)) return candidate;
+      const canon = canonicalDelayKey(candidate);
+      if (!canon) return null;
+      return options.find((opt) => canonicalDelayKey(opt) === canon) || null;
+    };
+
     // 1. Meta groups (prefer daemon-compiled kind & selected when valid in authorized options)
     const mainOpts = [];
     for (const m of [GROUP_AUTO_SELECT, GROUP_FAILOVER, GROUP_LOAD_BALANCE]) pushUnique(mainOpts, m);
@@ -730,6 +859,7 @@
     const mainMeta = localGroupByName.get(GROUP_NODE_SELECT);
     const mainKind = mainMeta ? mainMeta.kind : 'select';
     const mainSel = selMap[GROUP_NODE_SELECT] || (mainMeta && mainMeta.selected) || '';
+    const mainResolved = matchOptionName(mainSel, mainOpts);
     groups.push({
       name: GROUP_NODE_SELECT,
       category: 'meta',
@@ -737,7 +867,7 @@
       editable: mainKind === 'select' && mainOpts.length > 0,
       manualOnly: false,
       options: mainOpts,
-      selected: mainSel && mainOpts.includes(mainSel) ? mainSel : (mainOpts[0] || 'DIRECT'),
+      selected: mainResolved || mainOpts[0] || 'DIRECT',
     });
 
     for (const [metaName, defaultKind] of [
@@ -747,9 +877,7 @@
     ]) {
       const metaLocal = localGroupByName.get(metaName);
       const kind = metaLocal ? metaLocal.kind : defaultKind;
-      const localSel = metaLocal && metaLocal.selected && exitDisplayNames.includes(metaLocal.selected)
-        ? metaLocal.selected
-        : null;
+      const localSel = matchOptionName(metaLocal && metaLocal.selected, exitDisplayNames);
       groups.push({
         name: metaName,
         category: 'meta',
@@ -768,6 +896,7 @@
       const regMeta = localGroupByName.get(regionName);
       const kind = regMeta ? regMeta.kind : 'url_test';
       const chosen = selMap[regionName] || (regMeta && regMeta.selected) || '';
+      const regResolved = matchOptionName(chosen, members);
       groups.push({
         name: regionName,
         category: 'region',
@@ -775,7 +904,7 @@
         editable: kind === 'select' && members.length > 1,
         manualOnly: false,
         options: members,
-        selected: chosen && members.includes(chosen) ? chosen : (members[0] || 'DIRECT'),
+        selected: regResolved || members[0] || 'DIRECT',
       });
     }
 
@@ -836,11 +965,13 @@
       const grpMeta = localGroupByName.get(def.name);
       const kind = grpMeta ? grpMeta.kind : 'select';
       const chosen = selMap[def.name] || (grpMeta && grpMeta.selected) || '';
+      const matchedChosen = matchOptionName(chosen, opts);
+      const matchedDefault = matchOptionName(def.default_target, opts);
       let resolved = opts[0] || GROUP_NODE_SELECT;
-      if (chosen && opts.includes(chosen)) {
-        resolved = chosen;
-      } else if (def.default_target && opts.includes(def.default_target)) {
-        resolved = def.default_target;
+      if (matchedChosen) {
+        resolved = matchedChosen;
+      } else if (matchedDefault) {
+        resolved = matchedDefault;
       }
 
       groups.push({
@@ -1132,12 +1263,15 @@
       cn_bypass: true,
       adblock_enabled: true,
       log_level: prefs.log_level,
+      latency_test_url: prefs.latency_test_url,
+      latency_timeout_ms: prefs.latency_timeout_ms,
       template_preset: DEFAULT_TEMPLATE_PRESET,
       group_selections: {},
       custom_rules: [],
       version: 0,
       dirtyFields: Object.create(null),
       dirtyGroups: Object.create(null),
+      pendingGroups: Object.create(null),
       dirty: false,
     };
   }
@@ -1166,15 +1300,17 @@
         const nextVersion = cur.version + 1;
         const dirtyFields = Object.assign(Object.create(null), cur.dirtyFields);
         const dirtyGroups = Object.assign(Object.create(null), cur.dirtyGroups);
+        const pendingGroups = Object.assign(Object.create(null), cur.pendingGroups);
         const next = Object.assign({}, cur, {
           version: nextVersion,
           dirtyFields,
           dirtyGroups,
+          pendingGroups,
           group_selections: Object.assign({}, cur.group_selections),
           custom_rules: cur.custom_rules.slice(),
         });
         for (const [f, val] of Object.entries(partial || {})) {
-          if (f === 'dirty' || f === 'dirtyFields' || f === 'dirtyGroups' || f === 'version' || f === 'kind') continue;
+          if (f === 'dirty' || f === 'dirtyFields' || f === 'dirtyGroups' || f === 'pendingGroups' || f === 'version' || f === 'kind') continue;
           if (f === 'group_selections' && val && typeof val === 'object') {
             next.group_selections = Object.assign({}, val);
             for (const g of Object.keys(val)) dirtyGroups[g] = nextVersion;
@@ -1199,6 +1335,7 @@
         const cur = this.get(k);
         const dirtyFields = Object.assign(Object.create(null), cur.dirtyFields);
         const dirtyGroups = Object.assign(Object.create(null), cur.dirtyGroups);
+        const pendingGroups = Object.assign(Object.create(null), cur.pendingGroups);
         if (partial && partial.dirty === false) {
           for (const f of Object.keys(dirtyFields)) delete dirtyFields[f];
           for (const g of Object.keys(dirtyGroups)) delete dirtyGroups[g];
@@ -1206,6 +1343,7 @@
         const next = Object.assign({}, cur, partial, {
           dirtyFields,
           dirtyGroups,
+          pendingGroups,
         });
         if (partial && partial.group_selections) {
           next.group_selections = Object.assign({}, partial.group_selections);
@@ -1223,9 +1361,11 @@
         const cur = this.get(k);
         const dirtyFields = force ? Object.create(null) : Object.assign(Object.create(null), cur.dirtyFields);
         const dirtyGroups = force ? Object.create(null) : Object.assign(Object.create(null), cur.dirtyGroups);
+        const pendingGroups = force ? Object.create(null) : Object.assign(Object.create(null), cur.pendingGroups);
         const next = Object.assign({}, cur, {
           dirtyFields,
           dirtyGroups,
+          pendingGroups,
           group_selections: Object.assign({}, cur.group_selections),
           custom_rules: cur.custom_rules.slice(),
         });
@@ -1243,6 +1383,11 @@
                 merged[g] = cur.group_selections[g];
               }
             }
+            for (const g of Object.keys(pendingGroups)) {
+              if (Object.prototype.hasOwnProperty.call(cur.group_selections, g)) {
+                merged[g] = cur.group_selections[g];
+              }
+            }
           }
           next.group_selections = merged;
         }
@@ -1251,18 +1396,23 @@
         notify();
         return next;
       },
+      // Immediate Clash Verge Rev group selection: optimistically updates selection and
+      // guards against stale background polls via pendingGroups WITHOUT dirtying draft.dirty!
       setGroupSelection(key, group, member) {
         const k = key || 'local';
         const cur = this.get(k);
         const nextVersion = cur.version + 1;
         const dirtyFields = Object.assign(Object.create(null), cur.dirtyFields);
-        const dirtyGroups = Object.assign(Object.create(null), cur.dirtyGroups, { [group]: nextVersion });
+        const dirtyGroups = Object.assign(Object.create(null), cur.dirtyGroups);
+        delete dirtyGroups[group];
+        const pendingGroups = Object.assign(Object.create(null), cur.pendingGroups, { [group]: nextVersion });
         const nextSel = Object.assign({}, cur.group_selections, { [group]: member });
         const next = Object.assign({}, cur, {
           version: nextVersion,
           group_selections: nextSel,
           dirtyFields,
           dirtyGroups,
+          pendingGroups,
         });
         recomputeDraftDirty(next);
         map[k] = next;
@@ -1272,18 +1422,22 @@
       confirmGroupSelection(key, group, confirmedMember, savedVersion) {
         const k = key || 'local';
         const cur = this.get(k);
-        if (cur.dirtyGroups[group] && cur.dirtyGroups[group] > savedVersion) {
+        const latestVer = Math.max(cur.pendingGroups[group] || 0, cur.dirtyGroups[group] || 0);
+        if (latestVer > savedVersion) {
           return cur;
         }
         const dirtyFields = Object.assign(Object.create(null), cur.dirtyFields);
         const dirtyGroups = Object.assign(Object.create(null), cur.dirtyGroups);
+        const pendingGroups = Object.assign(Object.create(null), cur.pendingGroups);
         delete dirtyGroups[group];
+        delete pendingGroups[group];
         const nextSel = Object.assign({}, cur.group_selections);
         if (confirmedMember) nextSel[group] = confirmedMember;
         const next = Object.assign({}, cur, {
           group_selections: nextSel,
           dirtyFields,
           dirtyGroups,
+          pendingGroups,
         });
         recomputeDraftDirty(next);
         map[k] = next;
@@ -1295,7 +1449,9 @@
         const cur = this.get(k);
         const dirtyFields = Object.assign(Object.create(null), cur.dirtyFields);
         const dirtyGroups = Object.assign(Object.create(null), cur.dirtyGroups);
+        const pendingGroups = Object.assign(Object.create(null), cur.pendingGroups);
         delete dirtyGroups[group];
+        delete pendingGroups[group];
         const nextSel = Object.assign({}, cur.group_selections);
         if (prevMember) nextSel[group] = prevMember;
         else delete nextSel[group];
@@ -1303,6 +1459,7 @@
           group_selections: nextSel,
           dirtyFields,
           dirtyGroups,
+          pendingGroups,
         });
         recomputeDraftDirty(next);
         map[k] = next;
@@ -1314,6 +1471,7 @@
         const cur = this.get(k);
         const dirtyFields = Object.assign(Object.create(null), cur.dirtyFields);
         const dirtyGroups = Object.assign(Object.create(null), cur.dirtyGroups);
+        const pendingGroups = Object.assign(Object.create(null), cur.pendingGroups);
         const allowSet = Array.isArray(fieldSubset) ? new Set(fieldSubset) : null;
         for (const f of Object.keys(dirtyFields)) {
           if ((!allowSet || allowSet.has(f)) && dirtyFields[f] <= savedVersion) {
@@ -1327,7 +1485,7 @@
             }
           }
         }
-        const next = Object.assign({}, cur, { dirtyFields, dirtyGroups });
+        const next = Object.assign({}, cur, { dirtyFields, dirtyGroups, pendingGroups });
         recomputeDraftDirty(next);
         map[k] = next;
         notify();
@@ -1359,20 +1517,22 @@
     return raw;
   }
 
-  function formatRttMs(rttMs) {
-    if (rttMs == null || typeof rttMs !== 'number' || !Number.isFinite(rttMs) || rttMs < 0) {
-      return '—';
-    }
+  function formatRttMs(rttMs, timeoutMs) {
+    const state = classifyDelay(rttMs, timeoutMs);
+    if (state === 'testing') return '…';
+    if (state === 'untested') return '—';
+    if (state === 'error') return t('vpn.groups.nodeError', null, 'Error');
+    if (state === 'timeout') return t('vpn.groups.nodeTimeout', null, 'Timeout');
     return String(Math.round(rttMs)) + ' ms';
   }
 
-  function rttTierClass(rttMs) {
-    if (rttMs == null || typeof rttMs !== 'number' || !Number.isFinite(rttMs) || rttMs < 0) {
-      return 'clash-rtt-none';
-    }
-    if (rttMs < 120) return 'clash-rtt-good';
-    if (rttMs <= 260) return 'clash-rtt-warn';
-    return 'clash-rtt-bad';
+  function rttTierClass(rttMs, timeoutMs) {
+    const state = classifyDelay(rttMs, timeoutMs);
+    if (state === 'testing' || state === 'untested') return 'clash-rtt-none';
+    if (state === 'timeout' || state === 'error') return 'clash-rtt-bad';
+    if (rttMs < 250) return 'clash-rtt-good';
+    if (rttMs < 400) return 'clash-rtt-mid';
+    return 'clash-rtt-warn';
   }
 
   function sortTransitChains(chains) {
@@ -2137,6 +2297,13 @@
       NONE_TEMPLATE_PRESET,
       BUILTIN_NONE_TEMPLATE,
       DEFAULT_SYSTEM_PROXY_BYPASS,
+      DEFAULT_LATENCY_TEST_URL,
+      DEFAULT_DELAY_TIMEOUT_MS,
+      DELAY_TESTING,
+      DELAY_UNTESTED,
+      DELAY_IMPLAUSIBLE,
+      DELAY_ERROR,
+      PRESET_PROXY_NAMES,
       DEFAULT_SITE_TEST_ITEMS,
       SITE_TEST_STORAGE_KEY,
       VPN_PROTOCOLS,
@@ -2178,6 +2345,11 @@
       isAdminTopology,
       formatProtocolLabel,
       formatRttMs,
+      rttTierClass,
+      isPresetProxyName,
+      classifyDelay,
+      compareByDelay,
+      probeItemToDelay,
       sortTransitChains,
       formatActivePath,
       parseListenPort,
@@ -2291,6 +2463,22 @@
     probeUpdatedAt: 0,
     probingGroup: null,
     probingNodeKey: null,
+    delayMap: Object.create(null),
+    delayUpdatedAt: Object.create(null),
+    activeProbeBatches: 0,
+    probingAll: false,
+    probingGroups: Object.create(null),
+    inFlightNodeProbes: Object.create(null),
+    probeTargetSeq: Object.create(null),
+    probeTimers: new Set(),
+    probeSessionSeq: 0,
+    probeJitterMaxMs: DELAY_PROBE_JITTER_MS,
+    frozenSortOrder: Object.create(null),
+    nodePillRegistry: new Map(),
+    groupHeaderRttRegistry: new Map(),
+    groupProbeBtnRegistry: new Map(),
+    pendingDelayFlushKeys: new Set(),
+    delayFlushScheduled: false,
     adminNodes: [],
     adminGrants: [],
     adminTransit: [],
@@ -2305,6 +2493,11 @@
     groupSelectPending: Object.create(null),
     groupSelectBusy: Object.create(null),
     groupSelectRollback: Object.create(null),
+    confirmedGroupSelections: Object.create(null),
+    confirmedGroupVersion: Object.create(null),
+    profileSyncRunning: false,
+    profileSyncPending: null,
+    profileSyncPromise: null,
     timer: null,
     pollSeq: 0,
     copyFeedbackTimer: null,
@@ -2703,6 +2896,20 @@
             merged[g] = cur.group_selections[g];
           }
         }
+        for (const g of Object.keys(cur.pendingGroups || {})) {
+          if (cur.pendingGroups[g] > savedVersion) {
+            merged[g] = cur.group_selections[g];
+          }
+        }
+        for (const g of Object.keys(st.confirmedGroupVersion || {})) {
+          if (
+            st.confirmedGroupVersion[g] > savedVersion &&
+            typeof st.confirmedGroupSelections[g] === 'string' &&
+            st.confirmedGroupSelections[g]
+          ) {
+            merged[g] = st.confirmedGroupSelections[g];
+          }
+        }
         filtered.group_selections = merged;
       } else if (!cur.dirtyFields[k] || cur.dirtyFields[k] <= savedVersion) {
         filtered[k] = v;
@@ -2760,17 +2967,18 @@
     const saveBtn = $('vpn-btn-save');
     if (saveBtn) {
       saveBtn.disabled = st.saving || locked;
+      saveBtn.hidden = !isDirty && !st.saving;
       saveBtn.classList.toggle('primary', isDirty);
       saveBtn.classList.toggle('secondary', !isDirty);
       saveBtn.classList.toggle('is-dirty', isDirty);
     }
     const probeBtn = $('vpn-btn-probe');
     if (probeBtn) {
-      probeBtn.disabled = st.probing || locked;
+      probeBtn.disabled = st.probingAll || locked;
     }
     const probeHomeBtn = $('vpn-btn-probe-home');
     if (probeHomeBtn) {
-      probeHomeBtn.disabled = st.probing || locked;
+      probeHomeBtn.disabled = st.probingAll || locked;
     }
     const syncTplBtn = $('vpn-btn-sync-tpl');
     if (syncTplBtn) {
@@ -3317,7 +3525,7 @@
         for (const opt of chosenGroup.options) {
           const o = document.createElement('option');
           o.value = opt;
-          const rtt = typeof latMap[opt] === 'number' ? latMap[opt] : null;
+          const rtt = !isPresetProxyName(opt) && typeof latMap[opt] === 'number' ? latMap[opt] : null;
           o.textContent = rtt !== null ? opt + ' · ' + formatRttMs(rtt) : opt;
           if (opt === chosenGroup.selected) o.selected = true;
           nodeSel.appendChild(o);
@@ -3947,86 +4155,403 @@
     }
   }
 
+  function resolveLatencyTestConfig() {
+    const draft = drafts.get('local');
+    const rawUrl = draft && typeof draft.latency_test_url === 'string' ? draft.latency_test_url.trim() : '';
+    const url = validateSiteTestUrl(rawUrl) || DEFAULT_LATENCY_TEST_URL;
+    const rawTimeout = draft && draft.latency_timeout_ms != null ? Number(draft.latency_timeout_ms) : NaN;
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 60000
+      ? Math.round(rawTimeout)
+      : DEFAULT_DELAY_TIMEOUT_MS;
+    return { url, timeoutMs };
+  }
+
+  function clearAllProbeTimers() {
+    for (const handle of [...st.probeTimers]) {
+      st.probeTimers.delete(handle);
+      if (handle && handle.id != null) clearTimeout(handle.id);
+      if (handle && typeof handle.cancel === 'function') handle.cancel();
+    }
+  }
+
+  function isProbeSessionValid(epoch, probeSession) {
+    return isSessionStillValid(epoch) && st.probeSessionSeq === probeSession;
+  }
+
+  function sleepProbeTimer(ms, epoch, probeSession) {
+    if (!isProbeSessionValid(epoch, probeSession)) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const handle = {
+        id: null,
+        cancel() {
+          if (settled) return;
+          settled = true;
+          resolve(false);
+        },
+      };
+      handle.id = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        st.probeTimers.delete(handle);
+        resolve(isProbeSessionValid(epoch, probeSession));
+      }, ms);
+      st.probeTimers.add(handle);
+    });
+  }
+
+  function invokeProbeWithTimeout(payload, timeoutMs, epoch, probeSession) {
+    let settled = false;
+    let handle = null;
+    const timeoutPromise = new Promise((resolve) => {
+      handle = {
+        id: null,
+        cancel() {
+          if (settled) return;
+          settled = true;
+          resolve(null);
+        },
+      };
+      handle.id = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        st.probeTimers.delete(handle);
+        resolve(
+          payload && payload.proxy
+            ? [{ target: payload.proxy, ok: false, rtt_ms: null, error: 'timeout' }]
+            : [],
+        );
+      }, timeoutMs);
+      st.probeTimers.add(handle);
+    });
+
+    const cleanup = () => {
+      if (handle) {
+        st.probeTimers.delete(handle);
+        if (handle.id != null) clearTimeout(handle.id);
+        handle = null;
+      }
+    };
+
+    const callPromise = Promise.resolve()
+      .then(() => invoke('cmd_vpn_probe', payload))
+      .then((res) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+        }
+        return isProbeSessionValid(epoch, probeSession) ? res : null;
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+        }
+        throw err;
+      });
+
+    return Promise.race([callPromise, timeoutPromise]).finally(cleanup);
+  }
+
+  function extractStatusRttMap() {
+    const map = Object.create(null);
+    const localMap = extractLocalMemberLatencies(st.localStatus);
+    for (const [k, v] of Object.entries(localMap)) map[k] = v;
+    const paths = (st.localStatus && Array.isArray(st.localStatus.active_paths)) ? st.localStatus.active_paths : [];
+    for (const p of paths) {
+      if (p && typeof p.rtt_ms === 'number' && Number.isFinite(p.rtt_ms) && p.target) {
+        map[p.target] = p.rtt_ms;
+        map['📍 ' + p.target] = p.rtt_ms;
+      }
+    }
+    return map;
+  }
+
+  function getCachedDelayEntry(name, nowMs) {
+    if (!name || isPresetProxyName(name)) return null;
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const variants = normalizeDelayKeyVariants(name);
+    for (const k of variants) {
+      if (!Object.prototype.hasOwnProperty.call(st.delayMap, k)) continue;
+      const val = st.delayMap[k];
+      if (val === DELAY_TESTING) {
+        return { delay: DELAY_TESTING, updatedAt: st.delayUpdatedAt[k] || now };
+      }
+      const ts = st.delayUpdatedAt[k] || 0;
+      if (ts > 0 && now - ts > DELAY_CACHE_TTL_MS) {
+        delete st.delayMap[k];
+        delete st.delayUpdatedAt[k];
+        continue;
+      }
+      return { delay: val, updatedAt: ts };
+    }
+    return null;
+  }
+
+  function getEffectiveDelayForMember(memberName, statusRttMap, timeoutMs, nowMs) {
+    if (!memberName || isPresetProxyName(memberName)) return DELAY_UNTESTED;
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const cached = getCachedDelayEntry(memberName, now);
+    if (cached && cached.delay === DELAY_TESTING) {
+      return DELAY_TESTING;
+    }
+    const sMap = statusRttMap || extractStatusRttMap();
+    const hasStatusRtt = typeof sMap[memberName] === 'number' && Number.isFinite(sMap[memberName]);
+    if (cached) {
+      if (hasStatusRtt && st.statusUpdatedAt > cached.updatedAt) {
+        return sMap[memberName];
+      }
+      return cached.delay;
+    }
+    if (hasStatusRtt) {
+      return sMap[memberName];
+    }
+    return DELAY_UNTESTED;
+  }
+
+  function buildEffectiveDelayMap(timeoutMs) {
+    const now = Date.now();
+    const tMs = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : resolveLatencyTestConfig().timeoutMs;
+    const statusRttMap = extractStatusRttMap();
+    const out = Object.create(null);
+
+    for (const [k, v] of Object.entries(statusRttMap)) {
+      if (!isPresetProxyName(k)) out[k] = v;
+    }
+
+    for (const k of Object.keys(st.delayMap)) {
+      if (isPresetProxyName(k)) continue;
+      const val = st.delayMap[k];
+      if (val === DELAY_TESTING) {
+        out[k] = DELAY_TESTING;
+        continue;
+      }
+      const ts = st.delayUpdatedAt[k] || 0;
+      if (ts > 0 && now - ts > DELAY_CACHE_TTL_MS) {
+        delete st.delayMap[k];
+        delete st.delayUpdatedAt[k];
+        continue;
+      }
+      const hasStatus = typeof statusRttMap[k] === 'number' && Number.isFinite(statusRttMap[k]);
+      if (!hasStatus || ts >= st.statusUpdatedAt) {
+        out[k] = val;
+      }
+    }
+
+    // Legacy compatibility if probes were populated externally without delayMap.
+    for (const item of st.probes || []) {
+      if (!item) continue;
+      const nm = item.target || item.target_id;
+      if (!nm || isPresetProxyName(nm)) continue;
+      const d = probeItemToDelay(item, tMs);
+      for (const v of normalizeDelayKeyVariants(nm)) {
+        if (out[v] === DELAY_TESTING) continue;
+        if (Object.prototype.hasOwnProperty.call(st.delayMap, v)) continue;
+        const hasStatus = typeof statusRttMap[v] === 'number' && Number.isFinite(statusRttMap[v]);
+        if (!hasStatus || st.probeUpdatedAt >= st.statusUpdatedAt) {
+          out[v] = d;
+        }
+      }
+    }
+
+    return out;
+  }
+
   function buildFailedProbeSet(latMap) {
     const failed = new Set();
-    for (const item of st.probes || []) {
-      if (!item || item.ok !== false) continue;
-      const nm = item.target || item.target_id;
-      if (!nm) continue;
-      const pref = nm.startsWith('📍 ') ? nm : '📍 ' + nm;
-      if (typeof latMap[nm] === 'number' || typeof latMap[pref] === 'number') continue;
-      failed.add(nm);
-      failed.add(pref);
+    const { timeoutMs } = resolveLatencyTestConfig();
+    const delayMap = buildEffectiveDelayMap(timeoutMs);
+    for (const [k, d] of Object.entries(delayMap)) {
+      const state = classifyDelay(d, timeoutMs);
+      if (state !== 'timeout' && state !== 'error') continue;
+      if (latMap && typeof latMap[k] === 'number') continue;
+      for (const v of normalizeDelayKeyVariants(k)) failed.add(v);
     }
     return failed;
   }
 
   function buildLatencyMap() {
+    const { timeoutMs } = resolveLatencyTestConfig();
+    const delayMap = buildEffectiveDelayMap(timeoutMs);
     const map = Object.create(null);
-    const applyProbes = () => {
-      for (const item of st.probes || []) {
-        if (!item) continue;
-        const nm = item.target || item.target_id;
-        if (!nm) continue;
-        const bare = nm.startsWith('📍 ') ? nm.slice('📍 '.length).trim() : nm;
-        const pref = '📍 ' + bare;
-        if (item.ok && typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms)) {
-          map[nm] = item.rtt_ms;
-          map[bare] = item.rtt_ms;
-          map[pref] = item.rtt_ms;
-        } else if (item.ok === false) {
-          delete map[nm];
-          delete map[bare];
-          delete map[pref];
-        }
+    for (const [k, d] of Object.entries(delayMap)) {
+      if (classifyDelay(d, timeoutMs) === 'measured') {
+        map[k] = d;
       }
-    };
-    const applyStatusRtt = () => {
-      const localMap = extractLocalMemberLatencies(st.localStatus);
-      for (const [k, v] of Object.entries(localMap)) map[k] = v;
-      const paths = (st.localStatus && Array.isArray(st.localStatus.active_paths)) ? st.localStatus.active_paths : [];
-      for (const p of paths) {
-        if (p && typeof p.rtt_ms === 'number' && Number.isFinite(p.rtt_ms) && p.target) {
-          map[p.target] = p.rtt_ms;
-          map['📍 ' + p.target] = p.rtt_ms;
-        }
-      }
-    };
-    // Reconcile timestamped probe samples vs fresher daemon status RTT.
-    if (st.statusUpdatedAt > st.probeUpdatedAt) {
-      applyProbes();
-      applyStatusRtt();
-    } else {
-      applyStatusRtt();
-      applyProbes();
     }
     return map;
+  }
+
+  function applyDelayToPillEl(pillEl, delay, timeoutMs) {
+    if (!pillEl) return;
+    const state = classifyDelay(delay, timeoutMs);
+    const tier = rttTierClass(delay, timeoutMs);
+    pillEl.className =
+      'clash-rtt clash-rtt-pill ' +
+      tier +
+      (state === 'testing' ? ' is-testing' : '') +
+      (state === 'untested' ? ' is-untested' : '');
+    pillEl.dataset.delayState = state;
+    if (state === 'testing') {
+      pillEl.setAttribute('aria-busy', 'true');
+      pillEl.setAttribute('aria-label', t('vpn.groups.testingDelay', null, 'Testing…'));
+      pillEl.textContent = '';
+      const spinner = document.createElement('span');
+      spinner.className = 'clash-rtt-spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      pillEl.replaceChildren(spinner);
+    } else if (state === 'untested') {
+      pillEl.setAttribute('aria-busy', 'false');
+      pillEl.setAttribute('aria-label', t('vpn.groups.pingNode', null, 'Click to test latency'));
+      pillEl.textContent = '';
+      const dash = document.createElement('span');
+      dash.className = 'clash-rtt-dash';
+      dash.textContent = '—';
+      const chk = document.createElement('span');
+      chk.className = 'clash-rtt-check';
+      chk.textContent = t('vpn.groups.checkDelay', null, 'Check');
+      pillEl.replaceChildren(dash, chk);
+    } else {
+      pillEl.setAttribute('aria-busy', 'false');
+      const txt = formatRttMs(delay, timeoutMs);
+      pillEl.setAttribute('aria-label', txt);
+      pillEl.replaceChildren();
+      pillEl.textContent = txt;
+    }
+  }
+
+  function applyDelayToHeaderRttEl(rttEl, delay, timeoutMs) {
+    if (!rttEl) return;
+    const state = classifyDelay(delay, timeoutMs);
+    rttEl.dataset.delayState = state;
+    if (state === 'untested') {
+      rttEl.hidden = true;
+      rttEl.replaceChildren();
+      rttEl.textContent = '';
+      return;
+    }
+    rttEl.hidden = false;
+    if (state === 'testing') {
+      rttEl.className = 'clash-rtt clash-rtt-none is-testing';
+      rttEl.textContent = '';
+      const spinner = document.createElement('span');
+      spinner.className = 'clash-rtt-spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      rttEl.replaceChildren(spinner);
+      return;
+    }
+    rttEl.className = 'clash-rtt ' + rttTierClass(delay, timeoutMs);
+    rttEl.replaceChildren();
+    rttEl.textContent = formatRttMs(delay, timeoutMs);
+  }
+
+  function flushPendingDelayDom() {
+    if (!st.pendingDelayFlushKeys.size) return;
+    const keys = [...st.pendingDelayFlushKeys];
+    st.pendingDelayFlushKeys.clear();
+    if (st.tab !== 'proxies') return;
+    const { timeoutMs } = resolveLatencyTestConfig();
+    const statusRttMap = extractStatusRttMap();
+    const now = Date.now();
+    const updatedPills = new Set();
+
+    for (const key of keys) {
+      const entries = st.nodePillRegistry.get(key);
+      if (entries) {
+        for (const entry of entries) {
+          if (!entry || !entry.pillEl || updatedPills.has(entry.pillEl)) continue;
+          updatedPills.add(entry.pillEl);
+          const delay = getEffectiveDelayForMember(entry.opt, statusRttMap, timeoutMs, now);
+          applyDelayToPillEl(entry.pillEl, delay, timeoutMs);
+        }
+      }
+    }
+
+    const keySet = new Set(keys);
+    for (const hdr of st.groupHeaderRttRegistry.values()) {
+      if (!hdr || !hdr.rttEl || !hdr.selectedOpt || isPresetProxyName(hdr.selectedOpt)) continue;
+      const variants = normalizeDelayKeyVariants(hdr.selectedOpt);
+      if (!variants.some((v) => keySet.has(v))) continue;
+      const delay = getEffectiveDelayForMember(hdr.selectedOpt, statusRttMap, timeoutMs, now);
+      applyDelayToHeaderRttEl(hdr.rttEl, delay, timeoutMs);
+    }
+  }
+
+  function scheduleDelayDomFlush() {
+    if (st.delayFlushScheduled) return;
+    st.delayFlushScheduled = true;
+    const run = () => {
+      st.delayFlushScheduled = false;
+      flushPendingDelayDom();
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(run);
+    } else {
+      Promise.resolve().then(run);
+    }
+  }
+
+  function setNodeDelay(targetName, delay, nowMs, opts) {
+    if (!targetName || isPresetProxyName(targetName)) return;
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const variants = normalizeDelayKeyVariants(targetName);
+    for (const k of variants) {
+      st.delayMap[k] = delay;
+      st.delayUpdatedAt[k] = now;
+      st.pendingDelayFlushKeys.add(k);
+    }
+    if (opts && opts.immediate) {
+      flushPendingDelayDom();
+    } else {
+      scheduleDelayDomFlush();
+    }
+  }
+
+  function registerNodePill(opt, entry) {
+    for (const k of normalizeDelayKeyVariants(opt)) {
+      let set = st.nodePillRegistry.get(k);
+      if (!set) {
+        set = new Set();
+        st.nodePillRegistry.set(k, set);
+      }
+      set.add(entry);
+    }
+  }
+
+  function updateProbeButtonsDom() {
+    const locked = !isHydratedForSave() || isUnsupportedRuntime();
+    const mainProbeBtn = $('vpn-btn-probe');
+    if (mainProbeBtn) {
+      mainProbeBtn.disabled = st.probingAll || locked;
+      mainProbeBtn.textContent = st.probingAll
+        ? t('vpn.btn.probing', null, 'Probing…')
+        : t('vpn.btn.probeAll', null, '⚡ Test All');
+    }
+    const homeProbeBtn = $('vpn-btn-probe-home');
+    if (homeProbeBtn) {
+      homeProbeBtn.disabled = st.probingAll || locked;
+      homeProbeBtn.textContent = st.probingAll
+        ? t('vpn.btn.probing', null, 'Probing…')
+        : t('vpn.home.quickProbeShort', null, '⚡ Test');
+    }
+    for (const [gName, btn] of st.groupProbeBtnRegistry.entries()) {
+      if (!btn) continue;
+      const busy = Boolean(st.probingGroups[gName] > 0);
+      btn.disabled = busy || locked;
+      btn.textContent = busy ? '…' : '⚡';
+    }
   }
 
   function renderProbeResults() {
     const strip = $('vpn-probe-results');
     if (!strip) return;
-    const samples = st.probes;
-    if (!Array.isArray(samples) || !samples.length) {
-      strip.hidden = true;
-      strip.replaceChildren();
-      return;
-    }
-    strip.hidden = false;
+    // Clash Verge Rev parity: every node card displays its live delay inline;
+    // keep the legacy chip strip collapsed so the Proxies header stays clean.
+    strip.hidden = true;
     strip.replaceChildren();
-    for (const item of samples) {
-      const chip = document.createElement('span');
-      chip.className = 'chip mono ' + (item.ok ? 'chip-ok' : 'chip-warn');
-      const name = item.target || item.target_id || '—';
-      if (item.ok) {
-        chip.textContent = item.rtt_ms != null && typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms) && item.rtt_ms >= 0
-          ? t('vpn.probe.ok', { target: name, ms: Math.round(item.rtt_ms) }, name + ': ' + Math.round(item.rtt_ms) + ' ms')
-          : t('vpn.probe.unmeasured', { target: name }, name + ': —');
-      } else {
-        chip.textContent = t('vpn.probe.err', { target: name, err: item.error || t('vpn.state.failed', null, 'Failed') }, name + ': ' + (item.error || 'Failed'));
-      }
-      strip.appendChild(chip);
-    }
   }
 
   function kindLabel(kind) {
@@ -4046,6 +4571,166 @@
     if (regionNames.has(opt)) return t('vpn.cat.region', null, 'Region');
     if (opt.startsWith('📍 ')) return t('vpn.optKind.exit', null, 'Exit Node');
     return t('vpn.optKind.policy', null, 'Policy');
+  }
+
+  function isProfileRevisionConflictError(err) {
+    const msg = parseErr(err).toLowerCase();
+    return msg.includes('409') || msg.includes('conflict') || msg.includes('revision');
+  }
+
+  function collectConfirmedGroupSelections(baseProfileSelections, options) {
+    const opts = options || {};
+    const excludeInFlight = Boolean(opts.excludeInFlight);
+    const includeDirtyGroups = Boolean(opts.includeDirtyGroups);
+    const merged = Object.assign(
+      {},
+      (baseProfileSelections && typeof baseProfileSelections === 'object') ? baseProfileSelections : {},
+    );
+    const localSel = extractLocalGroupSelections(st.localStatus);
+    for (const [g, val] of Object.entries(localSel)) {
+      if (typeof val !== 'string' || !val) continue;
+      if (!merged[g] || canonicalDelayKey(merged[g]) !== canonicalDelayKey(val)) {
+        merged[g] = val;
+      }
+    }
+    for (const [g, val] of Object.entries(st.confirmedGroupSelections || {})) {
+      if (typeof val === 'string' && val) merged[g] = val;
+    }
+    const curDraft = drafts.get('local');
+    const pendingGroups = (curDraft && curDraft.pendingGroups) || {};
+    const dirtyGroups = (curDraft && curDraft.dirtyGroups) || {};
+    const draftSel = (curDraft && curDraft.group_selections && typeof curDraft.group_selections === 'object')
+      ? curDraft.group_selections
+      : {};
+    if (includeDirtyGroups) {
+      for (const [g, ver] of Object.entries(dirtyGroups)) {
+        if (!ver) continue;
+        if (pendingGroups[g] || st.groupSelectBusy[g] || st.groupSelectPending[g]) continue;
+        if ((st.confirmedGroupVersion[g] || 0) > ver) continue;
+        const val = draftSel[g];
+        if (typeof val === 'string' && val) merged[g] = val;
+      }
+    }
+    if (excludeInFlight) {
+      for (const g of Object.keys(merged)) {
+        if (pendingGroups[g] || st.groupSelectBusy[g] || st.groupSelectPending[g]) {
+          delete merged[g];
+        }
+      }
+    }
+    return merged;
+  }
+
+  async function saveProfileWithConflictRetry(epoch, buildPayloadFn) {
+    const payload = buildPayloadFn(st.topology && st.topology.profile);
+    if (!payload) return null;
+    try {
+      const saved = await invoke('cmd_vpn_profile_save', { profile: payload });
+      if (!isSessionStillValid(epoch)) return null;
+      if (saved && typeof saved === 'object' && st.topology) {
+        st.topology = Object.assign({}, st.topology, { profile: saved });
+      }
+      return saved;
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return null;
+      if (!isProfileRevisionConflictError(err)) throw err;
+      let freshTopo = null;
+      try {
+        freshTopo = await invoke('cmd_vpn_topology');
+      } catch (_) {
+        throw err;
+      }
+      if (!isSessionStillValid(epoch)) return null;
+      if (freshTopo && typeof freshTopo === 'object') {
+        st.topology = freshTopo;
+        st.hasTopology = true;
+        st.topologyUpdatedAt = Date.now();
+      }
+      const retryPayload = buildPayloadFn(st.topology && st.topology.profile);
+      if (!retryPayload) throw err;
+      const retried = await invoke('cmd_vpn_profile_save', { profile: retryPayload });
+      if (!isSessionStillValid(epoch)) return null;
+      if (retried && typeof retried === 'object' && st.topology) {
+        st.topology = Object.assign({}, st.topology, { profile: retried });
+      }
+      return retried;
+    }
+  }
+
+  function drainProfileSyncQueue() {
+    if (st.profileSyncRunning) return st.profileSyncPromise || Promise.resolve();
+    st.profileSyncRunning = true;
+    const run = (async () => {
+      try {
+        while (st.profileSyncPending) {
+          const job = st.profileSyncPending;
+          st.profileSyncPending = null;
+          if (!isSessionStillValid(job.epoch) || !st.topology || !st.topology.profile) {
+            continue;
+          }
+          const confirmedVersSnapshot = Object.assign(Object.create(null), st.confirmedGroupVersion);
+          try {
+            const savedProfile = await saveProfileWithConflictRetry(job.epoch, (prof) => {
+              if (!prof || typeof prof !== 'object') return null;
+              const mergedSel = collectConfirmedGroupSelections(prof.group_selections, {
+                excludeInFlight: false,
+                includeDirtyGroups: false,
+              });
+              const nextPreset = job.template_preset
+                ? normalizeTemplatePreset(job.template_preset)
+                : normalizeTemplatePreset(prof.template_preset || (st.localStatus && st.localStatus.template_preset) || DEFAULT_TEMPLATE_PRESET);
+              const profilePayload = {
+                route_mode: prof.route_mode || 'rule',
+                template_preset: nextPreset,
+                group_selections: mergedSel,
+                custom_rules: Array.isArray(prof.custom_rules) ? prof.custom_rules.slice() : [],
+                adblock_enabled: Boolean(prof.adblock_enabled),
+                cn_bypass: prof.cn_bypass !== false,
+                ipv6_policy: normalizeIpv6Policy(prof.ipv6_policy || 'prefer_ipv4'),
+              };
+              if (typeof prof.revision === 'number') {
+                profilePayload.expected_revision = prof.revision;
+              }
+              return profilePayload;
+            });
+            if (savedProfile && isSessionStillValid(job.epoch)) {
+              for (const [g, ver] of Object.entries(confirmedVersSnapshot)) {
+                if (st.confirmedGroupVersion[g] === ver) {
+                  delete st.confirmedGroupSelections[g];
+                }
+              }
+            }
+          } catch (_) {
+            /* best-effort background sync; local daemon already persisted the switch */
+          }
+        }
+      } finally {
+        st.profileSyncRunning = false;
+        st.profileSyncPromise = null;
+        if (st.profileSyncPending && isSessionStillValid(st.profileSyncPending.epoch)) {
+          void drainProfileSyncQueue();
+        }
+      }
+    })();
+    st.profileSyncPromise = run;
+    return run;
+  }
+
+  // Serialized, single-flight background cloud profile sync after an immediate group or
+  // template switch. Never dirties draft.dirty, never leaks unconfirmed selections from
+  // other in-flight groups, and rebases once on revision conflicts.
+  function syncProfileSelectionsInBackground(epoch, overrides) {
+    if (!isSessionStillValid(epoch) || !st.topology || !st.topology.profile) return Promise.resolve();
+    const pending = st.profileSyncPending || { epoch, template_preset: null };
+    pending.epoch = epoch;
+    if (overrides && overrides.template_preset) {
+      pending.template_preset = normalizeTemplatePreset(overrides.template_preset);
+    }
+    st.profileSyncPending = pending;
+    if (st.profileSyncRunning && st.profileSyncPromise) {
+      return st.profileSyncPromise;
+    }
+    return drainProfileSyncQueue();
   }
 
   async function drainGroupSelect(group, epoch) {
@@ -4068,9 +4753,15 @@
           updateRuntimeErrorFromStatus();
           delete st.groupSelectRollback[group];
           const confirmed = extractLocalGroupSelections(nextStatus)[group];
-          drafts.confirmGroupSelection('local', group, confirmed || job.member, job.version);
+          const confirmedMember = (confirmed && canonicalDelayKey(confirmed) === canonicalDelayKey(job.member))
+            ? job.member
+            : (confirmed || job.member);
+          st.confirmedGroupSelections[group] = confirmedMember;
+          st.confirmedGroupVersion[group] = job.version;
+          drafts.confirmGroupSelection('local', group, confirmedMember, job.version);
           setActionError(null);
           renderActiveTab();
+          void syncProfileSelectionsInBackground(epoch);
         } catch (err) {
           if (!isSessionStillValid(epoch)) return;
           if (st.groupSelectPending[group]) continue;
@@ -4107,12 +4798,10 @@
     }
     renderHeaderChrome();
 
-    if (st.localStatus && st.localStatus.running) {
-      st.groupSelectPending[groupName] = { member: opt, seq: reqSeq, version: updated.version };
-      void drainGroupSelect(groupName, epoch);
-    } else {
-      delete st.groupSelectRollback[groupName];
-    }
+    // Clash Verge Rev parity: ALWAYS switch & persist immediately, both when running
+    // and when stopped — ZERO Save & Apply required!
+    st.groupSelectPending[groupName] = { member: opt, seq: reqSeq, version: updated.version };
+    void drainGroupSelect(groupName, epoch);
   }
 
   function buildProxyExitMetaMap() {
@@ -4257,6 +4946,8 @@
       exitMetaByOpt.set('📍 ' + ex.name, ex);
       exitMetaByOpt.set(ex.name, ex);
     }
+    const { timeoutMs } = resolveLatencyTestConfig();
+    const delayMap = buildEffectiveDelayMap(timeoutMs);
     const latMap = buildLatencyMap();
     const failedProbeSet = buildFailedProbeSet(latMap);
     const visible = filterVisibleGroups(allGroups, st.groupSearch);
@@ -4270,6 +4961,9 @@
         : t('vpn.groups.expandAll', null, 'Expand All');
     }
 
+    st.nodePillRegistry.clear();
+    st.groupHeaderRttRegistry.clear();
+    st.groupProbeBtnRegistry.clear();
     grid.replaceChildren();
     if (!visible.length) {
       const empty = document.createElement('p');
@@ -4338,14 +5032,14 @@
         qEl.dataset.vpnQuotaFull = '1';
         qEl.textContent = t('vpn.groups.quotaFull', null, 'Quota full');
         right.appendChild(qEl);
-      } else {
-        const selRtt = latMap[g.selected];
-        if (typeof selRtt === 'number' && Number.isFinite(selRtt)) {
-          const rttEl = document.createElement('span');
-          rttEl.className = 'clash-rtt ' + rttTierClass(selRtt);
-          rttEl.textContent = formatRttMs(selRtt);
-          right.appendChild(rttEl);
-        }
+      } else if (!isPresetProxyName(g.selected)) {
+        const selDelay = Object.prototype.hasOwnProperty.call(delayMap, g.selected)
+          ? delayMap[g.selected]
+          : DELAY_UNTESTED;
+        const rttEl = document.createElement('span');
+        applyDelayToHeaderRttEl(rttEl, selDelay, timeoutMs);
+        st.groupHeaderRttRegistry.set(g.name, { selectedOpt: g.selected, rttEl });
+        right.appendChild(rttEl);
       }
 
       const locateBtn = document.createElement('button');
@@ -4368,14 +5062,16 @@
       groupProbeBtn.className = 'ghost sm clash-group-action-btn clash-group-probe-btn';
       groupProbeBtn.dataset.vpnGroupProbe = g.name;
       const groupProbeTitle = t('vpn.groups.probeGroup', { group: g.name }, 'Test latency for ' + g.name);
-      groupProbeBtn.textContent = st.probing && st.probingGroup === g.name ? '…' : '⚡';
+      const isGroupBusy = Boolean(st.probingGroups[g.name] > 0);
+      groupProbeBtn.textContent = isGroupBusy ? '…' : '⚡';
       groupProbeBtn.title = groupProbeTitle;
       groupProbeBtn.setAttribute('aria-label', groupProbeTitle);
-      groupProbeBtn.disabled = st.probing || locked;
+      groupProbeBtn.disabled = isGroupBusy || locked;
       groupProbeBtn.addEventListener('click', (e) => {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         void runProbe(g.name);
       });
+      st.groupProbeBtnRegistry.set(g.name, groupProbeBtn);
       right.appendChild(groupProbeBtn);
 
       header.append(left, right);
@@ -4391,13 +5087,37 @@
           empty.textContent = t('vpn.groups.noExits', null, 'No visible exits granted for this account.');
           body.appendChild(empty);
         } else {
-          const opts = filterAndSortProxyMembers(g.options, {
-            sort: st.groupSort,
-            hideUnavailable: st.hideUnavailable,
-            latMap,
-            failedProbeSet,
-            exitMetaByOpt,
-          });
+          // Clash Verge Rev parity: freeze latency re-sorting while a probe batch is streaming!
+          const frozenOrder = st.activeProbeBatches > 0 && st.groupSort === 'latency'
+            ? st.frozenSortOrder[g.name]
+            : null;
+          let opts;
+          if (Array.isArray(frozenOrder) && frozenOrder.length) {
+            const rankByName = new Map(frozenOrder.map((nm, idx) => [nm, idx]));
+            opts = filterAndSortProxyMembers(g.options, {
+              sort: 'default',
+              hideUnavailable: st.hideUnavailable,
+              latMap,
+              delayMap,
+              timeoutMs,
+              failedProbeSet,
+              exitMetaByOpt,
+            }).sort((a, b) => {
+              const ra = rankByName.has(a) ? rankByName.get(a) : Number.MAX_SAFE_INTEGER;
+              const rb = rankByName.has(b) ? rankByName.get(b) : Number.MAX_SAFE_INTEGER;
+              return ra - rb;
+            });
+          } else {
+            opts = filterAndSortProxyMembers(g.options, {
+              sort: st.groupSort,
+              hideUnavailable: st.hideUnavailable,
+              latMap,
+              delayMap,
+              timeoutMs,
+              failedProbeSet,
+              exitMetaByOpt,
+            });
+          }
           if (!opts.length) {
             const empty = document.createElement('div');
             empty.className = 'muted small';
@@ -4418,13 +5138,15 @@
               const exitMeta = exitMetaByOpt.get(opt) || null;
               const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
               const isOffline = Boolean(exitMeta && exitMeta.online === false);
-              const isTimedOut = failedProbeSet.has(opt) && typeof latMap[opt] !== 'number';
+              const isPreset = isPresetProxyName(opt);
               btn.className =
                 'clash-node-card' +
                 (selected ? ' is-selected' : '') +
                 (located ? ' is-located' : '') +
                 (hardExhausted ? ' is-quota-full' : '') +
                 (isOffline ? ' is-offline' : '');
+              btn.dataset.vpnGroup = g.name;
+              btn.dataset.vpnNode = opt;
               btn.disabled = !g.editable || locked;
               btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
 
@@ -4453,21 +5175,22 @@
                 qEl.dataset.vpnQuotaFull = '1';
                 qEl.textContent = t('vpn.groups.quotaFull', null, 'Quota full');
                 meta.append(kEl, qEl);
+              } else if (isPreset) {
+                // Clash Verge Rev parity: preset proxies (DIRECT/REJECT/PASS/COMPATIBLE)
+                // never probe latency and never display misleading latency badges.
+                meta.append(kEl);
               } else {
-                const rtt = typeof latMap[opt] === 'number' ? latMap[opt] : null;
-                const nodeKey = g.name + '::' + opt;
-                const isNodeProbing = st.probing && st.probingNodeKey === nodeKey;
+                const delay = Object.prototype.hasOwnProperty.call(delayMap, opt)
+                  ? delayMap[opt]
+                  : DELAY_UNTESTED;
                 const rEl = document.createElement('span');
-                rEl.className =
-                  'clash-rtt clash-rtt-pill ' +
-                  (isNodeProbing ? 'clash-rtt-none' : (isTimedOut ? 'clash-rtt-bad' : rttTierClass(rtt)));
                 rEl.dataset.vpnNodePing = opt;
+                rEl.dataset.vpnGroupName = g.name;
                 rEl.setAttribute('role', 'button');
                 rEl.setAttribute('tabindex', '0');
                 rEl.title = t('vpn.groups.pingNode', null, 'Click to test latency');
-                rEl.textContent = isNodeProbing
-                  ? '…'
-                  : (isTimedOut ? t('vpn.groups.nodeTimeout', null, 'Timeout') : formatRttMs(rtt));
+                applyDelayToPillEl(rEl, delay, timeoutMs);
+                registerNodePill(opt, { groupName: g.name, opt, pillEl: rEl, cardEl: btn });
                 const pingNode = (e) => {
                   if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
                   if (e && typeof e.preventDefault === 'function') e.preventDefault();
@@ -6323,7 +7046,8 @@
     st.pollSeq += 1;
     clearPollTimer();
 
-    drafts.edit('local', { template_preset: norm });
+    // Instant apply on Proxies tab: patch without dirtying draft.dirty so Save & Apply stays quiet.
+    drafts.patch('local', { template_preset: norm });
     renderActiveTab(false);
 
     let tpl = null;
@@ -6350,6 +7074,7 @@
         recordTrafficSample(nextStatus, st.statusUpdatedAt);
         updateRuntimeErrorFromStatus();
         setActionError(null);
+        void syncProfileSelectionsInBackground(epoch, { template_preset: norm });
       } catch (err) {
         if (opSeq !== st.templateOpSeq || !isSessionStillValid(epoch)) return;
         setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
@@ -6617,30 +7342,59 @@
         if (!isSessionStillValid(epoch)) return;
       }
 
-      const profilePayload = {
-        route_mode: draft.route_mode || 'rule',
-        template_preset: normPreset,
-        group_selections: Object.assign({}, draft.group_selections || {}),
-        custom_rules: (draft.custom_rules || []).slice(),
-        adblock_enabled: Boolean(draft.adblock_enabled),
-        cn_bypass: draft.cn_bypass !== false,
-        ipv6_policy: effectiveIpv6,
-      };
-      if (st.topology && st.topology.profile && typeof st.topology.profile.revision === 'number') {
-        profilePayload.expected_revision = st.topology.profile.revision;
+      // Wait for any active background profile sync so Save & Apply never races on a stale
+      // revision, then hold the serialized profile-save lock while persisting.
+      while (st.profileSyncRunning && st.profileSyncPromise) {
+        await st.profileSyncPromise;
+        if (!isSessionStillValid(epoch)) return;
       }
+
+      st.profileSyncPending = null;
+      st.profileSyncRunning = true;
+      let releaseProfileSync = null;
+      st.profileSyncPromise = new Promise((res) => { releaseProfileSync = res; });
 
       let profileErr = null;
       let savedProfile = null;
       try {
+        const latestProf = st.topology && st.topology.profile;
+        const confirmedVersSnapshot = Object.assign(Object.create(null), st.confirmedGroupVersion);
+        const liveProfileSelections = collectConfirmedGroupSelections(
+          latestProf && latestProf.group_selections,
+          { excludeInFlight: false, includeDirtyGroups: true },
+        );
+        const profilePayload = {
+          route_mode: draft.route_mode || 'rule',
+          template_preset: normPreset,
+          group_selections: liveProfileSelections,
+          custom_rules: (draft.custom_rules || []).slice(),
+          adblock_enabled: Boolean(draft.adblock_enabled),
+          cn_bypass: draft.cn_bypass !== false,
+          ipv6_policy: effectiveIpv6,
+        };
+        if (latestProf && typeof latestProf.revision === 'number') {
+          profilePayload.expected_revision = latestProf.revision;
+        }
         savedProfile = await invoke('cmd_vpn_profile_save', { profile: profilePayload });
         if (!isSessionStillValid(epoch)) return;
         if (savedProfile && st.topology) {
           st.topology = Object.assign({}, st.topology, { profile: savedProfile });
         }
+        for (const [g, ver] of Object.entries(confirmedVersSnapshot)) {
+          if (st.confirmedGroupVersion[g] === ver) {
+            delete st.confirmedGroupSelections[g];
+          }
+        }
       } catch (err) {
         if (!isSessionStillValid(epoch)) return;
         profileErr = err;
+      } finally {
+        st.profileSyncRunning = false;
+        st.profileSyncPromise = null;
+        if (releaseProfileSync) releaseProfileSync();
+        if (st.profileSyncPending && isSessionStillValid(st.profileSyncPending.epoch)) {
+          void drainProfileSyncQueue();
+        }
       }
 
       const daemonPreset = normalizeTemplatePreset(st.localStatus && st.localStatus.template_preset);
@@ -6649,6 +7403,12 @@
         draft.dirtyFields.template_preset ||
         daemonPreset !== normPreset ||
         (tplPayload && tplPayload.sha256 && daemonSha !== tplPayload.sha256),
+      );
+      // Re-sample live confirmed group selections RIGHT before cmd_vpn_apply and omit any
+      // group with an in-flight switch so Save & Apply never restores a superseded selection.
+      const applySelections = collectConfirmedGroupSelections(
+        st.topology && st.topology.profile && st.topology.profile.group_selections,
+        { excludeInFlight: true, includeDirtyGroups: true },
       );
       const applyReq = {
         enabled: effectiveEnabled,
@@ -6666,7 +7426,7 @@
         tcp_concurrent: draft.tcp_concurrent !== false,
         log_level: normalizeLogLevel(draft.log_level),
         template_preset: normPreset,
-        group_selections: Object.assign({}, draft.group_selections || {}),
+        group_selections: applySelections,
         custom_rules: (draft.custom_rules || []).slice(),
         cn_bypass: draft.cn_bypass !== false,
         adblock_enabled: Boolean(draft.adblock_enabled),
@@ -6734,63 +7494,458 @@
     return [...byTarget.values()];
   }
 
-  async function runProbe(targetGroup, singleMember) {
-    if (!isPersonalReady() || st.probing || !isHydratedForSave() || isUnsupportedRuntime()) return;
-    const groupName = typeof targetGroup === 'string' && targetGroup.trim() ? targetGroup.trim() : GROUP_NODE_SELECT;
-    st.probing = true;
-    st.probingGroup = groupName;
-    st.probingNodeKey = singleMember ? (groupName + '::' + singleMember) : null;
-    st.pollSeq += 1;
-    clearPollTimer();
-    const epoch = currentAuthEpoch();
-    setActionError(null);
-    const probeBtns = [$('vpn-btn-probe'), $('vpn-btn-probe-home')].filter(Boolean);
-    for (const b of probeBtns) {
-      b.disabled = true;
-      b.textContent = t('vpn.btn.probing', null, 'Probing…');
+  function snapshotFrozenGroupSortOrder(allGroups, delayMap, latMap, failedProbeSet, exitMetaByOpt, timeoutMs) {
+    const snap = Object.create(null);
+    for (const g of allGroups || []) {
+      if (!g || !Array.isArray(g.options)) continue;
+      snap[g.name] = filterAndSortProxyMembers(g.options, {
+        sort: st.groupSort,
+        hideUnavailable: false,
+        latMap,
+        delayMap,
+        timeoutMs,
+        failedProbeSet,
+        exitMetaByOpt,
+      });
     }
-    if (st.tab === 'proxies') renderGroupsGrid();
+    st.frozenSortOrder = snap;
+  }
+
+  function collectProbeTargets(targetGroup) {
+    const draft = drafts.get('local');
+    const allGroups = buildVisibleTemplateGroups(
+      st.topology,
+      activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
+      draft.group_selections || {},
+      st.localStatus,
+    );
+    const byName = new Map(allGroups.map((g) => [g.name, g]));
+    const targets = [];
+    const seen = new Set();
+
+    const addGroupMembers = (g) => {
+      if (!g || !Array.isArray(g.options)) return;
+      for (const opt of g.options) {
+        if (!opt || isPresetProxyName(opt)) continue;
+        const key = canonicalDelayKey(opt);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        targets.push({ group: g.name, member: opt });
+      }
+    };
+
+    if (typeof targetGroup === 'string' && targetGroup.trim()) {
+      const grpName = targetGroup.trim();
+      const g = byName.get(grpName);
+      if (g) {
+        addGroupMembers(g);
+      }
+      if (!targets.length) {
+        targets.push({ group: grpName, member: null });
+      }
+      return { targets, allGroups };
+    }
+
+    // Test All: start with 🚀 节点选择, then its referenced sub-groups & exit nodes,
+    // then all remaining visible/expanded groups.
+    const primary = byName.get(GROUP_NODE_SELECT) || null;
+    if (primary) {
+      addGroupMembers(primary);
+      for (const opt of primary.options || []) {
+        const sub = byName.get(opt);
+        if (sub) addGroupMembers(sub);
+      }
+    }
+    const visible = filterVisibleGroups(allGroups, st.groupSearch);
+    for (const g of visible) {
+      if (st.expandedGroups[g.name] === true) {
+        addGroupMembers(g);
+      }
+    }
+    // Include any authorized exit nodes not already covered.
+    for (const ex of (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : []) {
+      if (!ex || !ex.name) continue;
+      const opt = '📍 ' + ex.name;
+      const key = canonicalDelayKey(opt);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      targets.push({ group: GROUP_NODE_SELECT, member: opt });
+    }
+    if (!targets.length) {
+      for (const g of allGroups) addGroupMembers(g);
+    }
+    if (!targets.length) {
+      targets.push({ group: GROUP_NODE_SELECT, member: null });
+    }
+    return { targets, allGroups };
+  }
+
+  function findMatchingProbeItem(items, memberName) {
+    if (!memberName || !Array.isArray(items)) return null;
+    const wanted = new Set(normalizeDelayKeyVariants(memberName));
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const nm = item.target || item.target_id;
+      if (!nm) continue;
+      const itemVars = normalizeDelayKeyVariants(nm);
+      if (itemVars.some((v) => wanted.has(v))) return item;
+    }
+    return null;
+  }
+
+  function nextProbeTargetSeq(targetName) {
+    const ck = canonicalDelayKey(targetName);
+    if (!ck) return 0;
+    const next = (st.probeTargetSeq[ck] || 0) + 1;
+    st.probeTargetSeq[ck] = next;
+    return next;
+  }
+
+  function isProbeTargetCurrent(targetName, targetSeq) {
+    if (typeof targetSeq !== 'number' || targetSeq <= 0) return true;
+    const ck = canonicalDelayKey(targetName);
+    if (!ck) return true;
+    return st.probeTargetSeq[ck] === targetSeq;
+  }
+
+  async function measureSingleTarget(groupName, memberName, opts) {
+    const epoch = opts.epoch;
+    const probeSession = opts.probeSession;
+    const url = opts.url;
+    const timeoutMs = opts.timeoutMs;
+    const onRetry = typeof opts.onRetry === 'function' ? opts.onRetry : null;
+    const coveredInBatch = opts.coveredInBatch instanceof Set ? opts.coveredInBatch : null;
+    const prevDelay = typeof opts.prevDelay === 'number' ? opts.prevDelay : DELAY_UNTESTED;
+    const targetSeq = typeof opts.targetSeq === 'number' ? opts.targetSeq : null;
+    const targetSeqByKey = opts.targetSeqByKey instanceof Map ? opts.targetSeqByKey : null;
+    const memberCanonical = memberName ? canonicalDelayKey(memberName) : '';
+    const startSeqSnapshot = Object.assign(Object.create(null), st.probeTargetSeq);
+
+    const isSelfCurrent = () => (
+      targetSeq === null || !memberCanonical || st.probeTargetSeq[memberCanonical] === targetSeq
+    );
+
+    if (memberCanonical && coveredInBatch && coveredInBatch.has(memberCanonical)) {
+      return;
+    }
+    if (!isSelfCurrent()) {
+      return;
+    }
+
+    const payload = {
+      group: groupName || GROUP_NODE_SELECT,
+      url,
+      timeoutMs,
+    };
+    if (memberName) payload.proxy = memberName;
+
+    const ingestExtraItems = (items, matchedItem) => {
+      if (!Array.isArray(items) || !items.length) return;
+      const now = Date.now();
+      const accepted = [];
+      for (const item of items) {
+        if (!item || item === matchedItem) continue;
+        const nm = item.target || item.target_id;
+        if (!nm || isPresetProxyName(nm)) continue;
+        const ck = canonicalDelayKey(nm);
+        if (coveredInBatch && coveredInBatch.has(ck)) continue;
+        const expectedSeq = targetSeqByKey && targetSeqByKey.has(ck)
+          ? targetSeqByKey.get(ck)
+          : (startSeqSnapshot[ck] || 0);
+        if ((st.probeTargetSeq[ck] || 0) !== expectedSeq) continue;
+        if ((!targetSeqByKey || !targetSeqByKey.has(ck)) && st.inFlightNodeProbes[ck]) continue;
+        const d = probeItemToDelay(item, timeoutMs);
+        setNodeDelay(nm, d, now);
+        accepted.push(item);
+        if (coveredInBatch) coveredInBatch.add(ck);
+      }
+      if (accepted.length) {
+        st.probes = mergeProbeSamples(st.probes, accepted);
+        st.probeUpdatedAt = now;
+      }
+    };
+
+    const attempt = async () => invokeProbeWithTimeout(payload, timeoutMs, epoch, probeSession);
+
     try {
-      const items = await invoke('cmd_vpn_probe', { group: groupName });
-      if (!isSessionStillValid(epoch)) return;
-      const incoming = Array.isArray(items) ? items : [];
-      st.probes = groupName === GROUP_NODE_SELECT && !singleMember
-        ? incoming
-        : mergeProbeSamples(st.probes, incoming);
-      st.probeUpdatedAt = Date.now();
-      if (st.tab === 'proxies') {
-        renderProbeResults();
-        renderGroupsGrid();
-      } else if (st.tab === 'home') {
-        renderSmartRouteAndEntries();
+      let items = await attempt();
+      if (!isProbeSessionValid(epoch, probeSession) || items === null) return;
+      items = Array.isArray(items) ? items : [];
+
+      if (!memberName) {
+        // Group-only fallback when no member list is known.
+        ingestExtraItems(items, null);
+        return;
       }
-    } catch (err) {
-      if (!isSessionStillValid(epoch)) return;
-      setActionError(t('vpn.err.probe', { err: parseErr(err) }, 'VPN probe error: ' + parseErr(err)));
-    } finally {
-      st.probing = false;
-      st.probingGroup = null;
-      st.probingNodeKey = null;
-      const locked = !isHydratedForSave() || isUnsupportedRuntime();
-      const mainProbeBtn = $('vpn-btn-probe');
-      if (mainProbeBtn) {
-        mainProbeBtn.disabled = locked;
-        mainProbeBtn.textContent = t('vpn.btn.probeAll', null, '⚡ Test All');
+
+      let matched = findMatchingProbeItem(items, memberName);
+      ingestExtraItems(items, matched);
+
+      if (!isSelfCurrent()) return;
+
+      // Backward compatibility: mocked or legacy daemon returned other targets without memberName.
+      if (!matched && items.length > 0) {
+        const curDelay = getCachedDelayEntry(memberName, Date.now());
+        if (curDelay && curDelay.delay === DELAY_TESTING) {
+          setNodeDelay(memberName, prevDelay, Date.now());
+        }
+        return;
       }
-      const homeProbeBtn = $('vpn-btn-probe-home');
-      if (homeProbeBtn) {
-        homeProbeBtn.disabled = locked;
-        homeProbeBtn.textContent = t('vpn.home.quickProbeShort', null, '⚡ Test');
+
+      let delay = matched ? probeItemToDelay(matched, timeoutMs) : 0;
+
+      // Exact Clash Verge Rev pattern: 1 silent retry on transient timeout,
+      // freeing this worker slot via onRetry() so dead nodes never stall fast nodes!
+      if (classifyDelay(delay, timeoutMs) === 'timeout') {
+        if (onRetry) onRetry();
+        if (!isSelfCurrent()) return;
+        let retryItems = await attempt();
+        if (!isProbeSessionValid(epoch, probeSession) || retryItems === null) return;
+        retryItems = Array.isArray(retryItems) ? retryItems : [];
+        const retryMatched = findMatchingProbeItem(retryItems, memberName);
+        ingestExtraItems(retryItems, retryMatched);
+        if (!isSelfCurrent()) return;
+        if (retryMatched) {
+          matched = retryMatched;
+          delay = probeItemToDelay(retryMatched, timeoutMs);
+        } else if (retryItems.length === 0) {
+          delay = 0;
+        }
       }
-      if (isSessionStillValid(epoch)) {
-        if (st.tab === 'proxies') renderGroupsGrid();
-        scheduleNextPoll();
+
+      if (!isSelfCurrent()) return;
+      const now = Date.now();
+      setNodeDelay(memberName, delay, now);
+      if (matched) {
+        st.probes = mergeProbeSamples(st.probes, [matched]);
+        st.probeUpdatedAt = now;
+      } else {
+        st.probes = mergeProbeSamples(st.probes, [
+          { target: memberName, ok: false, rtt_ms: null, error: 'timeout' },
+        ]);
+        st.probeUpdatedAt = now;
+      }
+      if (coveredInBatch && memberCanonical) coveredInBatch.add(memberCanonical);
+    } catch (_) {
+      if (!isProbeSessionValid(epoch, probeSession) || !isSelfCurrent()) return;
+      if (memberName) {
+        const now = Date.now();
+        setNodeDelay(memberName, DELAY_ERROR, now);
+        st.probes = mergeProbeSamples(st.probes, [
+          { target: memberName, ok: false, rtt_ms: null, error: 'error' },
+        ]);
+        st.probeUpdatedAt = now;
+        if (coveredInBatch && memberCanonical) coveredInBatch.add(memberCanonical);
       }
     }
   }
 
   async function runSingleNodeProbe(groupName, memberName) {
-    return runProbe(groupName, memberName);
+    const grp = typeof groupName === 'string' && groupName.trim() ? groupName.trim() : GROUP_NODE_SELECT;
+    const mem = typeof memberName === 'string' ? memberName.trim() : '';
+    if (!isPersonalReady() || !isHydratedForSave() || isUnsupportedRuntime() || !mem || isPresetProxyName(mem)) {
+      return;
+    }
+    const lockKey = canonicalDelayKey(mem);
+    if (!lockKey) return;
+    if (st.inFlightNodeProbes[lockKey]) return st.inFlightNodeProbes[lockKey];
+
+    const epoch = currentAuthEpoch();
+    const probeSession = st.probeSessionSeq;
+    const targetSeq = nextProbeTargetSeq(mem);
+    const { url, timeoutMs } = resolveLatencyTestConfig();
+    const prevEntry = getCachedDelayEntry(mem, Date.now());
+    const prevDelay = prevEntry && prevEntry.delay !== DELAY_TESTING ? prevEntry.delay : DELAY_UNTESTED;
+
+    setActionError(null);
+    // Immediately mark ONLY this single node as testing (-2) and update its card pill in-place!
+    setNodeDelay(mem, DELAY_TESTING, Date.now(), { immediate: true });
+
+    const job = (async () => {
+      try {
+        await measureSingleTarget(grp, mem, {
+          epoch,
+          probeSession,
+          targetSeq,
+          url,
+          timeoutMs,
+          prevDelay,
+          coveredInBatch: null,
+        });
+      } finally {
+        if (st.inFlightNodeProbes[lockKey] === job) {
+          delete st.inFlightNodeProbes[lockKey];
+        }
+        if (isProbeSessionValid(epoch, probeSession)) {
+          flushPendingDelayDom();
+          if (st.tab === 'proxies' && st.activeProbeBatches === 0) {
+            if (st.groupSort === 'latency' || st.hideUnavailable) {
+              renderGroupsGrid();
+            }
+          } else if (st.tab === 'home') {
+            renderHomeQuickSelectors();
+          }
+        }
+      }
+    })();
+
+    st.inFlightNodeProbes[lockKey] = job;
+    return job;
+  }
+
+  async function runProbe(targetGroup, singleMember) {
+    if (typeof singleMember === 'string' && singleMember.trim()) {
+      return runSingleNodeProbe(targetGroup, singleMember.trim());
+    }
+    if (!isPersonalReady() || !isHydratedForSave() || isUnsupportedRuntime()) return;
+
+    const isSingleGroup = typeof targetGroup === 'string' && targetGroup.trim().length > 0;
+    const groupName = isSingleGroup ? targetGroup.trim() : null;
+    if (isSingleGroup && st.probingGroups[groupName] > 0) return;
+    if (!isSingleGroup && st.probingAll) return;
+
+    const { targets, allGroups } = collectProbeTargets(groupName);
+    if (!targets.length) return;
+
+    const epoch = currentAuthEpoch();
+    const probeSession = st.probeSessionSeq;
+    const { url, timeoutMs } = resolveLatencyTestConfig();
+
+    setActionError(null);
+
+    // Freeze latency sort order before marking targets -2 so cards never jump mid-stream!
+    if (st.activeProbeBatches === 0) {
+      const curDelayMap = buildEffectiveDelayMap(timeoutMs);
+      const curLatMap = buildLatencyMap();
+      const curFailed = buildFailedProbeSet(curLatMap);
+      const exitMetaByOpt = buildProxyExitMetaMap();
+      snapshotFrozenGroupSortOrder(allGroups, curDelayMap, curLatMap, curFailed, exitMetaByOpt, timeoutMs);
+    }
+
+    st.activeProbeBatches += 1;
+    st.probing = true;
+    if (isSingleGroup) {
+      st.probingGroups[groupName] = (st.probingGroups[groupName] || 0) + 1;
+      st.probingGroup = groupName;
+    } else {
+      st.probingAll = true;
+      st.probingGroup = GROUP_NODE_SELECT;
+    }
+
+    const nowStart = Date.now();
+    const prevDelayByKey = new Map();
+    const targetSeqByKey = new Map();
+    for (const entry of targets) {
+      if (!entry.member) continue;
+      const ck = canonicalDelayKey(entry.member);
+      const prevEntry = getCachedDelayEntry(entry.member, nowStart);
+      prevDelayByKey.set(
+        ck,
+        prevEntry && prevEntry.delay !== DELAY_TESTING ? prevEntry.delay : DELAY_UNTESTED,
+      );
+      targetSeqByKey.set(ck, nextProbeTargetSeq(entry.member));
+      setNodeDelay(entry.member, DELAY_TESTING, nowStart);
+    }
+    // Render spinners on EVERY target node card immediately (in-place, zero grid flicker!).
+    flushPendingDelayDom();
+    updateProbeButtonsDom();
+
+    const actualConcurrency = Math.min(DELAY_PROBE_CONCURRENCY, targets.length);
+    const coveredInBatch = new Set();
+    let index = 0;
+    let detached = 0;
+
+    const worker = async () => {
+      if (!isProbeSessionValid(epoch, probeSession)) return;
+      const myIdx = index++;
+      const entry = targets[myIdx];
+      if (!entry) return;
+      let next = null;
+      const ck = entry.member ? canonicalDelayKey(entry.member) : '';
+      const targetSeq = ck && targetSeqByKey.has(ck) ? targetSeqByKey.get(ck) : null;
+
+      try {
+        // Small staggered jitter (0..100ms) after initial launch so core isn't slammed at once.
+        if (myIdx > 0 && st.probeJitterMaxMs > 0) {
+          const jitterMs = Math.floor(Math.random() * st.probeJitterMaxMs);
+          if (jitterMs > 0) {
+            const ok = await sleepProbeTimer(jitterMs, epoch, probeSession);
+            if (!ok) return;
+          }
+        }
+        if (!isProbeSessionValid(epoch, probeSession)) return;
+        if (entry.member && !isProbeTargetCurrent(entry.member, targetSeq)) return;
+
+        if (!ck || !coveredInBatch.has(ck)) {
+          await measureSingleTarget(entry.group, entry.member, {
+            epoch,
+            probeSession,
+            targetSeq,
+            targetSeqByKey,
+            url,
+            timeoutMs,
+            coveredInBatch,
+            prevDelay: prevDelayByKey.has(ck) ? prevDelayByKey.get(ck) : DELAY_UNTESTED,
+            onRetry: () => {
+              // Free this worker slot so dead/slow nodes never halve batch throughput.
+              if (detached >= actualConcurrency) return;
+              if (!isProbeSessionValid(epoch, probeSession)) return;
+              detached += 1;
+              next = worker();
+            },
+          });
+        }
+      } catch (_) {
+        if (
+          isProbeSessionValid(epoch, probeSession) &&
+          entry.member &&
+          isProbeTargetCurrent(entry.member, targetSeq)
+        ) {
+          setNodeDelay(entry.member, DELAY_ERROR, Date.now());
+        }
+      }
+
+      if (next) {
+        detached -= 1;
+        return next;
+      }
+      return worker();
+    };
+
+    const pool = [];
+    for (let i = 0; i < actualConcurrency; i++) {
+      pool.push(worker());
+    }
+
+    try {
+      await Promise.all(pool);
+    } finally {
+      st.activeProbeBatches = Math.max(0, st.activeProbeBatches - 1);
+      st.probing = st.activeProbeBatches > 0;
+      if (isSingleGroup) {
+        const rem = (st.probingGroups[groupName] || 1) - 1;
+        if (rem > 0) st.probingGroups[groupName] = rem;
+        else delete st.probingGroups[groupName];
+      } else {
+        st.probingAll = false;
+      }
+      if (st.activeProbeBatches === 0) {
+        st.probingGroup = null;
+        st.frozenSortOrder = Object.create(null);
+      }
+      updateProbeButtonsDom();
+      if (isProbeSessionValid(epoch, probeSession)) {
+        flushPendingDelayDom();
+        if (st.activeProbeBatches === 0) {
+          if (st.tab === 'proxies') {
+            renderProbeResults();
+            renderGroupsGrid();
+          } else if (st.tab === 'home') {
+            renderSmartRouteAndEntries();
+          }
+        }
+      }
+    }
   }
 
   async function saveAdminNode(nodeId) {
@@ -7068,6 +8223,36 @@
     }
   }
 
+  function cancelInFlightProbes(clearMeasured) {
+    st.probeSessionSeq += 1;
+    clearAllProbeTimers();
+    st.activeProbeBatches = 0;
+    st.probing = false;
+    st.probingAll = false;
+    st.probingGroup = null;
+    st.probingNodeKey = null;
+    st.probingGroups = Object.create(null);
+    st.inFlightNodeProbes = Object.create(null);
+    st.probeTargetSeq = Object.create(null);
+    st.frozenSortOrder = Object.create(null);
+    st.pendingDelayFlushKeys.clear();
+    st.delayFlushScheduled = false;
+    if (clearMeasured) {
+      st.delayMap = Object.create(null);
+      st.delayUpdatedAt = Object.create(null);
+      st.nodePillRegistry.clear();
+      st.groupHeaderRttRegistry.clear();
+      st.groupProbeBtnRegistry.clear();
+    } else {
+      for (const k of Object.keys(st.delayMap)) {
+        if (st.delayMap[k] === DELAY_TESTING) {
+          delete st.delayMap[k];
+          delete st.delayUpdatedAt[k];
+        }
+      }
+    }
+  }
+
   function stopPollingAndClear() {
     st.pollSeq += 1;
     st.adminFetchSeq += 1;
@@ -7075,6 +8260,7 @@
     st.templateOpSeq += 1;
     st.siteTestSeq += 1;
     st.ipInfoSeq += 1;
+    cancelInFlightProbes(true);
     clearPollTimer();
     clearRuleEvalTimer();
     clearCopyFeedbackTimer();
@@ -7128,6 +8314,11 @@
     st.groupSelectPending = Object.create(null);
     st.groupSelectBusy = Object.create(null);
     st.groupSelectRollback = Object.create(null);
+    st.confirmedGroupSelections = Object.create(null);
+    st.confirmedGroupVersion = Object.create(null);
+    st.profileSyncRunning = false;
+    st.profileSyncPending = null;
+    st.profileSyncPromise = null;
     st.expandedGroups = { [GROUP_NODE_SELECT]: true };
     st.groupSearch = '';
     st.connSearch = '';
@@ -7762,6 +8953,7 @@
         st.pollSeq += 1;
         st.ruleEvalSeq += 1;
         st.lastTrafficSample = null;
+        cancelInFlightProbes(false);
         clearPollTimer();
         clearRuleEvalTimer();
         clearCopyFeedbackTimer();
@@ -7825,7 +9017,12 @@
       saveAdminGrant,
       renderActiveTab,
       hasDirtyDrafts: hasDirtyVpnDrafts,
-      hasActiveTimer: () => st.timer !== null || st.ruleEvalTimer !== null || st.copyFeedbackTimer !== null || st.locateHighlightTimer !== null,
+      hasActiveTimer: () =>
+        st.timer !== null ||
+        st.ruleEvalTimer !== null ||
+        st.copyFeedbackTimer !== null ||
+        st.locateHighlightTimer !== null ||
+        st.probeTimers.size > 0,
     };
   }
 

@@ -457,6 +457,35 @@
     return Boolean(grant.invite_id && cleanupPendingInvites.has(grant.invite_id));
   }
 
+  function hasPendingHeldState() {
+    if (heldReloadPendingState || cleanupPendingInvites.size > 0) return true;
+    const grants = lastGoodHeld && Array.isArray(lastGoodHeld.grants) ? lastGoodHeld.grants : [];
+    return grants.some(([, g]) => Boolean(g && (g.revocation_pending || isCleanupPending(g))));
+  }
+
+  function hasUserOpenEditorOrConfirm() {
+    const held = $('held-invitations');
+    if (!held) return false;
+    if (typeof held.querySelectorAll === 'function') {
+      const openEditors = held.querySelectorAll('.inv-editor-drawer:not([hidden])');
+      for (const el of openEditors) {
+        if (!el.dataset || !el.dataset.autoOpened) return true;
+      }
+      return Boolean(
+        typeof held.querySelector === 'function' &&
+          held.querySelector('.inv-leave-confirm:not([hidden])'),
+      );
+    }
+    if (typeof held.querySelector === 'function') {
+      const openEditor = held.querySelector('.inv-editor-drawer:not([hidden])');
+      const openConfirm = held.querySelector('.inv-leave-confirm:not([hidden])');
+      return Boolean(
+        (openEditor && (!openEditor.dataset || !openEditor.dataset.autoOpened)) || openConfirm,
+      );
+    }
+    return false;
+  }
+
   function grantLiveBadge(grantAgentId, grant) {
     const dv = get ? get('deviceView') : null;
     const connected = isGrantOrgConnected(grantAgentId, grant, dv);
@@ -651,7 +680,7 @@
         pending.textContent = t(
           'ob.held.revocationPending',
           null,
-          'New permissions are saved, but closing existing SSH / command sessions is not confirmed yet. Retry cleanup below.',
+          'Permissions saved; waiting for the background service to finish reloading and confirm session cleanup. This usually clears automatically in a few seconds — click Refresh or Retry if it persists.',
         );
         card.appendChild(pending);
       }
@@ -671,6 +700,18 @@
       const editorWrap = document.createElement('div');
       editorWrap.className = 'inv-editor-drawer';
       editorWrap.hidden = !grant.revocation_pending;
+      if (grant.revocation_pending && editorWrap.dataset) {
+        editorWrap.dataset.autoOpened = 'revocationPending';
+      }
+      editorWrap.addEventListener('change', () => {
+        if (editorWrap.dataset) delete editorWrap.dataset.autoOpened;
+      });
+      editorWrap.addEventListener('click', (ev) => {
+        const tEl = ev && ev.target;
+        if (tEl && tEl.classList && tEl.classList.contains('inv-preset-btn')) {
+          if (editorWrap.dataset) delete editorWrap.dataset.autoOpened;
+        }
+      });
 
       const editorHint = document.createElement('p');
       editorHint.className = 'muted small';
@@ -706,6 +747,9 @@
         : t('ob.held.hideEditBtn', null, 'Hide permissions');
       editToggle.addEventListener('click', () => {
         editorWrap.hidden = !editorWrap.hidden;
+        if (!editorWrap.hidden && editorWrap.dataset) {
+          delete editorWrap.dataset.autoOpened;
+        }
         editToggle.textContent = editorWrap.hidden
           ? t('ob.held.editBtn', null, 'Edit permissions')
           : t('ob.held.hideEditBtn', null, 'Hide permissions');
@@ -899,6 +943,11 @@
           );
           if (featReloadPending) {
             const detail = String(res.reload_error || '').trim();
+            const reloadExpect = {
+              inviteId: res.invite_id || grant.invite_id || null,
+              minRevision: Number(res.features_revision) || 0,
+              expectRemoved: Boolean(res.enrollment_removed),
+            };
             heldReloadPendingState = detail
               ? {
                   key: 'ob.invite.reloadPendingDetail',
@@ -907,12 +956,14 @@
                     'Changes were saved, but the background service is still finishing reload (' +
                     detail +
                     '). Wait a moment or check Background service in Settings.',
+                  ...reloadExpect,
                 }
               : {
                   key: 'ob.invite.reloadPending',
                   params: null,
                   fallback:
                     'Changes were saved, but the background service is still finishing reload. Wait a moment or check Background service in Settings.',
+                  ...reloadExpect,
                 };
             result.textContent = t(
               heldReloadPendingState.key,
@@ -1008,6 +1059,42 @@
       const held = await invoke('cmd_invitations');
       if (seq !== invitesSeq || epoch !== epochNow()) return;
       lastGoodHeld = held;
+      const grantsList = held && Array.isArray(held.grants) ? held.grants : [];
+      const anyRevocationPending = grantsList.some(([, g]) => Boolean(g && g.revocation_pending));
+      const anyCleanupPending =
+        cleanupPendingInvites.size > 0 ||
+        grantsList.some(([, g]) => Boolean(g && isCleanupPending(g)));
+      const authNow = get ? get('auth') : null;
+      if (
+        heldReloadPendingState &&
+        !anyRevocationPending &&
+        !anyCleanupPending &&
+        !(authNow && authNow.reload_pending === true)
+      ) {
+        let targetSettled = true;
+        if (heldReloadPendingState.inviteId) {
+          const targetPair = grantsList.find(
+            ([, g]) => g && g.invite_id === heldReloadPendingState.inviteId,
+          );
+          if (heldReloadPendingState.expectRemoved) {
+            targetSettled = !targetPair;
+          } else {
+            const matchedGrant = targetPair ? targetPair[1] : null;
+            const minRevision = heldReloadPendingState.minRevision || 0;
+            targetSettled = Boolean(
+              matchedGrant &&
+                (Number(matchedGrant.features_revision) || 0) >= minRevision &&
+                !matchedGrant.revocation_pending &&
+                !matchedGrant.cleanup_pending &&
+                !isCleanupPending(matchedGrant),
+            );
+          }
+        }
+        if (targetSettled) {
+          heldReloadPendingState = null;
+          heldReloadPendingRef = null;
+        }
+      }
       if (cleanupPendingInvites.size > 0 || heldReloadPendingState) {
         syncHeldWarnBanner();
       } else {
@@ -1792,7 +1879,7 @@
       }
     });
 
-    function maybeAutoRefreshInvitations(snap) {
+    function maybeAutoRefreshInvitations(snap, forceRefresh) {
       const modeNow = typeof appMode === 'function' ? appMode() : null;
       const st = get ? get('status') : null;
       const guestLegacy =
@@ -1812,6 +1899,17 @@
               (typeof invCount === 'number' && invCount > 0)),
         );
       if (hasInvitesHint && !lastGoodHeld && invitesInFlight === 0) {
+        void refreshInvitations();
+        return;
+      }
+      if (
+        !preserveReloadNoticeAcrossReset &&
+        (forceRefresh || hasPendingHeldState()) &&
+        !isDocHidden() &&
+        shouldRefreshInvitationsNow() &&
+        !hasUserOpenEditorOrConfirm() &&
+        invitesInFlight === 0
+      ) {
         void refreshInvitations();
       }
     }
@@ -1835,6 +1933,7 @@
         switchWaiting = false;
         if (switchBtn) switchBtn.disabled = false;
       }
+      let reloadJustCleared = false;
       if (
         heldReloadPendingState &&
         !preserveReloadNoticeAcrossReset &&
@@ -1848,16 +1947,17 @@
         if (isNewer) {
           heldReloadPendingState = null;
           heldReloadPendingRef = null;
+          reloadJustCleared = true;
           syncHeldWarnBanner();
         }
       }
       paintAuthAndStatus();
       paintPendingApprovals();
-      maybeAutoRefreshInvitations(snap);
+      maybeAutoRefreshInvitations(snap, reloadJustCleared);
     });
     on('status', (s) => {
       paintAuthAndStatus(s);
-      maybeAutoRefreshInvitations(null);
+      maybeAutoRefreshInvitations(null, false);
     });
 
     on('deviceView', () => {
@@ -1995,15 +2095,26 @@
           return;
         }
         if (window.MeshHarbor.currentView && window.MeshHarbor.currentView() === 'onboarding') {
-          const held = $('held-invitations');
-          const hasOpenEditor = held && held.querySelector && held.querySelector('.inv-editor-drawer:not([hidden])');
-          const hasOpenConfirm = held && held.querySelector && held.querySelector('.inv-leave-confirm:not([hidden])');
-          if (!hasOpenEditor && !hasOpenConfirm) void refreshInvitations();
+          if (!hasUserOpenEditorOrConfirm()) void refreshInvitations();
         } else {
           stopInvCountdownTimer();
         }
       }, 60_000);
     }
+
+    document.addEventListener('meshharbor:daemon-events', (ev) => {
+      const detail = ev && ev.detail;
+      if (!detail) return;
+      const relevant = Boolean(
+        detail.config ||
+        detail.reconnected ||
+        (detail.status && hasPendingHeldState()),
+      );
+      if (!relevant) return;
+      if (!isDocHidden() && shouldRefreshInvitationsNow() && !hasUserOpenEditorOrConfirm()) {
+        void refreshInvitations();
+      }
+    });
 
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'onboarding') {
@@ -2352,10 +2463,7 @@
         joinBtn.textContent = t('ob.join.checkBtn', null, 'Review invitation');
       }
       if (lastGoodHeld) {
-        const held = $('held-invitations');
-        const hasOpenEditor = held && held.querySelector && held.querySelector('.inv-editor-drawer:not([hidden])');
-        const hasOpenConfirm = held && held.querySelector && held.querySelector('.inv-leave-confirm:not([hidden])');
-        if (!hasOpenEditor && !hasOpenConfirm) {
+        if (!hasUserOpenEditorOrConfirm()) {
           renderHeldList(lastGoodHeld);
         }
       }

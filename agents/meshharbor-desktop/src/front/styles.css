@@ -96,6 +96,10 @@ body[data-theme="system"] {
   --ok: #176A3A;
   --ok-tint: rgba(23, 106, 58, 0.12);
   --ok-border: rgba(23, 106, 58, 0.32);
+  --clash-rtt-good: #16a34a;
+  --clash-rtt-mid: #2563eb;
+  --clash-rtt-warn: #d97706;
+  --clash-rtt-bad: #dc2626;
   --neutral: #63636B;
   --warn: #794800;
   --warn-tint: #FFF1DC;
@@ -193,6 +197,10 @@ body[data-theme="system"] {
     --ok: #30D158;
     --ok-tint: rgba(48, 209, 88, 0.15);
     --ok-border: rgba(48, 209, 88, 0.34);
+    --clash-rtt-good: #34d399;
+    --clash-rtt-mid: #60a5fa;
+    --clash-rtt-warn: #fbbf24;
+    --clash-rtt-bad: #f87171;
     --neutral: #8E8E93;
     --warn: #FFB340;
     --warn-tint: #2A1F10;
@@ -255,6 +263,10 @@ body[data-theme="light"],
   --ok: #176A3A;
   --ok-tint: rgba(23, 106, 58, 0.12);
   --ok-border: rgba(23, 106, 58, 0.32);
+  --clash-rtt-good: #16a34a;
+  --clash-rtt-mid: #2563eb;
+  --clash-rtt-warn: #d97706;
+  --clash-rtt-bad: #dc2626;
   --neutral: #63636B;
   --warn: #794800;
   --warn-tint: #FFF1DC;
@@ -316,6 +328,10 @@ body[data-theme="dark"],
   --ok: #30D158;
   --ok-tint: rgba(48, 209, 88, 0.15);
   --ok-border: rgba(48, 209, 88, 0.34);
+  --clash-rtt-good: #34d399;
+  --clash-rtt-mid: #60a5fa;
+  --clash-rtt-warn: #fbbf24;
+  --clash-rtt-bad: #f87171;
   --neutral: #8E8E93;
   --warn: #FFB340;
   --warn-tint: #2A1F10;
@@ -5787,13 +5803,52 @@ button.clash-group-action-btn:hover:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 .clash-rtt-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-height: 18px;
   padding: 1px 6px;
   border-radius: 5px;
   cursor: pointer;
-  transition: background-color 120ms var(--mh-ease);
+  transition: background-color 120ms var(--mh-ease), color 120ms var(--mh-ease);
 }
 .clash-rtt-pill:hover {
-  background: var(--bg-inset);
+  background: var(--primary-tint);
+}
+.clash-rtt-pill.is-testing {
+  cursor: wait;
+}
+.clash-rtt-check {
+  display: none;
+  color: var(--primary);
+  font-weight: 600;
+}
+.clash-node-card:hover .clash-rtt-pill.is-untested .clash-rtt-dash,
+.clash-node-card:focus-within .clash-rtt-pill.is-untested .clash-rtt-dash,
+.clash-rtt-pill.is-untested:hover .clash-rtt-dash,
+.clash-rtt-pill.is-untested:focus-visible .clash-rtt-dash {
+  display: none;
+}
+.clash-node-card:hover .clash-rtt-pill.is-untested .clash-rtt-check,
+.clash-node-card:focus-within .clash-rtt-pill.is-untested .clash-rtt-check,
+.clash-rtt-pill.is-untested:hover .clash-rtt-check,
+.clash-rtt-pill.is-untested:focus-visible .clash-rtt-check {
+  display: inline;
+}
+@keyframes clash-rtt-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.clash-rtt-spinner {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.6px solid var(--border-control);
+  border-top-color: var(--primary);
+  animation: clash-rtt-spin 720ms linear infinite;
 }
 .clash-node-detail-row {
   display: flex;
@@ -5824,13 +5879,16 @@ button.clash-group-action-btn:hover:not(:disabled) {
   border-color: var(--error-border);
 }
 .clash-rtt-good {
-  color: var(--ok);
+  color: var(--clash-rtt-good, var(--ok));
+}
+.clash-rtt-mid {
+  color: var(--clash-rtt-mid, var(--primary));
 }
 .clash-rtt-warn {
-  color: var(--warn);
+  color: var(--clash-rtt-warn, var(--warn));
 }
 .clash-rtt-bad {
-  color: var(--error);
+  color: var(--clash-rtt-bad, var(--error));
 }
 .clash-rtt-none {
   color: var(--fg-muted);

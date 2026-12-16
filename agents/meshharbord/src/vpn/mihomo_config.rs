@@ -26,7 +26,7 @@ pub const GROUP_GLOBAL_DIRECT: &str = "🎯 全球直连";
 pub const DEFAULT_REDIR_PORT: u16 = 7892;
 pub const DEFAULT_TPROXY_PORT: u16 = 7893;
 
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+const DEFAULT_TEST_URL: &str = "http://cp.cloudflare.com/generate_204";
 
 /// All inputs required to render a deterministic Mihomo `config.yaml`.
 #[derive(Debug, Clone)]
@@ -2001,6 +2001,44 @@ mod tests {
             "mihomo -t failed for stack: mips: stdout={} stderr={}",
             String::from_utf8_lossy(&mips_output.stdout),
             String::from_utf8_lossy(&mips_output.stderr)
+        );
+    }
+
+    #[test]
+    fn rendered_yaml_uses_plain_http_cloudflare_204_with_unified_delay() {
+        let topo = sample_topo();
+        let rendered = render_mihomo_config(&MihomoConfigInput {
+            gateway_mode: "proxy",
+            route_mode: "rule",
+            listen_port: 17890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy: "prefer_ipv4",
+            cn_bypass: true,
+            adblock_enabled: false,
+            template_preset: "xboard",
+            custom_rules: &[],
+            topology: Some(&topo),
+            template: None,
+            bridge_port: 41234,
+            bridge_secret: "secret-bridge",
+            ctrl_port: 49090,
+            ctrl_secret: "secret-ctrl",
+            extra_exclude_ips: &[],
+        });
+        assert!(rendered.yaml.contains("unified-delay: true\n"));
+        assert!(
+            rendered
+                .yaml
+                .contains("url: \"http://cp.cloudflare.com/generate_204\""),
+            "expected plain HTTP Cloudflare 204 test URL in rendered YAML"
+        );
+        assert!(
+            !rendered.yaml.contains("https://www.gstatic.com/generate_204"),
+            "rendered YAML must not inflate latency with HTTPS gstatic URL"
         );
     }
 }

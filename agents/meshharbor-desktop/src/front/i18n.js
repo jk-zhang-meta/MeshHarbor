@@ -901,7 +901,7 @@
       'ob.held.saveHint': 'Saving briefly restarts managed MeshHarbor connections on this device so narrowed permissions take effect immediately.',
       'ob.held.savedOk': 'Permissions updated.',
       'ob.held.revocationPending':
-        'Your new allowlist is saved, but revocation of existing SSH/command sessions is not yet confirmed. Restarting the agent cannot confirm sessions inside separate OS services ended.',
+        'Permissions saved; waiting for the background service to finish reloading and confirm session cleanup. This usually clears automatically in a few seconds — click Refresh or Retry if it persists.',
       'ob.held.legacyNote':
         'This older invitation did not record its previous feature scope. Pick every feature you want allowed before saving; nothing is pre-selected.',
       'ob.held.saveRetry': 'Save / retry confirmed cleanup',
@@ -1561,6 +1561,9 @@
       'vpn.groups.allHiddenUnavail': 'All nodes in this group are currently unavailable.',
       'vpn.groups.nodeOffline': 'Offline',
       'vpn.groups.nodeTimeout': 'Timeout',
+      'vpn.groups.nodeError': 'Error',
+      'vpn.groups.checkDelay': 'Check',
+      'vpn.groups.testingDelay': 'Testing…',
       'vpn.groups.expandAll': 'Expand All',
       'vpn.groups.collapseAll': 'Collapse All',
       'vpn.groups.noExits': 'No visible exits granted for this account.',
@@ -2570,7 +2573,7 @@
       'ob.held.saveHint': '保存后会短暂重启本机受管连接，使收窄后的权限立即生效。',
       'ob.held.savedOk': '权限已更新。',
       'ob.held.revocationPending':
-        '新授权已更新，但现有 SSH / 命令会话的撤销尚未得到确认；重启设备代理不能确认独立系统服务中的会话已关闭。',
+        '新权限已保存，正在等待后台服务完成重载并确认会话清理。通常几秒内会自动完成，如持续未清除可点击「刷新」或下方「保存 / 重试清理确认」。',
       'ob.held.legacyNote':
         '旧版邀请未记录之前的功能范围。保存前请明确勾选允许的功能；默认不预选任何项。',
       'ob.held.saveRetry': '保存 / 重试确认清理',
@@ -3224,6 +3227,9 @@
       'vpn.groups.allHiddenUnavail': '当前分组内所有节点均不可用或已超时。',
       'vpn.groups.nodeOffline': '离线',
       'vpn.groups.nodeTimeout': '超时',
+      'vpn.groups.nodeError': '错误',
+      'vpn.groups.checkDelay': '测速',
+      'vpn.groups.testingDelay': '测速中…',
       'vpn.groups.expandAll': '展开全部',
       'vpn.groups.collapseAll': '收起全部',
       'vpn.groups.noExits': '当前账号暂无可见落地节点。',

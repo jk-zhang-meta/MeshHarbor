@@ -21,6 +21,7 @@ import { api } from '@/api/client'
 import {
   BUILTIN_NONE_TEMPLATE,
   BYTES_PER_GB,
+  DELAY_TESTING_SENTINEL,
   GROUP_AUTO_SELECT,
   GROUP_DOMESTIC,
   GROUP_FINAL,
@@ -28,11 +29,15 @@ import {
   GROUP_SHARED_AUTH,
   buildVisibleTemplateGroups,
   calibrateVpnNodeQuota,
+  classifyProxyDelay,
   evaluateVpnRuleMatch,
   formatMultiplierBadge,
   formatTrafficBytes,
+  isPresetProxyName,
   normalizeTemplatePreset,
+  proxyDelayTier,
   validateVpnCustomRuleLine,
+  type VpnGatewayProbeAnswer,
   type VpnGatewayStatusResponse,
   type VpnNodeCapacity,
   type VpnTemplatePayload,
@@ -2815,20 +2820,33 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(locatedCard.attributes('data-node-name')).toBe('📍 us-west-01')
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(1)
 
-    // 6. Per-group probe sends `group_or_exits: [group.name]`, while toolbar Test All probes all without `group_or_exits`
+    // 6. Per-group probe streams per-node `proxy:<member>` requests for non-preset members of that group only;
+    // toolbar Test All streams unique non-preset members across all active groups (never probing presets like DIRECT).
+    mockApi.post.mockReset()
     mockApi.post.mockResolvedValue({ request_id: 'probe-1', results: [] })
     await w.find('[data-testid="vpn-group-probe-Anthropic · Claude"]').trigger('click')
     await flushPromises()
-    expect(mockApi.post).toHaveBeenLastCalledWith(
-      `/tenant/${TENANT_A}/vpn/gateway/gw-home/probe`,
-      { group_or_exits: ['Anthropic · Claude'], timeout_ms: 5000 },
-    )
+    const groupProbeBodies = mockApi.post.mock.calls
+      .filter(([url]) => url === `/tenant/${TENANT_A}/vpn/gateway/gw-home/probe`)
+      .map(([, body]) => body as { group_or_exits?: string[]; timeout_ms?: number })
+    const groupProbedTargets = groupProbeBodies.flatMap((b) => b.group_or_exits ?? [])
+    expect(groupProbedTargets).toContain('proxy:📍 us-west-01')
+    expect(groupProbedTargets).toContain('proxy:📍 jp-alpha-01')
+    expect(groupProbedTargets).not.toContain('proxy:DIRECT')
+    expect(groupProbeBodies.every((b) => b.timeout_ms === 5000)).toBe(true)
+
+    mockApi.post.mockClear()
     await w.find('[data-testid="vpn-proxies-test-all-btn"]').trigger('click')
     await flushPromises()
-    expect(mockApi.post).toHaveBeenLastCalledWith(
-      `/tenant/${TENANT_A}/vpn/gateway/gw-home/probe`,
-      { timeout_ms: 5000 },
-    )
+    const allProbeBodies = mockApi.post.mock.calls
+      .filter(([url]) => url === `/tenant/${TENANT_A}/vpn/gateway/gw-home/probe`)
+      .map(([, body]) => body as { group_or_exits?: string[]; timeout_ms?: number })
+    const allProbedTargets = allProbeBodies.flatMap((b) => b.group_or_exits ?? [])
+    expect(allProbedTargets).toContain('proxy:📍 us-west-01')
+    expect(allProbedTargets).toContain('proxy:📍 jp-alpha-01')
+    expect(allProbedTargets).not.toContain('proxy:DIRECT')
+    // Unique deduplication across overlapping policy groups
+    expect(new Set(allProbedTargets).size).toBe(allProbedTargets.length)
 
     // 7. Locate Active Node relaxes conflicting `hideUnavailable` AND search filters so hidden active node renders & highlights
     const vmWithDraft = w.vm as unknown as {
@@ -2961,5 +2979,458 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     const adminChains = w.findAll('[data-testid="vpn-live-connection-chain"]').map((el) => el.text())
     expect(adminChains[0]).toContain('po0-gz → tencent-sh')
     expect(adminChains[1]).toBe('po0-gz → tencent-sh')
+  })
+
+  it('merges concurrent probeGateway calls by target_id without clobbering sibling node results', async () => {
+    setActivePinia(createPinia())
+    const store = useVpnStore()
+    mockApi.get.mockResolvedValueOnce(mkTopology())
+    await store.fetchTopology(TENANT_ID)
+
+    let resolveJp!: (v: VpnGatewayProbeAnswer) => void
+    let resolveUs!: (v: VpnGatewayProbeAnswer) => void
+    let resolveJpRetry!: (v: VpnGatewayProbeAnswer) => void
+
+    mockApi.post
+      .mockImplementationOnce(() => new Promise<VpnGatewayProbeAnswer>((r) => { resolveJp = r }))
+      .mockImplementationOnce(() => new Promise<VpnGatewayProbeAnswer>((r) => { resolveUs = r }))
+      .mockImplementationOnce(() => new Promise<VpnGatewayProbeAnswer>((r) => { resolveJpRetry = r }))
+
+    const pJp = store.probeGateway(TENANT_ID, 'gw-home', {
+      group_or_exits: ['proxy:📍 jp-tokyo-01'],
+      timeout_ms: 5000,
+    })
+    const pUs = store.probeGateway(TENANT_ID, 'gw-home', {
+      group_or_exits: ['proxy:📍 us-west-01'],
+      timeout_ms: 5000,
+    })
+
+    expect(store.probingGatewayId).toBe('gw-home')
+
+    // Second call finishes first
+    resolveUs({
+      request_id: 'req-us',
+      results: [{ target_id: '📍 us-west-01', ok: true, rtt_ms: 280 }],
+    })
+    await pUs
+    // Still in flight for jp-tokyo-01
+    expect(store.probingGatewayId).toBe('gw-home')
+    expect(store.gatewayProbesById['gw-home'].results).toEqual([
+      { target_id: '📍 us-west-01', ok: true, rtt_ms: 280 },
+    ])
+
+    // First call finishes second — MUST preserve us-west-01!
+    resolveJp({
+      request_id: 'req-jp',
+      results: [{ target_id: '📍 jp-tokyo-01', ok: true, rtt_ms: 48 }],
+    })
+    await pJp
+    expect(store.probingGatewayId).toBeNull()
+    expect(store.gatewayProbesById['gw-home'].results).toHaveLength(2)
+    expect(store.gatewayProbesById['gw-home'].results).toEqual(
+      expect.arrayContaining([
+        { target_id: '📍 us-west-01', ok: true, rtt_ms: 280 },
+        { target_id: '📍 jp-tokyo-01', ok: true, rtt_ms: 48 },
+      ]),
+    )
+
+    // Re-probing jp-tokyo-01 updates its entry in-place without duplicating or dropping us-west-01
+    const pJp2 = store.probeGateway(TENANT_ID, 'gw-home', {
+      group_or_exits: ['proxy:📍 jp-tokyo-01'],
+      timeout_ms: 5000,
+    })
+    resolveJpRetry({
+      request_id: 'req-jp-2',
+      results: [{ target_id: '📍 jp-tokyo-01', ok: true, rtt_ms: 36 }],
+    })
+    await pJp2
+    expect(store.gatewayProbesById['gw-home'].results).toHaveLength(2)
+    expect(
+      store.gatewayProbesById['gw-home'].results.find((r) => r.target_id === '📍 jp-tokyo-01')?.rtt_ms,
+    ).toBe(36)
+    expect(
+      store.gatewayProbesById['gw-home'].results.find((r) => r.target_id === '📍 us-west-01')?.rtt_ms,
+    ).toBe(280)
+  })
+
+  it('enforces exact Clash Verge Rev color thresholds (<250 good, 250..399 mid, >=400 warn, timeout bad) and preset exclusions', async () => {
+    // 1. Unit checks on exact thresholds & sentinels
+    expect(classifyProxyDelay(undefined)).toBe('untested')
+    expect(classifyProxyDelay(-1)).toBe('untested')
+    expect(classifyProxyDelay(DELAY_TESTING_SENTINEL)).toBe('testing')
+    expect(classifyProxyDelay(null)).toBe('timeout')
+    expect(classifyProxyDelay(0)).toBe('timeout')
+    expect(classifyProxyDelay(1e6)).toBe('error')
+    expect(classifyProxyDelay(120)).toBe('measured')
+    expect(classifyProxyDelay(1250)).toBe('measured')
+
+    expect(proxyDelayTier(1)).toBe('good')
+    expect(proxyDelayTier(249)).toBe('good')
+    expect(proxyDelayTier(250)).toBe('mid')
+    expect(proxyDelayTier(399)).toBe('mid')
+    expect(proxyDelayTier(400)).toBe('warn')
+    expect(proxyDelayTier(1250)).toBe('warn') // NEVER 'bad' for a reachable node!
+    expect(proxyDelayTier(null)).toBe('bad')
+    expect(proxyDelayTier(0)).toBe('bad')
+    expect(proxyDelayTier(1e6)).toBe('bad')
+    expect(proxyDelayTier(undefined)).toBe('none')
+    expect(proxyDelayTier(DELAY_TESTING_SENTINEL)).toBe('none')
+
+    for (const preset of ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']) {
+      expect(isPresetProxyName(preset)).toBe(true)
+      expect(isPresetProxyName(preset.toLowerCase())).toBe(true)
+    }
+    expect(isPresetProxyName('📍 jp-tokyo-01')).toBe(false)
+    expect(isPresetProxyName('🇯🇵 日本')).toBe(false)
+
+    // 2. DOM rendering checks across all 4 tiers + preset hiding
+    const tplWithReject: VpnTemplatePayload = {
+      ...BUILTIN_NONE_TEMPLATE,
+      id: 'xboard',
+      groups: [
+        {
+          name: 'PresetCheck',
+          category: 'base',
+          default_target: 'DIRECT',
+          preferred_candidates: ['DIRECT', 'REJECT'],
+          offer_direct: true,
+          offer_reject: true,
+          manual_only: false,
+        },
+      ],
+    }
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            { node_id: 'ex-good', name: 'n-good', overlay_ip: '100.64.0.10', role: 'exit', region: 'JP', region_label: '🇯🇵 日本', online: true, endpoints: [] },
+            { node_id: 'ex-mid', name: 'n-mid', overlay_ip: '100.64.0.11', role: 'exit', region: 'US', region_label: '🇺🇸 美国', online: true, endpoints: [] },
+            { node_id: 'ex-warn', name: 'n-warn', overlay_ip: '100.64.0.12', role: 'exit', region: 'DE', region_label: '🇩🇪 德国', online: true, endpoints: [] },
+            { node_id: 'ex-bad', name: 'n-bad', overlay_ip: '100.64.0.13', role: 'exit', region: 'SG', region_label: '🇸🇬 新加坡', online: true, endpoints: [] },
+          ],
+          regions: [
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['ex-good'], online_count: 1 },
+            { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['ex-mid'], online_count: 1 },
+            { region: 'DE', label: '🇩🇪 德国', exit_node_ids: ['ex-warn'], online_count: 1 },
+            { region: 'SG', label: '🇸🇬 新加坡', exit_node_ids: ['ex-bad'], online_count: 1 },
+          ],
+          active_paths: [
+            { group: GROUP_NODE_SELECT, target: 'n-mid', exit_node_id: 'ex-mid', transport: 'vless_reality', rtt_ms: 310, healthy: true },
+          ],
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'xboard',
+            group_selections: {},
+            custom_rules: [],
+            adblock_enabled: false,
+            cn_bypass: true,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 1,
+          },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return tplWithReject
+      return {}
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const store = useVpnStore()
+    store.gatewayProbesById['gw-home'] = {
+      request_id: 'tier-check',
+      results: [
+        { target_id: 'ex-good', ok: true, rtt_ms: 249 },
+        { target_id: 'ex-mid', ok: true, rtt_ms: 250 },
+        { target_id: 'ex-warn', ok: true, rtt_ms: 480 },
+        { target_id: 'ex-bad', ok: false, rtt_ms: null, error: 'timeout' },
+      ],
+    }
+    await flushPromises()
+
+    // Home active path RTT (310ms) uses blue `vpn-rtt--mid`
+    expect(w.find('[data-testid="vpn-active-path-rtt"]').classes()).toContain('vpn-rtt--mid')
+
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
+    }
+    vm.activeTab = 'proxies'
+    await flushPromises()
+
+    const cardByName = (name: string) => {
+      const hit = w
+        .findAll('[data-testid="vpn-proxy-node-card"]')
+        .find((el) => el.attributes('data-node-name') === name)
+      expect(hit, `expected node card ${name}`).toBeDefined()
+      return hit!
+    }
+
+    const goodBtn = cardByName('📍 n-good').find('[data-testid="vpn-node-rtt-btn"]')
+    expect(goodBtn.classes()).toContain('clash-rtt--good')
+    expect(goodBtn.text()).toContain('249 ms')
+
+    const midBtn = cardByName('📍 n-mid').find('[data-testid="vpn-node-rtt-btn"]')
+    expect(midBtn.classes()).toContain('clash-rtt--mid')
+    expect(midBtn.text()).toContain('250 ms')
+
+    const warnBtn = cardByName('📍 n-warn').find('[data-testid="vpn-node-rtt-btn"]')
+    expect(warnBtn.classes()).toContain('clash-rtt--warn')
+    expect(warnBtn.classes()).not.toContain('clash-rtt--bad')
+    expect(warnBtn.text()).toContain('480 ms')
+
+    const badBtn = cardByName('📍 n-bad').find('[data-testid="vpn-node-rtt-btn"]')
+    expect(badBtn.classes()).toContain('clash-rtt--bad')
+    expect(badBtn.text()).toContain('Timeout')
+
+    // Preset cards (DIRECT, REJECT) MUST NOT show any latency pill
+    expect(cardByName('DIRECT').find('[data-testid="vpn-node-rtt-btn"]').exists()).toBe(false)
+    const presetGroup = w.find('[data-testid="vpn-proxy-group-PresetCheck"]')
+    await presetGroup.find('.clash-group-header').trigger('click')
+    await flushPromises()
+    const rejectCard = presetGroup
+      .findAll('[data-testid="vpn-proxy-node-card"]')
+      .find((el) => el.attributes('data-node-name') === 'REJECT')
+    expect(rejectCard?.exists()).toBe(true)
+    expect(rejectCard?.find('[data-testid="vpn-node-rtt-btn"]').exists()).toBe(false)
+  })
+
+  it('streams per-node async probes progressively with spinners, frozen latency sorting until batch settles, silent retry, and non-blocking single-node click probe + instant group switching', async () => {
+    const simpleTpl: VpnTemplatePayload = {
+      id: 'xboard',
+      name: 'Streaming Test',
+      description: 'Streaming test fixture',
+      sha256: 'stream123',
+      updated_at: null,
+      groups: [],
+      rules: [`MATCH,${GROUP_FINAL}`],
+    }
+
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          exits: [
+            { node_id: 'ex-a', name: 'alpha-slow', overlay_ip: '100.64.0.10', role: 'exit', region: 'US', region_label: '🇺🇸 美国', online: true, endpoints: [] },
+            { node_id: 'ex-b', name: 'beta-fast', overlay_ip: '100.64.0.11', role: 'exit', region: 'JP', region_label: '🇯🇵 日本', online: true, endpoints: [] },
+            { node_id: 'ex-c', name: 'gamma-retry', overlay_ip: '100.64.0.12', role: 'exit', region: 'SG', region_label: '🇸🇬 新加坡', online: true, endpoints: [] },
+          ],
+          regions: [
+            { region: 'US', label: '🇺🇸 美国', exit_node_ids: ['ex-a'], online_count: 1 },
+            { region: 'JP', label: '🇯🇵 日本', exit_node_ids: ['ex-b'], online_count: 1 },
+            { region: 'SG', label: '🇸🇬 新加坡', exit_node_ids: ['ex-c'], online_count: 1 },
+          ],
+          active_paths: [],
+          profile: {
+            route_mode: 'rule',
+            template_preset: 'none',
+            group_selections: { [GROUP_NODE_SELECT]: '📍 alpha-slow' },
+            custom_rules: [],
+            adblock_enabled: false,
+            cn_bypass: true,
+            ipv6_policy: 'prefer_ipv4',
+            revision: 4,
+          },
+        })
+      }
+      if (path.endsWith('/vpn/templates')) return { templates: [] }
+      if (path.includes('/vpn/templates/')) return simpleTpl
+      return {}
+    })
+    mockApi.put.mockImplementation(async (_url, body) => ({
+      ...(body as Record<string, unknown>),
+      revision: 5,
+    }))
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    const vm = w.vm as unknown as {
+      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
+      probingAll: boolean
+      sortingFrozen: boolean
+      testingNodeMap: Record<string, boolean>
+      liveNodeLatencies: Record<string, number | null>
+    }
+    vm.activeTab = 'proxies'
+    await flushPromises()
+
+    const findByTestId = (id: string) => {
+      const hit = w.findAll('[data-testid]').find((el) => el.attributes('data-testid') === id)
+      expect(hit, `expected data-testid="${id}"`).toBeDefined()
+      return hit!
+    }
+    const mainGroup = () => findByTestId(`vpn-proxy-group-${GROUP_NODE_SELECT}`)
+    const cardInMain = (name: string) => {
+      const hit = mainGroup()
+        .findAll('[data-testid="vpn-proxy-node-card"]')
+        .find((el) => el.attributes('data-node-name') === name)
+      expect(hit, `expected card ${name}`).toBeDefined()
+      return hit!
+    }
+    const orderedNamesInMain = () =>
+      mainGroup()
+        .findAll('[data-testid="vpn-proxy-node-card"]')
+        .map((el) => el.attributes('data-node-name')!)
+
+    // Switch to Latency sort before probing so we can assert sorting freezes while streaming!
+    await w.find('[data-testid="vpn-proxies-sort-latency"]').trigger('click')
+    await flushPromises()
+    const initialOrder = orderedNamesInMain()
+    expect(initialOrder.indexOf('📍 alpha-slow')).toBeLessThan(initialOrder.indexOf('📍 beta-fast'))
+
+    // Untested card renders hover "Check" label
+    expect(cardInMain('📍 beta-fast').find('.clash-rtt-check-label').text()).toBe('Check')
+
+    // Defer every per-node probe so we control exact settlement order
+    const deferredByTarget = new Map<string, Array<(ans: VpnGatewayProbeAnswer) => void>>()
+    const callCountByTarget = new Map<string, number>()
+    mockApi.post.mockImplementation(async (_url, rawBody) => {
+      const body = rawBody as { group_or_exits?: string[] }
+      const target = body.group_or_exits?.[0] ?? ''
+      callCountByTarget.set(target, (callCountByTarget.get(target) ?? 0) + 1)
+      return new Promise<VpnGatewayProbeAnswer>((resolve) => {
+        const list = deferredByTarget.get(target) ?? []
+        list.push(resolve)
+        deferredByTarget.set(target, list)
+      })
+    })
+    const resolveTarget = (target: string, answer: VpnGatewayProbeAnswer) => {
+      const queue = deferredByTarget.get(target)
+      expect(queue && queue.length > 0, `expected pending probe for ${target}`).toBe(true)
+      queue!.shift()!(answer)
+    }
+
+    // 1. Trigger per-group batch probe on main selector
+    await findByTestId(`vpn-group-probe-${GROUP_NODE_SELECT}`).trigger('click')
+    await flushPromises()
+
+    // Immediately: ALL non-preset cards show spinners, DIRECT does NOT, sorting is FROZEN,
+    // and bounded worker pool caps concurrent in-flight probes at 6!
+    expect(vm.probingAll).toBe(true)
+    expect(vm.sortingFrozen).toBe(true)
+    expect(deferredByTarget.size).toBe(6)
+    expect(cardInMain('📍 alpha-slow').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(true)
+    expect(cardInMain('📍 beta-fast').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(true)
+    expect(cardInMain('📍 gamma-retry').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(true)
+    expect(cardInMain('DIRECT').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(false)
+    expect(callCountByTarget.has('proxy:DIRECT')).toBe(false)
+
+    // Settle the initial meta/region group probes so the 3 exit cards enter active pool slots
+    for (const [target, queue] of [...deferredByTarget.entries()]) {
+      if (
+        target !== 'proxy:📍 alpha-slow' &&
+        target !== 'proxy:📍 beta-fast' &&
+        target !== 'proxy:📍 gamma-retry'
+      ) {
+        while (queue.length > 0) {
+          queue.shift()!({
+            request_id: 'r-meta',
+            results: [{ target_id: target.replace(/^proxy:/, ''), ok: true, rtt_ms: 310 }],
+          })
+        }
+      }
+    }
+    await flushPromises()
+
+    // 2. Resolve ONLY beta-fast (38ms) while alpha-slow & gamma-retry are STILL pending
+    resolveTarget('proxy:📍 beta-fast', {
+      request_id: 'r-beta',
+      results: [{ target_id: '📍 beta-fast', ok: true, rtt_ms: 38 }],
+    })
+    await flushPromises()
+
+    // beta-fast updates IMMEDIATELY with green 38ms while alpha-slow keeps spinning!
+    expect(cardInMain('📍 beta-fast').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(false)
+    expect(cardInMain('📍 beta-fast').find('[data-testid="vpn-node-rtt-btn"]').text()).toContain('38 ms')
+    expect(cardInMain('📍 beta-fast').find('[data-testid="vpn-node-rtt-btn"]').classes()).toContain('clash-rtt--good')
+    expect(cardInMain('📍 alpha-slow').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(true)
+
+    // Cards MUST NOT jump while batch is still in progress!
+    expect(orderedNamesInMain()).toEqual(initialOrder)
+
+    // 3. gamma-retry hits transient timeout on attempt 1 -> stays spinning (never flashes Timeout) and silently retries ONCE!
+    resolveTarget('proxy:📍 gamma-retry', {
+      request_id: 'r-gamma-1',
+      results: [{ target_id: '📍 gamma-retry', ok: false, rtt_ms: null, error: 'timeout' }],
+    })
+    await flushPromises()
+    // Still spinning during silent retry, and second call fired!
+    expect(cardInMain('📍 gamma-retry').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(true)
+    expect(callCountByTarget.get('proxy:📍 gamma-retry')).toBe(2)
+
+    // Resolve retry attempt with 295ms (blue `clash-rtt--mid`) and alpha-slow with 460ms (amber `clash-rtt--warn`)
+    resolveTarget('proxy:📍 gamma-retry', {
+      request_id: 'r-gamma-2',
+      results: [{ target_id: '📍 gamma-retry', ok: true, rtt_ms: 295 }],
+    })
+    resolveTarget('proxy:📍 alpha-slow', {
+      request_id: 'r-alpha',
+      results: [{ target_id: '📍 alpha-slow', ok: true, rtt_ms: 460 }],
+    })
+    await flushPromises()
+    // Drain any remaining queued non-exit targets
+    for (const [target, queue] of [...deferredByTarget.entries()]) {
+      while (queue.length > 0) {
+        queue.shift()!({
+          request_id: 'r-tail',
+          results: [{ target_id: target.replace(/^proxy:/, ''), ok: true, rtt_ms: 320 }],
+        })
+      }
+    }
+    await flushPromises()
+
+    // Batch settled -> sorting unfreezes cleanly and places beta-fast (38ms) < gamma-retry (295ms) < alpha-slow (460ms)
+    expect(vm.probingAll).toBe(false)
+    expect(vm.sortingFrozen).toBe(false)
+    const settledOrder = orderedNamesInMain()
+    expect(settledOrder.indexOf('📍 beta-fast')).toBeLessThan(settledOrder.indexOf('📍 gamma-retry'))
+    expect(settledOrder.indexOf('📍 gamma-retry')).toBeLessThan(settledOrder.indexOf('📍 alpha-slow'))
+    expect(cardInMain('📍 alpha-slow').find('[data-testid="vpn-node-rtt-btn"]').classes()).toContain('clash-rtt--warn')
+
+    // 4. Single-node click probe: clicking ONLY alpha-slow's latency pill sends ONLY `proxy:📍 alpha-slow`,
+    // spins ONLY alpha-slow (does NOT lock beta-fast or set probingAll), and does NOT switch selection!
+    mockApi.post.mockClear()
+    mockApi.put.mockClear()
+    let resolveSingle!: (ans: VpnGatewayProbeAnswer) => void
+    mockApi.post.mockImplementationOnce(() => new Promise<VpnGatewayProbeAnswer>((r) => { resolveSingle = r }))
+
+    await cardInMain('📍 alpha-slow').find('[data-testid="vpn-node-rtt-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockApi.post).toHaveBeenCalledTimes(1)
+    expect(mockApi.post).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/gateway/gw-home/probe`,
+      { group_or_exits: ['proxy:📍 alpha-slow'], timeout_ms: 5000 },
+    )
+    expect(mockApi.put).not.toHaveBeenCalled()
+    expect(vm.probingAll).toBe(false)
+    expect(vm.sortingFrozen).toBe(false)
+    expect(cardInMain('📍 alpha-slow').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(true)
+    expect(cardInMain('📍 beta-fast').find('[data-testid="vpn-node-rtt-spinner"]').exists()).toBe(false)
+
+    // Single-node probe gracefully ingests multi-item replies from older gateways too
+    resolveSingle({
+      request_id: 'r-single',
+      results: [
+        { target_id: '📍 alpha-slow', ok: true, rtt_ms: 112 },
+        { target_id: '📍 beta-fast', ok: true, rtt_ms: 64 },
+      ],
+    })
+    await flushPromises()
+    expect(cardInMain('📍 alpha-slow').find('[data-testid="vpn-node-rtt-btn"]').text()).toContain('112 ms')
+    expect(cardInMain('📍 alpha-slow').find('[data-testid="vpn-node-rtt-btn"]').classes()).toContain('clash-rtt--good')
+    expect(cardInMain('📍 beta-fast').find('[data-testid="vpn-node-rtt-btn"]').text()).toContain('64 ms')
+
+    // 5. Immediate group switching on Proxies tab: clicking card body immediately persists PUT /vpn/profile with ZERO Save & Apply button
+    expect(w.find('[data-testid="vpn-settings-save-btn"]').exists()).toBe(false)
+    await cardInMain('📍 beta-fast').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_A}/vpn/profile`,
+      expect.objectContaining({
+        group_selections: expect.objectContaining({
+          [GROUP_NODE_SELECT]: '📍 beta-fast',
+        }),
+      }),
+    )
   })
 })

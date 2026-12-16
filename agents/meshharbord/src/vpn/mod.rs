@@ -2574,6 +2574,13 @@ mod runtime {
 
         /// Handle `ServerMsg::VpnGatewayProbe`: run latency probes bounded by `timeout_ms`
         /// and reply with `ClientMsg::VpnGatewayProbeResult`.
+        ///
+        /// Supports:
+        /// - Explicit single-proxy targets prefixed with `"proxy:<name>"` (calls Mihomo's
+        ///   `GET /proxies/<name>/delay` directly without ambiguity for Web per-node streaming).
+        /// - Policy group names (calls Mihomo's `probe_group_members`, automatically falling
+        ///   back to `probe_proxy_delay` if `target` is a concrete proxy rather than a group).
+        /// - Fallback Rust engine probing when Mihomo is not running.
         pub async fn handle_gateway_probe(
             &self,
             request_id: String,
@@ -2606,6 +2613,106 @@ mod runtime {
             let fut = async move {
                 let mut items = Vec::new();
                 for target in targets {
+                    if let Some(raw_proxy) = target.strip_prefix("proxy:") {
+                        let proxy_name = raw_proxy.trim();
+                        if proxy_name.is_empty() {
+                            items.push(meshharbor_remote_control::models::VpnGatewayProbeItem {
+                                target_id: String::new(),
+                                entry_node_id: None,
+                                transport: None,
+                                rtt_ms: None,
+                                ok: false,
+                                error: Some("empty proxy target".to_string()),
+                            });
+                            continue;
+                        }
+                        if let Some(ref mihomo) = mihomo_opt {
+                            match probe_mihomo_proxy_delay(mihomo, proxy_name, None, timeout_u32)
+                                .await
+                            {
+                                Ok(rtt_ms) => {
+                                    items.push(
+                                        meshharbor_remote_control::models::VpnGatewayProbeItem {
+                                            target_id: proxy_name.to_string(),
+                                            entry_node_id: None,
+                                            transport: Some("mihomo".to_string()),
+                                            rtt_ms,
+                                            ok: rtt_ms.is_some(),
+                                            error: if rtt_ms.is_none() {
+                                                Some("timeout".to_string())
+                                            } else {
+                                                None
+                                            },
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    items.push(
+                                        meshharbor_remote_control::models::VpnGatewayProbeItem {
+                                            target_id: proxy_name.to_string(),
+                                            entry_node_id: None,
+                                            transport: Some("mihomo".to_string()),
+                                            rtt_ms: None,
+                                            ok: false,
+                                            error: Some(e.to_string()),
+                                        },
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        // Fallback engine mode for explicit `proxy:<name>`: probe default
+                        // selector group and filter to `proxy_name`.
+                        let stripped = proxy_name.trim_start_matches("📍").trim();
+                        match engine.probe_group_latencies(GROUP_NODE_SELECT).await {
+                            Ok(lats) => {
+                                if let Some(l) = lats.into_iter().find(|l| {
+                                    l.name == proxy_name
+                                        || (!stripped.is_empty()
+                                            && l.name
+                                                .trim_start_matches("📍")
+                                                .trim()
+                                                .eq_ignore_ascii_case(stripped))
+                                }) {
+                                    items.push(
+                                        meshharbor_remote_control::models::VpnGatewayProbeItem {
+                                            target_id: proxy_name.to_string(),
+                                            entry_node_id: None,
+                                            transport: None,
+                                            rtt_ms: l.rtt_ms,
+                                            ok: l.error.is_none() && l.rtt_ms.is_some(),
+                                            error: l.error,
+                                        },
+                                    );
+                                } else {
+                                    items.push(
+                                        meshharbor_remote_control::models::VpnGatewayProbeItem {
+                                            target_id: proxy_name.to_string(),
+                                            entry_node_id: None,
+                                            transport: None,
+                                            rtt_ms: None,
+                                            ok: false,
+                                            error: Some(format!("proxy '{proxy_name}' not found")),
+                                        },
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                items.push(
+                                    meshharbor_remote_control::models::VpnGatewayProbeItem {
+                                        target_id: proxy_name.to_string(),
+                                        entry_node_id: None,
+                                        transport: None,
+                                        rtt_ms: None,
+                                        ok: false,
+                                        error: Some(e.to_string()),
+                                    },
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
                     if let Some(ref mihomo) = mihomo_opt {
                         match mihomo.probe_group_members(&target, timeout_u32).await {
                             Ok(rows) => {
@@ -2624,7 +2731,31 @@ mod runtime {
                                 continue;
                             }
                             Err(e) => {
-                                tracing::debug!(%e, target = %target, "mihomo gateway probe failed; falling back to engine probe");
+                                tracing::debug!(%e, target = %target, "mihomo group probe failed; trying single-proxy delay probe");
+                                match probe_mihomo_proxy_delay(mihomo, &target, None, timeout_u32)
+                                    .await
+                                {
+                                    Ok(rtt_ms) => {
+                                        items.push(
+                                            meshharbor_remote_control::models::VpnGatewayProbeItem {
+                                                target_id: target,
+                                                entry_node_id: None,
+                                                transport: Some("mihomo".to_string()),
+                                                rtt_ms,
+                                                ok: rtt_ms.is_some(),
+                                                error: if rtt_ms.is_none() {
+                                                    Some("timeout".to_string())
+                                                } else {
+                                                    None
+                                                },
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    Err(proxy_err) => {
+                                        tracing::debug!(%proxy_err, target = %target, "mihomo single-proxy probe failed; falling back to engine probe");
+                                    }
+                                }
                             }
                         }
                     }
@@ -2656,7 +2787,11 @@ mod runtime {
                 items
             };
 
-            match tokio::time::timeout(budget, fut).await {
+            // Give Mihomo a brief 500ms loopback grace margin past `timeout_u32` so a dead
+            // proxy's 504 returns as a structured `timeout` item instead of an empty RPC error
+            // (still well within the Hub's `timeout_ms + 2000ms` waiter deadline).
+            let outer_budget = budget + Duration::from_millis(500);
+            match tokio::time::timeout(outer_budget, fut).await {
                 Ok(results) => ClientMsg::VpnGatewayProbeResult {
                     request_id,
                     results,
@@ -3094,15 +3229,22 @@ mod runtime {
                         .await;
                     bail!("{reason}");
                 }
-                if let Err(err) = mihomo.select_proxy(group, member).await {
-                    if let Some(reason) = mihomo.try_check_exited() {
-                        self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
-                            .await;
+                let selected_name = match select_mihomo_proxy(&mihomo, group, member).await {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        if let Some(reason) = mihomo.try_check_exited() {
+                            self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                                .await;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                };
+                if self.engine.select_group_member(group, member).is_err()
+                    && selected_name != member
+                {
+                    let _ = self.engine.select_group_member(group, selected_name);
                 }
-                let _ = self.engine.select_group_member(group, member);
-                member.to_string()
+                selected_name.to_string()
             } else {
                 self.engine.select_group_member(group, member)?;
                 self.engine
@@ -3122,12 +3264,105 @@ mod runtime {
         }
 
         pub async fn local_probe(&self, group: &str) -> Result<Vec<LocalVpnProbeItem>> {
+            self.local_probe_with_options(group, None, None, None).await
+        }
+
+        #[cfg(test)]
+        pub(crate) async fn attach_test_mihomo_controller(&self, ctrl_port: u16) {
+            self.state.lock().await.mihomo = Some(Arc::new(
+                super::mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(ctrl_port, None),
+            ));
+        }
+
+        pub async fn local_probe_with_options(
+            &self,
+            group: &str,
+            proxy: Option<&str>,
+            url: Option<&str>,
+            timeout_ms: Option<u32>,
+        ) -> Result<Vec<LocalVpnProbeItem>> {
             let group_name = if group.trim().is_empty() {
                 GROUP_NODE_SELECT
             } else {
                 group.trim()
             };
-            let mihomo_opt = self.state.lock().await.mihomo.clone();
+            let proxy_target = proxy.map(str::trim).filter(|s| !s.is_empty());
+            let effective_timeout_ms = timeout_ms.unwrap_or(5_000).clamp(500, 15_000);
+            // Clone `mihomo` handle and immediately drop the state mutex so 8-10+ concurrent
+            // single-proxy probes execute fully in parallel.
+            let mihomo_opt = { self.state.lock().await.mihomo.clone() };
+
+            if let Some(target) = proxy_target {
+                if let Some(mihomo) = mihomo_opt {
+                    if let Some(reason) = mihomo.try_check_exited() {
+                        self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
+                            .await;
+                        bail!("{reason}");
+                    }
+                    let outer_timeout = Duration::from_millis(effective_timeout_ms as u64 + 3_000);
+                    let rtt_ms = match tokio::time::timeout(
+                        outer_timeout,
+                        probe_mihomo_proxy_delay(&mihomo, target, url, effective_timeout_ms),
+                    )
+                    .await
+                    {
+                        Ok(Ok(rtt)) => rtt,
+                        Ok(Err(err)) => {
+                            if let Some(reason) = mihomo.try_check_exited() {
+                                self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                                    .await;
+                            }
+                            return Err(err);
+                        }
+                        Err(_) => None,
+                    };
+                    return Ok(vec![LocalVpnProbeItem {
+                        target: target.to_string(),
+                        rtt_ms,
+                        ok: rtt_ms.is_some(),
+                        error: if rtt_ms.is_none() {
+                            Some("timeout".to_string())
+                        } else {
+                            None
+                        },
+                    }]);
+                }
+
+                // Fallback engine mode (no Mihomo): coalesce via engine single-flight group probe
+                // and filter to the requested target.
+                let results = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    self.engine.probe_group_latencies(group_name),
+                )
+                .await
+                .map_err(|_| anyhow!("VPN probe timed out"))??;
+
+                let stripped = target.trim_start_matches("📍").trim();
+                return Ok(match results.into_iter().find(|r| {
+                    r.name == target
+                        || (!stripped.is_empty()
+                            && r.name
+                                .trim_start_matches("📍")
+                                .trim()
+                                .eq_ignore_ascii_case(stripped))
+                }) {
+                    Some(r) => vec![LocalVpnProbeItem {
+                        target: target.to_string(),
+                        rtt_ms: r.rtt_ms,
+                        ok: r.error.is_none() && r.rtt_ms.is_some(),
+                        error: r.error,
+                    }],
+                    None => vec![LocalVpnProbeItem {
+                        target: target.to_string(),
+                        rtt_ms: None,
+                        ok: false,
+                        error: Some(format!(
+                            "proxy '{target}' not found in group '{group_name}'"
+                        )),
+                    }],
+                });
+            }
+
             if let Some(mihomo) = mihomo_opt {
                 if let Some(reason) = mihomo.try_check_exited() {
                     self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
@@ -3136,7 +3371,7 @@ mod runtime {
                 }
                 let rows = match tokio::time::timeout(
                     Duration::from_secs(15),
-                    mihomo.probe_group_members(group_name, 5000),
+                    mihomo.probe_group_members_with_url(group_name, url, effective_timeout_ms),
                 )
                 .await
                 {
@@ -3978,7 +4213,7 @@ mod runtime {
 
             // Restore user's persisted per-group selections in Mihomo (best-effort).
             for (group, member) in &cfg_snap.group_selections {
-                if let Err(e) = active_mihomo.select_proxy(group, member).await {
+                if let Err(e) = select_mihomo_proxy(&active_mihomo, group, member).await {
                     tracing::debug!(
                         group = %group,
                         member = %member,
@@ -4997,6 +5232,73 @@ mod runtime {
             .and_then(|v| v.trim().parse::<u16>().ok())
             .filter(|&p| p > 0)
             .unwrap_or(default)
+    }
+
+    /// Resolve a user/UI-supplied Mihomo proxy name (which may carry the display-only
+    /// `"📍 "` exit prefix) into `(primary_candidate, fallback_candidate)`.
+    ///
+    /// `mihomo_config.rs` registers exit nodes under their plain rendered names (e.g.
+    /// `"houston-chentao"`) while policy groups retain their emoji names (`"🚀 节点选择"`,
+    /// `"♻️ 自动选择"`, `"🇭🇰 香港"`). Stripping `"📍"` first avoids a guaranteed 404 on
+    /// Mihomo while keeping the verbatim name as fallback for mocks or custom proxies.
+    fn resolve_mihomo_proxy_name(raw: &str) -> (&str, Option<&str>) {
+        let trimmed = raw.trim();
+        let stripped = trimmed.trim_start_matches('📍').trim();
+        if !stripped.is_empty() && stripped != trimmed {
+            (stripped, Some(trimmed))
+        } else {
+            (trimmed, None)
+        }
+    }
+
+    /// Select a proxy member in Mihomo, canonically resolving `"📍 "` display prefixes
+    /// to plain Mihomo exit names with verbatim fallback.
+    async fn select_mihomo_proxy<'a>(
+        mihomo: &super::mihomo_api::MihomoRuntimeHandle,
+        group: &str,
+        raw_member: &'a str,
+    ) -> Result<&'a str> {
+        let (primary, fallback) = resolve_mihomo_proxy_name(raw_member);
+        match mihomo.select_proxy(group, primary).await {
+            Ok(()) => Ok(primary),
+            Err(primary_err) => {
+                if mihomo.try_check_exited().is_some() {
+                    return Err(primary_err);
+                }
+                if let Some(alt) = fallback
+                    && mihomo.select_proxy(group, alt).await.is_ok()
+                {
+                    return Ok(alt);
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    /// Probe a single proxy delay in Mihomo, canonically resolving `"📍 "` display
+    /// prefixes to plain Mihomo exit names with verbatim fallback on HTTP error.
+    async fn probe_mihomo_proxy_delay(
+        mihomo: &super::mihomo_api::MihomoRuntimeHandle,
+        raw_target: &str,
+        url: Option<&str>,
+        timeout_ms: u32,
+    ) -> Result<Option<u32>> {
+        let (primary, fallback) = resolve_mihomo_proxy_name(raw_target);
+        match mihomo.probe_proxy_delay(primary, url, timeout_ms).await {
+            Ok(rtt) => Ok(rtt),
+            Err(primary_err) => {
+                if mihomo.try_check_exited().is_some() {
+                    return Err(primary_err);
+                }
+                if let Some(alt) = fallback {
+                    return mihomo
+                        .probe_proxy_delay(alt, url, timeout_ms)
+                        .await
+                        .map_err(|_| primary_err);
+                }
+                Err(primary_err)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -7213,6 +7515,468 @@ mod runtime {
             stop_tx.send_replace(true);
             let _ = srv_task.await;
         }
+
+        #[tokio::test]
+        async fn local_probe_with_options_runs_concurrent_single_proxy_probes() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak_in_flight = Arc::new(AtomicUsize::new(0));
+            let in_flight_srv = Arc::clone(&in_flight);
+            let peak_srv = Arc::clone(&peak_in_flight);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let in_flight_req = Arc::clone(&in_flight_srv);
+                    let peak_req = Arc::clone(&peak_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let cur = in_flight_req.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_req.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        in_flight_req.fetch_sub(1, Ordering::SeqCst);
+
+                        let resp = if path.contains("dead-node") {
+                            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else {
+                            let body = r#"{"delay":27}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg = crate::config::test_fixture();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            mgr.state.lock().await.mihomo = Some(Arc::new(
+                super::super::mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                    port, None,
+                ),
+            ));
+
+            let names = ["hk-1", "hk-2", "jp-1", "us-1", "sg-1", "dead-node"];
+            let mut tasks = Vec::new();
+            for name in names {
+                let m = Arc::clone(&mgr);
+                tasks.push(tokio::spawn(async move {
+                    m.local_probe_with_options(
+                        GROUP_NODE_SELECT,
+                        Some(name),
+                        Some("http://cp.cloudflare.com/generate_204"),
+                        Some(3_000),
+                    )
+                    .await
+                }));
+            }
+
+            let mut results = Vec::new();
+            for t in tasks {
+                results.push(t.await.unwrap().unwrap());
+            }
+
+            assert!(
+                peak_in_flight.load(Ordering::SeqCst) >= 3,
+                "single-proxy probes must run concurrently without holding state mutex; peak={}",
+                peak_in_flight.load(Ordering::SeqCst)
+            );
+            for (name, items) in names.into_iter().zip(results.into_iter()) {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].target, name);
+                if name == "dead-node" {
+                    assert!(!items[0].ok);
+                    assert_eq!(items[0].rtt_ms, None);
+                    assert_eq!(items[0].error.as_deref(), Some("timeout"));
+                } else {
+                    assert!(items[0].ok);
+                    assert_eq!(items[0].rtt_ms, Some(27));
+                    assert_eq!(items[0].error, None);
+                }
+            }
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn handle_gateway_probe_supports_proxy_prefix_leaf_fallback_and_groups() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+
+                        let resp = if path.starts_with("/group/Auto/delay") {
+                            let body = r#"{"hk-1":24,"jp-1":51}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else if path.starts_with("/group/") {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else if path == "/proxies" {
+                            let body = r#"{"proxies":{"hk-1":{"name":"hk-1","type":"Socks5"}}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else if path.starts_with("/proxies/hk-1/delay") {
+                            let body = r#"{"delay":31}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else if path.starts_with("/proxies/timeout-leaf/delay") {
+                            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg = crate::config::test_fixture();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            mgr.state.lock().await.mihomo = Some(Arc::new(
+                super::super::mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                    port, None,
+                ),
+            ));
+
+            // 1. Explicit `proxy:<name>` prefix probes single node directly (hit & timeout).
+            match mgr
+                .handle_gateway_probe(
+                    "req-1".into(),
+                    vec!["proxy:hk-1".into(), "proxy:timeout-leaf".into()],
+                    3_000,
+                )
+                .await
+            {
+                ClientMsg::VpnGatewayProbeResult { results, error, .. } => {
+                    assert_eq!(error, None);
+                    assert_eq!(results.len(), 2);
+                    assert_eq!(results[0].target_id, "hk-1");
+                    assert!(results[0].ok);
+                    assert_eq!(results[0].rtt_ms, Some(31));
+                    assert_eq!(results[1].target_id, "timeout-leaf");
+                    assert!(!results[1].ok);
+                    assert_eq!(results[1].rtt_ms, None);
+                    assert_eq!(results[1].error.as_deref(), Some("timeout"));
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+
+            // 2. Bare leaf proxy name falls back cleanly from group probe to single-proxy probe.
+            match mgr
+                .handle_gateway_probe("req-2".into(), vec!["hk-1".into()], 3_000)
+                .await
+            {
+                ClientMsg::VpnGatewayProbeResult { results, error, .. } => {
+                    assert_eq!(error, None);
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].target_id, "hk-1");
+                    assert!(results[0].ok);
+                    assert_eq!(results[0].rtt_ms, Some(31));
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+
+            // 3. Existing group batch probe remains 100% backward compatible.
+            match mgr
+                .handle_gateway_probe("req-3".into(), vec!["Auto".into()], 3_000)
+                .await
+            {
+                ClientMsg::VpnGatewayProbeResult { results, error, .. } => {
+                    assert_eq!(error, None);
+                    assert_eq!(results.len(), 2);
+                    assert_eq!(results[0].target_id, "hk-1");
+                    assert_eq!(results[0].rtt_ms, Some(24));
+                    assert_eq!(results[1].target_id, "jp-1");
+                    assert_eq!(results[1].rtt_ms, Some(51));
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn local_select_group_succeeds_while_mihomo_stopped_and_persists_selection() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("agent.toml");
+            let cfg = crate::config::test_fixture();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let persist_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path.clone(), persist_lock)));
+            mgr.handle_topology(sample_topology()).await.unwrap();
+
+            // Mihomo is stopped (`running == false`, `mihomo.is_none()`).
+            assert!(!mgr.local_status().await.running);
+            assert!(mgr.state.lock().await.mihomo.is_none());
+
+            // Switching group member while stopped succeeds cleanly, updates engine & persists to disk.
+            let st = mgr
+                .local_select_group(GROUP_NODE_SELECT, "🇭🇰 香港")
+                .await
+                .expect("local_select_group must succeed while stopped");
+            assert!(!st.running);
+            let selected_in_status = st.groups["groups"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|g| g["name"] == GROUP_NODE_SELECT))
+                .and_then(|g| g["selected"].as_str());
+            assert_eq!(selected_in_status, Some("🇭🇰 香港"));
+            assert_eq!(
+                mgr.state
+                    .lock()
+                    .await
+                    .cfg
+                    .group_selections
+                    .get(GROUP_NODE_SELECT)
+                    .map(String::as_str),
+                Some("🇭🇰 香港")
+            );
+            let saved = crate::config::load(&cfg_path).unwrap();
+            assert_eq!(
+                saved
+                    .vpn_group_selections
+                    .get(GROUP_NODE_SELECT)
+                    .map(String::as_str),
+                Some("🇭🇰 香港")
+            );
+        }
+
+        #[tokio::test]
+        async fn mihomo_resolves_prefixed_exit_names_for_select_local_probe_and_gateway_probe() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            assert_eq!(
+                resolve_mihomo_proxy_name("📍 houston-chentao"),
+                ("houston-chentao", Some("📍 houston-chentao"))
+            );
+            assert_eq!(
+                resolve_mihomo_proxy_name("🚀 节点选择"),
+                ("🚀 节点选择", None)
+            );
+            assert_eq!(
+                resolve_mihomo_proxy_name("♻️ 自动选择"),
+                ("♻️ 自动选择", None)
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let selected_now = Arc::new(std::sync::Mutex::new("♻️ 自动选择".to_string()));
+            let seen_put_names = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let selected_srv = Arc::clone(&selected_now);
+            let puts_srv = Arc::clone(&seen_put_names);
+
+            // Strict mock Mihomo controller: rejects any request containing the `📍`
+            // display prefix with 404 Not Found and ONLY accepts plain `"houston-chentao"`.
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let sel_req = Arc::clone(&selected_srv);
+                    let puts_req = Arc::clone(&puts_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                        let resp = if method == "PUT" && path.starts_with("/proxies/") {
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(body).unwrap_or_default();
+                            let name = parsed["name"].as_str().unwrap_or("").to_string();
+                            puts_req.lock().unwrap().push(name.clone());
+                            if name == "houston-chentao" {
+                                *sel_req.lock().unwrap() = name;
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_string()
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_string()
+                            }
+                        } else if method == "GET" && path == "/proxies" {
+                            let cur = sel_req.lock().unwrap().clone();
+                            let payload = serde_json::json!({
+                                "proxies": {
+                                    "🚀 节点选择": {
+                                        "name": "🚀 节点选择",
+                                        "type": "Selector",
+                                        "now": cur,
+                                        "all": ["♻️ 自动选择", "houston-chentao", "DIRECT"]
+                                    },
+                                    "houston-chentao": {
+                                        "name": "houston-chentao",
+                                        "type": "Socks5"
+                                    }
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            )
+                        } else if method == "GET" && path == "/connections" {
+                            let payload =
+                                r#"{"downloadTotal":0,"uploadTotal":0,"connections":[]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            )
+                        } else if method == "GET"
+                            && path.starts_with("/proxies/houston-chentao/delay")
+                        {
+                            let payload = r#"{"delay":42}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            )
+                        } else {
+                            // Strictly reject `📍 houston-chentao` (%F0%9F%93%8D...) and unknown routes.
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg = crate::config::test_fixture();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            mgr.attach_test_mihomo_controller(port).await;
+
+            // 1. Live selection with `📍 ` prefix succeeds against strict Mihomo controller.
+            let st = mgr
+                .local_select_group(GROUP_NODE_SELECT, "📍 houston-chentao")
+                .await
+                .expect("local_select_group must resolve 📍-prefixed exit name");
+            assert_eq!(seen_put_names.lock().unwrap().as_slice(), ["houston-chentao"]);
+            assert_eq!(
+                mgr.state
+                    .lock()
+                    .await
+                    .cfg
+                    .group_selections
+                    .get(GROUP_NODE_SELECT)
+                    .map(String::as_str),
+                Some("houston-chentao")
+            );
+            let selected_in_status = st.groups["groups"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|g| g["name"] == GROUP_NODE_SELECT))
+                .and_then(|g| g["selected"].as_str());
+            assert_eq!(selected_in_status, Some("houston-chentao"));
+
+            // 2. Single-node LocalAPI probe with `📍 ` prefix succeeds and preserves caller's target name.
+            let local_items = mgr
+                .local_probe_with_options(
+                    GROUP_NODE_SELECT,
+                    Some("📍 houston-chentao"),
+                    Some("http://cp.cloudflare.com/generate_204"),
+                    Some(3_000),
+                )
+                .await
+                .expect("local_probe_with_options must resolve 📍-prefixed exit name");
+            assert_eq!(local_items.len(), 1);
+            assert_eq!(local_items[0].target, "📍 houston-chentao");
+            assert!(local_items[0].ok);
+            assert_eq!(local_items[0].rtt_ms, Some(42));
+            assert_eq!(local_items[0].error, None);
+
+            // 3. Gateway `proxy:📍 houston-chentao` probe succeeds and preserves caller's target_id.
+            match mgr
+                .handle_gateway_probe(
+                    "req-pin-1".into(),
+                    vec!["proxy:📍 houston-chentao".into()],
+                    3_000,
+                )
+                .await
+            {
+                ClientMsg::VpnGatewayProbeResult { results, error, .. } => {
+                    assert_eq!(error, None);
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].target_id, "📍 houston-chentao");
+                    assert!(results[0].ok);
+                    assert_eq!(results[0].rtt_ms, Some(42));
+                    assert_eq!(results[0].error, None);
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+
+            // 4. Gateway bare leaf fallback with `📍 houston-chentao` also succeeds.
+            match mgr
+                .handle_gateway_probe(
+                    "req-pin-2".into(),
+                    vec!["📍 houston-chentao".into()],
+                    3_000,
+                )
+                .await
+            {
+                ClientMsg::VpnGatewayProbeResult { results, error, .. } => {
+                    assert_eq!(error, None);
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].target_id, "📍 houston-chentao");
+                    assert!(results[0].ok);
+                    assert_eq!(results[0].rtt_ms, Some(42));
+                    assert_eq!(results[0].error, None);
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+
+            srv.abort();
+        }
     }
 }
 
@@ -7332,6 +8096,16 @@ mod stub {
         }
 
         pub async fn local_probe(&self, _group: &str) -> Result<Vec<LocalVpnProbeItem>> {
+            bail!("smart VPN is not compiled into this build")
+        }
+
+        pub async fn local_probe_with_options(
+            &self,
+            _group: &str,
+            _proxy: Option<&str>,
+            _url: Option<&str>,
+            _timeout_ms: Option<u32>,
+        ) -> Result<Vec<LocalVpnProbeItem>> {
             bail!("smart VPN is not compiled into this build")
         }
 

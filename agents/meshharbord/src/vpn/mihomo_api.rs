@@ -27,7 +27,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tunnel_core::localapi::LocalVpnLiveConnection;
 
-const DEFAULT_DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_DELAY_TEST_URL: &str = "http://cp.cloudflare.com/generate_204";
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -62,6 +62,38 @@ fn configure_linux_pdeathsig(cmd: &mut Command) {
             Ok(())
         });
     }
+}
+
+/// Sanitize an optional delay test URL, matching Clash Verge Rev's default
+/// plain-HTTP 1-RTT probe target (`http://cp.cloudflare.com/generate_204`) when
+/// omitted or invalid.
+///
+/// Accepts `http://` or `https://` URLs with a non-empty host, trims surrounding
+/// whitespace, and rejects empty strings, values longer than 512 bytes, control
+/// characters, or internal whitespace.
+pub fn sanitize_delay_test_url(url: Option<&str>) -> &str {
+    let Some(raw) = url else {
+        return DEFAULT_DELAY_TEST_URL;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return DEFAULT_DELAY_TEST_URL;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return DEFAULT_DELAY_TEST_URL;
+    };
+    let host = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if host.is_empty() {
+        return DEFAULT_DELAY_TEST_URL;
+    }
+    trimmed
 }
 
 /// RFC 3986 percent-encoder for single URL path segments (handles UTF-8 emojis & spaces).
@@ -757,11 +789,13 @@ impl MihomoRuntimeHandle {
     async fn probe_single_proxy_bounded(
         &self,
         name: &str,
+        test_url: Option<&str>,
         query_timeout_ms: u32,
         http_timeout: Duration,
     ) -> Result<Option<u32>> {
         let enc = percent_encode_path_segment(name);
-        let enc_url = percent_encode_query_value(DEFAULT_DELAY_TEST_URL);
+        let effective_url = sanitize_delay_test_url(test_url);
+        let enc_url = percent_encode_query_value(effective_url);
         let query_timeout_ms = query_timeout_ms.max(1);
         let url = format!(
             "{}/proxies/{enc}/delay?url={enc_url}&timeout={query_timeout_ms}",
@@ -792,15 +826,27 @@ impl MihomoRuntimeHandle {
         bail!("Mihomo delay probe({name}) returned HTTP {status}: {body}")
     }
 
-    /// Probe delay of a single proxy or group via `GET /proxies/{name}/delay`.
-    pub async fn probe_group_or_proxy(&self, name: &str, timeout_ms: u32) -> Result<Option<u32>> {
+    /// Probe delay of a single proxy via Mihomo's `GET /proxies/{name}/delay`
+    /// with an optional sanitized test URL and bounded timeout (`500..=15_000ms`).
+    pub async fn probe_proxy_delay(
+        &self,
+        name: &str,
+        url: Option<&str>,
+        timeout_ms: u32,
+    ) -> Result<Option<u32>> {
         let timeout_ms = timeout_ms.clamp(500, 15_000);
         self.probe_single_proxy_bounded(
             name,
+            url,
             timeout_ms,
             Duration::from_millis(timeout_ms as u64 + 2_000),
         )
         .await
+    }
+
+    /// Probe delay of a single proxy or group via `GET /proxies/{name}/delay`.
+    pub async fn probe_group_or_proxy(&self, name: &str, timeout_ms: u32) -> Result<Option<u32>> {
+        self.probe_proxy_delay(name, None, timeout_ms).await
     }
 
     /// Probe all members of `group` via Mihomo's batch `GET /group/{group}/delay` endpoint,
@@ -812,24 +858,42 @@ impl MihomoRuntimeHandle {
         group: &str,
         timeout_ms: u32,
     ) -> Result<Vec<(String, Option<u32>, Option<String>)>> {
-        self.probe_group_members_with_budget(group, timeout_ms, GROUP_PROBE_DEFAULT_DEADLINE)
+        self.probe_group_members_with_url(group, None, timeout_ms)
             .await
+    }
+
+    /// Probe all members of `group` using an optional sanitized test URL.
+    pub async fn probe_group_members_with_url(
+        &self,
+        group: &str,
+        test_url: Option<&str>,
+        timeout_ms: u32,
+    ) -> Result<Vec<(String, Option<u32>, Option<String>)>> {
+        self.probe_group_members_with_budget(
+            group,
+            test_url,
+            timeout_ms,
+            GROUP_PROBE_DEFAULT_DEADLINE,
+        )
+        .await
     }
 
     async fn probe_group_members_with_budget(
         &self,
         group: &str,
+        test_url: Option<&str>,
         timeout_ms: u32,
         total_budget: Duration,
     ) -> Result<Vec<(String, Option<u32>, Option<String>)>> {
         let deadline = Instant::now() + total_budget;
         let per_member_cap = Duration::from_millis(timeout_ms.clamp(500, 15_000) as u64)
             .min(GROUP_PROBE_MEMBER_MAX_TIMEOUT);
+        let effective_url = sanitize_delay_test_url(test_url);
 
         let batch_remaining = deadline.saturating_duration_since(Instant::now());
         if !batch_remaining.is_zero() {
             let enc = percent_encode_path_segment(group);
-            let enc_url = percent_encode_query_value(DEFAULT_DELAY_TEST_URL);
+            let enc_url = percent_encode_query_value(effective_url);
             let batch_timeout = batch_remaining.min(per_member_cap + Duration::from_millis(1_000));
             let batch_query_ms = batch_timeout
                 .as_millis()
@@ -906,7 +970,7 @@ impl MihomoRuntimeHandle {
             let query_ms = member_timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
             let row = match tokio::time::timeout(
                 member_timeout,
-                self.probe_single_proxy_bounded(&member, query_ms, member_timeout),
+                self.probe_single_proxy_bounded(&member, Some(effective_url), query_ms, member_timeout),
             )
             .await
             {
@@ -1123,16 +1187,12 @@ impl MihomoRuntimeHandle {
             t.abort();
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    fn test_handle_for_controller(ctrl_port: u16, child: Option<Child>) -> MihomoRuntimeHandle {
+    #[cfg(test)]
+    pub(super) fn test_handle_for_controller(
+        ctrl_port: u16,
+        child: Option<Child>,
+    ) -> MihomoRuntimeHandle {
         let http = meshharbor_node_core::http_client::builder_with(false)
             .timeout(Duration::from_secs(6))
             .build()
@@ -1154,6 +1214,18 @@ mod tests {
             #[cfg(target_os = "windows")]
             _win_job: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_handle_for_controller(ctrl_port: u16, child: Option<Child>) -> MihomoRuntimeHandle {
+        MihomoRuntimeHandle::test_handle_for_controller(ctrl_port, child)
     }
 
     #[cfg(target_os = "linux")]
@@ -1363,7 +1435,7 @@ mod tests {
         let handle = test_handle_for_controller(port, None);
         let started = Instant::now();
         let results = handle
-            .probe_group_members_with_budget("Auto", 5_000, Duration::from_millis(450))
+            .probe_group_members_with_budget("Auto", None, 5_000, Duration::from_millis(450))
             .await
             .expect("probe_group_members must return partial results cleanly on deadline");
         let elapsed = started.elapsed();
@@ -1403,6 +1475,179 @@ mod tests {
         assert!(enc.starts_with("%F0%9F%9A%80%20"));
         assert!(!enc.contains(' '));
         assert_eq!(percent_encode_path_segment("abc-123_4.5~"), "abc-123_4.5~");
+    }
+
+    #[test]
+    fn sanitize_delay_test_url_accepts_http_https_and_rejects_invalid_inputs() {
+        assert_eq!(
+            DEFAULT_DELAY_TEST_URL,
+            "http://cp.cloudflare.com/generate_204"
+        );
+        assert_eq!(sanitize_delay_test_url(None), DEFAULT_DELAY_TEST_URL);
+        assert_eq!(sanitize_delay_test_url(Some("")), DEFAULT_DELAY_TEST_URL);
+        assert_eq!(sanitize_delay_test_url(Some("   \t ")), DEFAULT_DELAY_TEST_URL);
+        assert_eq!(
+            sanitize_delay_test_url(Some("  http://cp.cloudflare.com/generate_204  ")),
+            "http://cp.cloudflare.com/generate_204"
+        );
+        assert_eq!(
+            sanitize_delay_test_url(Some("https://www.gstatic.com/generate_204")),
+            "https://www.gstatic.com/generate_204"
+        );
+        assert_eq!(
+            sanitize_delay_test_url(Some("ftp://example.com/204")),
+            DEFAULT_DELAY_TEST_URL
+        );
+        assert_eq!(
+            sanitize_delay_test_url(Some("javascript:alert(1)")),
+            DEFAULT_DELAY_TEST_URL
+        );
+        assert_eq!(
+            sanitize_delay_test_url(Some("http://")),
+            DEFAULT_DELAY_TEST_URL
+        );
+        assert_eq!(
+            sanitize_delay_test_url(Some("http:///generate_204")),
+            DEFAULT_DELAY_TEST_URL
+        );
+        assert_eq!(
+            sanitize_delay_test_url(Some("http://example.com/with space")),
+            DEFAULT_DELAY_TEST_URL
+        );
+        assert_eq!(
+            sanitize_delay_test_url(Some("http://example.com/\nfoo")),
+            DEFAULT_DELAY_TEST_URL
+        );
+        let too_long = format!("http://example.com/{}", "a".repeat(500));
+        assert!(too_long.len() > 512);
+        assert_eq!(sanitize_delay_test_url(Some(&too_long)), DEFAULT_DELAY_TEST_URL);
+        let exact_limit = format!("http://a.co/{}", "b".repeat(512 - "http://a.co/".len()));
+        assert_eq!(exact_limit.len(), 512);
+        assert_eq!(sanitize_delay_test_url(Some(&exact_limit)), exact_limit);
+    }
+
+    #[tokio::test]
+    async fn probe_proxy_delay_handles_success_timeout_zero_error_custom_url_and_clamping() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    recorded_req.lock().await.push(path.clone());
+
+                    let resp = if path.starts_with("/proxies/ok-node/delay") {
+                        let body = r#"{"delay":38}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path.starts_with("/proxies/zero-node/delay") {
+                        let body = r#"{"delay":0}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path.starts_with("/proxies/t408/delay") {
+                        "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path.starts_with("/proxies/t503/delay") {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path.starts_with("/proxies/t504/delay") {
+                        "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+        // Default URL (plain HTTP Cloudflare 204) + lower-bound clamping (10 -> 500)
+        assert_eq!(
+            handle.probe_proxy_delay("ok-node", None, 10).await.unwrap(),
+            Some(38)
+        );
+        // Custom URL + upper-bound clamping (99_999 -> 15_000)
+        assert_eq!(
+            handle
+                .probe_proxy_delay("ok-node", Some("http://example.org/204"), 99_999)
+                .await
+                .unwrap(),
+            Some(38)
+        );
+        // Invalid custom URL falls back to default Cloudflare URL
+        assert_eq!(
+            handle
+                .probe_proxy_delay("ok-node", Some("ftp://bad.invalid"), 5_000)
+                .await
+                .unwrap(),
+            Some(38)
+        );
+        // delay == 0 and 408/503/504 map cleanly to Ok(None)
+        assert_eq!(
+            handle
+                .probe_proxy_delay("zero-node", None, 5_000)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            handle.probe_proxy_delay("t408", None, 5_000).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            handle.probe_proxy_delay("t503", None, 5_000).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            handle.probe_proxy_delay("t504", None, 5_000).await.unwrap(),
+            None
+        );
+        // Real HTTP error (404) surfaces as Err
+        assert!(
+            handle
+                .probe_proxy_delay("missing-node", None, 5_000)
+                .await
+                .is_err()
+        );
+
+        let paths = recorded.lock().await.clone();
+        let default_enc = percent_encode_query_value(DEFAULT_DELAY_TEST_URL);
+        let custom_enc = percent_encode_query_value("http://example.org/204");
+        assert!(
+            paths[0].contains(&format!("url={default_enc}&timeout=500")),
+            "unexpected first query: {}",
+            paths[0]
+        );
+        assert!(
+            paths[1].contains(&format!("url={custom_enc}&timeout=15000")),
+            "unexpected custom query: {}",
+            paths[1]
+        );
+        assert!(
+            paths[2].contains(&format!("url={default_enc}&timeout=5000")),
+            "invalid url must fall back to default: {}",
+            paths[2]
+        );
+        srv.abort();
     }
 
     #[test]

@@ -1922,5 +1922,150 @@ function makeSnapshot(overrides) {
     assert.ok(collectText(h.byId.get('held-invitations')).includes(expectedEn), 'cmd_invite_features elevation-cancelled must live-translate back to EN');
   }
 
-  console.log('auth-lifecycle.cjs: all 4 states, 6 transitions, epoch guards, opId binding, expectedServerUrl/expectedGeneration, reload_pending, reauthRequired status, elevation cancellation, standby/invited-only, stale sign-out, browser-open fallback, cleanup_pending, and live EN/zh-CN checks passed');
+  // 12. Deferred feature-ACK daemon event push auto-clears revocation_pending card ("Cleanup pending" -> "Online") & reload banner with zero manual click, and uses accurate cross-platform copy.
+  {
+    let grants = [
+      ['temp-aid-mac', {
+        invite_id: 'efefefefefefefefefefefef',
+        inviter: 'Bob',
+        org: 'MacLab',
+        access_until_ms: Date.now() + 7200_000,
+        features: { desktop_view: true, ssh: true },
+        features_revision: 4,
+        revocation_pending: false,
+      }],
+    ];
+    let currentSnap = makeSnapshot({
+      revision: 1, identity_epoch: 1, auth_epoch: 1, signed_in: false,
+      invitations_count: 1, reload_pending: false,
+      status: makeStatus({ enrolled: true, personal_enrolled: false, has_invitations: true }),
+    });
+    const h = createHarness(async (cmd) => {
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_account_state': return currentSnap;
+        case 'cmd_status': return currentSnap.status;
+        case 'cmd_device_view':
+          return {
+            available: true,
+            status: {
+              node_id: 'temp-aid-mac',
+              connected: true,
+              personal_enrolled: false,
+              orgs: [{ label: 'primary', agent_id: 'temp-aid-mac', primary: true, enabled: true, connected: true, temporary: true }],
+            },
+            peers: [],
+          };
+        case 'cmd_invitations': return { own_account: false, grants };
+        case 'cmd_invite_features':
+          grants = [
+            ['temp-aid-mac', {
+              invite_id: 'efefefefefefefefefefefef',
+              inviter: 'Bob',
+              org: 'MacLab',
+              access_until_ms: Date.now() + 7200_000,
+              features: { desktop_view: true },
+              features_revision: 5,
+              revocation_pending: true,
+            }],
+          ];
+          return {
+            invite_id: 'efefefefefefefefefefefef',
+            features: 'desktop_view',
+            features_revision: 5,
+            revocation_pending: true,
+            enrollment_removed: false,
+            cleanup_pending: false,
+            restart_triggered: true,
+            reload_pending: true,
+            reload_error: 'The invitation change was saved locally, but the device service has not finished reloading yet.',
+            message: 'reloading',
+          };
+        default: return null;
+      }
+    }, '#/onboarding');
+    h.fireDomReady();
+    await flush();
+
+    function findButtons(node, out = []) {
+      if (!node || typeof node !== 'object') return out;
+      if (node.tagName === 'BUTTON') out.push(node);
+      for (const ch of node.children || []) findButtons(ch, out);
+      return out;
+    }
+
+    const card0 = h.byId.get('held-invitations').children[0];
+    const saveBtn = findButtons(card0).find((b) => b.textContent.includes('Save features'));
+    assert.ok(saveBtn);
+    saveBtn.click();
+    await flush();
+
+    // While deferred ACK is still pending: badge says "Cleanup pending", reload banner is visible,
+    // and revocationPending copy does NOT claim Windows-only separate OS services!
+    const cardPending = h.byId.get('held-invitations').children[0];
+    assert.equal(cardPending.children[0].children[1].textContent, 'Cleanup pending');
+    assert.equal(h.byId.get('held-invitations-warn').hidden, false);
+    const pendingTextEn = collectText(cardPending);
+    assert.ok(pendingTextEn.includes('waiting for the background service to finish reloading'), 'EN revocationPending should explain reload/cleanup honestly');
+    assert.ok(!pendingTextEn.includes('separate OS services'), 'EN revocationPending must not falsely claim separate OS services');
+
+    h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+    await flush();
+    const pendingTextZh = collectText(h.byId.get('held-invitations').children[0]);
+    assert.ok(pendingTextZh.includes('正在等待后台服务完成重载并确认会话清理'), 'zh-CN revocationPending should explain reload/cleanup honestly');
+    assert.ok(!pendingTextZh.includes('独立系统服务'), 'zh-CN revocationPending must not falsely claim 独立系统服务');
+
+    h.win.MeshHarborI18n.setLang('en', { syncNative: false });
+    await flush();
+
+    // An empty or fallback invitation snapshot (missing expected non-removal grant)
+    // MUST NOT prematurely clear the reload-pending warning banner!
+    grants = [];
+    h.emitTauriEvent('meshharbor:daemon-events', {
+      status: true,
+      vpn: false,
+      sessions: false,
+      config: true,
+      update: false,
+      reconnected: false,
+    });
+    await flush();
+    assert.equal(
+      h.byId.get('held-invitations-warn').hidden,
+      false,
+      'empty/fallback snapshot missing non-removal grant must NOT clear reload-pending warning',
+    );
+
+    // Replacement daemon finishes PendingFeatureAck, updates temporary.json (revocation_pending = false),
+    // and pushes config/status event over LocalAPI SubscribeEvents!
+    grants = [
+      ['temp-aid-mac', {
+        invite_id: 'efefefefefefefefefefefef',
+        inviter: 'Bob',
+        org: 'MacLab',
+        access_until_ms: Date.now() + 7200_000,
+        features: { desktop_view: true },
+        features_revision: 5,
+        revocation_pending: false,
+      }],
+    ];
+    h.emitTauriEvent('meshharbor:daemon-events', {
+      status: true,
+      vpn: false,
+      sessions: false,
+      config: true,
+      update: false,
+      reconnected: false,
+    });
+    await flush();
+
+    // Zero manual click: badge transitions to "Online", revocationPending banner disappears,
+    // and held-invitations-warn auto-clears!
+    const cardDone = h.byId.get('held-invitations').children[0];
+    assert.equal(cardDone.children[0].children[1].textContent, 'Online', 'daemon config/status push must auto-transition card from Cleanup pending to Online');
+    assert.equal(h.byId.get('held-invitations-warn').hidden, true, 'reload-pending warning banner must auto-clear once refreshInvitations sees settled state');
+    assert.ok(!collectText(cardDone).includes('waiting for the background service to finish reloading'), 'revocationPending banner must disappear automatically');
+  }
+
+  console.log('auth-lifecycle.cjs: all 4 states, 6 transitions, epoch guards, opId binding, expectedServerUrl/expectedGeneration, reload_pending, reauthRequired status, elevation cancellation, standby/invited-only, stale sign-out, browser-open fallback, cleanup_pending, daemon-event auto-clear, and live EN/zh-CN checks passed');
 })();

@@ -1891,9 +1891,16 @@ pub enum Request {
         group: String,
         member: String,
     },
-    /// Smart Mesh VPN — probe member latencies in a policy group.
+    /// Smart Mesh VPN — probe member latencies in a policy group (or a single proxy
+    /// when `proxy` is `Some(...)`).
     VpnProbe {
         group: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
     },
     /// Smart Mesh VPN — close one or all active Mihomo connections (`None` = close all).
     VpnCloseConnections {
@@ -4136,6 +4143,11 @@ pub trait LocalApiState: Send + Sync {
                 .into(),
         }
     }
+    /// Notify LocalAPI event subscribers that invitation / revocation-pending
+    /// state changed out-of-band (for example, when a deferred post-restart
+    /// feature ACK confirms on the server and updates `temporary.json`).
+    /// Default: no-op.
+    fn notify_invitations_updated(&self) {}
     /// Publish/update an org-internal service (`POST /api/agent/self/services`).
     #[allow(clippy::too_many_arguments)]
     async fn service_expose(
@@ -4205,6 +4217,20 @@ pub trait LocalApiState: Send + Sync {
         Response::Error {
             message: "smart VPN probe is not supported on this daemon".into(),
         }
+    }
+    /// Smart Mesh VPN — probe a single proxy (`proxy: Some(...)`) or all members of
+    /// a policy group (`proxy: None`) with optional sanitized test URL and timeout.
+    ///
+    /// Defaults to delegating to [`Self::vpn_probe`] so existing implementations and
+    /// test mocks stay backward-compatible.
+    async fn vpn_probe_with_options(
+        &self,
+        group: &str,
+        _proxy: Option<&str>,
+        _url: Option<&str>,
+        _timeout_ms: Option<u32>,
+    ) -> Response {
+        self.vpn_probe(group).await
     }
     /// Smart Mesh VPN — close one or all active managed-core connections.
     async fn vpn_close_connections(&self, _connection_id: Option<&str>) -> Response {
@@ -5153,7 +5179,21 @@ where
                 Ok(Request::VpnSelectGroup { group, member }) => {
                     state.vpn_select_group(&group, &member).await
                 }
-                Ok(Request::VpnProbe { group }) => state.vpn_probe(&group).await,
+                Ok(Request::VpnProbe {
+                    group,
+                    proxy,
+                    url,
+                    timeout_ms,
+                }) => {
+                    state
+                        .vpn_probe_with_options(
+                            &group,
+                            proxy.as_deref(),
+                            url.as_deref(),
+                            timeout_ms,
+                        )
+                        .await
+                }
                 Ok(Request::VpnCloseConnections { connection_id }) => {
                     state.vpn_close_connections(connection_id.as_deref()).await
                 }
@@ -7348,7 +7388,24 @@ impl Client {
 
     /// Smart Mesh VPN — probe member latencies in a policy group.
     pub async fn vpn_probe(&mut self, group: String) -> std::io::Result<Vec<LocalVpnProbeItem>> {
-        let req = Request::VpnProbe { group };
+        self.vpn_probe_with_options(group, None, None, None).await
+    }
+
+    /// Smart Mesh VPN — probe a single proxy (`proxy: Some(...)`) or all members of
+    /// a policy group (`proxy: None`) with optional test URL and timeout.
+    pub async fn vpn_probe_with_options(
+        &mut self,
+        group: String,
+        proxy: Option<String>,
+        url: Option<String>,
+        timeout_ms: Option<u32>,
+    ) -> std::io::Result<Vec<LocalVpnProbeItem>> {
+        let req = Request::VpnProbe {
+            group,
+            proxy,
+            url,
+            timeout_ms,
+        };
         match self.request(&req).await? {
             Response::VpnProbe(items) => Ok(items),
             other => Err(unexpected_response(other)),
@@ -10132,6 +10189,7 @@ mod tests {
             r#"{"t":"vpn_apply","d":{"enabled":true,"gateway_mode":"proxy","route_mode":"rule"}}"#,
             r#"{"t":"vpn_select_group","d":{"group":"🚀 节点选择","member":"♻️ 自动选择"}}"#,
             r#"{"t":"vpn_probe","d":{"group":"🚀 节点选择"}}"#,
+            r#"{"t":"vpn_probe","d":{"group":"🚀 节点选择","proxy":"HK-01","url":"http://cp.cloudflare.com/generate_204","timeout_ms":5000}}"#,
         ];
         for j in allowed {
             let req: Request = serde_json::from_str(j).unwrap();
@@ -12746,6 +12804,20 @@ mod personal_system_status_tests {
         assert!(probes[0].ok);
         assert_eq!(probes[0].rtt_ms, Some(22));
 
+        // Default `vpn_probe_with_options` on a mock that only implements `vpn_probe`
+        // falls back cleanly without breaking legacy mocks.
+        let opt_probes = client
+            .vpn_probe_with_options(
+                "🚀 节点选择".into(),
+                Some("HK-01".into()),
+                Some("http://cp.cloudflare.com/generate_204".into()),
+                Some(3500),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opt_probes.len(), 1);
+        assert_eq!(opt_probes[0].rtt_ms, Some(22));
+
         let closed = client.vpn_close_connections(None).await.unwrap();
         assert_eq!(closed.core_engine.as_deref(), Some("mihomo-itachi"));
         assert!(closed.live_connections.is_empty());
@@ -12756,6 +12828,125 @@ mod personal_system_status_tests {
             synced.core_version.as_deref(),
             Some("v1.19.32-agg-v3-discovery-dns")
         );
+        drop(client);
+        srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn vpn_probe_serde_compat_and_options_dispatch() {
+        // Legacy payload omits optional fields -> deserializes with None defaults.
+        let legacy: Request =
+            serde_json::from_str(r#"{"t":"vpn_probe","d":{"group":"🚀 节点选择"}}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            Request::VpnProbe {
+                ref group,
+                proxy: None,
+                url: None,
+                timeout_ms: None,
+            } if group == "🚀 节点选择"
+        ));
+        // Serializing with None fields omits them for wire compatibility with older daemons.
+        let legacy_wire = serde_json::to_string(&legacy).unwrap();
+        assert_eq!(
+            legacy_wire,
+            r#"{"t":"vpn_probe","d":{"group":"🚀 节点选择"}}"#
+        );
+
+        // Full options payload round-trips cleanly.
+        let full = Request::VpnProbe {
+            group: "🚀 节点选择".into(),
+            proxy: Some("HK-01".into()),
+            url: Some("http://cp.cloudflare.com/generate_204".into()),
+            timeout_ms: Some(4000),
+        };
+        let full_wire = serde_json::to_string(&full).unwrap();
+        let parsed: Request = serde_json::from_str(&full_wire).unwrap();
+        assert!(matches!(
+            parsed,
+            Request::VpnProbe {
+                ref group,
+                ref proxy,
+                ref url,
+                timeout_ms: Some(4000),
+            } if group == "🚀 节点选择"
+                && proxy.as_deref() == Some("HK-01")
+                && url.as_deref() == Some("http://cp.cloudflare.com/generate_204")
+        ));
+        assert!(person_may(&parsed));
+
+        // Server state overriding `vpn_probe_with_options` receives all optional fields.
+        struct OptionsMock;
+        #[async_trait]
+        impl LocalApiState for OptionsMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "devbox",
+                    "version": "7.0.0",
+                    "mode": "service",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn vpn_probe_with_options(
+                &self,
+                group: &str,
+                proxy: Option<&str>,
+                url: Option<&str>,
+                timeout_ms: Option<u32>,
+            ) -> Response {
+                Response::VpnProbe(vec![LocalVpnProbeItem {
+                    target: format!(
+                        "{}|{}|{}|{}",
+                        group,
+                        proxy.unwrap_or("-"),
+                        url.unwrap_or("-"),
+                        timeout_ms.unwrap_or(0)
+                    ),
+                    rtt_ms: Some(19),
+                    ok: true,
+                    error: None,
+                }])
+            }
+        }
+
+        let state = std::sync::Arc::new(OptionsMock);
+        let (c_stream, s_stream) = tokio::io::duplex(16 * 1024);
+        let srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_stream,
+                &*state,
+                ClientPeer {
+                    uid: Some(1000),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Person,
+            )
+            .await
+        });
+        let mut client = Client::new(Box::new(c_stream));
+        let single = client
+            .vpn_probe_with_options(
+                "Auto".into(),
+                Some("JP-01".into()),
+                Some("http://cp.cloudflare.com/generate_204".into()),
+                Some(4500),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            single[0].target,
+            "Auto|JP-01|http://cp.cloudflare.com/generate_204|4500"
+        );
+        let batch = client.vpn_probe("Auto".into()).await.unwrap();
+        assert_eq!(batch[0].target, "Auto|-|-|0");
         drop(client);
         srv.await.unwrap().unwrap();
     }

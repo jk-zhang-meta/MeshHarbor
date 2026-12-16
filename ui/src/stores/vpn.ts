@@ -21,6 +21,7 @@ import {
   type VpnAdminTransitPolicyView,
   type VpnEntryLoadInfo,
   type VpnGatewayProbeAnswer,
+  type VpnGatewayProbeItem,
   type VpnGatewayStatusResponse,
   type VpnLiveConnection,
   type VpnTemplatePayload,
@@ -229,6 +230,7 @@ export const useVpnStore = defineStore('vpn', () => {
     { seq: number; epoch: number; promise: Promise<VpnTemplatePayload> }
   >()
   const appliedTemplateSeqByKey = new Map<string, number>()
+  const inFlightProbesByGateway = new Map<string, number>()
 
   const isAdmin = computed(() => topology.value?.is_admin === true)
   const exits = computed(() => topology.value?.exits ?? [])
@@ -533,6 +535,7 @@ export const useVpnStore = defineStore('vpn', () => {
     activeTemplateFetchCount = 0
     inFlightTemplateFetches.clear()
     appliedTemplateSeqByKey.clear()
+    inFlightProbesByGateway.clear()
     activeTenantId.value = null
     topology.value = null
     profile.value = null
@@ -1095,13 +1098,32 @@ export const useVpnStore = defineStore('vpn', () => {
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
     if (isActive) {
+      inFlightProbesByGateway.set(agentId, (inFlightProbesByGateway.get(agentId) ?? 0) + 1)
       probingGatewayId.value = agentId
       error.value = null
     }
     try {
       const answer = await vpnApi.probeGateway(tenantId, agentId, req)
-      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
-        gatewayProbesById.value = { ...gatewayProbesById.value, [agentId]: answer }
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && answer) {
+        const existing = gatewayProbesById.value[agentId]
+        const incoming = Array.isArray(answer.results) ? answer.results : []
+        const mergedByTarget = new Map<string, VpnGatewayProbeItem>()
+        for (const prev of existing?.results ?? []) {
+          if (prev?.target_id) {
+            mergedByTarget.set(prev.target_id, prev)
+          }
+        }
+        for (const item of incoming) {
+          if (item?.target_id) {
+            mergedByTarget.set(item.target_id, item)
+          }
+        }
+        const mergedAnswer: VpnGatewayProbeAnswer = {
+          request_id: answer.request_id ?? existing?.request_id ?? '',
+          results: [...mergedByTarget.values()],
+          error: answer.error ?? null,
+        }
+        gatewayProbesById.value = { ...gatewayProbesById.value, [agentId]: mergedAnswer }
       }
       return answer
     } catch (err) {
@@ -1110,8 +1132,17 @@ export const useVpnStore = defineStore('vpn', () => {
       }
       throw err
     } finally {
-      if (isActive && isActiveTenantEpoch(tenantId, epoch) && probingGatewayId.value === agentId) {
-        probingGatewayId.value = null
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        const nextCount = Math.max(0, (inFlightProbesByGateway.get(agentId) ?? 1) - 1)
+        if (nextCount > 0) {
+          inFlightProbesByGateway.set(agentId, nextCount)
+        } else {
+          inFlightProbesByGateway.delete(agentId)
+          if (probingGatewayId.value === agentId) {
+            const otherActive = inFlightProbesByGateway.keys().next().value
+            probingGatewayId.value = otherActive ?? null
+          }
+        }
       }
     }
   }

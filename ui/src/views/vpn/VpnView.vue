@@ -693,12 +693,15 @@
           :probe-hint="testAllDisabledReason"
           :group-selections="profileDraft.group_selections"
           :latencies-by-name="latenciesByOptionName"
+          :testing-nodes="testingNodeMap"
+          :sorting-frozen="sortingFrozen"
           :loading-template="vpnStore.loadingTemplate"
           @update:preset="onTemplatePresetChange"
           @update:group-selections="onGroupSelectionsChange"
           @sync-template="syncActiveTemplate"
           @probe="testAllProxies()"
           @probe-group="testAllProxies"
+          @probe-node="testSingleProxy"
         />
       </template>
 
@@ -1553,8 +1556,10 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   BUILTIN_NONE_TEMPLATE,
+  DEFAULT_PROXY_PROBE_TIMEOUT_MS,
   DEFAULT_TEMPLATE_PRESET,
   GROUP_NODE_SELECT,
+  IMPLAUSIBLE_DELAY_MS,
   NONE_TEMPLATE_PRESET,
   buildVisibleTemplateGroups,
   evaluateVpnRuleMatch,
@@ -1564,9 +1569,11 @@ import {
   formatRttMs,
   formatThroughputBps,
   formatTrafficBytes,
+  isPresetProxyName,
   normalizeClientRegions,
   normalizeTemplatePreset,
   parseVpnRuleLine,
+  proxyDelayTier,
   regionLabelForCode,
   sortTransitChains,
   validateVpnCustomRuleLine,
@@ -1574,6 +1581,8 @@ import {
   type ParsedVpnRuleRow,
   type PutVpnProfileRequest,
   type ResolvedTemplateGroup,
+  type VpnGatewayProbeAnswer,
+  type VpnGatewayProbeItem,
   type VpnRouteMode,
   type VpnTemplatePayload,
   type VpnTemplateSummary,
@@ -1604,6 +1613,11 @@ const activeTab = ref<VpnMainTab>('home')
 const adminSubTab = ref<VpnAdminSubTab>('nodes')
 const profileSavedNotice = ref<string | null>(null)
 const probingAll = ref(false)
+const testingNodeMap = ref<Record<string, boolean>>({})
+const liveNodeLatencies = ref<Record<string, number | null>>({})
+const activeBatchCount = ref(0)
+const sortingFrozen = computed(() => activeBatchCount.value > 0)
+const memberProbeEpochs = new Map<string, number>()
 
 // Auto-reset admin tab, cached admin state, and editor draft cleanly if admin privilege flips false
 watch(
@@ -2256,25 +2270,67 @@ const liveConnectionsTotals = computed(() => {
   return { upload, download }
 })
 
+function setLatencyAliases(
+  map: Record<string, number | null>,
+  rawTarget: string,
+  value: number | null,
+  opts: { onlyIfAbsent?: boolean } = {},
+) {
+  const cleaned = rawTarget.replace(/^proxy:/i, '').trim()
+  if (!cleaned || isPresetProxyName(cleaned)) return
+  const stripped = cleaned.replace(/^📍\s*/, '').trim()
+  const resolved = resolveNodeName(stripped)
+  const resolvedStripped = resolved.replace(/^📍\s*/, '').trim()
+
+  const write = (key: string) => {
+    if (!key) return
+    if (opts.onlyIfAbsent && map[key] !== undefined) return
+    map[key] = value
+  }
+
+  write(cleaned)
+  if (stripped && stripped !== cleaned) {
+    write(stripped)
+  }
+  if (resolvedStripped) {
+    write(resolvedStripped)
+    const isKnownExit =
+      cleaned.startsWith('📍') ||
+      vpnStore.exits.some((e) => e.node_id === stripped || e.name === resolvedStripped)
+    if (isKnownExit) {
+      write(`📍 ${resolvedStripped}`)
+    }
+  }
+}
+
 const latenciesByOptionName = computed<Record<string, number | null>>(() => {
   const map: Record<string, number | null> = {}
   for (const p of vpnStore.activePaths) {
     if (p.rtt_ms != null && Number.isFinite(p.rtt_ms)) {
-      map[p.target] = p.rtt_ms
-      map[`📍 ${p.target}`] = p.rtt_ms
-      if (p.group) map[p.group] = p.rtt_ms
+      setLatencyAliases(map, p.target, p.rtt_ms)
+      if (p.group && !isPresetProxyName(p.group)) {
+        map[p.group] = p.rtt_ms
+      }
     }
   }
   for (const probe of Object.values(vpnStore.gatewayProbesById)) {
     for (const item of probe.results ?? []) {
-      const name = resolveNodeName(item.target_id)
-      if (item.ok && item.rtt_ms != null && Number.isFinite(item.rtt_ms)) {
-        map[name] = item.rtt_ms
-        map[`📍 ${name}`] = item.rtt_ms
-      } else if (!item.ok && map[name] === undefined) {
-        map[name] = null
-        map[`📍 ${name}`] = null
+      if (
+        item.ok &&
+        item.rtt_ms != null &&
+        Number.isFinite(item.rtt_ms) &&
+        item.rtt_ms > 0 &&
+        item.rtt_ms <= IMPLAUSIBLE_DELAY_MS
+      ) {
+        setLatencyAliases(map, item.target_id, item.rtt_ms)
+      } else if (!item.ok) {
+        setLatencyAliases(map, item.target_id, null, { onlyIfAbsent: true })
       }
+    }
+  }
+  for (const [key, val] of Object.entries(liveNodeLatencies.value)) {
+    if (!isPresetProxyName(key)) {
+      map[key] = val
     }
   }
   return map
@@ -2644,9 +2700,7 @@ function formatSmartChainBadge(path: VpnDisplayedActivePath): string {
 
 function rttTierClass(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return 'vpn-rtt--none'
-  if (ms < 120) return 'vpn-rtt--good'
-  if (ms <= 260) return 'vpn-rtt--warn'
-  return 'vpn-rtt--bad'
+  return `vpn-rtt--${proxyDelayTier(ms)}`
 }
 
 const effectiveTransitChains = computed(() => {
@@ -2871,6 +2925,206 @@ async function refreshAll() {
   await loadAll(pinnedTenantId, gen)
 }
 
+const PROXY_PROBE_CONCURRENCY = 6
+
+function canonicalProbeTarget(raw: string): string {
+  return raw.replace(/^proxy:/i, '').replace(/^📍\s*/, '').trim()
+}
+
+function testingAliasesFor(member: string): string[] {
+  const cleaned = member.replace(/^proxy:/i, '').trim()
+  if (!cleaned || isPresetProxyName(cleaned)) return []
+  const stripped = cleaned.replace(/^📍\s*/, '').trim()
+  const keys = new Set<string>([cleaned])
+  if (stripped && stripped !== cleaned) keys.add(stripped)
+  const matchedExit = vpnStore.exits.find((e) => e.node_id === stripped || e.name === stripped)
+  if (matchedExit) {
+    keys.add(matchedExit.name)
+    keys.add(`📍 ${matchedExit.name}`)
+  } else if (cleaned.startsWith('📍') && stripped) {
+    keys.add(`📍 ${stripped}`)
+  }
+  return [...keys]
+}
+
+function bumpMemberProbeEpoch(member: string): number {
+  const key = canonicalProbeTarget(member)
+  const next = (memberProbeEpochs.get(key) ?? 0) + 1
+  memberProbeEpochs.set(key, next)
+  return next
+}
+
+function isCurrentMemberEpoch(member: string, token: number): boolean {
+  return memberProbeEpochs.get(canonicalProbeTarget(member)) === token
+}
+
+function isMemberCurrentlyTesting(member: string): boolean {
+  return testingAliasesFor(member).some((key) => testingNodeMap.value[key] === true)
+}
+
+function markNodesTesting(members: string[], testing: boolean) {
+  const next = { ...testingNodeMap.value }
+  for (const member of members) {
+    for (const key of testingAliasesFor(member)) {
+      if (testing) {
+        next[key] = true
+      } else {
+        delete next[key]
+      }
+    }
+  }
+  testingNodeMap.value = next
+}
+
+function updateLiveLatency(rawTarget: string, value: number | null, opts: { onlyIfAbsent?: boolean } = {}) {
+  const next = { ...liveNodeLatencies.value }
+  setLatencyAliases(next, rawTarget, value, opts)
+  liveNodeLatencies.value = next
+}
+
+function probeItemMatchesMember(item: VpnGatewayProbeItem, member: string): boolean {
+  const itemRaw = (item.target_id || '').replace(/^proxy:/i, '').trim()
+  const memberRaw = member.replace(/^proxy:/i, '').trim()
+  if (!itemRaw || !memberRaw) return false
+  if (itemRaw === memberRaw) return true
+  const itemStripped = canonicalProbeTarget(itemRaw)
+  const memberStripped = canonicalProbeTarget(memberRaw)
+  if (itemStripped === memberStripped) return true
+  const resolvedItem = canonicalProbeTarget(resolveNodeName(itemStripped))
+  const resolvedMember = canonicalProbeTarget(resolveNodeName(memberStripped))
+  return Boolean(resolvedItem && resolvedItem === resolvedMember)
+}
+
+function isTimeoutErrorText(err: string | null | undefined): boolean {
+  if (!err) return false
+  return /timeout|timed?\s*out|deadline/i.test(err)
+}
+
+function isMeasuredProbeItem(item: VpnGatewayProbeItem): boolean {
+  return (
+    item.ok &&
+    typeof item.rtt_ms === 'number' &&
+    Number.isFinite(item.rtt_ms) &&
+    item.rtt_ms > 0 &&
+    item.rtt_ms <= IMPLAUSIBLE_DELAY_MS
+  )
+}
+
+function isTransientProbeTimeout(
+  matchedItem: VpnGatewayProbeItem | null,
+  answer: VpnGatewayProbeAnswer | null | undefined,
+): boolean {
+  if (!answer) return false
+  if (matchedItem) {
+    if (isMeasuredProbeItem(matchedItem)) return false
+    if (matchedItem.error && !isTimeoutErrorText(matchedItem.error)) return false
+    return true
+  }
+  return isTimeoutErrorText(answer.error)
+}
+
+function ingestProbeAnswer(
+  member: string,
+  answer: VpnGatewayProbeAnswer | null | undefined,
+  matchedItem: VpnGatewayProbeItem | null,
+) {
+  const next = { ...liveNodeLatencies.value }
+  const items = Array.isArray(answer?.results) ? answer.results : []
+
+  // Gracefully ingest multi-item replies from older gateways/mocks as well as single-node replies.
+  for (const item of items) {
+    if (!item?.target_id) continue
+    if (isMeasuredProbeItem(item)) {
+      setLatencyAliases(next, item.target_id, item.rtt_ms as number)
+    } else if (!item.ok) {
+      const isSelf = probeItemMatchesMember(item, member)
+      setLatencyAliases(next, item.target_id, null, { onlyIfAbsent: !isSelf })
+    }
+  }
+
+  if (matchedItem) {
+    setLatencyAliases(next, member, isMeasuredProbeItem(matchedItem) ? (matchedItem.rtt_ms as number) : null)
+  } else {
+    setLatencyAliases(next, member, null)
+  }
+
+  liveNodeLatencies.value = next
+}
+
+async function probeSingleMemberWithRetry(
+  pinnedTenantId: string,
+  agentId: string,
+  member: string,
+  gen: number,
+  token: number,
+  onRetry?: () => void,
+): Promise<void> {
+  const attempt = async (): Promise<VpnGatewayProbeAnswer | null> => {
+    try {
+      return await vpnStore.probeGateway(pinnedTenantId, agentId, {
+        group_or_exits: [`proxy:${member}`],
+        timeout_ms: DEFAULT_PROXY_PROBE_TIMEOUT_MS,
+      })
+    } catch {
+      return null
+    }
+  }
+
+  let answer = await attempt()
+  if (!isCurrentGeneration(gen, pinnedTenantId) || !isCurrentMemberEpoch(member, token)) return
+
+  let items = Array.isArray(answer?.results) ? answer.results : []
+  let matched = items.find((item) => probeItemMatchesMember(item, member)) ?? null
+
+  // Exact Clash Verge Rev behavior: 1 silent retry on transient timeout, freeing its pool slot first.
+  if (isTransientProbeTimeout(matched, answer)) {
+    onRetry?.()
+    answer = await attempt()
+    if (!isCurrentGeneration(gen, pinnedTenantId) || !isCurrentMemberEpoch(member, token)) return
+    items = Array.isArray(answer?.results) ? answer.results : []
+    matched = items.find((item) => probeItemMatchesMember(item, member)) ?? null
+  }
+
+  ingestProbeAnswer(member, answer, matched)
+  markNodesTesting([member], false)
+}
+
+function collectProbeTargets(groupName?: string): string[] {
+  const trimmedGroup = typeof groupName === 'string' ? groupName.trim() : ''
+  const seen = new Set<string>()
+  const targets: string[] = []
+  const pushTarget = (opt: string) => {
+    const cleaned = opt.trim()
+    if (!cleaned || isPresetProxyName(cleaned) || seen.has(cleaned)) return
+    seen.add(cleaned)
+    targets.push(cleaned)
+  }
+
+  if (trimmedGroup) {
+    const group = resolvedHomeGroups.value.find((g) => g.name === trimmedGroup)
+    if (group) {
+      for (const opt of group.options) {
+        pushTarget(opt)
+      }
+    } else {
+      pushTarget(trimmedGroup)
+    }
+    return targets
+  }
+
+  for (const group of resolvedHomeGroups.value) {
+    for (const opt of group.options) {
+      pushTarget(opt)
+    }
+  }
+  if (!targets.length) {
+    for (const exit of vpnStore.exits) {
+      pushTarget(`📍 ${exit.name}`)
+    }
+  }
+  return targets
+}
+
 async function testAllProxies(groupName?: string) {
   const pinnedTenantId = tenantId.value
   const gen = tenantGeneration
@@ -2878,19 +3132,97 @@ async function testAllProxies(groupName?: string) {
   if (!pinnedTenantId || !onlineGw || !vpnStore.exits.length || !isCurrentGeneration(gen, pinnedTenantId)) {
     return
   }
-  const trimmedGroup = typeof groupName === 'string' ? groupName.trim() : ''
-  const probeReq = trimmedGroup
-    ? { group_or_exits: [trimmedGroup], timeout_ms: 5000 }
-    : { timeout_ms: 5000 }
+
+  const targets = collectProbeTargets(groupName)
+  if (!targets.length) return
+
   probingAll.value = true
+  activeBatchCount.value += 1
+
+  const targetTokens = new Map<string, number>()
+  for (const member of targets) {
+    targetTokens.set(member, bumpMemberProbeEpoch(member))
+  }
+  // Immediately mark ALL target nodes as testing so every card shows an inline spinner right away.
+  markNodesTesting(targets, true)
+
+  const actualConcurrency = Math.min(PROXY_PROBE_CONCURRENCY, targets.length)
+  let index = 0
+  let detached = 0
+
+  const worker = async (): Promise<void> => {
+    if (!isCurrentGeneration(gen, pinnedTenantId)) return
+    const member = targets[index++]
+    if (!member) return
+    const token = targetTokens.get(member)!
+    let next: Promise<void> | undefined
+
+    try {
+      await probeSingleMemberWithRetry(
+        pinnedTenantId,
+        onlineGw.agent_id,
+        member,
+        gen,
+        token,
+        () => {
+          if (!isCurrentGeneration(gen, pinnedTenantId)) return
+          if (detached >= actualConcurrency) return
+          detached += 1
+          next = worker()
+        },
+      )
+    } catch {
+      if (isCurrentGeneration(gen, pinnedTenantId) && isCurrentMemberEpoch(member, token)) {
+        updateLiveLatency(member, null)
+        markNodesTesting([member], false)
+      }
+    }
+
+    if (next) detached = Math.max(0, detached - 1)
+    return next ?? worker()
+  }
+
+  const workers: Promise<void>[] = []
+  for (let i = 0; i < actualConcurrency; i++) {
+    workers.push(worker())
+  }
+
   try {
-    await Promise.all([
-      vpnStore.fetchTopology(pinnedTenantId).catch(() => {}),
-      vpnStore.probeGateway(pinnedTenantId, onlineGw.agent_id, probeReq).catch(() => {}),
-    ])
+    await Promise.all(workers)
   } finally {
     if (isCurrentGeneration(gen, pinnedTenantId)) {
-      probingAll.value = false
+      activeBatchCount.value = Math.max(0, activeBatchCount.value - 1)
+      if (activeBatchCount.value === 0) {
+        probingAll.value = false
+      }
+    }
+  }
+}
+
+async function testSingleProxy(_groupName: string, memberName: string) {
+  const pinnedTenantId = tenantId.value
+  const gen = tenantGeneration
+  const onlineGw = onlineManageableGateway.value
+  const member = (memberName ?? '').trim()
+  if (
+    !member ||
+    isPresetProxyName(member) ||
+    !pinnedTenantId ||
+    !onlineGw ||
+    !isCurrentGeneration(gen, pinnedTenantId) ||
+    isMemberCurrentlyTesting(member)
+  ) {
+    return
+  }
+
+  const token = bumpMemberProbeEpoch(member)
+  markNodesTesting([member], true)
+  try {
+    await probeSingleMemberWithRetry(pinnedTenantId, onlineGw.agent_id, member, gen, token)
+  } catch {
+    if (isCurrentGeneration(gen, pinnedTenantId) && isCurrentMemberEpoch(member, token)) {
+      updateLiveLatency(member, null)
+      markNodesTesting([member], false)
     }
   }
 }
@@ -3158,6 +3490,10 @@ watch(
     saveSeq = 0
     pendingSaveTarget = null
     probingAll.value = false
+    activeBatchCount.value = 0
+    testingNodeMap.value = {}
+    liveNodeLatencies.value = {}
+    memberProbeEpochs.clear()
     profileSavedNotice.value = null
     customRuleError.value = null
     connectionSearch.value = ''
@@ -3955,6 +4291,10 @@ onUnmounted(() => {
 
 .vpn-rtt--good {
   color: rgb(var(--v-theme-success));
+}
+
+.vpn-rtt--mid {
+  color: rgb(var(--v-theme-info));
 }
 
 .vpn-rtt--warn {

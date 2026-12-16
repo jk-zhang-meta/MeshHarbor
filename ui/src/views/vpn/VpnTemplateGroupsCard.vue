@@ -249,11 +249,25 @@
               {{ group.selected }}
             </span>
             <span
-              v-if="latencyForOption(group.selected) !== null || isOptionTimedOut(group.selected)"
+              v-if="
+                !isPresetOption(group.selected) &&
+                (isOptionTesting(group.selected) ||
+                  latencyForOption(group.selected) !== null ||
+                  isOptionTimedOut(group.selected))
+              "
               class="clash-latency-pill mh-tabular"
               :class="optionLatencyTierClass(group.selected)"
             >
-              {{ formatOptionLatency(group.selected) }}
+              <v-progress-circular
+                v-if="isOptionTesting(group.selected)"
+                indeterminate
+                :size="12"
+                :width="2"
+                color="primary"
+              />
+              <template v-else>
+                {{ formatOptionLatency(group.selected) }}
+              </template>
             </span>
             <v-btn
               icon="mdi-crosshairs-gps"
@@ -287,11 +301,12 @@
             :data-columns="columnLayout"
             data-testid="vpn-proxy-group-grid"
           >
-            <button
+            <div
               v-for="opt in visibleOptionsFor(group)"
               :key="opt"
               :ref="(el) => setNodeCardRef(group.name, opt, el)"
-              type="button"
+              :role="group.editable ? 'button' : undefined"
+              :tabindex="group.editable ? 0 : undefined"
               class="clash-node-card"
               :class="{
                 'clash-node-card--selected': group.selected === opt,
@@ -300,11 +315,13 @@
                 'clash-node-card--basic': cardDensity === 'basic',
                 'clash-node-card--located': locatedNodeKey === nodeRefKey(group.name, opt),
               }"
-              :disabled="!group.editable"
-              :aria-pressed="group.selected === opt"
+              :aria-disabled="!group.editable || undefined"
+              :aria-pressed="group.editable ? group.selected === opt : undefined"
               :data-node-name="opt"
               data-testid="vpn-proxy-node-card"
               @click="onSelectGroup(group, opt)"
+              @keydown.enter.prevent="onSelectGroup(group, opt)"
+              @keydown.space.prevent="onSelectGroup(group, opt)"
             >
               <div class="clash-node-card-top">
                 <div class="d-flex align-center ga-2 min-width-0">
@@ -325,13 +342,44 @@
                   </span>
                 </div>
                 <div class="d-flex align-center ga-2 flex-shrink-0">
-                  <span
-                    v-if="cardDensity === 'basic'"
-                    class="clash-node-rtt mh-tabular"
-                    :class="optionLatencyTierClass(opt)"
+                  <button
+                    v-if="cardDensity === 'basic' && !isPresetOption(opt)"
+                    type="button"
+                    class="clash-node-rtt clash-node-rtt-btn mh-tabular"
+                    :class="[
+                      optionLatencyTierClass(opt),
+                      {
+                        'clash-node-rtt-btn--clickable': showProbe && !probeDisabled && !isOptionTesting(opt),
+                        'clash-node-rtt-btn--untested':
+                          !isOptionTesting(opt) && latencyForOption(opt) === null && !isOptionTimedOut(opt),
+                        'clash-node-rtt-btn--testing': isOptionTesting(opt),
+                      },
+                    ]"
+                    :disabled="!showProbe || probeDisabled || isOptionTesting(opt)"
+                    :title="showProbe ? (probeDisabled && probeHint ? probeHint : t('mh.vpn.groups.checkDelayHint')) : undefined"
+                    :aria-label="`${opt}: ${isOptionTesting(opt) ? t('mh.vpn.groups.testingLabel') : formatOptionLatency(opt)}`"
+                    data-testid="vpn-node-rtt-btn"
+                    @click.stop="onProbeNode(group.name, opt)"
+                    @keydown.stop
                   >
-                    {{ formatOptionLatency(opt) }}
-                  </span>
+                    <v-progress-circular
+                      v-if="isOptionTesting(opt)"
+                      indeterminate
+                      :size="12"
+                      :width="2"
+                      color="primary"
+                      data-testid="vpn-node-rtt-spinner"
+                    />
+                    <template v-else-if="latencyForOption(opt) !== null || isOptionTimedOut(opt)">
+                      {{ formatOptionLatency(opt) }}
+                    </template>
+                    <template v-else>
+                      <span class="clash-rtt-dash">—</span>
+                      <span v-if="showProbe && !probeDisabled" class="clash-rtt-check-label">
+                        {{ t('mh.vpn.groups.checkDelay') }}
+                      </span>
+                    </template>
+                  </button>
                   <v-icon
                     v-if="group.selected === opt"
                     size="15"
@@ -376,14 +424,46 @@
                     {{ exitMultiplierBadge(opt) }}
                   </span>
                 </span>
-                <span
-                  class="clash-node-rtt mh-tabular flex-shrink-0"
-                  :class="optionLatencyTierClass(opt)"
+                <button
+                  v-if="!isPresetOption(opt)"
+                  type="button"
+                  class="clash-node-rtt clash-node-rtt-btn mh-tabular flex-shrink-0"
+                  :class="[
+                    optionLatencyTierClass(opt),
+                    {
+                      'clash-node-rtt-btn--clickable': showProbe && !probeDisabled && !isOptionTesting(opt),
+                      'clash-node-rtt-btn--untested':
+                        !isOptionTesting(opt) && latencyForOption(opt) === null && !isOptionTimedOut(opt),
+                      'clash-node-rtt-btn--testing': isOptionTesting(opt),
+                    },
+                  ]"
+                  :disabled="!showProbe || probeDisabled || isOptionTesting(opt)"
+                  :title="showProbe ? (probeDisabled && probeHint ? probeHint : t('mh.vpn.groups.checkDelayHint')) : undefined"
+                  :aria-label="`${opt}: ${isOptionTesting(opt) ? t('mh.vpn.groups.testingLabel') : formatOptionLatency(opt)}`"
+                  data-testid="vpn-node-rtt-btn"
+                  @click.stop="onProbeNode(group.name, opt)"
+                  @keydown.stop
                 >
-                  {{ formatOptionLatency(opt) }}
-                </span>
+                  <v-progress-circular
+                    v-if="isOptionTesting(opt)"
+                    indeterminate
+                    :size="12"
+                    :width="2"
+                    color="primary"
+                    data-testid="vpn-node-rtt-spinner"
+                  />
+                  <template v-else-if="latencyForOption(opt) !== null || isOptionTimedOut(opt)">
+                    {{ formatOptionLatency(opt) }}
+                  </template>
+                  <template v-else>
+                    <span class="clash-rtt-dash">—</span>
+                    <span v-if="showProbe && !probeDisabled" class="clash-rtt-check-label">
+                      {{ t('mh.vpn.groups.checkDelay') }}
+                    </span>
+                  </template>
+                </button>
               </div>
-            </button>
+            </div>
           </div>
           <div v-else class="text-caption text-medium-emphasis pa-2">
             {{
@@ -470,15 +550,21 @@ import { useI18n } from 'vue-i18n'
 import {
   BUILTIN_NONE_TEMPLATE,
   DEFAULT_TEMPLATE_PRESET,
+  DELAY_TESTING_SENTINEL,
   GROUP_AUTO_SELECT,
   GROUP_FAILOVER,
   GROUP_LOAD_BALANCE,
   GROUP_NODE_SELECT,
+  IMPLAUSIBLE_DELAY_MS,
   NONE_TEMPLATE_PRESET,
   buildVisibleTemplateGroups,
+  classifyProxyDelay,
+  compareProxyDelayValues,
   formatMultiplierBadge,
   formatProtocolLabel,
+  isPresetProxyName,
   normalizeTemplatePreset,
+  proxyDelayTier,
   validateVpnCustomRuleLine,
   type CustomRuleValidationErrorCode,
   type ResolvedTemplateGroup,
@@ -496,6 +582,8 @@ const props = withDefaults(
     groupSelections: Record<string, string>
     customRules?: string[]
     latenciesByName?: Record<string, number | null>
+    testingNodes?: Record<string, boolean>
+    sortingFrozen?: boolean
     showRulesSection?: boolean
     showProbe?: boolean
     probing?: boolean
@@ -510,6 +598,8 @@ const props = withDefaults(
     templates: () => [],
     customRules: () => [],
     latenciesByName: () => ({}),
+    testingNodes: () => ({}),
+    sortingFrozen: false,
     showRulesSection: false,
     showProbe: false,
     probing: false,
@@ -527,6 +617,7 @@ const emit = defineEmits<{
   (e: 'update:customRules', value: string[]): void
   (e: 'probe'): void
   (e: 'probeGroup', groupName: string): void
+  (e: 'probeNode', groupName: string, member: string): void
   (e: 'syncTemplate'): void
 }>()
 
@@ -537,6 +628,17 @@ function onProbeGroup(groupName: string) {
   // Backwards-compatible fallback for parents that only bind `@probe` (e.g. VpnGatewayTab)
   const vnodeProps = instance?.vnode.props
   if (!vnodeProps?.onProbeGroup && vnodeProps?.onProbe) {
+    emit('probe')
+  }
+}
+
+function onProbeNode(groupName: string, member: string) {
+  if (isPresetOption(member) || !props.showProbe || props.probeDisabled || isOptionTesting(member)) {
+    return
+  }
+  emit('probeNode', groupName, member)
+  const vnodeProps = instance?.vnode.props
+  if (!vnodeProps?.onProbeNode && vnodeProps?.onProbe) {
     emit('probe')
   }
 }
@@ -750,29 +852,80 @@ onUnmounted(() => {
   nodeCardElements.clear()
 })
 
-function latencyForOption(opt: string): number | null {
-  const map = props.latenciesByName
-  if (!map) return null
-  if (typeof map[opt] === 'number' && Number.isFinite(map[opt]) && map[opt] > 0) return map[opt]
-  const stripped = opt.startsWith('📍 ') ? opt.slice(2).trim() : opt
-  if (typeof map[stripped] === 'number' && Number.isFinite(map[stripped]) && map[stripped] > 0) {
-    return map[stripped]
+const committedSortLatencies = ref<Record<string, number | null>>({})
+
+watch(
+  [() => props.latenciesByName, () => props.sortingFrozen],
+  ([latencies, frozen]) => {
+    if (!frozen) {
+      committedSortLatencies.value = { ...(latencies ?? {}) }
+    }
+  },
+  { immediate: true, deep: true },
+)
+
+function stripPinPrefix(opt: string): string {
+  return opt.replace(/^📍\s*/, '').trim()
+}
+
+function isPresetOption(opt: string): boolean {
+  return isPresetProxyName(opt)
+}
+
+function rawLatencyValue(
+  opt: string,
+  map: Record<string, number | null> | undefined,
+): { present: boolean; value: number | null | undefined } {
+  if (!map) return { present: false, value: undefined }
+  if (Object.prototype.hasOwnProperty.call(map, opt)) {
+    return { present: true, value: map[opt] }
   }
-  return null
+  const stripped = stripPinPrefix(opt)
+  if (stripped !== opt && Object.prototype.hasOwnProperty.call(map, stripped)) {
+    return { present: true, value: map[stripped] }
+  }
+  return { present: false, value: undefined }
+}
+
+function isOptionTesting(opt: string): boolean {
+  if (isPresetOption(opt)) return false
+  const tMap = props.testingNodes
+  if (tMap) {
+    if (tMap[opt] === true) return true
+    const stripped = stripPinPrefix(opt)
+    if (stripped !== opt && tMap[stripped] === true) return true
+  }
+  const raw = rawLatencyValue(opt, props.latenciesByName)
+  return raw.present && raw.value === DELAY_TESTING_SENTINEL
+}
+
+function latencyForOption(opt: string): number | null {
+  if (isPresetOption(opt) || isOptionTesting(opt)) return null
+  const raw = rawLatencyValue(opt, props.latenciesByName)
+  if (!raw.present || typeof raw.value !== 'number' || !Number.isFinite(raw.value)) return null
+  if (raw.value <= 0 || raw.value > IMPLAUSIBLE_DELAY_MS) return null
+  return raw.value
 }
 
 function isOptionTimedOut(opt: string): boolean {
-  const map = props.latenciesByName
-  if (!map) return false
-  const stripped = opt.startsWith('📍 ') ? opt.slice(2).trim() : opt
-  const hasOpt = Object.prototype.hasOwnProperty.call(map, opt)
-  const hasStripped = Object.prototype.hasOwnProperty.call(map, stripped)
-  if (!hasOpt && !hasStripped) return false
-  const val = hasOpt ? map[opt] : map[stripped]
-  return val === null || !Number.isFinite(val) || val <= 0
+  if (isPresetOption(opt) || isOptionTesting(opt)) return false
+  const raw = rawLatencyValue(opt, props.latenciesByName)
+  if (!raw.present) return false
+  const state = classifyProxyDelay(raw.value)
+  return state === 'timeout' || state === 'error'
+}
+
+function sortDelayValueForOption(
+  opt: string,
+  map: Record<string, number | null> | undefined,
+): number | null | undefined {
+  if (isPresetOption(opt)) return undefined
+  const raw = rawLatencyValue(opt, map)
+  return raw.present ? raw.value : undefined
 }
 
 function isOptionUnavailable(opt: string): boolean {
+  if (isPresetOption(opt)) return false
   const exit = exitByDisplayName.value.get(opt)
   if (exit) {
     if (!exit.online || exit.hardExhausted) return true
@@ -781,7 +934,7 @@ function isOptionUnavailable(opt: string): boolean {
 }
 
 function sortKeyForOption(opt: string): string {
-  return opt.replace(/^📍\s*/, '').trim()
+  return stripPinPrefix(opt)
 }
 
 function visibleOptionsFor(group: ResolvedTemplateGroup): string[] {
@@ -790,14 +943,13 @@ function visibleOptionsFor(group: ResolvedTemplateGroup): string[] {
     : group.options
 
   if (sortMode.value === 'latency') {
-    return [...base].sort((a, b) => {
-      const la = latencyForOption(a)
-      const lb = latencyForOption(b)
-      if (la !== null && lb !== null) return la - lb
-      if (la !== null) return -1
-      if (lb !== null) return 1
-      return 0
-    })
+    const sortMap = props.sortingFrozen ? committedSortLatencies.value : props.latenciesByName
+    return [...base].sort((a, b) =>
+      compareProxyDelayValues(
+        sortDelayValueForOption(a, sortMap),
+        sortDelayValueForOption(b, sortMap),
+      ),
+    )
   }
   if (sortMode.value === 'name') {
     return [...base].sort((a, b) =>
@@ -812,12 +964,11 @@ function visibleOptionsFor(group: ResolvedTemplateGroup): string[] {
 
 function latencyTierClass(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return 'clash-rtt--none'
-  if (ms < 120) return 'clash-rtt--good'
-  if (ms <= 260) return 'clash-rtt--warn'
-  return 'clash-rtt--bad'
+  return `clash-rtt--${proxyDelayTier(ms)}`
 }
 
 function optionLatencyTierClass(opt: string): string {
+  if (isPresetOption(opt) || isOptionTesting(opt)) return 'clash-rtt--none'
   if (isOptionTimedOut(opt)) return 'clash-rtt--bad'
   return latencyTierClass(latencyForOption(opt))
 }
@@ -1144,7 +1295,7 @@ function removeRule(idx: number) {
   box-shadow: 0 0 0 2px rgba(var(--v-theme-primary), 0.24), inset 3px 0 0 rgb(var(--v-theme-primary)) !important;
 }
 
-.clash-node-card:hover:not(:disabled) {
+.clash-node-card:hover:not(.clash-node-card--readonly) {
   border-color: rgba(var(--v-theme-primary), 0.45);
 }
 
@@ -1223,8 +1374,58 @@ function removeRule(idx: number) {
   font-weight: 600;
 }
 
+.clash-node-rtt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 34px;
+  min-height: 20px;
+  padding: 1px 5px;
+  margin: -1px -5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  font-size: inherit;
+  line-height: 1.25;
+  cursor: default;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.clash-node-rtt-btn--clickable {
+  cursor: pointer;
+}
+
+.clash-node-rtt-btn--clickable:hover {
+  background: rgba(var(--v-theme-primary), 0.12);
+}
+
+.clash-node-rtt-btn:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 1px;
+}
+
+.clash-rtt-check-label {
+  display: none;
+  color: rgb(var(--v-theme-primary));
+  font-weight: 500;
+}
+
+.clash-node-card:hover .clash-node-rtt-btn--clickable.clash-node-rtt-btn--untested .clash-rtt-dash,
+.clash-node-rtt-btn--clickable.clash-node-rtt-btn--untested:focus-visible .clash-rtt-dash {
+  display: none;
+}
+
+.clash-node-card:hover .clash-node-rtt-btn--clickable.clash-node-rtt-btn--untested .clash-rtt-check-label,
+.clash-node-rtt-btn--clickable.clash-node-rtt-btn--untested:focus-visible .clash-rtt-check-label {
+  display: inline;
+}
+
 .clash-rtt--good {
   color: rgb(var(--v-theme-success));
+}
+
+.clash-rtt--mid {
+  color: rgb(var(--v-theme-info));
 }
 
 .clash-rtt--warn {

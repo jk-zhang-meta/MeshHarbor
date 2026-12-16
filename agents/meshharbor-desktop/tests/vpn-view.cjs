@@ -332,9 +332,12 @@ function checkStaticContracts() {
   }
 
   // 6. CSS accessibility, overflow, focus ring, Bento grid, sparkline, node card alignment, and dead-selector cleanup.
-  assert.match(cssSrc, /\.clash-rtt-good\s*\{\s*color:\s*var\(--ok\);/);
-  assert.match(cssSrc, /\.clash-rtt-warn\s*\{\s*color:\s*var\(--warn\);/);
-  assert.match(cssSrc, /\.clash-rtt-bad\s*\{\s*color:\s*var\(--error\);/);
+  assert.match(cssSrc, /\.clash-rtt-good\s*\{\s*color:\s*var\(--clash-rtt-good,\s*var\(--ok\)\);/);
+  assert.match(cssSrc, /\.clash-rtt-mid\s*\{\s*color:\s*var\(--clash-rtt-mid,\s*var\(--primary\)\);/);
+  assert.match(cssSrc, /\.clash-rtt-warn\s*\{\s*color:\s*var\(--clash-rtt-warn,\s*var\(--warn\)\);/);
+  assert.match(cssSrc, /\.clash-rtt-bad\s*\{\s*color:\s*var\(--clash-rtt-bad,\s*var\(--error\)\);/);
+  assert.match(cssSrc, /\.clash-rtt-spinner\s*\{/);
+  assert.match(cssSrc, /\.clash-rtt-check\s*\{/);
   assert.match(cssSrc, /\.clash-node-card\s*\{[^}]*align-items:\s*stretch;[^}]*text-align:\s*left;/);
   assert.match(cssSrc, /\.clash-node-top,\s*\.clash-node-meta\s*\{[^}]*width:\s*100%;/);
   assert.match(cssSrc, /\.vpn-rules-payload\s*\{[^}]*min-width:\s*0;[^}]*overflow-wrap:\s*anywhere;/);
@@ -3079,23 +3082,27 @@ async function checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation() {
   assert.ok(detailRows.length >= 1, 'Detail mode renders extra node metadata badges');
   assert.ok(collectText(h.byId.get('vpn-groups-grid')).includes('2.0x'));
 
-  // Per-group Delay Test (⚡) probes exact group WITHOUT collapsing it!
+  // Per-group Delay Test (⚡) probes exact group's non-preset members asynchronously WITHOUT collapsing it!
   const groupProbeBtns = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-probe-btn'));
   assert.ok(groupProbeBtns.length >= 1);
   groupProbeBtns[0].click();
+  h.clock.advance(200);
   await flushMicrotasks();
-  assert.equal(probeCalls.length, 1);
-  assert.equal(probeCalls[0].group, vpnMod.GROUP_NODE_SELECT);
+  assert.ok(probeCalls.length >= 1, 'Per-group probe must invoke cmd_vpn_probe');
+  assert.ok(probeCalls.every((c) => c.group === vpnMod.GROUP_NODE_SELECT), 'Per-group probe must target exact group');
+  assert.ok(probeCalls.every((c) => c.proxy !== 'DIRECT'), 'Per-group probe must NEVER probe preset DIRECT');
   assert.equal(h.api.getState().expandedGroups[vpnMod.GROUP_NODE_SELECT], true, 'Per-group probe must not collapse the group');
 
-  // Clicking latency pill inside a node card probes latency WITHOUT calling cmd_vpn_select_group!
+  // Clicking latency pill inside a node card probes ONLY that single node WITHOUT calling cmd_vpn_select_group!
   const selectCountBeforePing = selectCalls.length;
+  const probeCountBeforeSingle = probeCalls.length;
   const rttPills = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-rtt-pill'));
   assert.ok(rttPills.length >= 1);
   rttPills[0].click();
   await flushMicrotasks();
   assert.equal(selectCalls.length, selectCountBeforePing, 'Clicking latency pill must NOT switch selected node');
-  assert.equal(probeCalls.length, 2, 'Clicking latency pill must invoke cmd_vpn_probe');
+  assert.equal(probeCalls.length, probeCountBeforeSingle + 1, 'Clicking latency pill must invoke cmd_vpn_probe once for that node');
+  assert.equal(probeCalls[probeCalls.length - 1].proxy, rttPills[0].dataset.vpnNodePing, 'Single-node probe must pass exact proxy name');
 
   // Hide Unavailable hides offline (`sg-off`) and timed-out (`hk-01`) node cards!
   h.byId.get('vpn-btn-hide-unavail').click();
@@ -3222,6 +3229,629 @@ async function checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation() {
   assert.equal(h.clock.activeCount(), 0, 'Leaving view must clear all timers including locate highlight timer');
 }
 
+async function checkClashVergeAsyncDelayStreamingAndImmediateGroupSelect() {
+  // 1. Unit verification of exact Clash Verge Rev delay classification & color tier thresholds.
+  assert.equal(vpnMod.classifyDelay(-2, 5000), 'testing');
+  assert.equal(vpnMod.classifyDelay(-1, 5000), 'untested');
+  assert.equal(vpnMod.classifyDelay(null, 5000), 'untested');
+  assert.equal(vpnMod.classifyDelay(NaN, 5000), 'untested');
+  assert.equal(vpnMod.classifyDelay(0, 5000), 'timeout');
+  assert.equal(vpnMod.classifyDelay(5000, 5000), 'timeout');
+  assert.equal(vpnMod.classifyDelay(1e6, 5000), 'error');
+  assert.equal(vpnMod.classifyDelay(1, 5000), 'measured');
+  assert.equal(vpnMod.classifyDelay(4999, 5000), 'measured');
+
+  assert.equal(vpnMod.rttTierClass(42, 5000), 'clash-rtt-good', '< 250ms must be Green (clash-rtt-good)');
+  assert.equal(vpnMod.rttTierClass(249, 5000), 'clash-rtt-good', '249ms must be Green');
+  assert.equal(vpnMod.rttTierClass(250, 5000), 'clash-rtt-mid', '250ms must be Blue (clash-rtt-mid)');
+  assert.equal(vpnMod.rttTierClass(399, 5000), 'clash-rtt-mid', '399ms must be Blue');
+  assert.equal(vpnMod.rttTierClass(400, 5000), 'clash-rtt-warn', '>= 400ms must be Amber warning (NEVER red!)');
+  assert.equal(vpnMod.rttTierClass(1850, 5000), 'clash-rtt-warn', 'Reachable high-latency node must NEVER be red');
+  assert.equal(vpnMod.rttTierClass(0, 5000), 'clash-rtt-bad', 'Timeout (0) must be Red (clash-rtt-bad)');
+  assert.equal(vpnMod.rttTierClass(5000, 5000), 'clash-rtt-bad', '>= timeout must be Red');
+  assert.equal(vpnMod.rttTierClass(1e6, 5000), 'clash-rtt-bad', 'Error (>1e5) must be Red');
+  assert.equal(vpnMod.rttTierClass(-1, 5000), 'clash-rtt-none');
+  assert.equal(vpnMod.rttTierClass(-2, 5000), 'clash-rtt-none');
+
+  for (const preset of ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']) {
+    assert.equal(vpnMod.isPresetProxyName(preset), true, `Preset ${preset} must be recognized`);
+  }
+  assert.equal(vpnMod.isPresetProxyName('📍 node-a'), false);
+
+  // 2. Per-node async streaming, single-node probe isolation, preset exclusion, color tiers,
+  //    frozen sort during batch, and immediate group selection (even when VPN is STOPPED!).
+  const probeCalls = [];
+  const selectCalls = [];
+  const profileSaveCalls = [];
+  const pendingByProxy = new Map();
+  let useDeferredMode = true;
+  let runningState = false; // Start with VPN STOPPED to prove immediate group switching works when stopped!
+  let selectedMember = '📍 node-a';
+
+  const customTpl = {
+    id: 'xboard',
+    name: 'CVR Test',
+    description: 'Fixture with REJECT + DIRECT presets',
+    sha256: 'cvr-test-sha',
+    updated_at: '2026-12-16T00:00:00Z',
+    is_default: true,
+    groups: [
+      {
+        name: vpnMod.GROUP_ADBLOCK,
+        category: 'base',
+        default_target: 'REJECT',
+        preferred_candidates: ['REJECT', 'DIRECT'],
+        offer_direct: true,
+        offer_reject: true,
+        manual_only: false,
+      },
+    ],
+    rules: ['MATCH,' + vpnMod.GROUP_NODE_SELECT],
+  };
+
+  const makeTopo = () => defaultTopology({
+    exits: [
+      { node_id: 'ea', name: 'node-a', region: 'JP', region_label: '🇯🇵 日本', online: true },
+      { node_id: 'eb', name: 'node-b', region: 'HK', region_label: '🇭🇰 香港', online: true },
+      { node_id: 'es', name: 'node-slow', region: 'US', region_label: '🇺🇸 美国', online: true },
+      { node_id: 'ed', name: 'node-dead', region: 'SG', region_label: '🇸🇬 新加坡', online: true },
+    ],
+    regions: [],
+    profile: {
+      route_mode: 'rule',
+      template_preset: 'xboard',
+      group_selections: { [vpnMod.GROUP_NODE_SELECT]: selectedMember },
+      custom_rules: [],
+      adblock_enabled: true,
+      cn_bypass: true,
+      ipv6_policy: 'prefer_ipv4',
+      revision: 3,
+    },
+    available_templates: [
+      { id: 'xboard', name: 'CVR Test', description: '', group_count: 1, rule_count: 1, sha256: 'cvr-test-sha', is_default: true },
+    ],
+  });
+
+  const makeStatus = () => defaultStatus({
+    running: runningState,
+    gateway_mode: runningState ? 'proxy' : 'off',
+    template_preset: 'xboard',
+    template_sha256: 'cvr-test-sha',
+    active_paths: [],
+    groups: {
+      groups: [
+        {
+          name: vpnMod.GROUP_NODE_SELECT,
+          type: 'select',
+          selected: selectedMember,
+          members: [
+            { name: '📍 node-a', rtt_ms: null },
+            { name: '📍 node-b', rtt_ms: null },
+            { name: '📍 node-slow', rtt_ms: null },
+            { name: '📍 node-dead', rtt_ms: null },
+            { name: 'DIRECT', rtt_ms: null },
+          ],
+        },
+        {
+          name: vpnMod.GROUP_ADBLOCK,
+          type: 'select',
+          selected: 'REJECT',
+          members: [
+            { name: 'REJECT', rtt_ms: null },
+            { name: 'DIRECT', rtt_ms: null },
+          ],
+        },
+      ],
+    },
+  });
+
+  const controlledNodes = new Set(['📍 node-a', '📍 node-b', '📍 node-slow', '📍 node-dead']);
+
+  const h = createHarness({
+    i18n: i18nMod,
+    invoke: async (cmd, payload) => {
+      if (cmd === 'cmd_vpn_topology') return makeTopo();
+      if (cmd === 'cmd_vpn_status') return makeStatus();
+      if (cmd === 'cmd_vpn_template_get') return customTpl;
+      if (cmd === 'cmd_vpn_apply') return makeStatus();
+      if (cmd === 'cmd_vpn_select_group') {
+        selectCalls.push(payload);
+        selectedMember = payload.member;
+        return makeStatus();
+      }
+      if (cmd === 'cmd_vpn_profile_save') {
+        profileSaveCalls.push(payload.profile);
+        return Object.assign({}, payload.profile, { revision: 4 });
+      }
+      if (cmd === 'cmd_vpn_probe') {
+        probeCalls.push(payload);
+        if (useDeferredMode && controlledNodes.has(payload.proxy)) {
+          const d = makeDeferred();
+          const list = pendingByProxy.get(payload.proxy) || [];
+          list.push(d);
+          pendingByProxy.set(payload.proxy, list);
+          return d.promise;
+        }
+        return [{ target: payload.proxy, ok: true, rtt_ms: 55 }];
+      }
+      return {};
+    },
+  });
+
+  h.setView('vpn');
+  await flushMicrotasks();
+  h.api.switchTab('proxies');
+  // Expand AdBlock group as well so REJECT card renders alongside DIRECT!
+  h.api.getState().expandedGroups[vpnMod.GROUP_ADBLOCK] = true;
+  h.api.renderActiveTab(false);
+  await flushMicrotasks();
+
+  // Save & Apply must be hidden when draft is clean!
+  assert.equal(h.byId.get('vpn-btn-save').hidden, true, 'Clean state must hide Save & Apply');
+
+  // Preset cards (DIRECT, REJECT) MUST NOT render .clash-rtt-pill latency badges!
+  const findCard = (name) => findElements(
+    h.byId.get('vpn-groups-grid'),
+    (el) => el.classList.contains('clash-node-card') && el.dataset.vpnNode === name,
+  )[0];
+  const findPill = (name) => findElements(
+    h.byId.get('vpn-groups-grid'),
+    (el) => el.classList.contains('clash-rtt-pill') && el.dataset.vpnNodePing === name,
+  )[0];
+
+  assert.ok(findCard('DIRECT'), 'DIRECT card should render');
+  assert.ok(findCard('REJECT'), 'REJECT card should render');
+  assert.equal(findPill('DIRECT'), undefined, 'Preset DIRECT must NOT render a latency pill');
+  assert.equal(findPill('REJECT'), undefined, 'Preset REJECT must NOT render a latency pill');
+
+  // Untested non-preset card renders `—` + hover `Check` affordance.
+  const initPillA = findPill('📍 node-a');
+  assert.ok(initPillA, 'Non-preset node-a must render a latency pill');
+  assert.equal(initPillA.dataset.delayState, 'untested');
+  assert.ok(initPillA.classList.contains('is-untested'));
+  assert.ok(findElements(initPillA, (el) => el.classList.contains('clash-rtt-dash')).length === 1);
+  assert.ok(findElements(initPillA, (el) => el.classList.contains('clash-rtt-check') && el.textContent === 'Check').length === 1);
+
+  // Calling runSingleNodeProbe on presets DIRECT / REJECT sends ZERO IPC!
+  await h.api.runSingleNodeProbe(vpnMod.GROUP_NODE_SELECT, 'DIRECT');
+  await h.api.runSingleNodeProbe(vpnMod.GROUP_ADBLOCK, 'REJECT');
+  assert.equal(probeCalls.length, 0, 'Presets DIRECT/REJECT must NEVER trigger cmd_vpn_probe');
+
+  // Enable latency sort BEFORE streaming to prove sort order is frozen during active batch!
+  h.sortBtns.find((b) => b.dataset.vpnSort === 'latency').click();
+  await flushMicrotasks();
+
+  // Trigger Group ⚡ probe on 🚀 节点选择 (async streaming)!
+  const groupProbeBtn = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-probe-btn'))[0];
+  const nodeOrderInMainGroup = () => {
+    const mainCard = findElements(
+      h.byId.get('vpn-groups-grid'),
+      (el) => el.classList.contains('clash-group-card') && el.dataset.vpnGroupName === vpnMod.GROUP_NODE_SELECT,
+    )[0];
+    return findElements(mainCard, (el) => el.classList.contains('clash-node-card')).map((el) => el.dataset.vpnNode);
+  };
+  const orderBeforeBatch = nodeOrderInMainGroup();
+  const replaceCountBeforeBatch = h.byId.get('vpn-groups-grid').replaceCount;
+  groupProbeBtn.click();
+  // Advance 250ms in small steps so all staggered workers launch (including second wave after fast sub-groups settle!).
+  for (let i = 0; i < 5; i++) {
+    h.clock.advance(100);
+    await flushMicrotasks();
+  }
+
+  // Immediately ALL 4 non-preset nodes are marked -2 (testing) with spinners, and ZERO presets were probed!
+  assert.equal(h.api.getState().activeProbeBatches, 1);
+  for (const nm of ['📍 node-a', '📍 node-b', '📍 node-slow', '📍 node-dead']) {
+    assert.equal(h.api.getState().delayMap[nm], -2, `${nm} must be marked -2 (testing) immediately`);
+    const pill = findPill(nm);
+    assert.ok(pill.classList.contains('is-testing'), `${nm} pill must show is-testing spinner`);
+    assert.equal(findElements(pill, (el) => el.classList.contains('clash-rtt-spinner')).length, 1);
+  }
+  assert.ok(probeCalls.every((c) => !vpnMod.isPresetProxyName(c.proxy)), 'Batch probe must NEVER probe preset proxies');
+  assert.ok(probeCalls.every((c) => c.url === vpnMod.DEFAULT_LATENCY_TEST_URL && c.timeoutMs === 5000), 'Probe must pass default CVR url & timeoutMs');
+  assert.equal(h.byId.get('vpn-groups-grid').replaceCount, replaceCountBeforeBatch, 'Starting batch must update spinners in-place with ZERO grid teardown');
+
+  // Resolve node-a FIRST (10ms) while node-b is STILL unresolved!
+  pendingByProxy.get('📍 node-a')[0].resolve([{ target: '📍 node-a', ok: true, rtt_ms: 42 }]);
+  await flushMicrotasks();
+
+  // node-a MUST render 42 ms (Green) IMMEDIATELY while node-b STILL shows testing spinner (-2)!
+  const pillAAfter = findPill('📍 node-a');
+  const pillBStill = findPill('📍 node-b');
+  assert.equal(pillAAfter.textContent, '42 ms', 'Fast node A must stream its result immediately before slow node B');
+  assert.ok(pillAAfter.classList.contains('clash-rtt-good'), '42 ms must render Green (clash-rtt-good)');
+  assert.equal(pillAAfter.dataset.delayState, 'measured');
+  assert.equal(h.api.getState().delayMap['📍 node-b'], -2, 'Slow node B must remain -2 while in-flight');
+  assert.ok(pillBStill.classList.contains('is-testing'), 'Slow node B must still show testing spinner');
+  assert.equal(h.byId.get('vpn-groups-grid').replaceCount, replaceCountBeforeBatch, 'Streaming updates must patch DOM in-place (ZERO grid teardown!)');
+
+  // Resolve node-b (310ms -> Blue clash-rtt-mid) and node-slow (520ms -> Amber clash-rtt-warn, NEVER red!).
+  pendingByProxy.get('📍 node-b')[0].resolve([{ target: '📍 node-b', ok: true, rtt_ms: 310 }]);
+  pendingByProxy.get('📍 node-slow')[0].resolve([{ target: '📍 node-slow', ok: true, rtt_ms: 520 }]);
+  await flushMicrotasks();
+
+  assert.equal(findPill('📍 node-b').textContent, '310 ms');
+  assert.ok(findPill('📍 node-b').classList.contains('clash-rtt-mid'), '310 ms must render Blue (clash-rtt-mid)');
+  assert.equal(findPill('📍 node-slow').textContent, '520 ms');
+  assert.ok(findPill('📍 node-slow').classList.contains('clash-rtt-warn'), '520 ms must render Amber (clash-rtt-warn), NEVER red');
+  assert.equal(findPill('📍 node-slow').classList.contains('clash-rtt-bad'), false);
+
+  // Even if renderActiveTab runs mid-batch while sort === 'latency', frozen order MUST prevent reshuffling under cursor!
+  h.api.renderActiveTab(false);
+  assert.deepEqual(nodeOrderInMainGroup(), orderBeforeBatch, 'Latency sort must stay frozen while activeProbeBatches > 0');
+
+  // Dead node times out on attempt 1 -> triggers 1 silent automatic retry before publishing Timeout!
+  pendingByProxy.get('📍 node-dead')[0].resolve([{ target: '📍 node-dead', ok: false, rtt_ms: null, error: 'timeout' }]);
+  await flushMicrotasks();
+  assert.equal(pendingByProxy.get('📍 node-dead').length, 2, 'Transient timeout must trigger 1 silent automatic retry');
+  assert.equal(h.api.getState().delayMap['📍 node-dead'], -2, 'Dead node must still show testing during silent retry');
+
+  // Attempt 2 also times out -> settles to red Timeout (clash-rtt-bad), batch finishes and releases sort freeze!
+  pendingByProxy.get('📍 node-dead')[1].resolve([{ target: '📍 node-dead', ok: false, rtt_ms: null, error: 'timeout' }]);
+  await flushMicrotasks();
+
+  assert.equal(h.api.getState().activeProbeBatches, 0, 'Batch must settle when all workers finish');
+  assert.equal(findPill('📍 node-dead').textContent, 'Timeout');
+  assert.ok(findPill('📍 node-dead').classList.contains('clash-rtt-bad'), 'Timeout must render Red (clash-rtt-bad)');
+  const settledOrder = nodeOrderInMainGroup();
+  assert.ok(
+    settledOrder.indexOf('📍 node-a') < settledOrder.indexOf('📍 node-b') &&
+    settledOrder.indexOf('📍 node-b') < settledOrder.indexOf('📍 node-slow') &&
+    settledOrder.indexOf('📍 node-slow') < settledOrder.indexOf('📍 node-dead'),
+    'After batch settles, latency sort must order measured ascending then Timeout',
+  );
+
+  // 3. Single-node click probes ONLY that node (and allows concurrent clicks on another node + IPC error -> red Error!).
+  const callsBeforeSingle = probeCalls.length;
+  pendingByProxy.clear();
+  findPill('📍 node-a').click();
+  await flushMicrotasks();
+  assert.equal(probeCalls.length, callsBeforeSingle + 1, 'Single-node click must invoke cmd_vpn_probe once');
+  assert.equal(probeCalls[probeCalls.length - 1].proxy, '📍 node-a');
+  assert.equal(h.api.getState().delayMap['📍 node-a'], -2);
+  assert.equal(h.api.getState().delayMap['📍 node-b'], 310, 'Single-node click must NOT touch other nodes');
+
+  // Clicking node-b's pill while node-a is still in-flight is allowed (per-node lock, NOT global lockout!).
+  findPill('📍 node-b').click();
+  await flushMicrotasks();
+  assert.equal(probeCalls.length, callsBeforeSingle + 2, 'Concurrent single-node click on node-b must NOT be blocked by node-a');
+  assert.equal(probeCalls[probeCalls.length - 1].proxy, '📍 node-b');
+  pendingByProxy.get('📍 node-a')[0].resolve([{ target: '📍 node-a', ok: true, rtt_ms: 28 }]);
+  pendingByProxy.get('📍 node-b')[0].reject(new Error('IPC error'));
+  await flushMicrotasks();
+  assert.equal(findPill('📍 node-a').textContent, '28 ms');
+  assert.equal(findPill('📍 node-b').textContent, 'Error');
+  assert.ok(findPill('📍 node-b').classList.contains('clash-rtt-bad'), 'IPC error must render Red Error');
+  assert.equal(findPill('📍 node-b').dataset.delayState, 'error');
+
+  // 4. Immediate Group Selection when VPN is STOPPED — ZERO Save & Apply required!
+  assert.equal(h.api.getState().localStatus.running, false, 'Verify VPN is currently stopped');
+  findCard('📍 node-b').click();
+  // Even BEFORE cmd_vpn_select_group finishes: draft.dirty is FALSE and Save & Apply stays hidden!
+  assert.equal(h.api.getDraft().group_selections[vpnMod.GROUP_NODE_SELECT], '📍 node-b', 'Optimistic selection must update immediately');
+  assert.equal(h.api.getDraft().dirty, false, 'Group switch must NEVER set draft.dirty = true');
+  assert.equal(h.byId.get('vpn-btn-save').hidden, true, 'Group switch must NEVER reveal Save & Apply');
+  await flushMicrotasks();
+  assert.equal(selectCalls.length, 1, 'Stopped VPN MUST still immediately call cmd_vpn_select_group');
+  assert.equal(selectCalls[0].group, vpnMod.GROUP_NODE_SELECT);
+  assert.equal(selectCalls[0].member, '📍 node-b');
+  assert.equal(profileSaveCalls.length, 1, 'Group switch should best-effort sync group_selections to cloud profile in background');
+  assert.equal(profileSaveCalls[0].group_selections[vpnMod.GROUP_NODE_SELECT], '📍 node-b');
+  assert.equal(h.api.getDraft().dirty, false, 'After group switch + background sync, draft.dirty stays false');
+  assert.equal(h.byId.get('vpn-btn-save').hidden, true, 'Save & Apply remains hidden');
+
+  // Switching template preset on Proxies also applies immediately without lighting up Save & Apply!
+  await h.api.onTemplatePresetSelected('none');
+  await flushMicrotasks();
+  assert.equal(h.api.getDraft().dirty, false, 'Template preset switch must NOT leave draft dirty');
+  assert.equal(h.byId.get('vpn-btn-save').hidden, true);
+
+  // Editing an actual Settings field DOES mark draft dirty and reveal Save & Apply!
+  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
+  assert.equal(h.api.getDraft().dirty, true);
+  assert.equal(h.byId.get('vpn-btn-save').hidden, false, 'Unsaved Settings edit must reveal Save & Apply');
+  assert.equal(h.byId.get('vpn-btn-save').classList.contains('primary'), true);
+
+  // 5. Cancellation / session-epoch guard on view leave: late probe responses ignored, zero active timers!
+  pendingByProxy.clear();
+  findPill('📍 node-a').click();
+  await flushMicrotasks();
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0, 'Leaving VPN view must clear all probe & poll timers');
+  pendingByProxy.get('📍 node-a')[0].resolve([{ target: '📍 node-a', ok: true, rtt_ms: 999 }]);
+  await flushMicrotasks();
+  assert.notEqual(h.api.getState().delayMap['📍 node-a'], 999, 'Late probe result after view leave must be ignored');
+}
+
+async function checkSerializedProfileSyncConflictRebaseAndPerTargetProbeGenerations() {
+  let profileRev = 10;
+  let serverSelections = {
+    [vpnMod.GROUP_NODE_SELECT]: '📍 node-a',
+    [vpnMod.GROUP_ADBLOCK]: 'REJECT',
+  };
+  const selectDeferreds = [];
+  const profileSaveDeferreds = [];
+  const applyReqs = [];
+  let topoFetches = 0;
+
+  const probeDeferredsByProxy = new Map();
+  const customTpl = {
+    id: 'xboard',
+    name: 'Race Test',
+    description: 'Race test template',
+    sha256: 'race-test-sha',
+    updated_at: '2026-12-16T00:00:00Z',
+    is_default: true,
+    groups: [
+      {
+        name: vpnMod.GROUP_ADBLOCK,
+        category: 'base',
+        default_target: 'REJECT',
+        preferred_candidates: ['REJECT', 'DIRECT'],
+        offer_direct: true,
+        offer_reject: true,
+        manual_only: false,
+      },
+    ],
+    rules: ['MATCH,' + vpnMod.GROUP_NODE_SELECT],
+  };
+  const makeTopo = () => defaultTopology({
+    exits: [
+      { node_id: 'ex-a', name: 'node-a', region: 'HK', region_label: '🇭🇰 香港', online: true },
+      { node_id: 'ex-b', name: 'node-b', region: 'JP', region_label: '🇯🇵 日本', online: true },
+    ],
+    regions: [],
+    profile: {
+      route_mode: 'rule',
+      template_preset: 'xboard',
+      group_selections: Object.assign({}, serverSelections),
+      custom_rules: [],
+      adblock_enabled: true,
+      cn_bypass: true,
+      ipv6_policy: 'prefer_ipv4',
+      revision: profileRev,
+    },
+    available_templates: [
+      { id: 'xboard', name: 'Race Test', description: '', group_count: 1, rule_count: 1, sha256: 'race-test-sha', is_default: true },
+    ],
+  });
+
+  const liveSelections = Object.assign({}, serverSelections);
+  const makeStatus = () => defaultStatus({
+    running: true,
+    gateway_mode: 'proxy',
+    template_preset: 'xboard',
+    template_sha256: 'race-test-sha',
+    groups: {
+      groups: [
+        {
+          name: vpnMod.GROUP_NODE_SELECT,
+          type: 'select',
+          selected: liveSelections[vpnMod.GROUP_NODE_SELECT],
+          members: [{ name: '📍 node-a' }, { name: '📍 node-b' }, { name: 'DIRECT' }],
+        },
+        {
+          name: vpnMod.GROUP_ADBLOCK,
+          type: 'select',
+          selected: liveSelections[vpnMod.GROUP_ADBLOCK],
+          members: [{ name: 'REJECT' }, { name: 'DIRECT' }],
+        },
+      ],
+    },
+  });
+
+  const h = createHarness({
+    i18n: i18nMod,
+    invoke: async (cmd, payload) => {
+      if (cmd === 'cmd_vpn_topology') {
+        topoFetches += 1;
+        return makeTopo();
+      }
+      if (cmd === 'cmd_vpn_status') return makeStatus();
+      if (cmd === 'cmd_vpn_templates') return [];
+      if (cmd === 'cmd_vpn_template_get') return customTpl;
+      if (cmd === 'cmd_vpn_ip_info') return { ip: '1.1.1.1' };
+      if (cmd === 'cmd_vpn_select_group') {
+        const d = makeDeferred();
+        selectDeferreds.push({ payload, d });
+        return d.promise;
+      }
+      if (cmd === 'cmd_vpn_profile_save') {
+        const d = makeDeferred();
+        profileSaveDeferreds.push({ payload: payload.profile, d });
+        return d.promise;
+      }
+      if (cmd === 'cmd_vpn_apply') {
+        applyReqs.push(payload.req);
+        return makeStatus();
+      }
+      if (cmd === 'cmd_vpn_probe') {
+        const d = makeDeferred();
+        const k = payload.proxy || payload.group;
+        if (!probeDeferredsByProxy.has(k)) probeDeferredsByProxy.set(k, []);
+        probeDeferredsByProxy.get(k).push(d);
+        return d.promise;
+      }
+      return {};
+    },
+  });
+
+  h.setView('vpn');
+  await flushMicrotasks();
+  h.api.switchTab('proxies');
+  h.api.getState().expandedGroups[vpnMod.GROUP_ADBLOCK] = true;
+  h.api.renderActiveTab(false);
+  await flushMicrotasks();
+
+  const findCardInGroup = (groupName, nodeName) => {
+    const grp = findElements(
+      h.byId.get('vpn-groups-grid'),
+      (el) => el.classList.contains('clash-group-card') && el.dataset.vpnGroupName === groupName,
+    )[0];
+    return findElements(
+      grp,
+      (el) => el.classList.contains('clash-node-card') && el.dataset.vpnNode === nodeName,
+    )[0];
+  };
+  const findPill = (name) => findElements(
+    h.byId.get('vpn-groups-grid'),
+    (el) => el.classList.contains('clash-rtt-pill') && el.dataset.vpnNodePing === name,
+  )[0];
+
+  // 1. P1 #3a: Click Group A (Node Select -> node-b) AND Group B (AdBlock -> DIRECT) concurrently.
+  //    Group A confirms first while Group B is STILL in-flight (unconfirmed).
+  //    Background profile save MUST NOT leak unconfirmed Group B ('DIRECT')!
+  findCardInGroup(vpnMod.GROUP_NODE_SELECT, '📍 node-b').click();
+  findCardInGroup(vpnMod.GROUP_ADBLOCK, 'DIRECT').click();
+  await flushMicrotasks();
+  assert.equal(selectDeferreds.length, 2);
+
+  // Confirm ONLY Group A!
+  liveSelections[vpnMod.GROUP_NODE_SELECT] = '📍 node-b';
+  selectDeferreds[0].d.resolve(makeStatus());
+  await flushMicrotasks();
+
+  assert.equal(profileSaveDeferreds.length, 1, 'Only one serialized background profile save must be in flight');
+  assert.equal(profileSaveDeferreds[0].payload.expected_revision, 10);
+  assert.equal(profileSaveDeferreds[0].payload.group_selections[vpnMod.GROUP_NODE_SELECT], '📍 node-b');
+  assert.equal(
+    profileSaveDeferreds[0].payload.group_selections[vpnMod.GROUP_ADBLOCK],
+    'REJECT',
+    'Unconfirmed in-flight Group B selection must NOT leak into Group A profile save',
+  );
+
+  // Now Group B confirms WHILE Group A's profile save is STILL in flight!
+  // Single-flight queue MUST NOT launch a second concurrent cmd_vpn_profile_save!
+  liveSelections[vpnMod.GROUP_ADBLOCK] = 'DIRECT';
+  selectDeferreds[1].d.resolve(makeStatus());
+  await flushMicrotasks();
+  assert.equal(
+    profileSaveDeferreds.length,
+    1,
+    'Second group confirmation must coalesce into serialized queue while first save is in flight',
+  );
+
+  // Resolve save #1 -> server rev advances 10 -> 11 -> queue automatically drains save #2 with rev 11!
+  profileRev = 11;
+  serverSelections = Object.assign({}, profileSaveDeferreds[0].payload.group_selections);
+  profileSaveDeferreds[0].d.resolve(Object.assign({}, profileSaveDeferreds[0].payload, { revision: 11 }));
+  await flushMicrotasks();
+
+  assert.equal(profileSaveDeferreds.length, 2, 'Queued save #2 must drain sequentially after save #1');
+  assert.equal(profileSaveDeferreds[1].payload.expected_revision, 11, 'Save #2 must use updated revision 11');
+  assert.equal(profileSaveDeferreds[1].payload.group_selections[vpnMod.GROUP_NODE_SELECT], '📍 node-b');
+  assert.equal(profileSaveDeferreds[1].payload.group_selections[vpnMod.GROUP_ADBLOCK], 'DIRECT');
+
+  // 2. P1 #3b: Save #2 hits a 409 revision conflict (another device bumped rev to 15) ->
+  //    must refresh cmd_vpn_topology once and retry with revision 15 & merged confirmed selections!
+  profileRev = 15;
+  serverSelections = {
+    [vpnMod.GROUP_NODE_SELECT]: '📍 node-a',
+    [vpnMod.GROUP_ADBLOCK]: 'REJECT',
+    '📺 YouTube': '📍 node-a',
+  };
+  const topoBeforeConflict = topoFetches;
+  profileSaveDeferreds[1].d.reject(new Error('vpn profile revision conflict: expected revision 11 (HTTP 409)'));
+  await flushMicrotasks();
+
+  assert.equal(topoFetches, topoBeforeConflict + 1, '409 conflict must refresh topology once');
+  assert.equal(profileSaveDeferreds.length, 3, '409 conflict must retry cmd_vpn_profile_save once');
+  assert.equal(profileSaveDeferreds[2].payload.expected_revision, 15, 'Retry must use refreshed revision 15');
+  assert.equal(profileSaveDeferreds[2].payload.group_selections[vpnMod.GROUP_NODE_SELECT], '📍 node-b');
+  assert.equal(profileSaveDeferreds[2].payload.group_selections[vpnMod.GROUP_ADBLOCK], 'DIRECT');
+  assert.equal(
+    profileSaveDeferreds[2].payload.group_selections['📺 YouTube'],
+    '📍 node-a',
+    'Rebased retry must preserve unrelated group selection from refreshed server profile',
+  );
+  profileRev = 16;
+  serverSelections = Object.assign({}, profileSaveDeferreds[2].payload.group_selections);
+  profileSaveDeferreds[2].d.resolve(Object.assign({}, profileSaveDeferreds[2].payload, { revision: 16 }));
+  await flushMicrotasks();
+
+  // 3. P1 #3c: Overlapping Save & Apply waits for active background sync, uses latest revision,
+  //    and excludes in-flight group switches from cmd_vpn_apply so it never restores stale values!
+  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
+  // Start a new switch on AdBlock -> 'REJECT' (left in-flight while Save & Apply runs!).
+  findCardInGroup(vpnMod.GROUP_ADBLOCK, 'REJECT').click();
+  await flushMicrotasks();
+  assert.equal(selectDeferreds.length, 3);
+
+  const savePromise = h.api.saveLocalSettings();
+  await flushMicrotasks();
+  assert.equal(profileSaveDeferreds.length, 4);
+  assert.equal(profileSaveDeferreds[3].payload.expected_revision, 16);
+  assert.equal(
+    profileSaveDeferreds[3].payload.group_selections[vpnMod.GROUP_ADBLOCK],
+    'DIRECT',
+    'Save & Apply profile write must keep last confirmed AdBlock selection while new switch is in flight',
+  );
+  profileRev = 17;
+  profileSaveDeferreds[3].d.resolve(Object.assign({}, profileSaveDeferreds[3].payload, { revision: 17 }));
+  await savePromise;
+  assert.equal(applyReqs.length, 1);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(applyReqs[0].group_selections, vpnMod.GROUP_ADBLOCK),
+    false,
+    'Save & Apply cmd_vpn_apply must exclude in-flight group so it never overwrites pending click',
+  );
+  assert.equal(applyReqs[0].group_selections[vpnMod.GROUP_NODE_SELECT], '📍 node-b');
+  // Settle the in-flight AdBlock switch cleanly.
+  liveSelections[vpnMod.GROUP_ADBLOCK] = 'REJECT';
+  selectDeferreds[2].d.resolve(makeStatus());
+  await flushMicrotasks();
+  assert.equal(profileSaveDeferreds.length, 5);
+  profileRev = 18;
+  profileSaveDeferreds[4].d.resolve(Object.assign({}, profileSaveDeferreds[4].payload, { revision: 18 }));
+  await flushMicrotasks();
+
+  // 4. P2 #4: Canonical per-target probe generation numbers prevent stale slow completions
+  //    from overwriting newer measurements across overlapping single-node & batch probes!
+  // 4a: Start single-node probe on node-a (gen 1), then start batch probe (gen 2 for node-a).
+  //     Batch resolves 33 ms FIRST; slow single-node resolves 999 ms LATER -> 33 ms MUST win!
+  probeDeferredsByProxy.clear();
+  findPill('📍 node-a').click();
+  await flushMicrotasks();
+  assert.equal(probeDeferredsByProxy.get('📍 node-a').length, 1);
+
+  const groupProbeBtn = findElements(
+    h.byId.get('vpn-groups-grid'),
+    (el) => el.classList.contains('clash-group-probe-btn'),
+  )[0];
+  groupProbeBtn.click();
+  for (let i = 0; i < 4; i++) {
+    h.clock.advance(100);
+    await flushMicrotasks();
+  }
+  assert.equal(probeDeferredsByProxy.get('📍 node-a').length, 2, 'Batch probe launches gen 2 for node-a');
+
+  // Resolve newer batch probe (gen 2) FIRST with 33 ms.
+  probeDeferredsByProxy.get('📍 node-a')[1].resolve([{ target: '📍 node-a', ok: true, rtt_ms: 33 }]);
+  await flushMicrotasks();
+  assert.equal(h.api.getState().delayMap['📍 node-a'], 33);
+
+  // Now resolve older slow single-node probe (gen 1) with 999 ms -> MUST be discarded!
+  probeDeferredsByProxy.get('📍 node-a')[0].resolve([{ target: '📍 node-a', ok: true, rtt_ms: 999 }]);
+  await flushMicrotasks();
+  assert.equal(h.api.getState().delayMap['📍 node-a'], 33, 'Stale single-node probe must NEVER overwrite newer batch result');
+
+  // 4b: Reverse direction — while batch probe (gen 2) is STILL in-flight for node-b,
+  //     click node-b pill directly (gen 3). Single-node resolves 19 ms FIRST;
+  //     older batch resolves 888 ms LATER -> 19 ms MUST win!
+  assert.equal(probeDeferredsByProxy.get('📍 node-b').length, 1);
+  findPill('📍 node-b').click();
+  await flushMicrotasks();
+  assert.equal(probeDeferredsByProxy.get('📍 node-b').length, 2, 'Single-node click launches gen 3 for node-b');
+
+  probeDeferredsByProxy.get('📍 node-b')[1].resolve([{ target: '📍 node-b', ok: true, rtt_ms: 19 }]);
+  await flushMicrotasks();
+  assert.equal(h.api.getState().delayMap['📍 node-b'], 19);
+
+  probeDeferredsByProxy.get('📍 node-b')[0].resolve([{ target: '📍 node-b', ok: true, rtt_ms: 888 }]);
+  await flushMicrotasks();
+  assert.equal(h.api.getState().delayMap['📍 node-b'], 19, 'Stale batch probe must NEVER overwrite newer single-node result');
+}
+
 async function main() {
   checkStaticContracts();
   checkPureHelpers();
@@ -3236,6 +3866,8 @@ async function main() {
   await checkTemplateSyncVsPresetSwitchUnifiedSeq();
   await checkPlanAAdminCarrierQuotaEntryCardsCoreLabelAndHardExhausted();
   await checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation();
+  await checkClashVergeAsyncDelayStreamingAndImmediateGroupSelect();
+  await checkSerializedProfileSyncConflictRebaseAndPerTargetProbeGenerations();
   console.log('vpn-view.cjs: all assertions passed');
 }
 

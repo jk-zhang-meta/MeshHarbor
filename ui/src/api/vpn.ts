@@ -1862,6 +1862,103 @@ export function formatActivePathSummary(
   return parts.join(' · ')
 }
 
+// ── Clash Verge Rev Parity: Proxy Delay Classification & Presets ─────────────
+
+export const DELAY_TESTING_SENTINEL = -2
+export const DELAY_UNTESTED_SENTINEL = -1
+export const DEFAULT_PROXY_PROBE_TIMEOUT_MS = 5000
+export const IMPLAUSIBLE_DELAY_MS = 1e5
+
+export const PRESET_PROXY_NAMES: readonly string[] = [
+  'DIRECT',
+  'REJECT',
+  'REJECT-DROP',
+  'PASS',
+  'COMPATIBLE',
+]
+
+const PRESET_PROXY_NAME_SET = new Set(PRESET_PROXY_NAMES)
+
+export function isPresetProxyName(name: string | null | undefined): boolean {
+  const normalized = (name ?? '').trim().toUpperCase()
+  return normalized.length > 0 && PRESET_PROXY_NAME_SET.has(normalized)
+}
+
+export type ProxyDelayState = 'testing' | 'untested' | 'error' | 'timeout' | 'measured'
+export type ProxyDelayTier = 'good' | 'mid' | 'warn' | 'bad' | 'none'
+
+/**
+ * Classifies a proxy delay sample following Clash Verge Rev semantics:
+ * - `-2` -> testing
+ * - `undefined` or `< 0` (except `-2`) -> untested
+ * - `null` or `0` -> timeout
+ * - `> 1e5` -> error
+ * - any finite positive measurement `0 < ms <= 1e5` -> measured
+ */
+export function classifyProxyDelay(delay: number | null | undefined): ProxyDelayState {
+  if (delay === undefined) return 'untested'
+  if (delay === null) return 'timeout'
+  if (!Number.isFinite(delay)) return 'untested'
+  if (delay === DELAY_TESTING_SENTINEL) return 'testing'
+  if (delay < 0) return 'untested'
+  if (delay > IMPLAUSIBLE_DELAY_MS) return 'error'
+  if (delay === 0) return 'timeout'
+  return 'measured'
+}
+
+/**
+ * Exact Clash Verge Rev color tier mapping:
+ * - measured `< 250ms` -> `'good'` (green)
+ * - measured `250..399ms` -> `'mid'` (blue)
+ * - measured `>= 400ms` -> `'warn'` (amber/orange, NEVER red for a reachable node)
+ * - timeout / error -> `'bad'` (red)
+ * - untested / testing -> `'none'`
+ */
+export function proxyDelayTier(delay: number | null | undefined): ProxyDelayTier {
+  const state = classifyProxyDelay(delay)
+  switch (state) {
+    case 'untested':
+    case 'testing':
+      return 'none'
+    case 'timeout':
+    case 'error':
+      return 'bad'
+    case 'measured': {
+      const ms = delay as number
+      if (ms >= 400) return 'warn'
+      if (ms >= 250) return 'mid'
+      return 'good'
+    }
+  }
+}
+
+function delayStateSortRank(state: ProxyDelayState): number {
+  switch (state) {
+    case 'measured':
+      return 0
+    case 'timeout':
+      return 1
+    case 'error':
+      return 2
+    case 'testing':
+      return 3
+    case 'untested':
+      return 4
+  }
+}
+
+export function compareProxyDelayValues(
+  a: number | null | undefined,
+  b: number | null | undefined,
+): number {
+  const stateA = classifyProxyDelay(a)
+  const stateB = classifyProxyDelay(b)
+  const rankDiff = delayStateSortRank(stateA) - delayStateSortRank(stateB)
+  if (rankDiff !== 0) return rankDiff
+  if (stateA !== 'measured') return 0
+  return (a as number) - (b as number)
+}
+
 // ── REST API client ──────────────────────────────────────────────────────────
 
 export const vpnApi = {

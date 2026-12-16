@@ -4773,6 +4773,11 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    fn notify_invitations_updated(&self) {
+        self.bump_config();
+        self.bump_status();
+    }
+
     async fn service_expose(
         &self,
         name: &str,
@@ -5022,14 +5027,32 @@ impl LocalApiState for DaemonState {
     }
 
     async fn vpn_probe(&self, group: &str) -> Response {
+        self.vpn_probe_with_options(group, None, None, None).await
+    }
+
+    async fn vpn_probe_with_options(
+        &self,
+        group: &str,
+        proxy: Option<&str>,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Response {
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
                 message: "Smart VPN runtime is not available on this daemon".into(),
             };
         };
-        match vpn.local_probe(group).await {
+        let is_single_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
+        match vpn
+            .local_probe_with_options(group, proxy, url, timeout_ms)
+            .await
+        {
             Ok(items) => {
-                self.bump_vpn();
+                // Skip event-revision bumps for per-node async streaming probes so
+                // concurrent Test All completions do not trigger redundant status-poll storms.
+                if !is_single_proxy {
+                    self.bump_vpn();
+                }
                 Response::VpnProbe(items)
             }
             Err(e) => Response::Error {
@@ -7624,6 +7647,7 @@ pub async fn reconcile_pending_feature_acks_once(
                             &ack.agent_id,
                             ack.expected_revision,
                         );
+                        state.notify_invitations_updated();
                     }
                     break;
                 }
@@ -7665,6 +7689,7 @@ pub async fn reconcile_pending_feature_acks_once(
                 &ack.agent_id,
                 ack.expected_revision,
             );
+            state.notify_invitations_updated();
             continue;
         };
 
@@ -7719,6 +7744,7 @@ pub async fn reconcile_pending_feature_acks_once(
                     .await
                     {
                         Ok(_) => {
+                            state.notify_invitations_updated();
                             if let Some(ref r) = restart
                                 && r.supervision().restart_by() == "supervisor"
                                 && r.arm_from_within(
@@ -7732,6 +7758,7 @@ pub async fn reconcile_pending_feature_acks_once(
                             }
                         }
                         Err(e) => {
+                            state.notify_invitations_updated();
                             tracing::warn!(
                                 invite_id = %ack.invite_id,
                                 agent_id = %ack.agent_id,
@@ -7741,27 +7768,71 @@ pub async fn reconcile_pending_feature_acks_once(
                         }
                     }
                 } else {
-                    let _ = device_invite::clear_pending_cleanup(
-                        &config_path,
-                        &ack.invite_id,
-                        &ack.agent_id,
-                    );
-                    let _ = device_invite::clear_pending_feature_ack(
-                        &config_path,
-                        &ack.invite_id,
-                        &ack.agent_id,
-                        ack.expected_revision,
-                    );
-                    if let Ok(updated) = device_invite::self_status(&server, &token).await {
-                        let _g = write_lock.lock().await;
-                        let _ = device_invite::with_config_lock(&config_path, || {
-                            device_invite::write_marker_for(
+                    match device_invite::self_status(&server, &token).await {
+                        Ok(updated) => {
+                            let marker_res = {
+                                let _g = write_lock.lock().await;
+                                device_invite::with_config_lock(&config_path, || {
+                                    device_invite::write_marker_for(
+                                        &config_path,
+                                        &ack.agent_id,
+                                        primary,
+                                        updated.as_ref(),
+                                    )
+                                })
+                            };
+                            let _ = device_invite::clear_pending_cleanup(
                                 &config_path,
+                                &ack.invite_id,
                                 &ack.agent_id,
-                                primary,
-                                updated.as_ref(),
-                            )
-                        });
+                            );
+                            match marker_res {
+                                Ok(()) => {
+                                    let _ = device_invite::clear_pending_feature_ack(
+                                        &config_path,
+                                        &ack.invite_id,
+                                        &ack.agent_id,
+                                        ack.expected_revision,
+                                    );
+                                    state.notify_invitations_updated();
+                                }
+                                Err(marker_err) => {
+                                    tracing::warn!(
+                                        invite_id = %ack.invite_id,
+                                        agent_id = %ack.agent_id,
+                                        revision = ack.expected_revision,
+                                        error = %marker_err,
+                                        "deferred feature ACK succeeded, but local marker refresh failed; preserving pending ACK for retry"
+                                    );
+                                    any_retryable = true;
+                                }
+                            }
+                        }
+                        Err(status_err) => {
+                            if error_indicates_auth_rejected(&status_err) {
+                                let _ = device_invite::clear_pending_feature_ack(
+                                    &config_path,
+                                    &ack.invite_id,
+                                    &ack.agent_id,
+                                    ack.expected_revision,
+                                );
+                                state.notify_invitations_updated();
+                            } else {
+                                let _ = device_invite::clear_pending_cleanup(
+                                    &config_path,
+                                    &ack.invite_id,
+                                    &ack.agent_id,
+                                );
+                                tracing::warn!(
+                                    invite_id = %ack.invite_id,
+                                    agent_id = %ack.agent_id,
+                                    revision = ack.expected_revision,
+                                    error = %status_err,
+                                    "deferred feature ACK succeeded, but follow-up self_status failed; preserving pending ACK for retry"
+                                );
+                                any_retryable = true;
+                            }
+                        }
                     }
                 }
             }
@@ -7782,21 +7853,38 @@ pub async fn reconcile_pending_feature_acks_once(
                                 && g.revocation_pending
                         });
                         if !still_pending {
-                            let _ = device_invite::clear_pending_feature_ack(
-                                &config_path,
-                                &ack.invite_id,
-                                &ack.agent_id,
-                                ack.expected_revision,
-                            );
-                            let _g = write_lock.lock().await;
-                            let _ = device_invite::with_config_lock(&config_path, || {
-                                device_invite::write_marker_for(
-                                    &config_path,
-                                    &ack.agent_id,
-                                    primary,
-                                    Some(&info),
-                                )
-                            });
+                            let marker_res = {
+                                let _g = write_lock.lock().await;
+                                device_invite::with_config_lock(&config_path, || {
+                                    device_invite::write_marker_for(
+                                        &config_path,
+                                        &ack.agent_id,
+                                        primary,
+                                        Some(&info),
+                                    )
+                                })
+                            };
+                            match marker_res {
+                                Ok(()) => {
+                                    let _ = device_invite::clear_pending_feature_ack(
+                                        &config_path,
+                                        &ack.invite_id,
+                                        &ack.agent_id,
+                                        ack.expected_revision,
+                                    );
+                                    state.notify_invitations_updated();
+                                }
+                                Err(marker_err) => {
+                                    tracing::warn!(
+                                        invite_id = %ack.invite_id,
+                                        agent_id = %ack.agent_id,
+                                        revision = ack.expected_revision,
+                                        error = %marker_err,
+                                        "deferred feature ACK: confirmed non-pending on server, but local marker refresh failed; preserving pending ACK for retry"
+                                    );
+                                    any_retryable = true;
+                                }
+                            }
                         } else {
                             tracing::warn!(
                                 invite_id = %ack.invite_id,
@@ -7809,18 +7897,45 @@ pub async fn reconcile_pending_feature_acks_once(
                         }
                     }
                     Ok(None) => {
-                        // Server confirmed enrollment is no longer temporary.
+                        // Server confirmed enrollment is no longer temporary: remove
+                        // the local temporary marker FIRST before clearing pending work.
+                        let marker_res = {
+                            let _g = write_lock.lock().await;
+                            device_invite::with_config_lock(&config_path, || {
+                                device_invite::write_marker_for(
+                                    &config_path,
+                                    &ack.agent_id,
+                                    primary,
+                                    None,
+                                )
+                            })
+                        };
                         let _ = device_invite::clear_pending_cleanup(
                             &config_path,
                             &ack.invite_id,
                             &ack.agent_id,
                         );
-                        let _ = device_invite::clear_pending_feature_ack(
-                            &config_path,
-                            &ack.invite_id,
-                            &ack.agent_id,
-                            ack.expected_revision,
-                        );
+                        match marker_res {
+                            Ok(()) => {
+                                let _ = device_invite::clear_pending_feature_ack(
+                                    &config_path,
+                                    &ack.invite_id,
+                                    &ack.agent_id,
+                                    ack.expected_revision,
+                                );
+                                state.notify_invitations_updated();
+                            }
+                            Err(marker_err) => {
+                                tracing::warn!(
+                                    invite_id = %ack.invite_id,
+                                    agent_id = %ack.agent_id,
+                                    revision = ack.expected_revision,
+                                    error = %marker_err,
+                                    "deferred feature ACK: server confirmed non-temporary, but removing local marker failed; preserving pending ACK for retry"
+                                );
+                                any_retryable = true;
+                            }
+                        }
                     }
                     Err(status_err) => {
                         if error_indicates_auth_rejected(&status_err) {
@@ -7834,6 +7949,7 @@ pub async fn reconcile_pending_feature_acks_once(
                                 &ack.agent_id,
                                 ack.expected_revision,
                             );
+                            state.notify_invitations_updated();
                         } else {
                             // Transient network/HTTP failure on BOTH ACK and
                             // follow-up status check: clear unconfirmed cleanup
@@ -13779,6 +13895,473 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_pending_feature_acks_notifies_event_stream_on_completion() {
+        use meshharbor_node_core::device_invite::{
+            self, GrantInfo, PendingFeatureAck, TemporaryInfo,
+        };
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let invite_id = "cdcdcdcdcdcdcdcdcdcdcdcd";
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-ev".into();
+        cfg.agent_id = "aid-ev".into();
+        cfg.agent_token = "tok-ev".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let mut narrowed = DeviceAccessFeatures::none();
+        narrowed.desktop_view = true;
+
+        // Seed stale temporary.json showing revocation_pending = true before ACK completes.
+        let pending_info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Alice".into(),
+            org: "MacLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Alice".into(),
+                org: "MacLab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(narrowed),
+                features_revision: 4,
+                revocation_pending: true,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, &cfg.agent_id, true, Some(&pending_info))
+            .unwrap();
+
+        // Scenario selector for mock HTTP server:
+        // 0 = ACK succeeds (200) -> self_status returns revocation_pending: false
+        // 1 = ACK fails (500) -> self_status confirms revocation_pending: false
+        // 2 = ACK fails (500) -> self_status returns temporary: false (Ok(None))
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = mode.clone();
+        let inv_id_srv = invite_id.to_string();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur_mode = mode_srv.load(Ordering::SeqCst);
+                let inv_id = inv_id_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/features/ack") {
+                        if cur_mode == 0 {
+                            (
+                                "HTTP/1.1 200 OK",
+                                serde_json::json!({ "enrollment_removed": false }).to_string(),
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 500 Internal Server Error",
+                                serde_json::json!({ "error": "temporary ack failure" }).to_string(),
+                            )
+                        }
+                    } else if cur_mode == 2 {
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({ "temporary": false }).to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "temporary": true,
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "inviter": "Alice",
+                                "org": "MacLab",
+                                "grants": [{
+                                    "invite_id": inv_id,
+                                    "inviter": "Alice",
+                                    "org": "MacLab",
+                                    "access_until_ms": 4_102_444_800_000i64,
+                                    "features": {
+                                        "desktop_view": true,
+                                        "desktop_control": false,
+                                        "clipboard": false,
+                                        "files": false,
+                                        "ssh": false,
+                                        "exec": false,
+                                        "network": false
+                                    },
+                                    "features_revision": 4,
+                                    "revocation_pending": false
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.12".into()),
+            ..Default::default()
+        });
+        let orgs: OrgStatusRegistry = Arc::new(Mutex::new(vec![OrgRuntime {
+            label: crate::config::PRIMARY_ORG_LABEL.into(),
+            server_url: cfg.server_url.clone(),
+            tenant_id: cfg.tenant_id.clone(),
+            agent_id: cfg.agent_id.clone(),
+            primary: true,
+            enabled: true,
+            connected: Arc::new(AtomicBool::new(true)),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            overlay_mode: "netstack",
+            token: crate::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+            live_netmap_applied: Arc::new(AtomicBool::new(true)),
+        }]));
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let daemon = Arc::new(
+            DaemonState::new(
+                cfg.agent_id.clone(),
+                "ev-box".into(),
+                DaemonMode::Service,
+                Some(cfg.tenant_id.clone()),
+                Arc::new(AtomicBool::new(true)),
+                ov_rx,
+                consent,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), write_lock.clone())
+            .with_orgs(orgs),
+        );
+        let state: Arc<dyn LocalApiState> = daemon.clone();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let ack = PendingFeatureAck {
+            invite_id: invite_id.into(),
+            agent_id: cfg.agent_id.clone(),
+            server_url: cfg.server_url.clone(),
+            expected_revision: 4,
+        };
+
+        // 1) Normal Ok(false) ACK completion bumps config_rev & status_rev and serves fresh invitations_list.
+        device_invite::record_pending_feature_ack(&cfg_path, ack.clone()).unwrap();
+        let rev0 = daemon.event_revisions();
+        let retryable = reconcile_pending_feature_acks_once(
+            state.clone(),
+            cfg_path.clone(),
+            write_lock.clone(),
+            None,
+            sd_rx.clone(),
+        )
+        .await;
+        assert!(!retryable);
+        let rev1 = daemon.event_revisions();
+        assert!(
+            rev1.config_rev > rev0.config_rev && rev1.status_rev > rev0.status_rev,
+            "Ok(false) deferred feature ACK must notify LocalAPI event stream (before={rev0:?}, after={rev1:?})"
+        );
+        match state.invitations_list().await {
+            Response::Invitations(info) => {
+                assert_eq!(info.grants.len(), 1);
+                assert!(!info.grants[0].revocation_pending);
+                assert_eq!(info.grants[0].features_revision, 4);
+            }
+            other => panic!("expected Invitations response, got {other:?}"),
+        }
+
+        // 2) Err -> self_status confirmed !still_pending also bumps config_rev & status_rev.
+        mode.store(1, Ordering::SeqCst);
+        device_invite::write_marker_for(&cfg_path, &cfg.agent_id, true, Some(&pending_info))
+            .unwrap();
+        device_invite::record_pending_feature_ack(&cfg_path, ack.clone()).unwrap();
+        let retryable = reconcile_pending_feature_acks_once(
+            state.clone(),
+            cfg_path.clone(),
+            write_lock.clone(),
+            None,
+            sd_rx.clone(),
+        )
+        .await;
+        assert!(!retryable);
+        let rev2 = daemon.event_revisions();
+        assert!(
+            rev2.config_rev > rev1.config_rev && rev2.status_rev > rev1.status_rev,
+            "Err -> confirmed non-pending self_status must notify LocalAPI event stream (before={rev1:?}, after={rev2:?})"
+        );
+        assert!(device_invite::load_pending_feature_acks(&cfg_path).is_empty());
+
+        // 3) Err -> self_status Ok(None) also removes local marker, clears pending ACK, and notifies event stream.
+        mode.store(2, Ordering::SeqCst);
+        device_invite::record_pending_feature_ack(&cfg_path, ack).unwrap();
+        let retryable = reconcile_pending_feature_acks_once(
+            state.clone(),
+            cfg_path.clone(),
+            write_lock,
+            None,
+            sd_rx,
+        )
+        .await;
+        assert!(!retryable);
+        let rev3 = daemon.event_revisions();
+        assert!(
+            rev3.config_rev > rev2.config_rev && rev3.status_rev > rev2.status_rev,
+            "Err -> Ok(None) self_status must notify LocalAPI event stream (before={rev2:?}, after={rev3:?})"
+        );
+        assert!(device_invite::load_pending_feature_acks(&cfg_path).is_empty());
+        match state.invitations_list().await {
+            Response::Invitations(info) => {
+                assert!(
+                    info.grants.is_empty(),
+                    "Err -> Ok(None) self_status must remove the stale temporary marker"
+                );
+            }
+            other => panic!("expected Invitations response, got {other:?}"),
+        }
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_pending_feature_acks_retains_ack_when_self_status_fails_after_ok_false() {
+        use meshharbor_node_core::device_invite::{
+            self, GrantInfo, PendingFeatureAck, TemporaryInfo,
+        };
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let invite_id = "fefefefefefefefefefefefe";
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-retry".into();
+        cfg.agent_id = "aid-retry".into();
+        cfg.agent_token = "tok-retry".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let mut narrowed = DeviceAccessFeatures::none();
+        narrowed.desktop_view = true;
+
+        let pending_info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Alice".into(),
+            org: "MacLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Alice".into(),
+                org: "MacLab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(narrowed),
+                features_revision: 6,
+                revocation_pending: true,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, &cfg.agent_id, true, Some(&pending_info))
+            .unwrap();
+
+        let fail_status = Arc::new(AtomicBool::new(true));
+        let fail_status_srv = fail_status.clone();
+        let inv_id_srv = invite_id.to_string();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let should_fail = fail_status_srv.load(Ordering::SeqCst);
+                let inv_id = inv_id_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/features/ack") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({ "enrollment_removed": false }).to_string(),
+                        )
+                    } else if should_fail {
+                        (
+                            "HTTP/1.1 500 Internal Server Error",
+                            serde_json::json!({ "error": "transient self_status failure" })
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "temporary": true,
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "inviter": "Alice",
+                                "org": "MacLab",
+                                "grants": [{
+                                    "invite_id": inv_id,
+                                    "inviter": "Alice",
+                                    "org": "MacLab",
+                                    "access_until_ms": 4_102_444_800_000i64,
+                                    "features": {
+                                        "desktop_view": true,
+                                        "desktop_control": false,
+                                        "clipboard": false,
+                                        "files": false,
+                                        "ssh": false,
+                                        "exec": false,
+                                        "network": false
+                                    },
+                                    "features_revision": 6,
+                                    "revocation_pending": false
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.15".into()),
+            ..Default::default()
+        });
+        let orgs: OrgStatusRegistry = Arc::new(Mutex::new(vec![OrgRuntime {
+            label: crate::config::PRIMARY_ORG_LABEL.into(),
+            server_url: cfg.server_url.clone(),
+            tenant_id: cfg.tenant_id.clone(),
+            agent_id: cfg.agent_id.clone(),
+            primary: true,
+            enabled: true,
+            connected: Arc::new(AtomicBool::new(true)),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            overlay_mode: "netstack",
+            token: crate::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+            live_netmap_applied: Arc::new(AtomicBool::new(true)),
+        }]));
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let daemon = Arc::new(
+            DaemonState::new(
+                cfg.agent_id.clone(),
+                "retry-box".into(),
+                DaemonMode::Service,
+                Some(cfg.tenant_id.clone()),
+                Arc::new(AtomicBool::new(true)),
+                ov_rx,
+                consent,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), write_lock.clone())
+            .with_orgs(orgs),
+        );
+        let state: Arc<dyn LocalApiState> = daemon.clone();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let ack = PendingFeatureAck {
+            invite_id: invite_id.into(),
+            agent_id: cfg.agent_id.clone(),
+            server_url: cfg.server_url.clone(),
+            expected_revision: 6,
+        };
+        device_invite::record_pending_feature_ack(&cfg_path, ack).unwrap();
+
+        // Attempt 1: ACK returns Ok(false), but self_status fails (500).
+        // Must retain PendingFeatureAck and report retryable == true!
+        let rev0 = daemon.event_revisions();
+        let retryable = reconcile_pending_feature_acks_once(
+            state.clone(),
+            cfg_path.clone(),
+            write_lock.clone(),
+            None,
+            sd_rx.clone(),
+        )
+        .await;
+        assert!(
+            retryable,
+            "transient self_status failure after Ok(false) ACK must remain retryable"
+        );
+        assert_eq!(
+            device_invite::load_pending_feature_acks(&cfg_path).len(),
+            1,
+            "PendingFeatureAck must NOT be cleared before local marker refresh succeeds"
+        );
+        assert!(
+            device_invite::load_pending_cleanups(&cfg_path).is_empty(),
+            "unconfirmed cleanup intent should be cleared after Ok(false) ACK"
+        );
+        match state.invitations_list().await {
+            Response::Invitations(info) => {
+                assert_eq!(info.grants.len(), 1);
+                assert!(info.grants[0].revocation_pending);
+            }
+            other => panic!("expected Invitations response, got {other:?}"),
+        }
+
+        // Attempt 2: self_status recovers -> refreshes marker, clears PendingFeatureAck, notifies subscribers!
+        fail_status.store(false, Ordering::SeqCst);
+        let retryable_after = reconcile_pending_feature_acks_once(
+            state.clone(),
+            cfg_path.clone(),
+            write_lock,
+            None,
+            sd_rx,
+        )
+        .await;
+        assert!(!retryable_after);
+        assert!(device_invite::load_pending_feature_acks(&cfg_path).is_empty());
+        let rev1 = daemon.event_revisions();
+        assert!(
+            rev1.config_rev > rev0.config_rev && rev1.status_rev > rev0.status_rev,
+            "recovered marker refresh must notify event stream"
+        );
+        match state.invitations_list().await {
+            Response::Invitations(info) => {
+                assert_eq!(info.grants.len(), 1);
+                assert!(!info.grants[0].revocation_pending);
+                assert_eq!(info.grants[0].features_revision, 6);
+            }
+            other => panic!("expected Invitations response, got {other:?}"),
+        }
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn overlay_off_ssh_narrowing_never_leaves_global_exec_admission_frozen() {
         let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
         // Ensure any earlier reload-simulating test did not leave process-global
@@ -15789,5 +16372,99 @@ mod tests {
             .unwrap();
         let revs = *sub.rx.borrow();
         assert_eq!(revs.status_rev, 1);
+    }
+
+    #[cfg(feature = "vpn-client")]
+    #[tokio::test]
+    async fn vpn_probe_with_options_skips_bump_vpn_for_single_proxy_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let resp = if path.starts_with("/group/") {
+                        let body = r#"{"hk-1":25}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"delay":25}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let connected = Arc::new(AtomicBool::new(true));
+        let (_overlay_tx, overlay_rx) = watch::channel(OverlayView::default());
+        let cfg = crate::config::test_fixture();
+        let vpn = crate::vpn::VpnRuntimeManager::new(&cfg, overlay_rx.clone(), None);
+        vpn.attach_test_mihomo_controller(port).await;
+        let state = Arc::new(
+            DaemonState::new(
+                "507f1f77bcf86cd799439023".into(),
+                "probe-box".into(),
+                DaemonMode::Service,
+                Some("t1".into()),
+                connected,
+                overlay_rx,
+                consent_broker("vpn-probe-bump"),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_vpn(vpn),
+        );
+
+        let rev0 = state.status().revisions.unwrap().vpn_rev;
+        // Single-proxy probe must NOT bump vpn_rev.
+        match state
+            .vpn_probe_with_options("Auto", Some("hk-1"), None, Some(3_000))
+            .await
+        {
+            Response::VpnProbe(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].rtt_ms, Some(25));
+            }
+            other => panic!("expected VpnProbe, got {other:?}"),
+        }
+        let rev1 = state.status().revisions.unwrap().vpn_rev;
+        assert_eq!(
+            rev1, rev0,
+            "single-proxy streaming probe must not bump vpn_rev"
+        );
+
+        // Group batch probe (`proxy: None`) MUST still bump vpn_rev.
+        match state.vpn_probe_with_options("Auto", None, None, Some(3_000)).await {
+            Response::VpnProbe(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].rtt_ms, Some(25));
+            }
+            other => panic!("expected VpnProbe, got {other:?}"),
+        }
+        let rev2 = state.status().revisions.unwrap().vpn_rev;
+        assert_eq!(rev2, rev0 + 1, "group batch probe must bump vpn_rev");
+
+        srv.abort();
     }
 }
