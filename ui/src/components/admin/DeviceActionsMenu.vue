@@ -2,9 +2,10 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
   <!-- ONE action menu for a device row, used by the desktop grid and the phone
-       card alike. Keeps only high-frequency primary actions; deeper policy,
-       2FA, mesh/network, and ownership settings live in DeviceSettingsDrawer. -->
-  <v-menu v-if="row.kind === 'agent' && agent">
+       card alike. Keeps high-frequency primary actions (including 1-click SSH,
+       Exec, and Remote Config shortcuts); deeper access, 2FA, mesh/network, and
+       ownership settings live in DeviceSettingsDrawer. -->
+  <v-menu v-if="row.kind === 'agent'">
     <template #activator="{ props: menuProps }">
       <v-btn
         v-bind="menuProps"
@@ -32,6 +33,27 @@
         @click="emit('action', 'console')"
       />
       <v-list-item
+        v-if="networkMounted && canManageAgents !== false"
+        prepend-icon="mdi-console-network-outline"
+        :title="t('mh.devMenu.sshPolicy')"
+        data-testid="menu-ssh-policy"
+        @click="emit('action', 'ssh-policy')"
+      />
+      <v-list-item
+        v-if="canManageAgents !== false"
+        prepend-icon="mdi-shield-key-outline"
+        :title="t('mh.devMenu.execPolicy')"
+        data-testid="menu-exec-policy"
+        @click="emit('action', 'exec-policy')"
+      />
+      <v-list-item
+        v-if="canManageAgents !== false"
+        prepend-icon="mdi-cog-transfer-outline"
+        :title="t('mh.devMenu.remoteConfig')"
+        data-testid="menu-remote-config"
+        @click="emit('action', 'remote-config')"
+      />
+      <v-list-item
         prepend-icon="mdi-text-box-search-outline"
         :title="t('mh.devMenu.logs')"
         @click="emit('action', 'logs')"
@@ -51,7 +73,7 @@
       <v-list-item
         v-if="canManageAgents !== false"
         prepend-icon="mdi-expansion-card"
-        :title="agent.gpu_server ? t('mh.devMenu.unmarkGpuServer') : t('mh.devMenu.markGpuServer')"
+        :title="isGpuServer ? t('mh.devMenu.unmarkGpuServer') : t('mh.devMenu.markGpuServer')"
         data-testid="menu-gpu-server"
         @click="emit('action', 'toggle-gpu-server')"
       />
@@ -112,6 +134,9 @@ export type DeviceAction =
   | 'settings'
   | 'edit'
   | 'console'
+  | 'ssh-policy'
+  | 'exec-policy'
+  | 'remote-config'
   | 'logs'
   | 'crashes'
   | 'update'
@@ -123,8 +148,9 @@ export type DeviceAction =
 const props = withDefaults(
   defineProps<{
     row: DeviceRow
-    /** The full agent, for an agent row — no agent, no menu (its actions all
-     *  need one). */
+    /** The cached full agent, when loaded. Rows outside the first 100-agent
+     *  cache page still render the menu from `row` and resolve the full agent
+     *  on action click via `ensureAgentFor()`. */
     agent?: Agent
     /** The tunnel client, for a tunnel row — its delete needs the record. */
     client?: TunnelClient
@@ -132,12 +158,15 @@ const props = withDefaults(
     node?: OverlayNode
     /** Caller holds MANAGE_AGENTS (AgentsSection passes `mayManageAgents`). */
     canManageAgents?: boolean
+    /** FR-69 P9 — hide network-module items (SSH policy) when `network` is not mounted. */
+    networkMounted?: boolean
     updateBusy?: boolean
     /** Why "Update now" will not take, when it will not (FR-67 P7). */
     updateBlocked?: string
   }>(),
   {
     canManageAgents: true,
+    networkMounted: true,
   },
 )
 
@@ -145,4 +174,5 @@ const emit = defineEmits<{ action: [action: DeviceAction] }>()
 const { t } = useI18n()
 
 const label = computed(() => props.row.display_name || props.row.name)
+const isGpuServer = computed(() => Boolean(props.agent?.gpu_server ?? props.row.gpu_server))
 </script>

@@ -64,6 +64,8 @@ function parseHtmlVpnMeta() {
   const rulesSubs = [...sec.matchAll(/data-vpn-rules-sub="([^"]+)"/g)].map((m) => m[1]);
   const adminRoleFilters = [...sec.matchAll(/data-vpn-admin-role="([^"]+)"/g)].map((m) => m[1]);
   const adminNodeViews = [...sec.matchAll(/data-vpn-admin-nodes-view="([^"]+)"/g)].map((m) => m[1]);
+  const adminGrantsFilters = [...sec.matchAll(/data-vpn-grants-filter="([^"]+)"/g)].map((m) => m[1]);
+  const transitModes = [...sec.matchAll(/data-vpn-transit-mode="([^"]+)"/g)].map((m) => m[1]);
   const ipv6Block = sec.match(/<select[^>]*id="vpn-ipv6-policy"[^>]*>([\s\S]*?)<\/select>/);
   assert.ok(ipv6Block, 'index.html must contain #vpn-ipv6-policy select');
   const ipv6Options = [...ipv6Block[1].matchAll(/<option[^>]*value="([^"]+)"/g)].map((m) => m[1]);
@@ -80,6 +82,8 @@ function parseHtmlVpnMeta() {
     rulesSubs,
     adminRoleFilters,
     adminNodeViews,
+    adminGrantsFilters,
+    transitModes,
     ipv6Options,
     allIds,
   };
@@ -137,6 +141,8 @@ function checkStaticContracts() {
   assert.deepEqual(meta.rulesSubs, ['rules', 'providers']);
   assert.deepEqual(meta.adminRoleFilters, ['all', 'entry', 'exit', 'both', 'none']);
   assert.deepEqual(meta.adminNodeViews, ['cards', 'list']);
+  assert.deepEqual(meta.adminGrantsFilters, ['all', 'configured', 'unconfigured']);
+  assert.deepEqual(meta.transitModes, ['auto', 'pin_chain', 'direct_only']);
   assert.deepEqual(meta.ipv6Options, ['prefer_ipv4', 'dual_stack', 'disable']);
   for (const t of meta.tabs) {
     assert.ok(meta.allIds.includes('vpn-panel-' + t), `index.html missing #vpn-panel-${t}`);
@@ -351,13 +357,39 @@ function checkStaticContracts() {
     'vpn-admin-drawer-cancel',
     'vpn-admin-drawer-save',
     'vpn-panel-admin-transit',
+    'vpn-transit-mode-seg',
+    'vpn-transit-entries-clear',
+    'vpn-transit-protos-clear',
+    'vpn-transit-no-udp',
     'vpn-panel-admin-grants',
+    'vpn-admin-grants-toolbar',
+    'vpn-admin-grants-search',
+    'vpn-admin-grants-filter',
+    'vpn-grants-count-all',
+    'vpn-grants-count-configured',
+    'vpn-grants-count-unconfigured',
+    'vpn-grant-drawer',
+    'vpn-grant-drawer-panel',
+    'vpn-grant-drawer-avatar',
+    'vpn-grant-drawer-title',
+    'vpn-grant-drawer-sub',
+    'vpn-grant-drawer-rev',
+    'vpn-grant-drawer-close',
+    'vpn-grant-drawer-body',
+    'vpn-grant-drawer-reset-traffic',
+    'vpn-grant-drawer-cancel',
+    'vpn-grant-drawer-save',
     'vpn-panel-admin-templates',
     'vpn-btn-sync-tpl-admin',
     'vpn-templates-list',
   ]) {
     assert.ok(adminHtml.includes(`id="${adminId}"`), `Admin panel missing #${adminId}`);
   }
+  const transitHtml = slicePanelHtml(meta.sec, 'vpn-panel-admin-transit', 'id="vpn-panel-admin-grants"');
+  const grantsHtml = slicePanelHtml(meta.sec, 'vpn-panel-admin-grants', 'id="vpn-panel-admin-templates"');
+  assert.doesNotMatch(transitHtml, /type="checkbox"/i, 'Transit Policies HTML must contain ZERO raw HTML checkboxes');
+  assert.doesNotMatch(grantsHtml, /type="checkbox"/i, 'Account Grants HTML must contain ZERO raw HTML checkboxes');
+  assert.ok(transitHtml.includes('id="vpn-admin-entry-loads" class="vpn-lb-zone-grid"'), 'Transit Multi-Entry Loads must use compact .vpn-lb-zone-grid');
 
   // 5. Rust commands registration (including cmd_vpn_eval_rule; dead commands removed).
   for (const cmd of [
@@ -453,6 +485,11 @@ function checkStaticContracts() {
   assert.match(cssSrc, /\.vpn-drawer-panel\s*\{/);
   assert.match(cssSrc, /\.vpn-admin-cap-section\s*\{/);
   assert.match(cssSrc, /\.vpn-exit-chip\s*\{/);
+  assert.match(cssSrc, /\.vpn-lb-zone-grid\s*\{[^}]*repeat\(auto-fill,\s*minmax\(260px,\s*1fr\)\)/);
+  assert.match(cssSrc, /\.vpn-pick-chip\s*\{/);
+  assert.match(cssSrc, /\.vpn-ios-switch\s*\{/);
+  assert.match(cssSrc, /\.vpn-transit-composer\s*\{/);
+  assert.match(cssSrc, /\.vpn-grant-card\s*\{/);
   assert.ok(!cssSrc.includes('.vpn-hero-identity'), 'dead .vpn-hero-identity CSS must be removed');
   assert.ok(!cssSrc.includes('.vpn-target-bar'), 'dead .vpn-target-bar CSS must be removed');
   assert.ok(!cssSrc.includes('.vpn-summary-grid'), 'dead .vpn-summary-grid CSS must be removed');
@@ -1176,6 +1213,9 @@ function createHarness(opts = {}) {
       id === 'vpn-rule-add' ||
       id === 'vpn-rule-add-cancel' ||
       id === 'vpn-transit-save' ||
+      id === 'vpn-transit-entries-clear' ||
+      id === 'vpn-transit-protos-clear' ||
+      id === 'vpn-transit-no-udp' ||
       id === 'vpn-conn-refresh' ||
       id === 'vpn-info-tpl-link' ||
       id === 'vpn-tab-admin' ||
@@ -1184,7 +1224,11 @@ function createHarness(opts = {}) {
       id === 'vpn-admin-drawer-discard' ||
       id === 'vpn-admin-drawer-reset' ||
       id === 'vpn-admin-drawer-cancel' ||
-      id === 'vpn-admin-drawer-save'
+      id === 'vpn-admin-drawer-save' ||
+      id === 'vpn-grant-drawer-close' ||
+      id === 'vpn-grant-drawer-reset-traffic' ||
+      id === 'vpn-grant-drawer-cancel' ||
+      id === 'vpn-grant-drawer-save'
     ) {
       tag = 'button';
     } else if (
@@ -1209,8 +1253,7 @@ function createHarness(opts = {}) {
       id === 'vpn-unified-delay' ||
       id === 'vpn-tcp-concurrent' ||
       id === 'vpn-cn-bypass' ||
-      id === 'vpn-adblock' ||
-      id === 'vpn-transit-no-udp'
+      id === 'vpn-adblock'
     ) {
       tag = 'input';
     } else if (
@@ -1224,7 +1267,8 @@ function createHarness(opts = {}) {
       id === 'vpn-rule-search' ||
       id === 'vpn-rule-test-input' ||
       id === 'vpn-rule-input' ||
-      id === 'vpn-admin-nodes-search'
+      id === 'vpn-admin-nodes-search' ||
+      id === 'vpn-admin-grants-search'
     ) {
       tag = 'input';
     }
@@ -1241,10 +1285,14 @@ function createHarness(opts = {}) {
         'vpn-tcp-concurrent',
         'vpn-cn-bypass',
         'vpn-adblock',
-        'vpn-transit-no-udp',
       ].includes(id)
     ) {
       el.type = 'checkbox';
+    }
+    if (id === 'vpn-transit-no-udp') {
+      el.className = 'vpn-ios-switch';
+      el.setAttribute('role', 'switch');
+      el.setAttribute('aria-checked', 'false');
     }
     if (id === 'vpn-listen-port') el.value = '7890';
     if (id === 'vpn-system-bypass') el.value = vpnMod.DEFAULT_SYSTEM_PROXY_BYPASS;
@@ -1272,6 +1320,7 @@ function createHarness(opts = {}) {
       id === 'vpn-admin-node-drawer' ||
       id === 'vpn-admin-drawer-discard-bar' ||
       id === 'vpn-admin-drawer-status-chip' ||
+      id === 'vpn-grant-drawer' ||
       id === 'vpn-error' ||
       id === 'vpn-notice' ||
       id === 'vpn-invited-gate'
@@ -1330,6 +1379,20 @@ function createHarness(opts = {}) {
     b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
     return b;
   });
+  const adminGrantsFilterBtns = meta.adminGrantsFilters.map((f, i) => {
+    const b = makeEl('button');
+    b.className = 'vpn-seg-btn' + (i === 0 ? ' active' : '');
+    b.dataset.vpnGrantsFilter = f;
+    b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+    return b;
+  });
+  const transitModeSegBtns = meta.transitModes.map((m, i) => {
+    const b = makeEl('button');
+    b.className = 'vpn-seg-btn' + (i === 0 ? ' active' : '');
+    b.dataset.vpnTransitMode = m;
+    b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+    return b;
+  });
 
   const storageMap = new Map(Object.entries(opts.initialStorage || {}));
   const localStorageMock = {
@@ -1368,6 +1431,8 @@ function createHarness(opts = {}) {
       if (sel === '#vpn-rules-subtabs .vpn-seg-btn') return rulesSubtabs;
       if (sel === '#vpn-admin-nodes-role-filter .vpn-seg-btn') return adminRoleFilterBtns;
       if (sel === '#vpn-admin-nodes-view-toggle .vpn-seg-btn') return adminViewToggleBtns;
+      if (sel === '#vpn-admin-grants-filter .vpn-seg-btn') return adminGrantsFilterBtns;
+      if (sel === '#vpn-transit-mode-seg .vpn-seg-btn') return transitModeSegBtns;
       return [];
     },
     addEventListener(ev, fn) {
@@ -1450,6 +1515,8 @@ function createHarness(opts = {}) {
     rulesSubtabs,
     adminRoleFilterBtns,
     adminViewToggleBtns,
+    adminGrantsFilterBtns,
+    transitModeSegBtns,
     localStorage: localStorageMock,
     storeListeners,
     invoked,
@@ -2086,29 +2153,48 @@ async function checkPerformanceActiveTabOnlyTransitPreservationAdminGrantsAndAut
   assert.equal(h.byId.get('vpn-panel-admin-templates').hidden, false);
   assert.ok(h.byId.get('vpn-templates-list').children.length >= 2, 'Admin Templates sub-tab must render template cards');
 
-  // Transit Policy form checkboxes MUST survive re-renders / refreshes!
+  // Transit Policy pill chips MUST survive re-renders / refreshes (ZERO raw checkboxes)!
   h.api.switchAdminSubTab('transit');
-  const entryCb = findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.tagName === 'INPUT')[0];
-  entryCb.checked = true;
-  entryCb.dispatchEvent('change');
-  const protoCb = findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.tagName === 'INPUT')[0];
-  protoCb.checked = true;
-  protoCb.dispatchEvent('change');
+  assert.equal(
+    findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
+    0,
+    'Transit entries must render zero raw checkboxes',
+  );
+  assert.equal(
+    findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
+    0,
+    'Transit protocols must render zero raw checkboxes',
+  );
+  const entryChip = findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
+  entryChip.click();
+  const protoChip = findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
+  protoChip.click();
   // Trigger a refresh + re-render of Transit subtab.
   h.clock.advance(5000);
   await flushMicrotasks();
   h.api.switchAdminSubTab('transit');
-  const entryCbAfter = findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.tagName === 'INPUT')[0];
-  const protoCbAfter = findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.tagName === 'INPUT')[0];
-  assert.equal(entryCbAfter.checked, true, 'Transit entry checkbox must survive re-render');
-  assert.equal(protoCbAfter.checked, true, 'Transit protocol checkbox must survive re-render');
+  const entryChipAfter = findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
+  const protoChipAfter = findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
+  assert.equal(entryChipAfter.getAttribute('aria-checked'), 'true', 'Transit entry pill chip must survive re-render');
+  assert.equal(protoChipAfter.getAttribute('aria-checked'), 'true', 'Transit protocol pill chip must survive re-render');
 
-  // Admin Grants: toggling allow_direct_exit and saving MUST preserve exact `traffic_quota_bytes` & `expires_at_ms`!
+  // Admin Grants: zero raw checkboxes on cards/drawer; toggling allow_direct_exit via iOS switch and saving MUST preserve exact `traffic_quota_bytes` & `expires_at_ms`!
   h.api.switchAdminSubTab('grants');
-  const grantCbs = findElements(h.byId.get('vpn-admin-grants-list'), (el) => el.tagName === 'INPUT');
-  const directCb = grantCbs[grantCbs.length - 1];
-  directCb.checked = true;
-  directCb.dispatchEvent('change');
+  assert.equal(
+    findElements(h.byId.get('vpn-admin-grants-list'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
+    0,
+    'Account Grants cards must contain zero raw checkboxes',
+  );
+  h.api.openAdminGrantDrawer('u2');
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false, 'Grant drawer must open for non-admin member');
+  assert.equal(
+    findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
+    0,
+    'Account Grants drawer must contain zero raw checkboxes',
+  );
+  const directSw = findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.dataset.vpnGrantDirectSwitch === '1')[0];
+  assert.ok(directSw, 'Allow Direct Exit must render as an Apple-native iOS switch');
+  directSw.click();
   await h.api.saveAdminGrant('u2');
   await flushMicrotasks();
   assert.ok(grantUpdatePayload, 'cmd_vpn_admin_grant_update must be called');
@@ -2624,16 +2710,16 @@ async function checkCodexP1P2FixesAndMihomoLiveConnections() {
 
   // P2-3 + P2-2 on adminGrantDrafts: concurrent edit stays dirty AND polling resumes!
   h.api.switchAdminSubTab('grants');
-  const grantCbs = findElements(h.byId.get('vpn-admin-grants-list'), (el) => el.tagName === 'INPUT');
-  const directCb = grantCbs[grantCbs.length - 1];
-  directCb.checked = true;
-  directCb.dispatchEvent('change');
+  h.api.openAdminGrantDrawer('u2');
+  const directSw1 = findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.dataset.vpnGrantDirectSwitch === '1')[0];
+  assert.ok(directSw1);
+  directSw1.click();
   adminGrantSaveDef = makeDeferred();
   const grantSaveP = h.api.saveAdminGrant('u2');
   await flushMicrotasks();
   // Concurrent edit while save is in flight!
-  directCb.checked = false;
-  directCb.dispatchEvent('change');
+  const directSw2 = findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.dataset.vpnGrantDirectSwitch === '1')[0];
+  directSw2.click();
   adminGrantSaveDef.resolve({ credential_rev: 4 });
   adminGrantSaveDef = null;
   await grantSaveP;
@@ -2645,6 +2731,7 @@ async function checkCodexP1P2FixesAndMihomoLiveConnections() {
   await flushMicrotasks();
   assert.ok(statusFetchCount > beforeGrantPoll, 'P2-2: 5s poll must fire after saveAdminGrant');
   h.api.getState().adminGrantDrafts.u2.dirty = false;
+  h.api.closeAdminGrantDrawer();
 
   // P2-3 + P2-2 on transitFormDraft: concurrent edit survives saveTransitPolicy AND polling resumes after save & delete!
   h.api.switchAdminSubTab('transit');
@@ -5384,6 +5471,608 @@ async function checkDeviceExitScopeGrantFilterStaleRemovalAndFailedInherit() {
   assert.equal(h.clock.activeCount(), 0);
 }
 
+async function checkAdminGrantsAndTransitAppleNativeRedesign() {
+  let grantUpdateCalls = [];
+  let transitUpsertCalls = [];
+  let resetTrafficCalls = [];
+  let policiesState = [];
+
+  const adminNodes = [
+    { node_id: 'ex-tyo', name: 'vps-tyo-01', display_name: 'V.PS(TYO)', vpn_role: 'exit', vpn_region: 'JP', online: true },
+    { node_id: 'ex-fra', name: 'ruvds-fra-01', display_name: 'RuVDS(FRA)', vpn_role: 'exit', vpn_region: 'DE', online: true },
+    { node_id: 'en-hk', name: 'po0-hk-01', display_name: 'PO0(HK)', vpn_role: 'both', vpn_region: 'HK', online: true },
+    { node_id: 'en-hou', name: 'houston-01', display_name: 'Houston(chentao)', vpn_role: 'entry', vpn_region: 'US', online: false },
+  ];
+  let membersState = [
+    {
+      user_id: 'u-admin',
+      username: 'owner',
+      display_name: 'Owner Admin',
+      email: 'owner@example.com',
+      is_admin: true,
+      allowed_exit_node_ids: [],
+      allowed_entry_node_ids: [],
+      allow_direct_exit: true,
+      credential_rev: 3,
+      traffic_used_bytes: 0,
+      traffic_quota_bytes: null,
+    },
+    {
+      user_id: 'u-alice',
+      username: 'alice',
+      display_name: 'Alice Chen',
+      email: 'alice@example.com',
+      is_admin: false,
+      allowed_exit_node_ids: ['ex-tyo', 'ex-fra', 'en-hk'],
+      allowed_entry_node_ids: ['en-hk'],
+      allow_direct_exit: true,
+      credential_rev: 2,
+      traffic_used_bytes: 12 * 1024 * 1024,
+      traffic_quota_bytes: 500 * vpnMod.BYTES_PER_GB,
+      traffic_reset_day: 1,
+      speed_limit_mbps: 200,
+      device_limit: 5,
+      suspended: false,
+    },
+    {
+      user_id: 'u-bob',
+      username: 'bob',
+      display_name: 'Bob Guest',
+      email: 'bob@example.com',
+      is_admin: false,
+      allowed_exit_node_ids: [],
+      allowed_entry_node_ids: [],
+      allow_direct_exit: false,
+      credential_rev: 0,
+      traffic_used_bytes: 0,
+      traffic_quota_bytes: null,
+      traffic_reset_day: 1,
+      suspended: false,
+    },
+  ];
+
+  const h = createHarness({
+    initialView: 'vpn',
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_status') {
+        return {
+          running: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          route_mode: 'rule',
+          listen_addr: '127.0.0.1:7890',
+          template_preset: 'none',
+          group_selections: {},
+          custom_rules: [],
+          apply_state: 'applied',
+          entry_loads: [
+            { entry_node_id: 'en-gd', entry_name: 'gz-01', display_name: 'Guangzhou(CN)', zone: 'CN-GD', protocol: 'vless_reality', rtt_ms: 14, healthy: true, active_interactive: 2, active_bulk: 0, active_udp: 0 },
+            { entry_node_id: 'en-sh', entry_name: 'sh-01', display_name: 'Shanghai(CN)', zone: 'CN-SH', protocol: 'hysteria2', rtt_ms: 18, healthy: true, active_interactive: 1, active_bulk: 0, active_udp: 0 },
+            { entry_node_id: 'en-hk', entry_name: 'po0-hk-01', display_name: 'PO0(HK)', zone: 'HK', protocol: 'vless_reality', rtt_ms: 28, healthy: true, active_interactive: 3, active_bulk: 1, active_udp: 0 },
+            { entry_node_id: 'en-jp', entry_name: 'jp-01', display_name: 'V.PS(TYO)', zone: 'JP', protocol: 'wireguard', rtt_ms: 48, healthy: true, active_interactive: 0, active_bulk: 0, active_udp: 0 },
+            { entry_node_id: 'en-jpiplc', entry_name: 'jpiplc-01', display_name: 'DataWave(JP-IPLC)', zone: 'JP-IPLC', protocol: 'ss2022', rtt_ms: 35, healthy: true, active_interactive: 0, active_bulk: 0, active_udp: 0 },
+            { entry_node_id: 'en-sg', entry_name: 'sg-01', display_name: 'DataWave(SG)', zone: 'SG', protocol: 'vless_reality', rtt_ms: 52, healthy: true, active_interactive: 0, active_bulk: 0, active_udp: 0 },
+          ],
+        };
+      }
+      if (cmd === 'cmd_vpn_topology') {
+        return defaultTopology({ is_admin: true });
+      }
+      if (cmd === 'cmd_vpn_admin_nodes') return { nodes: adminNodes };
+      if (cmd === 'cmd_vpn_admin_grants') return { members: membersState };
+      if (cmd === 'cmd_vpn_admin_transit_list') return { policies: policiesState };
+      if (cmd === 'cmd_vpn_admin_grant_update') {
+        grantUpdateCalls.push(args);
+        membersState = membersState.map((m) =>
+          m.user_id === args.userId
+            ? Object.assign({}, m, args.update, { credential_rev: (m.credential_rev || 0) + 1 })
+            : m,
+        );
+        return membersState.find((m) => m.user_id === args.userId);
+      }
+      if (cmd === 'cmd_vpn_admin_grant_reset_traffic') {
+        resetTrafficCalls.push(args);
+        return { ok: true };
+      }
+      if (cmd === 'cmd_vpn_admin_transit_upsert') {
+        transitUpsertCalls.push(args.policy);
+        if (args.policy.delete) {
+          policiesState = policiesState.filter((p) => p.id !== args.policy.id);
+        } else {
+          policiesState = [Object.assign({ id: 'pol-42' }, args.policy)];
+        }
+        return { policies: policiesState };
+      }
+      if (cmd === 'cmd_vpn_templates') return { templates: [] };
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+  h.api.switchTab('admin');
+  await flushMicrotasks();
+
+  // ── A. Account Grants Master-Detail (ZERO raw checkboxes!) ───────────
+  h.api.switchAdminSubTab('grants');
+  await flushMicrotasks();
+
+  assert.equal(h.byId.get('vpn-grants-count-all').textContent, '3');
+  assert.equal(h.byId.get('vpn-grants-count-configured').textContent, '2', 'Admin + Alice with grants are Configured');
+  assert.equal(h.byId.get('vpn-grants-count-unconfigured').textContent, '1', 'Bob with 0 grants & rev 0 is Unconfigured');
+
+  const grantsList = h.byId.get('vpn-admin-grants-list');
+  assert.equal(findElements(grantsList, (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length, 0);
+  const allCards = findElements(grantsList, (el) => el.classList.contains('vpn-grant-card'));
+  assert.equal(allCards.length, 3);
+
+  // Verify display_name preference & compact summary chips on Alice's card.
+  const aliceCard = allCards.find((c) => c.dataset.vpnGrantUserId === 'u-alice');
+  const aliceText = collectText(aliceCard);
+  assert.ok(aliceText.includes('Alice Chen'));
+  assert.ok(aliceText.includes('3 Exits · V.PS(TYO), RuVDS(FRA) +1'), 'Exit summary must use display_name with +M overflow, got: ' + aliceText);
+  assert.ok(aliceText.includes('1 Entries · PO0(HK)'), 'Entry summary must use display_name, got: ' + aliceText);
+  assert.ok(aliceText.includes('Direct Exit'), 'Direct Exit pill must render when enabled');
+
+  // Filter pills: Unconfigured -> only Bob; Configured -> Owner + Alice; Search -> Alice.
+  h.adminGrantsFilterBtns.find((b) => b.dataset.vpnGrantsFilter === 'unconfigured').click();
+  assert.equal(findElements(grantsList, (el) => el.classList.contains('vpn-grant-card')).length, 1);
+  assert.equal(findElements(grantsList, (el) => el.classList.contains('vpn-grant-card'))[0].dataset.vpnGrantUserId, 'u-bob');
+
+  h.adminGrantsFilterBtns.find((b) => b.dataset.vpnGrantsFilter === 'all').click();
+  const grantsSearch = h.byId.get('vpn-admin-grants-search');
+  grantsSearch.value = 'alice@example';
+  grantsSearch.dispatchEvent('input');
+  assert.equal(findElements(grantsList, (el) => el.classList.contains('vpn-grant-card')).length, 1);
+  grantsSearch.value = '';
+  grantsSearch.dispatchEvent('input');
+
+  // Admin card Reset Traffic works and clicking admin card never opens drawer.
+  const adminResetBtn = findElements(grantsList, (el) => el.dataset.vpnGrantReset === 'u-admin')[0];
+  assert.ok(adminResetBtn);
+  adminResetBtn.click();
+  await flushMicrotasks();
+  assert.equal(resetTrafficCalls.length, 1);
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true);
+
+  // Click Bob's card -> opens slide-over drawer -> ZERO raw checkboxes!
+  const bobCard = findElements(grantsList, (el) => el.classList.contains('vpn-grant-card') && el.dataset.vpnGrantUserId === 'u-bob')[0];
+  bobCard.click();
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false);
+  assert.equal(h.byId.get('vpn-grant-drawer-title').textContent, 'Bob Guest');
+  assert.equal(h.byId.get('vpn-grant-drawer-avatar').textContent, 'B');
+  const drawerBody = h.byId.get('vpn-grant-drawer-body');
+  assert.equal(findElements(drawerBody, (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length, 0);
+
+  // Check node chip uses display_name + flag and tooltip includes raw name.
+  const tyoChip = findElements(drawerBody, (el) => el.dataset.vpnGrantExitId === 'ex-tyo')[0];
+  assert.ok(tyoChip && collectText(tyoChip).includes('V.PS(TYO)'), 'Exit chip must prefer display_name');
+  assert.ok(tyoChip.title.includes('vps-tyo-01'), 'Exit chip tooltip must include raw hostname when display_name differs');
+
+  // Select All Exits -> counter becomes 3 / 3 -> Clear Exits -> 0 / 3 -> toggle ex-tyo -> 1 / 3!
+  findElements(drawerBody, (el) => el.dataset.vpnGrantExitsAll === '1')[0].click();
+  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantExitsCount === '1')[0].textContent, '3 / 3');
+  findElements(drawerBody, (el) => el.dataset.vpnGrantExitsClear === '1')[0].click();
+  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantExitsCount === '1')[0].textContent, '0 / 3');
+  findElements(drawerBody, (el) => el.dataset.vpnGrantExitId === 'ex-tyo')[0].click();
+  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantExitsCount === '1')[0].textContent, '1 / 3');
+
+  // Select All Entries + toggle Allow Direct Exit iOS switch + edit speed limit!
+  findElements(drawerBody, (el) => el.dataset.vpnGrantEntriesAll === '1')[0].click();
+  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantEntriesCount === '1')[0].textContent, '2 / 2');
+  findElements(drawerBody, (el) => el.dataset.vpnGrantDirectSwitch === '1')[0].click();
+  const speedInp = findElements(drawerBody, (el) => el.dataset.vpnGrantField === 'speed_limit_mbps')[0];
+  speedInp.value = '300';
+  speedInp.dispatchEvent('input');
+
+  // Press Escape -> closes drawer while preserving dirty draft!
+  h.doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true, 'Escape must close grant drawer');
+  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].dirty, true, 'Closing drawer must preserve dirty draft');
+
+  // Reopen via Manage button and click Save & Push -> saves payload and closes drawer!
+  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false);
+  h.byId.get('vpn-grant-drawer-save').click();
+  await flushMicrotasks();
+  assert.equal(grantUpdateCalls.length, 1);
+  assert.deepEqual(Array.from(grantUpdateCalls[0].update.allowed_exit_node_ids), ['ex-tyo']);
+  assert.deepEqual(Array.from(grantUpdateCalls[0].update.allowed_entry_node_ids), ['en-hk', 'en-hou']);
+  assert.equal(grantUpdateCalls[0].update.allow_direct_exit, true);
+  assert.equal(grantUpdateCalls[0].update.speed_limit_mbps, 300);
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true, 'Save & Push must close grant drawer on clean success');
+
+  // ── B. Transit Policies & Compact Zone Grid (ZERO raw checkboxes!) ───
+  h.api.switchAdminSubTab('transit');
+  await flushMicrotasks();
+
+  // 6 zone cluster cards rendered with display_name labels!
+  const zoneGroups = findElements(h.byId.get('vpn-admin-entry-loads'), (el) => el.classList.contains('vpn-entry-zone-group'));
+  assert.deepEqual(zoneGroups.map((z) => z.dataset.vpnEntryZone), ['CN-GD', 'CN-SH', 'HK', 'JP', 'JP-IPLC', 'SG']);
+  assert.ok(collectText(h.byId.get('vpn-admin-entry-loads')).includes('Guangzhou(CN)'), 'Zone load card must prefer display_name');
+
+  // ZERO raw checkboxes in Transit Policies!
+  assert.equal(findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.tagName === 'INPUT').length, 0);
+  assert.equal(findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.tagName === 'INPUT').length, 0);
+
+  // Mode segmented pill clicks sync hidden select & draft!
+  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'pin_chain').click();
+  assert.equal(h.api.getState().transitFormDraft.mode, 'pin_chain');
+  assert.equal(h.byId.get('vpn-transit-mode').value, 'pin_chain');
+
+  // Numbered Pinned Entry Priority chips: pick en-hou (#1), then en-hk (#2); unpick en-hou -> en-hk renumbers to #1!
+  const enHouChip = () => findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hou')[0];
+  const enHkChip = () => findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hk')[0];
+  assert.ok(collectText(enHouChip()).includes('Houston(chentao)'), 'Transit entry chip must prefer display_name');
+  enHouChip().click();
+  enHkChip().click();
+  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hou', 'en-hk']);
+  assert.equal(findElements(enHouChip(), (el) => el.classList.contains('vpn-pick-order'))[0].textContent, '1');
+  assert.equal(findElements(enHkChip(), (el) => el.classList.contains('vpn-pick-order'))[0].textContent, '2');
+  enHouChip().click();
+  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hk']);
+  assert.equal(findElements(enHkChip(), (el) => el.classList.contains('vpn-pick-order'))[0].textContent, '1', 'Removing #1 must renumber remaining entry to #1');
+
+  // Numbered Protocol Priority chips + Forbid Direct UDP iOS switch!
+  findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.dataset.transitProto === 'vless_reality')[0].click();
+  findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.dataset.transitProto === 'hysteria2')[0].click();
+  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.protocol_order), ['vless_reality', 'hysteria2']);
+  const noUdpSw = h.byId.get('vpn-transit-no-udp');
+  assert.equal(noUdpSw.getAttribute('role'), 'switch');
+  assert.equal(noUdpSw.getAttribute('aria-checked'), 'false');
+  noUdpSw.click();
+  assert.equal(noUdpSw.getAttribute('aria-checked'), 'true');
+  assert.equal(noUdpSw.classList.contains('is-on'), true);
+
+  // Save policy -> verify payload & rendered policy card with display_name + route chips!
+  h.byId.get('vpn-transit-save').click();
+  await flushMicrotasks();
+  assert.equal(transitUpsertCalls.length, 1);
+  assert.equal(transitUpsertCalls[0].mode, 'pin_chain');
+  assert.deepEqual(Array.from(transitUpsertCalls[0].pinned_entry_node_ids), ['en-hk']);
+  assert.deepEqual(Array.from(transitUpsertCalls[0].protocol_order), ['vless_reality', 'hysteria2']);
+  assert.equal(transitUpsertCalls[0].forbid_direct_udp, true);
+  const policyText = collectText(h.byId.get('vpn-admin-transit-list'));
+  assert.ok(policyText.includes('1 PO0(HK)'), 'Saved policy must show numbered pinned chain with display_name, got: ' + policyText);
+  assert.ok(policyText.includes('VLESS-REALITY · Hysteria2'), 'Saved policy must show protocol priority chip');
+  assert.ok(policyText.includes('No Direct UDP'), 'Saved policy must show No Direct UDP chip');
+
+  // identityReset clears drawer, search, filter, and drafts cleanly!
+  h.bumpAuthEpoch();
+  h.setMode('guest');
+  for (const fn of h.storeListeners.identityReset) fn();
+  assert.equal(h.api.getState().adminGrantDrawerUserId, null);
+  assert.equal(h.api.getState().adminGrantsSearch, '');
+  assert.equal(h.api.getState().adminGrantsFilter, 'all');
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true);
+  assert.equal(h.clock.activeCount(), 0);
+}
+
+async function checkV72DesktopCodexAuditFixes() {
+  // ── Pure helper sanity for P1 #4 Desktop (`nonNegativeIntOrNull`) ────
+  assert.equal(vpnMod.nonNegativeIntOrNull('0'), 0);
+  assert.equal(vpnMod.nonNegativeIntOrNull(0), 0);
+  assert.equal(vpnMod.nonNegativeIntOrNull(' 0 '), 0);
+  assert.equal(vpnMod.nonNegativeIntOrNull('512'), 512);
+  assert.equal(vpnMod.nonNegativeIntOrNull(''), null);
+  assert.equal(vpnMod.nonNegativeIntOrNull('   '), null);
+  assert.equal(vpnMod.nonNegativeIntOrNull(null), null);
+  assert.equal(vpnMod.nonNegativeIntOrNull(undefined), null);
+  assert.equal(vpnMod.nonNegativeIntOrNull('-1'), null);
+  assert.equal(vpnMod.nonNegativeIntOrNull('abc'), null);
+
+  let grantUpdateCalls = [];
+  let transitUpsertCalls = [];
+  let deferNextGrantsFetch = false;
+  let resolveDeferredGrantsFetch = null;
+
+  const adminNodes = [
+    { node_id: 'ex-tyo', name: 'vps-tyo-01', display_name: 'V.PS(TYO)', vpn_role: 'exit', vpn_region: 'JP', online: true },
+    { node_id: 'en-hk', name: 'po0-hk-01', display_name: 'PO0(HK)', vpn_role: 'both', vpn_region: 'HK', online: true },
+    { node_id: 'en-hou', name: 'houston-01', display_name: 'Houston', vpn_role: 'entry', vpn_region: 'US', online: true },
+  ];
+  const initialChains = [
+    {
+      name: 'GZ-HK-Chain',
+      hop_node_ids: ['en-hou', 'en-hk'],
+      client_regions: ['CN'],
+      priority: 10,
+    },
+  ];
+  let policiesState = [
+    {
+      id: 'pol-multihop',
+      target_exit_node_id: 'ex-tyo',
+      target_user_id: null,
+      mode: 'auto',
+      pinned_entry_node_ids: ['en-hk'],
+      protocol_order: ['vless_reality'],
+      forbid_direct_udp: false,
+      transit_chains: initialChains,
+      fallback_to_auto: false,
+    },
+  ];
+  let membersState = [
+    {
+      user_id: 'u-zero',
+      username: 'unlimited_user',
+      display_name: 'Zero Unlimited',
+      email: 'zero@example.com',
+      is_admin: false,
+      allowed_exit_node_ids: ['ex-tyo'],
+      allowed_entry_node_ids: ['en-hk'],
+      allow_direct_exit: true,
+      credential_rev: 1,
+      traffic_used_bytes: 0,
+      traffic_quota_bytes: null,
+      traffic_reset_day: 1,
+      max_concurrent_flows: 0,
+      suspended: false,
+    },
+    {
+      user_id: 'u-bob',
+      username: 'bob',
+      display_name: 'Bob Member',
+      email: 'bob@example.com',
+      is_admin: false,
+      allowed_exit_node_ids: ['ex-tyo'],
+      allowed_entry_node_ids: ['en-hk'],
+      allow_direct_exit: false,
+      credential_rev: 1,
+      traffic_used_bytes: 0,
+      traffic_quota_bytes: null,
+      traffic_reset_day: 1,
+      max_concurrent_flows: 256,
+      suspended: false,
+    },
+  ];
+
+  const h = createHarness({
+    initialView: 'vpn',
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_status') {
+        return {
+          running: true,
+          enabled: true,
+          gateway_mode: 'proxy',
+          route_mode: 'rule',
+          listen_addr: '127.0.0.1:7890',
+          template_preset: 'none',
+          group_selections: {},
+          custom_rules: [],
+          apply_state: 'applied',
+        };
+      }
+      if (cmd === 'cmd_vpn_topology') return defaultTopology({ is_admin: true });
+      if (cmd === 'cmd_vpn_admin_nodes') return { nodes: adminNodes };
+      if (cmd === 'cmd_vpn_admin_grants') {
+        if (deferNextGrantsFetch) {
+          deferNextGrantsFetch = false;
+          await new Promise((resolve) => {
+            resolveDeferredGrantsFetch = resolve;
+          });
+        }
+        return { members: membersState.map((m) => Object.assign({}, m)) };
+      }
+      if (cmd === 'cmd_vpn_admin_transit_list') return { policies: policiesState };
+      if (cmd === 'cmd_vpn_admin_grant_update') {
+        grantUpdateCalls.push(args);
+        membersState = membersState.map((m) =>
+          m.user_id === args.userId
+            ? Object.assign({}, m, args.update, { credential_rev: (m.credential_rev || 0) + 1 })
+            : m,
+        );
+        return membersState.find((m) => m.user_id === args.userId);
+      }
+      if (cmd === 'cmd_vpn_admin_transit_upsert') {
+        transitUpsertCalls.push(args.policy);
+        if (args.policy.delete) {
+          policiesState = policiesState.filter((p) => p.id !== args.policy.id);
+        } else {
+          policiesState = [Object.assign({ id: 'pol-multihop' }, args.policy)];
+        }
+        return { policies: policiesState };
+      }
+      if (cmd === 'cmd_vpn_templates') return { templates: [] };
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+  h.api.switchTab('admin');
+  await flushMicrotasks();
+
+  // ── 1. P1 #1: Edit & save transit policy preserves transit_chains & fallback_to_auto ──
+  h.api.switchAdminSubTab('transit');
+  await flushMicrotasks();
+
+  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.transit_chains), []);
+  assert.equal(h.api.getState().transitFormDraft.fallback_to_auto, true);
+
+  const transitList = h.byId.get('vpn-admin-transit-list');
+  const editBtn = findElements(transitList, (el) => el.tagName === 'BUTTON' && el.textContent === 'Edit')[0];
+  assert.ok(editBtn, 'P1 #1: existing multi-hop transit policy card must render an Edit button');
+  editBtn.click();
+
+  const loadedDraft = h.api.getState().transitFormDraft;
+  assert.equal(loadedDraft.fallback_to_auto, false, 'P1 #1: Edit must load fallback_to_auto=false');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(loadedDraft.transit_chains)),
+    initialChains,
+    'P1 #1: Edit must clone and preserve transit_chains',
+  );
+  assert.notEqual(loadedDraft.transit_chains, initialChains, 'P1 #1: transit_chains in draft must be cloned');
+
+  // Toggle an unrelated field (forbid_direct_udp) and save -> must preserve both fields!
+  h.byId.get('vpn-transit-no-udp').click();
+  h.byId.get('vpn-transit-save').click();
+  await flushMicrotasks();
+
+  assert.equal(transitUpsertCalls.length, 1);
+  assert.equal(transitUpsertCalls[0].forbid_direct_udp, true);
+  assert.equal(transitUpsertCalls[0].fallback_to_auto, false, 'P1 #1: save payload must preserve fallback_to_auto=false');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(transitUpsertCalls[0].transit_chains)),
+    initialChains,
+    'P1 #1: save payload must preserve multi-hop transit_chains',
+  );
+
+  // After clean save, draft resets to fresh defaults (transit_chains: [], fallback_to_auto: true).
+  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.transit_chains), []);
+  assert.equal(h.api.getState().transitFormDraft.fallback_to_auto, true);
+
+  // ── 2. P2 #1: direct_only disables entry chips & Clear while preserving selections ──
+  const entryChips = () => findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.classList.contains('vpn-pick-chip'));
+  const entriesClearBtn = h.byId.get('vpn-transit-entries-clear');
+  const entriesGroup = h.byId.get('vpn-transit-entries-group');
+
+  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'pin_chain').click();
+  findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hou')[0].click();
+  findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hk')[0].click();
+  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hou', 'en-hk']);
+  assert.equal(entriesClearBtn.disabled, false);
+  assert.equal(entriesClearBtn.getAttribute('aria-disabled'), 'false');
+  assert.ok(entryChips().every((b) => b.disabled === false && b.getAttribute('aria-disabled') === 'false'));
+
+  // Switch to direct_only -> chips & Clear genuinely disabled; clicks are no-ops; draft selections retained!
+  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'direct_only').click();
+  assert.equal(entriesGroup.classList.contains('is-muted-section'), true);
+  assert.equal(entriesClearBtn.disabled, true, 'P2 #1: Clear button must be disabled in direct_only');
+  assert.equal(entriesClearBtn.getAttribute('aria-disabled'), 'true');
+  assert.ok(
+    entryChips().length >= 2 && entryChips().every((b) => b.disabled === true && b.getAttribute('aria-disabled') === 'true'),
+    'P2 #1: All entry chips must be disabled with aria-disabled=true in direct_only',
+  );
+
+  // Attempt clicks on disabled entry chip & Clear button -> strict no-op, draft preserved!
+  const revBeforeDisabledClicks = h.api.getState().transitFormDraft.editRev;
+  entryChips()[0].click();
+  entriesClearBtn.click();
+  assert.deepEqual(
+    Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids),
+    ['en-hou', 'en-hk'],
+    'P2 #1: Clicking disabled entry chip or Clear in direct_only must be a no-op',
+  );
+  assert.equal(h.api.getState().transitFormDraft.editRev, revBeforeDisabledClicks);
+
+  // Switch back to pin_chain -> selections restored & controls re-enabled!
+  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'pin_chain').click();
+  assert.equal(entriesGroup.classList.contains('is-muted-section'), false);
+  assert.deepEqual(
+    Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids),
+    ['en-hou', 'en-hk'],
+    'P2 #1: Switching back from direct_only to pin_chain must retain pinned_entry_node_ids',
+  );
+  assert.equal(entriesClearBtn.disabled, false);
+  assert.equal(entriesClearBtn.getAttribute('aria-disabled'), 'false');
+  assert.ok(entryChips().every((b) => b.disabled === false && b.getAttribute('aria-disabled') === 'false'));
+
+  // Clicking an entry chip works again once re-enabled.
+  findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hou')[0].click();
+  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hk']);
+
+  // ── 3. P1 #4 Desktop: max_concurrent_flows preserves 0 (unlimited) vs null (blank/default) ──
+  h.api.switchAdminSubTab('grants');
+  await flushMicrotasks();
+
+  const grantsList = h.byId.get('vpn-admin-grants-list');
+  const drawerBody = h.byId.get('vpn-grant-drawer-body');
+  const getGrantField = (name) => findElements(drawerBody, (el) => el.dataset.vpnGrantField === name)[0];
+
+  // Member with server max_concurrent_flows === 0: input shows '0' and untouched save sends 0!
+  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-zero')[0].click();
+  assert.equal(getGrantField('max_concurrent_flows').value, '0', 'P1 #4: server max_concurrent_flows=0 must render as "0"');
+  const zeroSpeed = getGrantField('speed_limit_mbps');
+  zeroSpeed.value = '100';
+  zeroSpeed.dispatchEvent('input');
+  h.byId.get('vpn-grant-drawer-save').click();
+  await flushMicrotasks();
+
+  assert.equal(grantUpdateCalls.length, 1);
+  assert.strictEqual(grantUpdateCalls[0].update.max_concurrent_flows, 0, 'P1 #4: untouched max_concurrent_flows=0 must stay 0');
+
+  // Member u-bob (256): explicitly enter '0' -> MUST send 0 (NOT null)!
+  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
+  assert.equal(getGrantField('max_concurrent_flows').value, '256');
+  const bobMaxFlows = getGrantField('max_concurrent_flows');
+  bobMaxFlows.value = '0';
+  bobMaxFlows.dispatchEvent('input');
+  h.byId.get('vpn-grant-drawer-save').click();
+  await flushMicrotasks();
+
+  assert.equal(grantUpdateCalls.length, 2);
+  assert.strictEqual(grantUpdateCalls[1].update.max_concurrent_flows, 0, 'P1 #4: entering "0" must send 0 (explicit unlimited), NOT null');
+
+  // Reopen u-bob (now 0 on server) -> explicitly clear to blank '' -> MUST send null!
+  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
+  assert.equal(getGrantField('max_concurrent_flows').value, '0');
+  const bobMaxFlowsClear = getGrantField('max_concurrent_flows');
+  bobMaxFlowsClear.value = '';
+  bobMaxFlowsClear.dispatchEvent('input');
+  h.byId.get('vpn-grant-drawer-save').click();
+  await flushMicrotasks();
+
+  assert.equal(grantUpdateCalls.length, 3);
+  assert.strictEqual(grantUpdateCalls[2].update.max_concurrent_flows, null, 'P1 #4: blank input must send null (server default cap)');
+
+  // ── 4. P2 #2: Edit during pending fetchAdminData() keeps grant drawer open & preserves draft ──
+  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false);
+  const bobSpeed1 = getGrantField('speed_limit_mbps');
+  bobSpeed1.value = '300';
+  bobSpeed1.dispatchEvent('input');
+
+  deferNextGrantsFetch = true;
+  h.byId.get('vpn-grant-drawer-save').click();
+  await flushMicrotasks();
+
+  // cmd_vpn_admin_grant_update has resolved, and fetchAdminData() is now suspended on cmd_vpn_admin_grants!
+  assert.equal(grantUpdateCalls.length, 4);
+  assert.equal(grantUpdateCalls[3].update.speed_limit_mbps, 300);
+  assert.ok(resolveDeferredGrantsFetch, 'P2 #2: fetchAdminData() must be awaiting deferred cmd_vpn_admin_grants');
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false, 'P2 #2: drawer is still open while fetchAdminData() is pending');
+
+  // User makes a newer edit while fetchAdminData() is in flight!
+  const bobSpeed2 = getGrantField('speed_limit_mbps');
+  bobSpeed2.value = '777';
+  bobSpeed2.dispatchEvent('input');
+  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].dirty, true);
+  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].speed_limit_mbps, '777');
+
+  // Now finish fetchAdminData() -> drawer MUST stay open and preserve '777'!
+  const doneFetch = resolveDeferredGrantsFetch;
+  resolveDeferredGrantsFetch = null;
+  doneFetch();
+  await flushMicrotasks();
+
+  assert.equal(
+    h.byId.get('vpn-grant-drawer').hidden,
+    false,
+    'P2 #2: editing grant drawer during pending fetchAdminData() must keep drawer open',
+  );
+  assert.equal(h.api.getState().adminGrantDrawerUserId, 'u-bob');
+  assert.equal(
+    h.api.getState().adminGrantDrafts['u-bob'].speed_limit_mbps,
+    '777',
+    'P2 #2: newer unsaved draft edit made during fetchAdminData() must be preserved',
+  );
+  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].dirty, true);
+  assert.equal(getGrantField('speed_limit_mbps').value, '777');
+  assert.equal(h.byId.get('vpn-grant-drawer-save').disabled, false);
+
+  // Subsequent clean save pushes '777' and closes the drawer normally!
+  h.byId.get('vpn-grant-drawer-save').click();
+  await flushMicrotasks();
+  assert.equal(grantUpdateCalls.length, 5);
+  assert.equal(grantUpdateCalls[4].update.speed_limit_mbps, 777);
+  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true, 'P2 #2: clean follow-up save must close drawer');
+  assert.equal(h.api.getState().adminGrantDrawerUserId, null);
+
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0);
+}
+
 async function main() {
   checkStaticContracts();
   checkPureHelpers();
@@ -5405,6 +6094,8 @@ async function main() {
   await checkDelayTestingNotStuckAcrossTabSwitchWhenRttUnchanged();
   await checkNonAdminDeviceExitScopesInSettings();
   await checkDeviceExitScopeGrantFilterStaleRemovalAndFailedInherit();
+  await checkAdminGrantsAndTransitAppleNativeRedesign();
+  await checkV72DesktopCodexAuditFixes();
   console.log('vpn-view.cjs: all assertions passed');
 }
 

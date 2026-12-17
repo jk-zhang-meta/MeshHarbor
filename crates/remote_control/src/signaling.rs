@@ -11985,6 +11985,7 @@ mod fr130_wire_tests {
                 node_id: "n1".into(),
                 agent_id: Some("a1".into()),
                 name: "jp-exit".into(),
+                display_name: None,
                 overlay_ip: "100.64.0.2".into(),
                 role: VpnNodeRole::Exit,
                 region: Some("JP".into()),

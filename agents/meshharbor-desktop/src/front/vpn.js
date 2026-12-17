@@ -1450,6 +1450,75 @@
     return disp || raw || String(node.node_id || '—');
   }
 
+  function adminNodeFlagPrefix(node, label) {
+    if (!node || typeof node !== 'object') return '';
+    const display = label || adminNodeDisplayName(node);
+    if (isFlagPrefixedRegionName(display)) return '';
+    const rawReg = String(node.vpn_region || node.region || '').trim().toUpperCase();
+    const cc = /^[A-Z]{2}$/.test(rawReg)
+      ? rawReg
+      : /^[A-Z]{2}[-_]/.test(rawReg)
+        ? rawReg.slice(0, 2)
+        : '';
+    return cc ? countryCodeToFlagEmoji(cc) : '';
+  }
+
+  function formatAdminNodePillLabel(node) {
+    const label = adminNodeDisplayName(node);
+    const flag = adminNodeFlagPrefix(node, label);
+    return flag ? flag + ' ' + label : label;
+  }
+
+  function adminNodeTooltip(node) {
+    if (!node || typeof node !== 'object') return '';
+    const disp = adminNodeDisplayName(node);
+    const raw = typeof node.name === 'string' ? node.name.trim() : '';
+    if (raw && raw !== disp) return disp + ' (' + raw + ')';
+    return disp;
+  }
+
+  function grantMonogramInitial(member) {
+    if (!member || typeof member !== 'object') return '?';
+    const src = String(member.display_name || member.username || member.email || member.user_id || '?').trim();
+    if (!src) return '?';
+    const first = Array.from(src)[0] || '?';
+    return first.toUpperCase();
+  }
+
+  function isAdminGrantConfigured(member, draft) {
+    if (!member || typeof member !== 'object') return false;
+    if (member.is_admin) return true;
+    const exits = draft && Array.isArray(draft.allowed_exit_node_ids)
+      ? draft.allowed_exit_node_ids
+      : Array.isArray(member.allowed_exit_node_ids)
+        ? member.allowed_exit_node_ids
+        : [];
+    const entries = draft && Array.isArray(draft.allowed_entry_node_ids)
+      ? draft.allowed_entry_node_ids
+      : Array.isArray(member.allowed_entry_node_ids)
+        ? member.allowed_entry_node_ids
+        : [];
+    return exits.length > 0 || entries.length > 0 || Number(member.credential_rev || 0) > 0;
+  }
+
+  function filterAdminGrants(grants, draftsMap, rawQuery, filterMode) {
+    const list = Array.isArray(grants) ? grants : [];
+    const q = String(rawQuery || '').trim().toLowerCase();
+    const mode = String(filterMode || 'all').trim().toLowerCase();
+    return list.filter((m) => {
+      if (!m) return false;
+      const gd = draftsMap && draftsMap[m.user_id] ? draftsMap[m.user_id] : null;
+      if (mode === 'configured' && !isAdminGrantConfigured(m, gd)) return false;
+      if (mode === 'unconfigured' && isAdminGrantConfigured(m, gd)) return false;
+      if (!q) return true;
+      const hay = [m.display_name, m.username, m.email, m.user_id]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
   function filterAdminNodes(nodes, draftsMap, rawQuery, roleFilter) {
     const list = Array.isArray(nodes) ? nodes : [];
     const q = String(rawQuery || '').trim().toLowerCase();
@@ -2201,7 +2270,7 @@
     return s;
   }
 
-  function normalizeEntryLoads(localStatus, topology) {
+  function normalizeEntryLoads(localStatus, topology, adminNodes) {
     const clientZone = String(
       (localStatus && (localStatus.client_region || localStatus.client_region_code)) ||
       (topology && (topology.client_region_code || topology.client_region)) ||
@@ -2217,6 +2286,12 @@
     for (const e of topoEntries) {
       if (e && e.node_id) topoById.set(String(e.node_id), e);
     }
+    const adminById = new Map();
+    if (Array.isArray(adminNodes)) {
+      for (const n of adminNodes) {
+        if (n && n.node_id) adminById.set(String(n.node_id), n);
+      }
+    }
 
     const items = [];
     let isLive = false;
@@ -2225,7 +2300,12 @@
       for (const item of rawLoads) {
         const nodeId = String(item.entry_node_id || item.node_id || item.entry_id || item.entry_name || item.name || '');
         const topoHit = topoById.get(nodeId) || null;
-        const name = String(item.entry_name || item.name || (topoHit && topoHit.name) || nodeId || '—');
+        const adminHit = adminById.get(nodeId) || null;
+        const rawName = String(item.entry_name || item.name || (topoHit && topoHit.name) || (adminHit && adminHit.name) || nodeId || '—');
+        const dispName = String(
+          (item.display_name || (topoHit && topoHit.display_name) || (adminHit && adminHit.display_name) || ''),
+        ).trim();
+        const name = dispName || rawName;
         const region = String(item.zone || item.region || item.region_code || (topoHit && (topoHit.zone || topoHit.region || topoHit.region_code)) || '').trim().toUpperCase();
         const hasClassFields = (
           item.active_interactive !== undefined ||
@@ -2258,6 +2338,7 @@
         items.push({
           node_id: nodeId,
           name,
+          raw_name: rawName,
           region,
           protocol: proto,
           rtt_ms: rtt,
@@ -2282,6 +2363,9 @@
       for (const e of topoEntries) {
         if (!e) continue;
         const nodeId = String(e.node_id || e.name || '');
+        const adminHit = adminById.get(nodeId) || null;
+        const rawName = String(e.name || (adminHit && adminHit.name) || nodeId || '—');
+        const dispName = String((e.display_name || (adminHit && adminHit.display_name) || '')).trim();
         const region = String(e.zone || e.region || e.region_code || '').trim().toUpperCase();
         const sameZone = Boolean(clientZone && region && region === clientZone);
         const pHit = pathByEntry.get(nodeId) || null;
@@ -2290,7 +2374,8 @@
           : '';
         items.push({
           node_id: nodeId,
-          name: String(e.name || nodeId || '—'),
+          name: dispName || rawName,
+          raw_name: rawName,
           region,
           protocol: (pHit && (pHit.transport || pHit.protocol)) || epProto || '',
           rtt_ms: pHit && typeof pHit.rtt_ms === 'number' && Number.isFinite(pHit.rtt_ms) ? pHit.rtt_ms : null,
@@ -2757,6 +2842,25 @@
     return Number.isFinite(n) && n > 0 ? n : null;
   }
 
+  function nonNegativeIntOrNull(raw) {
+    if (raw === null || raw === undefined) return null;
+    const trimmed = String(raw).trim();
+    if (trimmed === '') return null;
+    const n = Math.floor(Number(trimmed));
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function cloneTransitChains(chains) {
+    if (!Array.isArray(chains) || !chains.length) return [];
+    return chains.map((c) => {
+      if (!c || typeof c !== 'object') return c;
+      const copy = Object.assign({}, c);
+      if (Array.isArray(c.hop_node_ids)) copy.hop_node_ids = c.hop_node_ids.slice();
+      if (Array.isArray(c.client_regions)) copy.client_regions = c.client_regions.slice();
+      return copy;
+    });
+  }
+
   function defaultTransitFormDraft() {
     return {
       target_exit_node_id: '',
@@ -2765,6 +2869,8 @@
       pinned_entry_node_ids: [],
       protocol_order: [],
       forbid_direct_udp: false,
+      transit_chains: [],
+      fallback_to_auto: true,
       editRev: 0,
     };
   }
@@ -2832,6 +2938,11 @@
       formatProviderUpdatedAt,
       extractRuleProviders,
       adminNodeDisplayName,
+      adminNodeDisplayName,
+      adminNodeFlagPrefix,
+      grantMonogramInitial,
+      isAdminGrantConfigured,
+      filterAdminGrants,
       filterAdminNodes,
       parseVpnRuleLine,
       validateCustomRuleLine,
@@ -2863,6 +2974,7 @@
       normalizeLiveConnections,
       sanitizeConnectionChainForUser,
       filterLiveConnections,
+      nonNegativeIntOrNull,
     };
   }
 
@@ -2883,7 +2995,9 @@
       (tf.mode && tf.mode !== 'auto') ||
       (Array.isArray(tf.pinned_entry_node_ids) && tf.pinned_entry_node_ids.length > 0) ||
       (Array.isArray(tf.protocol_order) && tf.protocol_order.length > 0) ||
-      Boolean(tf.forbid_direct_udp)
+      Boolean(tf.forbid_direct_udp) ||
+      (Array.isArray(tf.transit_chains) && tf.transit_chains.length > 0) ||
+      tf.fallback_to_auto === false
     );
   }
 
@@ -3001,6 +3115,10 @@
     adminNodeDrafts: Object.create(null),
     adminNodeCalibrateGb: Object.create(null),
     adminGrantDrafts: Object.create(null),
+    adminGrantsSearch: '',
+    adminGrantsFilter: 'all',
+    adminGrantDrawerUserId: null,
+    adminGrantSavingUserId: null,
     deviceScopeExpanded: Object.create(null),
     deviceScopeDrafts: Object.create(null),
     deviceScopeSaving: Object.create(null),
@@ -3754,7 +3872,9 @@
     const nm = document.createElement('span');
     nm.className = 'vpn-entry-load-name';
     nm.textContent = item.name;
-    nm.title = item.name;
+    nm.title = item.raw_name && item.raw_name !== item.name
+      ? item.name + ' (' + item.raw_name + ')'
+      : item.name;
     left.appendChild(nm);
 
     const protoLbl = formatProtocolLabel(item.protocol);
@@ -4085,7 +4205,7 @@
       pathEl.title = formatted;
     }
 
-    const entryData = normalizeEntryLoads(ls, st.topology);
+    const entryData = normalizeEntryLoads(ls, st.topology, st.adminNodes);
     if (zoneEl) {
       if (entryData.clientZone) {
         zoneEl.hidden = false;
@@ -6780,7 +6900,7 @@
     // Strictly hide Multi-Entry Load Balancing from ordinary users; render zone-grouped for Admins.
     if (entriesCard) entriesCard.hidden = !isAdmin;
     if (isAdmin) {
-      const entryData = normalizeEntryLoads(ls, st.topology);
+      const entryData = normalizeEntryLoads(ls, st.topology, st.adminNodes);
       if (entriesCountEl) {
         entriesCountEl.textContent = t(
           'vpn.connections.entriesCount',
@@ -7603,7 +7723,13 @@
     const rawSpeed = m.speed_limit_mbps != null ? Number(m.speed_limit_mbps) : null;
     const rawResetDay = m.traffic_reset_day ? Math.max(1, Math.min(28, Math.floor(Number(m.traffic_reset_day)))) : 1;
     const rawDeviceLimit = m.device_limit != null ? Number(m.device_limit) : null;
-    const rawMaxFlows = m.max_concurrent_flows != null ? Number(m.max_concurrent_flows) : null;
+    const rawMaxFlows =
+      m.max_concurrent_flows !== null &&
+      m.max_concurrent_flows !== undefined &&
+      m.max_concurrent_flows !== '' &&
+      Number.isFinite(Number(m.max_concurrent_flows))
+        ? Math.max(0, Math.floor(Number(m.max_concurrent_flows)))
+        : null;
     return {
       allowed_exit_node_ids: (m.allowed_exit_node_ids || []).slice(),
       allowed_entry_node_ids: (m.allowed_entry_node_ids || []).slice(),
@@ -8301,7 +8427,10 @@
       const nm = document.createElement('span');
       nm.className = 'vpn-admin-node-name';
       nm.textContent = displayName;
-      nm.title = node.overlay_ip ? (displayName + ' (' + node.overlay_ip + ')') : displayName;
+      const titleMeta = [];
+      if (node.name && node.name !== displayName) titleMeta.push(node.name);
+      if (node.overlay_ip) titleMeta.push(node.overlay_ip);
+      nm.title = titleMeta.length ? displayName + ' (' + titleMeta.join(' · ') + ')' : displayName;
       ident.append(dot, nm);
       if (nd.dirty) {
         const dirtyTag = document.createElement('span');
@@ -8410,11 +8539,105 @@
     renderAdminNodeDrawer();
   }
 
+  function createCheckmarkSvg() {
+    const svg = createSvgEl('svg', {
+      viewBox: '0 0 16 16',
+      width: '13',
+      height: '13',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2.2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+      class: 'vpn-pick-check',
+    });
+    svg.appendChild(createSvgEl('polyline', { points: '3.5 8.5 6.5 11.5 12.5 5' }));
+    return svg;
+  }
+
+  function formatGrantNodesSummary(ids, nodeById, countKey, countFallback, emptyKey, emptyFallback) {
+    const list = Array.isArray(ids) ? ids : [];
+    if (!list.length) {
+      return {
+        empty: true,
+        text: t(emptyKey, null, emptyFallback),
+        tooltip: t(emptyKey, null, emptyFallback),
+      };
+    }
+    const labels = list.map((id) => {
+      const n = nodeById.get(id);
+      return n ? adminNodeDisplayName(n) : id;
+    });
+    const countText = t(countKey, { count: list.length }, countFallback.replace('{count}', String(list.length)));
+    const head = labels.slice(0, 2).join(', ');
+    const overflow = labels.length > 2 ? ' +' + (labels.length - 2) : '';
+    return {
+      empty: false,
+      text: countText + ' · ' + head + overflow,
+      tooltip: countText + ': ' + labels.join(', '),
+    };
+  }
+
+  function formatGrantTrafficPill(member, draft) {
+    const used = formatTrafficBytes(member && member.traffic_used_bytes ? Number(member.traffic_used_bytes) : 0);
+    let quotaBytes = member && member.traffic_quota_bytes > 0 ? Number(member.traffic_quota_bytes) : null;
+    if (draft && draft.traffic_quota_edited) {
+      const qGb = Number(draft.traffic_quota_gb);
+      quotaBytes = String(draft.traffic_quota_gb || '').trim() !== '' && Number.isFinite(qGb) && qGb > 0
+        ? Math.round(qGb * BYTES_PER_GB)
+        : null;
+    }
+    if (quotaBytes && quotaBytes > 0) {
+      return used + ' / ' + formatTrafficBytes(quotaBytes);
+    }
+    return used + ' / ' + t('vpn.admin.quotaUnlimitedShort', null, 'Unlimited');
+  }
+
+  function syncTransitModeControls() {
+    const tf = st.transitFormDraft;
+    const mode = (tf && tf.mode) || 'auto';
+    const isDirectOnly = mode === 'direct_only';
+    const modeSel = $('vpn-transit-mode');
+    if (modeSel) modeSel.value = mode;
+    document.querySelectorAll('#vpn-transit-mode-seg .vpn-seg-btn').forEach((btn) => {
+      const active = btn.dataset.vpnTransitMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    const entriesGroup = $('vpn-transit-entries-group');
+    if (entriesGroup) entriesGroup.classList.toggle('is-muted-section', isDirectOnly);
+    const entriesClearBtn = $('vpn-transit-entries-clear');
+    if (entriesClearBtn) {
+      const hasPinned = Boolean(tf && Array.isArray(tf.pinned_entry_node_ids) && tf.pinned_entry_node_ids.length > 0);
+      const clearDisabled = isDirectOnly || !hasPinned;
+      entriesClearBtn.disabled = clearDisabled;
+      entriesClearBtn.setAttribute('aria-disabled', clearDisabled ? 'true' : 'false');
+    }
+    const entriesBox = $('vpn-transit-entries-box');
+    if (entriesBox) {
+      for (const child of Array.from(entriesBox.children || [])) {
+        if (child && child.classList && child.classList.contains('vpn-pick-chip')) {
+          child.disabled = isDirectOnly;
+          child.setAttribute('aria-disabled', isDirectOnly ? 'true' : 'false');
+        }
+      }
+    }
+  }
+
+  function syncTransitNoUdpSwitch() {
+    const noUdpEl = $('vpn-transit-no-udp');
+    if (!noUdpEl) return;
+    const on = Boolean(st.transitFormDraft && st.transitFormDraft.forbid_direct_udp);
+    noUdpEl.classList.toggle('is-on', on);
+    noUdpEl.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+
   function renderAdminTransit() {
     const adminEntryBox = $('vpn-admin-entry-loads');
     const adminEntryCountEl = $('vpn-admin-entries-count');
     if (adminEntryBox || adminEntryCountEl) {
-      const entryData = normalizeEntryLoads(st.localStatus, st.topology);
+      const entryData = normalizeEntryLoads(st.localStatus, st.topology, st.adminNodes);
       if (adminEntryCountEl) {
         adminEntryCountEl.textContent = t(
           'vpn.connections.entriesCount',
@@ -8427,10 +8650,9 @@
 
     const exitSel = $('vpn-transit-exit');
     const userSel = $('vpn-transit-user');
-    const modeSel = $('vpn-transit-mode');
-    const noUdpEl = $('vpn-transit-no-udp');
     const entriesBox = $('vpn-transit-entries-box');
     const protosBox = $('vpn-transit-protos-box');
+    const protosClearBtn = $('vpn-transit-protos-clear');
     const list = $('vpn-admin-transit-list');
     const tf = st.transitFormDraft;
 
@@ -8446,7 +8668,7 @@
       for (const n of exitNodes) {
         const o = document.createElement('option');
         o.value = n.node_id;
-        o.textContent = n.name;
+        o.textContent = formatAdminNodePillLabel(n);
         if (n.node_id === tf.target_exit_node_id) o.selected = true;
         exitSel.appendChild(o);
       }
@@ -8469,56 +8691,100 @@
       userSel.value = st.adminGrants.some((m) => m.user_id === tf.target_user_id) ? tf.target_user_id : '';
     }
 
-    if (modeSel) modeSel.value = tf.mode || 'auto';
-    if (noUdpEl) noUdpEl.checked = Boolean(tf.forbid_direct_udp);
+    syncTransitModeControls();
+    syncTransitNoUdpSwitch();
+    const isDirectOnly = (tf.mode || 'auto') === 'direct_only';
+    if (protosClearBtn) protosClearBtn.disabled = !tf.protocol_order.length;
 
     if (entriesBox) {
       entriesBox.replaceChildren();
-      for (const n of entryNodes) {
-        const lbl = document.createElement('label');
-        lbl.className = 'vpn-check';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.dataset.transitEntryId = n.node_id;
-        cb.checked = tf.pinned_entry_node_ids.includes(n.node_id);
-        cb.addEventListener('change', () => {
-          if (cb.checked) {
-            pushUnique(tf.pinned_entry_node_ids, n.node_id);
+      if (!entryNodes.length) {
+        const empty = document.createElement('span');
+        empty.className = 'muted small';
+        empty.textContent = t('vpn.transit.noEntriesAvail', null, 'No entry nodes configured yet.');
+        entriesBox.appendChild(empty);
+      } else {
+        for (const n of entryNodes) {
+          const idx = tf.pinned_entry_node_ids.indexOf(n.node_id);
+          const selected = idx >= 0;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'vpn-pick-chip vpn-pick-chip-ordered' + (selected ? ' is-selected' : '');
+          btn.setAttribute('role', 'checkbox');
+          btn.setAttribute('aria-checked', selected ? 'true' : 'false');
+          btn.disabled = isDirectOnly;
+          btn.setAttribute('aria-disabled', isDirectOnly ? 'true' : 'false');
+          btn.dataset.transitEntryId = n.node_id;
+          btn.title = adminNodeTooltip(n);
+          if (selected) {
+            const ord = document.createElement('span');
+            ord.className = 'vpn-pick-order mono';
+            ord.textContent = String(idx + 1);
+            btn.appendChild(ord);
           } else {
-            tf.pinned_entry_node_ids = tf.pinned_entry_node_ids.filter((id) => id !== n.node_id);
+            const dot = document.createElement('span');
+            dot.className = 'vpn-pick-dot ' + (n.online !== false ? 'is-online' : 'is-offline');
+            dot.setAttribute('aria-hidden', 'true');
+            btn.appendChild(dot);
           }
-          tf.editRev = (tf.editRev || 0) + 1;
-          syncVpnDraftLease();
-        });
-        const sp = document.createElement('span');
-        sp.textContent = n.name;
-        lbl.append(cb, sp);
-        entriesBox.appendChild(lbl);
+          const lbl = document.createElement('span');
+          lbl.className = 'vpn-pick-label';
+          lbl.textContent = formatAdminNodePillLabel(n);
+          btn.appendChild(lbl);
+          btn.addEventListener('click', () => {
+            if (
+              btn.disabled ||
+              tf.mode === 'direct_only' ||
+              (st.transitFormDraft && st.transitFormDraft.mode === 'direct_only')
+            ) {
+              return;
+            }
+            if (tf.pinned_entry_node_ids.includes(n.node_id)) {
+              tf.pinned_entry_node_ids = tf.pinned_entry_node_ids.filter((id) => id !== n.node_id);
+            } else {
+              pushUnique(tf.pinned_entry_node_ids, n.node_id);
+            }
+            tf.editRev = (tf.editRev || 0) + 1;
+            syncVpnDraftLease();
+            renderAdminTransit();
+          });
+          entriesBox.appendChild(btn);
+        }
       }
     }
 
     if (protosBox) {
       protosBox.replaceChildren();
       for (const p of VPN_PROTOCOLS) {
-        const lbl = document.createElement('label');
-        lbl.className = 'vpn-check';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.dataset.transitProto = p.id;
-        cb.checked = tf.protocol_order.includes(p.id);
-        cb.addEventListener('change', () => {
-          if (cb.checked) {
-            pushUnique(tf.protocol_order, p.id);
-          } else {
+        const idx = tf.protocol_order.indexOf(p.id);
+        const selected = idx >= 0;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vpn-pick-chip vpn-pick-chip-ordered' + (selected ? ' is-selected' : '');
+        btn.setAttribute('role', 'checkbox');
+        btn.setAttribute('aria-checked', selected ? 'true' : 'false');
+        btn.dataset.transitProto = p.id;
+        if (selected) {
+          const ord = document.createElement('span');
+          ord.className = 'vpn-pick-order mono';
+          ord.textContent = String(idx + 1);
+          btn.appendChild(ord);
+        }
+        const lbl = document.createElement('span');
+        lbl.className = 'vpn-pick-label';
+        lbl.textContent = p.label;
+        btn.appendChild(lbl);
+        btn.addEventListener('click', () => {
+          if (tf.protocol_order.includes(p.id)) {
             tf.protocol_order = tf.protocol_order.filter((id) => id !== p.id);
+          } else {
+            pushUnique(tf.protocol_order, p.id);
           }
           tf.editRev = (tf.editRev || 0) + 1;
           syncVpnDraftLease();
+          renderAdminTransit();
         });
-        const sp = document.createElement('span');
-        sp.textContent = p.label;
-        lbl.append(cb, sp);
-        protosBox.appendChild(lbl);
+        protosBox.appendChild(btn);
       }
     }
 
@@ -8534,189 +8800,742 @@
 
     const nodeName = (id) => {
       const hit = st.adminNodes.find((n) => n.node_id === id);
-      return hit ? hit.name : id;
+      return hit ? adminNodeDisplayName(hit) : id;
     };
     const userName = (id) => {
       const hit = st.adminGrants.find((m) => m.user_id === id);
       return hit ? (hit.display_name || hit.username || hit.email || id) : id;
     };
+    const protoLabel = (id) => {
+      const hit = VPN_PROTOCOLS.find((p) => p.id === id);
+      return hit ? hit.label : formatProtocolLabel(id) || id;
+    };
 
     for (const pol of st.adminTransit) {
       const row = document.createElement('div');
-      row.className = 'vpn-admin-row';
+      row.className = 'vpn-transit-policy-card';
+
       const head = document.createElement('div');
-      head.className = 'vpn-admin-row-head';
+      head.className = 'vpn-transit-policy-head';
 
       const info = document.createElement('div');
-      info.className = 'vpn-head-actions';
+      info.className = 'vpn-transit-policy-scope';
       const modeChip = document.createElement('span');
-      modeChip.className = 'chip chip-muted';
+      modeChip.className = 'vpn-transit-mode-chip is-' + (pol.mode || 'auto');
       modeChip.textContent = pol.mode === 'pin_chain'
         ? t('vpn.transit.modePin', null, 'Pin Chain')
         : pol.mode === 'direct_only'
           ? t('vpn.transit.modeDirect', null, 'Direct Only')
           : t('vpn.transit.modeAuto', null, 'Auto');
       const scope = document.createElement('strong');
+      scope.className = 'vpn-transit-policy-title';
       const exTxt = pol.target_exit_node_id ? nodeName(pol.target_exit_node_id) : t('vpn.transit.anyExit', null, 'All exits (default)');
       const usTxt = pol.target_user_id ? userName(pol.target_user_id) : t('vpn.transit.allUsers', null, 'All accounts (default)');
       scope.textContent = exTxt + ' · ' + usTxt;
       info.append(modeChip, scope);
 
+      const acts = document.createElement('div');
+      acts.className = 'vpn-transit-policy-actions';
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'secondary sm';
+      editBtn.textContent = t('vpn.transit.edit', null, 'Edit');
+      editBtn.addEventListener('click', () => {
+        const clonedChains = cloneTransitChains(pol.transit_chains);
+        const fallbackToAuto =
+          typeof pol.fallback_to_auto === 'boolean'
+            ? pol.fallback_to_auto
+            : clonedChains.length === 0;
+        st.transitFormDraft = {
+          target_exit_node_id: pol.target_exit_node_id || '',
+          target_user_id: pol.target_user_id || '',
+          mode: pol.mode || 'auto',
+          pinned_entry_node_ids: Array.isArray(pol.pinned_entry_node_ids) ? pol.pinned_entry_node_ids.slice() : [],
+          protocol_order: Array.isArray(pol.protocol_order) ? pol.protocol_order.slice() : [],
+          forbid_direct_udp: Boolean(pol.forbid_direct_udp),
+          transit_chains: clonedChains,
+          fallback_to_auto: fallbackToAuto,
+          editRev: ((st.transitFormDraft && st.transitFormDraft.editRev) || 0) + 1,
+        };
+        syncVpnDraftLease();
+        renderAdminTransit();
+      });
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'danger sm';
       delBtn.textContent = t('vpn.transit.delete', null, 'Delete');
       delBtn.addEventListener('click', () => void deleteTransitPolicy(pol));
-      head.append(info, delBtn);
+      acts.append(editBtn, delBtn);
+
+      head.append(info, acts);
       row.appendChild(head);
+
+      const pinned = Array.isArray(pol.pinned_entry_node_ids) ? pol.pinned_entry_node_ids : [];
+      const protos = Array.isArray(pol.protocol_order) ? pol.protocol_order : [];
+      if (pinned.length || protos.length || pol.forbid_direct_udp) {
+        const metaRow = document.createElement('div');
+        metaRow.className = 'vpn-transit-policy-meta';
+        if (pinned.length) {
+          const chainPill = document.createElement('span');
+          chainPill.className = 'vpn-grant-summary-chip is-active';
+          chainPill.textContent = pinned.map((id, i) => (i + 1) + ' ' + nodeName(id)).join(' → ');
+          metaRow.appendChild(chainPill);
+        }
+        if (protos.length) {
+          const protoPill = document.createElement('span');
+          protoPill.className = 'vpn-grant-summary-chip mono';
+          protoPill.textContent = protos.map((id) => protoLabel(id)).join(' · ');
+          metaRow.appendChild(protoPill);
+        }
+        if (pol.forbid_direct_udp) {
+          const udpPill = document.createElement('span');
+          udpPill.className = 'chip chip-warn vpn-compact-chip';
+          udpPill.textContent = t('vpn.transit.noDirectUdpPill', null, 'No Direct UDP');
+          metaRow.appendChild(udpPill);
+        }
+        row.appendChild(metaRow);
+      }
+
       list.appendChild(row);
     }
+  }
+
+  function closeAdminGrantDrawer() {
+    const hadOpen = Boolean(st.adminGrantDrawerUserId);
+    st.adminGrantDrawerUserId = null;
+    const drawer = $('vpn-grant-drawer');
+    if (drawer) drawer.hidden = true;
+    const body = $('vpn-grant-drawer-body');
+    if (body) body.replaceChildren();
+    if (hadOpen && st.tab === 'admin' && st.adminSubTab === 'grants') {
+      renderAdminGrants();
+    }
+    return true;
+  }
+
+  function openAdminGrantDrawer(userId) {
+    const target = st.adminGrants.find((m) => m && m.user_id === userId);
+    if (!target || target.is_admin) return false;
+    if (!st.adminGrantDrafts[userId]) {
+      st.adminGrantDrafts[userId] = makeAdminGrantDraftFromServer(target);
+    }
+    st.adminGrantDrawerUserId = userId;
+    renderAdminGrants();
+    return true;
+  }
+
+  function renderAdminGrantDrawer() {
+    const drawer = $('vpn-grant-drawer');
+    const body = $('vpn-grant-drawer-body');
+    if (!drawer || !body) return;
+
+    const member = st.adminGrantDrawerUserId
+      ? st.adminGrants.find((m) => m && m.user_id === st.adminGrantDrawerUserId && !m.is_admin) || null
+      : null;
+    if (!member) {
+      st.adminGrantDrawerUserId = null;
+      drawer.hidden = true;
+      body.replaceChildren();
+      return;
+    }
+
+    if (!st.adminGrantDrafts[member.user_id]) {
+      st.adminGrantDrafts[member.user_id] = makeAdminGrantDraftFromServer(member);
+    }
+    const gd = st.adminGrantDrafts[member.user_id];
+    const exitNodes = st.adminNodes.filter((n) => n.vpn_role === 'exit' || n.vpn_role === 'both');
+    const entryNodes = st.adminNodes.filter((n) => n.vpn_role === 'entry' || n.vpn_role === 'both');
+
+    drawer.hidden = false;
+    drawer.dataset.vpnGrantUserId = member.user_id;
+
+    const avatarEl = $('vpn-grant-drawer-avatar');
+    if (avatarEl) avatarEl.textContent = grantMonogramInitial(member);
+
+    const titleEl = $('vpn-grant-drawer-title');
+    if (titleEl) titleEl.textContent = member.display_name || member.username || member.email || member.user_id;
+
+    const subEl = $('vpn-grant-drawer-sub');
+    if (subEl) subEl.textContent = member.email || (member.username && member.username !== member.display_name ? member.username : '');
+
+    const revEl = $('vpn-grant-drawer-rev');
+    if (revEl) {
+      revEl.textContent = t('vpn.grants.rev', { rev: member.credential_rev || 0 }, 'rev ' + (member.credential_rev || 0));
+    }
+
+    const saveBtn = $('vpn-grant-drawer-save');
+    const isSaving = st.adminGrantSavingUserId === member.user_id;
+    if (saveBtn) {
+      saveBtn.disabled = isSaving;
+      saveBtn.classList.toggle('is-loading', isSaving);
+      saveBtn.textContent = isSaving
+        ? t('vpn.grants.saving', null, 'Saving…')
+        : t('vpn.grants.savePush', null, 'Save & Push');
+    }
+
+    const resetBtn = $('vpn-grant-drawer-reset-traffic');
+    if (resetBtn) resetBtn.disabled = isSaving;
+
+    body.replaceChildren();
+
+    // Section 1: Allowed Exit Nodes
+    const exSec = document.createElement('div');
+    exSec.className = 'vpn-drawer-section';
+    const exHead = document.createElement('div');
+    exHead.className = 'vpn-pick-sec-head';
+    const exTitleWrap = document.createElement('div');
+    exTitleWrap.className = 'vpn-pick-sec-title-wrap';
+    const exTitle = document.createElement('span');
+    exTitle.className = 'vpn-drawer-section-title';
+    exTitle.textContent = t('vpn.grants.allowedExits', null, 'Allowed Exits');
+    const exCount = document.createElement('span');
+    exCount.className = 'chip chip-muted mono vpn-compact-chip';
+    exCount.dataset.vpnGrantExitsCount = '1';
+    const exSelectedCount = exitNodes.filter((n) => gd.allowed_exit_node_ids.includes(n.node_id)).length;
+    exCount.textContent = exSelectedCount + ' / ' + exitNodes.length;
+    exTitleWrap.append(exTitle, exCount);
+
+    const exBulk = document.createElement('div');
+    exBulk.className = 'vpn-pick-sec-actions';
+    const exAllBtn = document.createElement('button');
+    exAllBtn.type = 'button';
+    exAllBtn.className = 'ghost sm vpn-pick-action-btn';
+    exAllBtn.dataset.vpnGrantExitsAll = '1';
+    exAllBtn.textContent = t('vpn.grants.selectAll', null, 'Select All');
+    exAllBtn.disabled = !exitNodes.length || exSelectedCount === exitNodes.length;
+    exAllBtn.addEventListener('click', () => {
+      gd.allowed_exit_node_ids = exitNodes.map((n) => n.node_id);
+      markAdminDraftDirty(gd);
+      renderAdminGrants();
+    });
+    const exClearBtn = document.createElement('button');
+    exClearBtn.type = 'button';
+    exClearBtn.className = 'ghost sm vpn-pick-action-btn';
+    exClearBtn.dataset.vpnGrantExitsClear = '1';
+    exClearBtn.textContent = t('vpn.grants.clear', null, 'Clear');
+    exClearBtn.disabled = !gd.allowed_exit_node_ids.length;
+    exClearBtn.addEventListener('click', () => {
+      gd.allowed_exit_node_ids = [];
+      markAdminDraftDirty(gd);
+      renderAdminGrants();
+    });
+    exBulk.append(exAllBtn, exClearBtn);
+    exHead.append(exTitleWrap, exBulk);
+    exSec.appendChild(exHead);
+
+    const exGrid = document.createElement('div');
+    exGrid.className = 'vpn-pick-grid';
+    if (!exitNodes.length) {
+      const none = document.createElement('span');
+      none.className = 'muted small';
+      none.textContent = t('vpn.grants.noExitsAvail', null, 'No exit nodes configured yet.');
+      exGrid.appendChild(none);
+    } else {
+      for (const n of exitNodes) {
+        const selected = gd.allowed_exit_node_ids.includes(n.node_id);
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'vpn-pick-chip' + (selected ? ' is-selected' : '');
+        chip.setAttribute('role', 'checkbox');
+        chip.setAttribute('aria-checked', selected ? 'true' : 'false');
+        chip.dataset.vpnGrantExitId = n.node_id;
+        chip.title = adminNodeTooltip(n);
+        const dot = document.createElement('span');
+        dot.className = 'vpn-pick-dot ' + (n.online !== false ? 'is-online' : 'is-offline');
+        dot.setAttribute('aria-hidden', 'true');
+        const lbl = document.createElement('span');
+        lbl.className = 'vpn-pick-label';
+        lbl.textContent = formatAdminNodePillLabel(n);
+        chip.append(dot, lbl);
+        if (selected) chip.appendChild(createCheckmarkSvg());
+        chip.addEventListener('click', () => {
+          if (gd.allowed_exit_node_ids.includes(n.node_id)) {
+            gd.allowed_exit_node_ids = gd.allowed_exit_node_ids.filter((x) => x !== n.node_id);
+          } else {
+            gd.allowed_exit_node_ids.push(n.node_id);
+          }
+          markAdminDraftDirty(gd);
+          renderAdminGrants();
+        });
+        exGrid.appendChild(chip);
+      }
+    }
+    exSec.appendChild(exGrid);
+    body.appendChild(exSec);
+
+    // Section 2: Allowed Entry Nodes + Allow Direct Exit Switch
+    const enSec = document.createElement('div');
+    enSec.className = 'vpn-drawer-section';
+    const enHead = document.createElement('div');
+    enHead.className = 'vpn-pick-sec-head';
+    const enTitleWrap = document.createElement('div');
+    enTitleWrap.className = 'vpn-pick-sec-title-wrap';
+    const enTitle = document.createElement('span');
+    enTitle.className = 'vpn-drawer-section-title';
+    enTitle.textContent = t('vpn.grants.allowedEntries', null, 'Allowed Entries');
+    const enCount = document.createElement('span');
+    enCount.className = 'chip chip-muted mono vpn-compact-chip';
+    enCount.dataset.vpnGrantEntriesCount = '1';
+    const enSelectedCount = entryNodes.filter((n) => gd.allowed_entry_node_ids.includes(n.node_id)).length;
+    enCount.textContent = enSelectedCount + ' / ' + entryNodes.length;
+    enTitleWrap.append(enTitle, enCount);
+
+    const enBulk = document.createElement('div');
+    enBulk.className = 'vpn-pick-sec-actions';
+    const enAllBtn = document.createElement('button');
+    enAllBtn.type = 'button';
+    enAllBtn.className = 'ghost sm vpn-pick-action-btn';
+    enAllBtn.dataset.vpnGrantEntriesAll = '1';
+    enAllBtn.textContent = t('vpn.grants.selectAll', null, 'Select All');
+    enAllBtn.disabled = !entryNodes.length || enSelectedCount === entryNodes.length;
+    enAllBtn.addEventListener('click', () => {
+      gd.allowed_entry_node_ids = entryNodes.map((n) => n.node_id);
+      markAdminDraftDirty(gd);
+      renderAdminGrants();
+    });
+    const enClearBtn = document.createElement('button');
+    enClearBtn.type = 'button';
+    enClearBtn.className = 'ghost sm vpn-pick-action-btn';
+    enClearBtn.dataset.vpnGrantEntriesClear = '1';
+    enClearBtn.textContent = t('vpn.grants.clear', null, 'Clear');
+    enClearBtn.disabled = !gd.allowed_entry_node_ids.length;
+    enClearBtn.addEventListener('click', () => {
+      gd.allowed_entry_node_ids = [];
+      markAdminDraftDirty(gd);
+      renderAdminGrants();
+    });
+    enBulk.append(enAllBtn, enClearBtn);
+    enHead.append(enTitleWrap, enBulk);
+    enSec.appendChild(enHead);
+
+    const enGrid = document.createElement('div');
+    enGrid.className = 'vpn-pick-grid';
+    if (!entryNodes.length) {
+      const none = document.createElement('span');
+      none.className = 'muted small';
+      none.textContent = t('vpn.grants.noEntriesAvail', null, 'No entry nodes configured yet.');
+      enGrid.appendChild(none);
+    } else {
+      for (const n of entryNodes) {
+        const selected = gd.allowed_entry_node_ids.includes(n.node_id);
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'vpn-pick-chip' + (selected ? ' is-selected' : '');
+        chip.setAttribute('role', 'checkbox');
+        chip.setAttribute('aria-checked', selected ? 'true' : 'false');
+        chip.dataset.vpnGrantEntryId = n.node_id;
+        chip.title = adminNodeTooltip(n);
+        const dot = document.createElement('span');
+        dot.className = 'vpn-pick-dot ' + (n.online !== false ? 'is-online' : 'is-offline');
+        dot.setAttribute('aria-hidden', 'true');
+        const lbl = document.createElement('span');
+        lbl.className = 'vpn-pick-label';
+        lbl.textContent = formatAdminNodePillLabel(n);
+        chip.append(dot, lbl);
+        if (selected) chip.appendChild(createCheckmarkSvg());
+        chip.addEventListener('click', () => {
+          if (gd.allowed_entry_node_ids.includes(n.node_id)) {
+            gd.allowed_entry_node_ids = gd.allowed_entry_node_ids.filter((x) => x !== n.node_id);
+          } else {
+            gd.allowed_entry_node_ids.push(n.node_id);
+          }
+          markAdminDraftDirty(gd);
+          renderAdminGrants();
+        });
+        enGrid.appendChild(chip);
+      }
+    }
+    enSec.appendChild(enGrid);
+
+    const directRow = document.createElement('div');
+    directRow.className = 'vpn-switch-row vpn-switch-row-divided';
+    const directCopy = document.createElement('div');
+    directCopy.className = 'vpn-switch-copy';
+    const directTitle = document.createElement('span');
+    directTitle.className = 'vpn-switch-title';
+    directTitle.textContent = t('vpn.grants.allowDirect', null, 'Allow Direct Exit');
+    const directDesc = document.createElement('span');
+    directDesc.className = 'vpn-switch-desc';
+    directDesc.textContent = t(
+      'vpn.grants.allowDirectDesc',
+      null,
+      'Allow devices to connect directly to exit nodes without an entry relay.',
+    );
+    directCopy.append(directTitle, directDesc);
+
+    const directSw = document.createElement('button');
+    directSw.type = 'button';
+    directSw.className = 'vpn-ios-switch' + (gd.allow_direct_exit ? ' is-on' : '');
+    directSw.setAttribute('role', 'switch');
+    directSw.setAttribute('aria-checked', gd.allow_direct_exit ? 'true' : 'false');
+    directSw.setAttribute('aria-label', t('vpn.grants.allowDirect', null, 'Allow Direct Exit'));
+    directSw.dataset.vpnGrantDirectSwitch = '1';
+    const directThumb = document.createElement('span');
+    directThumb.className = 'vpn-ios-switch-thumb';
+    directThumb.setAttribute('aria-hidden', 'true');
+    directSw.appendChild(directThumb);
+    directSw.addEventListener('click', () => {
+      gd.allow_direct_exit = !gd.allow_direct_exit;
+      markAdminDraftDirty(gd);
+      renderAdminGrants();
+    });
+    directRow.append(directCopy, directSw);
+    enSec.appendChild(directRow);
+    body.appendChild(enSec);
+
+    // Section 3: Quota & Limits
+    const quotaSec = document.createElement('div');
+    quotaSec.className = 'vpn-drawer-section';
+    const quotaTitle = document.createElement('span');
+    quotaTitle.className = 'vpn-drawer-section-title';
+    quotaTitle.textContent = t('vpn.grants.quotaSection', null, 'Quota & Limits');
+    quotaSec.appendChild(quotaTitle);
+
+    const quotaGrid = document.createElement('div');
+    quotaGrid.className = 'vpn-drawer-grid';
+    const unlimitedPh = t('vpn.admin.quotaUnlimitedShort', null, 'Unlimited');
+
+    const makeNumField = (labelKey, fallbackLbl, value, placeholder, opts, onEdit) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'vpn-field';
+      const lbl = document.createElement('span');
+      lbl.className = 'vpn-field-label';
+      lbl.textContent = t(labelKey, null, fallbackLbl);
+      const inp = document.createElement('input');
+      inp.type = opts && opts.type ? opts.type : 'number';
+      if (opts && opts.min !== undefined) inp.min = String(opts.min);
+      if (opts && opts.max !== undefined) inp.max = String(opts.max);
+      if (opts && opts.step !== undefined) inp.step = String(opts.step);
+      if (placeholder) inp.placeholder = placeholder;
+      if (opts && opts.dataField) inp.dataset.vpnGrantField = opts.dataField;
+      inp.value = value !== undefined && value !== null ? String(value) : '';
+      const evName = inp.type === 'date' ? 'change' : 'input';
+      inp.addEventListener(evName, () => {
+        onEdit(inp.value);
+        markAdminDraftDirty(gd);
+      });
+      wrap.append(lbl, inp);
+      return wrap;
+    };
+
+    quotaGrid.append(
+      makeNumField(
+        'vpn.grants.speedLimitMbps',
+        'Speed Limit (Mbps)',
+        gd.speed_limit_mbps,
+        unlimitedPh,
+        { min: 0, dataField: 'speed_limit_mbps' },
+        (val) => {
+          gd.speed_limit_mbps = val;
+          gd.speed_limit_edited = true;
+        },
+      ),
+      makeNumField(
+        'vpn.grants.trafficQuotaGb',
+        'Monthly Quota (GB)',
+        gd.traffic_quota_gb,
+        unlimitedPh,
+        { min: 0, step: '0.1', dataField: 'traffic_quota_gb' },
+        (val) => {
+          gd.traffic_quota_gb = val;
+          gd.traffic_quota_edited = true;
+        },
+      ),
+      makeNumField(
+        'vpn.grants.deviceLimit',
+        'Device Limit',
+        gd.device_limit,
+        unlimitedPh,
+        { min: 0, dataField: 'device_limit' },
+        (val) => {
+          gd.device_limit = val;
+          gd.device_limit_edited = true;
+        },
+      ),
+      makeNumField(
+        'vpn.grants.resetDay',
+        'Reset Day (1–28)',
+        gd.traffic_reset_day,
+        '1',
+        { min: 1, max: 28, dataField: 'traffic_reset_day' },
+        (val) => {
+          gd.traffic_reset_day = val;
+          gd.traffic_reset_day_edited = true;
+        },
+      ),
+      makeNumField(
+        'vpn.grants.maxFlows',
+        'Max Flows',
+        gd.max_concurrent_flows,
+        '256 (0 = ' + unlimitedPh + ')',
+        { min: 0, dataField: 'max_concurrent_flows' },
+        (val) => {
+          gd.max_concurrent_flows = val;
+          gd.max_flows_edited = true;
+        },
+      ),
+      makeNumField(
+        'vpn.grants.expiresAt',
+        'Expires On',
+        gd.expires_at_date,
+        '',
+        { type: 'date', dataField: 'expires_at_date' },
+        (val) => {
+          gd.expires_at_date = val;
+          gd.expires_at_edited = true;
+        },
+      ),
+    );
+    quotaSec.appendChild(quotaGrid);
+
+    const suspRow = document.createElement('div');
+    suspRow.className = 'vpn-switch-row vpn-switch-row-divided';
+    const suspCopy = document.createElement('div');
+    suspCopy.className = 'vpn-switch-copy';
+    const suspTitle = document.createElement('span');
+    suspTitle.className = 'vpn-switch-title';
+    suspTitle.textContent = t('vpn.grants.suspended', null, 'Suspend VPN Access');
+    const suspDesc = document.createElement('span');
+    suspDesc.className = 'vpn-switch-desc';
+    suspDesc.textContent = t(
+      'vpn.grants.suspendedDesc',
+      null,
+      'Immediately block this account from connecting to VPN nodes.',
+    );
+    suspCopy.append(suspTitle, suspDesc);
+
+    const suspSw = document.createElement('button');
+    suspSw.type = 'button';
+    suspSw.className = 'vpn-ios-switch is-danger' + (gd.suspended ? ' is-on' : '');
+    suspSw.setAttribute('role', 'switch');
+    suspSw.setAttribute('aria-checked', gd.suspended ? 'true' : 'false');
+    suspSw.setAttribute('aria-label', t('vpn.grants.suspended', null, 'Suspend VPN Access'));
+    suspSw.dataset.vpnGrantSuspendSwitch = '1';
+    const suspThumb = document.createElement('span');
+    suspThumb.className = 'vpn-ios-switch-thumb';
+    suspThumb.setAttribute('aria-hidden', 'true');
+    suspSw.appendChild(suspThumb);
+    suspSw.addEventListener('click', () => {
+      gd.suspended = !gd.suspended;
+      markAdminDraftDirty(gd);
+      renderAdminGrants();
+    });
+    suspRow.append(suspCopy, suspSw);
+    quotaSec.appendChild(suspRow);
+    body.appendChild(quotaSec);
   }
 
   function renderAdminGrants() {
     const list = $('vpn-admin-grants-list');
     if (!list) return;
+
+    for (const m of st.adminGrants) {
+      if (m && !st.adminGrantDrafts[m.user_id]) {
+        st.adminGrantDrafts[m.user_id] = makeAdminGrantDraftFromServer(m);
+      }
+    }
+
+    const totalCount = st.adminGrants.length;
+    const configuredCount = st.adminGrants.filter((m) => isAdminGrantConfigured(m, st.adminGrantDrafts[m.user_id])).length;
+    const unconfiguredCount = Math.max(0, totalCount - configuredCount);
+    const cAll = $('vpn-grants-count-all');
+    if (cAll) cAll.textContent = String(totalCount);
+    const cConf = $('vpn-grants-count-configured');
+    if (cConf) cConf.textContent = String(configuredCount);
+    const cUnconf = $('vpn-grants-count-unconfigured');
+    if (cUnconf) cUnconf.textContent = String(unconfiguredCount);
+
+    document.querySelectorAll('#vpn-admin-grants-filter .vpn-seg-btn').forEach((btn) => {
+      const active = btn.dataset.vpnGrantsFilter === st.adminGrantsFilter;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
     list.replaceChildren();
     if (!st.adminGrants.length) {
       const empty = document.createElement('p');
       empty.className = 'muted small';
       empty.textContent = t('vpn.admin.grantsEmpty', null, 'No organization members found.');
       list.appendChild(empty);
+      renderAdminGrantDrawer();
       return;
     }
 
-    const exitNodes = st.adminNodes.filter((n) => n.vpn_role === 'exit' || n.vpn_role === 'both');
-    const entryNodes = st.adminNodes.filter((n) => n.vpn_role === 'entry' || n.vpn_role === 'both');
+    const filtered = filterAdminGrants(
+      st.adminGrants,
+      st.adminGrantDrafts,
+      st.adminGrantsSearch,
+      st.adminGrantsFilter,
+    );
+    if (!filtered.length) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small';
+      empty.textContent = t('vpn.grants.searchEmpty', null, 'No accounts match the current filter.');
+      list.appendChild(empty);
+      renderAdminGrantDrawer();
+      return;
+    }
 
-    for (const m of st.adminGrants) {
-      if (!st.adminGrantDrafts[m.user_id]) {
-        st.adminGrantDrafts[m.user_id] = makeAdminGrantDraftFromServer(m);
-      }
-      const gd = st.adminGrantDrafts[m.user_id];
-      const row = document.createElement('div');
-      row.className = 'vpn-admin-row';
+    const nodeById = new Map();
+    for (const n of st.adminNodes) {
+      if (n && n.node_id) nodeById.set(n.node_id, n);
+    }
 
-      const head = document.createElement('div');
-      head.className = 'vpn-admin-row-head';
-      const who = document.createElement('div');
-      who.className = 'vpn-head-actions';
-      const name = document.createElement('strong');
-      name.textContent = m.display_name || m.username || m.email || m.user_id;
-      who.appendChild(name);
-      if (m.email) {
-        const email = document.createElement('span');
-        email.className = 'muted small';
-        email.textContent = m.email;
-        who.appendChild(email);
+    for (const m of filtered) {
+      const gd = st.adminGrantDrafts[m.user_id] || makeAdminGrantDraftFromServer(m);
+      const isSelected = st.adminGrantDrawerUserId === m.user_id;
+      const card = document.createElement('div');
+      card.className =
+        'vpn-grant-card' +
+        (m.is_admin ? ' is-admin' : ' is-clickable') +
+        (isSelected ? ' is-active' : '') +
+        (gd.dirty ? ' is-dirty' : '') +
+        (gd.suspended ? ' is-suspended' : '');
+      card.dataset.vpnGrantUserId = m.user_id;
+      if (!m.is_admin) {
+        card.addEventListener('click', () => openAdminGrantDrawer(m.user_id));
       }
+
+      // Left: Circular monogram avatar + Display Name + muted email + Role/Status pills
+      const left = document.createElement('div');
+      left.className = 'vpn-grant-left';
+      const avatar = document.createElement('span');
+      avatar.className = 'vpn-grant-avatar' + (m.is_admin ? ' is-admin' : '');
+      avatar.setAttribute('aria-hidden', 'true');
+      avatar.textContent = grantMonogramInitial(m);
+
+      const ident = document.createElement('div');
+      ident.className = 'vpn-grant-ident';
+      const nameRow = document.createElement('div');
+      nameRow.className = 'vpn-grant-name-row';
+      const nameEl = document.createElement('strong');
+      nameEl.className = 'vpn-grant-name';
+      nameEl.textContent = m.display_name || m.username || m.email || m.user_id;
+      nameRow.appendChild(nameEl);
+
       if (m.is_admin) {
         const badge = document.createElement('span');
-        badge.className = 'chip chip-ok';
+        badge.className = 'chip chip-ok vpn-compact-chip';
         badge.textContent = t('vpn.grants.adminBadge', null, 'All Devices & Nodes');
-        who.appendChild(badge);
+        nameRow.appendChild(badge);
       }
       const revChip = document.createElement('span');
-      revChip.className = 'chip chip-muted mono';
+      revChip.className = 'chip chip-muted mono vpn-compact-chip';
       revChip.textContent = t('vpn.grants.rev', { rev: m.credential_rev || 0 }, 'rev ' + (m.credential_rev || 0));
-      who.appendChild(revChip);
-      head.appendChild(who);
+      nameRow.appendChild(revChip);
 
-      const rowBtns = document.createElement('div');
-      rowBtns.className = 'vpn-head-actions';
-      const resetBtn = document.createElement('button');
-      resetBtn.type = 'button';
-      resetBtn.className = 'secondary sm';
-      resetBtn.textContent = t('vpn.grants.resetTraffic', null, 'Reset Traffic');
-      resetBtn.addEventListener('click', () => void resetAdminGrantTraffic(m.user_id));
-      rowBtns.appendChild(resetBtn);
-
-      if (!m.is_admin) {
-        const saveBtn = document.createElement('button');
-        saveBtn.type = 'button';
-        saveBtn.className = 'primary sm';
-        saveBtn.textContent = t('vpn.grants.save', null, 'Save & Revoke');
-        saveBtn.addEventListener('click', () => void saveAdminGrant(m.user_id));
-        rowBtns.appendChild(saveBtn);
+      if (gd.suspended) {
+        const suspChip = document.createElement('span');
+        suspChip.className = 'chip chip-warn vpn-compact-chip';
+        suspChip.textContent = t('vpn.quota.suspended', null, 'Suspended');
+        nameRow.appendChild(suspChip);
       }
-      head.appendChild(rowBtns);
-      row.appendChild(head);
+      if (m.quota_exceeded) {
+        const exChip = document.createElement('span');
+        exChip.className = 'chip chip-err vpn-compact-chip';
+        exChip.textContent = t('vpn.quota.exceeded', null, 'Quota exceeded');
+        nameRow.appendChild(exChip);
+      }
+      if (!m.is_admin && gd.dirty) {
+        const dirtyDot = document.createElement('span');
+        dirtyDot.className = 'vpn-grant-dirty-dot';
+        dirtyDot.title = t('vpn.admin.unsavedTag', null, 'Unsaved');
+        dirtyDot.setAttribute('aria-label', t('vpn.admin.unsavedTag', null, 'Unsaved'));
+        nameRow.appendChild(dirtyDot);
+      }
+      ident.appendChild(nameRow);
 
-      if (!m.is_admin) {
-        const body = document.createElement('div');
-        body.className = 'vpn-control-row';
+      const subText = m.email || (m.username && m.username !== m.display_name ? m.username : '');
+      if (subText) {
+        const emailEl = document.createElement('span');
+        emailEl.className = 'vpn-grant-email muted small';
+        emailEl.textContent = subText;
+        ident.appendChild(emailEl);
+      }
+      left.append(avatar, ident);
 
-        const exWrap = document.createElement('div');
-        exWrap.className = 'vpn-field';
-        const exLbl = document.createElement('span');
-        exLbl.className = 'vpn-field-label';
-        exLbl.textContent = t('vpn.grants.allowedExits', null, 'Allowed Exits');
-        const exBox = document.createElement('div');
-        exBox.className = 'vpn-check-grid';
-        for (const n of exitNodes) {
-          const lbl = document.createElement('label');
-          lbl.className = 'vpn-check';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.checked = gd.allowed_exit_node_ids.includes(n.node_id);
-          cb.addEventListener('change', () => {
-            if (cb.checked) {
-              if (!gd.allowed_exit_node_ids.includes(n.node_id)) gd.allowed_exit_node_ids.push(n.node_id);
-            } else {
-              gd.allowed_exit_node_ids = gd.allowed_exit_node_ids.filter((x) => x !== n.node_id);
-            }
-            markAdminDraftDirty(gd);
-          });
-          const sp = document.createElement('span');
-          sp.textContent = n.name;
-          lbl.append(cb, sp);
-          exBox.appendChild(lbl);
+      // Middle: Clean scannable summary chips (ZERO checkboxes)
+      const mid = document.createElement('div');
+      mid.className = 'vpn-grant-summary';
+      if (m.is_admin) {
+        const note = document.createElement('span');
+        note.className = 'vpn-grant-admin-note muted small';
+        note.textContent = t('vpn.grants.adminNote', null, 'Unrestricted access to all devices & nodes');
+        mid.appendChild(note);
+      } else {
+        const exSum = formatGrantNodesSummary(
+          gd.allowed_exit_node_ids,
+          nodeById,
+          'vpn.grants.exitsCount',
+          '{count} Exits',
+          'vpn.grants.noExits',
+          'No Exits',
+        );
+        const exChip = document.createElement('span');
+        exChip.className = 'vpn-grant-summary-chip' + (exSum.empty ? ' is-empty' : ' is-active');
+        exChip.textContent = exSum.text;
+        exChip.title = exSum.tooltip;
+        mid.appendChild(exChip);
+
+        const enSum = formatGrantNodesSummary(
+          gd.allowed_entry_node_ids,
+          nodeById,
+          'vpn.grants.entriesCount',
+          '{count} Entries',
+          'vpn.grants.noEntries',
+          'No Entries',
+        );
+        const enChip = document.createElement('span');
+        enChip.className = 'vpn-grant-summary-chip' + (enSum.empty ? ' is-empty' : ' is-active');
+        enChip.textContent = enSum.text;
+        enChip.title = enSum.tooltip;
+        mid.appendChild(enChip);
+
+        if (gd.allow_direct_exit) {
+          const dirChip = document.createElement('span');
+          dirChip.className = 'vpn-grant-summary-chip is-direct';
+          dirChip.textContent = t('vpn.grants.directExitPill', null, 'Direct Exit');
+          mid.appendChild(dirChip);
         }
-        exWrap.append(exLbl, exBox);
 
-        const enWrap = document.createElement('div');
-        enWrap.className = 'vpn-field';
-        const enLbl = document.createElement('span');
-        enLbl.className = 'vpn-field-label';
-        enLbl.textContent = t('vpn.grants.allowedEntries', null, 'Allowed Entries');
-        const enBox = document.createElement('div');
-        enBox.className = 'vpn-check-grid';
-        for (const n of entryNodes) {
-          const lbl = document.createElement('label');
-          lbl.className = 'vpn-check';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.checked = gd.allowed_entry_node_ids.includes(n.node_id);
-          cb.addEventListener('change', () => {
-            if (cb.checked) {
-              if (!gd.allowed_entry_node_ids.includes(n.node_id)) gd.allowed_entry_node_ids.push(n.node_id);
-            } else {
-              gd.allowed_entry_node_ids = gd.allowed_entry_node_ids.filter((x) => x !== n.node_id);
-            }
-            markAdminDraftDirty(gd);
-          });
-          const sp = document.createElement('span');
-          sp.textContent = n.name;
-          lbl.append(cb, sp);
-          enBox.appendChild(lbl);
-        }
-        enWrap.append(enLbl, enBox);
-
-        const dirWrap = document.createElement('label');
-        dirWrap.className = 'vpn-check';
-        const dirCb = document.createElement('input');
-        dirCb.type = 'checkbox';
-        dirCb.checked = Boolean(gd.allow_direct_exit);
-        dirCb.addEventListener('change', () => { gd.allow_direct_exit = dirCb.checked; markAdminDraftDirty(gd); });
-        const dirSp = document.createElement('span');
-        dirSp.textContent = t('vpn.grants.allowDirect', null, 'Allow Direct Exit');
-        dirWrap.append(dirCb, dirSp);
-
-        body.append(exWrap, enWrap, dirWrap);
-        row.appendChild(body);
+        const quotaChip = document.createElement('span');
+        quotaChip.className = 'vpn-grant-summary-chip mono';
+        quotaChip.textContent = formatGrantTrafficPill(m, gd);
+        mid.appendChild(quotaChip);
       }
 
-      list.appendChild(row);
+      // Right: Reset Traffic (admin) or Manage button (member)
+      const right = document.createElement('div');
+      right.className = 'vpn-grant-actions';
+      if (m.is_admin) {
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'secondary sm';
+        resetBtn.dataset.vpnGrantReset = m.user_id;
+        resetBtn.textContent = t('vpn.grants.resetTraffic', null, 'Reset Traffic');
+        resetBtn.addEventListener('click', (e) => {
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          void resetAdminGrantTraffic(m.user_id);
+        });
+        right.appendChild(resetBtn);
+      } else {
+        const manageBtn = document.createElement('button');
+        manageBtn.type = 'button';
+        manageBtn.className = 'secondary sm vpn-grant-manage-btn';
+        manageBtn.dataset.vpnGrantManage = m.user_id;
+        manageBtn.textContent = t('vpn.grants.manage', null, 'Manage');
+        manageBtn.addEventListener('click', (e) => {
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          openAdminGrantDrawer(m.user_id);
+        });
+        right.appendChild(manageBtn);
+      }
+
+      card.append(left, mid, right);
+      list.appendChild(card);
     }
+
+    renderAdminGrantDrawer();
   }
 
   function renderActiveAdminSubTab() {
@@ -8828,6 +9647,9 @@
     if (tab !== 'admin' && st.adminDrawerNodeId) {
       closeAdminNodeDrawer(true);
     }
+    if (tab !== 'admin' && st.adminGrantDrawerUserId) {
+      closeAdminGrantDrawer();
+    }
     document.querySelectorAll('#vpn-subtabs .vpn-subtab').forEach((btn) => {
       const active = btn.dataset.vpnTab === tab;
       btn.classList.toggle('active', active);
@@ -8857,6 +9679,9 @@
     st.adminSubTab = sub;
     if (sub !== 'nodes' && st.adminDrawerNodeId) {
       closeAdminNodeDrawer(true);
+    }
+    if (sub !== 'grants' && st.adminGrantDrawerUserId) {
+      closeAdminGrantDrawer();
     }
     document.querySelectorAll('#vpn-admin-subtabs .vpn-seg-btn').forEach((btn) => {
       const active = btn.dataset.vpnAdminSub === sub;
@@ -9111,10 +9936,18 @@
           st.adminDrawerNodeId = null;
           st.adminDrawerConfirmDiscard = false;
           st.adminDrawerPendingSwitchId = null;
+          st.adminGrantDrawerUserId = null;
+          st.adminGrantSavingUserId = null;
+          st.adminGrantsSearch = '';
+          st.adminGrantsFilter = 'all';
           const drawerEl = $('vpn-admin-node-drawer');
           if (drawerEl) drawerEl.hidden = true;
           const drawerBody = $('vpn-admin-drawer-body');
           if (drawerBody) drawerBody.replaceChildren();
+          const grantDrawerEl = $('vpn-grant-drawer');
+          if (grantDrawerEl) grantDrawerEl.hidden = true;
+          const grantDrawerBody = $('vpn-grant-drawer-body');
+          if (grantDrawerBody) grantDrawerBody.replaceChildren();
           // P2-1: Clear transitFormDraft on admin revoke so dirty lease cannot leak.
           st.transitFormDraft = defaultTransitFormDraft();
           st.adminLoaded = false;
@@ -9960,6 +10793,13 @@
     setNotice(null);
     try {
       const mode = tf.mode || 'auto';
+      const chains = mode === 'direct_only' ? [] : cloneTransitChains(tf.transit_chains);
+      const fallbackToAuto =
+        mode === 'direct_only'
+          ? true
+          : typeof tf.fallback_to_auto === 'boolean'
+            ? tf.fallback_to_auto
+            : chains.length === 0;
       const policy = {
         target_exit_node_id: tf.target_exit_node_id ? tf.target_exit_node_id : null,
         target_user_id: tf.target_user_id ? tf.target_user_id : null,
@@ -9967,6 +10807,8 @@
         pinned_entry_node_ids: mode === 'direct_only' ? [] : tf.pinned_entry_node_ids.slice(),
         protocol_order: tf.protocol_order.slice(),
         forbid_direct_udp: Boolean(tf.forbid_direct_udp),
+        transit_chains: chains,
+        fallback_to_auto: fallbackToAuto,
         delete: false,
       };
       const res = await invoke('cmd_vpn_admin_transit_upsert', { policy });
@@ -10022,13 +10864,16 @@
 
   async function saveAdminGrant(userId) {
     const gd = st.adminGrantDrafts[userId];
-    if (!gd) return;
+    if (!gd) return false;
     const epoch = currentAuthEpoch();
     const savedRev = gd.editRev || 0;
+    st.adminGrantSavingUserId = userId;
     st.pollSeq += 1;
     clearPollTimer();
     setActionError(null);
     setNotice(null);
+    if (st.adminGrantDrawerUserId === userId) renderAdminGrantDrawer();
+    let ok = false;
     try {
       // Preserve exact server `traffic_quota_bytes` & `expires_at_ms` unless explicitly edited.
       let quotaBytes;
@@ -10054,7 +10899,7 @@
         ? positiveIntOrNull(gd.device_limit)
         : gd.raw_device_limit;
       const maxFlows = gd.max_flows_edited
-        ? positiveIntOrNull(gd.max_concurrent_flows)
+        ? nonNegativeIntOrNull(gd.max_concurrent_flows)
         : gd.raw_max_concurrent_flows;
 
       const updated = await invoke('cmd_vpn_admin_grant_update', {
@@ -10072,21 +10917,38 @@
           suspended: Boolean(gd.suspended),
         },
       });
-      if (!isSessionStillValid(epoch)) return;
+      if (!isSessionStillValid(epoch)) return false;
       // P2-3: Only clear dirty if no concurrent edit advanced editRev during save.
-      if (st.adminGrantDrafts[userId] === gd && (gd.editRev || 0) === savedRev) {
+      const hadConcurrentEdit = !(st.adminGrantDrafts[userId] === gd && (gd.editRev || 0) === savedRev);
+      if (!hadConcurrentEdit) {
         gd.dirty = false;
       }
+      ok = true;
       syncVpnDraftLease();
       setNotice(t('vpn.notice.grantSaved', { rev: updated.credential_rev || 0 }, 'Account grant saved (rev ' + (updated.credential_rev || 0) + ').'));
+      st.adminGrantSavingUserId = null;
       await fetchAdminData();
+      if (!isSessionStillValid(epoch)) return ok;
+      const curDraft = st.adminGrantDrafts[userId];
+      const hasUnsavedEdit =
+        hadConcurrentEdit ||
+        Boolean(curDraft && curDraft.dirty) ||
+        (curDraft === gd && (curDraft.editRev || 0) !== savedRev);
+      if (!hasUnsavedEdit && st.adminGrantDrawerUserId === userId) {
+        closeAdminGrantDrawer();
+      }
     } catch (err) {
-      if (!isSessionStillValid(epoch)) return;
+      if (!isSessionStillValid(epoch)) return false;
       setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
     } finally {
+      if (st.adminGrantSavingUserId === userId) st.adminGrantSavingUserId = null;
       // P2-2: Always resume live polling after saving an admin grant.
-      if (isSessionStillValid(epoch)) scheduleNextPoll();
+      if (isSessionStillValid(epoch)) {
+        if (st.adminGrantDrawerUserId === userId) renderAdminGrantDrawer();
+        scheduleNextPoll();
+      }
     }
+    return ok;
   }
 
   async function saveDeviceExitScope(agentId, explicitIds) {
@@ -10299,6 +11161,10 @@
     st.adminNodeDrafts = Object.create(null);
     st.adminNodeCalibrateGb = Object.create(null);
     st.adminGrantDrafts = Object.create(null);
+    st.adminGrantsSearch = '';
+    st.adminGrantsFilter = 'all';
+    st.adminGrantDrawerUserId = null;
+    st.adminGrantSavingUserId = null;
     st.deviceScopeExpanded = Object.create(null);
     st.deviceScopeDrafts = Object.create(null);
     st.deviceScopeSaving = Object.create(null);
@@ -10360,6 +11226,7 @@
       'vpn-admin-drawer-body',
       'vpn-admin-transit-list',
       'vpn-admin-grants-list',
+      'vpn-grant-drawer-body',
       'vpn-device-scopes-list',
       'vpn-quota-badges',
       'vpn-quota-multipliers',
@@ -10374,6 +11241,7 @@
       'vpn-rule-providers-status',
       'vpn-admin-node-drawer',
       'vpn-admin-drawer-discard-bar',
+      'vpn-grant-drawer',
       'vpn-quota-bar',
       'vpn-convergence-chip',
       'vpn-client-zone-chip',
@@ -10438,7 +11306,7 @@
     if (provCount) provCount.textContent = '0';
     const devScopesCount = $('vpn-device-scopes-count');
     if (devScopesCount) devScopesCount.textContent = '0';
-    for (const id of ['vpn-group-search', 'vpn-conn-search', 'vpn-rule-search', 'vpn-rule-test-input', 'vpn-rule-input', 'vpn-site-add-name', 'vpn-site-add-url', 'vpn-admin-nodes-search']) {
+    for (const id of ['vpn-group-search', 'vpn-conn-search', 'vpn-rule-search', 'vpn-rule-test-input', 'vpn-rule-input', 'vpn-site-add-name', 'vpn-site-add-url', 'vpn-admin-nodes-search', 'vpn-admin-grants-search']) {
       const el = $(id);
       if (el) el.value = '';
     }
@@ -11012,18 +11880,55 @@
     }
 
     document.addEventListener('keydown', (e) => {
-      if (
-        e &&
-        e.key === 'Escape' &&
-        st.adminDrawerNodeId &&
-        currentView() === 'vpn' &&
-        st.tab === 'admin' &&
-        st.adminSubTab === 'nodes'
-      ) {
+      if (!e || e.key !== 'Escape' || currentView() !== 'vpn' || st.tab !== 'admin') return;
+      if (st.adminDrawerNodeId && st.adminSubTab === 'nodes') {
         if (typeof e.preventDefault === 'function') e.preventDefault();
         closeAdminNodeDrawer(false);
+      } else if (st.adminGrantDrawerUserId && st.adminSubTab === 'grants') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        closeAdminGrantDrawer();
       }
     });
+
+    // Account Grants Master-Detail Toolbar + Slide-Over Drawer wiring
+    const grantsSearchEl = $('vpn-admin-grants-search');
+    if (grantsSearchEl) {
+      grantsSearchEl.addEventListener('input', () => {
+        st.adminGrantsSearch = grantsSearchEl.value || '';
+        renderAdminGrants();
+      });
+    }
+    document.querySelectorAll('#vpn-admin-grants-filter .vpn-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextFilter = btn.dataset.vpnGrantsFilter || 'all';
+        st.adminGrantsFilter = ['all', 'configured', 'unconfigured'].includes(nextFilter) ? nextFilter : 'all';
+        renderAdminGrants();
+      });
+    });
+    const grantDrawerBackdrop = $('vpn-grant-drawer');
+    if (grantDrawerBackdrop) {
+      grantDrawerBackdrop.addEventListener('click', (e) => {
+        if (e && e.target === grantDrawerBackdrop) {
+          closeAdminGrantDrawer();
+        }
+      });
+    }
+    const grantDrawerCloseBtn = $('vpn-grant-drawer-close');
+    if (grantDrawerCloseBtn) grantDrawerCloseBtn.addEventListener('click', () => closeAdminGrantDrawer());
+    const grantDrawerCancelBtn = $('vpn-grant-drawer-cancel');
+    if (grantDrawerCancelBtn) grantDrawerCancelBtn.addEventListener('click', () => closeAdminGrantDrawer());
+    const grantDrawerSaveBtn = $('vpn-grant-drawer-save');
+    if (grantDrawerSaveBtn) {
+      grantDrawerSaveBtn.addEventListener('click', () => {
+        if (st.adminGrantDrawerUserId) void saveAdminGrant(st.adminGrantDrawerUserId);
+      });
+    }
+    const grantDrawerResetBtn = $('vpn-grant-drawer-reset-traffic');
+    if (grantDrawerResetBtn) {
+      grantDrawerResetBtn.addEventListener('click', () => {
+        if (st.adminGrantDrawerUserId) void resetAdminGrantTraffic(st.adminGrantDrawerUserId);
+      });
+    }
 
     const transitExitEl = $('vpn-transit-exit');
     if (transitExitEl) {
@@ -11047,14 +11952,51 @@
         st.transitFormDraft.mode = transitModeEl.value || 'auto';
         st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
         syncVpnDraftLease();
+        syncTransitModeControls();
+      });
+    }
+    document.querySelectorAll('#vpn-transit-mode-seg .vpn-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.vpnTransitMode || 'auto';
+        st.transitFormDraft.mode = ['auto', 'pin_chain', 'direct_only'].includes(nextMode) ? nextMode : 'auto';
+        st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
+        syncVpnDraftLease();
+        syncTransitModeControls();
+      });
+    });
+    const transitEntriesClearBtn = $('vpn-transit-entries-clear');
+    if (transitEntriesClearBtn) {
+      transitEntriesClearBtn.addEventListener('click', () => {
+        if (
+          transitEntriesClearBtn.disabled ||
+          (st.transitFormDraft && st.transitFormDraft.mode === 'direct_only') ||
+          !st.transitFormDraft.pinned_entry_node_ids.length
+        ) {
+          return;
+        }
+        st.transitFormDraft.pinned_entry_node_ids = [];
+        st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
+        syncVpnDraftLease();
+        renderAdminTransit();
+      });
+    }
+    const transitProtosClearBtn = $('vpn-transit-protos-clear');
+    if (transitProtosClearBtn) {
+      transitProtosClearBtn.addEventListener('click', () => {
+        if (!st.transitFormDraft.protocol_order.length) return;
+        st.transitFormDraft.protocol_order = [];
+        st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
+        syncVpnDraftLease();
+        renderAdminTransit();
       });
     }
     const transitNoUdpEl = $('vpn-transit-no-udp');
     if (transitNoUdpEl) {
-      transitNoUdpEl.addEventListener('change', () => {
-        st.transitFormDraft.forbid_direct_udp = Boolean(transitNoUdpEl.checked);
+      transitNoUdpEl.addEventListener('click', () => {
+        st.transitFormDraft.forbid_direct_udp = !st.transitFormDraft.forbid_direct_udp;
         st.transitFormDraft.editRev = (st.transitFormDraft.editRev || 0) + 1;
         syncVpnDraftLease();
+        syncTransitNoUdpSwitch();
       });
     }
 
@@ -11134,6 +12076,8 @@
       openAdminNodeDrawer,
       closeAdminNodeDrawer,
       resetAdminNodeDraft,
+      openAdminGrantDrawer,
+      closeAdminGrantDrawer,
       refreshLive,
       saveLocalSettings,
       syncServerTemplates,

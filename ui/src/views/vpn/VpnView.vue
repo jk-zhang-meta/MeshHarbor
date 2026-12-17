@@ -634,6 +634,7 @@
                 :class="{ 'vpn-device-exit-chip--selected': isExitSelectedInDraft(exit.node_id) }"
                 :aria-pressed="isExitSelectedInDraft(exit.node_id)"
                 :disabled="!isSelectedDeviceHydrated || selectedDeviceExitScopeSaving"
+                :title="exit.display_name && exit.display_name !== exit.name ? `${exit.display_name} (${exit.name})` : exit.name"
                 :data-testid="`vpn-device-exit-scope-chip-${exit.node_id}`"
                 @click="toggleSelectedDeviceExitScope(exit.node_id)"
               >
@@ -642,7 +643,7 @@
                   :class="exit.online ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
                   aria-hidden="true"
                 />
-                <span class="vpn-device-exit-chip__name">{{ exit.name }}</span>
+                <span class="vpn-device-exit-chip__name">{{ exit.display_name || exit.name }}</span>
                 <span
                   v-if="exit.region || exit.region_label"
                   class="vpn-device-exit-chip__region"
@@ -1108,8 +1109,9 @@
                   v-for="node in multipliedNodes"
                   :key="node.node_id"
                   class="vpn-multiplier-tag mh-mono mh-tabular"
+                  :title="topologyNodeLabel(node) !== node.name ? `${topologyNodeLabel(node)} (${node.name})` : node.name"
                 >
-                  {{ node.name }} · {{ formatMultiplierBadge(node.traffic_multiplier) }}
+                  {{ topologyNodeLabel(node) }} · {{ formatMultiplierBadge(node.traffic_multiplier) }}
                 </span>
               </div>
             </div>
@@ -2359,6 +2361,7 @@
                       :class="{ 'vpn-device-exit-chip--selected': isExitSelectedInDraft(exit.node_id) }"
                       :aria-pressed="isExitSelectedInDraft(exit.node_id)"
                       :disabled="!isSelectedDeviceHydrated || selectedDeviceExitScopeSaving"
+                      :title="exit.display_name && exit.display_name !== exit.name ? `${exit.display_name} (${exit.name})` : exit.name"
                       :data-testid="`vpn-device-settings-exit-chip-${exit.node_id}`"
                       @click="toggleSelectedDeviceExitScope(exit.node_id)"
                     >
@@ -2367,7 +2370,7 @@
                         :class="exit.online ? 'vpn-device-dot--online' : 'vpn-device-dot--offline'"
                         aria-hidden="true"
                       />
-                      <span class="vpn-device-exit-chip__name">{{ exit.name }}</span>
+                      <span class="vpn-device-exit-chip__name">{{ exit.display_name || exit.name }}</span>
                       <span
                         v-if="exit.region || exit.region_label"
                         class="vpn-device-exit-chip__region"
@@ -4717,6 +4720,10 @@ const devicesKpi = computed(() => {
   return String(u.active_devices)
 })
 
+function topologyNodeLabel(node: { name: string; display_name?: string | null }): string {
+  return (node.display_name || '').trim() || node.name
+}
+
 function resolveNodeName(nodeId: string): string {
   const exit = vpnStore.exits.find((e) => e.node_id === nodeId)
   if (exit) return exit.name
@@ -4724,6 +4731,16 @@ function resolveNodeName(nodeId: string): string {
   if (entry) return entry.name
   const adminNode = vpnStore.adminNodes.find((n) => n.node_id === nodeId)
   if (adminNode) return adminNode.name
+  return nodeId
+}
+
+function resolveNodeDisplayName(nodeId: string): string {
+  const exit = vpnStore.exits.find((e) => e.node_id === nodeId)
+  if (exit) return topologyNodeLabel(exit)
+  const entry = vpnStore.entries.find((e) => e.node_id === nodeId)
+  if (entry) return topologyNodeLabel(entry)
+  const adminNode = vpnStore.adminNodes.find((n) => n.node_id === nodeId)
+  if (adminNode) return topologyNodeLabel(adminNode)
   return nodeId
 }
 
@@ -4858,7 +4875,7 @@ const effectiveTransitChains = computed(() => {
     const sorted = sortTransitChains(pol.transit_chains)
     if (!sorted.length) continue
     const exitLabel = pol.target_exit_node_id
-      ? resolveNodeName(pol.target_exit_node_id)
+      ? resolveNodeDisplayName(pol.target_exit_node_id)
       : t('mh.vpn.transit.exitSuffix')
     const fallbackToAuto = pol.fallback_to_auto === true
     sorted.forEach((chain, idx) => {
@@ -4867,7 +4884,7 @@ const effectiveTransitChains = computed(() => {
         index: idx,
         name: chain.name || t('mh.vpn.transit.defaultChainName', { index: idx + 1 }),
         regions: normalizeClientRegions(chain.client_regions),
-        pathText: [...chain.hop_node_ids.map(resolveNodeName), exitLabel].join(' → '),
+        pathText: [...chain.hop_node_ids.map(resolveNodeDisplayName), exitLabel].join(' → '),
         fallbackToAuto,
       })
     })

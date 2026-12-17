@@ -121,6 +121,7 @@ interface MenuProps {
   client?: TunnelClient
   node?: OverlayNode
   canManageAgents?: boolean
+  networkMounted?: boolean
   updateBusy?: boolean
   updateBlocked?: string
 }
@@ -172,19 +173,25 @@ describe('DeviceActionsMenu', () => {
     expect(wrapper.find('button').attributes('aria-label')).toBe('Actions for Build Server')
   })
 
-  it('offers only streamlined primary actions, moving policies to Device settings and removing external-access and join-org', async () => {
+  it('offers high-frequency primary actions including direct SSH, Exec, and Remote Config shortcuts, keeping deeper settings in the drawer', async () => {
     const items = await openMenu({ row: row(), agent: makeAgent(), node })
     const list = titles(items)
     expect(list).toEqual([
       'Device settings',
       'Edit name & tags',
       'Device console',
+      'SSH policy',
+      'Execution policy',
+      'Device configuration',
       'Agent logs',
       'Crash reports',
       'Update now',
       'Mark as GPU server',
       'Delete device',
     ])
+    expect(document.body.querySelector('[data-testid="menu-ssh-policy"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="menu-exec-policy"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="menu-remote-config"]')).not.toBeNull()
     // Explicitly removed actions
     expect(list).not.toContain('External access')
     expect(list).not.toContain('Add to another organization')
@@ -192,21 +199,34 @@ describe('DeviceActionsMenu', () => {
     expect(list).not.toContain('Two-factor (2FA)')
     expect(list).not.toContain('Zone assignment')
     expect(list).not.toContain('Relay node policy')
-    expect(list).not.toContain('SSH policy')
-    expect(list).not.toContain('Execution policy')
-    expect(list).not.toContain('Device configuration')
     expect(list).not.toContain('Reassign owner')
     expect(list).not.toContain('Rotate overlay key…')
   })
 
-  it('hides GPU server toggle when caller lacks MANAGE_AGENTS', async () => {
+  it('hides SSH/Exec/Remote Config and GPU server toggle when caller lacks MANAGE_AGENTS', async () => {
     const items = await openMenu({
       row: row(),
       agent: makeAgent(),
       canManageAgents: false,
     })
-    expect(titles(items)).not.toContain('Mark as GPU server')
-    expect(titles(items)).toContain('Device settings')
+    const list = titles(items)
+    expect(list).not.toContain('SSH policy')
+    expect(list).not.toContain('Execution policy')
+    expect(list).not.toContain('Device configuration')
+    expect(list).not.toContain('Mark as GPU server')
+    expect(list).toContain('Device settings')
+  })
+
+  it('hides SSH policy when the network module is not mounted while keeping Exec policy and Device configuration', async () => {
+    const items = await openMenu({
+      row: row(),
+      agent: makeAgent(),
+      networkMounted: false,
+    })
+    const list = titles(items)
+    expect(list).not.toContain('SSH policy')
+    expect(list).toContain('Execution policy')
+    expect(list).toContain('Device configuration')
   })
 
   it('says why Update now will not take, and greys it', async () => {
@@ -220,12 +240,18 @@ describe('DeviceActionsMenu', () => {
     expect(update.className).toContain('v-list-item--disabled')
   })
 
-  it('renders no menu for an agent row whose full record has not loaded', () => {
-    wrapper = mount(DeviceActionsMenu, {
-      props: { row: row() },
-      global: { plugins: [vuetify, router] },
-    })
-    expect(wrapper.find('button').exists()).toBe(false)
+  it('renders the agent menu even when the full agent record is uncached and falls back to row.gpu_server', async () => {
+    const items = await openMenu({ row: row({ gpu_server: true }) })
+    const list = titles(items)
+    expect(list).toContain('Device settings')
+    expect(list).toContain('SSH policy')
+    expect(list).toContain('Execution policy')
+    expect(list).toContain('Device configuration')
+    expect(list).toContain('Unmark GPU server')
+
+    document.body.querySelector<HTMLElement>('[data-testid="menu-ssh-policy"]')!.click()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-gpu-server"]')!.click()
+    expect(wrapper!.emitted('action')).toEqual([['ssh-policy'], ['toggle-gpu-server']])
   })
 
   it('gives a tunnel client its own short menu, Edit name & tags included', async () => {
@@ -241,12 +267,22 @@ describe('DeviceActionsMenu', () => {
     ])
   })
 
-  it('says which action was picked, including settings, and nothing more', async () => {
+  it('says which action was picked, including settings and direct policy shortcuts, and nothing more', async () => {
     const items = await openMenu({ row: row(), agent: makeAgent(), node })
     items.find((i) => i.textContent?.includes('Device settings'))!.click()
     items.find((i) => i.textContent?.includes('Edit name'))!.click()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-ssh-policy"]')!.click()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-exec-policy"]')!.click()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-remote-config"]')!.click()
     items.find((i) => i.textContent?.includes('Delete device'))!.click()
-    expect(wrapper!.emitted('action')).toEqual([['settings'], ['edit'], ['delete']])
+    expect(wrapper!.emitted('action')).toEqual([
+      ['settings'],
+      ['edit'],
+      ['ssh-policy'],
+      ['exec-policy'],
+      ['remote-config'],
+      ['delete'],
+    ])
   })
 })
 
@@ -351,5 +387,69 @@ describe('DeviceSettingsDrawer', () => {
     expect(wrapper!.find('[data-testid="drawer-rotate-key-btn"]').exists()).toBe(false)
     expect(wrapper!.find('[data-testid="drawer-evict-btn"]').exists()).toBe(false)
     expect(wrapper!.find('[data-testid="drawer-overlay-routes-btn"]').exists()).toBe(false)
+  })
+
+  it('displays live ON/OFF status chips for SSH and Exec policies', async () => {
+    await mountDrawer({
+      networkMounted: true,
+      agent: makeAgent({
+        ssh_policy: {
+          mode: 'off',
+          can_originate: false,
+          allowed_user_ids: [],
+          allowed_role_ids: [],
+          account_mode: 'named',
+          account: null,
+          consent_mode: null,
+        },
+        exec_policy: {
+          mode: 'off',
+          can_originate: false,
+          allowed_user_ids: [],
+          allowed_role_ids: [],
+          consent_mode: null,
+          shells: [],
+        },
+      }),
+    })
+    const sshOff = wrapper!.find('[data-testid="drawer-ssh-policy-status"]')
+    const execOff = wrapper!.find('[data-testid="drawer-exec-policy-status"]')
+    expect(sshOff.text()).toBe('OFF')
+    expect(sshOff.classes().join(' ')).not.toContain('text-success')
+    expect(execOff.text()).toBe('OFF')
+    expect(execOff.classes().join(' ')).not.toContain('text-success')
+
+    wrapper!.unmount()
+    wrapper = null
+    document.body.innerHTML = ''
+
+    await mountDrawer({
+      networkMounted: true,
+      agent: makeAgent({
+        ssh_policy: {
+          mode: 'on',
+          can_originate: false,
+          allowed_user_ids: [],
+          allowed_role_ids: [],
+          account_mode: 'daemon',
+          account: null,
+          consent_mode: 'auto',
+        },
+        exec_policy: {
+          mode: 'on',
+          can_originate: false,
+          allowed_user_ids: [],
+          allowed_role_ids: [],
+          consent_mode: 'auto',
+          shells: ['bash'],
+        },
+      }),
+    })
+    const sshOn = wrapper!.find('[data-testid="drawer-ssh-policy-status"]')
+    const execOn = wrapper!.find('[data-testid="drawer-exec-policy-status"]')
+    expect(sshOn.text()).toBe('ON')
+    expect(sshOn.classes().join(' ')).toContain('text-success')
+    expect(execOn.text()).toBe('ON')
+    expect(execOn.classes().join(' ')).toContain('text-success')
   })
 })

@@ -908,6 +908,99 @@ impl SessionAuthz {
     }
 }
 
+/// Interactive session policy/limit context shared by
+/// [`decide_admin_interactive_authz`] and `resolve_session_authz_with_origin`.
+struct InteractiveSessionContext {
+    input_mode: Option<meshharbor_remote_control::models::InputMode>,
+    tenant_name: Option<String>,
+    rc_overlay: bool,
+    session_policy: OrgPolicy,
+    max_duration: Option<std::time::Duration>,
+    idle_secs: Option<u32>,
+    lock_on_end: Option<meshharbor_remote_control::models::LockOnEnd>,
+    org_session_cap: Option<u32>,
+}
+
+/// Pure authz decision for platform-admin absolute control vs org-admin
+/// interactive sessions (including Phase 5 break-glass). Returns
+/// `(SessionAuthz, local_pdp_verified)`.
+fn decide_admin_interactive_authz(
+    is_padmin: bool,
+    mode: ConsentMode,
+    override_reason: Option<String>,
+    ctx: InteractiveSessionContext,
+) -> (SessionAuthz, bool) {
+    if is_padmin {
+        return (
+            SessionAuthz {
+                mode: ConsentMode::Auto,
+                override_reason: None,
+                input_mode: ctx.input_mode,
+                tenant_name: ctx.tenant_name,
+                may_record: true,
+                rc_overlay: ctx.rc_overlay,
+                session_policy: OrgPolicy::Read(
+                    meshharbor_remote_control::models::SessionPolicy::default(),
+                ),
+                max_duration: None,
+                idle_secs: None,
+                lock_on_end: None,
+                org_session_cap: None,
+                silent_monitor: false,
+            },
+            true,
+        );
+    }
+    // Phase 5 break-glass: an ADMINISTRATOR may SKIP consent, but only with a
+    // non-empty reason. A blank/absent reason ⇒ the admin gets the device's
+    // normal consent mode (no forced override).
+    if let Some(reason) = override_reason.filter(|r| !r.trim().is_empty()) {
+        return (
+            SessionAuthz {
+                mode: ConsentMode::Auto,
+                override_reason: Some(reason),
+                input_mode: ctx.input_mode,
+                tenant_name: ctx.tenant_name,
+                // ⚠️ FR-85 P3 — never record under break-glass (§11.4): the
+                // consent was skipped, so recording would be covert.
+                may_record: false,
+                rc_overlay: ctx.rc_overlay,
+                // FR-101 P2 — the org's policy binds break-glass too; its
+                // `Auto` keeps no `ask` feature, since nobody was asked.
+                session_policy: ctx.session_policy,
+                // FR-101 P4b — and so does its maximum session length.
+                max_duration: ctx.max_duration,
+                // P4b-2 — and the idle limit: an unattended forced session
+                // left open is the forgotten session the limit exists for.
+                idle_secs: ctx.idle_secs,
+                // FR-99 P3b — and the lock ask: a forced session is the one
+                // whose end most needs the screen locked behind it.
+                lock_on_end: ctx.lock_on_end,
+                // FR-115 P3 — and the org's session cap: break-glass is a
+                // session like any other, and the refusal names the session
+                // holding the slot, which an ADMINISTRATOR can end.
+                org_session_cap: ctx.org_session_cap,
+                silent_monitor: false,
+            },
+            false,
+        );
+    }
+    (
+        SessionAuthz::allow_with_input(
+            mode,
+            ctx.input_mode,
+            ctx.tenant_name,
+            ctx.rc_overlay,
+            ctx.session_policy,
+        )
+        .recording(true)
+        .limited(ctx.max_duration, ctx.idle_secs)
+        .lock_ask(ctx.lock_on_end)
+        .capped(ctx.org_session_cap),
+        true,
+    )
+}
+
 /// FR-115 P3 — an org's concurrent-session cap from its plan and billed seats
 /// (Free: one; Pro: one per seat); `None` for an unlimited plan.
 /// ESTABLISHED like the device cap: `plan_enforcement` does not soften it.
@@ -1174,6 +1267,33 @@ async fn resolve_session_authz_with_origin(
         });
     }
 
+    // Platform-admin absolute control: on any active (non-deleted, non-archived)
+    // tenant's live non-quarantined device, platform admins get immediate
+    // unrestricted interactive control (`ConsentMode::Auto`, `may_record: true`,
+    // all session features `On`, no duration/idle/lock/session-cap limits, no
+    // break-glass required, bypassing `prompt_owner`, temporary-device invite
+    // bounds, and per-device allowlists) with full file-child support.
+    if is_padmin {
+        let (authz, pdp_verified) = decide_admin_interactive_authz(
+            true,
+            ConsentMode::Auto,
+            None,
+            InteractiveSessionContext {
+                input_mode,
+                tenant_name,
+                rc_overlay,
+                session_policy,
+                max_duration,
+                idle_secs,
+                lock_on_end,
+                org_session_cap,
+            },
+        );
+        *local_pdp_verified = pdp_verified;
+        *file_child_policy_snapshot = snapshot;
+        return Ok(authz);
+    }
+
     // Controlling your OWN device is always allowed. Whether it also
     // auto-consents is now the DEVICE's call (FR-27): `prompt_owner` unset —
     // every pre-FR-27 row, and the default — keeps the historical shortcut,
@@ -1206,9 +1326,9 @@ async fn resolve_session_authz_with_origin(
     // Temporary devices — past the inviter (the device's owner, above), only
     // a member holding one of the invitation's extra roles may control it,
     // and an org ADMINISTRATOR is no exception: "only the person who invited
-    // it" is the promise the invitation made. Platform admins retain full
-    // control over active tenants. Fails CLOSED on an unreadable store.
-    if !is_padmin && state.settings.auth.native_device_invite_enabled {
+    // it" is the promise the invitation made. Platform admins are handled
+    // above before this branch. Fails CLOSED on an unreadable store.
+    if state.settings.auth.native_device_invite_enabled {
         match meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id).await {
             Ok(None) => {}
             Ok(Some(grant)) => {
@@ -1240,60 +1360,32 @@ async fn resolve_session_authz_with_origin(
     .await
     .map_err(|e| e.to_string())?;
 
-    let perms = if is_padmin {
-        permissions::ADMINISTRATOR
-    } else {
-        state
-            .tenants
-            .get_member_permissions(agent.tenant_id, controller_user_id)
-            .await
-            .unwrap_or(0)
-    };
+    let perms = state
+        .tenants
+        .get_member_permissions(agent.tenant_id, controller_user_id)
+        .await
+        .unwrap_or(0);
     if permissions::has(perms, permissions::ADMINISTRATOR) {
-        // Phase 5 break-glass: an ADMINISTRATOR may SKIP consent, but only with a
-        // non-empty reason. A blank/absent reason ⇒ the admin gets the device's
-        // normal consent mode (no forced override).
-        if let Some(reason) = override_reason.filter(|r| !r.trim().is_empty()) {
-            return Ok(SessionAuthz {
-                mode: ConsentMode::Auto,
-                override_reason: Some(reason),
+        let (authz, pdp_verified) = decide_admin_interactive_authz(
+            false,
+            mode,
+            override_reason,
+            InteractiveSessionContext {
                 input_mode,
                 tenant_name,
-                // ⚠️ FR-85 P3 — never record under break-glass (§11.4): the
-                // consent was skipped, so recording would be covert.
-                may_record: false,
                 rc_overlay,
-                // FR-101 P2 — the org's policy binds break-glass too; its
-                // `Auto` keeps no `ask` feature, since nobody was asked.
                 session_policy,
-                // FR-101 P4b — and so does its maximum session length.
                 max_duration,
-                // P4b-2 — and the idle limit: an unattended forced session
-                // left open is the forgotten session the limit exists for.
                 idle_secs,
-                // FR-99 P3b — and the lock ask: a forced session is the one
-                // whose end most needs the screen locked behind it.
                 lock_on_end,
-                // FR-115 P3 — and the org's session cap: break-glass is a
-                // session like any other, and the refusal names the session
-                // holding the slot, which an ADMINISTRATOR can end.
                 org_session_cap,
-                silent_monitor: false,
-            });
+            },
+        );
+        if pdp_verified {
+            *local_pdp_verified = true;
+            *file_child_policy_snapshot = snapshot;
         }
-        *local_pdp_verified = true;
-        *file_child_policy_snapshot = snapshot;
-        return Ok(SessionAuthz::allow_with_input(
-            mode,
-            input_mode,
-            tenant_name.clone(),
-            rc_overlay,
-            session_policy,
-        )
-        .recording(true)
-        .limited(max_duration, idle_secs)
-        .lock_ask(lock_on_end)
-        .capped(org_session_cap));
+        return Ok(authz);
     }
     if !permissions::has(perms, permissions::REMOTE_CONTROL) {
         return Err("you don't have permission to control others' devices".to_string());
@@ -1380,13 +1472,19 @@ async fn resolve_file_child_policy_snapshot(
             return None;
         }
         let tenant = state.tenants.find_by_id(tenant_id).await.ok()?;
-        if tenant.deleted_at.is_some()
-            || tenant.is_archived
-            || tenant.settings.rc_session.files == RcFeaturePolicy::Off
-        {
+        if tenant.deleted_at.is_some() || tenant.is_archived {
             return None;
         }
         let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id);
+        if is_padmin {
+            return meshharbor_remote_control::session::FileChildPolicySnapshot::new(
+                tenant.security_revision(),
+                agent.access_policy_revision(),
+            );
+        }
+        if tenant.settings.rc_session.files == RcFeaturePolicy::Off {
+            return None;
+        }
         let effective_mode = if agent.owner_user_id == controller_user_id {
             agent.access_policy.owner_consent_mode()
         } else {
@@ -1404,7 +1502,7 @@ async fn resolve_file_child_policy_snapshot(
         {
             return None;
         }
-        if agent.owner_user_id != controller_user_id && !is_padmin {
+        if agent.owner_user_id != controller_user_id {
             let perms = state
                 .tenants
                 .get_member_permissions(tenant_id, controller_user_id)
@@ -1678,6 +1776,12 @@ pub(crate) async fn resume_gate(
     if tenant.is_archived {
         return ResumeGate::Deny("the organization is archived".to_string());
     }
+    if meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id) {
+        return ResumeGate::Allow {
+            max_duration: None,
+            org_session_cap: None,
+        };
+    }
     let allow = ResumeGate::Allow {
         max_duration: tenant
             .settings
@@ -1690,9 +1794,7 @@ pub(crate) async fn resume_gate(
             None
         },
     };
-    if agent.owner_user_id == controller_user_id
-        || meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id)
-    {
+    if agent.owner_user_id == controller_user_id {
         return allow;
     }
     // A temporary device: only the people its invitation allows, as at a
@@ -1794,5 +1896,82 @@ mod resume_gate_tests {
                 Err(ResumeGate::Unknown(_))
             ));
         }
+    }
+
+    #[test]
+    fn platform_admin_gets_absolute_control_while_org_admin_keeps_consent_rules() {
+        use meshharbor_remote_control::models::{FeaturePolicy, LockOnEnd, SessionPolicy};
+        use std::time::Duration;
+
+        let restrictive = OrgPolicy::Read(SessionPolicy {
+            clipboard: FeaturePolicy::Off,
+            files: FeaturePolicy::Off,
+            audio: FeaturePolicy::Ask,
+        });
+        let make_ctx = || InteractiveSessionContext {
+            input_mode: None,
+            tenant_name: Some("Foreign Org".into()),
+            rc_overlay: true,
+            session_policy: restrictive,
+            max_duration: Some(Duration::from_secs(600)),
+            idle_secs: Some(120),
+            lock_on_end: Some(LockOnEnd::Always),
+            org_session_cap: Some(1),
+        };
+
+        // Platform admin on a foreign tenant's Prompt-mode device: immediate
+        // ConsentMode::Auto, may_record = true, unrestricted clipboard/files/audio,
+        // no limits/caps, no break-glass reason required, local_pdp_verified = true.
+        let (padmin_authz, padmin_pdp) =
+            decide_admin_interactive_authz(true, ConsentMode::Prompt, None, make_ctx());
+        assert!(padmin_pdp);
+        assert_eq!(padmin_authz.mode, ConsentMode::Auto);
+        assert_eq!(padmin_authz.override_reason, None);
+        assert!(padmin_authz.may_record);
+        assert!(!padmin_authz.silent_monitor);
+        assert_eq!(
+            padmin_authz.session_policy,
+            OrgPolicy::Read(SessionPolicy {
+                clipboard: FeaturePolicy::On,
+                files: FeaturePolicy::On,
+                audio: FeaturePolicy::On,
+            })
+        );
+        assert_eq!(padmin_authz.max_duration, None);
+        assert_eq!(padmin_authz.idle_secs, None);
+        assert_eq!(padmin_authz.lock_on_end, None);
+        assert_eq!(padmin_authz.org_session_cap, None);
+
+        // Non-platform-admin org ADMINISTRATOR without break-glass reason keeps
+        // the device's Prompt consent mode and org policy/limits.
+        let (org_admin_authz, org_admin_pdp) =
+            decide_admin_interactive_authz(false, ConsentMode::Prompt, None, make_ctx());
+        assert!(org_admin_pdp);
+        assert_eq!(org_admin_authz.mode, ConsentMode::Prompt);
+        assert_eq!(org_admin_authz.override_reason, None);
+        assert!(org_admin_authz.may_record);
+        assert_eq!(org_admin_authz.session_policy, restrictive);
+        assert_eq!(org_admin_authz.max_duration, Some(Duration::from_secs(600)));
+        assert_eq!(org_admin_authz.idle_secs, Some(120));
+        assert_eq!(org_admin_authz.lock_on_end, Some(LockOnEnd::Always));
+        assert_eq!(org_admin_authz.org_session_cap, Some(1));
+
+        // Non-platform-admin org ADMINISTRATOR with explicit break-glass reason
+        // still skips consent with may_record = false and org policy/limits intact.
+        let (bg_authz, bg_pdp) = decide_admin_interactive_authz(
+            false,
+            ConsentMode::Prompt,
+            Some("incident-42".into()),
+            make_ctx(),
+        );
+        assert!(!bg_pdp);
+        assert_eq!(bg_authz.mode, ConsentMode::Auto);
+        assert_eq!(bg_authz.override_reason.as_deref(), Some("incident-42"));
+        assert!(!bg_authz.may_record);
+        assert_eq!(bg_authz.session_policy, restrictive);
+        assert_eq!(bg_authz.max_duration, Some(Duration::from_secs(600)));
+        assert_eq!(bg_authz.idle_secs, Some(120));
+        assert_eq!(bg_authz.lock_on_end, Some(LockOnEnd::Always));
+        assert_eq!(bg_authz.org_session_cap, Some(1));
     }
 }

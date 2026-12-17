@@ -215,10 +215,16 @@ async fn resolve_user_tenant(
         }
     };
 
-    let perms = state
-        .tenants
-        .get_member_permissions(tid, auth.user_id)
-        .await?;
+    let perms = if meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
+        meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+            .await?;
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(tid, auth.user_id)
+            .await?
+    };
     Ok((tid, perms))
 }
 

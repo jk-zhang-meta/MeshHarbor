@@ -1248,7 +1248,7 @@
                 </div>
                 <button type="button" id="vpn-conn-refresh" class="ghost sm" data-i18n="common.refresh">Refresh</button>
               </div>
-              <div id="vpn-conn-entry-loads" class="vpn-entry-zones-stack"></div>
+              <div id="vpn-conn-entry-loads" class="vpn-lb-zone-grid"></div>
             </div>
 
             <div class="card">
@@ -1604,13 +1604,13 @@
                     </div>
                     <span id="vpn-admin-entries-count" class="chip chip-muted mono">0</span>
                   </div>
-                  <div id="vpn-admin-entry-loads" class="vpn-entry-zones-stack"></div>
+                  <div id="vpn-admin-entry-loads" class="vpn-lb-zone-grid"></div>
                 </div>
                 <p class="muted small card-desc" data-i18n="vpn.admin.transitSub">
                   Choose automatic path selection, pin mandatory Entry transit chains, or force direct-only paths.
                 </p>
-                <div class="vpn-transit-form" id="vpn-transit-form">
-                  <div class="vpn-control-row">
+                <div class="vpn-transit-composer" id="vpn-transit-form">
+                  <div class="vpn-transit-composer-top">
                     <div class="vpn-field">
                       <label class="vpn-field-label" for="vpn-transit-exit" data-i18n="vpn.transit.targetExit">Target exit</label>
                       <select id="vpn-transit-exit"></select>
@@ -1619,39 +1619,108 @@
                       <label class="vpn-field-label" for="vpn-transit-user" data-i18n="vpn.transit.targetUser">Target account</label>
                       <select id="vpn-transit-user"></select>
                     </div>
-                    <div class="vpn-field">
-                      <label class="vpn-field-label" for="vpn-transit-mode" data-i18n="vpn.transit.mode">Mode</label>
-                      <select id="vpn-transit-mode">
+                    <div class="vpn-field vpn-transit-mode-field">
+                      <span class="vpn-field-label" data-i18n="vpn.transit.mode">Mode</span>
+                      <div class="vpn-seg-group vpn-transit-mode-seg" id="vpn-transit-mode-seg" role="group" data-i18n-aria-label="vpn.transit.modeAria" aria-label="Transit routing mode">
+                        <button type="button" class="vpn-seg-btn active" data-vpn-transit-mode="auto" aria-pressed="true" data-i18n="vpn.transit.modeAuto">Auto</button>
+                        <button type="button" class="vpn-seg-btn" data-vpn-transit-mode="pin_chain" aria-pressed="false" data-i18n="vpn.transit.modePin">Pin Chain</button>
+                        <button type="button" class="vpn-seg-btn" data-vpn-transit-mode="direct_only" aria-pressed="false" data-i18n="vpn.transit.modeDirect">Direct Only</button>
+                      </div>
+                      <select id="vpn-transit-mode" hidden aria-hidden="true" tabindex="-1">
                         <option value="auto" data-i18n="vpn.transit.modeAuto">Auto</option>
                         <option value="pin_chain" data-i18n="vpn.transit.modePin">Pin Chain</option>
                         <option value="direct_only" data-i18n="vpn.transit.modeDirect">Direct Only</option>
                       </select>
                     </div>
                   </div>
-                  <div class="vpn-control-row">
-                    <div class="vpn-field">
-                      <span class="vpn-field-label" data-i18n="vpn.transit.pinnedEntries">Pinned entry order</span>
-                      <div id="vpn-transit-entries-box" class="vpn-check-grid"></div>
+                  <div class="vpn-transit-composer-pickers">
+                    <div class="vpn-transit-pick-group" id="vpn-transit-entries-group">
+                      <div class="vpn-pick-sec-head">
+                        <div class="vpn-pick-sec-title-wrap">
+                          <span class="vpn-field-label" data-i18n="vpn.transit.pinnedEntries">Pinned entry order</span>
+                          <span class="muted small vpn-pick-hint" data-i18n="vpn.transit.pinnedHint">Click in priority order</span>
+                        </div>
+                        <button type="button" id="vpn-transit-entries-clear" class="ghost sm vpn-pick-action-btn" data-i18n="vpn.transit.clear">Clear</button>
+                      </div>
+                      <div id="vpn-transit-entries-box" class="vpn-pick-grid"></div>
                     </div>
-                    <div class="vpn-field">
-                      <span class="vpn-field-label" data-i18n="vpn.transit.protocolOrder">Protocol priority</span>
-                      <div id="vpn-transit-protos-box" class="vpn-check-grid"></div>
+                    <div class="vpn-transit-pick-group" id="vpn-transit-protos-group">
+                      <div class="vpn-pick-sec-head">
+                        <div class="vpn-pick-sec-title-wrap">
+                          <span class="vpn-field-label" data-i18n="vpn.transit.protocolOrder">Protocol priority</span>
+                          <span class="muted small vpn-pick-hint" data-i18n="vpn.transit.protoHint">Click in fallback order</span>
+                        </div>
+                        <button type="button" id="vpn-transit-protos-clear" class="ghost sm vpn-pick-action-btn" data-i18n="vpn.transit.clear">Clear</button>
+                      </div>
+                      <div id="vpn-transit-protos-box" class="vpn-pick-grid"></div>
                     </div>
                   </div>
-                  <div class="vpn-checks-row">
-                    <label class="vpn-check"><input type="checkbox" id="vpn-transit-no-udp" /> <span data-i18n="vpn.transit.forbidUdp">Forbid direct UDP</span></label>
+                  <div class="vpn-transit-composer-foot">
+                    <div class="vpn-switch-row vpn-switch-row-inline">
+                      <button type="button" id="vpn-transit-no-udp" class="vpn-ios-switch" role="switch" aria-checked="false" aria-labelledby="vpn-transit-no-udp-label">
+                        <span class="vpn-ios-switch-thumb" aria-hidden="true"></span>
+                      </button>
+                      <div class="vpn-switch-copy">
+                        <span id="vpn-transit-no-udp-label" class="vpn-switch-title" data-i18n="vpn.transit.forbidUdp">Forbid direct UDP</span>
+                        <span class="vpn-switch-desc" data-i18n="vpn.transit.forbidUdpDesc">Route UDP traffic through entry relays instead of direct exit.</span>
+                      </div>
+                    </div>
                     <button type="button" id="vpn-transit-save" class="primary sm" data-i18n="vpn.transit.save">Save policy</button>
                   </div>
                 </div>
                 <div id="vpn-admin-transit-list" class="vpn-admin-stack"></div>
               </div>
 
-              <!-- Admin Sub-Tab 3: Dual-Dimension Account Grants -->
+              <!-- Admin Sub-Tab 3: Dual-Dimension Account Grants (Master-Detail) -->
               <div id="vpn-panel-admin-grants" hidden>
                 <p class="muted small card-desc" data-i18n="vpn.admin.grantsSub">
                   Assign allowed Exits, allowed Entries, and direct-exit permissions per account. Saving immediately rotates credentials and revokes removed paths.
                 </p>
-                <div id="vpn-admin-grants-list" class="vpn-admin-stack"></div>
+                <div class="vpn-admin-grants-toolbar" id="vpn-admin-grants-toolbar">
+                  <input type="search" id="vpn-admin-grants-search" class="vpn-inline-search vpn-admin-grants-search" data-i18n-placeholder="vpn.grants.searchPlaceholder" placeholder="Search accounts by name or email…" spellcheck="false" />
+                  <div class="vpn-seg-group vpn-admin-grants-filter" id="vpn-admin-grants-filter" role="group" data-i18n-aria-label="vpn.grants.filterAria" aria-label="Filter accounts">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-grants-filter="all" aria-pressed="true">
+                      <span data-i18n="vpn.grants.filterAll">All</span>
+                      <span id="vpn-grants-count-all" class="vpn-seg-count mono">0</span>
+                    </button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-grants-filter="configured" aria-pressed="false">
+                      <span data-i18n="vpn.grants.filterConfigured">Configured</span>
+                      <span id="vpn-grants-count-configured" class="vpn-seg-count mono">0</span>
+                    </button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-grants-filter="unconfigured" aria-pressed="false">
+                      <span data-i18n="vpn.grants.filterUnconfigured">Unconfigured</span>
+                      <span id="vpn-grants-count-unconfigured" class="vpn-seg-count mono">0</span>
+                    </button>
+                  </div>
+                </div>
+                <div id="vpn-admin-grants-list" class="vpn-grants-list"></div>
+
+                <!-- Slide-Over Detail Drawer for Selected Account Grants -->
+                <div id="vpn-grant-drawer" class="vpn-drawer-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="vpn-grant-drawer-title">
+                  <div class="vpn-drawer-panel" id="vpn-grant-drawer-panel">
+                    <div class="vpn-drawer-head">
+                      <div class="vpn-drawer-title-group">
+                        <span class="vpn-grant-avatar vpn-grant-avatar-lg" id="vpn-grant-drawer-avatar" aria-hidden="true">U</span>
+                        <div class="vpn-drawer-title-copy">
+                          <h4 id="vpn-grant-drawer-title" class="vpn-drawer-title">—</h4>
+                          <span id="vpn-grant-drawer-sub" class="muted small"></span>
+                        </div>
+                      </div>
+                      <div class="vpn-drawer-head-right">
+                        <span id="vpn-grant-drawer-rev" class="chip chip-muted mono">rev 0</span>
+                        <button type="button" id="vpn-grant-drawer-close" class="ghost sm vpn-icon-btn" data-i18n-aria-label="vpn.grants.drawerClose" aria-label="Close account grants">×</button>
+                      </div>
+                    </div>
+                    <div id="vpn-grant-drawer-body" class="vpn-drawer-body"></div>
+                    <div class="vpn-drawer-foot">
+                      <button type="button" id="vpn-grant-drawer-reset-traffic" class="secondary sm" data-i18n="vpn.grants.resetTraffic">Reset Traffic</button>
+                      <div class="vpn-drawer-foot-right">
+                        <button type="button" id="vpn-grant-drawer-cancel" class="secondary sm" data-i18n="common.cancel">Cancel</button>
+                        <button type="button" id="vpn-grant-drawer-save" class="primary sm" data-i18n="vpn.grants.savePush">Save &amp; Push</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <!-- Admin Sub-Tab 4: Server-Hosted Routing Templates -->

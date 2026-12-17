@@ -220,7 +220,7 @@ const agentStore = useAgentStore()
 const saving = ref(false)
 const error = ref('')
 const agent = computed(() => props.agent)
-const orgDisabled = computed(() => agentStore.orgSshEnabled === false)
+const orgDisabled = computed(() => agentStore.orgSshEnabledForTenant(props.tenantId) === false)
 
 const isWindows = computed(() => agent.value?.os === 'windows')
 
@@ -309,15 +309,15 @@ const consentOptions = computed(() => [
 ])
 
 const memberOptions = computed(() =>
-  agentStore.tenantMembers.map((m) => ({
+  agentStore.membersForTenant(props.tenantId).map((m) => ({
     title: m.display_name || m.nickname || m.user_id,
     value: m.user_id,
   })),
 )
 
 watch(
-  () => props.modelValue,
-  (v) => {
+  [() => props.modelValue, () => props.tenantId, () => props.agent?.id],
+  ([v]) => {
     if (!v) return
     error.value = ''
     coercedFromConsoleUser.value = false
@@ -330,13 +330,10 @@ watch(
       draft.value.account_mode = 'named'
       coercedFromConsoleUser.value = true
     }
-    if (!agentStore.tenantMembers.length) {
-      void agentStore.fetchTenantMembers(props.tenantId)
-    }
-    if (agentStore.orgSshEnabled === null) {
-      void agentStore.fetchOrgSshEnabled(props.tenantId)
-    }
+    void agentStore.fetchTenantMembers(props.tenantId)
+    void agentStore.fetchOrgSshEnabled(props.tenantId)
   },
+  { immediate: true },
 )
 
 async function save() {

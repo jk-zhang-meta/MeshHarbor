@@ -58,9 +58,8 @@ pub async fn issue_tunnel_enrollment_token(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     let (token, jti) =
         state
@@ -449,9 +448,8 @@ pub async fn list_tunnel_clients(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     let page = state.tunnel_clients.list_for_tenant(tid, &params).await?;
     let items: Vec<TunnelClientResponse> = page
@@ -743,9 +741,8 @@ pub async fn create_tunnel_policy(
 ) -> Result<(StatusCode, Json<TunnelPolicyResponse>), ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     validate_policy_input(&body.name, &body.subjects, &body.targets, &body.allowlist)?;
 
     let policy = state
@@ -773,9 +770,8 @@ pub async fn list_tunnel_policies(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let page = state.tunnel_policies.list_for_tenant(tid, &params).await?;
     let items: Vec<TunnelPolicyResponse> = page.items.into_iter().map(Into::into).collect();
     Ok(Json(serde_json::json!({
@@ -797,9 +793,8 @@ pub async fn get_tunnel_policy(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let pid = ObjectId::parse_str(&policy_id)
         .map_err(|_| ApiError::BadRequest("Invalid policy_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     // LIVE: a deleted policy is a 404 here exactly as it is absent from the
     // listing and from the gate's compile set (#1829).
     let policy = state.tunnel_policies.find_live_in_tenant(tid, pid).await?;
@@ -822,9 +817,8 @@ pub async fn update_tunnel_policy(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let pid = ObjectId::parse_str(&policy_id)
         .map_err(|_| ApiError::BadRequest("Invalid policy_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     // Resolve the target LIVE before touching it — a removed policy is a 404
     // whatever the body says, like a bogus or foreign id.
     state.tunnel_policies.find_live_in_tenant(tid, pid).await?;
@@ -899,9 +893,8 @@ pub async fn delete_tunnel_policy(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let pid = ObjectId::parse_str(&policy_id)
         .map_err(|_| ApiError::BadRequest("Invalid policy_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let deleted = state.tunnel_policies.soft_delete(tid, pid).await?;
     if !deleted {
         return Err(ApiError::NotFound("Tunnel policy not found".into()));

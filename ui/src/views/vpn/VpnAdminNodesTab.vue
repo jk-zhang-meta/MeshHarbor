@@ -144,7 +144,7 @@
                 <v-icon size="9" :color="node.online ? 'success' : 'grey'" class="flex-shrink-0">
                   mdi-circle
                 </v-icon>
-                <span class="vpn-master-name text-truncate" :title="nodeDisplayName(node)">
+                <span class="vpn-master-name text-truncate" :title="nodeNameTooltip(node)">
                   {{ nodeDisplayName(node) }}
                 </span>
               </div>
@@ -229,8 +229,15 @@
               <v-icon size="9" :color="node.online ? 'success' : 'grey'" class="flex-shrink-0">
                 mdi-circle
               </v-icon>
-              <span class="vpn-master-name text-truncate" :title="nodeDisplayName(node)">
+              <span class="vpn-master-name text-truncate" :title="nodeNameTooltip(node)">
                 {{ nodeDisplayName(node) }}
+              </span>
+              <span
+                v-if="nodeDistinctRawName(node)"
+                class="vpn-master-ip mh-mono text-truncate d-none d-md-inline"
+                :title="node.name"
+              >
+                {{ node.name }}
               </span>
               <span class="vpn-master-ip mh-mono text-truncate d-none d-sm-inline">
                 {{ node.overlay_ip }}
@@ -330,7 +337,7 @@
               </v-chip>
             </div>
             <div class="d-flex align-center flex-wrap ga-2 mt-1 text-caption text-medium-emphasis mh-mono">
-              <span v-if="selectedNode.display_name && selectedNode.display_name !== selectedNode.name">
+              <span v-if="nodeDistinctRawName(selectedNode)">
                 {{ selectedNode.name }} ·
               </span>
               <span>{{ selectedNode.overlay_ip }}</span>
@@ -914,6 +921,16 @@ const regionCodeItems = VPN_REGION_PRESETS.map((r) => r.code)
 function nodeDisplayName(node: VpnAdminNodeView): string {
   const display = (node.display_name ?? '').trim()
   return display || node.name
+}
+
+function nodeDistinctRawName(node: VpnAdminNodeView): string | null {
+  const display = (node.display_name ?? '').trim()
+  return display && display !== node.name ? node.name : null
+}
+
+function nodeNameTooltip(node: VpnAdminNodeView): string {
+  const raw = nodeDistinctRawName(node)
+  return raw ? `${nodeDisplayName(node)} (${raw})` : nodeDisplayName(node)
 }
 
 function nodeRegionSummary(node: VpnAdminNodeView): string {

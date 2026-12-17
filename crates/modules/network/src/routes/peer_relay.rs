@@ -291,12 +291,18 @@ pub async fn set_policy(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    // Membership first: `get_member_permissions` is the membership check too,
-    // so a non-member never reaches the policy below.
-    let perms = state
-        .tenants
-        .get_member_permissions(tid, auth.user_id)
-        .await?;
+    // Membership first (platform admins hold effective ADMINISTRATOR on any
+    // active tenant), so a non-member never reaches the policy below.
+    let perms = if meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
+        meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+            .await?;
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(tid, auth.user_id)
+            .await?
+    };
 
     // Tenant-scoped, so an agent id from another org is a 404 rather than a
     // cross-tenant read — and LIVE: an org-relay approval is a gate on a

@@ -215,6 +215,7 @@
                       :color="isInvalidHop(chain, hopId, hIdx) ? 'error' : 'primary'"
                       variant="tonal"
                       class="text-mono"
+                      :title="nodeTooltip(hopId)"
                     >
                       <span class="mr-1">#{{ hIdx + 1 }}</span>
                       <span>{{ nodeName(hopId) }}</span>
@@ -252,6 +253,7 @@
                     variant="outlined"
                     prepend-icon="mdi-exit-to-app"
                     class="text-mono"
+                    :title="form.target_exit_node_id ? nodeTooltip(form.target_exit_node_id) : undefined"
                   >
                     {{ targetExitDisplayLabel }}
                   </v-chip>
@@ -364,6 +366,7 @@
                 :key="eid"
                 size="x-small"
                 variant="outlined"
+                :title="nodeTooltip(eid)"
               >
                 #{{ idx + 1 }} {{ nodeName(eid) }}
                 <v-icon
@@ -421,7 +424,10 @@
                 <v-chip size="x-small" :color="modeColor(p.mode)" variant="tonal">
                   {{ t(`mh.vpn.transit.modes.${p.mode}`) }}
                 </v-chip>
-                <span class="font-weight-medium text-body-2">
+                <span
+                  class="font-weight-medium text-body-2"
+                  :title="p.target_exit_node_id ? nodeTooltip(p.target_exit_node_id) : undefined"
+                >
                   {{ p.target_exit_node_id ? nodeName(p.target_exit_node_id) : t('mh.vpn.transit.anyExit') }}
                 </span>
                 <span class="text-caption text-medium-emphasis">·</span>
@@ -525,6 +531,7 @@ import {
   normalizeClientRegions,
   sortTransitChains,
   type UpsertTransitPolicyRequest,
+  type VpnAdminNodeView,
   type VpnAdminTransitPolicyView,
   type VpnTransitChainWire,
   type VpnTransitMode,
@@ -572,17 +579,34 @@ const form = reactive<{
 
 const clientRegionPresets = [...VPN_CLIENT_REGION_PRESETS]
 
+function adminNodeLabel(node: VpnAdminNodeView): string {
+  const display = (node.display_name ?? '').trim()
+  return display || node.name
+}
+
+function adminNodeOptionTitle(node: VpnAdminNodeView, primaryMeta: string): string {
+  const label = adminNodeLabel(node)
+  const meta = label !== node.name ? `${node.name} · ${primaryMeta}` : primaryMeta
+  return `${label} (${meta})`
+}
+
 const exitOptions = computed(() => [
   { value: '', title: t('mh.vpn.transit.anyExit') },
   ...vpnStore.adminNodes
     .filter((n) => n.vpn_role === 'exit' || n.vpn_role === 'both')
-    .map((n) => ({ value: n.node_id, title: `${n.name} (${n.vpn_region_label || n.vpn_region || n.overlay_ip})` })),
+    .map((n) => ({
+      value: n.node_id,
+      title: adminNodeOptionTitle(n, n.vpn_region_label || n.vpn_region || n.overlay_ip),
+    })),
 ])
 
 const entryOptions = computed(() =>
   vpnStore.adminNodes
     .filter((n) => n.vpn_role === 'entry' || n.vpn_role === 'both')
-    .map((n) => ({ value: n.node_id, title: `${n.name} (${n.overlay_ip})` })),
+    .map((n) => ({
+      value: n.node_id,
+      title: adminNodeOptionTitle(n, n.overlay_ip),
+    })),
 )
 
 const userOptions = computed(() => [
@@ -614,7 +638,14 @@ const fallbackHintText = computed(() => {
 
 function nodeName(nodeId: string): string {
   const n = vpnStore.adminNodes.find((x) => x.node_id === nodeId)
-  return n ? n.name : nodeId
+  return n ? adminNodeLabel(n) : nodeId
+}
+
+function nodeTooltip(nodeId: string): string | undefined {
+  const n = vpnStore.adminNodes.find((x) => x.node_id === nodeId)
+  if (!n) return undefined
+  const label = adminNodeLabel(n)
+  return label !== n.name ? `${label} (${n.name})` : n.name
 }
 
 function userName(userId: string): string {
@@ -646,7 +677,7 @@ function availableHopOptionsFor(chain: EditableTransitChain) {
     })
     .map((n) => ({
       value: n.node_id,
-      title: `${n.name} (${n.vpn_region || n.overlay_ip})`,
+      title: adminNodeOptionTitle(n, n.vpn_region || n.overlay_ip),
     }))
 }
 

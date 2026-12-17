@@ -48,24 +48,9 @@ async fn resolve_capabilities(
     tenant_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<MonitoringCapabilities, ApiError> {
-    if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
-        meshharbor_core::guards::require_member_or_platform_admin(&state.core, tenant_id, user_id)
+    let perms =
+        meshharbor_core::guards::effective_member_permissions(&state.core, tenant_id, user_id)
             .await?;
-        return Ok(MonitoringCapabilities {
-            can_see_remote: true,
-            can_see_ssh: true,
-            can_disconnect_remote: true,
-            can_disconnect_ssh: true,
-            can_watch_takeover: true,
-        });
-    }
-    if !state.tenants.is_member(tenant_id, user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
-    let perms = state
-        .tenants
-        .get_member_permissions(tenant_id, user_id)
-        .await?;
     let is_admin = permissions::has(perms, permissions::ADMINISTRATOR);
     let can_see_remote = permissions::has(perms, permissions::VIEW_REMOTE_AUDIT);
     let can_see_ssh = permissions::has(perms, permissions::VIEW_SSH_AUDIT);

@@ -235,9 +235,8 @@ pub async fn list_overlay_nodes(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let network = state.overlay_networks.get_or_create(tid).await?;
     let Some(network_id) = network.id else {
         return Ok(Json(serde_json::json!({ "items": [] })));
@@ -633,9 +632,8 @@ pub async fn get_magic_dns(
 ) -> Result<Json<MagicDnsResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(MagicDnsResponse {
         magic_dns_domain: tenant.settings.magic_dns_domain,

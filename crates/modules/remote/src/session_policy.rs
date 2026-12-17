@@ -18,7 +18,11 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
+use meshharbor_core::{
+    ApiError,
+    extractors::auth::AuthUser,
+    guards::{require_member_or_platform_admin, require_permission},
+};
 use meshharbor_db::models::{RcFeaturePolicy, RcSessionLimits, RcSessionPolicy, role::permissions};
 use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{FeaturePolicy, SessionPolicy};
@@ -88,9 +92,7 @@ pub async fn get_policy(
     Path(tenant_id): Path<String>,
 ) -> Result<Json<RcSessionPolicy>, ApiError> {
     let tid = tenant_of(&tenant_id)?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    require_member_or_platform_admin(&state.core, tid, auth.user_id).await?;
     let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(tenant.settings.rc_session))
 }
@@ -226,9 +228,7 @@ pub async fn get_limits(
     Path(tenant_id): Path<String>,
 ) -> Result<Json<RcSessionLimitsDto>, ApiError> {
     let tid = tenant_of(&tenant_id)?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    require_member_or_platform_admin(&state.core, tid, auth.user_id).await?;
     let tenant = state.tenants.find_by_id(tid).await?;
     Ok(Json(tenant.settings.rc_limits.into()))
 }

@@ -258,6 +258,7 @@ import { useI18n } from 'vue-i18n'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useAgentStore, type Agent, type DesiredConfig } from '@/stores/agents'
+import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { canGrantDeviceExec, canGrantDeviceSsh } from '@/utils/permissions'
 import { formatDisplayVersion } from '@/utils/format'
@@ -282,6 +283,7 @@ const open = computed({
 })
 
 const agentStore = useAgentStore()
+const authStore = useAuthStore()
 const tenantStore = useTenantStore()
 const saving = ref(false)
 const clearing = ref(false)
@@ -301,11 +303,15 @@ const original = ref('')
 /** You cannot grant a permission you do not hold (#600/#605). The server
  *  enforces this in `remote_config::decide`; mirroring it here only avoids
  *  offering a control whose save would 403. */
-const mayGrantExec = computed(() =>
-  canGrantDeviceExec(tenantStore.myPermissions, tenantStore.isOwner),
+const mayGrantExec = computed(
+  () =>
+    Boolean(authStore.user?.is_platform_admin) ||
+    canGrantDeviceExec(tenantStore.myPermissions, tenantStore.isOwner),
 )
-const mayGrantSsh = computed(() =>
-  canGrantDeviceSsh(tenantStore.myPermissions, tenantStore.isOwner),
+const mayGrantSsh = computed(
+  () =>
+    Boolean(authStore.user?.is_platform_admin) ||
+    canGrantDeviceSsh(tenantStore.myPermissions, tenantStore.isOwner),
 )
 
 /** Show the SSH details whenever ANY ssh key is under management — not just
@@ -325,8 +331,8 @@ const sshDetailsShown = computed(
     draft.value.ssh_port !== undefined,
 )
 
-const orgExecDisabled = computed(() => agentStore.orgExecEnabled === false)
-const orgSshDisabled = computed(() => agentStore.orgSshEnabled === false)
+const orgExecDisabled = computed(() => agentStore.orgExecEnabledForTenant(props.tenantId) === false)
+const orgSshDisabled = computed(() => agentStore.orgSshEnabledForTenant(props.tenantId) === false)
 
 const remoteConfig = computed(() => agent.value?.remote_config)
 const report = computed(() => remoteConfig.value?.report)
@@ -479,8 +485,8 @@ const accountOptions = computed(() => [
 const dirty = computed(() => JSON.stringify(draft.value) !== original.value)
 
 watch(
-  () => props.modelValue,
-  (v) => {
+  [() => props.modelValue, () => props.tenantId, () => props.agent?.id],
+  ([v]) => {
     if (!v) return
     error.value = ''
     sshDetailsTouched.value = false
@@ -495,9 +501,10 @@ watch(
       fps_deny: d?.fps_deny,
     }
     original.value = JSON.stringify(draft.value)
-    if (agentStore.orgExecEnabled === null) void agentStore.fetchOrgExecEnabled(props.tenantId)
-    if (agentStore.orgSshEnabled === null) void agentStore.fetchOrgSshEnabled(props.tenantId)
+    void agentStore.fetchOrgExecEnabled(props.tenantId)
+    void agentStore.fetchOrgSshEnabled(props.tenantId)
   },
+  { immediate: true },
 )
 
 async function submit(body: Draft) {

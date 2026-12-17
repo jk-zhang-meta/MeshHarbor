@@ -79,9 +79,8 @@ pub async fn list_members(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     let sort_key = params.sort.as_deref();
     if let Some(k) = sort_key
@@ -193,10 +192,9 @@ pub async fn remove_member(
 
     // Self-removal (leave) needs no permission; kicking someone else does.
     if target != auth.user_id {
-        let perms = state
-            .tenants
-            .get_member_permissions(tid, auth.user_id)
-            .await?;
+        let perms =
+            meshharbor_core::guards::effective_member_permissions(&state.core, tid, auth.user_id)
+                .await?;
         if !meshharbor_db::models::role::permissions::has(
             perms,
             meshharbor_db::models::role::permissions::KICK_MEMBERS,
@@ -328,11 +326,11 @@ pub async fn my_membership(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    // Non-members get the DAO's Forbidden straight through.
-    let permissions = state
-        .tenants
-        .get_member_permissions(tid, auth.user_id)
-        .await?;
+    // Platform admins receive effective `ADMINISTRATOR` on active tenants;
+    // regular non-members receive `ApiError::NotAMember`.
+    let permissions =
+        meshharbor_core::guards::effective_member_permissions(&state.core, tid, auth.user_id)
+            .await?;
     let is_owner = state
         .tenants
         .find_by_id(tid)

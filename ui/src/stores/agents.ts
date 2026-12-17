@@ -1302,14 +1302,37 @@ export const useAgentStore = defineStore('agents', () => {
   }
 
   /** Tenant members — for the owner-reassign picker + resolving an agent's
-   *  `owner_user_id` to a display name. Fetched on demand by AgentsSection. */
+   *  `owner_user_id` to a display name. Keyed per tenantId with monotonic
+   *  sequence guards so cross-tenant dialogs and out-of-order responses never
+   *  bleed across tenants. `tenantMembers` stays synced with the latest fetch
+   *  for backwards compatibility. */
   const tenantMembers = ref<TenantMember[]>([])
+  const tenantMembersByTenant = ref<Record<string, TenantMember[]>>({})
+  const tenantMembersSeqByTenant = new Map<string, number>()
+  let latestTenantMembersSeq = 0
+
+  function membersForTenant(tenantId?: string | null): TenantMember[] {
+    if (!tenantId) return []
+    return tenantMembersByTenant.value[tenantId] ?? []
+  }
+
   async function fetchTenantMembers(tenantId: string) {
+    const seq = (tenantMembersSeqByTenant.get(tenantId) ?? 0) + 1
+    tenantMembersSeqByTenant.set(tenantId, seq)
+    const globalSeq = ++latestTenantMembersSeq
     try {
       const resp = await api.get<{ items: TenantMember[] }>(`/tenant/${tenantId}/member`)
-      tenantMembers.value = resp.items
+      if (tenantMembersSeqByTenant.get(tenantId) !== seq) return
+      tenantMembersByTenant.value[tenantId] = resp.items
+      if (globalSeq === latestTenantMembersSeq) {
+        tenantMembers.value = resp.items
+      }
     } catch {
-      tenantMembers.value = []
+      if (tenantMembersSeqByTenant.get(tenantId) !== seq) return
+      tenantMembersByTenant.value[tenantId] = []
+      if (globalSeq === latestTenantMembersSeq) {
+        tenantMembers.value = []
+      }
     }
   }
 
@@ -1452,6 +1475,9 @@ export const useAgentStore = defineStore('agents', () => {
    *  policy says — the console shows that as the reason rather than letting
    *  an admin hunt through per-device settings. */
   const orgExecEnabled = ref<boolean | null>(null)
+  const orgExecEnabledByTenant = ref<Record<string, boolean>>({})
+  const orgExecSeqByTenant = new Map<string, number>()
+  let latestOrgExecSeq = 0
   /** FR-94 — whether the org refuses a Windows command a device would run as
    *  the signed-in user rather than as SYSTEM. `null` until fetched, and on a
    *  server from before FR-94, which never names it. */
@@ -1459,51 +1485,84 @@ export const useAgentStore = defineStore('agents', () => {
 
   type OrgExecSettings = { remote_exec_enabled: boolean; exec_require_system?: boolean }
 
-  function applyOrgExecSettings(resp: OrgExecSettings) {
-    orgExecEnabled.value = resp.remote_exec_enabled
-    orgExecRequireSystem.value =
-      typeof resp.exec_require_system === 'boolean' ? resp.exec_require_system : null
+  function orgExecEnabledForTenant(tenantId?: string | null): boolean | null {
+    if (!tenantId) return null
+    const value = orgExecEnabledByTenant.value[tenantId]
+    return typeof value === 'boolean' ? value : null
+  }
+
+  function applyOrgExecSettings(
+    tenantId: string,
+    resp: OrgExecSettings,
+    updateLegacy = true,
+  ) {
+    orgExecEnabledByTenant.value[tenantId] = resp.remote_exec_enabled
+    if (updateLegacy) {
+      orgExecEnabled.value = resp.remote_exec_enabled
+      orgExecRequireSystem.value =
+        typeof resp.exec_require_system === 'boolean' ? resp.exec_require_system : null
+    }
+  }
+
+  function clearOrgExecSettings(tenantId: string, updateLegacy = true) {
+    delete orgExecEnabledByTenant.value[tenantId]
+    if (updateLegacy) {
+      orgExecEnabled.value = null
+      orgExecRequireSystem.value = null
+    }
   }
 
   async function fetchOrgExecEnabled(tenantId: string) {
+    const seq = (orgExecSeqByTenant.get(tenantId) ?? 0) + 1
+    orgExecSeqByTenant.set(tenantId, seq)
+    const globalSeq = ++latestOrgExecSeq
     if (!(await mayReadOrgSettings(tenantId))) {
-      orgExecEnabled.value = null
-      orgExecRequireSystem.value = null
+      if (orgExecSeqByTenant.get(tenantId) !== seq) return
+      clearOrgExecSettings(tenantId, globalSeq === latestOrgExecSeq)
       return
     }
     try {
-      applyOrgExecSettings(await api.get<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`))
+      const resp = await api.get<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`)
+      if (orgExecSeqByTenant.get(tenantId) !== seq) return
+      applyOrgExecSettings(tenantId, resp, globalSeq === latestOrgExecSeq)
     } catch {
       // A 403 here means "not an admin", not "disabled" — leave it unknown
       // rather than claiming the org is off.
-      orgExecEnabled.value = null
-      orgExecRequireSystem.value = null
+      if (orgExecSeqByTenant.get(tenantId) !== seq) return
+      clearOrgExecSettings(tenantId, globalSeq === latestOrgExecSeq)
     }
   }
 
   /** Flip gate 1. MANAGE_TENANT server-side. Names only the kill-switch: the
    *  server leaves `exec_require_system` as it is when a PUT omits it. */
   async function setOrgExecEnabled(tenantId: string, enabled: boolean) {
-    applyOrgExecSettings(
-      await api.put<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`, {
-        remote_exec_enabled: enabled,
-      }),
-    )
+    const seq = (orgExecSeqByTenant.get(tenantId) ?? 0) + 1
+    orgExecSeqByTenant.set(tenantId, seq)
+    const globalSeq = ++latestOrgExecSeq
+    const resp = await api.put<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`, {
+      remote_exec_enabled: enabled,
+    })
+    if (orgExecSeqByTenant.get(tenantId) !== seq) return
+    applyOrgExecSettings(tenantId, resp, globalSeq === latestOrgExecSeq)
   }
 
   /** FR-94 — flip `exec_require_system`. The PUT must carry the kill-switch
    *  too (the server reads it as required), so this sends the value it holds
    *  and refuses to guess one it does not. */
   async function setOrgExecRequireSystem(tenantId: string, required: boolean) {
-    if (orgExecEnabled.value === null) {
+    const currentEnabled = orgExecEnabledForTenant(tenantId) ?? orgExecEnabled.value
+    if (currentEnabled === null) {
       throw new Error(i18n.global.t('mh.settings.errNotLoaded'))
     }
-    applyOrgExecSettings(
-      await api.put<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`, {
-        remote_exec_enabled: orgExecEnabled.value,
-        exec_require_system: required,
-      }),
-    )
+    const seq = (orgExecSeqByTenant.get(tenantId) ?? 0) + 1
+    orgExecSeqByTenant.set(tenantId, seq)
+    const globalSeq = ++latestOrgExecSeq
+    const resp = await api.put<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`, {
+      remote_exec_enabled: currentEnabled,
+      exec_require_system: required,
+    })
+    if (orgExecSeqByTenant.get(tenantId) !== seq) return
+    applyOrgExecSettings(tenantId, resp, globalSeq === latestOrgExecSeq)
   }
 
   /** Replace a device's exec policy (gate 3). MANAGE_AGENTS server-side. */
@@ -1537,29 +1596,60 @@ export const useAgentStore = defineStore('agents', () => {
    *  left `null` on a 403 — "not an admin" is not "disabled", and claiming
    *  the org is off would send an admin hunting through device settings. */
   const orgSshEnabled = ref<boolean | null>(null)
+  const orgSshEnabledByTenant = ref<Record<string, boolean>>({})
+  const orgSshSeqByTenant = new Map<string, number>()
+  let latestOrgSshSeq = 0
+
+  function orgSshEnabledForTenant(tenantId?: string | null): boolean | null {
+    if (!tenantId) return null
+    const value = orgSshEnabledByTenant.value[tenantId]
+    return typeof value === 'boolean' ? value : null
+  }
 
   async function fetchOrgSshEnabled(tenantId: string) {
+    const seq = (orgSshSeqByTenant.get(tenantId) ?? 0) + 1
+    orgSshSeqByTenant.set(tenantId, seq)
+    const globalSeq = ++latestOrgSshSeq
     if (!(await mayReadOrgSettings(tenantId))) {
-      orgSshEnabled.value = null
+      if (orgSshSeqByTenant.get(tenantId) !== seq) return
+      delete orgSshEnabledByTenant.value[tenantId]
+      if (globalSeq === latestOrgSshSeq) {
+        orgSshEnabled.value = null
+      }
       return
     }
     try {
       const resp = await api.get<{ remote_ssh_enabled: boolean }>(
         `/tenant/${tenantId}/ssh-settings`,
       )
-      orgSshEnabled.value = resp.remote_ssh_enabled
+      if (orgSshSeqByTenant.get(tenantId) !== seq) return
+      orgSshEnabledByTenant.value[tenantId] = resp.remote_ssh_enabled
+      if (globalSeq === latestOrgSshSeq) {
+        orgSshEnabled.value = resp.remote_ssh_enabled
+      }
     } catch {
-      orgSshEnabled.value = null
+      if (orgSshSeqByTenant.get(tenantId) !== seq) return
+      delete orgSshEnabledByTenant.value[tenantId]
+      if (globalSeq === latestOrgSshSeq) {
+        orgSshEnabled.value = null
+      }
     }
   }
 
   /** Flip gate 1. MANAGE_TENANT server-side. */
   async function setOrgSshEnabled(tenantId: string, enabled: boolean) {
+    const seq = (orgSshSeqByTenant.get(tenantId) ?? 0) + 1
+    orgSshSeqByTenant.set(tenantId, seq)
+    const globalSeq = ++latestOrgSshSeq
     const resp = await api.put<{ remote_ssh_enabled: boolean }>(
       `/tenant/${tenantId}/ssh-settings`,
       { remote_ssh_enabled: enabled },
     )
-    orgSshEnabled.value = resp.remote_ssh_enabled
+    if (orgSshSeqByTenant.get(tenantId) !== seq) return
+    orgSshEnabledByTenant.value[tenantId] = resp.remote_ssh_enabled
+    if (globalSeq === latestOrgSshSeq) {
+      orgSshEnabled.value = resp.remote_ssh_enabled
+    }
   }
 
   // ── FR-92 — keep busy, the org deny ─────────────────────────────
@@ -2200,6 +2290,8 @@ export const useAgentStore = defineStore('agents', () => {
     updateRoutes,
     updateOwner,
     tenantMembers,
+    tenantMembersByTenant,
+    membersForTenant,
     fetchTenantMembers,
     triggerUpdate,
     triggerUpdateAll,
@@ -2210,6 +2302,8 @@ export const useAgentStore = defineStore('agents', () => {
     fetchCrashes,
     fetchLogs,
     orgExecEnabled,
+    orgExecEnabledByTenant,
+    orgExecEnabledForTenant,
     fetchOrgExecEnabled,
     setOrgExecEnabled,
     orgExecRequireSystem,
@@ -2217,6 +2311,8 @@ export const useAgentStore = defineStore('agents', () => {
     updateExecPolicy,
     unanchorDevice,
     orgSshEnabled,
+    orgSshEnabledByTenant,
+    orgSshEnabledForTenant,
     fetchOrgSshEnabled,
     setOrgSshEnabled,
     orgKeepBusyDenied,

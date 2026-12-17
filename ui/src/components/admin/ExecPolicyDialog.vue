@@ -228,7 +228,7 @@ const open = computed({
 const agentStore = useAgentStore()
 const saving = ref(false)
 const agent = computed(() => props.agent)
-const orgDisabled = computed(() => agentStore.orgExecEnabled === false)
+const orgDisabled = computed(() => agentStore.orgExecEnabledForTenant(props.tenantId) === false)
 
 // FR-94 — the device's exec identity on Windows.
 const anchored = computed(() => !!agent.value?.exec_anchor)
@@ -312,7 +312,7 @@ const runAsOptions = computed(() =>
 )
 
 const memberOptions = computed(() =>
-  agentStore.tenantMembers.map((m) => ({
+  agentStore.membersForTenant(props.tenantId).map((m) => ({
     title: m.display_name || m.nickname || m.user_id,
     value: m.user_id,
   })),
@@ -323,17 +323,14 @@ const shellOptions = computed(() =>
 )
 
 watch(
-  () => props.modelValue,
-  (v) => {
+  [() => props.modelValue, () => props.tenantId, () => props.agent?.id],
+  ([v]) => {
     if (!v) return
     draft.value = { ...emptyPolicy(), ...(agent.value?.exec_policy ?? {}) }
-    if (!agentStore.tenantMembers.length) {
-      void agentStore.fetchTenantMembers(props.tenantId)
-    }
-    if (agentStore.orgExecEnabled === null) {
-      void agentStore.fetchOrgExecEnabled(props.tenantId)
-    }
+    void agentStore.fetchTenantMembers(props.tenantId)
+    void agentStore.fetchOrgExecEnabled(props.tenantId)
   },
+  { immediate: true },
 )
 
 async function save() {

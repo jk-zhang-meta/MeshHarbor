@@ -71,10 +71,16 @@ pub async fn get_zones(
 ) -> Result<Json<NetworkZonesResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let perms = state
-        .tenants
-        .get_member_permissions(tid, auth.user_id)
-        .await?;
+    let perms = if meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
+        meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+            .await?;
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(tid, auth.user_id)
+            .await?
+    };
     let is_admin = permissions::has(perms, permissions::ADMINISTRATOR);
 
     let (revision, mut zones) = match state.overlay_networks.find_for_tenant(tid).await? {
@@ -210,10 +216,16 @@ pub async fn set_zone_assignment(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    let perms = state
-        .tenants
-        .get_member_permissions(tid, auth.user_id)
-        .await?;
+    let perms = if meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
+        meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+            .await?;
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(tid, auth.user_id)
+            .await?
+    };
     // FR-124 — `MANAGE_AGENTS` only, never the device's owner: a zone is the
     // admin's boundary, and an owner who could move their own device out of a
     // strict zone would walk around it. Checked before the device is looked

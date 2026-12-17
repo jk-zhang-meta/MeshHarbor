@@ -23,7 +23,11 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
+use meshharbor_core::{
+    ApiError,
+    extractors::auth::AuthUser,
+    guards::{require_member_or_platform_admin, require_permission},
+};
 use meshharbor_db::models::role::permissions;
 use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::agent::fmt_dt;
@@ -90,9 +94,7 @@ pub async fn list(
     Path(tenant_id): Path<String>,
 ) -> Result<Json<TouchPresetList>, ApiError> {
     let tid = tenant_of(&tenant_id)?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    require_member_or_platform_admin(&state.core, tid, auth.user_id).await?;
     let items = state
         .touch_presets
         .list(tid)

@@ -53,20 +53,20 @@ use serde::{Deserialize, Serialize};
 use crate::NetworkState;
 use crate::vpn::{
     active_device_count_for_user, active_path_to_wire, apply_device_exit_scope,
-    apply_state_to_wire, build_caps_map, build_topology_for_user,
+    apply_state_to_wire, build_caps_map, build_display_name_map, build_topology_for_user,
     build_topology_for_user_with_template, calibrate_node_carrier_usage_coordinated,
     can_manage_vpn_gateway, clear_carrier_demotion_grace, clear_exit_demotion_grace,
     gateway_config_scope_rev, gateway_mode_to_db, gateway_mode_to_wire, get_gateway_live_telemetry,
     is_eligible_cross_tenant_vpn_user, is_remote_vpn_manageable, is_vpn_admin,
     lan_fail_policy_to_db, lan_fail_policy_to_wire, lookup_agent_personal_owner,
     node_carrier_config, node_carrier_telemetry, node_supports_chain_exit,
-    node_supports_chain_intermediate, normalize_region_code, notify_vpn_sync, now_unix_ms,
-    profile_to_wire, push_demoted_node_auth_table_cluster, record_carrier_demotion_grace,
-    record_exit_demotion_grace, resolve_agent_client_region_code, resolve_effective_vpn_tenant,
-    resolve_entitlement_allowed_exit_ids, resolve_entitlement_grant_exit_node_ids,
-    resolve_member_vpn_admin, route_mode_to_db, route_mode_to_wire, should_push_gateway_config,
-    supports_router_mix, transit_chain_to_wire, transit_mode_to_db, transit_mode_to_wire,
-    vpn_caps_to_wire,
+    node_supports_chain_intermediate, normalize_node_display_name, normalize_region_code,
+    notify_vpn_sync, now_unix_ms, profile_to_wire, push_demoted_node_auth_table_cluster,
+    record_carrier_demotion_grace, record_exit_demotion_grace, resolve_agent_client_region_code,
+    resolve_effective_vpn_tenant, resolve_entitlement_allowed_exit_ids,
+    resolve_entitlement_grant_exit_node_ids, resolve_member_vpn_admin, route_mode_to_db,
+    route_mode_to_wire, should_push_gateway_config, supports_router_mix, transit_chain_to_wire,
+    transit_mode_to_db, transit_mode_to_wire, vpn_caps_to_wire,
 };
 
 fn parse_oid(raw: &str, label: &str) -> Result<ObjectId, ApiError> {
@@ -418,6 +418,8 @@ pub struct VpnAdminNodeView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub overlay_ip: String,
     pub online: bool,
     pub is_exit_node: bool,
@@ -499,6 +501,7 @@ pub struct CalibrateVpnNodeQuotaRequest {
 fn node_to_admin_view(
     node: &OverlayNode,
     caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    display_names_by_agent: &HashMap<ObjectId, String>,
     usage_by_node: &HashMap<ObjectId, VpnNodeCarrierUsageDoc>,
     now_ms: i64,
 ) -> VpnAdminNodeView {
@@ -506,6 +509,10 @@ fn node_to_admin_view(
         NodeRef::Agent { agent_id } => Some(agent_id),
         NodeRef::TunnelClient { .. } => None,
     };
+    let display_name = normalize_node_display_name(
+        agent_id.and_then(|aid| display_names_by_agent.get(&aid).map(String::as_str)),
+        &node.name,
+    );
     let secret = node.vpn_node_secret_config.as_ref();
     let carrier_config = node_carrier_config(node);
     let cur_period_start = billing_period_start_ms(now_ms, carrier_config.quota_reset_day);
@@ -530,6 +537,7 @@ fn node_to_admin_view(
         node_id: node.id.map(|id| id.to_hex()).unwrap_or_default(),
         agent_id: agent_id.map(|id| id.to_hex()),
         name: node.name.clone(),
+        display_name,
         overlay_ip: node.overlay_ip.clone(),
         online: matches!(node.status, AgentStatus::Online),
         is_exit_node: node.is_exit_node,
@@ -562,6 +570,38 @@ fn node_to_admin_view(
     }
 }
 
+async fn load_single_node_agent_maps(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    node: &OverlayNode,
+) -> (HashMap<ObjectId, VpnCaps>, HashMap<ObjectId, String>) {
+    let mut caps_by_agent = HashMap::new();
+    let mut display_names_by_agent = HashMap::new();
+    if let NodeRef::Agent { agent_id } = node.node_ref {
+        let agent = state
+            .fleet
+            .agents
+            .find_live_in_tenant(tenant_id, agent_id)
+            .await
+            .ok();
+        if let Some(c) = state
+            .fleet
+            .rc_hub
+            .agent_vpn_caps(agent_id)
+            .or_else(|| agent.as_ref().and_then(|a| a.capabilities.vpn.clone()))
+        {
+            caps_by_agent.insert(agent_id, c);
+        }
+        if let Some(dn) = agent.and_then(|a| a.display_name) {
+            let trimmed = dn.trim();
+            if !trimmed.is_empty() {
+                display_names_by_agent.insert(agent_id, trimmed.to_string());
+            }
+        }
+    }
+    (caps_by_agent, display_names_by_agent)
+}
+
 /// `GET /api/tenant/{tenant_id}/vpn/admin/nodes`
 pub async fn list_admin_nodes(
     State(state): State<NetworkState>,
@@ -585,6 +625,7 @@ pub async fn list_admin_nodes(
         .list_all_active_for_tenant(tid)
         .await
         .unwrap_or_default();
+    let display_names_by_agent = build_display_name_map(&agents);
     let mut caps_by_agent = HashMap::new();
     for a in agents {
         if let Some(aid) = a.id
@@ -613,7 +654,13 @@ pub async fn list_admin_nodes(
         {
             continue;
         }
-        out.push(node_to_admin_view(n, &caps_by_agent, &usage_by_node, now_ms));
+        out.push(node_to_admin_view(
+            n,
+            &caps_by_agent,
+            &display_names_by_agent,
+            &usage_by_node,
+            now_ms,
+        ));
     }
     Ok(Json(VpnAdminNodeListResponse { nodes: out }))
 }
@@ -802,12 +849,8 @@ pub async fn update_admin_node(
 
     notify_vpn_sync(&state, tid, "all", None, None).await;
 
-    let mut caps_by_agent = HashMap::new();
-    if let NodeRef::Agent { agent_id } = updated.node_ref
-        && let Some(c) = state.fleet.rc_hub.agent_vpn_caps(agent_id)
-    {
-        caps_by_agent.insert(agent_id, c);
-    }
+    let (caps_by_agent, display_names_by_agent) =
+        load_single_node_agent_maps(&state, tid, &updated).await;
     let mut usage_by_node = HashMap::new();
     if let Ok(Some(doc)) = state.vpn.find_node_usage(tid, nid).await {
         usage_by_node.insert(nid, doc);
@@ -815,6 +858,7 @@ pub async fn update_admin_node(
     Ok(Json(node_to_admin_view(
         &updated,
         &caps_by_agent,
+        &display_names_by_agent,
         &usage_by_node,
         now_unix_ms() as i64,
     )))
@@ -899,17 +943,14 @@ pub async fn calibrate_admin_node_quota(
 
     notify_vpn_sync(&state, tid, "all", None, None).await;
 
-    let mut caps_by_agent = HashMap::new();
-    if let NodeRef::Agent { agent_id } = node.node_ref
-        && let Some(c) = state.fleet.rc_hub.agent_vpn_caps(agent_id)
-    {
-        caps_by_agent.insert(agent_id, c);
-    }
+    let (caps_by_agent, display_names_by_agent) =
+        load_single_node_agent_maps(&state, tid, &node).await;
     let mut usage_by_node = HashMap::new();
     usage_by_node.insert(nid, saved_usage);
     Ok(Json(node_to_admin_view(
         &node,
         &caps_by_agent,
+        &display_names_by_agent,
         &usage_by_node,
         now_ms,
     )))
@@ -951,6 +992,8 @@ pub struct VpnAdminMemberGrantView {
     pub active_devices: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_flows: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_max_concurrent_flows: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
     #[serde(default)]
@@ -1043,7 +1086,11 @@ fn build_admin_member_grant_view(
         next_reset_at_ms: next_billing_reset_ms(now_ms, reset_day),
         device_limit: grant.and_then(|x| x.device_limit),
         active_devices: active_device_count_for_user(tenant_id, uid, now_ms),
-        max_concurrent_flows: effective_max_concurrent_flows(is_admin, grant),
+        // Preserve the stored flow setting (`Some(0)` = explicit unlimited,
+        // `None` = role default) separately from the enforced effective cap so
+        // admin grant round-trips never fold `Some(0)` into `None` (256 cap).
+        max_concurrent_flows: grant.and_then(|x| x.max_concurrent_flows),
+        effective_max_concurrent_flows: effective_max_concurrent_flows(is_admin, grant),
         expires_at_ms: grant.and_then(|x| x.expires_at_ms),
         suspended: grant.is_some_and(|x| x.suspended),
         quota_exceeded,
@@ -3287,5 +3334,134 @@ mod tests {
             serde_json::from_str(r#"{"enabled":true,"allowed_exit_node_ids":[]}"#)
                 .expect("explicit empty scope deserializes");
         assert_eq!(cleared.allowed_exit_node_ids, Some(Vec::new()));
+    }
+
+    #[test]
+    fn admin_node_view_exposes_normalized_display_name_and_keeps_canonical_name() {
+        let tid = ObjectId::new();
+        let nid = ObjectId::new();
+        let aid = ObjectId::new();
+        let now = now_ms_truncated();
+        let mut node: OverlayNode = serde_json::from_value(serde_json::json!({
+            "_id": nid,
+            "tenant_id": tid,
+            "network_id": ObjectId::new(),
+            "node_ref": NodeRef::Agent { agent_id: aid },
+            "machine_id": "mach-hk-01",
+            "name": "hk-raw-01",
+            "overlay_ip": "100.64.0.9",
+            "wg_public_key": "pub",
+            "status": "online",
+            "is_exit_node": true,
+            "vpn_role": "both",
+            "last_seen_at": now,
+            "created_at": now,
+            "updated_at": now
+        }))
+        .expect("overlay node fixture");
+        node.id = Some(nid);
+
+        let mut distinct_names = HashMap::new();
+        distinct_names.insert(aid, "  DataWave(HK) ".to_string());
+        let view = node_to_admin_view(
+            &node,
+            &HashMap::new(),
+            &distinct_names,
+            &HashMap::new(),
+            1_760_000_000_000,
+        );
+        assert_eq!(view.name, "hk-raw-01");
+        assert_eq!(view.display_name.as_deref(), Some("DataWave(HK)"));
+
+        // Duplicate or whitespace-only display_name normalizes to None and is omitted on wire.
+        let mut same_names = HashMap::new();
+        same_names.insert(aid, " hk-raw-01 ".to_string());
+        let same_view = node_to_admin_view(
+            &node,
+            &HashMap::new(),
+            &same_names,
+            &HashMap::new(),
+            1_760_000_000_000,
+        );
+        assert_eq!(same_view.name, "hk-raw-01");
+        assert_eq!(same_view.display_name, None);
+        let wire = serde_json::to_value(&same_view).unwrap();
+        assert!(wire.get("display_name").is_none());
+    }
+
+    #[test]
+    fn admin_member_grant_view_preserves_stored_zero_vs_default_max_concurrent_flows() {
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let admin_uid = ObjectId::new();
+        let now_ms = 1_760_000_000_000_i64;
+
+        let mk_grant = |max_flows: Option<u32>| VpnUserGrant {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            user_id: uid,
+            allowed_exit_node_ids: vec![],
+            allowed_entry_node_ids: vec![],
+            allow_direct_exit: false,
+            credential_rev: 1,
+            speed_limit_mbps: None,
+            traffic_quota_bytes: None,
+            traffic_used_bytes: 0,
+            traffic_reset_day: 1,
+            traffic_period_start_ms: 0,
+            device_limit: None,
+            max_concurrent_flows: max_flows,
+            expires_at_ms: None,
+            suspended: false,
+            updated_by: admin_uid,
+            updated_at: now_ms_truncated(),
+        };
+
+        // 1. Non-admin with no stored override (`None`) -> stored None, effective Some(256).
+        let default_member = build_admin_member_grant_view(tid, uid, None, false, None, now_ms);
+        assert_eq!(default_member.max_concurrent_flows, None);
+        assert_eq!(default_member.effective_max_concurrent_flows, Some(256));
+        let default_wire = serde_json::to_value(&default_member).unwrap();
+        assert!(default_wire.get("max_concurrent_flows").is_none());
+        assert_eq!(default_wire.get("effective_max_concurrent_flows"), Some(&serde_json::json!(256)));
+
+        // 2. Non-admin with explicit unlimited (`Some(0)`) -> stored Some(0), effective None.
+        let unlimited_grant = mk_grant(Some(0));
+        let unlimited_member =
+            build_admin_member_grant_view(tid, uid, None, false, Some(&unlimited_grant), now_ms);
+        assert_eq!(unlimited_member.max_concurrent_flows, Some(0));
+        assert_eq!(unlimited_member.effective_max_concurrent_flows, None);
+        let unlimited_wire = serde_json::to_value(&unlimited_member).unwrap();
+        assert_eq!(unlimited_wire.get("max_concurrent_flows"), Some(&serde_json::json!(0)));
+        assert!(unlimited_wire.get("effective_max_concurrent_flows").is_none());
+
+        // 3. Non-admin with explicit positive cap (`Some(128)`) -> stored Some(128), effective Some(128).
+        let capped_grant = mk_grant(Some(128));
+        let capped_member =
+            build_admin_member_grant_view(tid, uid, None, false, Some(&capped_grant), now_ms);
+        assert_eq!(capped_member.max_concurrent_flows, Some(128));
+        assert_eq!(capped_member.effective_max_concurrent_flows, Some(128));
+
+        // 4. Admin defaults to unlimited (`None` / `None`), and preserves explicit `Some(0)` or `Some(64)`.
+        let default_admin = build_admin_member_grant_view(tid, admin_uid, None, true, None, now_ms);
+        assert_eq!(default_admin.max_concurrent_flows, None);
+        assert_eq!(default_admin.effective_max_concurrent_flows, None);
+
+        let unlimited_admin =
+            build_admin_member_grant_view(tid, admin_uid, None, true, Some(&unlimited_grant), now_ms);
+        assert_eq!(unlimited_admin.max_concurrent_flows, Some(0));
+        assert_eq!(unlimited_admin.effective_max_concurrent_flows, None);
+
+        let capped_admin_grant = mk_grant(Some(64));
+        let capped_admin = build_admin_member_grant_view(
+            tid,
+            admin_uid,
+            None,
+            true,
+            Some(&capped_admin_grant),
+            now_ms,
+        );
+        assert_eq!(capped_admin.max_concurrent_flows, Some(64));
+        assert_eq!(capped_admin.effective_max_concurrent_flows, Some(64));
     }
 }

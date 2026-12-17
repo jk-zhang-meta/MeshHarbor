@@ -7871,6 +7871,10 @@ pub struct VpnTopologyNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     pub name: String,
+    /// Optional unified human-friendly display name from `agents.display_name`
+    /// (trimmed; `None` when unset, blank, or identical to `name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub overlay_ip: String,
     pub role: VpnNodeRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]

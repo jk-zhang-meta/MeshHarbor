@@ -331,14 +331,17 @@ export const useVpnStore = defineStore('vpn', () => {
     const topo = topology.value
     const zone = clientRegionCode.value
     const byId = new Map<string, VpnDisplayedEntryLoad>()
+    const rawNameById = new Map<string, string>()
     const hasExplicitLoadRatio = new Set<string>()
 
     // Seed from authorized topology entries so UI always renders gracefully even without `entry_loads`.
     for (const entry of topo?.entries ?? []) {
       const region = (entry.region ?? '').trim().toUpperCase() || null
+      const displayLabel = (entry.display_name || '').trim() || entry.name
+      rawNameById.set(entry.node_id, entry.name)
       byId.set(entry.node_id, {
         node_id: entry.node_id,
-        name: entry.name,
+        name: displayLabel,
         region,
         protocol: entry.endpoints?.[0]?.protocol ?? null,
         online: entry.online,
@@ -361,11 +364,21 @@ export const useVpnStore = defineStore('vpn', () => {
     }
 
     // Backfill measured RTT from activePaths when live entry_loads don't specify one.
+    // Resolve strictly in 3 steps: (1) entry_node_id, (2) canonical name,
+    // (3) unambiguous display name so colliding display names never misattribute RTT.
+    const entriesList = [...byId.values()]
     for (const p of activePaths.value) {
       if (p.rtt_ms == null || !Number.isFinite(p.rtt_ms)) continue
-      const target =
-        (p.entry_node_id && byId.get(p.entry_node_id)) ||
-        (p.entry_name ? [...byId.values()].find((e) => e.name === p.entry_name) : undefined)
+      let target = p.entry_node_id ? byId.get(p.entry_node_id) : undefined
+      if (!target && p.entry_name) {
+        target = entriesList.find((e) => rawNameById.get(e.node_id) === p.entry_name)
+        if (!target) {
+          const displayMatches = entriesList.filter((e) => e.name === p.entry_name)
+          if (displayMatches.length === 1) {
+            target = displayMatches[0]
+          }
+        }
+      }
       if (target && (target.rttMs === null || p.rtt_ms < target.rttMs)) {
         target.rttMs = p.rtt_ms
       }
@@ -376,6 +389,7 @@ export const useVpnStore = defineStore('vpn', () => {
       const id = (raw.entry_id || raw.entry_node_id || raw.node_id || raw.entry_name || raw.name || '').trim()
       if (!id) return
       const existing = byId.get(id)
+      const preferredName = (existing?.name || raw.entry_name || raw.name || id).trim()
       const region = ((raw.zone ?? raw.region ?? existing?.region ?? '').trim().toUpperCase()) || null
       const online = raw.online ?? existing?.online ?? (raw.healthy ?? true)
       const healthy = raw.healthy ?? existing?.healthy ?? online
@@ -401,7 +415,7 @@ export const useVpnStore = defineStore('vpn', () => {
 
       byId.set(id, {
         node_id: id,
-        name: (raw.entry_name || raw.name || existing?.name || id).trim(),
+        name: preferredName,
         region,
         protocol: (raw.protocol ?? existing?.protocol ?? '').trim() || null,
         online,

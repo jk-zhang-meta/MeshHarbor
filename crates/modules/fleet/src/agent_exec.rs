@@ -269,10 +269,11 @@ pub struct Caller {
 
 /// Pure policy check for Gates 1–3 of [`authorize`].
 ///
-/// Platform admins bypass Gate 2 (`EXEC_DEVICE`) and Gate 3 caller allowlists
-/// (`allowed_user_ids` / `allowed_role_ids`) on active (non-deleted,
-/// non-archived) tenants while still honoring org/device enable switches and
-/// shell restrictions.
+/// Platform admins hold absolute exec authority on any active (non-deleted,
+/// non-archived) tenant, bypassing org/device enable switches, `EXEC_DEVICE`,
+/// caller allowlists, and shell restrictions. Archived/deleted tenants stay
+/// locked (`OrgDisabled`) for everyone, and non-admins remain subject to all
+/// gates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn authorize_policy_gates(
     tenant_active: bool,
@@ -284,32 +285,73 @@ pub(crate) fn authorize_policy_gates(
     caller_role_ids: &[ObjectId],
     shell: &str,
 ) -> Result<(), ExecDenyReason> {
-    if !tenant_active || !remote_exec_enabled {
+    if !tenant_active {
         return Err(ExecDenyReason::OrgDisabled);
     }
-    if !is_platform_admin && !permissions::has(member_perms, permissions::EXEC_DEVICE) {
+    if is_platform_admin {
+        return Ok(());
+    }
+    if !remote_exec_enabled {
+        return Err(ExecDenyReason::OrgDisabled);
+    }
+    if !permissions::has(member_perms, permissions::EXEC_DEVICE) {
         return Err(ExecDenyReason::NoPermission);
     }
     if policy.mode != ExecMode::On {
         return Err(ExecDenyReason::DeviceDisabled);
     }
-    if !is_platform_admin {
-        if !policy.allowed_user_ids.is_empty() && !policy.allowed_user_ids.contains(&caller_user_id)
-        {
-            return Err(ExecDenyReason::CallerNotAllowed);
-        }
-        if !policy.allowed_role_ids.is_empty()
-            && !caller_role_ids
-                .iter()
-                .any(|r| policy.allowed_role_ids.contains(r))
-        {
-            return Err(ExecDenyReason::CallerNotAllowed);
-        }
+    if !policy.allowed_user_ids.is_empty() && !policy.allowed_user_ids.contains(&caller_user_id) {
+        return Err(ExecDenyReason::CallerNotAllowed);
+    }
+    if !policy.allowed_role_ids.is_empty()
+        && !caller_role_ids
+            .iter()
+            .any(|r| policy.allowed_role_ids.contains(r))
+    {
+        return Err(ExecDenyReason::CallerNotAllowed);
     }
     if !policy.allows_shell(shell) {
         return Err(ExecDenyReason::ShellNotAllowed);
     }
     Ok(())
+}
+
+/// Pure consent-mode resolution for [`dispatch`]: platform admins always run
+/// with [`ConsentMode::Auto`] (never waiting on a human prompt); regular
+/// callers collapse any non-`Auto` value to [`ConsentMode::Prompt`].
+pub(crate) fn effective_exec_consent_mode(
+    is_platform_admin: bool,
+    resolved: meshharbor_remote_control::models::ConsentMode,
+) -> meshharbor_remote_control::models::ConsentMode {
+    if is_platform_admin {
+        meshharbor_remote_control::models::ConsentMode::Auto
+    } else {
+        match resolved {
+            meshharbor_remote_control::models::ConsentMode::Auto => {
+                meshharbor_remote_control::models::ConsentMode::Auto
+            }
+            _ => meshharbor_remote_control::models::ConsentMode::Prompt,
+        }
+    }
+}
+
+/// Pure `run_as` resolution for [`dispatch`]: keeps `ConsoleUser` intact when
+/// configured on an enabled device that can honour it, while falling back to
+/// [`ExecRunAs::System`] for platform admins when `policy.mode != On` or when
+/// `ConsoleUser` is unavailable on the target device.
+pub(crate) fn effective_exec_run_as(
+    is_platform_admin: bool,
+    policy: &ExecPolicy,
+    can_run_as_console_user: bool,
+) -> ExecRunAs {
+    if is_platform_admin
+        && (policy.mode != ExecMode::On
+            || (policy.run_as == ExecRunAs::ConsoleUser && !can_run_as_console_user))
+    {
+        ExecRunAs::System
+    } else {
+        policy.run_as
+    }
 }
 
 /// Evaluate gates 1–3. `Ok(())` means the command may be pushed; `Err` carries
@@ -325,18 +367,19 @@ pub async fn authorize(
     caller: &Caller,
     shell: &str,
 ) -> Result<(), ExecDenyReason> {
-    if !crate::device_invite::allows_feature(
-        state,
-        agent.id.unwrap_or_default(),
-        caller.user_id,
-        meshharbor_remote_control::models::DeviceAccessFeature::Exec,
-    )
-    .await
-    .unwrap_or(false)
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
+    if !is_padmin
+        && !crate::device_invite::allows_feature(
+            state,
+            agent.id.unwrap_or_default(),
+            caller.user_id,
+            meshharbor_remote_control::models::DeviceAccessFeature::Exec,
+        )
+        .await
+        .unwrap_or(false)
     {
         return Err(ExecDenyReason::CallerNotAllowed);
     }
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
 
     // Gate 1 — active tenant + org kill-switch. Checked first because it is the
     // cheapest and the most likely reason a fleet says no.
@@ -357,8 +400,8 @@ pub async fn authorize(
             .unwrap_or(0)
     };
 
-    // Gate 3 — the target device's own policy (platform admins bypass caller
-    // allowlists while honoring mode & shell checks).
+    // Gate 3 — the target device's own policy (platform admins bypass
+    // org/device switches, allowlists, and shell restrictions on active tenants).
     let policy = &agent.exec_policy;
     let role_ids = if is_padmin || policy.allowed_role_ids.is_empty() {
         Vec::new()
@@ -390,11 +433,27 @@ pub async fn authorize(
     // The CLI leg only: the ORIGINATING device must be blessed. Without this,
     // compromising any enrolled laptop would inherit its owner's exec rights
     // across the whole fleet. LIVE: a removed device cannot originate,
-    // whatever `can_originate` its tombstone still says (#1821).
+    // whatever `can_originate` its tombstone still says (#1821). Platform
+    // admins may originate cross-tenant from a live blessed device they own
+    // (or in any active tenant).
     if let Some(origin) = caller.origin_agent_id {
-        match state.agents.find_live_in_tenant(tenant_id, origin).await {
-            Ok(a) if a.exec_policy.can_originate => {}
-            _ => return Err(ExecDenyReason::OriginNotAllowed),
+        let allowed = match state.agents.find_live_in_tenant(tenant_id, origin).await {
+            Ok(a) => a.exec_policy.can_originate,
+            Err(_) if is_padmin => match state.agents.find_by_id(origin).await {
+                Ok(a) if a.deleted_at.is_none() && a.exec_policy.can_originate => {
+                    a.owner_user_id == caller.user_id
+                        || state
+                            .tenants
+                            .find_by_id(a.tenant_id)
+                            .await
+                            .is_ok_and(|t| t.deleted_at.is_none() && !t.is_archived)
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if !allowed {
+            return Err(ExecDenyReason::OriginNotAllowed);
         }
     }
 
@@ -402,8 +461,10 @@ pub async fn authorize(
     // Windows device cannot: refuse rather than run as the signed-in user.
     // Here, inside `authorize`, so every entry point (the HTTP route, a bulk
     // fan-out, a device's `rc:rpc.request`) obeys it. A gate applied at one
-    // entry point only would be a courtesy.
-    if matches!(agent.os, OsKind::Windows)
+    // entry point only would be a courtesy. Platform admins bypass this org
+    // restriction so they can still reach unanchored Windows hosts.
+    if !is_padmin
+        && matches!(agent.os, OsKind::Windows)
         && !crate::exec_service::routes_via_service(state, agent)
         && tenant.settings.exec_require_system
     {
@@ -416,7 +477,10 @@ pub async fn authorize(
     // which in SystemContext mode is SYSTEM, the opposite of what the policy
     // says. FR-97 P5a — a Linux or macOS daemon drops to the person at its
     // screen itself, which only a build advertising `console-user` does.
-    if agent.exec_policy.run_as == ExecRunAs::ConsoleUser
+    // Platform admins fall back to `ExecRunAs::System` in `dispatch` rather
+    // than failing with `RunAsUnavailable`.
+    if !is_padmin
+        && agent.exec_policy.run_as == ExecRunAs::ConsoleUser
         && !crate::exec_service::routes_via_service(state, agent)
         && !drops_to_console_user(state, agent)
     {
@@ -509,23 +573,30 @@ pub async fn dispatch(
             deny(audit, reason, message)
         }
         Ok(()) => {
-            let mut policy = agent.exec_policy.clone();
-            // A failed consent lookup never becomes unattended approval.
-            policy.consent_mode = Some(
-                crate::device_invite::invite_consent_mode(
+            let is_padmin =
+                meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
+            let consent_mode = if is_padmin {
+                effective_exec_consent_mode(
+                    true,
+                    meshharbor_remote_control::models::ConsentMode::Auto,
+                )
+            } else {
+                // A failed consent lookup never becomes unattended approval.
+                let resolved = crate::device_invite::invite_consent_mode(
                     state,
                     agent_id,
                     caller.user_id,
-                    policy.consent_mode,
+                    agent.exec_policy.consent_mode,
                 )
                 .await
-                .unwrap_or(meshharbor_remote_control::models::ConsentMode::Prompt),
-            );
-            let consent_mode = policy.effective_consent_mode();
+                .unwrap_or(meshharbor_remote_control::models::ConsentMode::Prompt);
+                effective_exec_consent_mode(false, resolved)
+            };
             // FR-94 — a Windows device anchored for SYSTEM exec gets the
             // command through its service; every other device, as before.
             let via_service = crate::exec_service::routes_via_service(state, agent);
-            let run_as = agent.exec_policy.run_as;
+            let can_console_user = via_service || drops_to_console_user(state, agent);
+            let run_as = effective_exec_run_as(is_padmin, &agent.exec_policy, can_console_user);
             // FR-97 P5a — a `console_user` command that takes no SYSTEM
             // service goes to a Linux or macOS daemon that drops to the person
             // at its screen (`authorize` refused every other device), told so
@@ -1368,38 +1439,89 @@ mod tests {
     }
 
     #[test]
-    fn platform_admin_bypasses_exec_permission_and_allowlists_on_active_tenant() {
+    fn platform_admin_has_absolute_exec_authority_on_active_tenants() {
         let allowed_user = ObjectId::new();
         let allowed_role = ObjectId::new();
         let admin_id = ObjectId::new();
         let regular_id = ObjectId::new();
-        let policy = ExecPolicy {
+        let strict_policy = ExecPolicy {
             mode: ExecMode::On,
             can_originate: false,
             allowed_user_ids: vec![allowed_user],
             allowed_role_ids: vec![allowed_role],
-            consent_mode: None,
+            consent_mode: Some(meshharbor_remote_control::models::ConsentMode::Prompt),
             shells: vec!["bash".into()],
             run_as: ExecRunAs::System,
         };
+        let off_policy = ExecPolicy {
+            mode: ExecMode::Off,
+            ..strict_policy.clone()
+        };
 
-        // Platform admin bypasses missing EXEC_DEVICE and strict user/role allowlists.
+        // Platform admin on an active tenant bypasses org off, device off,
+        // missing EXEC_DEVICE, user/role allowlists, and shell allowlists.
         assert_eq!(
-            authorize_policy_gates(true, true, true, 0, &policy, admin_id, &[], "bash"),
+            authorize_policy_gates(true, true, true, 0, &strict_policy, admin_id, &[], "bash"),
             Ok(())
         );
-        // Shell restriction and device/org switches remain enforced.
         assert_eq!(
-            authorize_policy_gates(true, true, true, 0, &policy, admin_id, &[], "powershell"),
-            Err(ExecDenyReason::ShellNotAllowed)
+            authorize_policy_gates(
+                true,
+                true,
+                true,
+                0,
+                &strict_policy,
+                admin_id,
+                &[],
+                "powershell"
+            ),
+            Ok(())
         );
         assert_eq!(
-            authorize_policy_gates(false, true, true, 0, &policy, admin_id, &[], "bash"),
+            authorize_policy_gates(
+                true,
+                false,
+                true,
+                0,
+                &off_policy,
+                admin_id,
+                &[],
+                "powershell"
+            ),
+            Ok(())
+        );
+
+        // Archived or soft-deleted tenant stays blocked even for platform admin.
+        assert_eq!(
+            authorize_policy_gates(false, true, true, 0, &strict_policy, admin_id, &[], "bash"),
             Err(ExecDenyReason::OrgDisabled)
         );
-        // Non-admin without EXEC_DEVICE or outside allowlists is rejected.
+
+        // Regular callers remain strictly restricted by every gate.
         assert_eq!(
-            authorize_policy_gates(true, true, false, 0, &policy, regular_id, &[], "bash"),
+            authorize_policy_gates(
+                true,
+                false,
+                false,
+                permissions::EXEC_DEVICE,
+                &strict_policy,
+                allowed_user,
+                &[allowed_role],
+                "bash"
+            ),
+            Err(ExecDenyReason::OrgDisabled)
+        );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                0,
+                &strict_policy,
+                regular_id,
+                &[],
+                "bash"
+            ),
             Err(ExecDenyReason::NoPermission)
         );
         assert_eq!(
@@ -1408,12 +1530,117 @@ mod tests {
                 true,
                 false,
                 permissions::EXEC_DEVICE,
-                &policy,
+                &off_policy,
+                allowed_user,
+                &[allowed_role],
+                "bash"
+            ),
+            Err(ExecDenyReason::DeviceDisabled)
+        );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                permissions::EXEC_DEVICE,
+                &strict_policy,
                 regular_id,
                 &[],
                 "bash"
             ),
             Err(ExecDenyReason::CallerNotAllowed)
+        );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                permissions::EXEC_DEVICE,
+                &strict_policy,
+                allowed_user,
+                &[allowed_role],
+                "powershell"
+            ),
+            Err(ExecDenyReason::ShellNotAllowed)
+        );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                permissions::EXEC_DEVICE,
+                &strict_policy,
+                allowed_user,
+                &[allowed_role],
+                "bash"
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn platform_admin_forces_auto_consent_and_safe_run_as_fallback() {
+        use meshharbor_remote_control::models::ConsentMode;
+
+        // Platform admin always gets ConsentMode::Auto regardless of configured/invite consent.
+        for mode in [
+            ConsentMode::Prompt,
+            ConsentMode::Email,
+            ConsentMode::Push,
+            ConsentMode::PromptThenEmail,
+            ConsentMode::Auto,
+        ] {
+            assert_eq!(effective_exec_consent_mode(true, mode), ConsentMode::Auto);
+        }
+        // Regular callers only get Auto when explicitly Auto; everything else collapses to Prompt.
+        assert_eq!(
+            effective_exec_consent_mode(false, ConsentMode::Auto),
+            ConsentMode::Auto
+        );
+        for mode in [
+            ConsentMode::Prompt,
+            ConsentMode::Email,
+            ConsentMode::Push,
+            ConsentMode::PromptThenEmail,
+        ] {
+            assert_eq!(
+                effective_exec_consent_mode(false, mode),
+                ConsentMode::Prompt
+            );
+        }
+
+        // `run_as` fallback for platform admin: disabled policy or unavailable ConsoleUser
+        // falls back to System, while available ConsoleUser on an enabled device is preserved.
+        let default_off = ExecPolicy::default();
+        assert_eq!(
+            effective_exec_run_as(true, &default_off, false),
+            ExecRunAs::System
+        );
+        let off_console = ExecPolicy {
+            mode: ExecMode::Off,
+            run_as: ExecRunAs::ConsoleUser,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_exec_run_as(true, &off_console, true),
+            ExecRunAs::System
+        );
+        let on_console = ExecPolicy {
+            mode: ExecMode::On,
+            run_as: ExecRunAs::ConsoleUser,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_exec_run_as(true, &on_console, false),
+            ExecRunAs::System
+        );
+        assert_eq!(
+            effective_exec_run_as(true, &on_console, true),
+            ExecRunAs::ConsoleUser
+        );
+        assert_eq!(
+            effective_exec_run_as(false, &on_console, false),
+            ExecRunAs::ConsoleUser
         );
     }
 }

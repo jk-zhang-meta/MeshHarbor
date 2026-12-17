@@ -550,6 +550,7 @@
                 :client="clientFor(item)"
                 :node="nodeFor(item)"
                 :can-manage-agents="mayManageAgents"
+                :network-mounted="caps.has('network')"
                 :update-busy="updateBusy === item.id"
                 :update-blocked="updateBlockedText(agentFor(item))"
                 @action="(a: DeviceAction) => onDeviceAction(item, a)"
@@ -669,7 +670,14 @@
               />
               <span class="mx-1">·</span>
               <span class="mh-mono" :title="`${$t('mh.dev.machineId')}: ${item.machine_id}`">{{ shortId(item.machine_id) }}</span>
-              <span v-if="item.version" class="mh-mono"> · v{{ formatDisplayVersion(item.version) }}</span>
+              <template v-if="item.version">
+                <span class="mx-1">·</span>
+                <span
+                  class="device-version-badge mh-mono"
+                  :class="{ 'is-outdated': item.is_outdated }"
+                  data-testid="device-version-badge"
+                >v{{ formatDisplayVersion(item.version) }}</span>
+              </template>
               <!-- FR-27 — the companion's own version, and only when it
                    DISAGREES with the daemon's. Shown at all because the two
                    update by different mechanisms on every platform, so
@@ -1134,7 +1142,14 @@
                     <div v-if="!xs || isCardOpen(item)" class="text-caption text-medium-emphasis text-break">
                       <span v-if="secondaryDeviceName(item, hideNameWhenDisplay)">{{ item.name }} · </span>
                       <v-icon size="x-small" :icon="osIcon(item.os)" class="mr-1" />{{ osName(item.os) }}
-                      <span v-if="item.version" class="mh-mono"> · v{{ formatDisplayVersion(item.version) }}</span>
+                      <template v-if="item.version">
+                        <span class="mx-1">·</span>
+                        <span
+                          class="device-version-badge mh-mono"
+                          :class="{ 'is-outdated': item.is_outdated }"
+                          data-testid="device-version-badge"
+                        >v{{ formatDisplayVersion(item.version) }}</span>
+                      </template>
                       <span :title="fmtDate(item.last_seen_at)"> · {{ fmtRelative(item.last_seen_at) }}</span>
                     </div>
                   </div>
@@ -1172,6 +1187,7 @@
                     :client="clientFor(item)"
                     :node="nodeFor(item)"
                     :can-manage-agents="mayManageAgents"
+                    :network-mounted="caps.has('network')"
                     :update-busy="updateBusy === item.id"
                     :update-blocked="updateBlockedText(agentFor(item))"
                     @action="(a: DeviceAction) => onDeviceAction(item, a)"
@@ -1545,6 +1561,7 @@
                   :client="clientFor(item)"
                   :node="nodeFor(item)"
                   :can-manage-agents="mayManageAgents"
+                  :network-mounted="caps.has('network')"
                   :update-busy="updateBusy === item.id"
                   :update-blocked="updateBlockedText(agentFor(item))"
                   @action="(a: DeviceAction) => onDeviceAction(item, a)"
@@ -2756,7 +2773,7 @@ function ownerPrimaryLabel(row: DeviceRow): string {
   if (row.owner_display_name?.trim()) return row.owner_display_name.trim()
   if (row.owner_email?.trim()) return row.owner_email.trim()
   if (row.owner_username?.trim()) return row.owner_username.trim()
-  const m = agentStore.tenantMembers.find((x) => x.user_id === row.owner_user_id)
+  const m = agentStore.membersForTenant(rowTenantId(row)).find((x) => x.user_id === row.owner_user_id)
   if (m) return m.display_name || m.nickname || m.user_id
   return row.owner_user_id ? shortId(row.owner_user_id) : '—'
 }
@@ -3125,6 +3142,9 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
     case 'crashes': return openCrashes(a)
     case 'logs': return openLogs(a)
     case 'console': return openConsole(a)
+    case 'ssh-policy': return mayManageAgents.value && caps.has('network') ? openSshPolicy(a) : undefined
+    case 'exec-policy': return mayManageAgents.value ? openExecPolicy(a) : undefined
+    case 'remote-config': return mayManageAgents.value ? openRemoteConfig(a) : undefined
     case 'toggle-gpu-server': return mayManageAgents.value ? void toggleGpuServer(a) : undefined
     case 'delete': return confirmDelete(a)
   }
@@ -3371,7 +3391,10 @@ const settingsOwnerName = computed(() => {
   }
   const ownerId = settingsAgent.value?.owner_user_id
   if (!ownerId) return undefined
-  const m = agentStore.tenantMembers.find((x) => x.user_id === ownerId)
+  const tid = settingsRow.value
+    ? rowTenantId(settingsRow.value)
+    : settingsAgent.value?.tenant_id || props.tenantId
+  const m = agentStore.membersForTenant(tid).find((x) => x.user_id === ownerId)
   return m ? (m.display_name || m.nickname || m.user_id) : undefined
 })
 
@@ -4076,19 +4099,17 @@ const reassignDialogOpen = ref(false)
 const reassignTarget = ref<Agent | null>(null)
 const reassignOwnerId = ref<string>('')
 const reassignBusy = ref(false)
-const memberSelectItems = computed(() =>
-  agentStore.tenantMembers.map((m) => ({
+const memberSelectItems = computed(() => {
+  const tid = reassignTarget.value ? rowTenantId(reassignTarget.value) : props.tenantId
+  return agentStore.membersForTenant(tid).map((m) => ({
     title: m.display_name || m.nickname || m.user_id,
     value: m.user_id,
-  })),
-)
+  }))
+})
 function openReassign(a: Agent) {
   reassignTarget.value = a
   reassignOwnerId.value = a.owner_user_id
-  const tid = rowTenantId(a)
-  if (tid !== props.tenantId) {
-    void agentStore.fetchTenantMembers(tid)
-  }
+  void agentStore.fetchTenantMembers(rowTenantId(a))
   reassignDialogOpen.value = true
 }
 async function confirmReassign() {
@@ -4259,6 +4280,7 @@ watch(() => props.tenantId, (tid) => {
   settingsAgentId.value = null
   if (tid) {
     agentStore.fetchAgents(tid)
+    agentStore.fetchTenantMembers(tid)
     loadNetworkStores(tid)
     // Reset the grid to a clean first page for the new org.
     gridSearch.value = ''
@@ -4349,6 +4371,27 @@ watch(() => props.tenantId, (tid) => {
 
 .companion-skew {
   color: rgb(var(--v-theme-warning));
+}
+
+.device-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  color: rgb(var(--v-theme-primary));
+  background: rgba(var(--v-theme-primary), 0.14);
+  border: 1px solid rgba(var(--v-theme-primary), 0.28);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.device-version-badge.is-outdated {
+  color: rgb(var(--v-theme-warning));
+  background: rgba(var(--v-theme-warning), 0.16);
+  border-color: rgba(var(--v-theme-warning), 0.34);
 }
 
 .device-owner-cell {

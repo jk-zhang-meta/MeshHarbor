@@ -52,6 +52,7 @@ import {
 import { useVpnStore } from '@/stores/vpn'
 import VpnView from '@/views/vpn/VpnView.vue'
 import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
+import VpnAdminGrantsTab from '@/views/vpn/VpnAdminGrantsTab.vue'
 import { formatDisplayVersion } from '@/utils/format'
 
 const mockApi = vi.mocked(api)
@@ -5995,5 +5996,378 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     )
     expect(useVpnStore().gatewaysById['dev-grant-stale']?.grant_exit_node_ids).toEqual(['exit-jp'])
     expect(useVpnStore().manageableGateways[0]?.grant_exit_node_ids).toEqual(['exit-jp'])
+  })
+
+  it('P2 #4: entryLoads resolves activePath RTT by ID first, then canonical name, then unambiguous display name', async () => {
+    const store = useVpnStore()
+    store.topology = mkTopology({
+      entries: [
+        {
+          node_id: 'entry-a',
+          agent_id: 'a-1',
+          name: 'relay-alpha',
+          display_name: 'po0-gz',
+          overlay_ip: '100.64.0.21',
+          role: 'entry',
+          online: true,
+          endpoints: [{ protocol: 'vless_reality', port: 443 }],
+        },
+        {
+          node_id: 'entry-b',
+          agent_id: 'a-2',
+          name: 'po0-gz',
+          display_name: 'Guangzhou Edge',
+          overlay_ip: '100.64.0.22',
+          role: 'entry',
+          online: true,
+          endpoints: [{ protocol: 'vless_reality', port: 443 }],
+        },
+        {
+          node_id: 'entry-dup-1',
+          agent_id: 'a-3',
+          name: 'relay-dup-1',
+          display_name: 'Shared Edge',
+          overlay_ip: '100.64.0.23',
+          role: 'entry',
+          online: true,
+          endpoints: [{ protocol: 'vless_reality', port: 443 }],
+        },
+        {
+          node_id: 'entry-dup-2',
+          agent_id: 'a-4',
+          name: 'relay-dup-2',
+          display_name: 'Shared Edge',
+          overlay_ip: '100.64.0.24',
+          role: 'entry',
+          online: true,
+          endpoints: [{ protocol: 'vless_reality', port: 443 }],
+        },
+        {
+          node_id: 'entry-unique',
+          agent_id: 'a-5',
+          name: 'relay-uniq-raw',
+          display_name: 'Unique Display Edge',
+          overlay_ip: '100.64.0.25',
+          role: 'entry',
+          online: true,
+          endpoints: [{ protocol: 'vless_reality', port: 443 }],
+        },
+      ],
+    })
+    store.gatewaysById = {
+      'gw-1': {
+        agent_id: 'gw-1',
+        agent_name: 'gw-1',
+        os: 'linux',
+        online: true,
+        enabled: true,
+        mode: 'proxy',
+        desired_rev: 1,
+        applied_rev: 1,
+        apply_state: 'applied',
+        active_paths: [
+          // Collides with entry-a's display_name AND entry-b's canonical name -> MUST match entry-b!
+          { group: 'Proxy', target: 'jp-tokyo-01', entry_name: 'po0-gz', transport: 'vless_reality', rtt_ms: 23, healthy: true },
+          // Ambiguous display name shared by entry-dup-1 & entry-dup-2 -> MUST NOT attribute!
+          { group: 'Proxy', target: 'jp-tokyo-01', entry_name: 'Shared Edge', transport: 'vless_reality', rtt_ms: 17, healthy: true },
+          // Unambiguous display name -> matches entry-unique!
+          { group: 'Proxy', target: 'jp-tokyo-01', entry_name: 'Unique Display Edge', transport: 'vless_reality', rtt_ms: 31, healthy: true },
+        ],
+      } as unknown as VpnGatewayStatusResponse,
+    }
+
+    const loads = store.entryLoads
+    expect(loads.find((e) => e.node_id === 'entry-a')?.rttMs).toBeNull()
+    expect(loads.find((e) => e.node_id === 'entry-b')?.rttMs).toBe(23)
+    expect(loads.find((e) => e.node_id === 'entry-dup-1')?.rttMs).toBeNull()
+    expect(loads.find((e) => e.node_id === 'entry-dup-2')?.rttMs).toBeNull()
+    expect(loads.find((e) => e.node_id === 'entry-unique')?.rttMs).toBe(31)
+  })
+
+  it('P2 #5: VpnView renders friendly display_name in multiplier badges and effective transit chains while preserving canonical names for probes', async () => {
+    const topo = mkTopology({
+      is_admin: true,
+      exits: [
+        {
+          node_id: 'exit-hk',
+          agent_id: 'a-hk',
+          name: 'hk-raw-01',
+          display_name: 'DataWave(HK)',
+          overlay_ip: '100.64.0.10',
+          role: 'exit',
+          region: 'HK',
+          region_label: '🇭🇰 香港',
+          online: true,
+          traffic_multiplier: 2.0,
+          endpoints: [],
+        },
+      ],
+      entries: [
+        {
+          node_id: 'entry-sz',
+          agent_id: 'a-sz',
+          name: 'sz-entry-raw',
+          display_name: 'Shenzhen Relay',
+          overlay_ip: '100.64.0.20',
+          role: 'entry',
+          region: 'CN',
+          online: true,
+          traffic_multiplier: 0.5,
+          endpoints: [{ protocol: 'vless_reality', port: 443 }],
+        },
+      ],
+      transit_policies: [
+        {
+          id: 'pol-1',
+          target_exit_node_id: 'exit-hk',
+          target_user_id: null,
+          mode: 'pin_chain',
+          pinned_entry_node_ids: ['entry-sz'],
+          transit_chains: [
+            {
+              name: 'South CN Chain',
+              priority: 1,
+              client_regions: ['CN'],
+              hop_node_ids: ['entry-sz'],
+            },
+          ],
+          fallback_to_auto: true,
+          protocol_order: ['vless_reality'],
+          forbid_direct_udp: false,
+          revision: 1,
+        },
+      ],
+      usage: {
+        traffic_quota_bytes: 100 * BYTES_PER_GB,
+        traffic_used_bytes: 10 * BYTES_PER_GB,
+        traffic_reset_day: 1,
+        next_reset_at_ms: 1_762_600_000_000,
+        active_devices: 1,
+        device_limit: 5,
+        suspended: false,
+        quota_exceeded: false,
+      },
+    })
+
+    mockApi.get.mockImplementation(async (url: string) => {
+      if (url.includes('/vpn/topology')) return topo
+      if (url.includes('/vpn/templates/')) return BUILTIN_NONE_TEMPLATE
+      if (url.includes('/vpn/templates')) return { templates: [] }
+      if (url.includes('/vpn/gateways')) return { items: [] }
+      if (url.includes('/vpn/admin/nodes')) return { nodes: [] }
+      if (url.includes('/vpn/admin/grants')) return { members: [] }
+      if (url.includes('/vpn/admin/transit-policies')) return { policies: topo.transit_policies ?? [] }
+      if (url.includes('/vpn/rules')) {
+        return {
+          mode: 'rule',
+          template: 'none',
+          rules: [],
+          custom_rules: [],
+          revision: 1,
+          updated_at: '2026-12-16T00:00:00Z',
+        }
+      }
+      return {}
+    })
+
+    const { wrapper: w } = await mountVpnView(TENANT_A)
+    await flushPromises()
+
+    const multiplierTexts = w.findAll('.vpn-multiplier-tag').map((el) => el.text().trim())
+    expect(multiplierTexts).toContain('DataWave(HK) · 2.0x')
+    expect(multiplierTexts).toContain('Shenzhen Relay · 0.5x')
+    expect(multiplierTexts.some((txt) => txt.includes('hk-raw-01'))).toBe(false)
+    expect(multiplierTexts.some((txt) => txt.includes('sz-entry-raw'))).toBe(false)
+
+    const vm = w.vm as unknown as {
+      effectiveTransitChains: Array<{ pathText: string }>
+      resolveNodeName: (id: string) => string
+    }
+    expect(vm.effectiveTransitChains).toHaveLength(1)
+    expect(vm.effectiveTransitChains[0]!.pathText).toBe('Shenzhen Relay → DataWave(HK)')
+    // Canonical name resolver stays untouched for probe matching & routing identifiers!
+    expect(vm.resolveNodeName('exit-hk')).toBe('hk-raw-01')
+    expect(vm.resolveNodeName('entry-sz')).toBe('sz-entry-raw')
+  })
+
+  it('P1 #3, P1 #4, P1 #5, P2 #6: VpnAdminGrantsTab preserves raw quota/expiry/zero-flows, guards in-flight concurrent edits, and does not suppress admin Reset Traffic keyboard activation', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const vuetify = createVuetify({ components, directives })
+    const store = useVpnStore()
+
+    const exact32MiB = 32 * 1024 * 1024
+    const exactExpiryMs = Date.parse('2026-12-20T10:00:00Z')
+
+    store.adminNodes = [
+      {
+        node_id: 'exit-1',
+        agent_id: 'a-1',
+        name: 'hk-01',
+        display_name: 'Hong Kong 01',
+        overlay_ip: '100.64.0.10',
+        vpn_role: 'exit',
+        vpn_region: 'HK',
+        online: true,
+        protocols: [],
+      } as never,
+    ]
+    store.adminGrants = [
+      {
+        user_id: 'u-admin',
+        username: 'admin',
+        display_name: 'Org Admin',
+        email: 'admin@example.com',
+        is_admin: true,
+        allowed_exit_node_ids: [],
+        allowed_entry_node_ids: [],
+        allow_direct_exit: true,
+        credential_rev: 1,
+        traffic_used_bytes: 1024,
+        active_devices: 1,
+      },
+      {
+        user_id: 'u-member',
+        username: 'alice',
+        display_name: 'Alice',
+        email: 'alice@example.com',
+        is_admin: false,
+        allowed_exit_node_ids: [],
+        allowed_entry_node_ids: [],
+        allow_direct_exit: false,
+        credential_rev: 2,
+        traffic_quota_bytes: exact32MiB,
+        traffic_used_bytes: 0,
+        traffic_reset_day: 10,
+        device_limit: 2,
+        max_concurrent_flows: 0, // explicit unlimited!
+        expires_at_ms: exactExpiryMs,
+        suspended: false,
+        active_devices: 1,
+      },
+    ]
+
+    const Host = {
+      components: { VApp: components.VApp, VpnAdminGrantsTab },
+      template: `<VApp><VpnAdminGrantsTab tenant-id="${TENANT_A}" /></VApp>`,
+    }
+    const hostWrapper = mount(Host, {
+      global: { plugins: [pinia, vuetify] },
+      attachTo: document.body,
+    })
+
+    try {
+      await flushPromises()
+      const tab = hostWrapper.findComponent(VpnAdminGrantsTab)
+
+      // P2 #6: Pressing Enter or Space on the nested Reset Traffic button in an admin row
+      // MUST NOT be prevented by the parent row's keyboard handler!
+      const resetBtn = hostWrapper.find('[data-testid="vpn-admin-grant-reset-u-admin"]')
+      expect(resetBtn.exists()).toBe(true)
+      const enterEv = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      resetBtn.element.dispatchEvent(enterEv)
+      expect(enterEv.defaultPrevented).toBe(false)
+      const spaceEv = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })
+      resetBtn.element.dispatchEvent(spaceEv)
+      expect(spaceEv.defaultPrevented).toBe(false)
+
+      // Keyboard activation directly on a non-admin row still opens the drawer.
+      const memberRow = hostWrapper.find('[data-testid="vpn-admin-grant-row-u-member"]')
+      const rowEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      memberRow.element.dispatchEvent(rowEnter)
+      await flushPromises()
+      expect(rowEnter.defaultPrevented).toBe(true)
+
+      // P1 #3 & P1 #4: Toggle an unrelated exit node and save -> exact raw 32 MiB, exact 10:00 UTC expiry, and 0 (unlimited) flows preserved!
+      const putPayloads: unknown[] = []
+      mockApi.put.mockImplementation(async (_url: string, body: unknown) => {
+        putPayloads.push(body)
+        return {
+          ...store.adminGrants[1]!,
+          ...(body as Record<string, unknown>),
+          credential_rev: 3,
+        }
+      })
+      mockApi.get.mockResolvedValue(mkTopology({ tenant_id: TENANT_A, is_admin: true }))
+
+      const tabVm = tab.vm as unknown as {
+        toggleExit: (m: unknown, id: string) => void
+        saveGrant: (m: unknown) => Promise<void>
+        onFlowsEdited: (uid: string) => void
+        markDirty: (uid: string) => void
+        activeDraft: {
+          max_concurrent_flows: number | null | string
+          device_limit: number | null
+        } | null
+        drawerOpen: boolean
+        isDirty: (uid: string) => boolean
+      }
+      tabVm.toggleExit(store.adminGrants[1]!, 'exit-1')
+      await tabVm.saveGrant(store.adminGrants[1]!)
+      await flushPromises()
+
+      expect(putPayloads).toHaveLength(1)
+      expect(putPayloads[0]).toMatchObject({
+        allowed_exit_node_ids: ['exit-1'],
+        traffic_quota_bytes: exact32MiB,
+        expires_at_ms: exactExpiryMs,
+        max_concurrent_flows: 0,
+      })
+      expect(tabVm.drawerOpen).toBe(false)
+      expect(tabVm.isDirty('u-member')).toBe(false)
+
+      // P1 #4: Re-open, explicitly set max_concurrent_flows = '' (blank -> null default 256), then 0 (-> 0 unlimited)!
+      await hostWrapper.find('[data-testid="vpn-admin-grant-manage-u-member"]').trigger('click')
+      await flushPromises()
+      expect(tabVm.drawerOpen).toBe(true)
+      tabVm.activeDraft!.max_concurrent_flows = ''
+      tabVm.onFlowsEdited('u-member')
+      await tabVm.saveGrant(store.adminGrants[1]!)
+      await flushPromises()
+      expect(putPayloads[1]).toMatchObject({ max_concurrent_flows: null })
+
+      await hostWrapper.find('[data-testid="vpn-admin-grant-manage-u-member"]').trigger('click')
+      await flushPromises()
+      tabVm.activeDraft!.max_concurrent_flows = 0
+      tabVm.onFlowsEdited('u-member')
+      await tabVm.saveGrant(store.adminGrants[1]!)
+      await flushPromises()
+      expect(putPayloads[2]).toMatchObject({ max_concurrent_flows: 0 })
+
+      // P1 #5: In-flight concurrent edit (save device_limit=4, edit to 6 before save resolves)
+      // MUST NOT revert draft to 4, MUST keep dirty flag, and MUST keep drawer open!
+      await hostWrapper.find('[data-testid="vpn-admin-grant-manage-u-member"]').trigger('click')
+      await flushPromises()
+      let resolveDeferredSave!: (v: unknown) => void
+      mockApi.put.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDeferredSave = resolve
+          }),
+      )
+
+      tabVm.activeDraft!.device_limit = 4
+      tabVm.markDirty('u-member')
+      const pendingSave = tabVm.saveGrant(store.adminGrants[1]!)
+
+      // While save is still pending, user edits device_limit to 6!
+      tabVm.activeDraft!.device_limit = 6
+      tabVm.markDirty('u-member')
+
+      resolveDeferredSave({
+        ...store.adminGrants[1]!,
+        device_limit: 4,
+        credential_rev: 6,
+      })
+      await pendingSave
+      await flushPromises()
+
+      expect(tabVm.drawerOpen).toBe(true)
+      expect(tabVm.isDirty('u-member')).toBe(true)
+      expect(tabVm.activeDraft!.device_limit).toBe(6)
+    } finally {
+      hostWrapper.unmount()
+      document.body.innerHTML = ''
+    }
   })
 })

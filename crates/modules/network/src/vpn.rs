@@ -1923,17 +1923,58 @@ pub fn derive_ss2022_user_psk_hex(token_bytes: &[u8; 32]) -> String {
     hex::encode(key)
 }
 
+/// Normalize an optional `agents.display_name` relative to `node_name`.
+///
+/// Trims surrounding whitespace and returns `None` when unset, empty, or identical
+/// to `node_name` so wire payloads stay compact and backwards compatible.
+pub fn normalize_node_display_name(
+    raw_display_name: Option<&str>,
+    node_name: &str,
+) -> Option<String> {
+    let trimmed = raw_display_name?.trim();
+    if trimmed.is_empty() || trimmed == node_name.trim() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Extract trimmed non-empty `agents.display_name` entries keyed by `agent.id`
+/// for VPN topology and admin node payloads.
+pub fn build_display_name_map(agents: &[Agent]) -> HashMap<ObjectId, String> {
+    let mut out = HashMap::new();
+    for agent in agents {
+        if let Some(aid) = agent.id
+            && let Some(raw) = agent.display_name.as_deref()
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                out.insert(aid, trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 fn node_to_topology_wire(
     node: &OverlayNode,
     caps_by_agent: &HashMap<ObjectId, VpnCaps>,
 ) -> Option<VpnTopologyNode> {
-    node_to_topology_wire_with_carrier(node, caps_by_agent, &HashMap::new(), None, now_unix_ms() as i64)
+    node_to_topology_wire_with_carrier(
+        node,
+        caps_by_agent,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+        now_unix_ms() as i64,
+    )
 }
 
 fn node_to_topology_wire_with_carrier(
     node: &OverlayNode,
     caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    display_names_by_agent: &HashMap<ObjectId, String>,
     usage_by_node: &HashMap<ObjectId, VpnNodeCarrierUsageDoc>,
     telemetry: Option<&NodeCarrierTelemetryTracker>,
     now_ms: i64,
@@ -1944,6 +1985,10 @@ fn node_to_topology_wire_with_carrier(
         NodeRef::TunnelClient { .. } => None,
     };
     let live_caps = agent_id.and_then(|aid| caps_by_agent.get(&aid));
+    let display_name = normalize_node_display_name(
+        agent_id.and_then(|aid| display_names_by_agent.get(&aid).map(String::as_str)),
+        &node.name,
+    );
     // Notice `reality_private_key` and `ss2022_server_psk` are NEVER touched or copied here.
     // Hysteria2 Salamander `obfs_password` is a shared transport obfuscation parameter
     // required by authorized clients when `obfs` is enabled on a Hysteria2 endpoint.
@@ -1992,6 +2037,7 @@ fn node_to_topology_wire_with_carrier(
         node_id: node_id.to_hex(),
         agent_id: agent_id.map(|id| id.to_hex()),
         name: node.name.clone(),
+        display_name,
         overlay_ip: node.overlay_ip.clone(),
         role: node.vpn_role,
         region: node.vpn_region.clone(),
@@ -2218,6 +2264,50 @@ pub fn build_topology_payload_pure_with_carrier(
     usage_by_node: &HashMap<ObjectId, VpnNodeCarrierUsageDoc>,
     telemetry: Option<&NodeCarrierTelemetryTracker>,
 ) -> VpnTopologyPayload {
+    build_topology_payload_pure_with_carrier_and_names(
+        tenant_id,
+        user_id,
+        is_admin,
+        caller_is_temporary,
+        secret,
+        now_ms,
+        grant,
+        live_nodes,
+        temporary_agent_ids,
+        caps_by_agent,
+        &HashMap::new(),
+        policies,
+        profile,
+        manageable_gateways,
+        active_devices,
+        client_region_code,
+        usage_by_node,
+        telemetry,
+    )
+}
+
+/// Pure builder variant accepting per-agent `display_name` metadata alongside carrier usage & live telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn build_topology_payload_pure_with_carrier_and_names(
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    is_admin: bool,
+    caller_is_temporary: bool,
+    secret: &[u8; 32],
+    now_ms: u64,
+    grant: Option<&VpnUserGrant>,
+    live_nodes: &[OverlayNode],
+    temporary_agent_ids: &HashSet<ObjectId>,
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+    display_names_by_agent: &HashMap<ObjectId, String>,
+    policies: &[VpnTransitPolicy],
+    profile: Option<&VpnUserProfile>,
+    manageable_gateways: Vec<VpnManageableGatewaySummary>,
+    active_devices: u32,
+    client_region_code: Option<&str>,
+    usage_by_node: &HashMap<ObjectId, VpnNodeCarrierUsageDoc>,
+    telemetry: Option<&NodeCarrierTelemetryTracker>,
+) -> VpnTopologyPayload {
     let eff = resolve_effective_entitlements(
         is_admin,
         caller_is_temporary,
@@ -2261,6 +2351,7 @@ pub fn build_topology_payload_pure_with_carrier(
             && let Some(wire) = node_to_topology_wire_with_carrier(
                 node,
                 caps_by_agent,
+                display_names_by_agent,
                 usage_by_node,
                 telemetry,
                 now_ms as i64,
@@ -2272,6 +2363,7 @@ pub fn build_topology_payload_pure_with_carrier(
             && let Some(wire) = node_to_topology_wire_with_carrier(
                 node,
                 caps_by_agent,
+                display_names_by_agent,
                 usage_by_node,
                 telemetry,
                 now_ms as i64,
@@ -3983,7 +4075,8 @@ pub async fn build_topology_for_user_with_template(
         .map(|u| (u.node_id, u))
         .collect();
 
-    let mut payload = build_topology_payload_pure_with_carrier(
+    let display_names_by_agent = build_display_name_map(&active_agents);
+    let mut payload = build_topology_payload_pure_with_carrier_and_names(
         effective_tid,
         user_id,
         effective_is_admin,
@@ -3994,6 +4087,7 @@ pub async fn build_topology_for_user_with_template(
         &live_nodes,
         &temp_agents,
         &caps_by_agent,
+        &display_names_by_agent,
         &policies,
         profile.as_ref(),
         manageable_gateways,
@@ -8819,6 +8913,7 @@ mod tests {
                 node_id: id.to_hex(),
                 agent_id: Some(ObjectId::new().to_hex()),
                 name: name.to_string(),
+                display_name: None,
                 overlay_ip: "100.64.0.10".to_string(),
                 role: VpnNodeRole::Exit,
                 region: Some(region.to_string()),
@@ -9202,6 +9297,7 @@ mod tests {
             node_id: id.to_hex(),
             agent_id: Some(ObjectId::new().to_hex()),
             name: name.to_string(),
+            display_name: None,
             overlay_ip: "100.64.0.10".to_string(),
             role: VpnNodeRole::Exit,
             region: Some(region.to_string()),
@@ -9342,6 +9438,7 @@ mod tests {
                     node_id: hk_1.to_hex(),
                     agent_id: None,
                     name: "HK-01".into(),
+                    display_name: None,
                     overlay_ip: "100.64.0.10".into(),
                     role: VpnNodeRole::Exit,
                     region: Some("HK".into()),
@@ -9359,6 +9456,7 @@ mod tests {
                     node_id: us_1.to_hex(),
                     agent_id: None,
                     name: "US-01".into(),
+                    display_name: None,
                     overlay_ip: "100.64.0.11".into(),
                     role: VpnNodeRole::Exit,
                     region: Some("US".into()),
@@ -9406,5 +9504,97 @@ mod tests {
         assert_eq!(topo.scope_rev, 1_760_000_123_456);
         assert_eq!(topo.exits.len(), 1);
         assert_eq!(topo.exits[0].node_id, hk_1.to_hex());
+    }
+
+    #[test]
+    fn topology_node_display_name_normalizes_and_preserves_canonical_name() {
+        // 1. Normalization trims whitespace and omits blank or duplicate names.
+        assert_eq!(normalize_node_display_name(None, "jp-1"), None);
+        assert_eq!(normalize_node_display_name(Some("   "), "jp-1"), None);
+        assert_eq!(normalize_node_display_name(Some("jp-1"), "jp-1"), None);
+        assert_eq!(normalize_node_display_name(Some("  jp-1  "), "jp-1"), None);
+        assert_eq!(
+            normalize_node_display_name(Some("  V.PS(TYO)  "), "jp-1"),
+            Some("V.PS(TYO)".to_string())
+        );
+
+        // 2. Topology builder populates `display_name` from `agents.display_name`
+        //    on both exits and entries while keeping `name = node.name` intact.
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let exit_nid = ObjectId::new();
+        let exit_aid = ObjectId::new();
+        let entry_nid = ObjectId::new();
+        let entry_aid = ObjectId::new();
+        let same_nid = ObjectId::new();
+        let same_aid = ObjectId::new();
+
+        let mk_node = |nid: ObjectId, aid: ObjectId, name: &str, role: VpnNodeRole| {
+            let mut n = mk_vpn_node(tid, name, "100.64.0.10", role, Some("JP"), false);
+            n.id = Some(nid);
+            n.node_ref = NodeRef::Agent { agent_id: aid };
+            n
+        };
+
+        let live_nodes = vec![
+            mk_node(exit_nid, exit_aid, "jp-vps-01", VpnNodeRole::Exit),
+            mk_node(entry_nid, entry_aid, "sh-iplc-01", VpnNodeRole::Entry),
+            mk_node(same_nid, same_aid, "RuVDS(FRA)", VpnNodeRole::Exit),
+        ];
+        let mut display_names = HashMap::new();
+        display_names.insert(exit_aid, "  V.PS(TYO) ".to_string());
+        display_names.insert(entry_aid, "IPLC(SH-TYO)".to_string());
+        display_names.insert(same_aid, " RuVDS(FRA) ".to_string());
+
+        let secret = [0x11u8; 32];
+        let topo = build_topology_payload_pure_with_carrier_and_names(
+            tid,
+            uid,
+            true,
+            false,
+            &secret,
+            1_760_000_000_000,
+            None,
+            &live_nodes,
+            &HashSet::new(),
+            &HashMap::new(),
+            &display_names,
+            &[],
+            None,
+            vec![],
+            0,
+            Some("CN"),
+            &HashMap::new(),
+            None,
+        );
+
+        let jp_exit = topo
+            .exits
+            .iter()
+            .find(|n| n.node_id == exit_nid.to_hex())
+            .expect("jp exit");
+        assert_eq!(jp_exit.name, "jp-vps-01");
+        assert_eq!(jp_exit.display_name.as_deref(), Some("V.PS(TYO)"));
+
+        let same_exit = topo
+            .exits
+            .iter()
+            .find(|n| n.node_id == same_nid.to_hex())
+            .expect("same exit");
+        assert_eq!(same_exit.name, "RuVDS(FRA)");
+        assert_eq!(same_exit.display_name, None);
+        let same_json = serde_json::to_value(same_exit).unwrap();
+        assert!(
+            same_json.get("display_name").is_none(),
+            "duplicate display_name must be omitted from wire JSON"
+        );
+
+        let sh_entry = topo
+            .entries
+            .iter()
+            .find(|n| n.node_id == entry_nid.to_hex())
+            .expect("sh entry");
+        assert_eq!(sh_entry.name, "sh-iplc-01");
+        assert_eq!(sh_entry.display_name.as_deref(), Some("IPLC(SH-TYO)"));
     }
 }

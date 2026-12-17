@@ -689,7 +689,13 @@ pub(super) async fn visible_tenant_and_shared_gpu_agents(
     tid: ObjectId,
     user_id: ObjectId,
 ) -> Result<Vec<(Agent, &'static str, bool)>, ApiError> {
-    let perms = state.tenants.get_member_permissions(tid, user_id).await?;
+    let perms = if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
+        meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, user_id)
+            .await?;
+        permissions::ADMINISTRATOR
+    } else {
+        state.tenants.get_member_permissions(tid, user_id).await?
+    };
     let is_admin = permissions::has(perms, permissions::MANAGE_AGENTS);
     let member_roles: Vec<ObjectId> = state
         .core
@@ -791,10 +797,32 @@ pub(super) async fn is_agent_visible_to_subscriber(
                 .await
                 .is_ok_and(|access| access.agent.gpu_server)
         }
-        "org" => agent.tenant_id == tid && is_tenant_member_cached(state, tid, user_id).await,
+        "org" => {
+            agent.tenant_id == tid
+                && if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
+                    meshharbor_core::guards::require_member_or_platform_admin(
+                        &state.core,
+                        tid,
+                        user_id,
+                    )
+                    .await
+                    .is_ok()
+                } else {
+                    is_tenant_member_cached(state, tid, user_id).await
+                }
+        }
         "invited" => {
             if agent.tenant_id != tid {
                 return false;
+            }
+            if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
+                return meshharbor_core::guards::require_member_or_platform_admin(
+                    &state.core,
+                    tid,
+                    user_id,
+                )
+                .await
+                .is_ok();
             }
             let Ok(Some(member)) = state
                 .core
@@ -1051,9 +1079,8 @@ pub async fn get_alert_rules(
 ) -> Result<Json<GpuAlertRule>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     Ok(Json(load_rule(&state.core.db, tid, auth.user_id).await))
 }
 
@@ -1066,9 +1093,8 @@ pub async fn put_alert_rules(
 ) -> Result<Json<GpuAlertRule>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let lang = match body.lang.as_deref().map(str::trim) {
         Some("zh") => "zh".to_string(),
         _ => "en".to_string(),
@@ -1162,9 +1188,8 @@ pub async fn list_channels(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let sql = format!(
         "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
          WHERE tenant_id = $1 AND user_id = $2 \
@@ -1195,9 +1220,8 @@ pub async fn create_channel(
 ) -> Result<Json<ChannelView>, ApiError> {
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let label = body.label.trim().to_string();
     if label.is_empty() || label.chars().count() > 64 {
         return Err(ApiError::BadRequest(
@@ -1272,9 +1296,8 @@ pub async fn patch_channel(
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let cid = parse_oid(&channel_id, "channel_id")?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let select_sql = format!(
         "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
          WHERE id = $1 AND tenant_id = $2 AND user_id = $3"
@@ -1357,9 +1380,8 @@ pub async fn delete_channel(
     ensure_enabled(&state)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let cid = parse_oid(&channel_id, "channel_id")?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let res = sqlx::query(
         "DELETE FROM gpu_alert_channels \
          WHERE id = $1 AND tenant_id = $2 AND user_id = $3",
@@ -1390,9 +1412,8 @@ pub async fn test_channel(
     }
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let cid = parse_oid(&channel_id, "channel_id")?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let select_sql = format!(
         "SELECT {CHANNEL_SELECT_COLS} FROM gpu_alert_channels \
          WHERE id = $1 AND tenant_id = $2 AND user_id = $3"

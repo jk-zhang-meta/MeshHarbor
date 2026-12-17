@@ -135,7 +135,17 @@
                 class="drawer-row-icon text-medium-emphasis"
               />
               <div class="min-w-0 flex-grow-1">
-                <div class="text-body-2 font-weight-medium">{{ t('mh.devMenu.sshPolicy') }}</div>
+                <div class="d-flex align-center flex-wrap ga-2">
+                  <span class="text-body-2 font-weight-medium">{{ t('mh.devMenu.sshPolicy') }}</span>
+                  <v-chip
+                    size="x-small"
+                    :color="sshPolicyIsOn ? 'success' : undefined"
+                    variant="tonal"
+                    data-testid="drawer-ssh-policy-status"
+                  >
+                    {{ sshPolicyIsOn ? t('mh.devDrawer.policyOn') : t('mh.devDrawer.policyOff') }}
+                  </v-chip>
+                </div>
                 <div class="text-caption text-medium-emphasis">{{ t('mh.devDrawer.sshPolicyDesc') }}</div>
               </div>
               <v-btn
@@ -156,7 +166,17 @@
                 class="drawer-row-icon text-medium-emphasis"
               />
               <div class="min-w-0 flex-grow-1">
-                <div class="text-body-2 font-weight-medium">{{ t('mh.devMenu.execPolicy') }}</div>
+                <div class="d-flex align-center flex-wrap ga-2">
+                  <span class="text-body-2 font-weight-medium">{{ t('mh.devMenu.execPolicy') }}</span>
+                  <v-chip
+                    size="x-small"
+                    :color="execPolicyIsOn ? 'success' : undefined"
+                    variant="tonal"
+                    data-testid="drawer-exec-policy-status"
+                  >
+                    {{ execPolicyIsOn ? t('mh.devDrawer.policyOn') : t('mh.devDrawer.policyOff') }}
+                  </v-chip>
+                </div>
                 <div class="text-caption text-medium-emphasis">{{ t('mh.devDrawer.execPolicyDesc') }}</div>
               </div>
               <v-btn
@@ -528,6 +548,8 @@ const twoFactorIsOn = computed(() => twoFactorOn(props.agent?.capabilities))
 const twoFactorReachable = computed(
   () => twoFactorIsOn.value || supportsTwoFactor(props.agent?.capabilities),
 )
+const sshPolicyIsOn = computed(() => props.agent?.ssh_policy?.mode === 'on')
+const execPolicyIsOn = computed(() => props.agent?.exec_policy?.mode === 'on')
 
 function osIcon(os: string): string {
   switch (os?.toLowerCase?.()) {

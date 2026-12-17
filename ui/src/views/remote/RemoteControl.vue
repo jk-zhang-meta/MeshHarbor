@@ -4030,10 +4030,16 @@ const canPublishTouch = ref(false)
 watch(touchEditorOpen, async (open) => {
   rc.keyboardPaused.value = open
   if (!open) return
+  if (authStore.user?.is_platform_admin) {
+    canPublishTouch.value = true
+    return
+  }
   try {
     const tenants = useTenantStore()
     await tenants.ensureMyMembership(tenantId.value)
-    canPublishTouch.value = canManageOrgSettings(tenants.myPermissions, tenants.isOwner)
+    canPublishTouch.value =
+      Boolean(authStore.user?.is_platform_admin) ||
+      canManageOrgSettings(tenants.myPermissions, tenants.isOwner)
   } catch {
     canPublishTouch.value = false
   }

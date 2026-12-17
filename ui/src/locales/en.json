@@ -4424,6 +4424,8 @@
         "systemOwnership": "System & ownership"
       },
       "twoFactorOff": "Off",
+      "policyOn": "ON",
+      "policyOff": "OFF",
       "manage": "Manage",
       "configure": "Configure",
       "change": "Change",

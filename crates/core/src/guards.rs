@@ -122,6 +122,47 @@ pub async fn require_member_or_platform_admin(
     decide_member_or_platform_admin(false, None, is_member)
 }
 
+/// Pure decision helper shared by [`effective_member_permissions`] and
+/// unit tests.
+pub(crate) fn decide_effective_member_permissions(
+    is_padmin: bool,
+    tenant_active: Result<(), ApiError>,
+    member_perms: Option<u64>,
+) -> Result<u64, ApiError> {
+    if is_padmin {
+        tenant_active?;
+        return Ok(permissions::ADMINISTRATOR);
+    }
+    member_perms.ok_or(ApiError::NotAMember)
+}
+
+/// Resolve a caller's effective permission bitmask in `tenant_id`.
+/// Platform admins hold effective `permissions::ADMINISTRATOR` in every active
+/// (non-deleted, non-archived) tenant; regular callers use their tenant role
+/// permissions (and receive `ApiError::NotAMember` when not a member).
+pub async fn effective_member_permissions(
+    state: &Core,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+) -> Result<u64, ApiError> {
+    if is_platform_admin(state, user_id) {
+        return decide_effective_member_permissions(
+            true,
+            require_active_tenant(state, tenant_id).await,
+            None,
+        );
+    }
+    match state
+        .tenants
+        .get_member_permissions(tenant_id, user_id)
+        .await
+    {
+        Ok(perms) => decide_effective_member_permissions(false, Ok(()), Some(perms)),
+        Err(DaoError::NotAMember) => decide_effective_member_permissions(false, Ok(()), None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Pure decision helper shared by [`require_permission`] and unit tests.
 pub(crate) fn decide_permission(
     is_padmin: bool,
@@ -291,5 +332,49 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn effective_member_permissions_grants_administrator_on_active_tenant_and_blocks_inactive() {
+        let active = sample_tenant(false, false);
+        let archived = sample_tenant(true, false);
+        let deleted = sample_tenant(false, true);
+
+        assert_eq!(
+            decide_effective_member_permissions(true, ensure_tenant_active(Some(&active)), None)
+                .expect("platform admin on active tenant"),
+            permissions::ADMINISTRATOR
+        );
+        assert!(matches!(
+            decide_effective_member_permissions(true, ensure_tenant_active(Some(&archived)), None),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            decide_effective_member_permissions(true, ensure_tenant_active(Some(&deleted)), None),
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(matches!(
+            decide_effective_member_permissions(true, ensure_tenant_active(None), None),
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn effective_member_permissions_preserves_regular_member_behavior() {
+        let member_bits = permissions::VIEW_CHANNELS | permissions::REMOTE_CONTROL;
+        assert_eq!(
+            decide_effective_member_permissions(false, Ok(()), Some(member_bits))
+                .expect("regular member keeps exact permissions"),
+            member_bits
+        );
+        assert_eq!(
+            decide_effective_member_permissions(false, Ok(()), Some(0))
+                .expect("roleless member gets zero bitmask"),
+            0
+        );
+        assert!(matches!(
+            decide_effective_member_permissions(false, Ok(()), None),
+            Err(ApiError::NotAMember)
+        ));
     }
 }

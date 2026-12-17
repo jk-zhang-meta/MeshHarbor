@@ -489,4 +489,83 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
     expect(skew.attributes('title')).not.toContain('7.0.0')
     expect(skew.attributes('title')).not.toContain('8.0.0')
   })
+
+  it('renders a bright inline version badge (distinguishing current vs outdated) without adding a Version column, and wires 1-click SSH/Exec/Remote Config actions', async () => {
+    const { wrapper: w } = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      rows: [
+        makeRow({
+          id: '66f000000000000000000201',
+          name: 'current-node',
+          version: '7.1.0',
+          is_outdated: false,
+        }),
+        makeRow({
+          id: '66f000000000000000000202',
+          name: 'old-node',
+          version: '7.0.0',
+          is_outdated: true,
+        }),
+      ],
+    })
+    const agentStore = useAgentStore()
+    agentStore.agents = [
+      {
+        id: '66f000000000000000000201',
+        tenant_id: TID,
+        owner_user_id: 'u-admin',
+        name: 'current-node',
+        machine_id: 'm-cur',
+        os: 'linux',
+        agent_version: '7.1.0',
+        status: 'online',
+        presence: 'online',
+        is_online: true,
+        last_seen_at: '2026-12-14T00:00:00Z',
+        access_policy: {
+          consent_mode: 'prompt',
+          allowed_role_ids: [],
+          allowed_user_ids: [],
+          auto_terminate_idle_minutes: null,
+        },
+      } as never,
+    ]
+    await flushPromises()
+
+    // Ensure NO separate Version column was added to the table headers.
+    const headerTexts = w.findAll('table thead th').map((th) => th.text().trim().toLowerCase())
+    expect(headerTexts).not.toContain('version')
+
+    // Bright inline version badges rendered inside Name cells with correct outdated class.
+    const badges = w.findAll('[data-testid="device-version-badge"]')
+    expect(badges).toHaveLength(2)
+    expect(badges[0]!.text()).toBe('v7.1')
+    expect(badges[0]!.classes()).toContain('device-version-badge')
+    expect(badges[0]!.classes()).not.toContain('is-outdated')
+    expect(badges[1]!.text()).toBe('v7')
+    expect(badges[1]!.classes()).toContain('is-outdated')
+
+    // 1-click SSH / Exec / Remote Config menu actions open their dialogs directly.
+    const menuTrigger = w.find('button[aria-label="Actions for current-node"]')
+    expect(menuTrigger.exists()).toBe(true)
+
+    await menuTrigger.trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-ssh-policy"]')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('SSH policy — current-node')
+
+    await menuTrigger.trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-exec-policy"]')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('Execution policy — current-node')
+
+    await menuTrigger.trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-remote-config"]')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('Device configuration — current-node')
+  })
 })

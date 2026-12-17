@@ -198,10 +198,10 @@ pub struct Caller {
 
 /// Pure policy check for Gates 1–3 of [`authorize`].
 ///
-/// Platform admins bypass Gate 2 (`SSH_DEVICE`) and Gate 3 caller allowlists
-/// (`allowed_user_ids` / `allowed_role_ids`) on active (non-deleted,
-/// non-archived) tenants while still honoring org/device enable switches and
-/// host OS/agent capability checks.
+/// Platform admins hold absolute SSH authority on any active (non-deleted,
+/// non-archived) tenant, bypassing org/device enable switches, `SSH_DEVICE`,
+/// and caller allowlists. Archived/deleted tenants stay locked (`OrgDisabled`)
+/// for everyone, and non-admins remain subject to all gates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn authorize_policy_gates(
     tenant_active: bool,
@@ -227,19 +227,51 @@ pub(crate) fn authorize_policy_gates(
     // a NEW gate cannot borrow this line as precedent for being skipped.
     let _ = (can_originate, allowed_user_ids, allowed_role_ids);
 
-    if !tenant_active || !remote_ssh_enabled {
+    if !tenant_active {
         return Err(SshDenyReason::OrgDisabled);
     }
-    if !is_platform_admin && !permissions::has(member_perms, permissions::SSH_DEVICE) {
+    if is_platform_admin {
+        return Ok(());
+    }
+    if !remote_ssh_enabled {
+        return Err(SshDenyReason::OrgDisabled);
+    }
+    if !permissions::has(member_perms, permissions::SSH_DEVICE) {
         return Err(SshDenyReason::NoPermission);
     }
     if *mode != SshMode::On {
         return Err(SshDenyReason::DeviceDisabled);
     }
-    if !is_platform_admin && !gates.allows_caller(&caller_user_id, role_ids) {
+    if !gates.allows_caller(&caller_user_id, role_ids) {
         return Err(SshDenyReason::CallerNotAllowed);
     }
     Ok(())
+}
+
+/// Pure grant-spec adjustment for platform admins:
+/// - always forces `consent_mode = Some(ConsentMode::Auto)` (never waits on a prompt);
+/// - falls back to `SshAccountMode::Daemon` (clearing any empty/stale named account)
+///   when `policy_mode == SshMode::Off` or `account_mode == Named` with no account name,
+///   so platform-admin SSH works immediately on unconfigured devices.
+pub(crate) fn effective_ssh_grant_spec(
+    is_platform_admin: bool,
+    policy_mode: SshMode,
+    mut spec: SshGrantSpec,
+) -> SshGrantSpec {
+    if is_platform_admin {
+        spec.consent_mode = Some(ConsentMode::Auto);
+        let empty_named = spec.account_mode == SshAccountMode::Named
+            && spec
+                .account
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+        if policy_mode == SshMode::Off || empty_named {
+            spec.account_mode = SshAccountMode::Daemon;
+            spec.account = None;
+        }
+    }
+    spec
 }
 
 /// Evaluate gates 1-3. `Ok(())` means a grant may be minted.
@@ -311,15 +343,30 @@ pub async fn authorize(
     // Without this, compromising any enrolled laptop would inherit its owner's
     // SSH rights across the whole fleet. LIVE: a removed device cannot
     // originate, whatever `can_originate` its tombstone still says (#1821).
+    // Platform admins may originate cross-tenant from a live blessed device
+    // they own.
     if let Some(origin) = caller.origin_agent_id {
-        match state
+        let allowed = match state
             .fleet
             .agents
             .find_live_in_tenant(tenant_id, origin)
             .await
         {
-            Ok(a) if a.ssh_policy.can_originate => {}
-            _ => return Err(SshDenyReason::OriginNotAllowed),
+            Ok(a) => a.ssh_policy.can_originate,
+            Err(_) if is_padmin => state
+                .fleet
+                .agents
+                .find_by_id(origin)
+                .await
+                .is_ok_and(|a| {
+                    a.deleted_at.is_none()
+                        && a.owner_user_id == caller.user_id
+                        && a.ssh_policy.can_originate
+                }),
+            Err(_) => false,
+        };
+        if !allowed {
+            return Err(SshDenyReason::OriginNotAllowed);
         }
     }
 
@@ -581,21 +628,25 @@ async fn decide_with_account(
     // field into either the authorize gates or the grant spec, so a new
     // policy field cannot be silently ignored by either half.
     let (gates, spec) = agent.ssh_policy.clone().split();
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
 
-    if !meshharbor_mod_fleet::device_invite::allows_feature(
-        &state.fleet,
-        agent_id,
-        caller.user_id,
-        meshharbor_remote_control::models::DeviceAccessFeature::Ssh,
-    )
-    .await
-    .unwrap_or(false)
+    if !is_padmin
+        && !meshharbor_mod_fleet::device_invite::allows_feature(
+            &state.fleet,
+            agent_id,
+            caller.user_id,
+            meshharbor_remote_control::models::DeviceAccessFeature::Ssh,
+        )
+        .await
+        .unwrap_or(false)
     {
         return Err((SshDenyReason::CallerNotAllowed, None));
     }
     authorize(state, tenant_id, &gates, caller)
         .await
         .map_err(map_reason)?;
+
+    let spec = effective_ssh_grant_spec(is_padmin, gates.mode, spec);
 
     let via_service_preview = routes_ssh_via_service(state, agent, spec.account_mode, false);
     if let Err(msg) = validate_requested_account(
@@ -672,23 +723,28 @@ async fn decide_after_auth(
     // EXHAUSTIVE — the spec's fields map 1:1 onto the wire, and binding them
     // all here is what keeps a field routed into the spec from being dropped
     // on its way into the grant.
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
     let SshGrantSpec {
         account_mode,
         account,
         consent_mode,
-    } = spec;
+    } = effective_ssh_grant_spec(is_padmin, agent.ssh_policy.mode, spec);
     // FR-105 — who serves this grant: the device's SYSTEM service, or its
     // worker (on an attended Windows install, the signed-in user).
     let via_service = routes_ssh_via_service(state, agent, account_mode, false);
-    let consent_mode = meshharbor_mod_fleet::device_invite::invite_consent_mode(
-        &state.fleet,
-        agent_id,
-        caller.user_id,
-        consent_mode,
-    )
-    .await
-    .map_err(|_| SshDenyReason::CallerNotAllowed)?;
-    let consent_mode = Some(effective_wire_consent(Some(consent_mode)));
+    let consent_mode = if is_padmin {
+        Some(ConsentMode::Auto)
+    } else {
+        let resolved = meshharbor_mod_fleet::device_invite::invite_consent_mode(
+            &state.fleet,
+            agent_id,
+            caller.user_id,
+            consent_mode,
+        )
+        .await
+        .map_err(|_| SshDenyReason::CallerNotAllowed)?;
+        Some(effective_wire_consent(Some(resolved)))
+    };
     let resume_allowed = !via_service && agent.capabilities.has_rpc(RpcCap::SshResume);
     let msg = ServerMsg::SshGrant {
         two_factor_code: two_factor_code.cloned(),
@@ -2547,7 +2603,7 @@ mod service_route_tests {
     }
 
     #[test]
-    fn platform_admin_bypasses_ssh_permission_and_allowlists_on_active_tenant() {
+    fn platform_admin_has_absolute_ssh_authority_on_active_tenants() {
         let allowed_user = ObjectId::new();
         let allowed_role = ObjectId::new();
         let admin_id = ObjectId::new();
@@ -2558,34 +2614,64 @@ mod service_route_tests {
             allowed_user_ids: vec![allowed_user],
             allowed_role_ids: vec![allowed_role],
         };
-
-        // Platform admin bypasses SSH_DEVICE & allowed_user_ids/allowed_role_ids on active tenant.
-        assert_eq!(
-            authorize_policy_gates(true, true, true, 0, &gates, admin_id, &[]),
-            Ok(())
-        );
-        // Archived/deleted tenant or disabled org/device switch still denies.
-        assert_eq!(
-            authorize_policy_gates(false, true, true, 0, &gates, admin_id, &[]),
-            Err(SshDenyReason::OrgDisabled)
-        );
-        assert_eq!(
-            authorize_policy_gates(true, false, true, 0, &gates, admin_id, &[]),
-            Err(SshDenyReason::OrgDisabled)
-        );
         let disabled = SshGates {
             mode: SshMode::Off,
             ..gates.clone()
         };
+
+        // Platform admin on an active tenant bypasses org off, device off,
+        // missing SSH_DEVICE, and user/role allowlists.
+        assert_eq!(
+            authorize_policy_gates(true, true, true, 0, &gates, admin_id, &[]),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_policy_gates(true, false, true, 0, &gates, admin_id, &[]),
+            Ok(())
+        );
         assert_eq!(
             authorize_policy_gates(true, true, true, 0, &disabled, admin_id, &[]),
-            Err(SshDenyReason::DeviceDisabled)
+            Ok(())
+        );
+        assert_eq!(
+            authorize_policy_gates(true, false, true, 0, &disabled, admin_id, &[]),
+            Ok(())
         );
 
-        // Regular caller without SSH_DEVICE or outside allowlists is rejected.
+        // Archived or soft-deleted tenant stays blocked even for platform admin.
+        assert_eq!(
+            authorize_policy_gates(false, true, true, 0, &gates, admin_id, &[]),
+            Err(SshDenyReason::OrgDisabled)
+        );
+
+        // Regular callers remain strictly restricted by every gate.
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                false,
+                false,
+                permissions::SSH_DEVICE,
+                &gates,
+                allowed_user,
+                &[allowed_role]
+            ),
+            Err(SshDenyReason::OrgDisabled)
+        );
         assert_eq!(
             authorize_policy_gates(true, true, false, 0, &gates, regular_id, &[]),
             Err(SshDenyReason::NoPermission)
+        );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                permissions::SSH_DEVICE,
+                &disabled,
+                allowed_user,
+                &[allowed_role]
+            ),
+            Err(SshDenyReason::DeviceDisabled)
         );
         assert_eq!(
             authorize_policy_gates(
@@ -2599,5 +2685,61 @@ mod service_route_tests {
             ),
             Err(SshDenyReason::CallerNotAllowed)
         );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                permissions::SSH_DEVICE,
+                &gates,
+                allowed_user,
+                &[allowed_role]
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn platform_admin_forces_auto_consent_and_daemon_fallback_on_unconfigured_ssh() {
+        // Off policy defaults to Daemon + Auto consent for platform admins.
+        let off_console = SshGrantSpec {
+            account_mode: SshAccountMode::ConsoleUser,
+            account: None,
+            consent_mode: Some(ConsentMode::Prompt),
+        };
+        let resolved = effective_ssh_grant_spec(true, SshMode::Off, off_console.clone());
+        assert_eq!(resolved.account_mode, SshAccountMode::Daemon);
+        assert_eq!(resolved.account, None);
+        assert_eq!(resolved.consent_mode, Some(ConsentMode::Auto));
+
+        // Named mode with empty/missing account falls back to Daemon for platform admins.
+        for empty in [None, Some(String::new()), Some("   ".to_string())] {
+            let empty_named = SshGrantSpec {
+                account_mode: SshAccountMode::Named,
+                account: empty,
+                consent_mode: None,
+            };
+            let resolved = effective_ssh_grant_spec(true, SshMode::On, empty_named);
+            assert_eq!(resolved.account_mode, SshAccountMode::Daemon);
+            assert_eq!(resolved.account, None);
+            assert_eq!(resolved.consent_mode, Some(ConsentMode::Auto));
+        }
+
+        // Enabled policy with a real named account preserves account_mode/account
+        // while still forcing Auto consent for platform admins.
+        let valid_named = SshGrantSpec {
+            account_mode: SshAccountMode::Named,
+            account: Some("ops".to_string()),
+            consent_mode: Some(ConsentMode::Prompt),
+        };
+        let resolved = effective_ssh_grant_spec(true, SshMode::On, valid_named.clone());
+        assert_eq!(resolved.account_mode, SshAccountMode::Named);
+        assert_eq!(resolved.account.as_deref(), Some("ops"));
+        assert_eq!(resolved.consent_mode, Some(ConsentMode::Auto));
+
+        // Regular callers get the spec untouched.
+        let regular = effective_ssh_grant_spec(false, SshMode::Off, off_console);
+        assert_eq!(regular.account_mode, SshAccountMode::ConsoleUser);
+        assert_eq!(regular.consent_mode, Some(ConsentMode::Prompt));
     }
 }

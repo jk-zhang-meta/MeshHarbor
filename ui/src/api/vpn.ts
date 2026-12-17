@@ -154,6 +154,7 @@ export interface VpnTopologyNode {
   node_id: string
   agent_id?: string | null
   name: string
+  display_name?: string | null
   overlay_ip: string
   role: VpnNodeRole
   region?: string | null
