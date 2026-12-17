@@ -1,0 +1,1426 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//! API gateway reverse proxy for Public Ingress (`/s/{slug}`, `/s/{slug}/`, and
+//! `/s/{slug}/{*rest}`).
+//!
+//! Mounted OUTSIDE `http_concurrency_limit` (alongside `/ws` and `/derp`) so
+//! long-lived SSE streams and WebSockets never consume control-plane API permits.
+//!
+//! Responsibilities:
+//! 1. Validate route existence, enabled state, and expiry.
+//! 2. Enforce Zero-Trust `Account` authentication via MeshHarbor JWT / session
+//!    cookie (`access_token`), redirecting unauthenticated HTML browsers to
+//!    `/meshharbor/login?redirect=...` and attaching a freshly signed
+//!    `X-MeshHarbor-Edge-Auth` HMAC proof for authorized visitors.
+//! 3. Strip any client-supplied `X-MeshHarbor-Edge-Auth` / `X-MeshHarbor-Public-Prefix`
+//!    headers before forwarding.
+//! 4. Stream HTTP/1.1 requests & responses with ZERO buffering (SSE-safe) and
+//!    splice `101 Switching Protocols` WebSocket upgrades bidirectionally via
+//!    `hyper 1.9` + `hyper::upgrade::on` + `TokioIo`.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use axum::{
+    body::Body,
+    extract::{Path, Request, State},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header,
+    },
+    response::{IntoResponse, Response},
+};
+use chrono::Utc;
+use hyper_util::rt::TokioIo;
+use meshharbor_core::{client_ip::PeerAddr, guards};
+use meshharbor_db::models::public_ingress::IngressAccessMode;
+use meshharbor_id::{ObjectId, now_ms_truncated};
+use tokio::net::TcpStream;
+use tracing::{debug, warn};
+
+use crate::NetworkState;
+use crate::public_ingress::{
+    EDGE_AUTH_HEADER, EDGE_AUTH_TTL_SECS, PUBLIC_PREFIX_HEADER, edge_hmac_key,
+    sign_edge_account_auth,
+};
+
+const EDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const STANDARD_HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn accept_prefers_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
+}
+
+fn header_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim_start();
+    let (scheme, rest) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let tok = rest.trim();
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn is_upgrade_request(headers: &HeaderMap) -> bool {
+    let has_upgrade = headers.contains_key(header::UPGRADE);
+    if !has_upgrade {
+        return false;
+    }
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|val| {
+            val.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+}
+
+fn connection_listed_headers(headers: &HeaderMap) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for val in headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let name = tok.trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    set.insert(name);
+                }
+            }
+        }
+    }
+    set
+}
+
+fn is_hop_by_hop(name_lower: &str, connection_tokens: &HashSet<String>) -> bool {
+    STANDARD_HOP_BY_HOP.contains(&name_lower) || connection_tokens.contains(name_lower)
+}
+
+/// Extract the external path prefix from `base_public_url` (e.g.
+/// `"https://www.itachi.fans/meshharbor"` -> `"/meshharbor"`,
+/// `"https://example.com/"` -> `""`).
+pub fn base_path_prefix(base_public_url: &str) -> String {
+    let trimmed = base_public_url.trim().trim_end_matches('/');
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    match after_scheme.find('/') {
+        Some(idx) => {
+            let path = after_scheme[idx..].trim_end_matches('/');
+            if path.is_empty() || path == "/" {
+                String::new()
+            } else {
+                path.to_string()
+            }
+        }
+        None => String::new(),
+    }
+}
+
+fn base_scheme(base_public_url: &str) -> &'static str {
+    if base_public_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("http://")
+    {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+/// Encode a redirect target query value while preserving path slashes `/` so
+/// `/meshharbor/login?redirect=/meshharbor/s/<slug>/...` remains readable and safe.
+fn encode_redirect_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// Build the `302 Found` login redirect URL for an unauthenticated browser
+/// hitting an `Account`-gated Public Ingress route.
+pub fn build_account_login_redirect(base_public_url: &str, path_and_query: &str) -> String {
+    let prefix = base_path_prefix(base_public_url);
+    let pq = if path_and_query.starts_with('/') {
+        path_and_query.to_string()
+    } else {
+        format!("/{path_and_query}")
+    };
+    let target = format!("{prefix}{pq}");
+    format!("{prefix}/login?redirect={}", encode_redirect_param(&target))
+}
+
+/// Build the `307 Temporary Redirect` target URL when a path-based `/s/<slug>`
+/// request lands on a gateway whose local default edge does not own the route,
+/// while the route has a configured `custom_domain`.
+pub fn build_custom_domain_redirect(domain: &str, slug: &str, uri: &Uri) -> String {
+    let prefix = format!("/s/{slug}");
+    let path = uri.path();
+    let suffix = path.strip_prefix(&prefix).unwrap_or(path);
+    let subpath = if suffix.is_empty() {
+        "/"
+    } else if suffix.starts_with('/') {
+        suffix
+    } else {
+        "/"
+    };
+    match uri.query() {
+        Some(q) if !q.is_empty() => format!("https://{domain}{subpath}?{q}"),
+        _ => format!("https://{domain}{subpath}"),
+    }
+}
+
+/// Produce the gateway response when a `/s/<slug>` request targets a route
+/// bound to a non-default forwarding edge:
+/// - `307 Temporary Redirect` to `https://{domain}{subpath_and_query}` if
+///   `custom_domain` is configured;
+/// - `421 Misdirected Request` otherwise.
+pub fn misdirected_edge_response(
+    headers: &HeaderMap,
+    custom_domain: Option<&str>,
+    slug: &str,
+    uri: &Uri,
+) -> Response {
+    if let Some(domain) = custom_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        let location = build_custom_domain_redirect(domain, slug, uri);
+        if let Ok(loc_val) = HeaderValue::from_str(&location) {
+            return Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header(header::LOCATION, loc_val)
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::TEMPORARY_REDIRECT.into_response());
+        }
+    }
+    error_response(
+        headers,
+        StatusCode::MISDIRECTED_REQUEST,
+        "misdirected_edge",
+        "This public ingress route is bound to a non-default forwarding edge and cannot be served via this gateway's /s/<slug> path.",
+    )
+}
+
+fn error_response(headers: &HeaderMap, status: StatusCode, code: &str, message: &str) -> Response {
+    if accept_prefers_html(headers) {
+        let escaped_title = match status {
+            StatusCode::NOT_FOUND => "Service Not Found",
+            StatusCode::GONE => "Link Expired",
+            StatusCode::UNAUTHORIZED => "Sign In Required",
+            StatusCode::FORBIDDEN => "Access Denied",
+            StatusCode::MISDIRECTED_REQUEST => "Misdirected Request",
+            StatusCode::SERVICE_UNAVAILABLE => "Service Unavailable",
+            StatusCode::BAD_GATEWAY => "Edge Gateway Unreachable",
+            StatusCode::GATEWAY_TIMEOUT => "Edge Gateway Timeout",
+            _ => "Public Ingress Error",
+        };
+        let html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+             <title>{code_num} {escaped_title} — MeshHarbor</title>\
+             <style>body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;\
+             background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;\
+             min-height:100vh;margin:0;padding:24px}}.card{{max-width:460px;background:#1e293b;\
+             border:1px solid #334155;border-radius:14px;padding:28px 32px;box-shadow:0 20px 50px rgba(0,0,0,.35)}}\
+             h1{{margin:0 0 8px;font-size:20px;color:#f8fafc}}p{{margin:0;color:#94a3b8;line-height:1.5}}\
+             .code{{display:inline-block;margin-bottom:12px;font-size:12px;font-weight:600;\
+             letter-spacing:.06em;color:#38bdf8;background:rgba(56,189,248,.12);padding:4px 10px;border-radius:999px}}</style>\
+             </head><body><div class=\"card\"><div class=\"code\">HTTP {code_num}</div>\
+             <h1>{escaped_title}</h1><p>{message}</p></div></body></html>",
+            code_num = status.as_u16(),
+        );
+        (
+            status,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response()
+    } else {
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({
+                "error": code,
+                "message": message,
+            })
+            .to_string(),
+        )
+            .into_response()
+    }
+}
+
+/// Parse an HTTP edge base URL (`http://172.20.0.1:18480`) into `(host, port, authority)`.
+fn parse_edge_http_url(edge_url: &str) -> Result<(String, u16, String), String> {
+    let trimmed = edge_url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("edge_url must start with http://, got {edge_url:?}"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("edge_url missing host: {edge_url:?}"));
+    }
+    let uri: Uri = format!("http://{authority}/")
+        .parse()
+        .map_err(|e| format!("invalid edge_url {edge_url:?}: {e}"))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("edge_url missing host: {edge_url:?}"))?
+        .to_string();
+    let port = uri.port_u16().unwrap_or(80);
+    Ok((host, port, authority.to_string()))
+}
+
+fn resolve_client_ip_string(state: &NetworkState, headers: &HeaderMap, peer: PeerAddr) -> String {
+    if let Some(ip) = meshharbor_core::client_ip::client_ip_or_peer(
+        headers,
+        peer.0,
+        state.settings.app.rate_limit_trusted_hops,
+    ) {
+        return ip.to_string();
+    }
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return real_ip.to_string();
+    }
+    "127.0.0.1".to_string()
+}
+
+fn strip_meshharbor_auth_cookies(raw: &str) -> Option<String> {
+    let kept: Vec<&str> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            let name = part
+                .split_once('=')
+                .map(|(n, _)| n.trim())
+                .unwrap_or(part);
+            !name.eq_ignore_ascii_case("access_token")
+                && !name.eq_ignore_ascii_case("refresh_token")
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
+}
+
+/// Forward an HTTP/1.1 (or WebSocket `101 Switching Protocols`) request to
+/// `edge_url` with zero body buffering and strict `X-MeshHarbor-Edge-Auth`
+/// header & MeshHarbor session cookie sanitization.
+pub async fn forward_to_edge_url(
+    edge_url: &str,
+    mut req: Request,
+    client_ip: &str,
+    default_proto: &str,
+    public_prefix: &str,
+    edge_auth: Option<&str>,
+    strip_authorization: bool,
+) -> Response {
+    let (host, port, edge_authority) = match parse_edge_http_url(edge_url) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            warn!(%e, "invalid public_ingress.edge_url configuration");
+            return error_response(
+                req.headers(),
+                StatusCode::BAD_GATEWAY,
+                "invalid_edge_config",
+                "Public ingress edge URL is misconfigured.",
+            );
+        }
+    };
+
+    let wants_upgrade = is_upgrade_request(req.headers());
+    let client_upgrade = if wants_upgrade {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
+    };
+
+    let (parts, body) = req.into_parts();
+    let orig_headers = parts.headers;
+    let method = parts.method;
+    // Capture HTTP/2 `:authority` (or absolute-form URI authority) BEFORE
+    // reconstructing the origin-form `upstream_uri`, so HTTP/2 requests without
+    // an explicit `Host` or `X-Forwarded-Host` header preserve the client's host.
+    let uri_authority = parts.uri.authority().map(|a| a.as_str().to_string());
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let upstream_uri: Uri = match path_and_query.parse() {
+        Ok(u) => u,
+        Err(e) => {
+            return error_response(
+                &orig_headers,
+                StatusCode::BAD_REQUEST,
+                "invalid_uri",
+                &format!("Invalid request path: {e}"),
+            );
+        }
+    };
+
+    // Connect to the forwarding edge listener (`http://172.20.0.1:18480`).
+    let connect_host = host.trim_start_matches('[').trim_end_matches(']');
+    let tcp = match tokio::time::timeout(
+        EDGE_CONNECT_TIMEOUT,
+        TcpStream::connect((connect_host, port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            stream
+        }
+        Ok(Err(e)) => {
+            warn!(edge = %edge_url, %e, "failed to connect to public ingress edge");
+            return error_response(
+                &orig_headers,
+                StatusCode::BAD_GATEWAY,
+                "edge_unreachable",
+                "Forwarding edge ingress node is unreachable.",
+            );
+        }
+        Err(_) => {
+            warn!(edge = %edge_url, "timed out connecting to public ingress edge");
+            return error_response(
+                &orig_headers,
+                StatusCode::GATEWAY_TIMEOUT,
+                "edge_timeout",
+                "Timed out connecting to forwarding edge ingress node.",
+            );
+        }
+    };
+
+    let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
+        .title_case_headers(false)
+        .handshake(TokioIo::new(tcp))
+        .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!(edge = %edge_url, %e, "HTTP/1.1 handshake with edge failed");
+            return error_response(
+                &orig_headers,
+                StatusCode::BAD_GATEWAY,
+                "edge_handshake_failed",
+                "Failed to establish HTTP/1.1 session with forwarding edge.",
+            );
+        }
+    };
+
+    // Drive the HTTP/1.1 connection with upgrade support enabled so 101
+    // Switching Protocols hands back the raw underlying TCP stream cleanly.
+    tokio::spawn(async move {
+        if let Err(e) = conn.with_upgrades().await {
+            debug!(%e, "public ingress edge HTTP/1.1 connection closed");
+        }
+    });
+
+    // Build upstream request, stripping untrusted internal headers & hop-by-hop headers.
+    let mut upstream_req_builder = http::Request::builder()
+        .method(method)
+        .uri(upstream_uri)
+        .version(Version::HTTP_11);
+
+    let conn_tokens = connection_listed_headers(&orig_headers);
+    let mut forwarded_host: Option<HeaderValue> = orig_headers.get("x-forwarded-host").cloned();
+    let mut has_host = false;
+    let mut existing_xff: Option<String> = None;
+    let mut existing_proto: Option<HeaderValue> = None;
+
+    if let Some(dst) = upstream_req_builder.headers_mut() {
+        for (name, value) in &orig_headers {
+            let lower = name.as_str().to_ascii_lowercase();
+            // ALWAYS strip any client-supplied internal auth / prefix headers!
+            if lower == EDGE_AUTH_HEADER || lower == PUBLIC_PREFIX_HEADER {
+                continue;
+            }
+            if lower == "authorization" && strip_authorization {
+                continue;
+            }
+            if lower == "cookie" {
+                if let Ok(raw) = value.to_str()
+                    && let Some(filtered) = strip_meshharbor_auth_cookies(raw)
+                    && let Ok(val) = HeaderValue::from_str(&filtered)
+                {
+                    dst.append(header::COOKIE, val);
+                }
+                continue;
+            }
+            if lower == "x-real-ip" {
+                continue;
+            }
+            if lower == "x-forwarded-for" {
+                if let Ok(s) = value.to_str() {
+                    match &mut existing_xff {
+                        Some(prev) => {
+                            prev.push_str(", ");
+                            prev.push_str(s);
+                        }
+                        None => existing_xff = Some(s.to_string()),
+                    }
+                }
+                continue;
+            }
+            if lower == "x-forwarded-proto" {
+                if existing_proto.is_none() {
+                    existing_proto = Some(value.clone());
+                }
+                continue;
+            }
+            if lower == "x-forwarded-host" {
+                continue;
+            }
+            if lower == "host" {
+                has_host = true;
+                if forwarded_host.is_none() {
+                    forwarded_host = Some(value.clone());
+                }
+            }
+            if wants_upgrade {
+                // Keep Connection & Upgrade headers for 101 WebSocket handshake,
+                // while still stripping unrelated hop-by-hop headers.
+                if lower != "connection"
+                    && lower != "upgrade"
+                    && STANDARD_HOP_BY_HOP.contains(&lower.as_str())
+                {
+                    continue;
+                }
+            } else if is_hop_by_hop(&lower, &conn_tokens) {
+                continue;
+            }
+            dst.append(name.clone(), value.clone());
+        }
+
+        let authority_host_val = uri_authority
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .and_then(|a| HeaderValue::from_str(a).ok());
+        if !has_host {
+            if let Some(ref val) = authority_host_val {
+                dst.insert(header::HOST, val.clone());
+            } else if let Ok(val) = HeaderValue::from_str(&edge_authority) {
+                dst.insert(header::HOST, val);
+            }
+        }
+        if forwarded_host.is_none() {
+            forwarded_host = authority_host_val;
+        }
+        if let Ok(val) = HeaderValue::from_str(client_ip) {
+            dst.insert(HeaderName::from_static("x-real-ip"), val);
+        }
+        let next_xff = match existing_xff {
+            Some(prev) if !prev.trim().is_empty() => format!("{prev}, {client_ip}"),
+            _ => client_ip.to_string(),
+        };
+        if let Ok(val) = HeaderValue::from_str(&next_xff) {
+            dst.insert(HeaderName::from_static("x-forwarded-for"), val);
+        }
+        let proto_val = existing_proto.unwrap_or_else(|| HeaderValue::from_static(if default_proto == "http" { "http" } else { "https" }));
+        dst.insert(HeaderName::from_static("x-forwarded-proto"), proto_val);
+        if let Some(fhost) = forwarded_host {
+            dst.insert(HeaderName::from_static("x-forwarded-host"), fhost);
+        }
+        if let Ok(val) = HeaderValue::from_str(public_prefix) {
+            dst.insert(HeaderName::from_static(PUBLIC_PREFIX_HEADER), val);
+        }
+        if let Some(auth_val) = edge_auth
+            && let Ok(val) = HeaderValue::from_str(auth_val)
+        {
+            dst.insert(HeaderName::from_static(EDGE_AUTH_HEADER), val);
+        }
+    }
+
+    let upstream_req = match upstream_req_builder.body(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                &orig_headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "proxy_build_error",
+                &format!("Failed to build upstream request: {e}"),
+            );
+        }
+    };
+
+    let mut upstream_resp = match sender.send_request(upstream_req).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            warn!(edge = %edge_url, %e, "public ingress upstream request failed");
+            return error_response(
+                &orig_headers,
+                StatusCode::BAD_GATEWAY,
+                "edge_proxy_error",
+                "Forwarding edge failed while proxying the upstream service.",
+            );
+        }
+    };
+
+    // Full bidirectional WebSocket / HTTP Upgrade splice on `101 Switching Protocols`.
+    if upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(client_on_upgrade) = client_upgrade
+    {
+        let upstream_on_upgrade = hyper::upgrade::on(&mut upstream_resp);
+        tokio::spawn(async move {
+            match tokio::try_join!(client_on_upgrade, upstream_on_upgrade) {
+                Ok((client_upgraded, upstream_upgraded)) => {
+                    let mut client_io = TokioIo::new(client_upgraded);
+                    let mut upstream_io = TokioIo::new(upstream_upgraded);
+                    if let Err(e) =
+                        tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await
+                    {
+                        debug!(%e, "public ingress upgraded stream closed");
+                    }
+                }
+                Err(e) => {
+                    debug!(%e, "public ingress HTTP upgrade splice failed");
+                }
+            }
+        });
+
+        let mut resp_builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+        if let Some(dst) = resp_builder.headers_mut() {
+            for (name, value) in upstream_resp.headers() {
+                dst.append(name.clone(), value.clone());
+            }
+        }
+        return resp_builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    // Zero-buffer streaming HTTP response (SSE, chunked responses, large files).
+    let status = upstream_resp.status();
+    let resp_conn_tokens = connection_listed_headers(upstream_resp.headers());
+    let mut resp_builder = Response::builder().status(status);
+    if let Some(dst) = resp_builder.headers_mut() {
+        for (name, value) in upstream_resp.headers() {
+            let lower = name.as_str().to_ascii_lowercase();
+            if is_hop_by_hop(&lower, &resp_conn_tokens) {
+                continue;
+            }
+            dst.append(name.clone(), value.clone());
+        }
+    }
+    resp_builder
+        .body(Body::new(upstream_resp.into_body()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn authorize_account_mode(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    headers: &HeaderMap,
+) -> Result<bool, AccountAuthFailure> {
+    let (token, used_bearer_header) = if let Some(tok) = header_bearer_token(headers) {
+        (tok.to_string(), true)
+    } else if let Some(cookie) = meshharbor_core::cookies::get(headers, "access_token") {
+        (cookie, false)
+    } else {
+        return Err(AccountAuthFailure::Unauthenticated);
+    };
+
+    let claims = state
+        .core
+        .auth
+        .verify_access_token(&token)
+        .map_err(|_| AccountAuthFailure::Unauthenticated)?;
+
+    meshharbor_core::admission::authorize_claims(&state.core, &claims)
+        .await
+        .map_err(|_| AccountAuthFailure::Unauthenticated)?;
+
+    let user_id = ObjectId::parse_str(&claims.sub)
+        .map_err(|_| AccountAuthFailure::Unauthenticated)?;
+
+    if guards::is_platform_admin(&state.core, user_id) {
+        guards::require_member_or_platform_admin(&state.core, tenant_id, user_id)
+            .await
+            .map_err(|_| AccountAuthFailure::Forbidden)?;
+        return Ok(used_bearer_header);
+    }
+
+    match state.core.tenants.is_member(tenant_id, user_id).await {
+        Ok(true) => Ok(used_bearer_header),
+        _ => Err(AccountAuthFailure::Forbidden),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountAuthFailure {
+    Unauthenticated,
+    Forbidden,
+}
+
+async fn proxy_inner(
+    state: NetworkState,
+    slug: String,
+    peer: PeerAddr,
+    req: Request,
+) -> Response {
+    let route = match state.public_ingress.find_by_slug(&slug).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(
+                req.headers(),
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "This MeshHarbor public ingress route does not exist.",
+            );
+        }
+        Err(e) => {
+            warn!(%slug, %e, "failed to look up public ingress route");
+            return error_response(
+                req.headers(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "route_lookup_failed",
+                "Temporary database error resolving public ingress route.",
+            );
+        }
+    };
+
+    if !route.enabled {
+        return error_response(
+            req.headers(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "route_disabled",
+            "This public ingress service is currently paused by its owner.",
+        );
+    }
+    let now = now_ms_truncated();
+    if route.is_expired_at(now) {
+        return error_response(
+            req.headers(),
+            StatusCode::GONE,
+            "route_expired",
+            "This public ingress link has expired.",
+        );
+    }
+
+    // Verify this route's forwarding edge matches this gateway's local default
+    // edge. Routes bound to another edge must redirect to their custom domain
+    // (307) or return 421 Misdirected Request instead of forwarding to the
+    // wrong local edge listener.
+    let is_local_default_edge = match state.fleet.agents.find_by_id(route.edge_agent_id).await {
+        Ok(agent) => {
+            agent.deleted_at.is_none()
+                && crate::public_ingress::is_default_edge_agent(&state, &agent)
+        }
+        Err(meshharbor_services::dao::base::DaoError::NotFound) => false,
+        Err(e) => {
+            warn!(
+                edge_agent_id = %route.edge_agent_id,
+                %e,
+                "failed to look up public ingress forwarding edge agent"
+            );
+            return error_response(
+                req.headers(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "edge_lookup_failed",
+                "Temporary database error resolving forwarding edge.",
+            );
+        }
+    };
+    if !is_local_default_edge {
+        return misdirected_edge_response(
+            req.headers(),
+            route.custom_domain.as_deref(),
+            &slug,
+            req.uri(),
+        );
+    }
+
+    let Some(edge_url) = state
+        .settings
+        .public_ingress
+        .edge_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(
+            req.headers(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "edge_unconfigured",
+            "Public ingress edge proxy is not configured on this server.",
+        );
+    };
+
+    let client_ip = resolve_client_ip_string(&state, req.headers(), peer);
+    let base_url = state.settings.public_ingress.base_public_url.as_str();
+    let prefix = base_path_prefix(base_url);
+    let public_prefix = format!("{prefix}/s/{slug}");
+
+    let (edge_auth, strip_authorization) = if route.access_mode == IngressAccessMode::Account {
+        match authorize_account_mode(&state, route.tenant_id, req.headers()).await {
+            Ok(used_bearer_header) => {
+                let Some(route_id) = route.id else {
+                    return error_response(
+                        req.headers(),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "route_missing_id",
+                        "Route record is missing an identifier.",
+                    );
+                };
+                let key = edge_hmac_key(&state.core, route.edge_agent_id);
+                let exp_unix = Utc::now().timestamp() + EDGE_AUTH_TTL_SECS;
+                (
+                    Some(sign_edge_account_auth(&key, route_id, exp_unix, &client_ip)),
+                    used_bearer_header,
+                )
+            }
+            Err(AccountAuthFailure::Unauthenticated) => {
+                if accept_prefers_html(req.headers())
+                    && matches!(*req.method(), Method::GET | Method::HEAD)
+                {
+                    let pq = req
+                        .uri()
+                        .path_and_query()
+                        .map(|v| v.as_str())
+                        .unwrap_or("/");
+                    let location = build_account_login_redirect(base_url, pq);
+                    return Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, location)
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::FOUND.into_response());
+                }
+                return error_response(
+                    req.headers(),
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "MeshHarbor account sign-in is required to access this service.",
+                );
+            }
+            Err(AccountAuthFailure::Forbidden) => {
+                return error_response(
+                    req.headers(),
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Your MeshHarbor account does not have access to this organization's service.",
+                );
+            }
+        }
+    } else {
+        (None, false)
+    };
+
+    forward_to_edge_url(
+        edge_url,
+        req,
+        &client_ip,
+        base_scheme(base_url),
+        &public_prefix,
+        edge_auth.as_deref(),
+        strip_authorization,
+    )
+    .await
+}
+
+/// `ANY /s/{slug}`
+pub async fn proxy_root(
+    State(state): State<NetworkState>,
+    Path(slug): Path<String>,
+    peer: PeerAddr,
+    req: Request,
+) -> Response {
+    proxy_inner(state, slug, peer, req).await
+}
+
+/// `ANY /s/{slug}/{*rest}`
+pub async fn proxy_path(
+    State(state): State<NetworkState>,
+    Path((slug, _rest)): Path<(String, String)>,
+    peer: PeerAddr,
+    req: Request,
+) -> Response {
+    proxy_inner(state, slug, peer, req).await
+}
+
+#[cfg(test)]
+mod public_ingress_proxy_tests {
+    use super::*;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    use axum::{Router, routing::any};
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use http_body_util::{BodyExt, Full, StreamBody};
+    use hyper::body::Frame;
+    use hyper::service::service_fn;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::public_ingress::{derive_edge_hmac_key, verify_edge_account_auth};
+
+    #[test]
+    fn login_redirect_and_base_prefix_parsing() {
+        assert_eq!(
+            base_path_prefix("https://www.itachi.fans/meshharbor"),
+            "/meshharbor"
+        );
+        assert_eq!(
+            base_path_prefix("https://www.itachi.fans/meshharbor/"),
+            "/meshharbor"
+        );
+        assert_eq!(base_path_prefix("https://example.com"), "");
+        assert_eq!(base_path_prefix("https://example.com/"), "");
+
+        assert_eq!(
+            build_account_login_redirect(
+                "https://www.itachi.fans/meshharbor",
+                "/s/siat63-jupyter/lab?token=1&b=2"
+            ),
+            "/meshharbor/login?redirect=/meshharbor/s/siat63-jupyter/lab%3Ftoken%3D1%26b%3D2"
+        );
+        assert_eq!(
+            build_account_login_redirect("https://www.itachi.fans/meshharbor", "/s/demo/"),
+            "/meshharbor/login?redirect=/meshharbor/s/demo/"
+        );
+    }
+
+    async fn spawn_mock_edge() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind edge");
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|mut req: http::Request<hyper::body::Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        if path.ends_with("/ws") {
+                            let upgrade = hyper::upgrade::on(&mut req);
+                            tokio::spawn(async move {
+                                if let Ok(upgraded) = upgrade.await {
+                                    let mut io = TokioIo::new(upgraded);
+                                    let mut buf = [0u8; 1024];
+                                    loop {
+                                        match io.read(&mut buf).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                let mut reply = b"echo:".to_vec();
+                                                reply.extend_from_slice(&buf[..n]);
+                                                if io.write_all(&reply).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            let resp = http::Response::builder()
+                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                .header(header::UPGRADE, "websocket")
+                                .header(header::CONNECTION, "Upgrade")
+                                .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                                .body(
+                                    Full::new(Bytes::new())
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap();
+                            return Ok::<_, Infallible>(resp);
+                        }
+
+                        if path.ends_with("/sse") {
+                            let stream = futures::stream::iter(vec![
+                                Ok::<_, Infallible>(Frame::data(Bytes::from("data: event-1\n\n"))),
+                                Ok::<_, Infallible>(Frame::data(Bytes::from("data: event-2\n\n"))),
+                            ]);
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .header(header::CACHE_CONTROL, "no-cache")
+                                .body(BodyExt::boxed(StreamBody::new(stream)))
+                                .unwrap();
+                            return Ok::<_, Infallible>(resp);
+                        }
+
+                        let seen_host = req
+                            .headers()
+                            .get(header::HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_forwarded_host = req
+                            .headers()
+                            .get("x-forwarded-host")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_auth = req
+                            .headers()
+                            .get(EDGE_AUTH_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_prefix = req
+                            .headers()
+                            .get(PUBLIC_PREFIX_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_real_ip = req
+                            .headers()
+                            .get("x-real-ip")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_cookie = req
+                            .headers()
+                            .get(header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_authorization = req
+                            .headers()
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_uri = req.uri().to_string();
+                        let method = req.method().to_string();
+                        let body_bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+
+                        let payload = serde_json::json!({
+                            "method": method,
+                            "uri": seen_uri,
+                            "host": seen_host,
+                            "forwarded_host": seen_forwarded_host,
+                            "edge_auth": seen_auth,
+                            "public_prefix": seen_prefix,
+                            "real_ip": seen_real_ip,
+                            "cookie": seen_cookie,
+                            "authorization": seen_authorization,
+                            "body": String::from_utf8_lossy(&body_bytes),
+                        });
+                        let resp = http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::SET_COOKIE, "a=1; Path=/")
+                            .header(header::SET_COOKIE, "b=2; Path=/")
+                            .body(
+                                Full::new(Bytes::from(payload.to_string()))
+                                    .map_err(|never| match never {})
+                                    .boxed(),
+                            )
+                            .unwrap();
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn proxy_streams_http_sse_strips_forged_edge_auth_and_splices_websocket_upgrade() {
+        let edge_addr = spawn_mock_edge().await;
+        let edge_url = Arc::new(format!("http://{edge_addr}"));
+        let route_id = ObjectId::new();
+        let edge_id = ObjectId::new();
+        let hmac_key = derive_edge_hmac_key("proxy-test-jwt-secret", edge_id);
+        let now_unix = Utc::now().timestamp();
+        let signed_auth = Arc::new(sign_edge_account_auth(
+            &hmac_key,
+            route_id,
+            now_unix + 60,
+            "203.0.113.77",
+        ));
+
+        let edge_url_public = edge_url.clone();
+        let edge_url_account = edge_url.clone();
+        let signed_for_route = signed_auth.clone();
+        let app = Router::new()
+            .route(
+                "/s/public/{*rest}",
+                any(move |req: Request| {
+                    let edge_url = edge_url_public.clone();
+                    async move {
+                        forward_to_edge_url(
+                            &edge_url,
+                            req,
+                            "203.0.113.77",
+                            "https",
+                            "/meshharbor/s/public",
+                            None,
+                            false,
+                        )
+                        .await
+                    }
+                }),
+            )
+            .route(
+                "/s/account/{*rest}",
+                any(move |req: Request| {
+                    let edge_url = edge_url_account.clone();
+                    let signed = signed_for_route.clone();
+                    async move {
+                        forward_to_edge_url(
+                            &edge_url,
+                            req,
+                            "203.0.113.77",
+                            "https",
+                            "/meshharbor/s/account",
+                            Some(&signed),
+                            true,
+                        )
+                        .await
+                    }
+                }),
+            );
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, app).await.unwrap();
+        });
+
+        // 1. Public route: forged `X-MeshHarbor-Edge-Auth` MUST be stripped; multi Set-Cookie preserved.
+        {
+            let stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder()
+                .method(Method::POST)
+                .uri("/s/public/api/ping?x=1")
+                .header(header::HOST, "www.itachi.fans")
+                .header(EDGE_AUTH_HEADER, "forged.9999999999.deadbeef")
+                .header(PUBLIC_PREFIX_HEADER, "/evil")
+                .header(
+                    header::COOKIE,
+                    "access_token=secret-jwt; mh_ing_public=ok; refresh_token=secret-ref; app_sid=42",
+                )
+                .body(Full::new(Bytes::from_static(b"hello-edge")))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cookies: Vec<&str> = resp
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/"]);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["method"], "POST");
+            assert_eq!(json["uri"], "/s/public/api/ping?x=1");
+            assert!(
+                json["edge_auth"].is_null(),
+                "client-forged X-MeshHarbor-Edge-Auth MUST be stripped!"
+            );
+            assert_eq!(json["public_prefix"], "/meshharbor/s/public");
+            assert_eq!(json["real_ip"], "203.0.113.77");
+            assert_eq!(json["cookie"], "mh_ing_public=ok; app_sid=42");
+            assert_eq!(json["body"], "hello-edge");
+        }
+
+        // 2. Account route: forged header is replaced with verified freshly signed HMAC header.
+        {
+            let stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/s/account/dashboard")
+                .header(header::HOST, "www.itachi.fans")
+                .header(EDGE_AUTH_HEADER, "forged.0.00")
+                .header(header::AUTHORIZATION, "Bearer mh-secret-jwt")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                json["authorization"].is_null(),
+                "verified MeshHarbor Bearer JWT must not leak to upstream"
+            );
+            let hdr = json["edge_auth"].as_str().expect("signed edge_auth");
+            assert!(verify_edge_account_auth(
+                &hmac_key,
+                hdr,
+                route_id,
+                "203.0.113.77",
+                now_unix,
+            ));
+        }
+
+        // 3. Zero-buffered SSE streaming response.
+        {
+            let stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/s/public/sse")
+                .header(header::HOST, "www.itachi.fans")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/event-stream")
+            );
+            let mut body_stream = resp.into_body().into_data_stream();
+            let mut collected = Vec::new();
+            while let Some(chunk) = body_stream.next().await {
+                collected.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(
+                String::from_utf8(collected).unwrap(),
+                "data: event-1\n\ndata: event-2\n\n"
+            );
+        }
+
+        // 4. Full WebSocket `101 Switching Protocols` bidirectional upgrade splice!
+        {
+            let stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/s/public/ws")
+                .header(header::HOST, "www.itachi.fans")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let mut resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+            assert_eq!(
+                resp.headers()
+                    .get("sec-websocket-accept")
+                    .and_then(|v| v.to_str().ok()),
+                Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            );
+            let upgraded = hyper::upgrade::on(&mut resp).await.expect("client upgrade");
+            let mut io = TokioIo::new(upgraded);
+            io.write_all(b"ping-over-ws").await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"echo:ping-over-ws");
+        }
+
+        // 5. Unreachable edge returns 502 Bad Gateway cleanly.
+        {
+            let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_addr = unused.local_addr().unwrap();
+            drop(unused);
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/s/public/health")
+                .body(Body::empty())
+                .unwrap();
+            let resp = forward_to_edge_url(
+                &format!("http://{dead_addr}"),
+                req,
+                "127.0.0.1",
+                "https",
+                "/meshharbor/s/public",
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_router_matches_root_trailing_slash_subpath_and_query() {
+        let edge_addr = spawn_mock_edge().await;
+        let edge_url = Arc::new(format!("http://{edge_addr}"));
+
+        let root_edge = edge_url.clone();
+        let slash_edge = edge_url.clone();
+        let rest_edge = edge_url.clone();
+
+        // Mirror `NetworkState::public_ingress_proxy_router` route registration
+        // verbatim (`/s/{slug}`, `/s/{slug}/`, `/s/{slug}/{*rest}`).
+        let app = Router::new()
+            .route(
+                "/s/{slug}",
+                any(move |Path(slug): Path<String>, req: Request| {
+                    let edge_url = root_edge.clone();
+                    async move {
+                        let prefix = format!("/meshharbor/s/{slug}");
+                        forward_to_edge_url(
+                            &edge_url, req, "198.51.100.1", "https", &prefix, None, false,
+                        )
+                        .await
+                    }
+                }),
+            )
+            .route(
+                "/s/{slug}/",
+                any(move |Path(slug): Path<String>, req: Request| {
+                    let edge_url = slash_edge.clone();
+                    async move {
+                        let prefix = format!("/meshharbor/s/{slug}");
+                        forward_to_edge_url(
+                            &edge_url, req, "198.51.100.1", "https", &prefix, None, false,
+                        )
+                        .await
+                    }
+                }),
+            )
+            .route(
+                "/s/{slug}/{*rest}",
+                any(move |Path((slug, _rest)): Path<(String, String)>, req: Request| {
+                    let edge_url = rest_edge.clone();
+                    async move {
+                        let prefix = format!("/meshharbor/s/{slug}");
+                        forward_to_edge_url(
+                            &edge_url, req, "198.51.100.1", "https", &prefix, None, false,
+                        )
+                        .await
+                    }
+                }),
+            );
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, app).await.unwrap();
+        });
+
+        for uri in ["/s/demo", "/s/demo/", "/s/demo/app.js", "/s/demo/?a=1"] {
+            let stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(header::HOST, "www.itachi.fans")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "path {uri} must match and proxy (not 404)"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["uri"], uri);
+            assert_eq!(json["public_prefix"], "/meshharbor/s/demo");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_preserves_http2_authority_for_host_and_forwarded_host() {
+        let edge_addr = spawn_mock_edge().await;
+        let edge_url = format!("http://{edge_addr}");
+
+        // Simulate an HTTP/2 request where Hyper puts `:authority` on the URI
+        // and omits both `Host` and `X-Forwarded-Host` headers.
+        let req = http::Request::builder()
+            .method(Method::GET)
+            .version(Version::HTTP_2)
+            .uri("https://h2.itachi.fans/s/demo/info?k=v")
+            .body(Body::empty())
+            .unwrap();
+        let resp = forward_to_edge_url(
+            &edge_url,
+            req,
+            "203.0.113.55",
+            "https",
+            "/meshharbor/s/demo",
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["uri"], "/s/demo/info?k=v");
+        assert_eq!(json["host"], "h2.itachi.fans");
+        assert_eq!(json["forwarded_host"], "h2.itachi.fans");
+    }
+
+    #[test]
+    fn misdirected_edge_redirects_to_custom_domain_or_returns_421() {
+        let headers = HeaderMap::new();
+        for (req_uri, expected_location) in [
+            ("/s/demo", "https://app.example.com/"),
+            ("/s/demo/", "https://app.example.com/"),
+            ("/s/demo/?a=1&b=2", "https://app.example.com/?a=1&b=2"),
+            ("/s/demo?a=1", "https://app.example.com/?a=1"),
+            ("/s/demo/lab/tree?token=xyz", "https://app.example.com/lab/tree?token=xyz"),
+        ] {
+            let uri: Uri = req_uri.parse().unwrap();
+            let resp = misdirected_edge_response(&headers, Some("app.example.com"), "demo", &uri);
+            assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT, "{req_uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_location),
+                "{req_uri}"
+            );
+        }
+
+        let uri: Uri = "/s/demo/app".parse().unwrap();
+        let resp = misdirected_edge_response(&headers, None, "demo", &uri);
+        assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+    }
+}

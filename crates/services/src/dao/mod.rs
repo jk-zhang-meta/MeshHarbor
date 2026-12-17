@@ -22,6 +22,7 @@ pub mod overlay_policy;
 pub mod overlay_service;
 pub mod peer_relay_audit;
 pub mod privacy_activity;
+pub mod public_ingress;
 pub mod push_subscription;
 pub mod rc_resume_scope;
 pub mod recording_activity;

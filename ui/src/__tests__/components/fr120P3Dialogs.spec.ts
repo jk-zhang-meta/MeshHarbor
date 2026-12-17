@@ -86,7 +86,6 @@ const DIALOGS = [
   { file: AGENTS, model: 'updateAllDialogOpen', bound: 'fullscreen' },
   { file: AGENTS, model: 'deleteDialogOpen', bound: 'fullscreen' },
   { file: AGENTS, model: 'routesDialogOpen', bound: 'fullscreen' },
-  { file: 'src/components/admin/MembersSection.vue', model: 'rolesDialog', bound: 'fullscreen' },
 ]
 
 describe.each(DIALOGS)('$file, the dialog on $model (FR-120 P3)', ({ file, model, bound }) => {

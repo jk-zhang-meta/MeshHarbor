@@ -100,6 +100,17 @@
           </v-card-text>
         </v-card>
       </v-col>
+      <v-col v-if="caps.has('network')" cols="12" sm="6" md="3">
+        <v-card :to="`/tenant/${tenantId}/public-ingress`" hover data-testid="dash-public-ingress-tile">
+          <v-card-text>
+            <span class="mh-tile-icon mr-3"><v-icon size="18">mdi-web</v-icon></span>
+            <span class="text-subtitle-1 font-weight-medium">{{ t('mh.dash.publicIngress') }}</span>
+            <div class="text-body-2 text-medium-emphasis mt-1">
+              {{ t('mh.dash.publicIngressHint') }}
+            </div>
+          </v-card-text>
+        </v-card>
+      </v-col>
       <v-col cols="12" sm="6" md="3">
         <v-card :to="`/tenant/${tenantId}/admin/members`" hover>
           <v-card-text>

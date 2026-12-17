@@ -37,5 +37,8 @@ pub use native_ssh_authorization::*;
 pub mod overlay_service;
 pub use overlay_service::*;
 
+pub mod public_ingress;
+pub use public_ingress::*;
+
 pub mod vpn;
 pub use vpn::*;

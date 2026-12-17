@@ -343,6 +343,14 @@ async fn publish_or_update_service(
         .find_by_tenant_and_name(tenant_id, &name)
         .await?;
 
+    if let Some(ref svc) = existing
+        && svc.ingress_managed
+    {
+        return Err(ApiError::Conflict(format!(
+            "service '{name}' is managed by a public ingress route and cannot be modified directly"
+        )));
+    }
+
     let (existing_owners, caller_is_existing_gateway) = match &existing {
         Some(svc) => (
             svc.backends
@@ -396,6 +404,7 @@ async fn publish_or_update_service(
                     owner_user_id: gateway_owner_user_id,
                 }],
                 revision: 1,
+                ingress_managed: false,
                 created_at: now,
                 updated_at: now,
             };
@@ -730,6 +739,12 @@ pub async fn delete_self(
         let sid = svc
             .id
             .ok_or_else(|| ApiError::Internal("overlay service missing _id".to_string()))?;
+        if let Some(route) = state.public_ingress.find_by_service_id(sid).await? {
+            return Err(ApiError::Conflict(format!(
+                "service '{name}' is referenced by public ingress route '{}'; delete the public ingress route first",
+                route.slug
+            )));
+        }
         let deleted = state
             .overlay_services
             .delete_by_id_and_revision(tid, sid, svc.revision)
@@ -1034,6 +1049,12 @@ pub async fn delete_admin(
     let sid = svc
         .id
         .ok_or_else(|| ApiError::Internal("overlay service missing _id".to_string()))?;
+    if let Some(route) = state.public_ingress.find_by_service_id(sid).await? {
+        return Err(ApiError::Conflict(format!(
+            "service '{name}' is referenced by public ingress route '{}'; delete the public ingress route first",
+            route.slug
+        )));
+    }
     let deleted = state
         .overlay_services
         .delete_by_id_and_revision(tid, sid, svc.revision)

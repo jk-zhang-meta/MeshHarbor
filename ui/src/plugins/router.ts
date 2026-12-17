@@ -226,6 +226,13 @@ const routes: RouteRecordRaw[] = [
             meta: { module: 'network', titleKey: 'nav.vpn' },
           },
           {
+            // Edge-forwarded Public Ingress console (Zero-Trust HTTPS publishing without exposing device IPs).
+            path: 'public-ingress',
+            name: 'public-ingress',
+            component: () => import('@/views/ingress/PublicIngressView.vue'),
+            meta: { module: 'network', titleKey: 'mh.nav.publicIngress' },
+          },
+          {
             // T8b — full-page interactive 3D device globe; supports `?embed=1&lang=&theme=`
             // for the desktop companion (no app bar / no nav drawer) and normal full-page browsing.
             path: 'network/globe',
@@ -256,14 +263,19 @@ const routes: RouteRecordRaw[] = [
             ],
           },
           {
-            // Calm 3-tab Organization console: Members & Invites | Roles | Policies.
+            // Calm 2-tab Organization console: Members & Invites | Policies.
+            // Legacy `/admin/roles` bookmarks redirect cleanly to Members.
             path: 'admin',
             redirect: { name: 'admin-members' },
             component: () => import('@/views/admin/OrganizationPanel.vue'),
             meta: { titleKey: 'mh.org.title' },
             children: [
               { path: 'members',  name: 'admin-members',  component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.membersInvites' } },
-              { path: 'roles',    name: 'admin-roles',    component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.roles' } },
+              {
+                path: 'roles',
+                name: 'admin-roles',
+                redirect: (to) => ({ name: 'admin-members', params: to.params, query: to.query }),
+              },
               { path: 'settings', name: 'admin-settings', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.policies' } },
               // S4 — the fleet/network sections moved out of Admin; the
               // old paths redirect to their new homes (named redirects keep

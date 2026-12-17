@@ -796,6 +796,9 @@ pub struct OrgCtx {
     pub active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<meshharbor_id::ObjectId>>>,
     /// Unified Smart Mesh VPN runtime manager (primary enrollment only).
     pub vpn: Option<Arc<crate::vpn::VpnRuntimeManager>>,
+    /// Opt-in Edge Public Ingress reverse-proxy supervisor (primary enrollment only;
+    /// `None` on every host without `MESHHARBORD_PUBLIC_INGRESS_BIND`).
+    pub public_ingress: Option<Arc<crate::public_ingress::PublicIngressSupervisor>>,
 }
 
 impl OrgCtx {
@@ -815,6 +818,7 @@ impl OrgCtx {
             live_netmap_applied: Arc::new(AtomicBool::new(false)),
             active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             vpn: None,
+            public_ingress: None,
         }
     }
 
@@ -836,6 +840,7 @@ impl OrgCtx {
             live_netmap_applied: Arc::new(AtomicBool::new(false)),
             active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             vpn: None,
+            public_ingress: None,
         }
     }
 
@@ -843,6 +848,17 @@ impl OrgCtx {
     pub fn with_vpn(mut self, vpn: Arc<crate::vpn::VpnRuntimeManager>) -> Self {
         if self.is_primary {
             self.vpn = Some(vpn);
+        }
+        self
+    }
+
+    /// Attach the opt-in Edge Public Ingress supervisor (primary org only).
+    pub fn with_public_ingress(
+        mut self,
+        public_ingress: Arc<crate::public_ingress::PublicIngressSupervisor>,
+    ) -> Self {
+        if self.is_primary {
+            self.public_ingress = Some(public_ingress);
         }
         self
     }
@@ -2981,6 +2997,16 @@ async fn connect_once(
     let _vpn_sink_guard = (ctx.is_primary && !ctx.unenrolled)
         .then(|| ctx.vpn.as_ref().map(|v| v.attach_ws_sink(outbound_tx.clone())))
         .flatten();
+    // Public Ingress — bind this primary WS connection's outbound channel so
+    // an active Edge Ingress node flushes batched `rc:ingress.telemetry` deltas
+    // every 15s (zero-cost `None` on non-edge hosts).
+    let _public_ingress_sink_guard = (ctx.is_primary && !ctx.unenrolled)
+        .then(|| {
+            ctx.public_ingress
+                .as_ref()
+                .map(|sup| sup.attach_ws_sink(outbound_tx.clone()))
+        })
+        .flatten();
     // FR-139 — GPU telemetry & host-load reporting belong strictly to the
     // primary organization (data is host-global; secondary orgs must neither
     // read host Linux usernames/processes nor inject desktop tray alerts).
@@ -3914,10 +3940,18 @@ async fn connect_once(
                     _ => {}
                 }
                 if let Err(e) = send_msg(&mut ws, &outbound_msg).await {
-                    if let ClientMsg::VpnUsageReport { records, .. } = outbound_msg {
-                        if let Some(vpn) = ctx.vpn.as_ref() {
-                            vpn.requeue_usage_records(records);
+                    match outbound_msg {
+                        ClientMsg::VpnUsageReport { records, .. } => {
+                            if let Some(vpn) = ctx.vpn.as_ref() {
+                                vpn.requeue_usage_records(records);
+                            }
                         }
+                        ClientMsg::PublicIngressTelemetry { reports } => {
+                            if let Some(sup) = ctx.public_ingress.as_ref() {
+                                sup.requeue_telemetry(reports);
+                            }
+                        }
+                        _ => {}
                     }
                     // A failed control-WS write means the connection is
                     // done — warn-and-continue only deferred the cycle to
@@ -8526,6 +8560,23 @@ async fn handle_server_msg(
                         .await;
                     let _ = tx.send(reply).await;
                 });
+            }
+        }
+        ServerMsg::PublicIngressMap {
+            revision,
+            hmac_key_b64,
+            routes,
+        } => {
+            if ctx.is_primary
+                && let Some(sup) = ctx.public_ingress.as_ref()
+            {
+                sup.apply_map(revision, hmac_key_b64, routes);
+            } else {
+                debug!(
+                    revision,
+                    count = routes.len(),
+                    "received public ingress map (edge ingress disabled on this node)"
+                );
             }
         }
 

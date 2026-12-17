@@ -167,6 +167,8 @@ pub mod privacy;
 /// release build. The layout is pure and tested everywhere; the window is
 /// Windows-only.
 pub mod probe_target;
+/// Built-in opt-in Edge Public Ingress reverse proxy (`MESHHARBORD_PUBLIC_INGRESS_BIND`).
+pub mod public_ingress;
 /// Pseudo-terminals for MeshHarbor SSH interactive sessions (P4a, Unix only —
 /// the module gates itself, so the `cfg` here would be redundant).
 pub mod pty;

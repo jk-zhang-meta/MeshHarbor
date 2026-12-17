@@ -27,14 +27,6 @@
         {{ t('mh.org.tabs.membersInvites') }}
       </v-tab>
       <v-tab
-        value="admin-roles"
-        :to="{ name: 'admin-roles', params: { tenantId } }"
-        prepend-icon="mdi-shield-account-outline"
-        data-testid="org-tab-roles"
-      >
-        {{ t('mh.org.tabs.roles') }}
-      </v-tab>
-      <v-tab
         value="admin-settings"
         :to="{ name: 'admin-settings', params: { tenantId } }"
         prepend-icon="mdi-tune-variant"
@@ -80,10 +72,7 @@
       <InviteManageView v-else :tenant-id="tenantId" embedded />
     </template>
 
-    <!-- Tab 2: Roles -->
-    <RolesSection v-else-if="activeTab === 'admin-roles'" :tenant-id="tenantId" />
-
-    <!-- Tab 3: Policies -->
+    <!-- Tab 2: Policies -->
     <SettingsSection v-else-if="activeTab === 'admin-settings'" :tenant-id="tenantId" />
   </v-container>
 </template>
@@ -96,7 +85,6 @@ import { useTenantStore } from '@/stores/tenant'
 import { canManageInvites } from '@/utils/permissions'
 import MembersSection from '@/components/admin/MembersSection.vue'
 import InviteManageView from '@/views/invite/InviteManageView.vue'
-import RolesSection from '@/components/admin/RolesSection.vue'
 import SettingsSection from '@/components/admin/SettingsSection.vue'
 
 type MembersSub = 'members' | 'invites'
@@ -107,7 +95,9 @@ const router = useRouter()
 const tenantStore = useTenantStore()
 
 const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
-const activeTab = computed(() => String(route.name || 'admin-members'))
+const activeTab = computed(() =>
+  route.name === 'admin-settings' ? 'admin-settings' : 'admin-members',
+)
 const canInvite = computed(() =>
   canManageInvites(tenantStore.myPermissions, tenantStore.isOwner),
 )

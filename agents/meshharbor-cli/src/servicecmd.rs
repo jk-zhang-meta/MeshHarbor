@@ -10,7 +10,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use tokio::net::{TcpListener, TcpStream};
 use tunnel_core::localapi::{
-    self, ServiceExposeParams, ServiceExposedInfo, ServiceStatusInfo, ServiceView,
+    self, DEFAULT_PUBLIC_INGRESS_RATE_LIMIT_RPM, PublicIngressExposeParams,
+    PublicIngressExposedInfo, ServiceExposeParams, ServiceExposedInfo, ServiceStatusInfo,
+    ServiceTargetWire, ServiceView,
 };
 
 use crate::localclient::daemon_err;
@@ -33,7 +35,47 @@ impl CliServiceProto {
     }
 }
 
-/// Arguments for `mh expose <TARGET> --name <NAME> [--port <LISTEN_PORT>] [--proto tcp|udp] [--json]`.
+/// Access gate mode for `mh expose --public`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum CliPublicAccessMode {
+    Public,
+    Password,
+    Account,
+}
+
+impl CliPublicAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CliPublicAccessMode::Public => "public",
+            CliPublicAccessMode::Password => "password",
+            CliPublicAccessMode::Account => "account",
+        }
+    }
+}
+
+/// Upstream scheme used by the forwarding edge when dialing the service VIP for `mh expose --public`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum CliUpstreamScheme {
+    #[default]
+    Http,
+    Https,
+    #[value(alias = "https-insecure")]
+    HttpsInsecure,
+}
+
+impl CliUpstreamScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CliUpstreamScheme::Http => "http",
+            CliUpstreamScheme::Https => "https",
+            CliUpstreamScheme::HttpsInsecure => "https_insecure",
+        }
+    }
+}
+
+/// Arguments for `mh expose <TARGET> --name <NAME> [--port <LISTEN_PORT>] [--proto tcp|udp] [--public ...] [--json]`.
 #[derive(Debug, Args)]
 pub struct ExposeArgs {
     /// Target to expose:
@@ -51,6 +93,36 @@ pub struct ExposeArgs {
     /// Service transport protocol (`tcp` or `udp`).
     #[arg(long, value_enum, default_value_t = CliServiceProto::Tcp)]
     pub proto: CliServiceProto,
+    /// Expose publicly via edge-forwarded HTTPS ingress (`https://<base>/s/<slug>/`).
+    #[arg(long)]
+    pub public: bool,
+    /// Public URL path slug (defaults to `--name` when `--public` is passed).
+    #[arg(long, value_name = "SLUG")]
+    pub slug: Option<String>,
+    /// Optional custom domain FQDN for `--public` (e.g. `jupyter.example.com`).
+    #[arg(long, value_name = "FQDN")]
+    pub domain: Option<String>,
+    /// Optional forwarding edge node name or agent ID for `--public`.
+    #[arg(long, value_name = "EDGE_NAME_OR_ID")]
+    pub edge: Option<String>,
+    /// Access gate for `--public` (`public`, `password`, or `account`; defaults to `password` if `--password` is set, otherwise `public`).
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub access: Option<CliPublicAccessMode>,
+    /// Passphrase for `--public` password gate (auto-selects `--access password` when `--access` is omitted).
+    #[arg(long, value_name = "SECRET")]
+    pub password: Option<String>,
+    /// Upstream scheme dialed by the forwarding edge (`http`, `https`, or `https_insecure`).
+    #[arg(long = "upstream-scheme", value_enum, default_value_t = CliUpstreamScheme::Http)]
+    pub upstream_scheme: CliUpstreamScheme,
+    /// Keep the `/meshharbor/s/<slug>` path prefix when forwarding to the upstream backend.
+    #[arg(long = "no-strip-prefix")]
+    pub no_strip_prefix: bool,
+    /// Restrict `--public` access to one or more client IP/CIDR ranges (repeatable).
+    #[arg(long = "allow-ip", value_name = "CIDR")]
+    pub allow_ip: Vec<String>,
+    /// Auto-expire the `--public` route after a human duration (e.g. `1h`, `24h`, `7d`, `30d`, `3600s`).
+    #[arg(long, value_name = "DURATION")]
+    pub expires: Option<String>,
     /// Emit raw JSON instead of a human-readable summary.
     #[arg(long)]
     pub json: bool,
@@ -304,8 +376,228 @@ pub fn parse_listen_addr(raw: &str) -> Result<SocketAddr> {
     bail!("invalid --listen address {raw:?}: expected <IP>:<PORT>, :<PORT>, or <PORT>");
 }
 
+/// Parse a human-friendly `--expires` duration (`3600s`, `15m`, `1h`, `24h`, `7d`, `30d`, `2w`)
+/// into seconds.
+pub fn parse_expires_duration(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("--expires duration cannot be empty");
+    }
+    let unit = s.chars().last().unwrap();
+    if !unit.is_ascii_alphabetic() {
+        bail!(
+            "invalid --expires duration {raw:?}: expected a positive integer followed by s, m, h, d, or w (e.g. 1h, 24h, 7d, 30d, 3600s)"
+        );
+    }
+    let num_str = &s[..s.len() - unit.len_utf8()];
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "invalid --expires duration {raw:?}: expected a positive integer followed by s, m, h, d, or w"
+        );
+    }
+    let value = num_str
+        .parse::<u64>()
+        .with_context(|| format!("invalid --expires duration {raw:?}"))?;
+    if value == 0 {
+        bail!("--expires duration {raw:?} must be greater than zero");
+    }
+    let mult: u64 = match unit.to_ascii_lowercase() {
+        's' => 1,
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        'w' => 604_800,
+        _ => bail!(
+            "unsupported --expires unit in {raw:?}: expected s, m, h, d, or w (e.g. 1h, 24h, 7d, 30d, 3600s)"
+        ),
+    };
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| anyhow!("--expires duration {raw:?} overflows maximum supported duration"))
+}
+
+fn parsed_target_to_wire(parsed: &ParsedExposeTarget) -> Result<ServiceTargetWire> {
+    match parsed.target_kind {
+        "loopback" => Ok(ServiceTargetWire::Loopback {
+            port: parsed.target_port.unwrap_or(parsed.listen_port),
+            bind_ip: parsed.target_host.clone(),
+        }),
+        "unix_socket" => Ok(ServiceTargetWire::UnixSocket {
+            path: parsed
+                .target_path
+                .clone()
+                .ok_or_else(|| anyhow!("missing unix_socket path"))?,
+        }),
+        "lan" => Ok(ServiceTargetWire::Lan {
+            host: parsed
+                .target_host
+                .clone()
+                .ok_or_else(|| anyhow!("missing LAN target host"))?,
+            port: parsed.target_port.unwrap_or(parsed.listen_port),
+        }),
+        other => bail!("unsupported target kind {other:?}"),
+    }
+}
+
+fn validate_private_expose_args(args: &ExposeArgs) -> Result<()> {
+    if args.slug.is_some()
+        || args.domain.is_some()
+        || args.edge.is_some()
+        || args.access.is_some()
+        || args.password.is_some()
+        || args.upstream_scheme != CliUpstreamScheme::Http
+        || args.no_strip_prefix
+        || !args.allow_ip.is_empty()
+        || args.expires.is_some()
+    {
+        bail!(
+            "--slug, --domain, --edge, --access, --password, --upstream-scheme, --no-strip-prefix, --allow-ip, and --expires require --public"
+        );
+    }
+    Ok(())
+}
+
+/// Validate and build [`PublicIngressExposeParams`] from `mh expose --public` CLI flags.
+pub fn build_public_ingress_expose_params(
+    args: &ExposeArgs,
+) -> Result<(PublicIngressExposeParams, ParsedExposeTarget)> {
+    if args.proto == CliServiceProto::Udp {
+        bail!(
+            "--public cannot be used with --proto udp (Public Ingress only supports HTTP/HTTPS/WS/SSE over TCP)"
+        );
+    }
+    let name = validate_service_name(&args.name)?;
+    let parsed = parse_expose_target_for_proto(&args.target, args.port, args.proto)?;
+    let target = parsed_target_to_wire(&parsed)?;
+
+    let slug = match args.slug.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("--slug cannot be empty");
+            }
+            if trimmed.chars().any(char::is_whitespace)
+                || trimmed.chars().any(char::is_control)
+                || trimmed.contains(['/', '\\', '?', '#', '@'])
+            {
+                bail!("invalid --slug {raw:?}");
+            }
+            trimmed.to_string()
+        }
+        None => name.clone(),
+    };
+
+    let custom_domain = match args.domain.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("--domain cannot be empty");
+            }
+            if trimmed.contains("://")
+                || trimmed.contains(['/', '\\', '?', '#', '@'])
+                || trimmed.chars().any(char::is_whitespace)
+                || trimmed.chars().any(char::is_control)
+            {
+                bail!("invalid --domain {raw:?}: expected a bare FQDN like app.example.com");
+            }
+            Some(trimmed.to_ascii_lowercase())
+        }
+        None => None,
+    };
+
+    let edge = match args.edge.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                bail!("invalid --edge {raw:?}");
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    if let Some(ref pw) = args.password
+        && pw.is_empty()
+    {
+        bail!("--password cannot be empty");
+    }
+
+    let (access_mode, password) = match (args.access, args.password.clone()) {
+        (None, None) => (CliPublicAccessMode::Public, None),
+        (None, Some(pw)) => (CliPublicAccessMode::Password, Some(pw)),
+        (Some(CliPublicAccessMode::Public), None) => (CliPublicAccessMode::Public, None),
+        (Some(CliPublicAccessMode::Public), Some(_)) => {
+            bail!(
+                "--password cannot be combined with --access public (omit --access or pass --access password)"
+            );
+        }
+        (Some(CliPublicAccessMode::Password), Some(pw)) => (CliPublicAccessMode::Password, Some(pw)),
+        (Some(CliPublicAccessMode::Password), None) => {
+            bail!("--access password requires --password <SECRET>");
+        }
+        (Some(CliPublicAccessMode::Account), None) => (CliPublicAccessMode::Account, None),
+        (Some(CliPublicAccessMode::Account), Some(_)) => {
+            bail!("--password cannot be combined with --access account");
+        }
+    };
+
+    let mut ip_allowlist = Vec::with_capacity(args.allow_ip.len());
+    for raw in &args.allow_ip {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(char::is_whitespace)
+            || trimmed.chars().any(char::is_control)
+        {
+            bail!("invalid --allow-ip entry {raw:?}");
+        }
+        ip_allowlist.push(trimmed.to_string());
+    }
+
+    let expires_in_secs = args
+        .expires
+        .as_deref()
+        .map(parse_expires_duration)
+        .transpose()?;
+
+    Ok((
+        PublicIngressExposeParams {
+            service_name: name.clone(),
+            display_name: name,
+            slug,
+            custom_domain,
+            target,
+            listen_port: parsed.listen_port,
+            edge,
+            upstream_scheme: args.upstream_scheme.as_str().to_string(),
+            strip_prefix: !args.no_strip_prefix,
+            access_mode: access_mode.as_str().to_string(),
+            password,
+            ip_allowlist,
+            rate_limit_rpm: DEFAULT_PUBLIC_INGRESS_RATE_LIMIT_RPM,
+            expires_in_secs,
+        },
+        parsed,
+    ))
+}
+
 /// Execute `mh expose`.
 pub async fn run_expose(args: ExposeArgs) -> Result<()> {
+    if args.public {
+        let (params, parsed) = build_public_ingress_expose_params(&args)?;
+        let mut client = localapi::connect().await.map_err(daemon_err)?;
+        let info = client
+            .public_ingress_expose(params)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        } else {
+            print!("{}", format_public_expose_summary(&info, &parsed));
+        }
+        return Ok(());
+    }
+
+    validate_private_expose_args(&args)?;
     let name = validate_service_name(&args.name)?;
     let parsed = parse_expose_target_for_proto(&args.target, args.port, args.proto)?;
     let mut client = localapi::connect().await.map_err(daemon_err)?;
@@ -682,24 +974,28 @@ where
     Ok(())
 }
 
-/// Format concise `mh expose` output (pure).
-pub fn format_expose_summary(info: &ServiceExposedInfo, parsed: &ParsedExposeTarget) -> String {
-    let target_desc = match parsed.target_kind {
+fn format_parsed_target_desc(parsed: &ParsedExposeTarget, listen_port: u16) -> String {
+    match parsed.target_kind {
         "loopback" => match parsed.target_host.as_deref() {
             Some(h) if h.contains(':') && !h.starts_with('[') => {
-                format!("[{h}]:{}", parsed.target_port.unwrap_or(info.listen_port))
+                format!("[{h}]:{}", parsed.target_port.unwrap_or(listen_port))
             }
-            Some(h) => format!("{h}:{}", parsed.target_port.unwrap_or(info.listen_port)),
-            None => format!("127.0.0.1:{}", parsed.target_port.unwrap_or(info.listen_port)),
+            Some(h) => format!("{h}:{}", parsed.target_port.unwrap_or(listen_port)),
+            None => format!("127.0.0.1:{}", parsed.target_port.unwrap_or(listen_port)),
         },
         "unix_socket" => format!("unix:{}", parsed.target_path.as_deref().unwrap_or("")),
         "lan" => format!(
             "{}:{}",
             parsed.target_host.as_deref().unwrap_or(""),
-            parsed.target_port.unwrap_or(info.listen_port)
+            parsed.target_port.unwrap_or(listen_port)
         ),
         other => other.to_string(),
-    };
+    }
+}
+
+/// Format concise `mh expose` output (pure).
+pub fn format_expose_summary(info: &ServiceExposedInfo, parsed: &ParsedExposeTarget) -> String {
+    let target_desc = format_parsed_target_desc(parsed, info.listen_port);
     let mut out = String::new();
     let _ = writeln!(out, "service exposed: {} (rev {})", info.name, info.revision);
     let _ = writeln!(out, "  fqdn       {}:{}", info.fqdn, info.listen_port);
@@ -717,6 +1013,81 @@ pub fn format_expose_summary(info: &ServiceExposedInfo, parsed: &ParsedExposeTar
         out,
         "  isolation  permanent org devices only (temporary guests excluded)"
     );
+    out
+}
+
+/// Format concise `mh expose --public` output (pure).
+pub fn format_public_expose_summary(
+    info: &PublicIngressExposedInfo,
+    parsed: &ParsedExposeTarget,
+) -> String {
+    let target_desc = format_parsed_target_desc(parsed, info.listen_port);
+    let edge_label = if info.edge_display_name.trim().is_empty() {
+        "default edge"
+    } else {
+        info.edge_display_name.trim()
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "public ingress exposed: {} (rev {})",
+        info.slug, info.revision
+    );
+    let _ = writeln!(out, "  public url {}", info.public_url);
+    if let Some(domain_url) = info
+        .custom_domain_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            info.custom_domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!("https://{d}/"))
+        })
+    {
+        let _ = writeln!(out, "  domain     {domain_url}");
+    }
+    if let Some(domain) = info
+        .custom_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(edge_ip) = info
+            .edge_public_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(
+                out,
+                "  dns hint   point A record {domain} -> {edge_ip} (or CNAME to edge host)"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  dns hint   point DNS A/CNAME for {domain} to edge {edge_label}"
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "  path       Public HTTPS → Edge ({edge_label}) → Overlay VIP ({}:{}) → {target_desc}",
+        info.vip_v4, info.listen_port
+    );
+    let expiry = match info
+        .expires_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ts) => format!("expires {ts}"),
+        None => "permanent".to_string(),
+    };
+    let _ = writeln!(out, "  access     {} ({expiry})", info.access_mode);
     out
 }
 
@@ -1218,5 +1589,247 @@ mod tests {
         let err2 = fwd_task2.await.unwrap().unwrap_err();
         assert!(err2.to_string().contains("no longer available"), "{err2}");
         assert_eq!(dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn parse_expires_duration_accepts_valid_and_rejects_invalid() {
+        assert_eq!(parse_expires_duration("3600s").unwrap(), 3_600);
+        assert_eq!(parse_expires_duration("15m").unwrap(), 900);
+        assert_eq!(parse_expires_duration("1h").unwrap(), 3_600);
+        assert_eq!(parse_expires_duration("24h").unwrap(), 86_400);
+        assert_eq!(parse_expires_duration("7d").unwrap(), 604_800);
+        assert_eq!(parse_expires_duration("30d").unwrap(), 2_592_000);
+        assert_eq!(parse_expires_duration("2w").unwrap(), 1_209_600);
+        assert_eq!(parse_expires_duration(" 1H ").unwrap(), 3_600);
+
+        for invalid in [
+            "",
+            "   ",
+            "0s",
+            "0h",
+            "0d",
+            "-1h",
+            "1.5h",
+            "3600",
+            "7x",
+            "abc",
+            "h",
+            "99999999999999999999d",
+        ] {
+            assert!(
+                parse_expires_duration(invalid).is_err(),
+                "expected invalid duration {invalid:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn expose_cli_parses_public_flags_and_validates_combinations() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestExposeCli {
+            #[command(flatten)]
+            expose: ExposeArgs,
+        }
+
+        // Private expose stays 100% backwards-compatible.
+        let priv_cli =
+            TestExposeCli::try_parse_from(["mh-expose", "5432", "--name", "pg"]).unwrap();
+        assert!(!priv_cli.expose.public);
+        validate_private_expose_args(&priv_cli.expose).unwrap();
+
+        // Public-only flags without --public must be rejected cleanly.
+        let missing_public = TestExposeCli::try_parse_from([
+            "mh-expose",
+            "8888",
+            "--name",
+            "jupyter",
+            "--password",
+            "secret",
+        ])
+        .unwrap();
+        assert!(validate_private_expose_args(&missing_public.expose).is_err());
+
+        // --public + --password without --access auto-defaults to "password" and slug defaults to name.
+        let pw_cli = TestExposeCli::try_parse_from([
+            "mh-expose",
+            "8888",
+            "--name",
+            "jupyter",
+            "--public",
+            "--password",
+            "s3cr3t",
+        ])
+        .unwrap();
+        let (params, parsed) = build_public_ingress_expose_params(&pw_cli.expose).unwrap();
+        assert_eq!(params.service_name, "jupyter");
+        assert_eq!(params.display_name, "jupyter");
+        assert_eq!(params.slug, "jupyter");
+        assert_eq!(params.access_mode, "password");
+        assert_eq!(params.password.as_deref(), Some("s3cr3t"));
+        assert_eq!(params.upstream_scheme, "http");
+        assert!(params.strip_prefix);
+        assert_eq!(params.listen_port, 8888);
+        assert_eq!(
+            params.target,
+            ServiceTargetWire::Loopback {
+                port: 8888,
+                bind_ip: None,
+            }
+        );
+        assert_eq!(parsed.target_kind, "loopback");
+
+        // Full flag set.
+        let full_cli = TestExposeCli::try_parse_from([
+            "mh-expose",
+            "192.168.10.50:8443",
+            "--name",
+            "grafana",
+            "--port",
+            "443",
+            "--public",
+            "--slug",
+            "ops-grafana",
+            "--domain",
+            "Grafana.Itachi.Fans",
+            "--edge",
+            "isvoro-hk",
+            "--access",
+            "account",
+            "--upstream-scheme",
+            "https_insecure",
+            "--no-strip-prefix",
+            "--allow-ip",
+            "203.0.113.0/24",
+            "--allow-ip",
+            "198.51.100.10/32",
+            "--expires",
+            "7d",
+        ])
+        .unwrap();
+        let (full_params, _) = build_public_ingress_expose_params(&full_cli.expose).unwrap();
+        assert_eq!(full_params.slug, "ops-grafana");
+        assert_eq!(
+            full_params.custom_domain.as_deref(),
+            Some("grafana.itachi.fans")
+        );
+        assert_eq!(full_params.edge.as_deref(), Some("isvoro-hk"));
+        assert_eq!(full_params.access_mode, "account");
+        assert_eq!(full_params.password, None);
+        assert_eq!(full_params.upstream_scheme, "https_insecure");
+        assert!(!full_params.strip_prefix);
+        assert_eq!(full_params.listen_port, 443);
+        assert_eq!(
+            full_params.target,
+            ServiceTargetWire::Lan {
+                host: "192.168.10.50".into(),
+                port: 8443,
+            }
+        );
+        assert_eq!(
+            full_params.ip_allowlist,
+            vec!["203.0.113.0/24".to_string(), "198.51.100.10/32".to_string()]
+        );
+        assert_eq!(full_params.expires_in_secs, Some(604_800));
+
+        // Reject --public with --proto udp.
+        let udp_cli = TestExposeCli::try_parse_from([
+            "mh-expose",
+            "5353",
+            "--name",
+            "dns",
+            "--proto",
+            "udp",
+            "--public",
+        ])
+        .unwrap();
+        let udp_err = build_public_ingress_expose_params(&udp_cli.expose).unwrap_err();
+        assert!(udp_err.to_string().contains("udp"), "{udp_err}");
+
+        // Reject --access password without --password.
+        let no_pw_cli = TestExposeCli::try_parse_from([
+            "mh-expose",
+            "8888",
+            "--name",
+            "jupyter",
+            "--public",
+            "--access",
+            "password",
+        ])
+        .unwrap();
+        let no_pw_err = build_public_ingress_expose_params(&no_pw_cli.expose).unwrap_err();
+        assert!(no_pw_err.to_string().contains("--password"), "{no_pw_err}");
+
+        // Reject --access public paired with --password.
+        let conflict_cli = TestExposeCli::try_parse_from([
+            "mh-expose",
+            "8888",
+            "--name",
+            "jupyter",
+            "--public",
+            "--access",
+            "public",
+            "--password",
+            "oops",
+        ])
+        .unwrap();
+        assert!(build_public_ingress_expose_params(&conflict_cli.expose).is_err());
+    }
+
+    #[test]
+    fn format_public_expose_summary_renders_url_domain_dns_hint_path_and_access() {
+        let parsed = parse_expose_target("8888", None).unwrap();
+        let info = PublicIngressExposedInfo {
+            id: "676000000000000000000001".into(),
+            slug: "siat63-jupyter".into(),
+            public_url: "https://www.itachi.fans/meshharbor/s/siat63-jupyter/".into(),
+            custom_domain: Some("jupyter.itachi.fans".into()),
+            custom_domain_url: Some("https://jupyter.itachi.fans/".into()),
+            edge_display_name: "Isvoro(HK)".into(),
+            edge_public_ip: Some("38.76.210.186".into()),
+            vip_v4: "100.65.72.41".into(),
+            listen_port: 8888,
+            access_mode: "password".into(),
+            expires_at: Some("2026-12-24T12:00:00Z".into()),
+            revision: 4,
+        };
+        let rendered = format_public_expose_summary(&info, &parsed);
+        assert!(
+            rendered.contains("https://www.itachi.fans/meshharbor/s/siat63-jupyter/"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("https://jupyter.itachi.fans/"), "{rendered}");
+        assert!(rendered.contains("38.76.210.186"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "Public HTTPS → Edge (Isvoro(HK)) → Overlay VIP (100.65.72.41:8888) → 127.0.0.1:8888"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("password (expires 2026-12-24T12:00:00Z)"),
+            "{rendered}"
+        );
+
+        // Minimal public route without custom domain or expiry.
+        let minimal = PublicIngressExposedInfo {
+            id: "676000000000000000000002".into(),
+            slug: "demo".into(),
+            public_url: "https://www.itachi.fans/meshharbor/s/demo/".into(),
+            custom_domain: None,
+            custom_domain_url: None,
+            edge_display_name: "Isvoro(HK)".into(),
+            edge_public_ip: None,
+            vip_v4: "100.65.72.42".into(),
+            listen_port: 3000,
+            access_mode: "public".into(),
+            expires_at: None,
+            revision: 1,
+        };
+        let parsed_min = parse_expose_target("3000", None).unwrap();
+        let min_out = format_public_expose_summary(&minimal, &parsed_min);
+        assert!(!min_out.contains("dns hint"), "{min_out}");
+        assert!(min_out.contains("public (permanent)"), "{min_out}");
     }
 }

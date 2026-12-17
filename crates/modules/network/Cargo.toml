@@ -35,14 +35,21 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 blake3 = "1"
+bytes = "1"
 chrono.workspace = true
 dashmap.workspace = true
 hex.workspace = true
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "client-legacy"] }
 # Subnet / static-endpoint validation in the overlay ACL and relay routes (not a workspace dep).
 ipnet = "2"
 rand.workspace = true
 # FR-115 P4b — the pattern subscription to coturn's statistics DB.
 redis.workspace = true
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"

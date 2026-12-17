@@ -6582,6 +6582,17 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
     {
         return;
     }
+    if let Some(edge_agent_id) =
+        crate::public_ingress::parse_public_ingress_sync_edge_id(ctrl, state.core.db.name())
+    {
+        crate::public_ingress::broadcast_public_ingress_map_for_edge_local(state, edge_agent_id)
+            .await;
+        debug!(
+            %edge_agent_id,
+            "overlay: public ingress map sync applied from another pod"
+        );
+        return;
+    }
     let Some(tid) = ctrl
         .get("tenant_id")
         .and_then(|v| v.as_str())

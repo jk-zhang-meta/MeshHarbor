@@ -6286,13 +6286,24 @@ async fn run_cmd(
         overlay_view_tx.subscribe(),
         Some((config_path.clone(), cfg_write_lock.clone())),
     );
-    let primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
+    // Built-in Edge Public Ingress reverse proxy: strictly opt-in via
+    // `MESHHARBORD_PUBLIC_INGRESS_BIND` (zero-cost `None` on all non-edge hosts).
+    let public_ingress_sup =
+        meshharbord::public_ingress::PublicIngressSupervisor::start_from_env(
+            overlay_view_tx.subscribe(),
+            shutdown_rx.clone(),
+        )
+        .await;
+    let mut primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
         .with_renewal(token_renewal)
         .with_supervision(supervision)
         .with_retired(primary_retired_flag.clone())
         .with_active_rc_sessions(primary_rc_session_ids.clone())
         .with_vpn(vpn_mgr.clone())
         .unenrolled(unenrolled_worker);
+    if let Some(ref sup) = public_ingress_sup {
+        primary_ctx = primary_ctx.with_public_ingress(sup.clone());
+    }
     let mut org_spawns: Vec<OrgSpawn> = Vec::new();
     // Multi-org — every secondary org.s live overlay view, so `peers` can
     // report all orgs (the receivers used to be dropped on the floor).
@@ -7252,6 +7263,9 @@ async fn run_cmd(
             }
             if let Ok(Err(e)) = res {
                 if !restarting {
+                    if let Some(ref sup) = public_ingress_sup {
+                        sup.shutdown().await;
+                    }
                     vpn_mgr.shutdown().await;
                     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                     meshharbord::overlay_cache::flush_pending_for_shutdown().await;
@@ -7345,6 +7359,9 @@ async fn run_cmd(
     }
     crash_drain_task.abort();
     localapi_task.abort();
+    if let Some(ref sup) = public_ingress_sup {
+        sup.shutdown().await;
+    }
     vpn_mgr.shutdown().await;
     #[cfg(target_os = "macos")]
     tcc_recovery_task.abort();

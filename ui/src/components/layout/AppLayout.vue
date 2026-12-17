@@ -156,6 +156,13 @@
           data-testid="nav-vpn"
         />
         <v-list-item
+          v-if="caps.has('network')"
+          :to="`/tenant/${tenantId}/public-ingress`"
+          prepend-icon="mdi-web"
+          :title="t('mh.nav.publicIngress')"
+          data-testid="nav-public-ingress"
+        />
+        <v-list-item
           v-if="showFleetNav && caps.has('network')"
           :to="`/tenant/${tenantId}/network/servers`"
           :active="isNetworkActive"

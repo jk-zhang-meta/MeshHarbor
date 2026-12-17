@@ -24,6 +24,8 @@ pub struct MemberResponse {
     pub email: String,
     pub role_ids: Vec<String>,
     pub joined_at: String,
+    /// Authoritative Platform SuperAdmin membership (`MESHHARBOR__STATS__PLATFORM_ADMINS`).
+    pub is_platform_admin: bool,
 }
 
 /// FR-11 members-grid params. Flat on purpose — never `#[serde(flatten)]
@@ -121,6 +123,10 @@ pub async fn list_members(
                 email: f.map(|f| f.email.clone()).unwrap_or_default(),
                 role_ids: m.role_ids.iter().map(|r| r.to_hex()).collect(),
                 joined_at: m.joined_at.to_rfc3339_utc(),
+                is_platform_admin: meshharbor_core::guards::is_platform_admin(
+                    &state.core,
+                    m.user_id,
+                ),
             }
         })
         .collect();

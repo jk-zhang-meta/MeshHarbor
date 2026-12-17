@@ -51,23 +51,8 @@
         {{ membersStore.error }}
       </v-alert>
 
-      <!-- Role chips + the assignment dialog need the role list; a failed
-           role fetch must not masquerade as "member has no roles". -->
-      <v-alert
-        v-if="roleStore.error"
-        type="error"
-        variant="tonal"
-        closable
-        class="mb-4"
-        @click:close="roleStore.error = null"
-      >
-        {{ t('mh.members.rolesFailed', { error: roleStore.error }) }}
-      </v-alert>
-
       <p class="text-body-2 text-medium-emphasis mb-4">
-        <i18n-t keypath="mh.members.intro" tag="span" scope="global">
-          <template #perm><span class="font-weight-medium">{{ permissionLabel('MANAGE_ROLES') }}</span></template>
-        </i18n-t>
+        {{ t('mh.members.intro') }}
       </p>
 
       <v-data-table-server
@@ -85,9 +70,8 @@
         :mobile="xs"
         @update:options="onGridOptions"
       >
-        <!-- FR-120 P4 — on a phone a member is one line, their name and roles,
-             and a tap opens the email, the join date and the actions. Every
-             column stacked made a member about 250 px. -->
+        <!-- FR-120 P4 — on a phone a member is one line: their name and
+             2-tier access badge, and a tap opens email, join date and actions. -->
         <template v-if="xs" #item="{ item }">
           <tr class="v-data-table__tr" :class="{ 'stack-open': isOpen(item.id) }">
             <td class="v-data-table__td stack-row">
@@ -100,10 +84,19 @@
               >
                 <span class="stack-toggle__text">
                   <span class="font-weight-medium">{{ item.display_name || $t('mh.phone.unknownMember') }}</span>
-                  <span class="text-caption text-medium-emphasis">
-                    · {{ rolesOf(item).map((r) => r.name).join(', ') || $t('mh.phone.noRole') }}
-                  </span>
                 </span>
+                <v-chip
+                  size="x-small"
+                  variant="tonal"
+                  :color="isSuperAdmin(item) ? 'warning' : undefined"
+                  :prepend-icon="isSuperAdmin(item) ? 'mdi-shield-crown-outline' : 'mdi-account-outline'"
+                  class="flex-shrink-0"
+                  :class="{ 'font-weight-medium': isSuperAdmin(item) }"
+                  data-testid="member-tier-chip"
+                  :data-tier="isSuperAdmin(item) ? 'super_admin' : 'user'"
+                >
+                  {{ tierLabel(item) }}
+                </v-chip>
                 <v-icon size="small" class="flex-shrink-0" aria-hidden="true">
                   {{ isOpen(item.id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
                 </v-icon>
@@ -113,21 +106,19 @@
                 <div class="text-body-2 member-email">{{ item.email || '—' }}</div>
                 <div class="text-caption text-medium-emphasis">{{ $t('mh.phone.joinedOn', { when: joinedLabel(item.joined_at) }) }}</div>
                 <div class="d-flex flex-wrap align-center ga-1 mt-1">
-                  <v-btn size="small" variant="tonal" prepend-icon="mdi-shield-account" @click="openRolesDialog(item)">
-                    {{ $t('mh.members.col.roles') }}
-                  </v-btn>
                   <v-btn
-                    v-if="item.user_id !== ownerId"
+                    v-if="canRemoveMember(item)"
                     size="small"
                     variant="text"
                     color="error"
                     :prepend-icon="item.user_id === myUserId ? 'mdi-exit-run' : 'mdi-account-remove'"
+                    data-testid="member-remove-btn"
                     @click="askRemove(item)"
                   >
                     {{ item.user_id === myUserId ? $t('mh.members.leave') : $t('mh.members.remove') }}
                   </v-btn>
                   <!-- The tooltip a desktop shows on the crown, as text. -->
-                  <span v-else class="text-caption text-medium-emphasis">
+                  <span v-else-if="isTenantOwner(item)" class="text-caption text-medium-emphasis" data-testid="member-owner-locked">
                     <v-icon size="small" aria-hidden="true">mdi-crown</v-icon>
                     {{ $t('mh.members.ownerFixed') }}
                   </span>
@@ -147,48 +138,44 @@
           <span v-else class="text-caption text-medium-emphasis">—</span>
         </template>
         <template #item.roles="{ item }">
-          <template v-if="item.role_ids.length">
-            <v-chip
-              v-for="role in rolesOf(item)"
-              :key="role.id"
-              size="x-small"
-              variant="tonal"
-              class="mr-1 mb-1"
-              :style="chipStyle(role)"
-            >
-              {{ role.name }}
-            </v-chip>
-          </template>
-          <span v-else class="text-caption text-medium-emphasis">—</span>
+          <v-chip
+            size="x-small"
+            variant="tonal"
+            :color="isSuperAdmin(item) ? 'warning' : undefined"
+            :prepend-icon="isSuperAdmin(item) ? 'mdi-shield-crown-outline' : 'mdi-account-outline'"
+            :class="{ 'font-weight-medium': isSuperAdmin(item) }"
+            data-testid="member-tier-chip"
+            :data-tier="isSuperAdmin(item) ? 'super_admin' : 'user'"
+          >
+            {{ tierLabel(item) }}
+          </v-chip>
         </template>
         <template #item.joined_at="{ item }">
           {{ joinedLabel(item.joined_at) }}
         </template>
         <template #item.actions="{ item }">
           <div class="text-no-wrap">
+            <!-- Organization owners cannot be removed (409 server-side); removing
+                 YOURSELF is "leave" and kicking others requires KICK_MEMBERS. -->
             <v-btn
-              size="small"
-              variant="text"
-              prepend-icon="mdi-shield-account"
-              @click="openRolesDialog(item)"
-            >
-              {{ t('mh.members.col.roles') }}
-            </v-btn>
-            <!-- The owner is unremovable (server 409s as the backstop);
-                 removing YOURSELF is "leave". -->
-            <v-btn
-              v-if="item.user_id !== ownerId"
+              v-if="canRemoveMember(item)"
               size="small"
               variant="text"
               color="error"
               :prepend-icon="item.user_id === myUserId ? 'mdi-exit-run' : 'mdi-account-remove'"
+              data-testid="member-remove-btn"
               @click="askRemove(item)"
             >
               {{ item.user_id === myUserId ? t('mh.members.leave') : t('mh.members.remove') }}
             </v-btn>
-            <v-tooltip v-else :text="t('mh.members.ownerFixed')" location="top">
+            <v-tooltip v-else-if="isTenantOwner(item)" :text="t('mh.members.ownerFixed')" location="top">
               <template #activator="{ props: tipProps }">
-                <v-icon v-bind="tipProps" size="small" class="ml-2 text-medium-emphasis">
+                <v-icon
+                  v-bind="tipProps"
+                  size="small"
+                  class="ml-2 text-medium-emphasis"
+                  data-testid="member-owner-locked"
+                >
                   mdi-crown
                 </v-icon>
               </template>
@@ -244,80 +231,17 @@
     confirm-color="error"
     @confirm="doRemove"
   />
-
-  <!-- Per-member role assignment. FR-120 P3 — full screen on a phone, with
-       its own close; the title wraps, so whose roles these are stays legible. -->
-  <v-dialog v-model="rolesDialog" max-width="500" scrollable :fullscreen="fullscreen">
-    <v-card>
-      <v-card-title class="d-flex align-center ga-2">
-        <span class="text-wrap" style="min-width: 0">{{ t('mh.members.rolesTitle', { name: dialogMember?.display_name }) }}</span>
-        <v-spacer />
-        <v-btn icon="mdi-close" size="small" variant="text" :aria-label="t('common.close')" @click="rolesDialog = false" />
-      </v-card-title>
-      <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" density="compact" class="mb-4">
-          {{ dialogError }}
-        </v-alert>
-
-        <p v-if="roleStore.error" class="text-error">
-          {{ t('mh.members.rolesUnloaded', { error: roleStore.error }) }}
-        </p>
-        <p v-else-if="roleStore.roles.length === 0" class="text-medium-emphasis">
-          {{ t('mh.members.noRoles') }}
-        </p>
-
-        <v-list v-else density="compact">
-          <v-list-item v-for="role in sortedRoles" :key="role.id" class="px-0">
-            <template #prepend>
-              <!-- v-checkbox-btn has no `loading` prop (silent no-op) — the
-                   in-flight row shows an explicit spinner instead. -->
-              <v-progress-circular
-                v-if="busyRoleId === role.id"
-                indeterminate
-                size="20"
-                width="2"
-                class="mx-3"
-              />
-              <v-checkbox-btn
-                v-else
-                :model-value="memberHasRole(role.id)"
-                :disabled="busyRoleId !== null"
-                @update:model-value="toggleRole(role, $event as boolean)"
-              />
-            </template>
-            <v-list-item-title>
-              <span
-                class="role-dot mr-2"
-                :style="{ backgroundColor: roleStore.colorHex(role.color) || 'rgb(var(--v-theme-on-surface-variant))' }"
-              />
-              {{ role.name }}
-              <v-chip v-if="role.is_default" size="x-small" variant="tonal" class="ml-1">{{ t('mh.roles.default') }}</v-chip>
-            </v-list-item-title>
-            <v-list-item-subtitle v-if="role.description">
-              {{ role.description }}
-            </v-list-item-subtitle>
-          </v-list-item>
-        </v-list>
-      </v-card-text>
-      <v-card-actions>
-        <v-spacer />
-        <v-btn variant="text" @click="rolesDialog = false">{{ t('mh.members.done') }}</v-btn>
-      </v-card-actions>
-    </v-card>
-  </v-dialog>
 </template>
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useMembersStore, type Member } from '@/stores/members'
-import { useRoleStore, type Role } from '@/stores/role'
 import { useTenantStore } from '@/stores/tenant'
 import { useAuthStore } from '@/stores/auth'
 import { useValidation } from '@/composables/useValidation'
-import { canManageInvites, permissionLabel } from '@/utils/permissions'
+import { PERMISSION_FLAGS, canManageInvites, hasPermission } from '@/utils/permissions'
 import { useGridColumns } from '@/composables/useGridColumns'
-import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { useOpenRows } from '@/composables/useOpenRows'
 import GridColumnPickerDialog from '@/components/common/GridColumnPickerDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -328,22 +252,41 @@ const { t, locale } = useI18n()
 const props = defineProps<{ tenantId: string }>()
 
 const membersStore = useMembersStore()
-const roleStore = useRoleStore()
 const tenantStore = useTenantStore()
 const auth = useAuthStore()
 const { rules } = useValidation()
 // FR-116 — below 600 px each member is a stacked row (Vuetify's mobile
-// rows, from the same headers): the Roles column and the Roles / Remove
-// actions were behind a sideways scroll inside the table.
+// rows, from the same headers).
 const { xs } = useDisplay()
 // FR-120 P4 — on a phone a member is one line until tapped.
 const { isOpen, toggle } = useOpenRows<string>()
-// FR-120 P3 — a member's roles dialog covers the screen below 600 px.
-const { fullscreen } = useResponsiveDialog()
+
+const KICK_MEMBERS_BIT = PERMISSION_FLAGS.find((f) => f.key === 'KICK_MEMBERS')?.bit ?? 1 << 4
 
 const myUserId = computed(() => auth.user?.id)
-const ownerId = computed(() => tenantStore.current?.owner_id)
-const canAdd = computed(() => canManageInvites(tenantStore.myPermissions, tenantStore.isOwner))
+const isSameTenantPerms = computed(
+  () => !tenantStore.myPermissionsTenantId || tenantStore.myPermissionsTenantId === props.tenantId,
+)
+const ownerId = computed(
+  () =>
+    tenantStore.tenants.find((t) => t.id === props.tenantId)?.owner_id ??
+    (tenantStore.current?.id === props.tenantId || !tenantStore.current?.id
+      ? tenantStore.current?.owner_id
+      : undefined),
+)
+const canAdd = computed(
+  () =>
+    auth.isPlatformAdmin ||
+    Boolean(auth.user?.is_platform_admin) ||
+    (isSameTenantPerms.value && canManageInvites(tenantStore.myPermissions, tenantStore.isOwner)),
+)
+const canKick = computed(() => {
+  if (auth.isPlatformAdmin || auth.user?.is_platform_admin) return true
+  if (!isSameTenantPerms.value) return false
+  if (tenantStore.isOwner) return true
+  if (tenantStore.myPermissions === null) return false
+  return hasPermission(tenantStore.myPermissions, KICK_MEMBERS_BIT)
+})
 
 // ── grid state (devices-grid kit) ──────────────────────────────────
 
@@ -355,9 +298,10 @@ const gridDir = ref<'asc' | 'desc' | undefined>(undefined)
 
 const memberHeaders = computed(() => [
   // Keys double as the server sort keys (name | email | joined_at).
+  // Keep `roles` as column key so saved useGridColumns preferences stay intact.
   { title: t('mh.members.col.member'), key: 'name', sortable: true },
   { title: t('mh.members.col.email'), key: 'email', sortable: true },
-  { title: t('mh.members.col.roles'), key: 'roles', sortable: false },
+  { title: t('mh.members.col.access'), key: 'roles', sortable: false },
   { title: t('mh.members.col.joined'), key: 'joined_at', sortable: true },
   { title: t('mh.members.col.actions'), key: 'actions', sortable: false, align: 'end' as const },
 ])
@@ -409,21 +353,42 @@ watch(gridSearch, () => {
   }, 300)
 })
 
-// Roles for the chips — cheap and idempotent if the Roles section already
-// loaded them. (The grid itself first fetches from @update:options.)
-void roleStore.fetchRoles(props.tenantId)
-
-const sortedRoles = computed(() =>
-  [...roleStore.roles].sort((a, b) => a.position - b.position || a.name.localeCompare(b.name)),
-)
-
-function rolesOf(member: Member): Role[] {
-  return sortedRoles.value.filter((r) => member.role_ids.includes(r.id))
+/**
+ * Authoritative Platform SuperAdmin badge predicate.
+ * Strictly follows server-reported `member.is_platform_admin`; only when older
+ * servers/mocks omit the field (`undefined`) does it fall back to checking the
+ * signed-in platform admin's own row. Ordinary tenant owners and tenant
+ * `ADMINISTRATOR` role holders are NEVER classified as Platform SuperAdmin.
+ */
+function isSuperAdmin(member: Member): boolean {
+  if (member.is_platform_admin !== undefined) {
+    return Boolean(member.is_platform_admin)
+  }
+  return Boolean(
+    myUserId.value &&
+      member.user_id === myUserId.value &&
+      (auth.isPlatformAdmin || auth.user?.is_platform_admin),
+  )
 }
 
-function chipStyle(role: Role) {
-  const color = roleStore.colorHex(role.color)
-  return color ? { color } : undefined
+function isTenantOwner(member: Member): boolean {
+  if (ownerId.value && member.user_id === ownerId.value) return true
+  return Boolean(
+    myUserId.value &&
+      member.user_id === myUserId.value &&
+      isSameTenantPerms.value &&
+      tenantStore.isOwner,
+  )
+}
+
+function canRemoveMember(member: Member): boolean {
+  if (isTenantOwner(member)) return false
+  if (myUserId.value && member.user_id === myUserId.value) return true
+  return canKick.value
+}
+
+function tierLabel(member: Member): string {
+  return isSuperAdmin(member) ? t('mh.members.tier.superAdmin') : t('mh.members.tier.user')
 }
 
 function joinedLabel(iso: string): string {
@@ -488,54 +453,9 @@ async function doRemove() {
   }
 }
 
-// ── per-member role dialog ─────────────────────────────────────────
-// Toggles apply IMMEDIATELY (one API call each, matching the endpoint
-// granularity); the members store mirrors the change locally so the table
-// row updates without a refetch.
-
-const rolesDialog = ref(false)
-const dialogMember = ref<Member | null>(null)
-const dialogError = ref<string | null>(null)
-const busyRoleId = ref<string | null>(null)
-
-function openRolesDialog(member: Member) {
-  dialogMember.value = member
-  dialogError.value = null
-  rolesDialog.value = true
-}
-
-function memberHasRole(roleId: string): boolean {
-  return dialogMember.value?.role_ids.includes(roleId) ?? false
-}
-
-async function toggleRole(role: Role, on: boolean) {
-  const member = dialogMember.value
-  if (!member || busyRoleId.value) return
-  busyRoleId.value = role.id
-  dialogError.value = null
-  try {
-    if (on) {
-      await roleStore.assignRole(props.tenantId, role.id, member.user_id)
-    } else {
-      await roleStore.unassignRole(props.tenantId, role.id, member.user_id)
-    }
-    membersStore.setMemberRole(member.user_id, role.id, on)
-  } catch (e) {
-    dialogError.value = (e as Error).message
-  } finally {
-    busyRoleId.value = null
-  }
-}
 </script>
 
 <style scoped>
-.role-dot {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-}
-
 /* Never squeeze the columns into the viewport — cells keep their natural
    width and the WRAPPER scrolls horizontally (house rule: wide tables
    scroll in their own container). FR-116: the desktop layout only — in the

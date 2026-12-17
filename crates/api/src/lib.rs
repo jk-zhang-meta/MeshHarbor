@@ -446,7 +446,22 @@ pub fn build_router(state: AppState) -> Router {
     // behind the HTTP concurrency semaphore.
     let root = state.modules.mount_upgrades(root);
 
-    root.route("/ws", get(ws::handler::ws_upgrade))
+    // Apply MeshHarbor's `CorsLayer` to MeshHarbor's own API, health, and
+    // upgrade routes BEFORE merging `public_ingress_proxy_router()` so
+    // upstream `OPTIONS` preflight/custom requests on `/s/{slug}*` flow
+    // untouched to the proxied app.
+    let root = root.route("/ws", get(ws::handler::ws_upgrade));
+
+    #[cfg(feature = "network")]
+    let proxy_router = state
+        .modules
+        .network
+        .as_ref()
+        .map(|network| network.public_ingress_proxy_router().with_state(()));
+    #[cfg(not(feature = "network"))]
+    let proxy_router: Option<Router<AppState>> = None;
+
+    merge_public_ingress_outside_cors(root, cors, proxy_router)
         // Security — never let a bearer-carrying query string into the logs:
         // `/ws?token=<jwt>&role=agent` and `/derp?token=<jwt>` authenticate
         // via the query (WS clients can't set headers), and TraceLayer's
@@ -465,8 +480,25 @@ pub fn build_router(state: AppState) -> Router {
                 tracing::debug_span!("request", method = %req.method(), uri = %shown)
             },
         ))
-        .layer(cors)
         .with_state(state)
+}
+
+/// Apply MeshHarbor's `CorsLayer` to `meshharbor_routes` BEFORE merging the
+/// Public Ingress reverse proxy router (`/s/{slug}`, `/s/{slug}/`,
+/// `/s/{slug}/{*rest}`), keeping upstream `OPTIONS` requests unintercepted.
+fn merge_public_ingress_outside_cors<S>(
+    meshharbor_routes: Router<S>,
+    cors: CorsLayer,
+    proxy_router: Option<Router<S>>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let layered = meshharbor_routes.layer(cors);
+    match proxy_router {
+        Some(proxy) => layered.merge(proxy),
+        None => layered,
+    }
 }
 
 /// Bounded in-flight HTTP concurrency / load-shedding guard for non-WS HTTP
@@ -564,4 +596,181 @@ async fn readiness_check(
             "version": env!("CARGO_PKG_VERSION"),
         })),
     )
+}
+
+#[cfg(all(test, feature = "network"))]
+mod public_ingress_cors_tests {
+    use super::*;
+    use axum::{
+        extract::Request,
+        http::{HeaderValue, Method, StatusCode, header},
+        response::IntoResponse,
+        routing::any,
+    };
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn public_ingress_options_requests_bypass_meshharbor_cors_layer() {
+        // Spawn a mock upstream edge returning a custom status + custom CORS
+        // headers for `OPTIONS` requests.
+        let upstream_app = Router::new().fallback(any(|req: Request| async move {
+            let path = req.uri().path().to_string();
+            if *req.method() == Method::OPTIONS {
+                (
+                    StatusCode::ACCEPTED,
+                    [
+                        (
+                            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                            HeaderValue::from_static("https://upstream-app.example"),
+                        ),
+                        (
+                            header::ACCESS_CONTROL_ALLOW_METHODS,
+                            HeaderValue::from_static("GET, PUT, OPTIONS"),
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-upstream-options"),
+                            HeaderValue::from_str(&path).unwrap(),
+                        ),
+                    ],
+                    "upstream-options-ok",
+                )
+                    .into_response()
+            } else {
+                (StatusCode::OK, path).into_response()
+            }
+        }));
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        let edge_url = Arc::new(format!("http://{upstream_addr}"));
+
+        let cors = build_cors_layer(&[], "https://www.itachi.fans");
+        let api_routes = Router::new().route("/api/ping", get(|| async { "pong" }));
+
+        let e1 = edge_url.clone();
+        let e2 = edge_url.clone();
+        let e3 = edge_url.clone();
+        let proxy_routes = Router::new()
+            .route(
+                "/s/{slug}",
+                any(move |req: Request| {
+                    let edge_url = e1.clone();
+                    async move {
+                        meshharbor_mod_network::routes::public_ingress_proxy::forward_to_edge_url(
+                            &edge_url,
+                            req,
+                            "198.51.100.9",
+                            "https",
+                            "/meshharbor/s/demo",
+                            None,
+                            false,
+                        )
+                        .await
+                    }
+                }),
+            )
+            .route(
+                "/s/{slug}/",
+                any(move |req: Request| {
+                    let edge_url = e2.clone();
+                    async move {
+                        meshharbor_mod_network::routes::public_ingress_proxy::forward_to_edge_url(
+                            &edge_url,
+                            req,
+                            "198.51.100.9",
+                            "https",
+                            "/meshharbor/s/demo",
+                            None,
+                            false,
+                        )
+                        .await
+                    }
+                }),
+            )
+            .route(
+                "/s/{slug}/{*rest}",
+                any(move |req: Request| {
+                    let edge_url = e3.clone();
+                    async move {
+                        meshharbor_mod_network::routes::public_ingress_proxy::forward_to_edge_url(
+                            &edge_url,
+                            req,
+                            "198.51.100.9",
+                            "https",
+                            "/meshharbor/s/demo",
+                            None,
+                            false,
+                        )
+                        .await
+                    }
+                }),
+            );
+
+        let app = merge_public_ingress_outside_cors(api_routes, cors, Some(proxy_routes));
+        let route_entries = meshharbor_core::composition::routes_of(&app);
+        let paths: Vec<&str> = route_entries.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/api/ping", "/s/{slug}", "/s/{slug}/", "/s/{slug}/{*rest}"]
+        );
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(gw_listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. MeshHarbor's own `/api/ping` preflight IS handled by MeshHarbor's CorsLayer.
+        let api_preflight = client
+            .request(Method::OPTIONS, format!("http://{gw_addr}/api/ping"))
+            .header(header::ORIGIN, "https://www.itachi.fans")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(api_preflight.status(), StatusCode::OK);
+        assert_eq!(
+            api_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://www.itachi.fans")
+        );
+
+        // 2. Public Ingress `/s/demo`, `/s/demo/`, and `/s/demo/v1/items` OPTIONS
+        //    requests MUST bypass MeshHarbor's CorsLayer and reach the upstream untouched.
+        for path in ["/s/demo", "/s/demo/", "/s/demo/v1/items"] {
+            let resp = client
+                .request(Method::OPTIONS, format!("http://{gw_addr}{path}"))
+                .header(header::ORIGIN, "https://upstream-app.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PUT")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::ACCEPTED,
+                "upstream OPTIONS status must pass through untouched for {path}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some("https://upstream-app.example"),
+                "upstream CORS headers must pass through untouched for {path}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("x-upstream-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some(path),
+                "upstream custom header must pass through untouched for {path}"
+            );
+            assert_eq!(resp.text().await.unwrap(), "upstream-options-ok");
+        }
+    }
 }

@@ -1131,13 +1131,70 @@ CREATE TABLE IF NOT EXISTS overlay_services (
     proto TEXT NOT NULL,
     backends JSONB NOT NULL DEFAULT '[]'::jsonb,
     revision BIGINT NOT NULL DEFAULT 1,
+    ingress_managed BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE overlay_services
+    ADD COLUMN IF NOT EXISTS ingress_managed BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_overlay_services_tenant_name
     ON overlay_services (tenant_id, name);
 CREATE INDEX IF NOT EXISTS idx_overlay_services_tenant_vip
     ON overlay_services (tenant_id, vip_v4);
+
+CREATE TABLE IF NOT EXISTS public_ingress_routes (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    service_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    custom_domain TEXT,
+    edge_agent_id TEXT NOT NULL,
+    edge_node_id TEXT NOT NULL,
+    upstream_scheme TEXT NOT NULL DEFAULT 'http',
+    strip_prefix BOOLEAN NOT NULL DEFAULT TRUE,
+    access_mode TEXT NOT NULL DEFAULT 'public',
+    password_hash TEXT,
+    ip_allowlist JSONB NOT NULL DEFAULT '[]'::jsonb,
+    rate_limit_rpm INTEGER NOT NULL DEFAULT 600,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at TIMESTAMPTZ,
+    requests_total BIGINT NOT NULL DEFAULT 0,
+    bytes_in BIGINT NOT NULL DEFAULT 0,
+    bytes_out BIGINT NOT NULL DEFAULT 0,
+    active_connections INTEGER NOT NULL DEFAULT 0,
+    last_access_at TIMESTAMPTZ,
+    revision BIGINT NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL
+);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'fk_public_ingress_service'
+          AND conrelid = 'public_ingress_routes'::regclass
+    ) THEN
+        ALTER TABLE public_ingress_routes
+            ADD CONSTRAINT fk_public_ingress_service
+            FOREIGN KEY (service_id)
+            REFERENCES overlay_services(id)
+            ON DELETE RESTRICT;
+    END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_public_ingress_slug
+    ON public_ingress_routes (slug);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_public_ingress_domain
+    ON public_ingress_routes (custom_domain)
+    WHERE custom_domain IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_public_ingress_tenant
+    ON public_ingress_routes (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_public_ingress_edge
+    ON public_ingress_routes (edge_agent_id);
+CREATE INDEX IF NOT EXISTS idx_public_ingress_service
+    ON public_ingress_routes (service_id);
 
 CREATE TABLE IF NOT EXISTS tunnel_policies (
     id TEXT PRIMARY KEY,

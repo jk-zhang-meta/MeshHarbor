@@ -15,6 +15,8 @@ export interface Member {
   email: string
   role_ids: string[]
   joined_at: string
+  /** Authoritative platform-operator tier (`MESHHARBOR__STATS__PLATFORM_ADMINS`). */
+  is_platform_admin?: boolean
 }
 
 interface MembersPage {

@@ -431,6 +431,14 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 });
                 None
             }
+            ClientMsg::PublicIngressTelemetry { reports } => {
+                let state = state.clone();
+                let agent_id = ctx.agent_id;
+                tokio::spawn(async move {
+                    crate::public_ingress::handle_telemetry(&state, agent_id, reports).await;
+                });
+                None
+            }
             other => Some(other),
         }
     }
@@ -447,6 +455,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 crate::managed_forward::push_to(&state, tid, aid).await;
                 crate::vpn::reconcile_agent_on_connect(&state, tid, aid).await;
+                crate::public_ingress::push_public_ingress_map_on_connect(&state, aid).await;
             });
         }
         let orig = Originator {

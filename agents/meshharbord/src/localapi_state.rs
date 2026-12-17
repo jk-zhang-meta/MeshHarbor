@@ -23,8 +23,9 @@ use tokio::sync::{Notify, watch};
 use tunnel_core::localapi::{
     ConnectionType, ConsentRequest, DaemonMode, EventAdmission, EventRevisions,
     EventSubscribeError, EventSubscription, ExternalPasswordState, FlowInfo, LocalApiState,
-    LocalVpnApplyReq, LocalVpnStatus, NodeStatus, OverlayView, PeerInfo, Response, Secret,
-    ServiceEndpointStatus, ServiceView, WhyCheckState, WhyDiagCheck, WhyDiagReport, WhyMode,
+    LocalVpnApplyReq, LocalVpnStatus, NodeStatus, OverlayView, PeerInfo, PublicIngressExposeParams,
+    PublicIngressExposedInfo, Response, Secret, ServiceEndpointStatus, ServiceTargetWire,
+    ServiceView, WhyCheckState, WhyDiagCheck, WhyDiagReport, WhyMode,
 };
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
@@ -4800,6 +4801,10 @@ impl LocalApiState for DaemonState {
         .await
     }
 
+    async fn public_ingress_expose(&self, params: PublicIngressExposeParams) -> Response {
+        self.handle_public_ingress_expose(params).await
+    }
+
     async fn service_list(&self) -> Response {
         self.handle_service_list().await
     }
@@ -6084,6 +6089,31 @@ struct ServerServiceExposedBody {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct ServerPublicIngressExposedBody {
+    id: String,
+    slug: String,
+    public_url: String,
+    #[serde(default)]
+    custom_domain: Option<String>,
+    #[serde(default)]
+    custom_domain_url: Option<String>,
+    #[serde(default)]
+    edge_display_name: String,
+    #[serde(default)]
+    edge_name: Option<String>,
+    #[serde(default)]
+    edge_public_ip: Option<String>,
+    vip_v4: String,
+    listen_port: u16,
+    #[serde(default)]
+    access_mode: String,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default)]
+    revision: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct ServerServiceSummaryRow {
     service_id: String,
     name: String,
@@ -6438,6 +6468,241 @@ impl DaemonState {
             },
             Err(e) => Response::Error {
                 message: format!("could not decode service expose response: {e}"),
+            },
+        }
+    }
+
+    async fn handle_public_ingress_expose(&self, params: PublicIngressExposeParams) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        if self.primary_is_temporary_guest() {
+            return Response::Error {
+                message: "temporary guest devices cannot expose public ingress routes".into(),
+            };
+        }
+
+        let service_name = params.service_name.trim();
+        if service_name.is_empty() {
+            return Response::Error {
+                message: "service_name cannot be empty".into(),
+            };
+        }
+        let display_name = {
+            let trimmed = params.display_name.trim();
+            if trimmed.is_empty() {
+                service_name
+            } else {
+                trimmed
+            }
+        };
+        let slug = params.slug.trim();
+        if slug.is_empty() {
+            return Response::Error {
+                message: "slug cannot be empty".into(),
+            };
+        }
+        if params.listen_port == 0 {
+            return Response::Error {
+                message: "listen_port must be between 1 and 65535".into(),
+            };
+        }
+
+        let target_wire = match params.target {
+            ServiceTargetWire::Loopback { port, bind_ip } => {
+                if port == 0 {
+                    return Response::Error {
+                        message: "loopback target requires a non-zero port".into(),
+                    };
+                }
+                let normalized_ip = if let Some(raw_ip) = bind_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                {
+                    let unbracketed = raw_ip
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(raw_ip);
+                    let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() else {
+                        return Response::Error {
+                            message: format!(
+                                "loopback bind_ip {raw_ip:?} must be a valid loopback IPv4 (127.0.0.0/8) or IPv6 (::1) address"
+                            ),
+                        };
+                    };
+                    if !ip.is_loopback() {
+                        return Response::Error {
+                            message: format!(
+                                "loopback bind_ip {ip} is not a valid loopback address (expected 127.0.0.0/8 or ::1)"
+                            ),
+                        };
+                    }
+                    Some(ip.to_string())
+                } else {
+                    None
+                };
+                ServiceTargetWire::Loopback {
+                    port,
+                    bind_ip: normalized_ip,
+                }
+            }
+            ServiceTargetWire::UnixSocket { path } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    return Response::Error {
+                        message: "unix_socket target requires a valid non-empty path".into(),
+                    };
+                }
+                ServiceTargetWire::UnixSocket {
+                    path: trimmed.to_string(),
+                }
+            }
+            ServiceTargetWire::Lan { host, port } => {
+                let trimmed = host.trim();
+                if trimmed.is_empty() {
+                    return Response::Error {
+                        message: "lan target requires a non-empty host".into(),
+                    };
+                }
+                if port == 0 {
+                    return Response::Error {
+                        message: "lan target requires a non-zero port".into(),
+                    };
+                }
+                ServiceTargetWire::Lan {
+                    host: trimmed.to_string(),
+                    port,
+                }
+            }
+        };
+
+        let upstream_scheme = params.upstream_scheme.trim().to_ascii_lowercase();
+        if !matches!(
+            upstream_scheme.as_str(),
+            "http" | "https" | "https_insecure"
+        ) {
+            return Response::Error {
+                message: format!(
+                    "unsupported upstream_scheme {:?} (expected http, https, or https_insecure)",
+                    params.upstream_scheme
+                ),
+            };
+        }
+
+        let access_mode = params.access_mode.trim().to_ascii_lowercase();
+        if !matches!(access_mode.as_str(), "public" | "password" | "account") {
+            return Response::Error {
+                message: format!(
+                    "unsupported access_mode {:?} (expected public, password, or account)",
+                    params.access_mode
+                ),
+            };
+        }
+
+        let password = match (access_mode.as_str(), params.password) {
+            ("password", Some(pw)) if !pw.is_empty() => Some(pw),
+            ("password", _) => {
+                return Response::Error {
+                    message: "access_mode \"password\" requires a non-empty password".into(),
+                };
+            }
+            (_, Some(pw)) if !pw.is_empty() => {
+                return Response::Error {
+                    message: format!("password cannot be set when access_mode is {access_mode:?}"),
+                };
+            }
+            _ => None,
+        };
+
+        let custom_domain = params
+            .custom_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let edge = params
+            .edge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ip_allowlist: Vec<String> = params
+            .ip_allowlist
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let expires_in_secs = params.expires_in_secs.filter(|s| *s > 0);
+
+        let (server_url, token) = match self.primary_http_identity() {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+        let payload = serde_json::json!({
+            "service_name": service_name,
+            "display_name": display_name,
+            "slug": slug,
+            "custom_domain": custom_domain,
+            "target": target_wire,
+            "listen_port": params.listen_port,
+            "edge": edge,
+            "upstream_scheme": upstream_scheme,
+            "strip_prefix": params.strip_prefix,
+            "access_mode": access_mode,
+            "password": password,
+            "ip_allowlist": ip_allowlist,
+            "rate_limit_rpm": params.rate_limit_rpm,
+            "expires_in_secs": expires_in_secs,
+        });
+        let bytes = match Self::service_http_request(
+            &server_url,
+            &token,
+            reqwest::Method::POST,
+            "/api/agent/self/public-ingress",
+            Some(&payload),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return e.into_response(),
+        };
+        let non_empty = |opt: Option<String>| -> Option<String> {
+            opt.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+        };
+        match serde_json::from_slice::<ServerPublicIngressExposedBody>(&bytes) {
+            Ok(ok) => {
+                let edge_display_name = if !ok.edge_display_name.trim().is_empty() {
+                    ok.edge_display_name.trim().to_string()
+                } else {
+                    non_empty(ok.edge_name).unwrap_or_default()
+                };
+                let resp_access_mode = if !ok.access_mode.trim().is_empty() {
+                    ok.access_mode.trim().to_string()
+                } else {
+                    access_mode
+                };
+                Response::PublicIngressExposed(Box::new(PublicIngressExposedInfo {
+                    id: ok.id,
+                    slug: ok.slug,
+                    public_url: ok.public_url,
+                    custom_domain: non_empty(ok.custom_domain),
+                    custom_domain_url: non_empty(ok.custom_domain_url),
+                    edge_display_name,
+                    edge_public_ip: non_empty(ok.edge_public_ip),
+                    vip_v4: ok.vip_v4,
+                    listen_port: ok.listen_port,
+                    access_mode: resp_access_mode,
+                    expires_at: non_empty(ok.expires_at),
+                    revision: ok.revision,
+                }))
+            }
+            Err(e) => Response::Error {
+                message: format!("could not decode public ingress expose response: {e}"),
             },
         }
     }
@@ -15681,6 +15946,207 @@ mod tests {
             }
             other => panic!("expected empty ServiceList for guest, got {other:?}"),
         }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_ingress_expose_proxies_to_server_and_blocks_guests_and_retired() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let captured = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let captured_srv = Arc::clone(&captured);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let captured_req = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut total = 0usize;
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = match s.read(&mut buf[total..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        total += n;
+                        if header_end.is_none()
+                            && let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end
+                            && total >= he + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..total]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    assert!(
+                        first_line.starts_with("POST /api/agent/self/public-ingress "),
+                        "unexpected request line: {first_line}"
+                    );
+                    assert!(
+                        req_text.contains("authorization: Bearer tok-ingress")
+                            || req_text.contains("Authorization: Bearer tok-ingress"),
+                        "missing bearer auth: {req_text}"
+                    );
+                    if let Some(he) = header_end {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(&buf[he..he + content_len]).unwrap();
+                        *captured_req.lock().unwrap() = Some(parsed);
+                    }
+                    let body = serde_json::json!({
+                        "id": "676000000000000000000009",
+                        "slug": "siat63-jupyter",
+                        "public_url": "https://www.itachi.fans/meshharbor/s/siat63-jupyter/",
+                        "custom_domain": "jupyter.itachi.fans",
+                        "custom_domain_url": "https://jupyter.itachi.fans/",
+                        "edge_display_name": "Isvoro(HK)",
+                        "edge_public_ip": "38.76.210.186",
+                        "vip_v4": "100.65.72.41",
+                        "listen_port": 8888,
+                        "access_mode": "password",
+                        "expires_at": "2026-12-24T12:00:00Z",
+                        "revision": 3
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let connected = Arc::new(AtomicBool::new(true));
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let registry: crate::self_view::OrgHttpRegistry =
+            Arc::new(Mutex::new(vec![crate::self_view::OrgHttp {
+                label: "primary".into(),
+                server_url: format!("http://{addr}"),
+                token: crate::token_slot::TokenSlot::new("tok-ingress"),
+                primary: true,
+                enabled: true,
+            }]));
+        let retired = Arc::new(AtomicBool::new(false));
+        let st = DaemonState::new(
+            "aid-perm".into(),
+            "siat63".into(),
+            DaemonMode::Service,
+            Some("tid-perm".into()),
+            Arc::clone(&connected),
+            ov_rx,
+            consent_broker("ingress-perm"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_org_http(registry)
+        .with_primary_retired_flag(Arc::clone(&retired));
+
+        let valid_params = PublicIngressExposeParams {
+            service_name: "jupyter".into(),
+            display_name: "SIAT63 JupyterLab".into(),
+            slug: "siat63-jupyter".into(),
+            custom_domain: Some("jupyter.itachi.fans".into()),
+            target: ServiceTargetWire::Loopback {
+                port: 8888,
+                bind_ip: None,
+            },
+            listen_port: 8888,
+            edge: Some("isvoro-hk".into()),
+            upstream_scheme: "http".into(),
+            strip_prefix: true,
+            access_mode: "password".into(),
+            password: Some("s3cr3t".into()),
+            ip_allowlist: vec!["203.0.113.0/24".into()],
+            rate_limit_rpm: 600,
+            expires_in_secs: Some(604_800),
+        };
+
+        // Invalid params rejected before hitting server.
+        let mut missing_pw = valid_params.clone();
+        missing_pw.password = None;
+        assert!(matches!(
+            st.public_ingress_expose(missing_pw).await,
+            Response::Error { .. }
+        ));
+        assert!(captured.lock().unwrap().is_none());
+
+        // Valid request succeeds and forwards exact contract JSON.
+        match st.public_ingress_expose(valid_params.clone()).await {
+            Response::PublicIngressExposed(info) => {
+                assert_eq!(info.id, "676000000000000000000009");
+                assert_eq!(info.slug, "siat63-jupyter");
+                assert_eq!(
+                    info.public_url,
+                    "https://www.itachi.fans/meshharbor/s/siat63-jupyter/"
+                );
+                assert_eq!(info.custom_domain.as_deref(), Some("jupyter.itachi.fans"));
+                assert_eq!(
+                    info.custom_domain_url.as_deref(),
+                    Some("https://jupyter.itachi.fans/")
+                );
+                assert_eq!(info.edge_display_name, "Isvoro(HK)");
+                assert_eq!(info.edge_public_ip.as_deref(), Some("38.76.210.186"));
+                assert_eq!(info.vip_v4, "100.65.72.41");
+                assert_eq!(info.listen_port, 8888);
+                assert_eq!(info.access_mode, "password");
+                assert_eq!(info.expires_at.as_deref(), Some("2026-12-24T12:00:00Z"));
+                assert_eq!(info.revision, 3);
+            }
+            other => panic!("expected PublicIngressExposed, got {other:?}"),
+        }
+        let sent = captured.lock().unwrap().clone().expect("captured payload");
+        assert_eq!(sent["service_name"], "jupyter");
+        assert_eq!(sent["slug"], "siat63-jupyter");
+        assert_eq!(sent["target"]["kind"], "loopback");
+        assert_eq!(sent["target"]["port"], 8888);
+        assert_eq!(sent["access_mode"], "password");
+        assert_eq!(sent["password"], "s3cr3t");
+        assert_eq!(sent["expires_in_secs"], 604_800);
+
+        // Temporary guest device must be refused.
+        meshharbor_node_core::device_invite::write_marker_for(
+            &cfg_path,
+            "aid-perm",
+            true,
+            Some(&meshharbor_node_core::device_invite::TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                inviter: "Inviter".into(),
+                org: "Guest".into(),
+                grants: vec![],
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            st.public_ingress_expose(valid_params.clone()).await,
+            Response::Error { ref message } if message.contains("temporary guest")
+        ));
+
+        // Retired primary must be refused.
+        retired.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            st.public_ingress_expose(valid_params).await,
+            Response::Error { .. }
+        ));
 
         srv.abort();
     }

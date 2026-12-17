@@ -2606,6 +2606,14 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node_carrier: Option<crate::models::VpnNodeCarrierDelta>,
     },
+
+    /// Public Ingress — periodic batched telemetry from an Edge Ingress node
+    /// reporting forwarded request/byte deltas per public ingress route.
+    #[serde(rename = "rc:ingress.telemetry")]
+    PublicIngressTelemetry {
+        #[serde(default)]
+        reports: Vec<PublicIngressTelemetryDelta>,
+    },
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2755,6 +2763,7 @@ impl ClientMsg {
             ClientMsg::VpnGatewayStatus { .. } => "rc:vpn.gateway_status",
             ClientMsg::VpnGatewayProbeResult { .. } => "rc:vpn.gateway_probe_result",
             ClientMsg::VpnUsageReport { .. } => "rc:vpn.usage_report",
+            ClientMsg::PublicIngressTelemetry { .. } => "rc:ingress.telemetry",
         }
     }
 
@@ -2856,7 +2865,8 @@ impl ClientMsg {
             | ClientMsg::OverlayNetmapAck { .. }
             | ClientMsg::VpnGatewayStatus { .. }
             | ClientMsg::VpnGatewayProbeResult { .. }
-            | ClientMsg::VpnUsageReport { .. } => Owner::Network,
+            | ClientMsg::VpnUsageReport { .. }
+            | ClientMsg::PublicIngressTelemetry { .. } => Owner::Network,
         }
     }
 }
@@ -2954,6 +2964,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:vpn.gateway_status", Owner::Network),
     ("rc:vpn.gateway_probe_result", Owner::Network),
     ("rc:vpn.usage_report", Owner::Network),
+    ("rc:ingress.telemetry", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -4846,6 +4857,96 @@ pub enum ServerMsg {
         #[serde(default)]
         timeout_ms: u32,
     },
+
+    /// Public Ingress — authoritative edge reverse-proxy route table pushed to
+    /// designated Edge Ingress forwarding nodes (`meshharbord`).
+    #[serde(rename = "rc:ingress.map")]
+    PublicIngressMap {
+        #[serde(default)]
+        revision: u64,
+        /// Base64-encoded 32-byte HMAC-SHA256 secret shared between control plane
+        /// and this edge node for validating signed session/account-auth proofs.
+        #[serde(default)]
+        hmac_key_b64: String,
+        #[serde(default)]
+        routes: Vec<PublicIngressRouteWire>,
+    },
+}
+
+/// Zero-Trust access gate mode for a Public Ingress route.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IngressAccessModeWire {
+    #[default]
+    Public,
+    Password,
+    Account,
+}
+
+/// Upstream transport scheme spoken by the target device's local service.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamSchemeWire {
+    #[default]
+    Http,
+    Https,
+    HttpsInsecure,
+}
+
+/// One live Public Ingress forwarding route delivered to an Edge Ingress node.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PublicIngressRouteWire {
+    #[serde(with = "oid_hex")]
+    pub route_id: ObjectId,
+    #[serde(with = "oid_hex")]
+    pub tenant_id: ObjectId,
+    #[serde(with = "oid_hex")]
+    pub service_id: ObjectId,
+    pub display_name: String,
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_domain: Option<String>,
+    /// Target service overlay VIP (dialed over encrypted MeshHarbor overlay —
+    /// NEVER direct to target public IP!).
+    pub vip_v4: String,
+    pub listen_port: u16,
+    #[serde(default)]
+    pub upstream_scheme: UpstreamSchemeWire,
+    #[serde(default = "default_service_enabled")]
+    pub strip_prefix: bool,
+    #[serde(default)]
+    pub access_mode: IngressAccessModeWire,
+    /// Salted PBKDF2-HMAC-SHA256 hash (`pbkdf2_sha256$<iters>$<salt_b64>$<dk_b64>`)
+    /// present only when `access_mode == Password`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_allowlist: Vec<String>,
+    #[serde(default)]
+    pub rate_limit_rpm: u32,
+    #[serde(default = "default_service_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Batched traffic telemetry delta reported by an Edge Ingress node.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PublicIngressTelemetryDelta {
+    #[serde(with = "oid_hex")]
+    pub route_id: ObjectId,
+    #[serde(default)]
+    pub requests_delta: u64,
+    #[serde(default)]
+    pub bytes_in_delta: u64,
+    #[serde(default)]
+    pub bytes_out_delta: u64,
+    #[serde(default)]
+    pub active_connections: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_access_at_ms: Option<i64>,
 }
 
 fn default_service_enabled() -> bool {

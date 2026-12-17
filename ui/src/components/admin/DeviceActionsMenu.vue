@@ -40,6 +40,13 @@
         @click="emit('action', 'ssh-policy')"
       />
       <v-list-item
+        v-if="networkMounted"
+        prepend-icon="mdi-web-plus"
+        :title="t('mh.devMenu.exposeService')"
+        data-testid="menu-expose-service"
+        @click="emit('action', 'expose-service')"
+      />
+      <v-list-item
         v-if="canManageAgents !== false"
         prepend-icon="mdi-shield-key-outline"
         :title="t('mh.devMenu.execPolicy')"
@@ -135,6 +142,7 @@ export type DeviceAction =
   | 'edit'
   | 'console'
   | 'ssh-policy'
+  | 'expose-service'
   | 'exec-policy'
   | 'remote-config'
   | 'logs'

@@ -71,6 +71,50 @@ pub struct Settings {
     /// with documented defaults.
     #[serde(default)]
     pub gpu: GpuSettings,
+    /// Public Ingress — edge-forwarded public URLs and custom domains
+    /// (`MESHHARBOR__PUBLIC_INGRESS__*`).
+    #[serde(default)]
+    pub public_ingress: PublicIngressSettings,
+}
+
+/// Public Ingress — `[public_ingress]`, env `MESHHARBOR__PUBLIC_INGRESS__*`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct PublicIngressSettings {
+    /// Public base URL where `/s/<slug>/` links are exposed.
+    /// Env: `MESHHARBOR__PUBLIC_INGRESS__BASE_PUBLIC_URL`.
+    #[serde(default = "public_ingress_default_base_url")]
+    pub base_public_url: String,
+    /// Internal HTTP base URL of the local/bridge Edge Ingress listener on
+    /// `meshharbord` (e.g. `http://172.20.0.1:18480`).
+    /// Env: `MESHHARBOR__PUBLIC_INGRESS__EDGE_URL`.
+    #[serde(default = "public_ingress_default_edge_url")]
+    pub edge_url: Option<String>,
+    /// Preferred default forwarding Edge Ingress device name.
+    /// Env: `MESHHARBOR__PUBLIC_INGRESS__DEFAULT_EDGE_NAME`.
+    #[serde(default = "public_ingress_default_edge_name")]
+    pub default_edge_name: String,
+}
+
+fn public_ingress_default_base_url() -> String {
+    "https://www.itachi.fans/meshharbor".to_string()
+}
+
+fn public_ingress_default_edge_url() -> Option<String> {
+    Some("http://172.20.0.1:18480".to_string())
+}
+
+fn public_ingress_default_edge_name() -> String {
+    "isvoro-hk".to_string()
+}
+
+impl Default for PublicIngressSettings {
+    fn default() -> Self {
+        Self {
+            base_public_url: public_ingress_default_base_url(),
+            edge_url: public_ingress_default_edge_url(),
+            default_edge_name: public_ingress_default_edge_name(),
+        }
+    }
 }
 
 /// FR-139 — `[gpu]`, env `MESHHARBOR__GPU__*`.
@@ -1950,6 +1994,15 @@ impl Settings {
             .set_default("auth.native_device_login_enabled", false)?
             .set_default("auth.native_device_invite_enabled", false)?
             .set_default("auth.native_device_move_enabled", true)?
+            .set_default(
+                "public_ingress.base_public_url",
+                public_ingress_default_base_url(),
+            )?
+            .set_default("public_ingress.edge_url", public_ingress_default_edge_url())?
+            .set_default(
+                "public_ingress.default_edge_name",
+                public_ingress_default_edge_name(),
+            )?
             .build()?;
 
         config.try_deserialize()

@@ -25,7 +25,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::FromRef,
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, patch, post, put},
 };
 use meshharbor_config::Settings;
 use meshharbor_core::{
@@ -43,9 +43,9 @@ use meshharbor_services::dao::{
     key_rotation_audit::KeyRotationAuditDao, overlay_network::OverlayNetworkDao,
     overlay_node::OverlayNodeDao, overlay_policy::OverlayPolicyDao,
     overlay_service::OverlayServiceDao, peer_relay_audit::PeerRelayAuditDao,
-    ssh_activity::SshActivityDao, ssh_audit::SshAuditDao, ssh_pending::SshPendingDao,
-    tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao, tunnel_policy::TunnelPolicyDao,
-    vpn::VpnDao,
+    public_ingress::PublicIngressDao, ssh_activity::SshActivityDao, ssh_audit::SshAuditDao,
+    ssh_pending::SshPendingDao, tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao,
+    tunnel_policy::TunnelPolicyDao, vpn::VpnDao,
 };
 use dashmap::DashMap;
 use std::collections::HashSet;
@@ -67,6 +67,7 @@ pub mod network_zones;
 pub mod org_relay;
 pub mod overlay;
 pub mod path_quality;
+pub mod public_ingress;
 pub mod relay_allowance;
 pub mod service_registry;
 pub mod shared_ssh;
@@ -87,6 +88,8 @@ pub mod routes {
     pub mod overlay_policy;
     pub mod overlay_route;
     pub mod peer_relay;
+    pub mod public_ingress;
+    pub mod public_ingress_proxy;
     pub mod server_link;
     pub mod service;
     pub mod temporary;
@@ -130,6 +133,15 @@ pub struct NetworkState {
     /// not per flow — the overlay data plane never touches the server.
     pub overlay_policies: Arc<OverlayPolicyDao>,
     pub overlay_services: Arc<OverlayServiceDao>,
+    /// Public Ingress route table (`public_ingress_routes`).
+    pub public_ingress: Arc<PublicIngressDao>,
+    /// Per-edge serialization locks for `ServerMsg::PublicIngressMap` compilation
+    /// and WS push so concurrent mutations cannot deliver an older snapshot after
+    /// a newer one.
+    pub public_ingress_edge_locks: Arc<DashMap<ObjectId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-edge strictly monotonic, wall-clock-ms seeded revision watermarks
+    /// updated strictly while holding `public_ingress_edge_locks[edge_agent_id]`.
+    pub public_ingress_edge_revisions: Arc<DashMap<ObjectId, u64>>,
     /// Unified Smart Mesh VPN DAO (grants, transit policies, user profiles, router gateways).
     pub vpn: Arc<VpnDao>,
     /// Connection-lifetime WS outbound channels for **tunnel-client**
@@ -296,6 +308,21 @@ impl NetworkState {
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
+
+    /// Root-mounted Public Ingress reverse proxy router (`/s/{slug}`,
+    /// `/s/{slug}/`, and `/s/{slug}/{*rest}`), mounted outside
+    /// `http_concurrency_limit` and MeshHarbor's `CorsLayer` so streaming SSE,
+    /// WebSockets, and upstream `OPTIONS` requests pass through cleanly.
+    pub fn public_ingress_proxy_router(&self) -> Router {
+        Router::new()
+            .route("/s/{slug}", any(routes::public_ingress_proxy::proxy_root))
+            .route("/s/{slug}/", any(routes::public_ingress_proxy::proxy_root))
+            .route(
+                "/s/{slug}/{*rest}",
+                any(routes::public_ingress_proxy::proxy_path),
+            )
+            .with_state(self.clone())
+    }
 }
 
 impl std::ops::Deref for NetworkState {
@@ -377,6 +404,9 @@ impl Module for NetworkState {
             overlay_nodes: Arc::new(OverlayNodeDao::new(db)),
             overlay_policies: Arc::new(OverlayPolicyDao::new(db)),
             overlay_services: Arc::new(OverlayServiceDao::new(db)),
+            public_ingress: Arc::new(PublicIngressDao::new(db)),
+            public_ingress_edge_locks: Arc::new(DashMap::new()),
+            public_ingress_edge_revisions: Arc::new(DashMap::new()),
             vpn: Arc::new(VpnDao::new(db)),
             overlay_nodes_by_id: Arc::new(DashMap::new()),
             tunnel_client_cancels: Arc::new(DashMap::new()),
@@ -883,6 +913,24 @@ impl Module for NetworkState {
                 get(routes::service::get_self).delete(routes::service::delete_self),
             )
             .route(
+                "/agent/self/public-ingress",
+                post(routes::public_ingress::expose_self_public_ingress),
+            )
+            .route(
+                "/public-ingress/edges",
+                get(routes::public_ingress::list_edges),
+            )
+            .route(
+                "/public-ingress/routes",
+                get(routes::public_ingress::list_routes)
+                    .post(routes::public_ingress::create_route),
+            )
+            .route(
+                "/public-ingress/routes/{id}",
+                patch(routes::public_ingress::update_route)
+                    .delete(routes::public_ingress::delete_route),
+            )
+            .route(
                 "/overlay/services",
                 get(routes::service::list_admin).post(routes::service::expose_admin),
             )
@@ -1254,6 +1302,22 @@ impl Module for NetworkState {
                 indexes: vec![
                     unique_index("uq_overlay_services_tenant_name", &["tenant_id", "name"]),
                     btree_index("idx_overlay_services_tenant_vip", &["tenant_id", "vip_v4"]),
+                ],
+                retention: None,
+            },
+            IndexSet {
+                collection: meshharbor_db::models::PublicIngressRoute::COLLECTION,
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    unique_index("uq_public_ingress_slug", &["slug"]),
+                    unique_partial_index(
+                        "uq_public_ingress_domain",
+                        &["custom_domain"],
+                        "custom_domain IS NOT NULL",
+                    ),
+                    btree_index("idx_public_ingress_tenant", &["tenant_id"]),
+                    btree_index("idx_public_ingress_edge", &["edge_agent_id"]),
+                    btree_index("idx_public_ingress_service", &["service_id"]),
                 ],
                 retention: None,
             },

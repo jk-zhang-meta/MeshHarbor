@@ -248,6 +248,11 @@ pub struct ServiceCompileContext<'a> {
     pub lines: &'a business_isolation::Lines,
     pub temporary_agent_ids: &'a HashSet<ObjectId>,
     pub gateway_capable_agent_ids: &'a HashSet<ObjectId>,
+    /// Active (enabled, non-expired) Public Ingress forwarding edges keyed by
+    /// `service_id`, each entry storing `(edge_node_id, edge_overlay_ipv4)`.
+    /// Only these designated edge overlay IPs are granted ingress access to
+    /// ingress-backed services on the target gateway node.
+    pub public_ingress_edges: &'a HashMap<ObjectId, Vec<(ObjectId, String)>>,
     pub revision: u64,
     pub now: DateTime<Utc>,
 }
@@ -405,8 +410,37 @@ pub fn compile_service_map_for_node(ctx: &ServiceCompileContext<'_>) -> Option<S
     }
 
     let mut compiled = Vec::new();
+    let active_ids_all: HashSet<ObjectId> = ctx.active_nodes.iter().filter_map(|n| n.id).collect();
     for svc in ctx.services {
         let Some(service_id) = svc.id else { continue };
+        let is_ingress_managed = svc.ingress_managed;
+        let active_ingress_edges: Vec<(ObjectId, &str)> = ctx
+            .public_ingress_edges
+            .get(&service_id)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .filter(|(edge_nid, edge_ip)| {
+                        // Never accept wildcard/CIDR or non-IPv4 entries.
+                        if edge_ip.parse::<std::net::Ipv4Addr>().is_err() {
+                            return false;
+                        }
+                        // If the edge node is present in this tenant's node list,
+                        // enforce the exact same permanent + key-authorized gate.
+                        if active_ids_all.contains(edge_nid) {
+                            active_by_id.contains_key(edge_nid)
+                        } else {
+                            true
+                        }
+                    })
+                    .map(|(edge_nid, edge_ip)| (*edge_nid, edge_ip.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let recipient_is_designated_ingress_edge = active_ingress_edges
+            .iter()
+            .any(|(edge_nid, _)| *edge_nid == recipient_id);
+
         let mut endpoints = Vec::new();
         let mut recipient_is_gateway = false;
 
@@ -429,6 +463,14 @@ pub fn compile_service_map_for_node(ctx: &ServiceCompileContext<'_>) -> Option<S
             let is_gw = backend.gateway_node_id == recipient_id;
             if is_gw {
                 recipient_is_gateway = true;
+            } else if recipient_is_designated_ingress_edge {
+                // Designated Edge Ingress forwarding node for an active route
+                // receives the overlay VIP -> gateway endpoint mapping so it
+                // can dial the service strictly over the encrypted overlay.
+            } else if is_ingress_managed {
+                // Dedicated ingress-managed backing services are strictly
+                // scoped to the target gateway and its designated edge node(s).
+                continue;
             } else {
                 let gw_zone = if ctx.iso == business_isolation::Mode::Off {
                     None
@@ -475,50 +517,58 @@ pub fn compile_service_map_for_node(ctx: &ServiceCompileContext<'_>) -> Option<S
 
         let allowed_source_ips = if recipient_is_gateway {
             let mut ips = BTreeSet::new();
-            for peer in ctx.active_nodes {
-                let Some(peer_id) = peer.id else { continue };
-                if is_node_temporary(peer, ctx.temporary_agent_ids) {
-                    continue;
+            // Dedicated ingress-managed services NEVER allow arbitrary overlay
+            // peers; only active designated Public Ingress edge overlay IPv4s
+            // are permitted on the target gateway's SplitTun.
+            if !is_ingress_managed {
+                for peer in ctx.active_nodes {
+                    let Some(peer_id) = peer.id else { continue };
+                    if is_node_temporary(peer, ctx.temporary_agent_ids) {
+                        continue;
+                    }
+                    if !peer.is_key_authorized_at(ctx.now) {
+                        continue;
+                    }
+                    let peer_src = if peer_id == recipient_id {
+                        Some(ctx.recipient_src)
+                    } else {
+                        ctx.node_sources.get(&peer_id)
+                    };
+                    let peer_zone = if ctx.iso == business_isolation::Mode::Off {
+                        None
+                    } else if peer_id == recipient_id {
+                        ctx.recipient_zone
+                    } else {
+                        ctx.node_zones.get(&peer_id).copied().flatten()
+                    };
+                    let peer_rides = if peer_id == recipient_id {
+                        ctx.recipient_rides_lines
+                    } else {
+                        ctx.node_rides_lines
+                            .get(&peer_id)
+                            .copied()
+                            .unwrap_or(false)
+                    };
+                    if consumer_can_reach_service_gateway(
+                        peer,
+                        peer_src,
+                        peer_zone,
+                        peer_rides,
+                        ctx.recipient,
+                        ctx.recipient_zone,
+                        svc,
+                        ctx.acl,
+                        ctx.iso,
+                        ctx.lines,
+                        ctx.temporary_agent_ids,
+                        ctx.now,
+                    ) {
+                        ips.insert(peer.overlay_ip.clone());
+                    }
                 }
-                if !peer.is_key_authorized_at(ctx.now) {
-                    continue;
-                }
-                let peer_src = if peer_id == recipient_id {
-                    Some(ctx.recipient_src)
-                } else {
-                    ctx.node_sources.get(&peer_id)
-                };
-                let peer_zone = if ctx.iso == business_isolation::Mode::Off {
-                    None
-                } else if peer_id == recipient_id {
-                    ctx.recipient_zone
-                } else {
-                    ctx.node_zones.get(&peer_id).copied().flatten()
-                };
-                let peer_rides = if peer_id == recipient_id {
-                    ctx.recipient_rides_lines
-                } else {
-                    ctx.node_rides_lines
-                        .get(&peer_id)
-                        .copied()
-                        .unwrap_or(false)
-                };
-                if consumer_can_reach_service_gateway(
-                    peer,
-                    peer_src,
-                    peer_zone,
-                    peer_rides,
-                    ctx.recipient,
-                    ctx.recipient_zone,
-                    svc,
-                    ctx.acl,
-                    ctx.iso,
-                    ctx.lines,
-                    ctx.temporary_agent_ids,
-                    ctx.now,
-                ) {
-                    ips.insert(peer.overlay_ip.clone());
-                }
+            }
+            for (_, edge_ip) in &active_ingress_edges {
+                ips.insert((*edge_ip).to_string());
             }
             ips.into_iter().collect()
         } else {
@@ -570,6 +620,7 @@ pub struct TenantServiceSnapshot {
     pub lines: business_isolation::Lines,
     pub temporary_agent_ids: HashSet<ObjectId>,
     pub gateway_capable_agent_ids: HashSet<ObjectId>,
+    pub public_ingress_edges: HashMap<ObjectId, Vec<(ObjectId, String)>>,
     pub reach: HashMap<ObjectId, bool>,
     pub now: DateTime<Utc>,
 }
@@ -655,6 +706,49 @@ impl TenantServiceSnapshot {
         let reach = reachability(state, &active_nodes).await;
         let gateway_capable_agent_ids =
             load_service_gateway_capable_agents(state, tenant_id, &active_nodes).await?;
+        let now = now_ms_truncated();
+        let mut public_ingress_edges: HashMap<ObjectId, Vec<(ObjectId, String)>> = HashMap::new();
+        let ingress_routes = state
+            .public_ingress
+            .list_by_tenant(tenant_id)
+            .await
+            .map_err(|e| format!("public ingress routes read failed: {e}"))?;
+        if !ingress_routes.is_empty() {
+            let active_by_id: HashMap<ObjectId, &OverlayNode> = active_nodes
+                .iter()
+                .filter_map(|n| n.id.map(|id| (id, n)))
+                .collect();
+            for route in ingress_routes {
+                if !route.is_active_at(now) {
+                    continue;
+                }
+                let edge_ip = if let Some(edge_node) = active_by_id.get(&route.edge_node_id) {
+                    if is_node_temporary(edge_node, &temporary_agent_ids)
+                        || !edge_node.is_key_authorized_at(now)
+                    {
+                        continue;
+                    }
+                    edge_node.overlay_ip.clone()
+                } else {
+                    match state.overlay_nodes.find_by_id(route.edge_node_id).await {
+                        Ok(edge_node)
+                            if edge_node.deleted_at.is_none()
+                                && edge_node.temporary.is_none()
+                                && edge_node.is_key_authorized_at(now) =>
+                        {
+                            edge_node.overlay_ip
+                        }
+                        _ => continue,
+                    }
+                };
+                if edge_ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                    let entry = public_ingress_edges.entry(route.service_id).or_default();
+                    if !entry.iter().any(|(nid, _)| *nid == route.edge_node_id) {
+                        entry.push((route.edge_node_id, edge_ip));
+                    }
+                }
+            }
+        }
         Ok(Some(Self {
             revision: network.auth_revision.max(1),
             services,
@@ -667,8 +761,9 @@ impl TenantServiceSnapshot {
             lines,
             temporary_agent_ids,
             gateway_capable_agent_ids,
+            public_ingress_edges,
             reach,
-            now: now_ms_truncated(),
+            now,
         }))
     }
 
@@ -706,6 +801,7 @@ impl TenantServiceSnapshot {
             lines: &self.lines,
             temporary_agent_ids: &self.temporary_agent_ids,
             gateway_capable_agent_ids: &self.gateway_capable_agent_ids,
+            public_ingress_edges: &self.public_ingress_edges,
             revision: self.revision,
             now: self.now,
         };
@@ -840,6 +936,9 @@ pub async fn push_service_map_for_node(state: &NetworkState, node: &OverlayNode)
         return;
     };
     send_to_node(state, node, msg).await;
+    if let NodeRef::Agent { agent_id } = node.node_ref {
+        crate::public_ingress::push_public_ingress_map_on_connect(state, agent_id).await;
+    }
 }
 
 /// Broadcast updated `ServerMsg::OverlayServiceMap` to all permanent active
@@ -1465,6 +1564,7 @@ mod tests {
                 owner_user_id: Some(alice),
             }],
             revision: 3,
+            ingress_managed: false,
             created_at: now,
             updated_at: now,
         };
@@ -1492,6 +1592,7 @@ mod tests {
         let acl_off = AclCtx::off();
         let lines_off = business_isolation::Lines::default();
         let gateway_capable = HashSet::from([agent_id_of(&gw)]);
+        let empty_ingress = HashMap::new();
         let services = vec![svc];
 
         // 1. Permanent consumer receives VIP/FQDN/endpoints WITHOUT `target` or `allowed_source_ips`.
@@ -1510,6 +1611,7 @@ mod tests {
             lines: &lines_off,
             temporary_agent_ids: &temporary_agent_ids,
             gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_ingress,
             revision: 7,
             now,
         })
@@ -1552,6 +1654,7 @@ mod tests {
             lines: &lines_off,
             temporary_agent_ids: &temporary_agent_ids,
             gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_ingress,
             revision: 7,
             now,
         })
@@ -1593,6 +1696,7 @@ mod tests {
                 lines: &lines_off,
                 temporary_agent_ids: &temporary_agent_ids,
                 gateway_capable_agent_ids: &gateway_capable,
+                public_ingress_edges: &empty_ingress,
                 revision: 7,
                 now,
             })
@@ -1615,6 +1719,7 @@ mod tests {
                 lines: &lines_off,
                 temporary_agent_ids: &temporary_agent_ids,
                 gateway_capable_agent_ids: &gateway_capable,
+                public_ingress_edges: &empty_ingress,
                 revision: 7,
                 now,
             })
@@ -1662,6 +1767,7 @@ mod tests {
                 owner_user_id: Some(alice),
             }],
             revision: 1,
+            ingress_managed: false,
             created_at: now,
             updated_at: now,
         };
@@ -1681,6 +1787,7 @@ mod tests {
         let temporary_agent_ids = HashSet::new();
         let gateway_capable = HashSet::from([agent_id_of(&gw)]);
         let lines = business_isolation::Lines::default();
+        let empty_ingress = HashMap::new();
 
         // Enforce ACL: only `alice` may reach `svc.vip_v4/32` port 5432 TCP.
         let acl_enforce = AclCtx {
@@ -1725,6 +1832,7 @@ mod tests {
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
             gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_ingress,
             revision: 9,
             now,
         })
@@ -1752,6 +1860,7 @@ mod tests {
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
             gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_ingress,
             revision: 9,
             now,
         })
@@ -1779,6 +1888,7 @@ mod tests {
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
             gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_ingress,
             revision: 9,
             now,
         })
@@ -1848,6 +1958,7 @@ mod tests {
                 },
             ],
             revision: 1,
+            ingress_managed: false,
             created_at: now,
             updated_at: now,
         };
@@ -1882,6 +1993,7 @@ mod tests {
             lines: lines_off,
             temporary_agent_ids,
             gateway_capable_agent_ids: HashSet::from([agent_id_of(&gw_ok)]),
+            public_ingress_edges: HashMap::new(),
             reach,
             now,
         };
@@ -1920,5 +2032,337 @@ mod tests {
         assert!(after_downgrade_self.iter().all(|e| !e.online && !e.gateway_capable));
         let after_downgrade_admin = snap.visible_endpoints_for(&svc, None);
         assert!(after_downgrade_admin.iter().all(|e| !e.online && !e.gateway_capable));
+    }
+
+    #[test]
+    fn public_ingress_allows_only_designated_edge_overlay_ip_on_target_gateway() {
+        let now = now_ms_truncated();
+        let tid = ObjectId::new();
+        let nid = ObjectId::new();
+        let alice = ObjectId::new();
+        let bob = ObjectId::new();
+
+        let mut target_gw = mk_node("siat63", "100.65.72.13", 0x11, None);
+        target_gw.tenant_id = tid;
+        target_gw.network_id = nid;
+
+        let mut edge = mk_node("isvoro-hk", "100.65.72.2", 0x22, None);
+        edge.tenant_id = tid;
+        edge.network_id = nid;
+
+        let mut other_peer = mk_node("laptop", "100.65.72.19", 0x33, None);
+        other_peer.tenant_id = tid;
+        other_peer.network_id = nid;
+
+        let mut guest = mk_node("guest", "100.65.72.20", 0x44, Some(mk_temp_mark(alice)));
+        guest.tenant_id = tid;
+        guest.network_id = nid;
+
+        let svc_id = ObjectId::new();
+        let route_id = ObjectId::new();
+        let svc = OverlayService {
+            id: Some(svc_id),
+            tenant_id: tid,
+            network_id: nid,
+            name: meshharbor_db::models::public_ingress::ingress_backing_service_name(route_id),
+            vip_v4: "100.65.72.41".into(),
+            listen_port: 8888,
+            proto: DbServiceProto::Tcp,
+            backends: vec![OverlayServiceBackend {
+                gateway_node_id: target_gw.id.unwrap(),
+                gateway_agent_id: agent_id_of(&target_gw),
+                target: ServiceTargetModel::Loopback {
+                    port: 8888,
+                    bind_ip: None,
+                },
+                enabled: true,
+                owner_user_id: Some(alice),
+            }],
+            revision: 1,
+            ingress_managed: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let active_nodes = vec![
+            target_gw.clone(),
+            edge.clone(),
+            other_peer.clone(),
+            guest.clone(),
+        ];
+        let node_sources = HashMap::from([
+            (target_gw.id.unwrap(), mk_source(&target_gw, alice)),
+            (edge.id.unwrap(), mk_source(&edge, bob)),
+            (other_peer.id.unwrap(), mk_source(&other_peer, bob)),
+            (guest.id.unwrap(), mk_source(&guest, alice)),
+        ]);
+        // Deliberately place target_gw in Mainland and edge in NonMainland with
+        // Enforce isolation + Enforce ACL to prove ONLY the explicitly designated
+        // edge overlay IP is admitted for the active Public Ingress route.
+        let node_zones = HashMap::from([
+            (target_gw.id.unwrap(), Some(BusinessZone::Mainland)),
+            (edge.id.unwrap(), Some(BusinessZone::NonMainland)),
+            (other_peer.id.unwrap(), Some(BusinessZone::Mainland)),
+        ]);
+        let node_rides_lines = HashMap::new();
+        let temporary_agent_ids = HashSet::new();
+        let gateway_capable = HashSet::from([agent_id_of(&target_gw)]);
+        let acl_enforce = AclCtx {
+            mode: OverlayAclMode::Enforce,
+            policies: Vec::new(),
+        };
+        let lines = business_isolation::Lines::default();
+        let ingress_edges = HashMap::from([(
+            svc_id,
+            vec![
+                (edge.id.unwrap(), edge.overlay_ip.clone()),
+                // Wildcard/CIDR or temporary edge must be rejected fail-closed!
+                (ObjectId::new(), "0.0.0.0/0".to_string()),
+                (guest.id.unwrap(), guest.overlay_ip.clone()),
+            ],
+        )]);
+
+        // 1. Target gateway allows ONLY `100.65.72.2` (edge_node), NEVER other_peer, guest, or wildcard.
+        let gw_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &target_gw,
+            recipient_src: node_sources.get(&target_gw.id.unwrap()).unwrap(),
+            recipient_zone: Some(BusinessZone::Mainland),
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &acl_enforce,
+            iso: business_isolation::Mode::Enforce,
+            lines: &lines,
+            temporary_agent_ids: &temporary_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &ingress_edges,
+            revision: 12,
+            now,
+        })
+        .unwrap();
+        match gw_msg {
+            ServerMsg::OverlayServiceMap { services, .. } => {
+                assert_eq!(services.len(), 1);
+                assert_eq!(
+                    services[0].allowed_source_ips,
+                    vec!["100.65.72.2".to_string()],
+                    "target gateway must permit ONLY the designated edge overlay IPv4"
+                );
+                assert!(services[0].endpoints[0].target.is_some());
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // 2. Designated edge node receives VIP -> target_gw mapping (without backend target or allowed_source_ips).
+        let edge_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &edge,
+            recipient_src: node_sources.get(&edge.id.unwrap()).unwrap(),
+            recipient_zone: Some(BusinessZone::NonMainland),
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &acl_enforce,
+            iso: business_isolation::Mode::Enforce,
+            lines: &lines,
+            temporary_agent_ids: &temporary_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &ingress_edges,
+            revision: 12,
+            now,
+        })
+        .unwrap();
+        match edge_msg {
+            ServerMsg::OverlayServiceMap { services, .. } => {
+                assert_eq!(services.len(), 1);
+                assert_eq!(services[0].vip_v4, "100.65.72.41");
+                assert!(services[0].allowed_source_ips.is_empty());
+                assert!(services[0].endpoints[0].target.is_none());
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // 3. Unrelated peer (even in same zone with ACL=off) NEVER receives `ing-*` service.
+        let other_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &other_peer,
+            recipient_src: node_sources.get(&other_peer.id.unwrap()).unwrap(),
+            recipient_zone: Some(BusinessZone::Mainland),
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &AclCtx::off(),
+            iso: business_isolation::Mode::Off,
+            lines: &lines,
+            temporary_agent_ids: &temporary_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &ingress_edges,
+            revision: 12,
+            now,
+        })
+        .unwrap();
+        match other_msg {
+            ServerMsg::OverlayServiceMap { services, .. } => {
+                assert!(
+                    services.is_empty(),
+                    "unrelated peer must never see dedicated ing-* service"
+                );
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // 4. When route is disabled/expired (absent from public_ingress_edges), gateway permits ZERO peers.
+        let empty_edges = HashMap::new();
+        let disabled_gw_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &target_gw,
+            recipient_src: node_sources.get(&target_gw.id.unwrap()).unwrap(),
+            recipient_zone: Some(BusinessZone::Mainland),
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &AclCtx::off(),
+            iso: business_isolation::Mode::Off,
+            lines: &lines,
+            temporary_agent_ids: &temporary_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_edges,
+            revision: 13,
+            now,
+        })
+        .unwrap();
+        match disabled_gw_msg {
+            ServerMsg::OverlayServiceMap { services, .. } => {
+                assert_eq!(services.len(), 1);
+                assert!(
+                    services[0].allowed_source_ips.is_empty(),
+                    "disabled/expired ingress route must allow ZERO source IPs"
+                );
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn private_service_named_ing_prefix_is_not_treated_as_ingress_managed() {
+        let now = now_ms_truncated();
+        let tid = ObjectId::new();
+        let nid = ObjectId::new();
+        let alice = ObjectId::new();
+        let bob = ObjectId::new();
+
+        let mut gw = mk_node("gw", "100.65.72.10", 0x11, None);
+        gw.tenant_id = tid;
+        gw.network_id = nid;
+
+        let mut peer = mk_node("peer", "100.65.72.11", 0x22, None);
+        peer.tenant_id = tid;
+        peer.network_id = nid;
+
+        let private_ing_svc = OverlayService {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            network_id: nid,
+            name: "ing-my-private-api".into(),
+            vip_v4: "100.65.72.55".into(),
+            listen_port: 8080,
+            proto: DbServiceProto::Tcp,
+            backends: vec![OverlayServiceBackend {
+                gateway_node_id: gw.id.unwrap(),
+                gateway_agent_id: agent_id_of(&gw),
+                target: ServiceTargetModel::Loopback {
+                    port: 8080,
+                    bind_ip: None,
+                },
+                enabled: true,
+                owner_user_id: Some(alice),
+            }],
+            revision: 1,
+            ingress_managed: false,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let active_nodes = vec![gw.clone(), peer.clone()];
+        let node_sources = HashMap::from([
+            (gw.id.unwrap(), mk_source(&gw, alice)),
+            (peer.id.unwrap(), mk_source(&peer, bob)),
+        ]);
+        let node_zones = HashMap::new();
+        let node_rides_lines = HashMap::new();
+        let temporary_agent_ids = HashSet::new();
+        let gateway_capable = HashSet::from([agent_id_of(&gw)]);
+        let empty_edges = HashMap::new();
+        let lines = business_isolation::Lines::default();
+
+        // Ordinary consumer MUST still see private `ing-*` service when `ingress_managed == false`.
+        let peer_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &peer,
+            recipient_src: node_sources.get(&peer.id.unwrap()).unwrap(),
+            recipient_zone: None,
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&private_ing_svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &AclCtx::off(),
+            iso: business_isolation::Mode::Off,
+            lines: &lines,
+            temporary_agent_ids: &temporary_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_edges,
+            revision: 14,
+            now,
+        })
+        .unwrap();
+        match peer_msg {
+            ServerMsg::OverlayServiceMap { services, .. } => {
+                assert_eq!(services.len(), 1, "private ing-* service must remain visible to peers");
+                assert_eq!(services[0].name, "ing-my-private-api");
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // Gateway MUST still permit ordinary peers on private `ing-*` service.
+        let gw_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &gw,
+            recipient_src: node_sources.get(&gw.id.unwrap()).unwrap(),
+            recipient_zone: None,
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&private_ing_svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &AclCtx::off(),
+            iso: business_isolation::Mode::Off,
+            lines: &lines,
+            temporary_agent_ids: &temporary_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_edges,
+            revision: 14,
+            now,
+        })
+        .unwrap();
+        match gw_msg {
+            ServerMsg::OverlayServiceMap { services, .. } => {
+                assert_eq!(
+                    services[0].allowed_source_ips,
+                    vec!["100.65.72.10".to_string(), "100.65.72.11".to_string()],
+                    "private ing-* service must retain ordinary overlay peer access"
+                );
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
     }
 }

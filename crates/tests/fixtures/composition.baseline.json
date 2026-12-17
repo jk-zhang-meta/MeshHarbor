@@ -125,6 +125,10 @@
       "methods": "GET,HEAD,POST"
     },
     {
+      "path": "/api/agent/self/public-ingress",
+      "methods": "POST"
+    },
+    {
       "path": "/api/agent/self/renew",
       "methods": "POST"
     },
@@ -387,6 +391,18 @@
     {
       "path": "/api/overlay/services/{name}",
       "methods": "DELETE,GET,HEAD"
+    },
+    {
+      "path": "/api/public-ingress/edges",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/public-ingress/routes",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/public-ingress/routes/{id}",
+      "methods": "DELETE,PATCH"
     },
     {
       "path": "/api/push/config",
@@ -1047,6 +1063,18 @@
     {
       "path": "/health/ready",
       "methods": "GET,HEAD"
+    },
+    {
+      "path": "/s/{slug}",
+      "methods": "*"
+    },
+    {
+      "path": "/s/{slug}/",
+      "methods": "*"
+    },
+    {
+      "path": "/s/{slug}/{*rest}",
+      "methods": "*"
     },
     {
       "path": "/ws",
@@ -2461,6 +2489,49 @@
           "timestamp_column": "at",
           "ttl_secs": 7776000
         }
+      },
+      {
+        "collection": "public_ingress_routes",
+        "indexes": [
+          {
+            "columns": [
+              "slug"
+            ],
+            "method": "btree",
+            "name": "uq_public_ingress_slug",
+            "unique": true
+          },
+          {
+            "columns": [
+              "custom_domain"
+            ],
+            "method": "btree",
+            "name": "uq_public_ingress_domain",
+            "partial_where": "custom_domain IS NOT NULL",
+            "unique": true
+          },
+          {
+            "columns": [
+              "tenant_id"
+            ],
+            "method": "btree",
+            "name": "idx_public_ingress_tenant"
+          },
+          {
+            "columns": [
+              "edge_agent_id"
+            ],
+            "method": "btree",
+            "name": "idx_public_ingress_edge"
+          },
+          {
+            "columns": [
+              "service_id"
+            ],
+            "method": "btree",
+            "name": "idx_public_ingress_service"
+          }
+        ]
       },
       {
         "collection": "rc_resume_scope",
@@ -5131,6 +5202,49 @@
         }
       },
       {
+        "collection": "public_ingress_routes",
+        "indexes": [
+          {
+            "columns": [
+              "slug"
+            ],
+            "method": "btree",
+            "name": "uq_public_ingress_slug",
+            "unique": true
+          },
+          {
+            "columns": [
+              "custom_domain"
+            ],
+            "method": "btree",
+            "name": "uq_public_ingress_domain",
+            "partial_where": "custom_domain IS NOT NULL",
+            "unique": true
+          },
+          {
+            "columns": [
+              "tenant_id"
+            ],
+            "method": "btree",
+            "name": "idx_public_ingress_tenant"
+          },
+          {
+            "columns": [
+              "edge_agent_id"
+            ],
+            "method": "btree",
+            "name": "idx_public_ingress_edge"
+          },
+          {
+            "columns": [
+              "service_id"
+            ],
+            "method": "btree",
+            "name": "idx_public_ingress_service"
+          }
+        ]
+      },
+      {
         "collection": "rc_resume_scope",
         "indexes": [
           {
@@ -6467,6 +6581,7 @@
     "rc:vpn.gateway_status",
     "rc:vpn.gateway_probe_result",
     "rc:vpn.usage_report",
+    "rc:ingress.telemetry",
     "rc:accounts.request",
     "rc:agent.two_factor",
     "rc:share.ssh.setup",
@@ -6563,6 +6678,7 @@
     "rc:vpn.node_auth",
     "rc:vpn.gateway_config",
     "rc:vpn.gateway_probe",
+    "rc:ingress.map",
     "rc:pong",
     "rc:error",
     "rc:overlay.netmap"
@@ -6593,6 +6709,7 @@
     "rc:file.sdp.offer": "remote",
     "rc:forward.status": "network",
     "rc:ice": "remote",
+    "rc:ingress.telemetry": "network",
     "rc:overlay.endpoints": "network",
     "rc:overlay.join": "network",
     "rc:overlay.leave": "network",

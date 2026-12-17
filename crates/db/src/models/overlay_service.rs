@@ -98,6 +98,11 @@ pub struct OverlayService {
     pub backends: Vec<OverlayServiceBackend>,
     #[serde(default = "default_revision")]
     pub revision: u64,
+    /// Explicitly marks backing services owned and lifecycle-managed by a
+    /// Public Ingress route (`ing-<route_id>`). Ownership is NEVER inferred
+    /// from the service name prefix.
+    #[serde(default)]
+    pub ingress_managed: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -3129,6 +3129,14 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   switch (action) {
     case 'settings': return void openSettingsDrawer(row)
     case 'edit': return openEdit(row)
+    case 'expose-service':
+      return caps.has('network')
+        ? void router.push({
+            name: 'public-ingress',
+            params: { tenantId: rowTenantId(row) },
+            query: { device: row.id, new: '1' },
+          })
+        : undefined
     case 'evict': return node ? confirmEvict(node, rowTenantId(row)) : undefined
     case 'delete-tunnel': {
       const c = clientFor(row)

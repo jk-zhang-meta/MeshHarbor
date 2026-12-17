@@ -1862,6 +1862,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_path: Option<String>,
     },
+    /// Expose a local or LAN HTTP/HTTPS service publicly through an
+    /// edge-forwarded HTTPS ingress route (`POST /api/agent/self/public-ingress`).
+    PublicIngressExpose(Box<PublicIngressExposeParams>),
     /// List org-internal published services visible to this device
     /// (`GET /api/agent/self/services`, falling back to live `OverlayView.services`
     /// when offline).
@@ -2077,6 +2080,25 @@ fn default_service_proto() -> String {
     "tcp".to_string()
 }
 
+fn default_public_ingress_upstream_scheme() -> String {
+    "http".to_string()
+}
+
+fn default_public_ingress_access_mode() -> String {
+    "public".to_string()
+}
+
+fn default_public_ingress_strip_prefix() -> bool {
+    true
+}
+
+/// Default per-route public ingress rate limit (requests per minute).
+pub const DEFAULT_PUBLIC_INGRESS_RATE_LIMIT_RPM: u32 = 600;
+
+fn default_public_ingress_rate_limit_rpm() -> u32 {
+    DEFAULT_PUBLIC_INGRESS_RATE_LIMIT_RPM
+}
+
 /// Capability focus for unified diagnostics ([`Request::WhyDiag`]).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -2176,6 +2198,97 @@ pub struct ServiceEndpointStatus {
     pub enabled: bool,
     #[serde(default)]
     pub online: bool,
+}
+
+/// Backend target dialed by a gateway agent for a published service or
+/// Public Ingress route. Wire-identical to `signaling::ServiceTargetWire`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServiceTargetWire {
+    Loopback {
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_ip: Option<String>,
+    },
+    UnixSocket {
+        path: String,
+    },
+    Lan {
+        host: String,
+        port: u16,
+    },
+}
+
+/// Input arguments for [`Client::public_ingress_expose`].
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct PublicIngressExposeParams {
+    pub service_name: String,
+    pub display_name: String,
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_domain: Option<String>,
+    pub target: ServiceTargetWire,
+    pub listen_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
+    #[serde(default = "default_public_ingress_upstream_scheme")]
+    pub upstream_scheme: String,
+    #[serde(default = "default_public_ingress_strip_prefix")]
+    pub strip_prefix: bool,
+    #[serde(default = "default_public_ingress_access_mode")]
+    pub access_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_allowlist: Vec<String>,
+    #[serde(default = "default_public_ingress_rate_limit_rpm")]
+    pub rate_limit_rpm: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for PublicIngressExposeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicIngressExposeParams")
+            .field("service_name", &self.service_name)
+            .field("display_name", &self.display_name)
+            .field("slug", &self.slug)
+            .field("custom_domain", &self.custom_domain)
+            .field("target", &self.target)
+            .field("listen_port", &self.listen_port)
+            .field("edge", &self.edge)
+            .field("upstream_scheme", &self.upstream_scheme)
+            .field("strip_prefix", &self.strip_prefix)
+            .field("access_mode", &self.access_mode)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("ip_allowlist", &self.ip_allowlist)
+            .field("rate_limit_rpm", &self.rate_limit_rpm)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
+}
+
+/// Answer returned by [`Client::public_ingress_expose`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PublicIngressExposedInfo {
+    pub id: String,
+    pub slug: String,
+    pub public_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_domain_url: Option<String>,
+    #[serde(default)]
+    pub edge_display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_public_ip: Option<String>,
+    pub vip_v4: String,
+    pub listen_port: u16,
+    pub access_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Input arguments for [`Client::service_expose`].
@@ -2867,6 +2980,8 @@ pub enum Response {
         #[serde(default)]
         revision: u64,
     },
+    /// Answer to [`Request::PublicIngressExpose`].
+    PublicIngressExposed(Box<PublicIngressExposedInfo>),
     /// Answer to [`Request::ServiceList`].
     ServiceList {
         services: Vec<ServiceView>,
@@ -4184,6 +4299,13 @@ pub trait LocalApiState: Send + Sync {
             message: "exposing org services is not supported on this daemon".into(),
         }
     }
+    /// Expose a local or LAN service publicly via edge-forwarded HTTPS
+    /// (`POST /api/agent/self/public-ingress`).
+    async fn public_ingress_expose(&self, _params: PublicIngressExposeParams) -> Response {
+        Response::Error {
+            message: "exposing public ingress routes is not supported on this daemon".into(),
+        }
+    }
     /// List published org services (`GET /api/agent/self/services`, falling back
     /// to live `OverlayView.services` when offline).
     async fn service_list(&self) -> Response {
@@ -4553,6 +4675,7 @@ pub fn person_may(req: &Request) -> bool {
         | Request::RestartDaemon { .. }
         | Request::JoinInvite { .. }
         | Request::ServiceExpose { .. }
+        | Request::PublicIngressExpose(_)
         | Request::ServiceRemove { .. } => false,
     }
 }
@@ -4704,6 +4827,7 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::ProfileSwitch { .. }
         | Request::ProfileDelete { .. }
         | Request::ServiceExpose { .. }
+        | Request::PublicIngressExpose(_)
         | Request::ServiceList
         | Request::ServiceStatus { .. }
         | Request::ServiceRemove { .. }
@@ -5197,6 +5321,9 @@ where
                             target_path.as_deref(),
                         )
                         .await
+                }
+                Ok(Request::PublicIngressExpose(params)) => {
+                    state.public_ingress_expose(*params).await
                 }
                 Ok(Request::ServiceList) => state.service_list().await,
                 Ok(Request::ServiceStatus { name }) => state.service_status(&name).await,
@@ -7318,6 +7445,19 @@ impl Client {
                 proto,
                 revision,
             }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Expose a local or LAN service publicly through an edge-forwarded HTTPS
+    /// ingress route (`POST /api/agent/self/public-ingress`).
+    pub async fn public_ingress_expose(
+        &mut self,
+        params: PublicIngressExposeParams,
+    ) -> std::io::Result<PublicIngressExposedInfo> {
+        let req = Request::PublicIngressExpose(Box::new(params));
+        match self.request(&req).await? {
+            Response::PublicIngressExposed(info) => Ok(*info),
             other => Err(unexpected_response(other)),
         }
     }
@@ -12658,6 +12798,170 @@ mod personal_system_status_tests {
         );
         let rm_err = p_client.service_remove("pg").await.unwrap_err();
         assert!(rm_err.to_string().contains("person-at-the-device"), "{rm_err}");
+        drop(p_client);
+        p_srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_ingress_expose_wire_roundtrip_debug_redaction_and_person_gating() {
+        struct PublicIngressMock;
+        #[async_trait::async_trait]
+        impl LocalApiState for PublicIngressMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "siat63",
+                    "version": "7.3.0",
+                    "mode": "service",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn public_ingress_expose(&self, params: PublicIngressExposeParams) -> Response {
+                assert_eq!(params.service_name, "jupyter");
+                assert_eq!(params.slug, "siat63-jupyter");
+                assert_eq!(params.access_mode, "password");
+                assert_eq!(params.password.as_deref(), Some("top-secret-pass"));
+                assert_eq!(
+                    params.target,
+                    ServiceTargetWire::Loopback {
+                        port: 8888,
+                        bind_ip: None,
+                    }
+                );
+                Response::PublicIngressExposed(Box::new(PublicIngressExposedInfo {
+                    id: "676000000000000000000001".into(),
+                    slug: params.slug,
+                    public_url: "https://www.itachi.fans/meshharbor/s/siat63-jupyter/".into(),
+                    custom_domain: params.custom_domain.clone(),
+                    custom_domain_url: params
+                        .custom_domain
+                        .as_ref()
+                        .map(|d| format!("https://{d}/")),
+                    edge_display_name: "Isvoro(HK)".into(),
+                    edge_public_ip: Some("38.76.210.186".into()),
+                    vip_v4: "100.65.72.41".into(),
+                    listen_port: params.listen_port,
+                    access_mode: params.access_mode,
+                    expires_at: Some("2026-12-24T12:00:00Z".into()),
+                    revision: 2,
+                }))
+            }
+        }
+
+        let params = PublicIngressExposeParams {
+            service_name: "jupyter".into(),
+            display_name: "jupyter".into(),
+            slug: "siat63-jupyter".into(),
+            custom_domain: Some("jupyter.itachi.fans".into()),
+            target: ServiceTargetWire::Loopback {
+                port: 8888,
+                bind_ip: None,
+            },
+            listen_port: 8888,
+            edge: Some("isvoro-hk".into()),
+            upstream_scheme: "http".into(),
+            strip_prefix: true,
+            access_mode: "password".into(),
+            password: Some("top-secret-pass".into()),
+            ip_allowlist: vec!["203.0.113.0/24".into()],
+            rate_limit_rpm: 600,
+            expires_in_secs: Some(604_800),
+        };
+
+        // Debug representation must never leak plaintext password.
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("top-secret-pass"), "leaked password: {dbg}");
+        assert!(dbg.contains("***"), "expected redaction marker: {dbg}");
+
+        // Wire JSON round-trip of Request and Response + minimal serde defaults.
+        let req = Request::PublicIngressExpose(Box::new(params.clone()));
+        let req_wire = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&req_wire).unwrap(), req);
+
+        let minimal_req: Request = serde_json::from_str(
+            r#"{"t":"public_ingress_expose","d":{"service_name":"app","display_name":"app","slug":"app","target":{"kind":"lan","host":"192.168.1.50","port":8080},"listen_port":8080}}"#,
+        )
+        .unwrap();
+        match &minimal_req {
+            Request::PublicIngressExpose(p) => {
+                assert_eq!(p.upstream_scheme, "http");
+                assert!(p.strip_prefix);
+                assert_eq!(p.access_mode, "public");
+                assert_eq!(p.rate_limit_rpm, DEFAULT_PUBLIC_INGRESS_RATE_LIMIT_RPM);
+                assert_eq!(
+                    p.target,
+                    ServiceTargetWire::Lan {
+                        host: "192.168.1.50".into(),
+                        port: 8080,
+                    }
+                );
+            }
+            other => panic!("expected PublicIngressExpose, got {other:?}"),
+        }
+        assert!(!person_may(&minimal_req));
+
+        // Scope::Full succeeds end-to-end.
+        let full_state = std::sync::Arc::new(PublicIngressMock);
+        let (c_full, s_full) = tokio::io::duplex(32 * 1024);
+        let f_srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_full,
+                &*full_state,
+                ClientPeer {
+                    uid: Some(0),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Full,
+            )
+            .await
+        });
+        let mut f_client: LocalApiClient = Client::new(Box::new(c_full));
+        let info = f_client.public_ingress_expose(params.clone()).await.unwrap();
+        assert_eq!(
+            info.public_url,
+            "https://www.itachi.fans/meshharbor/s/siat63-jupyter/"
+        );
+        assert_eq!(
+            info.custom_domain_url.as_deref(),
+            Some("https://jupyter.itachi.fans/")
+        );
+        assert_eq!(info.edge_display_name, "Isvoro(HK)");
+        assert_eq!(info.edge_public_ip.as_deref(), Some("38.76.210.186"));
+        assert_eq!(info.vip_v4, "100.65.72.41");
+        assert_eq!(info.revision, 2);
+        let resp_wire = serde_json::to_string(&Response::PublicIngressExposed(Box::new(info.clone()))).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Response>(&resp_wire).unwrap(),
+            Response::PublicIngressExposed(Box::new(info))
+        );
+        drop(f_client);
+        f_srv.await.unwrap().unwrap();
+
+        // Scope::Person refuses public ingress exposure.
+        let person_state = std::sync::Arc::new(PublicIngressMock);
+        let (c_person, s_person) = tokio::io::duplex(32 * 1024);
+        let p_srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_person,
+                &*person_state,
+                ClientPeer {
+                    uid: Some(1000),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Person,
+            )
+            .await
+        });
+        let mut p_client: LocalApiClient = Client::new(Box::new(c_person));
+        let err = p_client.public_ingress_expose(params).await.unwrap_err();
+        assert!(err.to_string().contains("person-at-the-device"), "{err}");
         drop(p_client);
         p_srv.await.unwrap().unwrap();
     }

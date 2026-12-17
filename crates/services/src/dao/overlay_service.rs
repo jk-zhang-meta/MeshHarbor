@@ -4,14 +4,14 @@ use chrono::{DateTime, Utc};
 use meshharbor_db::{
     Database,
     models::overlay_service::{OverlayService, OverlayServiceBackend, ServiceProto},
-    sqlx::{self, Row},
+    sqlx::{self, PgExecutor, Postgres, Row, Transaction},
 };
 use meshharbor_id::{ObjectId, now_ms_truncated};
 
 use super::base::{DaoError, DaoResult, PgDaoHelpers, map_pg_err};
 
 const SELECT_COLS: &str = "id, tenant_id, network_id, name, vip_v4, listen_port, proto, \
-                           backends, revision, created_at, updated_at";
+                           backends, revision, ingress_managed, created_at, updated_at";
 
 fn parse_proto(raw: &str) -> DaoResult<ServiceProto> {
     match raw {
@@ -41,6 +41,7 @@ fn row_to_service(row: &sqlx::postgres::PgRow) -> DaoResult<OverlayService> {
     let backends: Vec<OverlayServiceBackend> = PgDaoHelpers::from_jsonb(backends_val)?;
     let revision_i64: i64 = row.try_get("revision").map_err(map_pg_err)?;
     let revision = u64::try_from(revision_i64).unwrap_or(0);
+    let ingress_managed: bool = row.try_get("ingress_managed").map_err(map_pg_err)?;
     let created_at: DateTime<Utc> = row.try_get("created_at").map_err(map_pg_err)?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(map_pg_err)?;
 
@@ -54,9 +55,127 @@ fn row_to_service(row: &sqlx::postgres::PgRow) -> DaoResult<OverlayService> {
         proto,
         backends,
         revision,
+        ingress_managed,
         created_at,
         updated_at,
     })
+}
+
+async fn find_by_id_exec<'e, E>(
+    executor: E,
+    tenant_id: ObjectId,
+    service_id: ObjectId,
+) -> DaoResult<Option<OverlayService>>
+where
+    E: PgExecutor<'e>,
+{
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM overlay_services \
+         WHERE tenant_id = $1 AND id = $2"
+    );
+    let row = sqlx::query(&sql)
+        .bind(tenant_id)
+        .bind(service_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(map_pg_err)?;
+    row.as_ref().map(row_to_service).transpose()
+}
+
+async fn insert_exec<'e, E>(executor: E, service: &OverlayService) -> DaoResult<OverlayService>
+where
+    E: PgExecutor<'e>,
+{
+    let id = service.id.unwrap_or_else(ObjectId::new);
+    let revision_i64 = validate_expected_revision(service.revision)?;
+    let backends_val = PgDaoHelpers::to_jsonb(&service.backends)?;
+
+    sqlx::query(
+        "INSERT INTO overlay_services \
+             (id, tenant_id, network_id, name, vip_v4, listen_port, proto, \
+              backends, revision, ingress_managed, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(id)
+    .bind(service.tenant_id)
+    .bind(service.network_id)
+    .bind(&service.name)
+    .bind(&service.vip_v4)
+    .bind(i32::from(service.listen_port))
+    .bind(service.proto.as_str())
+    .bind(backends_val)
+    .bind(revision_i64)
+    .bind(service.ingress_managed)
+    .bind(service.created_at)
+    .bind(service.updated_at)
+    .execute(executor)
+    .await
+    .map_err(map_pg_err)?;
+
+    Ok(inserted_doc_with_id(service, id))
+}
+
+async fn update_backends_and_spec_exec<'e, E>(
+    executor: E,
+    tenant_id: ObjectId,
+    service_id: ObjectId,
+    expected_revision: u64,
+    proto: ServiceProto,
+    listen_port: u16,
+    backends: Vec<OverlayServiceBackend>,
+) -> DaoResult<Option<OverlayService>>
+where
+    E: PgExecutor<'e>,
+{
+    let expected_i64 = validate_expected_revision(expected_revision)?;
+    let backends_val = PgDaoHelpers::to_jsonb(&backends)?;
+    let now = now_ms_truncated();
+
+    let sql = format!(
+        "UPDATE overlay_services \
+         SET proto = $4, \
+             listen_port = $5, \
+             backends = $6, \
+             updated_at = $7, \
+             revision = revision + 1 \
+         WHERE id = $1 AND tenant_id = $2 AND revision = $3 \
+         RETURNING {SELECT_COLS}"
+    );
+    let row = sqlx::query(&sql)
+        .bind(service_id)
+        .bind(tenant_id)
+        .bind(expected_i64)
+        .bind(proto.as_str())
+        .bind(i32::from(listen_port))
+        .bind(backends_val)
+        .bind(now)
+        .fetch_optional(executor)
+        .await
+        .map_err(map_pg_err)?;
+    row.as_ref().map(row_to_service).transpose()
+}
+
+async fn delete_by_id_and_revision_exec<'e, E>(
+    executor: E,
+    tenant_id: ObjectId,
+    service_id: ObjectId,
+    expected_revision: u64,
+) -> DaoResult<bool>
+where
+    E: PgExecutor<'e>,
+{
+    let expected_i64 = validate_expected_revision(expected_revision)?;
+    let res = sqlx::query(
+        "DELETE FROM overlay_services \
+         WHERE id = $1 AND tenant_id = $2 AND revision = $3",
+    )
+    .bind(service_id)
+    .bind(tenant_id)
+    .bind(expected_i64)
+    .execute(executor)
+    .await
+    .map_err(map_pg_err)?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// CRUD DAO for `overlay_services` — org-scoped private published services.
@@ -68,6 +187,23 @@ pub struct OverlayServiceDao {
 impl OverlayServiceDao {
     pub fn new(db: &Database) -> Self {
         Self { db: db.clone() }
+    }
+
+    pub async fn find_by_id(
+        &self,
+        tenant_id: ObjectId,
+        service_id: ObjectId,
+    ) -> DaoResult<Option<OverlayService>> {
+        find_by_id_exec(self.db.pool(), tenant_id, service_id).await
+    }
+
+    pub async fn find_by_id_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+        service_id: ObjectId,
+    ) -> DaoResult<Option<OverlayService>> {
+        find_by_id_exec(&mut **tx, tenant_id, service_id).await
     }
 
     pub async fn find_by_tenant_and_name(
@@ -103,32 +239,15 @@ impl OverlayServiceDao {
     }
 
     pub async fn insert(&self, service: &OverlayService) -> DaoResult<OverlayService> {
-        let id = service.id.unwrap_or_else(ObjectId::new);
-        let revision_i64 = validate_expected_revision(service.revision)?;
-        let backends_val = PgDaoHelpers::to_jsonb(&service.backends)?;
+        insert_exec(self.db.pool(), service).await
+    }
 
-        sqlx::query(
-            "INSERT INTO overlay_services \
-                 (id, tenant_id, network_id, name, vip_v4, listen_port, proto, \
-                  backends, revision, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(id)
-        .bind(service.tenant_id)
-        .bind(service.network_id)
-        .bind(&service.name)
-        .bind(&service.vip_v4)
-        .bind(i32::from(service.listen_port))
-        .bind(service.proto.as_str())
-        .bind(backends_val)
-        .bind(revision_i64)
-        .bind(service.created_at)
-        .bind(service.updated_at)
-        .execute(self.db.pool())
-        .await
-        .map_err(map_pg_err)?;
-
-        Ok(inserted_doc_with_id(service, id))
+    pub async fn insert_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        service: &OverlayService,
+    ) -> DaoResult<OverlayService> {
+        insert_exec(&mut **tx, service).await
     }
 
     /// Optimistic-concurrency update fenced by `expected_revision`. Returns
@@ -142,32 +261,39 @@ impl OverlayServiceDao {
         listen_port: u16,
         backends: Vec<OverlayServiceBackend>,
     ) -> DaoResult<Option<OverlayService>> {
-        let expected_i64 = validate_expected_revision(expected_revision)?;
-        let backends_val = PgDaoHelpers::to_jsonb(&backends)?;
-        let now = now_ms_truncated();
+        update_backends_and_spec_exec(
+            self.db.pool(),
+            tenant_id,
+            service_id,
+            expected_revision,
+            proto,
+            listen_port,
+            backends,
+        )
+        .await
+    }
 
-        let sql = format!(
-            "UPDATE overlay_services \
-             SET proto = $4, \
-                 listen_port = $5, \
-                 backends = $6, \
-                 updated_at = $7, \
-                 revision = revision + 1 \
-             WHERE id = $1 AND tenant_id = $2 AND revision = $3 \
-             RETURNING {SELECT_COLS}"
-        );
-        let row = sqlx::query(&sql)
-            .bind(service_id)
-            .bind(tenant_id)
-            .bind(expected_i64)
-            .bind(proto.as_str())
-            .bind(i32::from(listen_port))
-            .bind(backends_val)
-            .bind(now)
-            .fetch_optional(self.db.pool())
-            .await
-            .map_err(map_pg_err)?;
-        row.as_ref().map(row_to_service).transpose()
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_backends_and_spec_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+        service_id: ObjectId,
+        expected_revision: u64,
+        proto: ServiceProto,
+        listen_port: u16,
+        backends: Vec<OverlayServiceBackend>,
+    ) -> DaoResult<Option<OverlayService>> {
+        update_backends_and_spec_exec(
+            &mut **tx,
+            tenant_id,
+            service_id,
+            expected_revision,
+            proto,
+            listen_port,
+            backends,
+        )
+        .await
     }
 
     /// Update a service's `vip_v4` during overlay-block renumbering and bump
@@ -205,18 +331,18 @@ impl OverlayServiceDao {
         service_id: ObjectId,
         expected_revision: u64,
     ) -> DaoResult<bool> {
-        let expected_i64 = validate_expected_revision(expected_revision)?;
-        let res = sqlx::query(
-            "DELETE FROM overlay_services \
-             WHERE id = $1 AND tenant_id = $2 AND revision = $3",
-        )
-        .bind(service_id)
-        .bind(tenant_id)
-        .bind(expected_i64)
-        .execute(self.db.pool())
-        .await
-        .map_err(map_pg_err)?;
-        Ok(res.rows_affected() > 0)
+        delete_by_id_and_revision_exec(self.db.pool(), tenant_id, service_id, expected_revision)
+            .await
+    }
+
+    pub async fn delete_by_id_and_revision_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+        service_id: ObjectId,
+        expected_revision: u64,
+    ) -> DaoResult<bool> {
+        delete_by_id_and_revision_exec(&mut **tx, tenant_id, service_id, expected_revision).await
     }
 
     /// Atomically remove a service by `(tenant_id, name)` and return the
@@ -282,6 +408,7 @@ mod tests {
                 owner_user_id: None,
             }],
             revision: 1,
+            ingress_managed: false,
             created_at: now,
             updated_at: now,
         };
@@ -290,6 +417,7 @@ mod tests {
         assert_eq!(ack.name, "pg");
         assert_eq!(ack.vip_v4, "100.64.0.10");
         assert_eq!(ack.revision, 1);
+        assert!(!ack.ingress_managed);
     }
 
     #[test]

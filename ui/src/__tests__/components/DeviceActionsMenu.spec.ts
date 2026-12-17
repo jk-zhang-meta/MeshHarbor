@@ -181,6 +181,7 @@ describe('DeviceActionsMenu', () => {
       'Edit name & tags',
       'Device console',
       'SSH policy',
+      'Expose service',
       'Execution policy',
       'Device configuration',
       'Agent logs',
@@ -190,6 +191,7 @@ describe('DeviceActionsMenu', () => {
       'Delete device',
     ])
     expect(document.body.querySelector('[data-testid="menu-ssh-policy"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="menu-expose-service"]')).not.toBeNull()
     expect(document.body.querySelector('[data-testid="menu-exec-policy"]')).not.toBeNull()
     expect(document.body.querySelector('[data-testid="menu-remote-config"]')).not.toBeNull()
     // Explicitly removed actions
@@ -203,7 +205,7 @@ describe('DeviceActionsMenu', () => {
     expect(list).not.toContain('Rotate overlay key…')
   })
 
-  it('hides SSH/Exec/Remote Config and GPU server toggle when caller lacks MANAGE_AGENTS', async () => {
+  it('hides SSH/Exec/Remote Config and GPU server toggle when caller lacks MANAGE_AGENTS while keeping Expose service', async () => {
     const items = await openMenu({
       row: row(),
       agent: makeAgent(),
@@ -215,9 +217,10 @@ describe('DeviceActionsMenu', () => {
     expect(list).not.toContain('Device configuration')
     expect(list).not.toContain('Mark as GPU server')
     expect(list).toContain('Device settings')
+    expect(list).toContain('Expose service')
   })
 
-  it('hides SSH policy when the network module is not mounted while keeping Exec policy and Device configuration', async () => {
+  it('hides SSH policy and Expose service when the network module is not mounted while keeping Exec policy and Device configuration', async () => {
     const items = await openMenu({
       row: row(),
       agent: makeAgent(),
@@ -225,6 +228,7 @@ describe('DeviceActionsMenu', () => {
     })
     const list = titles(items)
     expect(list).not.toContain('SSH policy')
+    expect(list).not.toContain('Expose service')
     expect(list).toContain('Execution policy')
     expect(list).toContain('Device configuration')
   })
@@ -272,6 +276,7 @@ describe('DeviceActionsMenu', () => {
     items.find((i) => i.textContent?.includes('Device settings'))!.click()
     items.find((i) => i.textContent?.includes('Edit name'))!.click()
     document.body.querySelector<HTMLElement>('[data-testid="menu-ssh-policy"]')!.click()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-expose-service"]')!.click()
     document.body.querySelector<HTMLElement>('[data-testid="menu-exec-policy"]')!.click()
     document.body.querySelector<HTMLElement>('[data-testid="menu-remote-config"]')!.click()
     items.find((i) => i.textContent?.includes('Delete device'))!.click()
@@ -279,6 +284,7 @@ describe('DeviceActionsMenu', () => {
       ['settings'],
       ['edit'],
       ['ssh-policy'],
+      ['expose-service'],
       ['exec-policy'],
       ['remote-config'],
       ['delete'],
