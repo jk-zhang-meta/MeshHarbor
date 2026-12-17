@@ -145,8 +145,88 @@ fn server_authorized_slot() -> &'static std::sync::RwLock<Option<LocalBackbonePo
     SERVER_AUTHORIZED_BACKBONE.get_or_init(|| std::sync::RwLock::new(None))
 }
 
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to plain IPv4 so
+/// carrier filtering and exemption checks behave consistently on dual-stack IPs.
+#[inline]
+fn normalize_carrier_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+/// Returns `true` for loopback (`127.0.0.0/8`, `::1`), overlay CGNAT
+/// (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) endpoints after normalizing
+/// IPv4-mapped IPv6 (`::ffff:a.b.c.d` -> `a.b.c.d`).
+///
+/// These local/overlay/ULA endpoints are never physical carrier underlay peers
+/// and must remain exempt even if listed in a carrier FIB or backbone list.
+pub fn is_exempt_non_carrier_ip(ip: IpAddr) -> bool {
+    match normalize_carrier_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback() || (a == 100 && (b & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
+/// Optional HarborFabric Carrier FIB restriction applied to server-pushed automatic
+/// backbone policies when `fabricd` is in `enforce` mode. Explicit operator env
+/// overrides (`RELAY_BACKBONE_*` / `BACKBONE_*`) always take precedence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarrierBackboneFilter {
+    /// Explicitly forbidden peer IPs/CIDRs (`authorized_neighbors[*].forbidden_ips`).
+    pub forbidden: Vec<IpNet>,
+    /// Authorized direct neighbor IPs/CIDRs (`authorized_neighbors[*].allowed_ips`).
+    pub authorized: Vec<IpNet>,
+    /// All known carrier backbone node IPs/CIDRs (`fib[*].dst_ips`, `default_route.dst_ips`,
+    /// and `known_backbone_ips`).
+    pub known_carrier: Vec<IpNet>,
+}
+
+impl CarrierBackboneFilter {
+    /// Returns `true` iff `ip` is carrier-forbidden or belongs to a known non-neighbor
+    /// carrier backbone node. Exempt non-carrier IPs (loopback, overlay CGNAT, IPv6 ULA)
+    /// and custom external IPs outside the carrier table remain allowed.
+    pub fn blocks(&self, ip: IpAddr) -> bool {
+        let ip = normalize_carrier_ip(ip);
+        if is_exempt_non_carrier_ip(ip) {
+            return false;
+        }
+        if self.forbidden.iter().any(|n| n.contains(&ip)) {
+            return true;
+        }
+        if self.authorized.iter().any(|n| n.contains(&ip)) {
+            return false;
+        }
+        self.known_carrier.iter().any(|n| n.contains(&ip))
+    }
+}
+
+static CARRIER_BACKBONE_FILTER: std::sync::OnceLock<
+    std::sync::RwLock<Option<CarrierBackboneFilter>>,
+> = std::sync::OnceLock::new();
+
+fn carrier_filter_slot() -> &'static std::sync::RwLock<Option<CarrierBackboneFilter>> {
+    CARRIER_BACKBONE_FILTER.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Install or clear the runtime HarborFabric Carrier FIB filter applied to
+/// server-pushed automatic backbone policies. Returns `true` when the effective
+/// [`configured_local_policy`] changed.
+pub fn set_runtime_carrier_backbone_filter(filter: Option<CarrierBackboneFilter>) -> bool {
+    let before = configured_local_policy();
+    *carrier_filter_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = filter;
+    configured_local_policy() != before
+}
+
+/// Returns `true` when the operator explicitly configured any manual backbone env
+/// override (`RELAY_BACKBONE_ENABLED` / `BACKBONE_*`), preserving operator freedom.
 #[cfg(target_os = "linux")]
-fn has_manual_backbone_env_override() -> bool {
+pub fn has_manual_backbone_env_override() -> bool {
     [
         "RELAY_BACKBONE_ENABLED",
         "BACKBONE_INTERFACE",
@@ -155,6 +235,11 @@ fn has_manual_backbone_env_override() -> bool {
     ]
     .into_iter()
     .any(|k| crate::env::node_env(k).is_some())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn has_manual_backbone_env_override() -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -281,10 +366,23 @@ pub fn configured_local_policy() -> Option<LocalBackbonePolicy> {
 #[cfg(target_os = "linux")]
 pub fn configured_local_policy() -> Option<LocalBackbonePolicy> {
     if !has_manual_backbone_env_override() {
-        return server_authorized_slot()
+        let mut policy = server_authorized_slot()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let filter = carrier_filter_slot()
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if let Some(filter) = filter {
+            policy
+                .allowed_cidrs
+                .retain(|allowed| !filter.blocks(allowed.addr()));
+            if policy.allowed_cidrs.is_empty() {
+                return None;
+            }
+        }
+        return Some(policy);
     }
     if !crate::env::flag("RELAY_BACKBONE_ENABLED", false) {
         return None;
@@ -1497,5 +1595,97 @@ mod tests {
             "link_failures must key on the real remote endpoint, not the loopback proxy"
         );
         proxy_task.abort();
+    }
+
+    #[test]
+    fn carrier_backbone_filter_precedence_and_external_freedom() {
+        let filter = CarrierBackboneFilter {
+            forbidden: vec!["81.71.126.162/32".parse().unwrap()],
+            authorized: vec![
+                "172.31.8.41/32".parse().unwrap(),
+                "103.131.130.148/32".parse().unwrap(),
+                "81.71.126.162/32".parse().unwrap(), // forbidden must still win!
+            ],
+            known_carrier: vec![
+                "172.31.8.41/32".parse().unwrap(),
+                "81.71.126.162/32".parse().unwrap(),
+                "80.64.27.15/32".parse().unwrap(),
+                "163.53.55.118/32".parse().unwrap(),
+            ],
+        };
+        assert!(filter.blocks("81.71.126.162".parse().unwrap()));
+        assert!(filter.blocks("80.64.27.15".parse().unwrap()));
+        assert!(filter.blocks("163.53.55.118".parse().unwrap()));
+        assert!(!filter.blocks("172.31.8.41".parse().unwrap()));
+        assert!(!filter.blocks("103.131.130.148".parse().unwrap()));
+        assert!(
+            !filter.blocks("198.51.100.77".parse().unwrap()),
+            "custom non-carrier IPs outside the table remain allowed"
+        );
+    }
+
+    #[test]
+    fn exempt_non_carrier_ips_are_normalized_and_never_blocked_by_carrier_filter() {
+        for exempt in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "100.64.0.1",
+            "100.65.72.10",
+            "100.127.255.254",
+            "::ffff:100.65.72.10",
+            "fc00::1",
+            "fd00::42",
+            "fd72:6f6f:6d6c::1",
+        ] {
+            let ip: IpAddr = exempt.parse().unwrap();
+            assert!(
+                is_exempt_non_carrier_ip(ip),
+                "{exempt} must be exempt from carrier filtering"
+            );
+        }
+
+        for non_exempt in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "80.64.27.15",
+            "::ffff:80.64.27.15",
+            "172.31.8.41",
+            "2001:db8::1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = non_exempt.parse().unwrap();
+            assert!(
+                !is_exempt_non_carrier_ip(ip),
+                "{non_exempt} must NOT be classified as exempt non-carrier IP"
+            );
+        }
+
+        // Even if exempt endpoints appear in forbidden or known_carrier entries,
+        // `CarrierBackboneFilter::blocks` must never falsely block them.
+        let filter = CarrierBackboneFilter {
+            forbidden: vec![
+                "127.0.0.1/32".parse().unwrap(),
+                "100.65.72.10/32".parse().unwrap(),
+                "fd00::42/128".parse().unwrap(),
+            ],
+            authorized: vec![],
+            known_carrier: vec![
+                "127.0.0.0/8".parse().unwrap(),
+                "::1/128".parse().unwrap(),
+                "100.64.0.0/10".parse().unwrap(),
+                "fc00::/7".parse().unwrap(),
+                "203.0.113.55/32".parse().unwrap(),
+            ],
+        };
+        assert!(!filter.blocks("fd00::42".parse().unwrap()));
+        assert!(!filter.blocks("100.65.72.10".parse().unwrap()));
+        assert!(!filter.blocks("127.0.0.1".parse().unwrap()));
+        assert!(!filter.blocks("::1".parse().unwrap()));
+        assert!(!filter.blocks("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!filter.blocks("::ffff:100.65.72.10".parse().unwrap()));
+        assert!(filter.blocks("203.0.113.55".parse().unwrap()));
+        assert!(filter.blocks("::ffff:203.0.113.55".parse().unwrap()));
     }
 }

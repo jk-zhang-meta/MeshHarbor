@@ -46,8 +46,9 @@ use tunnel_core::overlay::orgrelay::server::{
 };
 
 use crate::vpn::fabric_client::{
-    self, EligibleLink, FabricBusinessPolicy, FabricClientConfig, FabricClientHandle,
-    LinkDirection, NetworkScope, RegisterRouteRequest, RouteDataplaneMode, TrafficClass,
+    self, EligibleLink, FabricBusinessPolicy, FabricCarrierRoutingTable, FabricClientConfig,
+    FabricClientHandle, LinkDirection, NetworkScope, RegisterRouteRequest, RouteDataplaneMode,
+    RoutingEnforcementMode, RoutingMode, TrafficClass,
 };
 
 /// Business identifier registered with local `fabricd` for org-relay backbone UDP + outbound `/derp`.
@@ -75,8 +76,255 @@ const FABRIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const FABRIC_SUPERVISOR_JOIN_TIMEOUT: Duration = Duration::from_secs(18);
 
 type RelayFabricSlot = Arc<RwLock<Option<FabricClientHandle>>>;
+type RelayCarrierPolicySlot = Arc<RwLock<Option<CarrierRoutingPolicy>>>;
+type RelayBridgesSlot = Arc<Mutex<HashMap<ObjectId, NativeBridge>>>;
 type RelayDesiredSnapshotFn =
     Arc<dyn Fn() -> (Option<backbone::LocalBackbonePolicy>, Vec<String>, Vec<String>) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CarrierNeighborRule {
+    peer_node_id: String,
+    egress_if: Option<String>,
+    scope: Option<NetworkScope>,
+    direction: Option<LinkDirection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CarrierEndpointVerdict<'a> {
+    /// Exempt non-carrier IP (loopback, overlay CGNAT `100.64.0.0/10`, IPv6 ULA `fc00::/7`).
+    ExemptNonCarrier,
+    /// Explicitly listed in `authorized_neighbors[*].forbidden_ips`.
+    Forbidden,
+    /// Explicitly listed in `authorized_neighbors[*].allowed_ips` (primary or backup).
+    AuthorizedNeighbor(&'a CarrierNeighborRule),
+    /// Known carrier backbone node (`fib[*].dst_ips`, `default_route.dst_ips`, or
+    /// `known_backbone_ips`) that is NOT an authorized neighbor.
+    NonNeighborCarrier,
+    /// Custom non-carrier IP not present in the carrier routing table (operator freedom).
+    CustomExternal,
+}
+
+/// Precompiled per-tick Carrier Backbone filtering and enforcement policy derived from
+/// `fabricd`'s `GET /v1/routing/table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CarrierRoutingPolicy {
+    local_node_id: String,
+    enforcement_mode: RoutingEnforcementMode,
+    no_transit: bool,
+    /// Explicitly forbidden peer IPs/CIDRs (always takes precedence over `authorized`).
+    forbidden: Vec<ipnet::IpNet>,
+    /// Authorized direct neighbor IPs/CIDRs (primary + backup, sorted deterministically).
+    authorized: Vec<(ipnet::IpNet, CarrierNeighborRule)>,
+    /// All known carrier backbone node IPs/CIDRs from `fib[*].dst_ips`, `default_route.dst_ips`,
+    /// and `known_backbone_ips`.
+    known_carrier_nodes: Vec<ipnet::IpNet>,
+}
+
+fn parse_carrier_ip_net(raw: &str) -> Option<ipnet::IpNet> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ipnet::IpNet::from(canonical_ip(ip)));
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(ipnet::IpNet::from(canonical_ip(sa.ip())));
+    }
+    if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+        return Some(match net {
+            ipnet::IpNet::V6(v6) => {
+                if v6.prefix_len() == 128
+                    && let Some(v4) = v6.addr().to_ipv4_mapped()
+                {
+                    ipnet::IpNet::from(IpAddr::V4(v4))
+                } else {
+                    ipnet::IpNet::V6(v6)
+                }
+            }
+            v4 => v4,
+        });
+    }
+    None
+}
+
+impl CarrierRoutingPolicy {
+    fn from_table(table: &FabricCarrierRoutingTable, business_id: &str) -> Option<Self> {
+        if table.enforcement_mode == RoutingEnforcementMode::Disabled {
+            return None;
+        }
+        if table
+            .exempt_businesses
+            .iter()
+            .any(|b| b.trim() == business_id)
+        {
+            return None;
+        }
+
+        let mut forbidden: Vec<ipnet::IpNet> = Vec::new();
+        for neighbor in &table.authorized_neighbors {
+            for raw_ip in &neighbor.forbidden_ips {
+                if let Some(net) = parse_carrier_ip_net(raw_ip)
+                    && !forbidden.contains(&net)
+                {
+                    forbidden.push(net);
+                }
+            }
+        }
+
+        let mut sorted_neighbors: Vec<&fabric_client::AuthorizedNeighbor> =
+            table.authorized_neighbors.iter().collect();
+        sorted_neighbors.sort_by(|a, b| {
+            (a.backup_only, a.priority, a.peer_node_id.as_str()).cmp(&(
+                b.backup_only,
+                b.priority,
+                b.peer_node_id.as_str(),
+            ))
+        });
+
+        let mut authorized: Vec<(ipnet::IpNet, CarrierNeighborRule)> = Vec::new();
+        for neighbor in sorted_neighbors {
+            let rule = CarrierNeighborRule {
+                peer_node_id: neighbor.peer_node_id.trim().to_owned(),
+                egress_if: neighbor
+                    .egress_if
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                scope: neighbor.scope,
+                direction: neighbor.direction,
+            };
+            for raw_ip in &neighbor.allowed_ips {
+                if let Some(net) = parse_carrier_ip_net(raw_ip)
+                    && !authorized.iter().any(|(existing, _)| *existing == net)
+                {
+                    authorized.push((net, rule.clone()));
+                }
+            }
+        }
+
+        let mut known_carrier_nodes: Vec<ipnet::IpNet> = Vec::new();
+        for raw_ip in table
+            .fib
+            .values()
+            .chain(table.default_route.iter())
+            .flat_map(|entry| entry.dst_ips.iter())
+            .chain(table.known_backbone_ips.iter())
+        {
+            if let Some(net) = parse_carrier_ip_net(raw_ip)
+                && !known_carrier_nodes.contains(&net)
+            {
+                known_carrier_nodes.push(net);
+            }
+        }
+
+        Some(Self {
+            local_node_id: table.local_node_id.trim().to_owned(),
+            enforcement_mode: table.enforcement_mode,
+            no_transit: table.no_transit,
+            forbidden,
+            authorized,
+            known_carrier_nodes,
+        })
+    }
+
+    fn classify(&self, raw_ip: IpAddr) -> CarrierEndpointVerdict<'_> {
+        let ip = canonical_ip(raw_ip);
+        if backbone::is_exempt_non_carrier_ip(ip) {
+            return CarrierEndpointVerdict::ExemptNonCarrier;
+        }
+        if self.forbidden.iter().any(|net| net.contains(&ip)) {
+            return CarrierEndpointVerdict::Forbidden;
+        }
+        if let Some((_, rule)) = self.authorized.iter().find(|(net, _)| net.contains(&ip)) {
+            return CarrierEndpointVerdict::AuthorizedNeighbor(rule);
+        }
+        if self.known_carrier_nodes.iter().any(|net| net.contains(&ip)) {
+            return CarrierEndpointVerdict::NonNeighborCarrier;
+        }
+        CarrierEndpointVerdict::CustomExternal
+    }
+
+    fn blocks_direct(&self, raw_ip: IpAddr) -> bool {
+        !backbone::is_exempt_non_carrier_ip(raw_ip)
+            && self.enforcement_mode == RoutingEnforcementMode::Enforce
+            && matches!(
+                self.classify(raw_ip),
+                CarrierEndpointVerdict::Forbidden | CarrierEndpointVerdict::NonNeighborCarrier
+            )
+    }
+
+    fn enforced_backbone_filter(&self) -> Option<backbone::CarrierBackboneFilter> {
+        if self.enforcement_mode != RoutingEnforcementMode::Enforce {
+            return None;
+        }
+        Some(backbone::CarrierBackboneFilter {
+            forbidden: self.forbidden.clone(),
+            authorized: self.authorized.iter().map(|(net, _)| *net).collect(),
+            known_carrier: self.known_carrier_nodes.clone(),
+        })
+    }
+}
+
+fn carrier_blocks_direct(slot: &RelayCarrierPolicySlot, ip: IpAddr) -> bool {
+    if backbone::is_exempt_non_carrier_ip(ip) || backbone::has_manual_backbone_env_override() {
+        return false;
+    }
+    slot.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|cp| cp.blocks_direct(ip))
+}
+
+/// Immediately abort and remove any active direct backbone bridge whose target IP
+/// is now prohibited by `carrier_policy` (e.g., after `fabricd` starts/recovers
+/// with `enforcement_mode == Enforce`). Respects manual operator overrides and
+/// leaves authorized neighbors, exempt non-carrier IPs, custom external endpoints,
+/// and `fabricd`-routed bridges untouched.
+fn prune_prohibited_direct_bridges(
+    bridges: &RelayBridgesSlot,
+    carrier_policy: Option<&CarrierRoutingPolicy>,
+    manual_operator_override: bool,
+) -> usize {
+    if manual_operator_override {
+        return 0;
+    }
+    let Some(cp) = carrier_policy else {
+        return 0;
+    };
+    if cp.enforcement_mode != RoutingEnforcementMode::Enforce {
+        return 0;
+    }
+    let removed: Vec<(ObjectId, NativeBridge)> = {
+        let mut entries = bridges.lock().unwrap_or_else(|e| e.into_inner());
+        let to_remove: Vec<ObjectId> = entries
+            .iter()
+            .filter(|(_, bridge)| {
+                !bridge
+                    .via_fabric
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && cp.blocks_direct(bridge.remote.ip())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        to_remove
+            .into_iter()
+            .filter_map(|id| entries.remove(&id).map(|bridge| (id, bridge)))
+            .collect()
+    };
+    let count = removed.len();
+    for (trial_id, bridge) in removed {
+        tracing::warn!(
+            %trial_id,
+            remote = %bridge.remote,
+            local_node = %cp.local_node_id,
+            "org-relay: terminating active direct backbone bridge prohibited by updated HarborFabric carrier policy"
+        );
+        drop(bridge);
+    }
+    count
+}
 
 struct RelayController {
     server_task: tokio::task::JoinHandle<()>,
@@ -234,11 +482,14 @@ struct Running {
     stats: Arc<RelayStats>,
     handle: RelayHandle,
     readiness: watch::Receiver<Option<u16>>,
-    bridges: Arc<Mutex<HashMap<ObjectId, NativeBridge>>>,
+    bridges: RelayBridgesSlot,
     fabric: RelayFabricSlot,
+    carrier_policy: RelayCarrierPolicySlot,
 }
 struct NativeBridge {
     generation: u64,
+    remote: SocketAddr,
+    via_fabric: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
     // Observability only: no authorization or forwarding behavior differs.
     // Linux-only because every reader (the backbone tests and
@@ -287,7 +538,7 @@ fn active_running() -> Option<Running> {
 }
 
 struct ServingGuard {
-    bridges: Arc<Mutex<HashMap<ObjectId, NativeBridge>>>,
+    bridges: RelayBridgesSlot,
     readiness: watch::Sender<Option<u16>>,
     reporter: tokio::task::JoinHandle<()>,
     /// FR-142 — the `/derp` side channel, when this relay serves one.
@@ -523,6 +774,7 @@ async fn set_serving_on_port(serve: bool, port: u16) -> bool {
             port,
             readiness_sender().clone(),
             default_relay_fabric_config(),
+            true,
             fabric_reconcile_sender().subscribe(),
             default_relay_desired_provider(),
         )
@@ -870,13 +1122,19 @@ async fn build_relay_fabric_desired(
     policy: Option<&backbone::LocalBackbonePolicy>,
     backbone_endpoints: &[String],
     derp_upstreams: &[String],
+    carrier_policy: Option<&CarrierRoutingPolicy>,
+    manual_operator_override: bool,
 ) -> (FabricBusinessPolicy, Vec<RegisterRouteRequest>) {
     let source_node = {
         let node = client.health().node_id.trim();
-        if node.is_empty() {
-            "relay-local".to_owned()
-        } else {
+        if !node.is_empty() {
             node.to_owned()
+        } else if let Some(cp) = carrier_policy
+            && !cp.local_node_id.is_empty()
+        {
+            cp.local_node_id.clone()
+        } else {
+            "relay-local".to_owned()
         }
     };
 
@@ -895,16 +1153,93 @@ async fn build_relay_fabric_desired(
             if !bb_policy.permits(ep) || !seen_bb.insert(ep) {
                 continue;
             }
+
+            let (target_node_id, egress_if, scope, direction, operator_override, routing_mode) =
+                if manual_operator_override {
+                    let has_carrier = carrier_policy.is_some();
+                    (
+                        RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned(),
+                        bb_policy.interface.clone(),
+                        infer_sock_network_scope(ep),
+                        LinkDirection::Bidirectional,
+                        has_carrier,
+                        if has_carrier {
+                            RoutingMode::ManualOverride
+                        } else {
+                            RoutingMode::AutoCarrier
+                        },
+                    )
+                } else if let Some(cp) = carrier_policy {
+                    match cp.classify(ep.ip()) {
+                        CarrierEndpointVerdict::Forbidden => {
+                            tracing::warn!(
+                                target = %ep,
+                                local_node = %cp.local_node_id,
+                                mode = ?cp.enforcement_mode,
+                                "org-relay: skipping mh-bb route for carrier-forbidden peer IP"
+                            );
+                            continue;
+                        }
+                        CarrierEndpointVerdict::NonNeighborCarrier => {
+                            if cp.enforcement_mode == RoutingEnforcementMode::Advisory {
+                                tracing::warn!(
+                                    target = %ep,
+                                    local_node = %cp.local_node_id,
+                                    "org-relay: advisory carrier table skipping non-neighbor mh-bb route (direct fallback remains available)"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    target = %ep,
+                                    local_node = %cp.local_node_id,
+                                    "org-relay: skipping non-neighbor carrier backbone mh-bb route"
+                                );
+                            }
+                            continue;
+                        }
+                        CarrierEndpointVerdict::AuthorizedNeighbor(rule) => (
+                            if rule.peer_node_id.is_empty() {
+                                RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned()
+                            } else {
+                                rule.peer_node_id.clone()
+                            },
+                            rule.egress_if
+                                .clone()
+                                .unwrap_or_else(|| bb_policy.interface.clone()),
+                            rule.scope.unwrap_or_else(|| infer_sock_network_scope(ep)),
+                            rule.direction.unwrap_or(LinkDirection::Bidirectional),
+                            false,
+                            RoutingMode::AutoCarrier,
+                        ),
+                        CarrierEndpointVerdict::ExemptNonCarrier
+                        | CarrierEndpointVerdict::CustomExternal => (
+                            RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned(),
+                            bb_policy.interface.clone(),
+                            infer_sock_network_scope(ep),
+                            LinkDirection::Bidirectional,
+                            true,
+                            RoutingMode::ManualOverride,
+                        ),
+                    }
+                } else {
+                    (
+                        RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned(),
+                        bb_policy.interface.clone(),
+                        infer_sock_network_scope(ep),
+                        LinkDirection::Bidirectional,
+                        false,
+                        RoutingMode::AutoCarrier,
+                    )
+                };
+
             let target_str = ep.to_string();
             let route_id = relay_backbone_route_id(&target_str);
-            let scope = infer_sock_network_scope(ep);
 
             allowed_targets.insert(target_str.clone());
-            allowed_peers.insert(RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned());
+            allowed_peers.insert(target_node_id.clone());
             eligible_links.push(EligibleLink {
                 from_node: source_node.clone(),
-                to_node: RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned(),
-                direction: LinkDirection::Bidirectional,
+                to_node: target_node_id.clone(),
+                direction,
                 scope,
                 endpoint: target_str.clone(),
                 pinned_hops: Vec::new(),
@@ -913,16 +1248,18 @@ async fn build_relay_fabric_desired(
             let mut req = RegisterRouteRequest::udp(
                 client.business_id(),
                 route_id,
-                RELAY_FABRIC_BACKBONE_TARGET_NODE,
+                target_node_id,
                 target_str,
             )
-            .with_egress_if(bb_policy.interface.clone());
+            .with_egress_if(egress_if);
             req.source_node_id = Some(source_node.clone());
-            req.link_direction = LinkDirection::Bidirectional;
+            req.link_direction = direction;
             req.network_scope = scope;
             req.bind_local = None;
             req.source_allowlist = vec!["127.0.0.1/32".to_owned()];
             req.dataplane_mode = RouteDataplaneMode::UdpBatch;
+            req.operator_override = operator_override;
+            req.routing_mode = routing_mode;
             desired.push(req);
         }
     }
@@ -987,6 +1324,9 @@ async fn build_relay_fabric_desired(
 async fn run_relay_fabric_supervisor(
     fabric_cfg: Option<FabricClientConfig>,
     slot: RelayFabricSlot,
+    carrier_slot: RelayCarrierPolicySlot,
+    bridges: RelayBridgesSlot,
+    publish_global_carrier_filter: bool,
     mut stop_rx: watch::Receiver<bool>,
     mut reconcile_rx: watch::Receiver<u64>,
     desired_provider: RelayDesiredSnapshotFn,
@@ -1005,6 +1345,8 @@ async fn run_relay_fabric_supervisor(
     let managed_prefixes = [RELAY_FABRIC_BACKBONE_PREFIX, RELAY_FABRIC_DERP_PREFIX];
     let mut backoff = FABRIC_RETRY_BASE;
     let mut active_client: Option<FabricClientHandle> = None;
+    let mut cached_carrier_table: Option<FabricCarrierRoutingTable> = None;
+    let mut active_carrier_policy: Option<CarrierRoutingPolicy> = None;
 
     loop {
         if *stop_rx.borrow() {
@@ -1029,6 +1371,7 @@ async fn run_relay_fabric_supervisor(
                 Some(client) => {
                     *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
                     active_client = Some(client);
+                    cached_carrier_table = None;
                     backoff = FABRIC_RETRY_BASE;
                 }
                 None => {
@@ -1052,7 +1395,67 @@ async fn run_relay_fabric_supervisor(
             continue;
         };
 
-        // 2. Build desired policy + routes and reconcile against `fabricd`.
+        // 2. Refresh local `fabricd` Carrier Backbone routing table once per reconcile tick
+        //    BEFORE snapshotting `LocalBackbonePolicy` so enforce-mode changes apply immediately.
+        let routing_table_res = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = client.get_routing_table() => res,
+        };
+        if *stop_rx.borrow() {
+            break;
+        }
+        match routing_table_res {
+            Ok(maybe_table) => {
+                cached_carrier_table = maybe_table;
+            }
+            Err(e) => {
+                tracing::debug!(
+                    %e,
+                    "org-relay: fabricd GET /v1/routing/table failed; retaining previous carrier routing policy"
+                );
+            }
+        }
+        let manual_operator_override =
+            publish_global_carrier_filter && backbone::has_manual_backbone_env_override();
+        let next_carrier_policy = cached_carrier_table
+            .as_ref()
+            .and_then(|table| CarrierRoutingPolicy::from_table(table, client.business_id()));
+        if next_carrier_policy != active_carrier_policy {
+            if let Some(ref cp) = next_carrier_policy {
+                tracing::info!(
+                    local_node = %cp.local_node_id,
+                    enforcement_mode = ?cp.enforcement_mode,
+                    no_transit = cp.no_transit,
+                    authorized_neighbors = cp.authorized.len(),
+                    forbidden_ips = cp.forbidden.len(),
+                    known_carrier_nodes = cp.known_carrier_nodes.len(),
+                    "org-relay: applied HarborFabric carrier routing policy"
+                );
+            } else if active_carrier_policy.is_some() {
+                tracing::info!("org-relay: cleared HarborFabric carrier routing policy");
+            }
+            active_carrier_policy = next_carrier_policy.clone();
+            *carrier_slot.write().unwrap_or_else(|e| e.into_inner()) = next_carrier_policy.clone();
+            if publish_global_carrier_filter {
+                let filter = next_carrier_policy
+                    .as_ref()
+                    .and_then(CarrierRoutingPolicy::enforced_backbone_filter);
+                backbone::set_runtime_carrier_backbone_filter(filter);
+            }
+            prune_prohibited_direct_bridges(
+                &bridges,
+                active_carrier_policy.as_ref(),
+                manual_operator_override,
+            );
+        }
+
+        // 3. Build desired policy + routes and reconcile against `fabricd`.
         let (bb_policy, bb_endpoints, derp_upstreams) = desired_provider();
         let (business_policy, desired) = tokio::select! {
             biased;
@@ -1062,7 +1465,14 @@ async fn run_relay_fabric_supervisor(
                 }
                 continue;
             }
-            res = build_relay_fabric_desired(client, bb_policy.as_ref(), &bb_endpoints, &derp_upstreams) => res,
+            res = build_relay_fabric_desired(
+                client,
+                bb_policy.as_ref(),
+                &bb_endpoints,
+                &derp_upstreams,
+                active_carrier_policy.as_ref(),
+                manual_operator_override,
+            ) => res,
         };
         if *stop_rx.borrow() {
             break;
@@ -1144,6 +1554,10 @@ async fn run_relay_fabric_supervisor(
     }
 
     *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *carrier_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+    if publish_global_carrier_filter {
+        backbone::set_runtime_carrier_backbone_filter(None);
+    }
     if let Some(client) = active_client {
         client.shutdown().await;
     }
@@ -1162,6 +1576,7 @@ async fn start_listener(
         port,
         readiness,
         None,
+        false,
         reconcile_rx,
         default_relay_desired_provider(),
     )
@@ -1173,6 +1588,7 @@ async fn start_listener_with_fabric(
     port: u16,
     readiness: watch::Sender<Option<u16>>,
     fabric_cfg: Option<FabricClientConfig>,
+    publish_global_carrier_filter: bool,
     reconcile_rx: watch::Receiver<u64>,
     desired_provider: RelayDesiredSnapshotFn,
 ) -> std::io::Result<(Running, RelayController)> {
@@ -1209,13 +1625,17 @@ async fn start_listener_with_fabric(
     } else {
         (server, None)
     };
-    let bridges = Arc::new(Mutex::new(HashMap::new()));
+    let bridges: RelayBridgesSlot = Arc::new(Mutex::new(HashMap::new()));
     let fabric: RelayFabricSlot = Arc::new(RwLock::new(None));
+    let carrier_policy: RelayCarrierPolicySlot = Arc::new(RwLock::new(None));
     let (fabric_stop, fabric_stop_rx) = watch::channel(false);
     let fabric_supervisor = fabric_cfg.map(|cfg| {
         tokio::spawn(run_relay_fabric_supervisor(
             Some(cfg),
             Arc::clone(&fabric),
+            Arc::clone(&carrier_policy),
+            Arc::clone(&bridges),
+            publish_global_carrier_filter,
             fabric_stop_rx,
             reconcile_rx,
             desired_provider,
@@ -1228,6 +1648,7 @@ async fn start_listener_with_fabric(
         readiness: readiness.subscribe(),
         bridges: bridges.clone(),
         fabric,
+        carrier_policy,
     };
     let guard = ServingGuard {
         bridges,
@@ -1422,9 +1843,16 @@ fn install_bridge_for(
     let Some(port) = *running.readiness.borrow() else {
         return;
     };
-    let Ok(remote) = grant.remote_endpoint.parse() else {
+    let Ok(remote) = grant.remote_endpoint.parse::<SocketAddr>() else {
         return;
     };
+    if carrier_blocks_direct(&running.carrier_policy, remote.ip()) {
+        tracing::warn!(
+            %remote,
+            "org-relay: refusing direct backbone bridge to carrier-forbidden target in enforce mode"
+        );
+        return;
+    }
     if !policy.permits(remote) {
         return;
     }
@@ -1441,11 +1869,21 @@ fn install_bridge_for(
         return;
     };
     let mut entries = running.bridges.lock().unwrap_or_else(|e| e.into_inner());
+    if carrier_blocks_direct(&running.carrier_policy, remote.ip()) {
+        tracing::warn!(
+            %remote,
+            "org-relay: refusing direct backbone bridge to carrier-forbidden target in enforce mode"
+        );
+        return;
+    }
     if !bridge_slot_allows(&entries, grant.trial_id, grant.generation) {
         return;
     }
     let registry = Arc::downgrade(&running.bridges);
     let fabric_slot = Arc::clone(&running.fabric);
+    let carrier_slot = Arc::clone(&running.carrier_policy);
+    let via_fabric = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let via_fabric_task = Arc::clone(&via_fabric);
     let id = grant.trial_id;
     let generation = grant.generation;
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -1491,7 +1929,18 @@ fn install_bridge_for(
             via_route,
             |grant, via| {
                 let policy = policy.clone();
+                let carrier_slot = Arc::clone(&carrier_slot);
+                let via_fabric = Arc::clone(&via_fabric_task);
                 async move {
+                    via_fabric.store(via.is_some(), std::sync::atomic::Ordering::SeqCst);
+                    if via.is_none()
+                        && carrier_blocks_direct(&carrier_slot, grant.remote.relay.ip())
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "direct backbone bridge forbidden by HarborFabric carrier routing table",
+                        ));
+                    }
                     backbone::start_authorized_bridge_via(grant, local, &policy, via).await
                 }
             },
@@ -1513,6 +1962,8 @@ fn install_bridge_for(
         id,
         NativeBridge {
             generation,
+            remote: canonical_sock_addr(remote),
+            via_fabric,
             task,
             #[cfg(all(any(test, feature = "backbone-test-support"), target_os = "linux"))]
             sockets: socket_rx,
@@ -1853,6 +2304,8 @@ machine_name = "box"
                 ObjectId::new(),
                 NativeBridge {
                     generation: 5,
+                    remote: SocketAddr::from(([203, 0, 113, 1], 3478)),
+                    via_fabric: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     task: tokio::spawn(std::future::pending()),
                     #[cfg(target_os = "linux")]
                     sockets: watch::channel(None).1,
@@ -2753,6 +3206,7 @@ machine_name = "box"
             0,
             one,
             Some(fcfg),
+            false,
             rec_rx,
             desired_provider,
         )
@@ -3088,6 +3542,8 @@ machine_name = "box"
         fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
         fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
         let slot: RelayFabricSlot = Arc::new(RwLock::new(None));
+        let carrier_slot: RelayCarrierPolicySlot = Arc::new(RwLock::new(None));
+        let bridges: RelayBridgesSlot = Arc::new(Mutex::new(HashMap::new()));
         let (stop_tx, stop_rx) = watch::channel(false);
         let (_rec_tx, rec_rx) = watch::channel(0u64);
         let desired_provider: RelayDesiredSnapshotFn =
@@ -3096,6 +3552,9 @@ machine_name = "box"
         let sup = tokio::spawn(run_relay_fabric_supervisor(
             Some(fcfg),
             Arc::clone(&slot),
+            Arc::clone(&carrier_slot),
+            bridges,
+            false,
             stop_rx,
             rec_rx,
             desired_provider,
@@ -3429,6 +3888,8 @@ machine_name = "box"
             Some(&policy),
             std::slice::from_ref(&target_underlay_str),
             &[],
+            None,
+            false,
         )
         .await;
         fabric_client.set_policy(business_policy).await;
@@ -3735,6 +4196,1508 @@ machine_name = "box"
         let _ = source_task.await;
         target_task.abort();
         let _ = target_task.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    struct MockCarrierFabricd {
+        _tmp: Option<tempfile::TempDir>,
+        sock_path: std::path::PathBuf,
+        stop_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+        routing_table_resp: Arc<tokio::sync::Mutex<Option<(u16, serde_json::Value)>>>,
+        registered_routes: Arc<tokio::sync::Mutex<HashMap<String, RegisterRouteRequest>>>,
+        deleted_routes: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl MockCarrierFabricd {
+        async fn start(
+            node_id: &str,
+            initial_routing_resp: Option<(u16, serde_json::Value)>,
+        ) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let sock_path = tmp.path().join("fabricd.sock");
+            let mut mock = Self::start_at(sock_path, node_id, initial_routing_resp).await;
+            mock._tmp = Some(tmp);
+            mock
+        }
+
+        async fn start_at(
+            sock_path: std::path::PathBuf,
+            node_id: &str,
+            initial_routing_resp: Option<(u16, serde_json::Value)>,
+        ) -> Self {
+            use std::sync::atomic::{AtomicU16, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::UnixListener;
+
+            let uds = UnixListener::bind(&sock_path).unwrap();
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let routing_table_resp = Arc::new(tokio::sync::Mutex::new(initial_routing_resp));
+            let registered_routes: Arc<tokio::sync::Mutex<HashMap<String, RegisterRouteRequest>>> =
+                Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let deleted_routes: Arc<tokio::sync::Mutex<Vec<String>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let next_port = Arc::new(AtomicU16::new(43000));
+
+            let srv_node = node_id.to_owned();
+            let srv_rt = Arc::clone(&routing_table_resp);
+            let srv_reqs = Arc::clone(&registered_routes);
+            let srv_del = Arc::clone(&deleted_routes);
+            let srv_port = Arc::clone(&next_port);
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        acc = uds.accept() => {
+                            let Ok((mut stream, _)) = acc else { break; };
+                            let srv_node = srv_node.clone();
+                            let srv_rt = Arc::clone(&srv_rt);
+                            let srv_reqs = Arc::clone(&srv_reqs);
+                            let srv_del = Arc::clone(&srv_del);
+                            let srv_port = Arc::clone(&srv_port);
+                            tokio::spawn(async move {
+                                let mut buf = Vec::with_capacity(1024);
+                                let mut chunk = [0u8; 2048];
+                                let end = loop {
+                                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break p;
+                                    }
+                                    let Ok(n) = stream.read(&mut chunk).await else { return; };
+                                    if n == 0 {
+                                        return;
+                                    }
+                                    buf.extend_from_slice(&chunk[..n]);
+                                };
+                                let head = std::str::from_utf8(&buf[..end]).unwrap();
+                                let mut lines = head.split("\r\n");
+                                let mut parts = lines.next().unwrap().split_whitespace();
+                                let method = parts.next().unwrap().to_owned();
+                                let path = parts.next().unwrap().to_owned();
+                                let content_len: usize = lines
+                                    .filter_map(|l| l.split_once(':'))
+                                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse().ok())
+                                    .unwrap_or(0);
+                                let mut body = buf[end + 4..].to_vec();
+                                if body.len() < content_len {
+                                    let start = body.len();
+                                    body.resize(content_len, 0);
+                                    if stream.read_exact(&mut body[start..]).await.is_err() {
+                                        return;
+                                    }
+                                } else {
+                                    body.truncate(content_len);
+                                }
+
+                                let (status, resp_bytes) = match (method.as_str(), path.as_str()) {
+                                    ("GET", "/v1/health") => (
+                                        200u16,
+                                        serde_json::to_vec(&fabric_client::HealthResponse {
+                                            status: "ok".into(),
+                                            node_id: srv_node.clone(),
+                                            version: "0.4.0-carrier-test".into(),
+                                            protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                            kernel_fastpath: true,
+                                            dataplane_name: "linux-udp-batch".into(),
+                                            capabilities: Default::default(),
+                                            active_businesses: 1,
+                                            active_routes: srv_reqs.lock().await.len(),
+                                        })
+                                        .unwrap(),
+                                    ),
+                                    ("GET", "/v1/routing/table") => {
+                                        if let Some((code, val)) = srv_rt.lock().await.clone() {
+                                            (code, serde_json::to_vec(&val).unwrap())
+                                        } else {
+                                            (
+                                                404,
+                                                serde_json::to_vec(&fabric_client::ApiErrorResponse {
+                                                    code: "not_found".into(),
+                                                    error: "routing table unsupported".into(),
+                                                })
+                                                .unwrap(),
+                                            )
+                                        }
+                                    }
+                                    ("POST", "/v1/businesses/register") => (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::RegisterBusinessResponse {
+                                            lease_id: "lease-carrier-1".into(),
+                                            ttl_secs: 60,
+                                        })
+                                        .unwrap(),
+                                    ),
+                                    ("POST", "/v1/businesses/heartbeat") => {
+                                        let req: fabric_client::HeartbeatRequest =
+                                            serde_json::from_slice(&body).unwrap();
+                                        (
+                                            200,
+                                            serde_json::to_vec(&fabric_client::HeartbeatResponse {
+                                                lease_id: req.lease_id,
+                                                ttl_secs: 60,
+                                                active_routes: srv_reqs.lock().await.len(),
+                                            })
+                                            .unwrap(),
+                                        )
+                                    }
+                                    ("POST", "/v1/routes/register") => {
+                                        let req: RegisterRouteRequest =
+                                            serde_json::from_slice(&body).unwrap();
+                                        let port = srv_port.fetch_add(1, Ordering::SeqCst);
+                                        srv_reqs.lock().await.insert(req.route_id.clone(), req.clone());
+                                        (
+                                            200,
+                                            serde_json::to_vec(&fabric_client::RegisterRouteResponse {
+                                                route_id: req.route_id,
+                                                local_listen_addr: SocketAddr::from((
+                                                    [127, 0, 0, 1],
+                                                    port,
+                                                )),
+                                                next_hop_addr: req.target_addr,
+                                                effective_chain: vec![
+                                                    srv_node.clone(),
+                                                    req.target_node_id,
+                                                ],
+                                                kernel_fastpath: true,
+                                                direction: req.link_direction,
+                                                scope: req.network_scope,
+                                            })
+                                            .unwrap(),
+                                        )
+                                    }
+                                    ("DELETE", p) if p.starts_with("/v1/routes/") => {
+                                        let id = &p["/v1/routes/".len()..];
+                                        srv_reqs.lock().await.remove(id);
+                                        srv_del.lock().await.push(id.to_owned());
+                                        (
+                                            200,
+                                            serde_json::to_vec(&fabric_client::UnregisterRouteResponse {
+                                                route_id: id.to_owned(),
+                                                removed: true,
+                                            })
+                                            .unwrap(),
+                                        )
+                                    }
+                                    _ => (404, b"{}".to_vec()),
+                                };
+                                let header = format!(
+                                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    resp_bytes.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(&resp_bytes).await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                _tmp: None,
+                sock_path,
+                stop_tx,
+                task,
+                routing_table_resp,
+                registered_routes,
+                deleted_routes,
+            }
+        }
+
+        async fn stop(self) {
+            self.stop_tx.send_replace(true);
+            let _ = self.task.await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sample_po0_hk_routing_table_json(enforcement_mode: &str) -> serde_json::Value {
+        serde_json::json!({
+            "table_configured": true,
+            "table": {
+                "version": 1,
+                "generation": 12,
+                "local_node_id": "po0-hk",
+                "enforcement_mode": enforcement_mode,
+                "no_transit": false,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "authorized_neighbors": [
+                    {
+                        "peer_node_id": "po0-gz",
+                        "display_name": "PO0(GZ)",
+                        "allowed_ips": ["172.31.8.41"],
+                        "forbidden_ips": ["81.71.126.162"],
+                        "direction": "bidirectional",
+                        "scope": "private_intranet",
+                        "carrier_tier": "tier1_cable",
+                        "carrier_name": "CCN",
+                        "egress_if": "eth-ccn",
+                        "base_rtt_ms": 7.1,
+                        "priority": 10,
+                        "backup_only": false,
+                        "probe_addr": "172.31.8.41:3478"
+                    },
+                    {
+                        "peer_node_id": "hyonix-hk",
+                        "display_name": "Hyonix(HK)",
+                        "allowed_ips": ["103.131.130.148"],
+                        "forbidden_ips": [],
+                        "direction": "bidirectional",
+                        "scope": "public_internet",
+                        "carrier_tier": "tier1_cable",
+                        "carrier_name": "GSL",
+                        "egress_if": null,
+                        "base_rtt_ms": 1.9,
+                        "priority": 10,
+                        "backup_only": false,
+                        "probe_addr": "103.131.130.148:3478"
+                    },
+                    {
+                        "peer_node_id": "datawave-hk",
+                        "display_name": "DataWave(HK)",
+                        "allowed_ips": ["82.22.31.180"],
+                        "forbidden_ips": [],
+                        "direction": "bidirectional",
+                        "scope": "public_internet",
+                        "carrier_tier": "tier1_cable",
+                        "carrier_name": "RETN",
+                        "egress_if": null,
+                        "base_rtt_ms": 2.2,
+                        "priority": 20,
+                        "backup_only": false,
+                        "probe_addr": "82.22.31.180:3478"
+                    },
+                    {
+                        "peer_node_id": "yuntu-hk",
+                        "display_name": "Yuntu(HK)",
+                        "allowed_ips": ["149.104.6.127"],
+                        "forbidden_ips": [],
+                        "direction": "bidirectional",
+                        "scope": "public_internet",
+                        "carrier_tier": "tier3_backup",
+                        "carrier_name": "EmergencyBackup",
+                        "egress_if": null,
+                        "base_rtt_ms": 3.2,
+                        "priority": 90,
+                        "backup_only": true,
+                        "probe_addr": "149.104.6.127:3478"
+                    }
+                ],
+                "fib": {
+                    "po0-gz": {
+                        "dst_node_id": "po0-gz",
+                        "dst_ips": ["172.31.8.41", "81.71.126.162"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "hyonix-hk": {
+                        "dst_node_id": "hyonix-hk",
+                        "dst_ips": ["103.131.130.148"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "datawave-hk": {
+                        "dst_node_id": "datawave-hk",
+                        "dst_ips": ["82.22.31.180"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "yuntu-hk": {
+                        "dst_node_id": "yuntu-hk",
+                        "dst_ips": ["149.104.6.127"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "ruvds-fra": {
+                        "dst_node_id": "ruvds-fra",
+                        "dst_ips": ["80.64.27.15"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "sh-jp-iplc": {
+                        "dst_node_id": "sh-jp-iplc",
+                        "dst_ips": ["148.135.253.118", "163.53.55.118", "172.30.5.118"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "hyonix-la": {
+                        "dst_node_id": "hyonix-la",
+                        "dst_ips": ["38.240.55.68"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "vps-tokyo-gen2": {
+                        "dst_node_id": "vps-tokyo-gen2",
+                        "dst_ips": ["212.23.196.113"],
+                        "primary": null,
+                        "backups": []
+                    },
+                    "isvoro-hk": {
+                        "dst_node_id": "isvoro-hk",
+                        "dst_ips": ["38.76.210.186"],
+                        "primary": null,
+                        "backups": []
+                    }
+                },
+                "default_route": null
+            },
+            "neighbor_health": {}
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn permissive_backbone_policy_for(endpoints: &[&str], iface: &str) -> backbone::LocalBackbonePolicy {
+        backbone::LocalBackbonePolicy {
+            enabled: true,
+            interface: iface.to_owned(),
+            allowed_cidrs: endpoints
+                .iter()
+                .map(|ep| {
+                    let sa: SocketAddr = ep.parse().unwrap();
+                    format!("{}/32", sa.ip()).parse().unwrap()
+                })
+                .collect(),
+            overlay_cidrs: vec!["100.64.0.0/10".parse().unwrap()],
+        }
+    }
+
+    /// Carrier FIB `enforce` mode on `po0-hk`:
+    /// - Registers `mh-bb-*` ONLY for authorized neighbors (`172.31.8.41` CCN private `po0-gz`
+    ///   with neighbor `egress_if`, `103.131.130.148` `hyonix-hk`, `82.22.31.180` `datawave-hk`,
+    ///   `149.104.6.127` `yuntu-hk` backup) plus custom non-carrier static IP (`198.51.100.77`),
+    /// - Strictly EXCLUDES `80.64.27.15` (`ruvds-fra`), `163.53.55.118` (`sh-jp-iplc`),
+    ///   `81.71.126.162` (`po0-gz` public), `38.240.55.68` (`hyonix-la`), `212.23.196.113`,
+    ///   and `38.76.210.186`,
+    /// - Leaves `mh-derp-*` untouched,
+    /// - Refuses direct `install_bridge_for` fallback to forbidden/non-neighbor carrier peers!
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_enforce_po0_hk_registers_only_authorized_neighbors_and_blocks_forbidden_direct() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        let mock = MockCarrierFabricd::start(
+            "po0-hk",
+            Some((200, sample_po0_hk_routing_table_json("enforce"))),
+        )
+        .await;
+
+        let all_endpoints = [
+            "172.31.8.41:3478",     // po0-gz private CCN (AUTHORIZED, egress_if=eth-ccn)
+            "81.71.126.162:3478",   // po0-gz public (FORBIDDEN!)
+            "103.131.130.148:3478", // hyonix-hk (AUTHORIZED)
+            "82.22.31.180:3478",    // datawave-hk (AUTHORIZED)
+            "149.104.6.127:3478",   // yuntu-hk backup (AUTHORIZED)
+            "80.64.27.15:3478",     // ruvds-fra (NON-NEIGHBOR!)
+            "163.53.55.118:3478",   // sh-jp-iplc entry (NON-NEIGHBOR!)
+            "38.240.55.68:3478",    // hyonix-la (NON-NEIGHBOR!)
+            "212.23.196.113:3478",  // vps-tokyo-gen2 (NON-NEIGHBOR!)
+            "38.76.210.186:3478",   // isvoro-hk (NON-NEIGHBOR!)
+            "198.51.100.77:3478",   // custom non-carrier IP (OPERATOR FREEDOM!)
+        ];
+        let derp_upstream = "198.51.100.200:443";
+        let policy = permissive_backbone_policy_for(&all_endpoints, "eth0");
+        let policy_c = policy.clone();
+        let eps_vec: Vec<String> = all_endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let desired_provider: RelayDesiredSnapshotFn = Arc::new(move || {
+            (
+                Some(policy_c.clone()),
+                eps_vec.clone(),
+                vec![derp_upstream.to_owned()],
+            )
+        });
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+
+        let (ready_tx, _ready_rx) = watch::channel(None);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let (running, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+
+        let expected_derp_id = relay_derp_route_id(derp_upstream);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mock.registered_routes.lock().await.contains_key(&expected_derp_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("supervisor must complete carrier-filtered reconcile");
+
+        {
+            let reqs = mock.registered_routes.lock().await;
+            let bb_targets: BTreeSet<String> = reqs
+                .values()
+                .filter(|r| r.route_id.starts_with(RELAY_FABRIC_BACKBONE_PREFIX))
+                .map(|r| r.target_addr.clone())
+                .collect();
+            let expected_bb: BTreeSet<String> = [
+                "172.31.8.41:3478",
+                "103.131.130.148:3478",
+                "82.22.31.180:3478",
+                "149.104.6.127:3478",
+                "198.51.100.77:3478",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            assert_eq!(
+                bb_targets, expected_bb,
+                "po0-hk enforce mode must register ONLY authorized neighbors + custom non-carrier IP"
+            );
+
+            // Verify forbidden & non-neighbor backbone targets are strictly excluded.
+            for excluded in [
+                "80.64.27.15:3478",
+                "163.53.55.118:3478",
+                "81.71.126.162:3478",
+                "38.240.55.68:3478",
+                "212.23.196.113:3478",
+                "38.76.210.186:3478",
+            ] {
+                assert!(
+                    !reqs.contains_key(&relay_backbone_route_id(excluded)),
+                    "carrier-forbidden target {excluded} must NOT be registered"
+                );
+            }
+
+            // Verify neighbor metadata (`egress_if`, `scope`, `target_node_id`) on po0-gz CCN.
+            let po0_gz_req = reqs
+                .get(&relay_backbone_route_id("172.31.8.41:3478"))
+                .expect("po0-gz private CCN route registered");
+            assert_eq!(po0_gz_req.target_node_id, "po0-gz");
+            assert_eq!(po0_gz_req.egress_if.as_deref(), Some("eth-ccn"));
+            assert_eq!(po0_gz_req.network_scope, NetworkScope::PrivateIntranet);
+            assert!(!po0_gz_req.operator_override);
+            assert_eq!(po0_gz_req.routing_mode, RoutingMode::AutoCarrier);
+
+            // Neighbor with `egress_if = None` falls back to `LocalBackbonePolicy.interface`.
+            let hyonix_req = reqs
+                .get(&relay_backbone_route_id("103.131.130.148:3478"))
+                .expect("hyonix-hk route registered");
+            assert_eq!(hyonix_req.target_node_id, "hyonix-hk");
+            assert_eq!(hyonix_req.egress_if.as_deref(), Some("eth0"));
+
+            // Custom external non-carrier IP preserves 100% Operator Freedom.
+            let custom_req = reqs
+                .get(&relay_backbone_route_id("198.51.100.77:3478"))
+                .expect("custom external IP must stay untouched");
+            assert!(custom_req.operator_override);
+            assert_eq!(custom_req.routing_mode, RoutingMode::ManualOverride);
+
+            // `mh-derp-*` remains 100% untouched.
+            assert!(reqs.contains_key(&expected_derp_id));
+        }
+
+        // Verify `enforced_backbone_filter()` narrows LocalBackbonePolicy identically.
+        let cp = running
+            .carrier_policy
+            .read()
+            .unwrap()
+            .clone()
+            .expect("carrier policy installed");
+        let filter = cp
+            .enforced_backbone_filter()
+            .expect("enforce mode must yield backbone filter");
+        assert!(filter.blocks("80.64.27.15".parse().unwrap()));
+        assert!(filter.blocks("163.53.55.118".parse().unwrap()));
+        assert!(filter.blocks("81.71.126.162".parse().unwrap()));
+        assert!(filter.blocks("38.240.55.68".parse().unwrap()));
+        assert!(!filter.blocks("172.31.8.41".parse().unwrap()));
+        assert!(!filter.blocks("103.131.130.148".parse().unwrap()));
+        assert!(!filter.blocks("82.22.31.180".parse().unwrap()));
+        assert!(!filter.blocks("149.104.6.127".parse().unwrap()));
+        assert!(!filter.blocks("198.51.100.77".parse().unwrap()));
+
+        // Verify `install_bridge_for` refuses direct fallback for carrier-forbidden targets!
+        for forbidden_ep in [
+            "80.64.27.15:3478",
+            "81.71.126.162:3478",
+            "163.53.55.118:3478",
+            "38.240.55.68:3478",
+        ] {
+            install_bridge_for(
+                &running,
+                meshharbor_remote_control::signaling::RelayBridgeWire {
+                    trial_id: ObjectId::new(),
+                    generation: 1,
+                    source_agent_id: ObjectId::new(),
+                    target_agent_id: ObjectId::new(),
+                    local_vni: 41,
+                    local_generation: 1,
+                    local_bind_secret: BASE64.encode([12; 32]),
+                    remote_endpoint: forbidden_ep.to_owned(),
+                    remote_vni: 83,
+                    remote_generation: 1,
+                    remote_bind_secret: BASE64.encode([21; 32]),
+                    max_lifetime_secs: 30,
+                },
+                policy.clone(),
+            );
+        }
+        assert!(
+            running.bridges.lock().unwrap().is_empty(),
+            "enforce mode must refuse direct backbone bridges to forbidden/non-neighbor carrier peers"
+        );
+
+        // Verify explicit manual operator override bypasses carrier filtering completely.
+        let fabric_handle = running.fabric.read().unwrap().clone().unwrap();
+        let (_biz, manual_routes) = build_relay_fabric_desired(
+            &fabric_handle,
+            Some(&policy),
+            &["80.64.27.15:3478".to_owned(), "81.71.126.162:3478".to_owned()],
+            &[],
+            Some(&cp),
+            true,
+        )
+        .await;
+        assert_eq!(manual_routes.len(), 2);
+        assert!(manual_routes.iter().all(|r| r.operator_override && r.routing_mode == RoutingMode::ManualOverride));
+
+        stop_controller(ctrl).await;
+        assert!(running.carrier_policy.read().unwrap().is_none());
+        assert!(!mock.deleted_routes.lock().await.is_empty());
+        mock.stop().await;
+    }
+
+    /// `no_transit == true` (`isvoro-hk`): still allows `mh-bb-*` ONLY to its own authorized
+    /// HK neighbors (`hyonix-hk`, `datawave-hk`, `po0-hk`) and keeps `mh-derp-*` untouched,
+    /// while strictly excluding cross-ocean non-neighbor relays and refusing direct bridges to them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_no_transit_isvoro_hk_keeps_only_own_hk_neighbors_and_derp() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        let isvoro_table = serde_json::json!({
+            "table_configured": true,
+            "table": {
+                "version": 1,
+                "generation": 4,
+                "local_node_id": "isvoro-hk",
+                "enforcement_mode": "enforce",
+                "no_transit": true,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "authorized_neighbors": [
+                    {
+                        "peer_node_id": "hyonix-hk",
+                        "allowed_ips": ["103.131.130.148"],
+                        "forbidden_ips": [],
+                        "scope": "public_internet"
+                    },
+                    {
+                        "peer_node_id": "datawave-hk",
+                        "allowed_ips": ["82.22.31.180"],
+                        "forbidden_ips": [],
+                        "scope": "public_internet"
+                    },
+                    {
+                        "peer_node_id": "po0-hk",
+                        "allowed_ips": ["101.32.177.214"],
+                        "forbidden_ips": [],
+                        "scope": "public_internet"
+                    }
+                ],
+                "fib": {
+                    "hyonix-hk": { "dst_node_id": "hyonix-hk", "dst_ips": ["103.131.130.148"] },
+                    "datawave-hk": { "dst_node_id": "datawave-hk", "dst_ips": ["82.22.31.180"] },
+                    "po0-hk": { "dst_node_id": "po0-hk", "dst_ips": ["101.32.177.214"] },
+                    "ruvds-fra": { "dst_node_id": "ruvds-fra", "dst_ips": ["80.64.27.15"] },
+                    "hyonix-la": { "dst_node_id": "hyonix-la", "dst_ips": ["38.240.55.68"] },
+                    "hyonix-sydney": { "dst_node_id": "hyonix-sydney", "dst_ips": ["38.240.42.182"] },
+                    "sh-jp-iplc": { "dst_node_id": "sh-jp-iplc", "dst_ips": ["163.53.55.118"] }
+                }
+            }
+        });
+        let mock = MockCarrierFabricd::start("isvoro-hk", Some((200, isvoro_table))).await;
+
+        let endpoints = [
+            "103.131.130.148:3478", // hyonix-hk
+            "82.22.31.180:3478",    // datawave-hk
+            "101.32.177.214:3478",  // po0-hk
+            "80.64.27.15:3478",     // ruvds-fra
+            "38.240.55.68:3478",    // hyonix-la
+            "38.240.42.182:3478",   // hyonix-sydney
+            "163.53.55.118:3478",   // sh-jp-iplc
+        ];
+        let derp_upstream = "38.76.210.186:443";
+        let policy = permissive_backbone_policy_for(&endpoints, "eth0");
+        let policy_c = policy.clone();
+        let eps_vec: Vec<String> = endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let desired_provider: RelayDesiredSnapshotFn = Arc::new(move || {
+            (
+                Some(policy_c.clone()),
+                eps_vec.clone(),
+                vec![derp_upstream.to_owned()],
+            )
+        });
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (ready_tx, _ready_rx) = watch::channel(None);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let (running, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+
+        let expected_derp_id = relay_derp_route_id(derp_upstream);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mock.registered_routes.lock().await.contains_key(&expected_derp_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("isvoro-hk supervisor completes reconcile");
+
+        let bb_targets: BTreeSet<String> = mock
+            .registered_routes
+            .lock()
+            .await
+            .values()
+            .filter(|r| r.route_id.starts_with(RELAY_FABRIC_BACKBONE_PREFIX))
+            .map(|r| r.target_addr.clone())
+            .collect();
+        let expected_bb: BTreeSet<String> = [
+            "103.131.130.148:3478",
+            "82.22.31.180:3478",
+            "101.32.177.214:3478",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(bb_targets, expected_bb);
+        assert!(
+            mock.registered_routes
+                .lock()
+                .await
+                .contains_key(&expected_derp_id)
+        );
+        assert!(running.carrier_policy.read().unwrap().as_ref().unwrap().no_transit);
+
+        install_bridge_for(
+            &running,
+            meshharbor_remote_control::signaling::RelayBridgeWire {
+                trial_id: ObjectId::new(),
+                generation: 1,
+                source_agent_id: ObjectId::new(),
+                target_agent_id: ObjectId::new(),
+                local_vni: 41,
+                local_generation: 1,
+                local_bind_secret: BASE64.encode([12; 32]),
+                remote_endpoint: "80.64.27.15:3478".into(),
+                remote_vni: 83,
+                remote_generation: 1,
+                remote_bind_secret: BASE64.encode([21; 32]),
+                max_lifetime_secs: 30,
+            },
+            policy,
+        );
+        assert!(
+            running.bridges.lock().unwrap().is_empty(),
+            "no_transit isvoro-hk must not dial cross-ocean non-neighbor relays directly"
+        );
+
+        stop_controller(ctrl).await;
+        mock.stop().await;
+    }
+
+    /// Older `fabricd` returning HTTP `404` on `GET /v1/routing/table` (or `table_configured == false`)
+    /// preserves 100% backwards-compatible route registration with zero regressions.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_routing_table_404_and_unconfigured_preserve_backwards_compatibility() {
+        let mock = MockCarrierFabricd::start("po0-hk", None).await;
+
+        let endpoints = [
+            "172.31.8.41:3478",
+            "81.71.126.162:3478",
+            "80.64.27.15:3478",
+            "163.53.55.118:3478",
+        ];
+        let policy = permissive_backbone_policy_for(&endpoints, "eth0");
+        let policy_c = policy.clone();
+        let eps_vec: Vec<String> = endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let desired_provider: RelayDesiredSnapshotFn =
+            Arc::new(move || (Some(policy_c.clone()), eps_vec.clone(), Vec::new()));
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (ready_tx, _ready_rx) = watch::channel(None);
+        let (rec_tx, rec_rx) = watch::channel(0u64);
+        let (running, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mock.registered_routes.lock().await.len() == endpoints.len() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("404 on /v1/routing/table must register all permitted backbone endpoints");
+
+        assert!(running.carrier_policy.read().unwrap().is_none());
+        {
+            let reqs = mock.registered_routes.lock().await;
+            assert_eq!(reqs.len(), endpoints.len());
+            assert!(reqs.values().all(|r| !r.operator_override && r.routing_mode == RoutingMode::AutoCarrier));
+        }
+
+        // Flipping to `200 { table_configured: false }` keeps all endpoints untouched.
+        *mock.routing_table_resp.lock().await = Some((
+            200,
+            serde_json::json!({
+                "table_configured": false,
+                "table": null,
+                "neighbor_health": {}
+            }),
+        ));
+        rec_tx.send_modify(|n| *n += 1);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(running.carrier_policy.read().unwrap().is_none());
+        assert_eq!(mock.registered_routes.lock().await.len(), endpoints.len());
+
+        stop_controller(ctrl).await;
+        mock.stop().await;
+    }
+
+    /// `advisory` mode skips non-neighbor/forbidden `mh-bb-*` routes without blocking direct
+    /// backbone fallback or narrowing `LocalBackbonePolicy` (non-breaking), and transitioning to
+    /// `disabled` restores full unfiltered `mh-bb-*` registration on the next reconcile tick.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_advisory_and_disabled_modes_are_non_breaking() {
+        let mock = MockCarrierFabricd::start(
+            "po0-hk",
+            Some((200, sample_po0_hk_routing_table_json("advisory"))),
+        )
+        .await;
+
+        let endpoints = [
+            "172.31.8.41:3478",     // po0-gz private CCN
+            "81.71.126.162:3478",   // po0-gz public (forbidden)
+            "103.131.130.148:3478", // hyonix-hk
+            "80.64.27.15:3478",     // ruvds-fra (non-neighbor)
+            "163.53.55.118:3478",   // sh-jp-iplc (non-neighbor)
+            "198.51.100.77:3478",   // custom non-carrier IP
+        ];
+        let policy = permissive_backbone_policy_for(&endpoints, "eth0");
+        let policy_c = policy.clone();
+        let eps_vec: Vec<String> = endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let desired_provider: RelayDesiredSnapshotFn =
+            Arc::new(move || (Some(policy_c.clone()), eps_vec.clone(), Vec::new()));
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (ready_tx, _ready_rx) = watch::channel(None);
+        let (rec_tx, rec_rx) = watch::channel(0u64);
+        let (running, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mock.registered_routes.lock().await.len() == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("advisory mode registers authorized neighbors + custom non-carrier IP");
+
+        {
+            let bb_targets: BTreeSet<String> = mock
+                .registered_routes
+                .lock()
+                .await
+                .values()
+                .map(|r| r.target_addr.clone())
+                .collect();
+            let expected: BTreeSet<String> = [
+                "172.31.8.41:3478",
+                "103.131.130.148:3478",
+                "198.51.100.77:3478",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            assert_eq!(bb_targets, expected);
+        }
+
+        // Advisory mode MUST be non-breaking: does NOT narrow LocalBackbonePolicy or block direct.
+        {
+            let cp = running
+                .carrier_policy
+                .read()
+                .unwrap()
+                .clone()
+                .expect("advisory carrier policy loaded");
+            assert_eq!(cp.enforcement_mode, RoutingEnforcementMode::Advisory);
+            assert!(
+                cp.enforced_backbone_filter().is_none(),
+                "advisory mode must not narrow LocalBackbonePolicy"
+            );
+            assert!(
+                !cp.blocks_direct("80.64.27.15".parse().unwrap()),
+                "advisory mode must not block direct fallback to non-neighbor peers"
+            );
+            assert!(
+                !cp.blocks_direct("81.71.126.162".parse().unwrap()),
+                "advisory mode must not block direct fallback"
+            );
+        }
+
+        // Switch to `disabled`: clears carrier policy and registers ALL permitted endpoints.
+        *mock.routing_table_resp.lock().await =
+            Some((200, sample_po0_hk_routing_table_json("disabled")));
+        rec_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mock.registered_routes.lock().await.len() == endpoints.len() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("disabled mode must restore full unfiltered mh-bb-* registration");
+        assert!(running.carrier_policy.read().unwrap().is_none());
+
+        stop_controller(ctrl).await;
+        mock.stop().await;
+    }
+
+    /// Overlay CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1`), and IPv6 ULA
+    /// (`fc00::/7`) endpoints must NEVER be falsely blocked by `CarrierRoutingPolicy` or
+    /// `CarrierBackboneFilter` even if they appear in a non-neighbor FIB entry, while
+    /// `known_backbone_ips` must accurately block unidirectional non-neighbor backbone IPs
+    /// absent from reachable `fib` entries in `enforce` mode.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_exemption_parity_and_known_backbone_ips_block_unidirectional_peers() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        let table_json = serde_json::json!({
+            "table_configured": true,
+            "table": {
+                "version": 1,
+                "generation": 21,
+                "local_node_id": "po0-hk",
+                "enforcement_mode": "enforce",
+                "no_transit": false,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "authorized_neighbors": [
+                    {
+                        "peer_node_id": "po0-gz",
+                        "allowed_ips": ["172.31.8.41"],
+                        "forbidden_ips": ["127.0.0.1", "100.65.72.10", "fd00::42"],
+                        "scope": "private_intranet",
+                        "egress_if": "eth-ccn"
+                    }
+                ],
+                "fib": {
+                    "stale-non-neighbor": {
+                        "dst_node_id": "stale-non-neighbor",
+                        "dst_ips": [
+                            "fd00::42",
+                            "100.65.72.10",
+                            "127.0.0.1",
+                            "::1",
+                            "::ffff:127.0.0.1",
+                            "::ffff:100.65.72.10"
+                        ]
+                    }
+                },
+                "default_route": null,
+                "known_backbone_ips": [
+                    "172.31.8.41",
+                    "203.0.113.55",
+                    "198.18.44.9",
+                    "fd00::42",
+                    "100.65.72.10",
+                    "127.0.0.1"
+                ]
+            }
+        });
+
+        let table: FabricCarrierRoutingTable =
+            serde_json::from_value(table_json["table"].clone()).unwrap();
+        let cp = CarrierRoutingPolicy::from_table(&table, RELAY_FABRIC_BUSINESS_ID)
+            .expect("enforce table yields carrier policy");
+        let filter = cp
+            .enforced_backbone_filter()
+            .expect("enforce policy yields backbone filter");
+
+        // Exempt ULA, overlay CGNAT, and loopback endpoints (including IPv4-mapped) are never blocked.
+        for exempt_ep in [
+            "[fd00::42]:443",
+            "100.65.72.10:3478",
+            "127.0.0.1:3478",
+            "[::1]:3478",
+            "[::ffff:127.0.0.1]:3478",
+            "[::ffff:100.65.72.10]:3478",
+        ] {
+            let sa: SocketAddr = exempt_ep.parse().unwrap();
+            assert!(backbone::is_exempt_non_carrier_ip(sa.ip()));
+            assert_eq!(
+                cp.classify(sa.ip()),
+                CarrierEndpointVerdict::ExemptNonCarrier,
+                "{exempt_ep} must classify as ExemptNonCarrier before FIB/forbidden rules"
+            );
+            assert!(
+                !cp.blocks_direct(sa.ip()),
+                "{exempt_ep} must never be blocked from direct dialing"
+            );
+            assert!(
+                !filter.blocks(sa.ip()),
+                "{exempt_ep} must never be blocked by CarrierBackboneFilter"
+            );
+        }
+
+        // Unidirectional non-neighbor backbone IPs absent from `fib` ARE blocked via `known_backbone_ips`.
+        for unidir_ep in [
+            "203.0.113.55:3478",
+            "[::ffff:203.0.113.55]:3478",
+            "198.18.44.9:3478",
+        ] {
+            let sa: SocketAddr = unidir_ep.parse().unwrap();
+            assert_eq!(
+                cp.classify(sa.ip()),
+                CarrierEndpointVerdict::NonNeighborCarrier,
+                "known_backbone_ips peer {unidir_ep} absent from fib must classify as NonNeighborCarrier"
+            );
+            assert!(
+                cp.blocks_direct(sa.ip()),
+                "known_backbone_ips peer {unidir_ep} must be blocked from direct dialing in enforce mode"
+            );
+            assert!(
+                filter.blocks(sa.ip()),
+                "known_backbone_ips peer {unidir_ep} must be blocked by CarrierBackboneFilter"
+            );
+        }
+
+        // Authorized neighbor present in `known_backbone_ips` stays allowed.
+        let auth_ip: IpAddr = "172.31.8.41".parse().unwrap();
+        assert!(matches!(
+            cp.classify(auth_ip),
+            CarrierEndpointVerdict::AuthorizedNeighbor(_)
+        ));
+        assert!(!cp.blocks_direct(auth_ip));
+        assert!(!filter.blocks(auth_ip));
+
+        // End-to-end check through `start_listener_with_fabric` + `build_relay_fabric_desired`
+        // + `install_bridge_for`: permitted ULA `[fd00::42]:443` and CGNAT `100.65.72.10:3478`
+        // are NOT filtered out, while unidirectional `203.0.113.55:3478` IS excluded and refused.
+        let mock = MockCarrierFabricd::start("po0-hk", Some((200, table_json))).await;
+        let policy = backbone::LocalBackbonePolicy {
+            enabled: true,
+            interface: "eth0".to_owned(),
+            allowed_cidrs: vec![
+                "fd00::42/128".parse().unwrap(),
+                "100.65.72.10/32".parse().unwrap(),
+                "172.31.8.41/32".parse().unwrap(),
+                "203.0.113.55/32".parse().unwrap(),
+            ],
+            // Deliberately exclude only MeshHarbor's IPv6 overlay prefix so both ULA `[fd00::42]:443`
+            // and CGNAT `100.65.72.10:3478` pass `LocalBackbonePolicy::permits` and reach carrier filtering.
+            overlay_cidrs: vec!["fd72:6f6f:6d6c::/48".parse().unwrap()],
+        };
+        assert!(policy.permits("[fd00::42]:443".parse().unwrap()));
+        assert!(policy.permits("100.65.72.10:3478".parse().unwrap()));
+
+        let endpoints = vec![
+            "[fd00::42]:443".to_owned(),
+            "100.65.72.10:3478".to_owned(),
+            "172.31.8.41:3478".to_owned(),
+            "203.0.113.55:3478".to_owned(),
+        ];
+        let policy_c = policy.clone();
+        let eps_c = endpoints.clone();
+        let desired_provider: RelayDesiredSnapshotFn =
+            Arc::new(move || (Some(policy_c.clone()), eps_c.clone(), Vec::new()));
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (ready_tx, _ready_rx) = watch::channel(None);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let (running, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mock.registered_routes.lock().await.len() == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("supervisor must register authorized neighbor + exempt ULA/CGNAT endpoints");
+
+        let bb_targets: BTreeSet<String> = mock
+            .registered_routes
+            .lock()
+            .await
+            .values()
+            .map(|r| r.target_addr.clone())
+            .collect();
+        let expected: BTreeSet<String> = [
+            "[fd00::42]:443",
+            "100.65.72.10:3478",
+            "172.31.8.41:3478",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(bb_targets, expected);
+        assert!(
+            !mock
+                .registered_routes
+                .lock()
+                .await
+                .contains_key(&relay_backbone_route_id("203.0.113.55:3478")),
+            "unidirectional known_backbone_ips peer must be excluded from mh-bb routes"
+        );
+
+        // Direct bridge to unidirectional `known_backbone_ips` peer is refused in enforce mode.
+        install_bridge_for(
+            &running,
+            meshharbor_remote_control::signaling::RelayBridgeWire {
+                trial_id: ObjectId::new(),
+                generation: 1,
+                source_agent_id: ObjectId::new(),
+                target_agent_id: ObjectId::new(),
+                local_vni: 41,
+                local_generation: 1,
+                local_bind_secret: BASE64.encode([12; 32]),
+                remote_endpoint: "203.0.113.55:3478".into(),
+                remote_vni: 83,
+                remote_generation: 1,
+                remote_bind_secret: BASE64.encode([21; 32]),
+                max_lifetime_secs: 30,
+            },
+            policy,
+        );
+        assert!(
+            running.bridges.lock().unwrap().is_empty(),
+            "enforce mode must refuse direct bridge to unidirectional known_backbone_ips peer"
+        );
+
+        stop_controller(ctrl).await;
+        mock.stop().await;
+    }
+
+    /// Establishing a direct bridge while `fabricd` is absent/unconfigured, then recovering
+    /// `fabricd` with an enforcing `CarrierRoutingTable` forbidding that peer IP, must
+    /// immediately abort and remove the stale prohibited direct bridges while leaving
+    /// authorized neighbor, exempt non-carrier, `fabricd`-routed, and manual-override bridges
+    /// untouched.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_fabric_recovery_terminates_prohibited_direct_bridges_and_preserves_authorized() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use orgrelay::{
+            bind::BindSecret,
+            client,
+            session::{Member, Session},
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        // Pick a real non-overlay underlay IPv4 NIC to exercise a real `install_bridge_for`
+        // direct UDP bridge alongside additional synthetic active bridge entries.
+        let overlay: ipnet::IpNet = "100.64.0.0/10".parse().unwrap();
+        let (interface, host) = if_addrs::get_if_addrs()
+            .unwrap()
+            .into_iter()
+            .map(|i| {
+                let ip = i.ip();
+                (i.name, ip)
+            })
+            .find(|(name, ip)| {
+                ip.is_ipv4()
+                    && backbone::LocalBackbonePolicy {
+                        enabled: true,
+                        interface: name.clone(),
+                        allowed_cidrs: vec![format!("{ip}/32").parse().unwrap()],
+                        overlay_cidrs: vec![overlay],
+                    }
+                    .permits(SocketAddr::new(*ip, 1))
+            })
+            .expect("recovery test requires a production-permitted underlay IPv4 NIC");
+
+        let authorized_ip: IpAddr = if host != "103.131.130.148".parse::<IpAddr>().unwrap() {
+            "103.131.130.148".parse().unwrap()
+        } else {
+            "82.22.31.180".parse().unwrap()
+        };
+        let unidir_backbone_ip: IpAddr = if host != "203.0.113.55".parse::<IpAddr>().unwrap() {
+            "203.0.113.55".parse().unwrap()
+        } else {
+            "198.51.100.55".parse().unwrap()
+        };
+
+        // 1. Start relay listener while `fabricd` socket is ABSENT (unconfigured/unavailable).
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fabricd.sock");
+        let mut fcfg = FabricClientConfig::for_socket(&sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+
+        let (ready_tx, mut ready_rx) = watch::channel(None);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let (source, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            Arc::new(|| (None, Vec::new(), Vec::new())),
+        )
+        .await
+        .unwrap();
+        let source_port = ready_rx.borrow_and_update().unwrap();
+        let (target_ready_tx, _target_ready_rx) = watch::channel(None);
+        let (target, target_task) = start_listener(0, target_ready_tx).await.unwrap();
+        let target_port = target.readiness.borrow().unwrap();
+        let source_addr = SocketAddr::from(([127, 0, 0, 1], source_port));
+        let target_addr = SocketAddr::from(([127, 0, 0, 1], target_port));
+        let target_underlay = SocketAddr::new(host, target_port);
+
+        assert!(source.fabric.read().unwrap().is_none());
+        assert!(source.carrier_policy.read().unwrap().is_none());
+
+        // 2. Establish a REAL active direct bridge via `install_bridge_for` while `fabricd` is absent.
+        for (running, vni, secrets) in [
+            (&source, 41, [[11; 32], [12; 32]]),
+            (&target, 83, [[21; 32], [22; 32]]),
+        ] {
+            let now = Instant::now();
+            assert!(running.handle.install(Session {
+                vni,
+                generation: 1,
+                members: [
+                    Member {
+                        wg_public: [1; 32],
+                        secret: BindSecret::from_bytes(secrets[0]),
+                    },
+                    Member {
+                        wg_public: [2; 32],
+                        secret: BindSecret::from_bytes(secrets[1]),
+                    },
+                ],
+                bound: [None, None],
+                max_lifetime: now + Duration::from_secs(30),
+                idle_deadline: now + Duration::from_secs(30),
+                bind_deadline: now + Duration::from_secs(10),
+            }));
+        }
+        let a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client::bind(
+            &a,
+            source_addr,
+            41,
+            1,
+            &BindSecret::from_bytes([11; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        client::bind(
+            &b,
+            target_addr,
+            83,
+            1,
+            &BindSecret::from_bytes([22; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let real_forbidden_id = ObjectId::new();
+        install_bridge_for(
+            &source,
+            meshharbor_remote_control::signaling::RelayBridgeWire {
+                trial_id: real_forbidden_id,
+                generation: 1,
+                source_agent_id: ObjectId::new(),
+                target_agent_id: ObjectId::new(),
+                local_vni: 41,
+                local_generation: 1,
+                local_bind_secret: BASE64.encode([12; 32]),
+                remote_endpoint: target_underlay.to_string(),
+                remote_vni: 83,
+                remote_generation: 1,
+                remote_bind_secret: BASE64.encode([21; 32]),
+                max_lifetime_secs: 60,
+            },
+            backbone::LocalBackbonePolicy {
+                enabled: true,
+                interface,
+                allowed_cidrs: vec![format!("{host}/32").parse().unwrap()],
+                overlay_cidrs: vec![overlay],
+            },
+        );
+        let real_evidence = source
+            .bridges
+            .lock()
+            .unwrap()
+            .get(&real_forbidden_id)
+            .unwrap()
+            .sockets
+            .clone();
+        let real_sockets = manager_evidence(real_evidence.clone(), true)
+            .await
+            .expect("real direct bridge must establish while fabricd is absent");
+
+        // Also register active direct bridges for:
+        // - a unidirectional `known_backbone_ips` peer (must be terminated),
+        // - an authorized neighbor (must stay alive),
+        // - an exempt ULA peer listed in non-neighbor FIB (must stay alive),
+        // - a `fabricd`-routed bridge (`via_fabric = true`, must stay untouched by direct-pruner).
+        let spawn_tracked_bridge =
+            |remote: SocketAddr, via_fabric_init: bool| -> (NativeBridge, watch::Receiver<bool>) {
+                let (dropped_tx, dropped_rx) = watch::channel(false);
+                struct DropFlag(watch::Sender<bool>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.send_replace(true);
+                    }
+                }
+                let (_sock_tx, sock_rx) = watch::channel(None);
+                let flag = DropFlag(dropped_tx);
+                let task = tokio::spawn(async move {
+                    let _flag = flag;
+                    std::future::pending::<()>().await;
+                });
+                (
+                    NativeBridge {
+                        generation: 1,
+                        remote,
+                        via_fabric: Arc::new(AtomicBool::new(via_fabric_init)),
+                        task,
+                        sockets: sock_rx,
+                    },
+                    dropped_rx,
+                )
+            };
+
+        let unidir_id = ObjectId::new();
+        let authorized_id = ObjectId::new();
+        let exempt_ula_id = ObjectId::new();
+        let fabric_routed_id = ObjectId::new();
+        let (unidir_bridge, mut unidir_dropped) =
+            spawn_tracked_bridge(SocketAddr::new(unidir_backbone_ip, 3478), false);
+        let (authorized_bridge, authorized_dropped) =
+            spawn_tracked_bridge(SocketAddr::new(authorized_ip, 3478), false);
+        let (exempt_bridge, exempt_dropped) =
+            spawn_tracked_bridge("[fd00::42]:443".parse().unwrap(), false);
+        let (fabric_bridge, fabric_dropped) =
+            spawn_tracked_bridge(SocketAddr::new(unidir_backbone_ip, 3479), true);
+        {
+            let mut entries = source.bridges.lock().unwrap();
+            entries.insert(unidir_id, unidir_bridge);
+            entries.insert(authorized_id, authorized_bridge);
+            entries.insert(exempt_ula_id, exempt_bridge);
+            entries.insert(fabric_routed_id, fabric_bridge);
+        }
+
+        // 3. Recover `fabricd` at `sock_path` with an enforcing `CarrierRoutingTable`
+        //    forbidding `host` and listing `unidir_backbone_ip` in `known_backbone_ips`,
+        //    while authorizing `authorized_ip`.
+        let enforce_table = serde_json::json!({
+            "table_configured": true,
+            "table": {
+                "version": 1,
+                "generation": 5,
+                "local_node_id": "po0-hk",
+                "enforcement_mode": "enforce",
+                "no_transit": false,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "authorized_neighbors": [
+                    {
+                        "peer_node_id": "hyonix-hk",
+                        "allowed_ips": [authorized_ip.to_string()],
+                        "forbidden_ips": [host.to_string()],
+                        "scope": "public_internet"
+                    }
+                ],
+                "fib": {
+                    "non-neighbor-ula": {
+                        "dst_node_id": "non-neighbor-ula",
+                        "dst_ips": ["fd00::42"]
+                    }
+                },
+                "default_route": null,
+                "known_backbone_ips": [unidir_backbone_ip.to_string()]
+            }
+        });
+        let mock =
+            MockCarrierFabricd::start_at(sock_path, "po0-hk", Some((200, enforce_table))).await;
+
+        // Supervisor reconnects within FABRIC_RETRY_BASE (2s) and immediately terminates
+        // both prohibited direct bridges (`real_forbidden_id` and `unidir_id`).
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let entries = source.bridges.lock().unwrap();
+                if !entries.contains_key(&real_forbidden_id) && !entries.contains_key(&unidir_id) {
+                    break;
+                }
+                drop(entries);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("enforcing fabricd recovery must promptly terminate prohibited direct bridges");
+
+        // Confirm the REAL direct bridge closed and released its UDP sockets.
+        manager_evidence(real_evidence, false).await;
+        manager_ports_released(real_sockets).await;
+
+        // Confirm the unidirectional `known_backbone_ips` direct bridge task was aborted.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !*unidir_dropped.borrow_and_update() {
+                if unidir_dropped.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("terminated direct bridge task must be aborted promptly");
+        assert!(*unidir_dropped.borrow());
+
+        // Confirm authorized neighbor, exempt ULA, and `fabricd`-routed bridges stayed intact!
+        {
+            let entries = source.bridges.lock().unwrap();
+            assert!(
+                entries.contains_key(&authorized_id),
+                "authorized neighbor direct bridge must remain untouched"
+            );
+            assert!(
+                !entries[&authorized_id].task.is_finished() && !*authorized_dropped.borrow(),
+                "authorized neighbor direct bridge task must stay alive"
+            );
+            assert!(
+                entries.contains_key(&exempt_ula_id),
+                "exempt ULA direct bridge must remain untouched"
+            );
+            assert!(
+                !entries[&exempt_ula_id].task.is_finished() && !*exempt_dropped.borrow(),
+                "exempt ULA direct bridge task must stay alive"
+            );
+            assert!(
+                entries.contains_key(&fabric_routed_id),
+                "fabricd-routed bridge must not be treated as a direct bridge"
+            );
+            assert!(
+                !entries[&fabric_routed_id].task.is_finished() && !*fabric_dropped.borrow(),
+                "fabricd-routed bridge task must stay alive"
+            );
+        }
+
+        // 4. Verify manual operator override suppresses direct-bridge pruning.
+        let cp = source
+            .carrier_policy
+            .read()
+            .unwrap()
+            .clone()
+            .expect("enforcing carrier policy installed");
+        let override_id = ObjectId::new();
+        let (override_bridge, mut override_dropped) =
+            spawn_tracked_bridge(SocketAddr::new(unidir_backbone_ip, 3480), false);
+        source
+            .bridges
+            .lock()
+            .unwrap()
+            .insert(override_id, override_bridge);
+        assert_eq!(
+            prune_prohibited_direct_bridges(&source.bridges, Some(&cp), true),
+            0,
+            "manual operator override must protect active direct bridges from carrier pruning"
+        );
+        assert!(source.bridges.lock().unwrap().contains_key(&override_id));
+        assert!(!*override_dropped.borrow());
+        // Without manual override, it IS pruned immediately.
+        assert_eq!(
+            prune_prohibited_direct_bridges(&source.bridges, Some(&cp), false),
+            1
+        );
+        assert!(!source.bridges.lock().unwrap().contains_key(&override_id));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !*override_dropped.borrow_and_update() {
+                if override_dropped.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("pruned direct bridge task must abort");
+        assert!(*override_dropped.borrow());
+
+        stop_controller(ctrl).await;
+        target_task.abort();
+        let _ = target_task.await;
+        mock.stop().await;
     }
 }
 

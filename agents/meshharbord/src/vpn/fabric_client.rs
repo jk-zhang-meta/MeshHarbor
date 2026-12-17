@@ -227,6 +227,145 @@ pub enum CarrierBillingMode {
     SingleLegBidirectional,
 }
 
+/// Carrier Backbone routing enforcement mode exposed by `GET /v1/routing/table`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingEnforcementMode {
+    #[default]
+    Disabled,
+    Advisory,
+    Enforce,
+}
+
+/// Physical carrier tier classification for an authorized neighbor or FIB path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CarrierTier {
+    #[default]
+    Tier1Cable,
+    Tier2LocalIx,
+    Tier3Backup,
+}
+
+/// Route-level carrier routing mode declared on `POST /v1/routes/register`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    #[default]
+    AutoCarrier,
+    ManualOverride,
+}
+
+impl RoutingMode {
+    const fn is_auto_carrier(&self) -> bool {
+        matches!(self, Self::AutoCarrier)
+    }
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Authorized direct carrier peer neighbor entry in [`FabricCarrierRoutingTable`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AuthorizedNeighbor {
+    #[serde(default)]
+    pub peer_node_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    #[serde(default)]
+    pub forbidden_ips: Vec<String>,
+    #[serde(default)]
+    pub direction: Option<LinkDirection>,
+    #[serde(default)]
+    pub scope: Option<NetworkScope>,
+    #[serde(default)]
+    pub carrier_tier: CarrierTier,
+    #[serde(default)]
+    pub carrier_name: String,
+    #[serde(default)]
+    pub egress_if: Option<String>,
+    #[serde(default)]
+    pub base_rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub priority: u32,
+    #[serde(default)]
+    pub backup_only: bool,
+    #[serde(default)]
+    pub probe_addr: Option<String>,
+}
+
+/// Single next-hop forwarding path entry in `fabricd`'s compiled Carrier FIB.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FibPath {
+    #[serde(default)]
+    pub next_hop_node_id: String,
+    #[serde(default)]
+    pub next_hop_ip: String,
+    #[serde(default)]
+    pub egress_if: Option<String>,
+    #[serde(default)]
+    pub scope: NetworkScope,
+    #[serde(default)]
+    pub carrier_tier: CarrierTier,
+    #[serde(default)]
+    pub carrier_name: String,
+    #[serde(default)]
+    pub full_chain: Vec<String>,
+    #[serde(default)]
+    pub est_rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub priority: u32,
+    #[serde(default)]
+    pub backup_only: bool,
+    #[serde(default)]
+    pub healthy: bool,
+}
+
+/// Compiled primary + backup forwarding entry for one destination carrier node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FibEntry {
+    #[serde(default)]
+    pub dst_node_id: String,
+    #[serde(default)]
+    pub dst_ips: Vec<String>,
+    #[serde(default)]
+    pub primary: Option<FibPath>,
+    #[serde(default)]
+    pub backups: Vec<FibPath>,
+}
+
+/// Authoritative Carrier Backbone routing table returned by `GET /v1/routing/table`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FabricCarrierRoutingTable {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub local_node_id: String,
+    #[serde(default)]
+    pub enforcement_mode: RoutingEnforcementMode,
+    #[serde(default)]
+    pub no_transit: bool,
+    #[serde(default)]
+    pub backup_only: bool,
+    #[serde(default)]
+    pub exempt_businesses: Vec<String>,
+    #[serde(default)]
+    pub authorized_neighbors: Vec<AuthorizedNeighbor>,
+    #[serde(default)]
+    pub fib: std::collections::BTreeMap<String, FibEntry>,
+    #[serde(default)]
+    pub default_route: Option<FibEntry>,
+    /// Full set of known carrier backbone node IPs/CIDRs (including unidirectional
+    /// carrier nodes absent from reachable `fib` entries).
+    #[serde(default)]
+    pub known_backbone_ips: Vec<String>,
+}
+
 /// Caller-declared authorized link connecting `from_node` and `to_node`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EligibleLink {
@@ -365,6 +504,10 @@ pub struct RegisterRouteRequest {
     pub egress_if: Option<String>,
     #[serde(default)]
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub operator_override: bool,
+    #[serde(default, skip_serializing_if = "RoutingMode::is_auto_carrier")]
+    pub routing_mode: RoutingMode,
 }
 
 impl RegisterRouteRequest {
@@ -395,6 +538,8 @@ impl RegisterRouteRequest {
             udp_workers: None,
             egress_if: None,
             generation: 0,
+            operator_override: false,
+            routing_mode: RoutingMode::AutoCarrier,
         }
     }
 
@@ -772,6 +917,8 @@ mod unix_impl {
             && a.dataplane_mode == b.dataplane_mode
             && a.udp_workers == b.udp_workers
             && a.egress_if == b.egress_if
+            && a.operator_override == b.operator_override
+            && a.routing_mode == b.routing_mode
     }
 
     fn canonical_target_key(target_addr: &str) -> String {
@@ -2348,6 +2495,49 @@ mod unix_impl {
         inner.fetch_node_quota_status_inner().await
     }
 
+    pub(super) fn parse_routing_table_response(
+        raw: serde_json::Value,
+    ) -> Result<Option<FabricCarrierRoutingTable>, FabricClientError> {
+        let Some(obj) = raw.as_object() else {
+            return Err(FabricClientError::Http(
+                "expected JSON object from GET /v1/routing/table".into(),
+            ));
+        };
+        if obj.get("table_configured").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(None);
+        }
+        if let Some(table_val) = obj.get("table").or_else(|| obj.get("routing_table")) {
+            if table_val.is_null() {
+                return Ok(None);
+            }
+            let table: FabricCarrierRoutingTable = serde_json::from_value(table_val.clone())?;
+            return Ok(Some(table));
+        }
+        let has_table_fields = obj.contains_key("local_node_id")
+            || obj.contains_key("authorized_neighbors")
+            || obj.contains_key("fib")
+            || obj.contains_key("enforcement_mode")
+            || obj.contains_key("known_backbone_ips");
+        if !has_table_fields {
+            return Ok(None);
+        }
+        let table: FabricCarrierRoutingTable = serde_json::from_value(raw)?;
+        Ok(Some(table))
+    }
+
+    pub(super) async fn get_routing_table_unix(
+        inner: &FabricClientInner,
+    ) -> Result<Option<FabricCarrierRoutingTable>, FabricClientError> {
+        match inner
+            .request_empty::<serde_json::Value>("GET", "/v1/routing/table")
+            .await
+        {
+            Ok(val) => parse_routing_table_response(val),
+            Err(FabricClientError::Api { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn health_unix(inner: &FabricClientInner) -> &HealthResponse {
         &inner.health
     }
@@ -2724,6 +2914,16 @@ impl FabricClientHandle {
         unix_impl::fetch_node_quota_status_unix(&self.inner).await
     }
 
+    /// Fetch the local `fabricd` Carrier Backbone routing table (`GET /v1/routing/table`).
+    ///
+    /// Returns `Ok(None)` cleanly on HTTP `404` (older `fabricd` without carrier routing) or
+    /// when `table_configured == false`, ensuring zero regressions on non-carrier hosts.
+    pub async fn get_routing_table(
+        &self,
+    ) -> Result<Option<FabricCarrierRoutingTable>, FabricClientError> {
+        unix_impl::get_routing_table_unix(&self.inner).await
+    }
+
     /// Fast lock-free check of the latest observed `fabricd` `hard_exhausted` circuit breaker state.
     pub fn is_hard_exhausted(&self) -> bool {
         unix_impl::is_hard_exhausted_unix(&self.inner)
@@ -2908,6 +3108,12 @@ impl FabricClientHandle {
     pub async fn fetch_node_quota_status(
         &self,
     ) -> Result<NodeQuotaStatusResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn get_routing_table(
+        &self,
+    ) -> Result<Option<FabricCarrierRoutingTable>, FabricClientError> {
         match self._never {}
     }
 
@@ -3121,6 +3327,7 @@ mod tests {
             route_register_delay_ms: AtomicU64,
             fail_next_delete: AtomicBool,
             next_ephemeral_port: AtomicU64,
+            routing_table_response: Mutex<Option<(u16, serde_json::Value)>>,
         }
 
         impl MockFabricState {
@@ -3464,6 +3671,22 @@ mod tests {
                         businesses: vec![],
                     };
                     write_mock_json(stream, 200, &resp).await;
+                }
+                ("GET", "/v1/routing/table") => {
+                    let configured = state.routing_table_response.lock().await.clone();
+                    if let Some((status, val)) = configured {
+                        write_mock_json(stream, status, &val).await;
+                    } else {
+                        write_mock_json(
+                            stream,
+                            404,
+                            &ApiErrorResponse {
+                                code: "not_found".into(),
+                                error: "routing table endpoint unsupported".into(),
+                            },
+                        )
+                        .await;
+                    }
                 }
                 ("DELETE", p) if p.starts_with("/v1/routes/") => {
                     state.route_delete_calls.fetch_add(1, Ordering::SeqCst);
@@ -4372,6 +4595,218 @@ mod tests {
             assert!(client.lookup_udp_route_by_target(target).is_some());
             client.unregister_route("mh-bb-abcdef012345").await.unwrap();
             assert!(client.lookup_udp_route_by_target(target).is_none());
+
+            client.shutdown().await;
+            server.stop().await;
+        }
+
+        #[tokio::test]
+        async fn get_routing_table_handles_404_unconfigured_nested_and_flattened_contract_json() {
+            // Verify exact snake_case enum tags per HarborFabric Carrier FIB wire contract.
+            assert_eq!(
+                serde_json::to_value(RoutingEnforcementMode::Disabled).unwrap(),
+                "disabled"
+            );
+            assert_eq!(
+                serde_json::to_value(RoutingEnforcementMode::Advisory).unwrap(),
+                "advisory"
+            );
+            assert_eq!(
+                serde_json::to_value(RoutingEnforcementMode::Enforce).unwrap(),
+                "enforce"
+            );
+            assert_eq!(
+                serde_json::to_value(CarrierTier::Tier1Cable).unwrap(),
+                "tier1_cable"
+            );
+            assert_eq!(
+                serde_json::to_value(CarrierTier::Tier2LocalIx).unwrap(),
+                "tier2_local_ix"
+            );
+            assert_eq!(
+                serde_json::to_value(CarrierTier::Tier3Backup).unwrap(),
+                "tier3_backup"
+            );
+            assert_eq!(
+                serde_json::to_value(RoutingMode::AutoCarrier).unwrap(),
+                "auto_carrier"
+            );
+            assert_eq!(
+                serde_json::to_value(RoutingMode::ManualOverride).unwrap(),
+                "manual_override"
+            );
+
+            // Default RegisterRouteRequest omits operator_override/routing_mode for backwards compatibility.
+            let plain = RegisterRouteRequest::udp("biz", "mh-bb-1", "po0-gz", "172.31.8.41:3478");
+            let plain_json = serde_json::to_string(&plain).unwrap();
+            assert!(!plain_json.contains("operator_override"));
+            assert!(!plain_json.contains("routing_mode"));
+            let mut override_req = plain.clone();
+            override_req.operator_override = true;
+            override_req.routing_mode = RoutingMode::ManualOverride;
+            let override_val = serde_json::to_value(&override_req).unwrap();
+            assert_eq!(override_val["operator_override"], true);
+            assert_eq!(override_val["routing_mode"], "manual_override");
+
+            let state = MockFabricState::new(Some("tok-rt"), 60);
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+
+            let mut cfg = FabricClientConfig::for_socket(&server.socket_path);
+            cfg.auth_token = Some("tok-rt".into());
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .unwrap();
+
+            // 1. Older fabricd returning 404 -> Ok(None).
+            assert_eq!(client.get_routing_table().await.unwrap(), None);
+
+            // 2. table_configured == false -> Ok(None).
+            *state.routing_table_response.lock().await = Some((
+                200,
+                serde_json::json!({
+                    "table_configured": false,
+                    "table": null,
+                    "neighbor_health": {}
+                }),
+            ));
+            assert_eq!(client.get_routing_table().await.unwrap(), None);
+
+            // 3. Nested CarrierRoutingTableResponse -> exact parsed fields.
+            let sample_table = serde_json::json!({
+                "version": 1,
+                "generation": 7,
+                "local_node_id": "po0-hk",
+                "enforcement_mode": "enforce",
+                "no_transit": false,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "authorized_neighbors": [
+                    {
+                        "peer_node_id": "po0-gz",
+                        "display_name": "PO0(GZ)",
+                        "allowed_ips": ["172.31.8.41"],
+                        "forbidden_ips": ["81.71.126.162"],
+                        "direction": "bidirectional",
+                        "scope": "private_intranet",
+                        "carrier_tier": "tier1_cable",
+                        "carrier_name": "CCN",
+                        "egress_if": "eth1",
+                        "base_rtt_ms": 7.1,
+                        "priority": 10,
+                        "backup_only": false,
+                        "probe_addr": "172.31.8.41:3478"
+                    }
+                ],
+                "fib": {
+                    "ruvds-fra": {
+                        "dst_node_id": "ruvds-fra",
+                        "dst_ips": ["80.64.27.15"],
+                        "primary": {
+                            "next_hop_node_id": "datawave-hk",
+                            "next_hop_ip": "82.22.31.180",
+                            "egress_if": null,
+                            "scope": "public_internet",
+                            "carrier_tier": "tier1_cable",
+                            "carrier_name": "RETN",
+                            "full_chain": ["po0-hk", "datawave-hk", "ruvds-fra"],
+                            "est_rtt_ms": 152.6,
+                            "priority": 10,
+                            "backup_only": false,
+                            "healthy": true
+                        },
+                        "backups": []
+                    }
+                },
+                "default_route": {
+                    "dst_node_id": "*",
+                    "dst_ips": [],
+                    "primary": {
+                        "next_hop_node_id": "hyonix-hk",
+                        "next_hop_ip": "103.131.130.148",
+                        "egress_if": null,
+                        "scope": "public_internet",
+                        "carrier_tier": "tier1_cable",
+                        "carrier_name": "GSL",
+                        "full_chain": ["po0-hk", "hyonix-hk"],
+                        "est_rtt_ms": 1.9,
+                        "priority": 10,
+                        "backup_only": false,
+                        "healthy": true
+                    },
+                    "backups": []
+                },
+                "known_backbone_ips": ["172.31.8.41", "80.64.27.15", "203.0.113.55"]
+            });
+            *state.routing_table_response.lock().await = Some((
+                200,
+                serde_json::json!({
+                    "table_configured": true,
+                    "table": sample_table,
+                    "neighbor_health": {
+                        "po0-gz": { "healthy": true, "last_rtt_ms": 7.1 }
+                    }
+                }),
+            ));
+            let parsed = client
+                .get_routing_table()
+                .await
+                .unwrap()
+                .expect("configured routing table must deserialize");
+            assert_eq!(parsed.local_node_id, "po0-hk");
+            assert_eq!(parsed.enforcement_mode, RoutingEnforcementMode::Enforce);
+            assert!(!parsed.no_transit);
+            assert_eq!(parsed.authorized_neighbors.len(), 1);
+            assert_eq!(parsed.authorized_neighbors[0].peer_node_id, "po0-gz");
+            assert_eq!(
+                parsed.authorized_neighbors[0].allowed_ips,
+                vec!["172.31.8.41"]
+            );
+            assert_eq!(
+                parsed.authorized_neighbors[0].forbidden_ips,
+                vec!["81.71.126.162"]
+            );
+            assert_eq!(
+                parsed.authorized_neighbors[0].egress_if.as_deref(),
+                Some("eth1")
+            );
+            assert_eq!(
+                parsed.authorized_neighbors[0].scope,
+                Some(NetworkScope::PrivateIntranet)
+            );
+            assert_eq!(parsed.fib["ruvds-fra"].dst_ips, vec!["80.64.27.15"]);
+            assert!(parsed.default_route.is_some());
+            assert_eq!(
+                parsed.known_backbone_ips,
+                vec!["172.31.8.41", "80.64.27.15", "203.0.113.55"]
+            );
+
+            // 4. Flattened CarrierRoutingTableResponse -> also parses identically!
+            *state.routing_table_response.lock().await = Some((
+                200,
+                serde_json::json!({
+                    "table_configured": true,
+                    "version": 1,
+                    "generation": 8,
+                    "local_node_id": "isvoro-hk",
+                    "enforcement_mode": "advisory",
+                    "no_transit": true,
+                    "backup_only": false,
+                    "authorized_neighbors": [],
+                    "fib": {}
+                }),
+            ));
+            let flat = client
+                .get_routing_table()
+                .await
+                .unwrap()
+                .expect("flattened routing table must deserialize");
+            assert_eq!(flat.local_node_id, "isvoro-hk");
+            assert_eq!(flat.enforcement_mode, RoutingEnforcementMode::Advisory);
+            assert!(flat.no_transit);
+            assert!(
+                flat.known_backbone_ips.is_empty(),
+                "omitted known_backbone_ips must default to empty for backwards compatibility"
+            );
 
             client.shutdown().await;
             server.stop().await;
