@@ -158,6 +158,86 @@ fn encode_redirect_param(raw: &str) -> String {
     out
 }
 
+/// Extract the external scheme+authority origin from `base_public_url`
+/// (e.g. `"https://www.itachi.fans/meshharbor"` -> `Some("https://www.itachi.fans")`).
+fn base_origin(base_public_url: &str) -> Option<String> {
+    let trimmed = base_public_url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let authority = rest.split('/').next()?.trim();
+    if scheme.is_empty() || authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
+}
+
+/// Extract the deployment mount prefix preceding `/s/` in `public_prefix`
+/// (e.g. `"/meshharbor/s/demo"` -> `"/meshharbor"`, `"/s/demo"` -> `""`).
+fn mount_prefix_from_public_prefix(public_prefix: &str) -> &str {
+    let trimmed = public_prefix.trim();
+    match trimmed.rsplit_once("/s/") {
+        Some((prefix, _)) if !prefix.is_empty() && prefix != "/" => prefix.trim_end_matches('/'),
+        _ => "",
+    }
+}
+
+/// Normalize a root-relative `Location` header that already carries the
+/// subpath mount prefix (e.g. `"/meshharbor/s/demo/"`) into an absolute URL
+/// (`"https://www.itachi.fans/meshharbor/s/demo/"`) so an outer reverse proxy
+/// with `proxy_redirect ~^(/.*)$ /meshharbor$1;` never double-prefixes it.
+fn normalize_subpath_location(
+    loc: &str,
+    mount_prefix: &str,
+    proto: &str,
+    host: Option<&str>,
+) -> Option<String> {
+    if mount_prefix.is_empty() {
+        return None;
+    }
+    let already_prefixed = loc == mount_prefix
+        || loc
+            .strip_prefix(mount_prefix)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'));
+    if !already_prefixed {
+        return None;
+    }
+    let host = host.map(str::trim).filter(|h| !h.is_empty())?;
+    Some(format!("{proto}://{host}{loc}"))
+}
+
+/// Strip a single leading `mount_prefix` from `Path=<mount_prefix>/...` inside
+/// a `Set-Cookie` header so an outer reverse proxy configured with
+/// `proxy_cookie_path / <mount_prefix>/;` produces the exact single-prefixed
+/// path instead of doubling `<mount_prefix><mount_prefix>/...`.
+fn normalize_subpath_set_cookie(raw: &str, mount_prefix: &str) -> Option<String> {
+    if mount_prefix.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    let parts: Vec<String> = raw
+        .split(';')
+        .map(|part| {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim().eq_ignore_ascii_case("path")
+            {
+                let v_trim = v.trim();
+                if v_trim == mount_prefix {
+                    changed = true;
+                    return format!("{}=/", k.trim());
+                }
+                if let Some(rest) = v_trim.strip_prefix(mount_prefix)
+                    && rest.starts_with('/')
+                {
+                    changed = true;
+                    return format!("{}={rest}", k.trim());
+                }
+            }
+            trimmed.to_string()
+        })
+        .collect();
+    changed.then(|| parts.join("; "))
+}
+
 /// Build the `302 Found` login redirect URL for an unauthenticated browser
 /// hitting an `Account`-gated Public Ingress route.
 pub fn build_account_login_redirect(base_public_url: &str, path_and_query: &str) -> String {
@@ -168,7 +248,13 @@ pub fn build_account_login_redirect(base_public_url: &str, path_and_query: &str)
         format!("/{path_and_query}")
     };
     let target = format!("{prefix}{pq}");
-    format!("{prefix}/login?redirect={}", encode_redirect_param(&target))
+    let rel = format!("{prefix}/login?redirect={}", encode_redirect_param(&target));
+    if !prefix.is_empty()
+        && let Some(origin) = base_origin(base_public_url)
+    {
+        return format!("{origin}{rel}");
+    }
+    rel
 }
 
 /// Build the `307 Temporary Redirect` target URL when a path-based `/s/<slug>`
@@ -456,7 +542,7 @@ pub async fn forward_to_edge_url(
     let mut existing_xff: Option<String> = None;
     let mut existing_proto: Option<HeaderValue> = None;
 
-    if let Some(dst) = upstream_req_builder.headers_mut() {
+    let (resp_proto, resp_host) = if let Some(dst) = upstream_req_builder.headers_mut() {
         for (name, value) in &orig_headers {
             let lower = name.as_str().to_ascii_lowercase();
             // ALWAYS strip any client-supplied internal auth / prefix headers!
@@ -545,6 +631,11 @@ pub async fn forward_to_edge_url(
             dst.insert(HeaderName::from_static("x-forwarded-for"), val);
         }
         let proto_val = existing_proto.unwrap_or_else(|| HeaderValue::from_static(if default_proto == "http" { "http" } else { "https" }));
+        let resp_proto = proto_val.to_str().unwrap_or(default_proto).to_string();
+        let resp_host = forwarded_host
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         dst.insert(HeaderName::from_static("x-forwarded-proto"), proto_val);
         if let Some(fhost) = forwarded_host {
             dst.insert(HeaderName::from_static("x-forwarded-host"), fhost);
@@ -557,7 +648,10 @@ pub async fn forward_to_edge_url(
         {
             dst.insert(HeaderName::from_static(EDGE_AUTH_HEADER), val);
         }
-    }
+        (resp_proto, resp_host)
+    } else {
+        (default_proto.to_string(), None)
+    };
 
     let upstream_req = match upstream_req_builder.body(body) {
         Ok(r) => r,
@@ -618,6 +712,7 @@ pub async fn forward_to_edge_url(
     }
 
     // Zero-buffer streaming HTTP response (SSE, chunked responses, large files).
+    let mount_prefix = mount_prefix_from_public_prefix(public_prefix);
     let status = upstream_resp.status();
     let resp_conn_tokens = connection_listed_headers(upstream_resp.headers());
     let mut resp_builder = Response::builder().status(status);
@@ -625,6 +720,27 @@ pub async fn forward_to_edge_url(
         for (name, value) in upstream_resp.headers() {
             let lower = name.as_str().to_ascii_lowercase();
             if is_hop_by_hop(&lower, &resp_conn_tokens) {
+                continue;
+            }
+            if lower == "location"
+                && let Ok(raw_loc) = value.to_str()
+                && let Some(rewritten) = normalize_subpath_location(
+                    raw_loc,
+                    mount_prefix,
+                    &resp_proto,
+                    resp_host.as_deref(),
+                )
+                && let Ok(val) = HeaderValue::from_str(&rewritten)
+            {
+                dst.append(header::LOCATION, val);
+                continue;
+            }
+            if lower == "set-cookie"
+                && let Ok(raw_sc) = value.to_str()
+                && let Some(rewritten) = normalize_subpath_set_cookie(raw_sc, mount_prefix)
+                && let Ok(val) = HeaderValue::from_str(&rewritten)
+            {
+                dst.append(header::SET_COOKIE, val);
                 continue;
             }
             dst.append(name.clone(), value.clone());
@@ -900,11 +1016,45 @@ mod public_ingress_proxy_tests {
                 "https://www.itachi.fans/meshharbor",
                 "/s/siat63-jupyter/lab?token=1&b=2"
             ),
-            "/meshharbor/login?redirect=/meshharbor/s/siat63-jupyter/lab%3Ftoken%3D1%26b%3D2"
+            "https://www.itachi.fans/meshharbor/login?redirect=/meshharbor/s/siat63-jupyter/lab%3Ftoken%3D1%26b%3D2"
         );
         assert_eq!(
             build_account_login_redirect("https://www.itachi.fans/meshharbor", "/s/demo/"),
-            "/meshharbor/login?redirect=/meshharbor/s/demo/"
+            "https://www.itachi.fans/meshharbor/login?redirect=/meshharbor/s/demo/"
+        );
+        assert_eq!(
+            build_account_login_redirect("https://example.com", "/s/demo/"),
+            "/login?redirect=/s/demo/"
+        );
+
+        assert_eq!(
+            normalize_subpath_location(
+                "/meshharbor/s/demo/",
+                "/meshharbor",
+                "https",
+                Some("www.itachi.fans")
+            ),
+            Some("https://www.itachi.fans/meshharbor/s/demo/".to_string())
+        );
+        assert_eq!(
+            normalize_subpath_location(
+                "https://external.example/foo",
+                "/meshharbor",
+                "https",
+                Some("www.itachi.fans")
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_subpath_set_cookie(
+                "mh_ing_demo=tok; Path=/meshharbor/s/demo/; HttpOnly; SameSite=Lax; Secure",
+                "/meshharbor"
+            ),
+            Some("mh_ing_demo=tok; Path=/s/demo/; HttpOnly; SameSite=Lax; Secure".to_string())
+        );
+        assert_eq!(
+            normalize_subpath_set_cookie("app_sid=1; Path=/; HttpOnly", "/meshharbor"),
+            None
         );
     }
 
