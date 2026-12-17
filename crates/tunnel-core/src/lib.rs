@@ -74,6 +74,9 @@ pub mod signaling;
 pub mod signaling_link;
 /// SOCKS5 server + client wire codec — the userspace-mode proxy + mesh chaining.
 pub mod socks5;
+/// High-throughput TCP socket tuning (`TCP_NODELAY`, per-socket Linux BBR,
+/// socket buffers) and adaptive / Linux `splice(2)` bidirectional forwarding.
+pub mod tcp_perf;
 pub mod transport;
 /// SOCKS5 UDP ASSOCIATE relay for the tunnel client's userspace mode.
 pub mod udp;

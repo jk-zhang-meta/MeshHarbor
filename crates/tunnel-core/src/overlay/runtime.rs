@@ -743,6 +743,11 @@ fn inplace_relay_enabled() -> bool {
     crate::overlay::wg::inplace_relay_enabled()
 }
 
+/// Monotonic generation bumped on every [`Installed`] carrier creation/roam so
+/// `rx_loss::RxLoss::note_with_gen` cleanly fences passive loss windows across
+/// same-`Via` Direct roams/reinstalls.
+static NEXT_CARRIER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// An installed peer carrier + the bookkeeping the direct→relay fallback
 /// (rc.136/137) needs.
 #[derive(Clone)]
@@ -751,6 +756,9 @@ struct Installed {
     overlay_ip: Ipv4Addr,
     /// `true` if reached over the direct LAN socket, `false` over the relay.
     is_direct: bool,
+    /// Monotonic carrier generation bumped on every carrier install or roam,
+    /// passed to `rx_loss::RxLoss::note_with_gen` to fence loss windows.
+    carrier_gen: u64,
     /// When this carrier was installed — for the warm-up grace period.
     since: Instant,
     /// Last `(tx, rx)` snapshot from the previous sweep (rc.137 lock-free
@@ -920,6 +928,7 @@ impl Installed {
             pubkey,
             overlay_ip,
             is_direct: !matches!(tier, DirectTier::Relay),
+            carrier_gen: NEXT_CARRIER_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             since: now,
             last_traffic: (0, 0),
             primary_traffic: (0, 0),
@@ -5101,6 +5110,8 @@ impl OverlayRuntime {
         );
         let mut path_trial_tick = tokio::time::interval(Duration::from_millis(500));
         path_trial_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut path_trial_measure_tick = tokio::time::interval(Duration::from_millis(75));
+        path_trial_measure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut org_discovery = super::orgrelay::discovery::Discovery::default();
         let mut org_discovery_tick = tokio::time::interval(Duration::from_secs(11));
         org_discovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -7294,6 +7305,15 @@ impl OverlayRuntime {
                     }}
                     path_trials.tick(&self, &mut wg, &current_peers, &mut by_node, &mut org_discovery, server_path_trial_v1).await;
                     birthday.tick(&self, &mut wg, &current_peers, &by_node, &mut upgrade_probes, direct_ctx.as_ref()).await;
+                    path_trial::publish_observation_view(&self.peer_view,&path_trials,&current_peers,&by_node,
+                        self.org_primary && path_trial::enabled() && server_path_trial_v1);
+                },
+                _ = path_trial_measure_tick.tick(), if path_trials.has_active_measuring() => {
+                    if let Some(rx) = disco_rx.as_mut() { while let Ok(p) = rx.try_recv() {
+                        path_trials.active_pong(&p); birthday.on_pong(&p); disco.on_pong(&p);
+                        prefer.on_pong(&p, &by_node);
+                    }}
+                    path_trials.tick(&self, &mut wg, &current_peers, &mut by_node, &mut org_discovery, server_path_trial_v1).await;
                     path_trial::publish_observation_view(&self.peer_view,&path_trials,&current_peers,&by_node,
                         self.org_primary && path_trial::enabled() && server_path_trial_v1);
                 },

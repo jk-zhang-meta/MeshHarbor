@@ -5317,6 +5317,7 @@ async fn run_cmd(
     // healthy host. After the lock, so one daemon does it.
     #[cfg(target_os = "linux")]
     meshharbord::tarball_owner::repair_at_start();
+    meshharbord::linux_acceleration::detect_and_apply_startup();
     // GHSA-r3xj-4wh9-xh2v — the Windows twin: a per-download staging dir a
     // prior update's watcher left behind. Swept once here, behind the same
     // lock, before any update task runs — see the function's doc comment for

@@ -860,19 +860,21 @@ pub struct AgentConfig {
     pub net_inventory: Option<bool>,
     /// §6 item 5 — netstack per-socket smoltcp receive buffer in bytes, the
     /// window this stack advertises (`MESHHARBORD_OVERLAY_NETSTACK_TCP_RX_BUF`,
-    /// 16384–16777216). Built-in default: 8 MiB.
+    /// 16384–16777216). Built-in default: 4 MiB (256 KiB on constrained hosts).
     #[serde(default)]
     pub overlay_netstack_tcp_rx_buf: Option<u32>,
     /// §6 item 5 — netstack per-socket smoltcp send buffer in bytes, the most
     /// this stack can have in flight; the congestion window paces below it
     /// (`MESHHARBORD_OVERLAY_NETSTACK_TCP_TX_BUF`, 16384–16777216). Built-in
-    /// default: 8 MiB (sized for paced SACK recovery).
+    /// default: 4 MiB (256 KiB on constrained hosts).
     #[serde(default)]
     pub overlay_netstack_tcp_tx_buf: Option<u32>,
     /// §6 item 5 — netstack TCP congestion control
-    /// (`MESHHARBORD_OVERLAY_NETSTACK_TCP_CC`): `cubic` (the built-in default,
-    /// RFC 9438 in the vendored smoltcp) | `reno` (its NewReno-lite) | `none`
-    /// (the kill switch: the send buffer alone bounds bytes in flight).
+    /// (`MESHHARBORD_OVERLAY_NETSTACK_TCP_CC`): `auto` (the built-in default:
+    /// BBRv1 on standard hosts when pacing is enabled, CUBIC on constrained
+    /// hosts or with pacing disabled) | `bbr` (BBRv1) | `cubic` (RFC 9438 in
+    /// the vendored smoltcp) | `reno` (its NewReno-lite) | `none` (the kill
+    /// switch: the send buffer alone bounds bytes in flight).
     #[serde(default)]
     pub overlay_netstack_tcp_cc: Option<String>,
     /// §6 item 5 — netstack TCP send pacing: data leaves at gain × cwnd / srtt
@@ -3756,7 +3758,7 @@ pub fn env_fallbacks(cfg: &AgentConfig) -> std::collections::HashMap<String, Str
     if let Some(mode) = &cfg.overlay_pathmon {
         fallbacks.insert("OVERLAY_PATHMON".to_string(), mode.clone());
     }
-    // §6 item 5 — overlay_netstack_tcp_cc (reno|none), same string ride.
+    // §6 item 5 — overlay_netstack_tcp_cc (auto|bbr|cubic|reno|none), same string ride.
     if let Some(cc) = &cfg.overlay_netstack_tcp_cc {
         fallbacks.insert("OVERLAY_NETSTACK_TCP_CC".to_string(), cc.clone());
     }

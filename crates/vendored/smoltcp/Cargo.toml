@@ -303,9 +303,13 @@ socket-icmp = ["socket"]
 socket-mdns = ["socket-dns"]
 socket-raw = ["socket"]
 socket-tcp = ["socket"]
+socket-tcp-bbr = ["socket-tcp-delivery-rate"]
 socket-tcp-cubic = []
+socket-tcp-delivery-rate = ["socket-tcp"]
 socket-tcp-pause-synack = ["socket-tcp"]
+socket-tcp-rack = ["socket-tcp-delivery-rate"]
 socket-tcp-reno = []
+socket-tcp-tlp = ["socket-tcp-delivery-rate"]
 socket-udp = ["socket"]
 std = [
     "managed/std",
@@ -507,6 +511,20 @@ required-features = [
 name = "netsim"
 path = "tests/netsim.rs"
 required-features = ["_netsim"]
+
+[[test]]
+name = "bbr_rack_tlp_sim"
+path = "tests/bbr_rack_tlp_sim.rs"
+required-features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp-cubic",
+    "socket-tcp-bbr",
+    "socket-tcp-rack",
+    "socket-tcp-tlp",
+    "assembler-max-segment-count-32",
+]
 
 [[bench]]
 name = "bench"

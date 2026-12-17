@@ -129,6 +129,7 @@ pub mod org_join;
 pub mod overlay;
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod overlay_cache;
+pub mod linux_acceleration;
 pub mod overlay_supervision;
 pub mod p2pctl;
 pub mod peer;

@@ -772,6 +772,14 @@ impl AgentPeer {
         // replay windows pinned at 64 (webrtc-srtp's session default too).
         let transport = crate::rc_transport::Policy::from_env();
         transport.apply(&mut setting);
+        // Raise SCTP receive window (`a_rwnd`) to 4 MiB on non-constrained hosts
+        // (keeping 1 MiB on constrained relay-TCP / relay-only paths) so bulk
+        // file uploads & downloads stay pipe-bound at high BDP.
+        let sctp_constrained =
+            crate::virtual_desktop::prefer_ice_relay_tcp() || rc_overlay.relay_only();
+        setting.set_sctp_max_receive_buffer_size(crate::files::sctp_rwnd_for_transport(
+            sctp_constrained,
+        ));
         // FR-16 L0 — the loopback harness routes this session's ICE through a
         // webrtc-util vnet (a set delay, jitter and loss). Only the test-only
         // `synthetic-frame-source` build carries the hook. Applied last, so
@@ -1732,9 +1740,13 @@ impl AgentPeer {
                         );
                     }
                     #[cfg(feature = "clipboard")]
-                    "clipboard" => {
-                        attach_clipboard_handler(dc, session_id, permissions, &session_end)
-                    }
+                    "clipboard" => attach_clipboard_handler(
+                        dc,
+                        session_id,
+                        permissions,
+                        sctp_constrained,
+                        &session_end,
+                    ),
                     // Multi-user P3 — same enforcement for FILES. New viewers
                     // request the FILES bit by default; a session narrowed to
                     // view-effective gets explicit errors instead of silent
@@ -1756,7 +1768,13 @@ impl AgentPeer {
                             Some(uid) => format!("org:{tid}:user:{uid}"),
                             None => format!("org:{tid}:session:{}", session_id.to_hex()),
                         };
-                        attach_files_handler_scoped(dc, session_id, &session_end, Some(org_scope))
+                        attach_files_handler_scoped(
+                            dc,
+                            session_id,
+                            &session_end,
+                            Some(org_scope),
+                            sctp_constrained,
+                        )
                     }
                     // FR-85 P3b — the same attach-time gate for RECORD: the
                     // hub strips it unless the controller may record AND this
@@ -2593,8 +2611,14 @@ impl AgentPeer {
         }
         let transport = crate::rc_transport::Policy::from_env();
         transport.apply(&mut setting);
+        let child_constrained =
+            crate::virtual_desktop::prefer_ice_relay_tcp() || self.rc_overlay.relay_only();
+        let mut download_pacing_cfg: Option<ChildDownloadPacingConfig> = None;
         match direction {
             meshharbor_remote_control::signaling::FileChildDirection::Download => {
+                setting.set_sctp_max_receive_buffer_size(crate::files::sctp_rwnd_for_transport(
+                    child_constrained,
+                ));
                 let child_cc_enabled = node_env("X14_CHILD_CC")
                     .map(|v| {
                         v != "0"
@@ -2603,27 +2627,47 @@ impl AgentPeer {
                     })
                     .unwrap_or(true);
                 if child_cc_enabled {
-                    let rate_bytes_per_second = node_env("X14_CHILD_RATE_BPS")
+                    let explicit_rate_bps = node_env("X14_CHILD_RATE_BPS")
                         .and_then(|v| v.parse::<u64>().ok())
-                        .filter(|&r| r > 0)
-                        .unwrap_or(2 * 1024 * 1024);
+                        .filter(|&r| r > 0);
+                    let default_burst = if child_constrained {
+                        X14_DOWNLOAD_CONSTRAINED_BURST_BYTES
+                    } else {
+                        X14_DOWNLOAD_BURST_BYTES
+                    };
                     let burst_bytes = node_env("X14_CHILD_BURST_BYTES")
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|&b| b >= 1280)
-                        .unwrap_or(16 * 1024);
+                        .unwrap_or(default_burst);
+                    let default_max_rate = if child_constrained {
+                        X14_DOWNLOAD_CONSTRAINED_MAX_RATE_BPS
+                    } else {
+                        X14_DOWNLOAD_MAX_RATE_BPS
+                    };
+                    let wire_max_rate = explicit_rate_bps.unwrap_or(default_max_rate);
                     setting.set_sctp_file_pacing(Some(
                         webrtc::sctp::association::FilePacingConfig {
-                            rate_bytes_per_second,
+                            rate_bytes_per_second: wire_max_rate,
                             burst_bytes,
                         },
+                    ));
+                    download_pacing_cfg = Some(ChildDownloadPacingConfig::for_transport(
+                        child_constrained,
+                        explicit_rate_bps,
+                        burst_bytes,
                     ));
                 }
             }
             meshharbor_remote_control::signaling::FileChildDirection::Upload => {
+                let default_upload_rwnd = if child_constrained {
+                    crate::files::CONSTRAINED_SCTP_RWND_BYTES
+                } else {
+                    crate::files::UPLOAD_CHILD_SCTP_RWND_BYTES
+                };
                 let upload_rwnd = node_env("X14_UPLOAD_RWND_BYTES")
                     .and_then(|v| v.parse::<u32>().ok())
                     .filter(|&w| w >= 64 * 1024)
-                    .unwrap_or(crate::files::UPLOAD_CHILD_SCTP_RWND_BYTES);
+                    .unwrap_or(default_upload_rwnd);
                 setting.set_sctp_max_receive_buffer_size(upload_rwnd);
             }
         }
@@ -2724,7 +2768,14 @@ impl AgentPeer {
                         *files_dc.lock().await = Some(dc.clone());
                         match direction {
                             meshharbor_remote_control::signaling::FileChildDirection::Download => {
-                                attach_child_files_handler(dc, session_id, &stop);
+                                attach_child_files_handler_with_feedback(
+                                    dc,
+                                    session_id,
+                                    Some(viewer_report),
+                                    child_constrained,
+                                    download_pacing_cfg,
+                                    &stop,
+                                );
                             }
                             meshharbor_remote_control::signaling::FileChildDirection::Upload => {
                                 attach_child_upload_files_handler(
@@ -13882,6 +13933,7 @@ fn attach_clipboard_handler(
     dc: Arc<RTCDataChannel>,
     session_id: meshharbor_id::ObjectId,
     permissions: meshharbor_remote_control::permissions::Permissions,
+    constrained: bool,
     session_end: &tokio_util::sync::CancellationToken,
 ) {
     use meshharbor_remote_control::permissions::Permissions;
@@ -13958,16 +14010,23 @@ fn attach_clipboard_handler(
     // after it (found in review: its subscription would never be unwatched,
     // and the shared worker would feed it forever).
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dc_cancel = tokio_util::sync::CancellationToken::new();
+    let drain_notify = Arc::new(tokio::sync::Notify::new());
 
     // DC close, or the session's end → tear down the watcher + forwarder so
     // the arboard worker stops ticking and the task doesn't outlive the
-    // session. Both can fire; the second finds nothing left to stop.
+    // session, and wake any clipboard sender parked on DC backpressure.
+    // Both can fire; the second finds nothing left to stop.
     let stop_watching = {
         let cb = cb.clone();
         let watch_task = watch_task.clone();
         let watch_token = watch_token.clone();
         let stopped = stopped.clone();
+        let dc_cancel = dc_cancel.clone();
+        let drain_notify = drain_notify.clone();
         move || {
+            dc_cancel.cancel();
+            drain_notify.notify_waiters();
             {
                 let mut token = watch_token.lock().expect("clipboard watch_token poisoned");
                 stopped.store(true, std::sync::atomic::Ordering::Release);
@@ -13993,6 +14052,8 @@ fn attach_clipboard_handler(
     }
 
     let dc_for_handler = dc.clone();
+    let dc_cancel_for_msg = dc_cancel.clone();
+    let drain_notify_for_msg = drain_notify.clone();
     dc.on_message(Box::new(move |msg| {
         let dc = dc_for_handler.clone();
         let cb = cb.clone();
@@ -14002,6 +14063,8 @@ fn attach_clipboard_handler(
         let watch_task = watch_task.clone();
         let watch_token = watch_token.clone();
         let stopped = stopped.clone();
+        let dc_cancel = dc_cancel_for_msg.clone();
+        let drain_notify = drain_notify_for_msg.clone();
         Box::pin(async move {
             // v2 — binary frames are PNG chunks for the in-flight
             // browser → agent image transfer (announced by a preceding
@@ -14136,6 +14199,9 @@ fn attach_clipboard_handler(
                                     payload,
                                     req_id,
                                     &img_tx_lock,
+                                    &drain_notify,
+                                    &dc_cancel,
+                                    constrained,
                                 )
                                 .await;
                                 return;
@@ -14159,6 +14225,9 @@ fn attach_clipboard_handler(
                                     payload,
                                     req_id,
                                     &img_tx_lock,
+                                    &drain_notify,
+                                    &dc_cancel,
+                                    constrained,
                                 )
                                 .await;
                                 return;
@@ -14196,6 +14265,8 @@ fn attach_clipboard_handler(
                                 let chunks = crate::clipboard::split_into_chunks(&text);
                                 let total = chunks.len();
                                 info!(%session_id, bytes, chunks = total, "clipboard: read from host (chunked)");
+                                let deadline_at =
+                                    tokio::time::Instant::now() + CLIPBOARD_BACKPRESSURE_DEADLINE;
                                 for (i, chunk) in chunks.iter().enumerate() {
                                     let reply = serde_json::json!({
                                         "t": "clipboard:content-chunk",
@@ -14205,9 +14276,18 @@ fn attach_clipboard_handler(
                                         "last": i + 1 == total,
                                     });
                                     if let Ok(s) = serde_json::to_string(&reply)
-                                        && dc.send_text(s).await.is_err()
+                                        && !matches!(
+                                            await_bounded(
+                                                deadline_at,
+                                                Some(&dc_cancel),
+                                                dc.send_text(s),
+                                            )
+                                            .await,
+                                            Ok(Ok(_))
+                                        )
                                     {
-                                        debug!(%session_id, "clipboard: DC closed mid-chunk-send; abandoning");
+                                        debug!(%session_id, "clipboard: DC closed or stalled mid-chunk-send; aborting channel");
+                                        abort_clipboard_dc(&dc, &dc_cancel, &drain_notify);
                                         break;
                                     }
                                 }
@@ -14228,6 +14308,9 @@ fn attach_clipboard_handler(
                                             img,
                                             req_id,
                                             &img_tx_lock,
+                                            &drain_notify,
+                                            &dc_cancel,
+                                            constrained,
                                         )
                                         .await;
                                         return;
@@ -14315,6 +14398,8 @@ fn attach_clipboard_handler(
                     info!(%session_id, text = want_text, image = want_image, html = want_html, native = want_native, "clipboard: change subscription installed");
                     let dc_for_events = dc.clone();
                     let img_lock_for_events = img_tx_lock.clone();
+                    let drain_notify_for_events = drain_notify.clone();
+                    let dc_cancel_for_events = dc_cancel.clone();
                     let handle = tokio::spawn(async move {
                         let mut event_seq: u64 = 0;
                         while let Some(change) = rx.recv().await {
@@ -14326,6 +14411,8 @@ fn attach_clipboard_handler(
                                         session_id,
                                         &text,
                                         event_seq,
+                                        &drain_notify_for_events,
+                                        &dc_cancel_for_events,
                                     )
                                     .await;
                                 }
@@ -14336,6 +14423,9 @@ fn attach_clipboard_handler(
                                         img,
                                         None,
                                         &img_lock_for_events,
+                                        &drain_notify_for_events,
+                                        &dc_cancel_for_events,
+                                        constrained,
                                     )
                                     .await;
                                 }
@@ -14346,6 +14436,9 @@ fn attach_clipboard_handler(
                                         payload,
                                         None,
                                         &img_lock_for_events,
+                                        &drain_notify_for_events,
+                                        &dc_cancel_for_events,
+                                        constrained,
                                     )
                                     .await;
                                 }
@@ -14356,6 +14449,9 @@ fn attach_clipboard_handler(
                                         *payload,
                                         None,
                                         &img_lock_for_events,
+                                        &drain_notify_for_events,
+                                        &dc_cancel_for_events,
+                                        constrained,
                                     )
                                     .await;
                                 }
@@ -14551,24 +14647,217 @@ async fn finish_rich_write(
     }
 }
 
+#[cfg(any(feature = "clipboard", test))]
+const CLIPBOARD_BACKPRESSURE_DEADLINE: Duration = Duration::from_secs(15);
+
+#[cfg(feature = "clipboard")]
+fn abort_clipboard_dc(
+    dc: &Arc<RTCDataChannel>,
+    dc_cancel: &tokio_util::sync::CancellationToken,
+    drain_notify: &Arc<tokio::sync::Notify>,
+) {
+    dc_cancel.cancel();
+    drain_notify.notify_waiters();
+    let dc = Arc::clone(dc);
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), dc.close()).await;
+    });
+}
+
+/// Abstract ordered clipboard DataChannel sink so framed sends and deadline /
+/// cancellation enforcement can be unit-tested deterministically against
+/// stalled operations (mirroring [`DownloadSink`]).
+#[cfg(any(feature = "clipboard", test))]
+trait ClipboardSendSink {
+    async fn register_low(&self, drain_notify: &Arc<tokio::sync::Notify>, low_bytes: usize);
+    async fn buffered(&self) -> usize;
+    async fn send_text(&self, text: String) -> anyhow::Result<()>;
+    async fn send_binary(&self, data: &Bytes) -> anyhow::Result<()>;
+    fn gone(&self) -> bool;
+    /// Abort/close the clipboard channel after an interrupted ordered send so
+    /// partial or out-of-order frames cannot corrupt subsequent messages.
+    fn abort_channel(&self);
+}
+
+#[cfg(any(feature = "clipboard", test))]
+impl ClipboardSendSink for Arc<RTCDataChannel> {
+    async fn register_low(&self, drain_notify: &Arc<tokio::sync::Notify>, low_bytes: usize) {
+        register_dc_backpressure_low(self, drain_notify, low_bytes).await;
+    }
+    async fn buffered(&self) -> usize {
+        self.buffered_amount().await
+    }
+    async fn send_text(&self, text: String) -> anyhow::Result<()> {
+        RTCDataChannel::send_text(self, text)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow!("clipboard dc.send_text failed: {e}"))
+    }
+    async fn send_binary(&self, data: &Bytes) -> anyhow::Result<()> {
+        RTCDataChannel::send(self, data)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow!("clipboard dc.send failed: {e}"))
+    }
+    fn gone(&self) -> bool {
+        channel_gone(self.ready_state())
+    }
+    fn abort_channel(&self) {
+        let dc = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), dc.close()).await;
+        });
+    }
+}
+
+#[cfg(any(feature = "clipboard", test))]
+async fn wait_for_clipboard_backpressure_until<S: ClipboardSendSink>(
+    sink: &S,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    high_bytes: usize,
+    deadline_at: tokio::time::Instant,
+    stop: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<bool> {
+    let mut waited = false;
+    loop {
+        let notified = drain_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if stop.is_cancelled() {
+            return Err(anyhow!("stopped: cancelled, or the session ended"));
+        }
+        if sink.gone() {
+            return Err(anyhow!("the channel closed"));
+        }
+        let buffered = await_bounded(deadline_at, Some(stop), sink.buffered()).await?;
+        if buffered <= high_bytes {
+            return Ok(waited);
+        }
+        waited = true;
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline_at {
+            return Err(anyhow!("backpressure stall deadline exceeded"));
+        }
+        let sleep_dur = (deadline_at - now).min(DC_BACKPRESSURE_SAFETY_WAKE);
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                return Err(anyhow!("stopped: cancelled, or the session ended"));
+            }
+            () = &mut notified => {}
+            () = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+}
+
+/// Send one ordered rich clipboard payload (`begin` JSON, `chunk_size` binary
+/// frames, `end` JSON) with every blocking step — `tx_lock`, `register_low`,
+/// `buffered_amount`, `send_text`, and binary `send` — strictly bounded by a
+/// single absolute `deadline` and `dc_cancel`.
+///
+/// If an ordered send is interrupted by deadline expiry, cancellation, or a
+/// channel error, this immediately cancels `dc_cancel`, wakes waiters, and
+/// closes/aborts the clipboard channel before releasing `tx_lock` so partial or
+/// out-of-order frames can never corrupt subsequent clipboard messages.
+#[cfg(any(feature = "clipboard", test))]
+#[allow(clippy::too_many_arguments)]
+async fn send_clipboard_framed_bounded<S: ClipboardSendSink>(
+    sink: &S,
+    begin_json: String,
+    payload: &[u8],
+    chunk_size: usize,
+    end_json: String,
+    tx_lock: &tokio::sync::Mutex<()>,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    dc_cancel: &tokio_util::sync::CancellationToken,
+    high_bytes: usize,
+    low_bytes: usize,
+    deadline: Duration,
+) -> anyhow::Result<()> {
+    let deadline_at = tokio::time::Instant::now() + deadline;
+    let _guard = await_bounded(deadline_at, Some(dc_cancel), tx_lock.lock()).await?;
+    let abort_on_err = |err: anyhow::Error| -> anyhow::Error {
+        dc_cancel.cancel();
+        drain_notify.notify_waiters();
+        sink.abort_channel();
+        err
+    };
+
+    if let Err(e) = await_bounded(
+        deadline_at,
+        Some(dc_cancel),
+        sink.register_low(drain_notify, low_bytes),
+    )
+    .await
+    {
+        return Err(abort_on_err(e));
+    }
+
+    if let Err(e) =
+        wait_for_clipboard_backpressure_until(sink, drain_notify, high_bytes, deadline_at, dc_cancel)
+            .await
+    {
+        return Err(abort_on_err(e));
+    }
+    match await_bounded(deadline_at, Some(dc_cancel), sink.send_text(begin_json)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) | Err(e) => return Err(abort_on_err(e)),
+    }
+
+    let step = chunk_size.max(1);
+    for chunk in payload.chunks(step) {
+        if let Err(e) = wait_for_clipboard_backpressure_until(
+            sink,
+            drain_notify,
+            high_bytes,
+            deadline_at,
+            dc_cancel,
+        )
+        .await
+        {
+            return Err(abort_on_err(e));
+        }
+        let frame = Bytes::copy_from_slice(chunk);
+        match await_bounded(deadline_at, Some(dc_cancel), sink.send_binary(&frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => return Err(abort_on_err(e)),
+        }
+    }
+
+    if let Err(e) =
+        wait_for_clipboard_backpressure_until(sink, drain_notify, high_bytes, deadline_at, dc_cancel)
+            .await
+    {
+        return Err(abort_on_err(e));
+    }
+    match await_bounded(deadline_at, Some(dc_cancel), sink.send_text(end_json)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) | Err(e) => Err(abort_on_err(e)),
+    }
+}
+
 /// v2.2 — stream one NATIVE payload (RTF + html + text) to the
 /// browser: `clipboard:native-begin` header, 64 KiB binary frames
 /// (rtf, then html UTF-8, then text UTF-8), `clipboard:native-end`
-/// trailer. Same serialization lock + backpressure as images/html.
+/// trailer. Same serialization lock + bounded backpressure as images/html.
 #[cfg(feature = "clipboard")]
+#[allow(clippy::too_many_arguments)]
 async fn send_clipboard_native(
     dc: &Arc<RTCDataChannel>,
     session_id: meshharbor_id::ObjectId,
     payload: crate::clipboard::NativePayload,
     req_id: Option<u64>,
     tx_lock: &tokio::sync::Mutex<()>,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    dc_cancel: &tokio_util::sync::CancellationToken,
+    constrained: bool,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NATIVE_TX_SEQ: AtomicU64 = AtomicU64::new(0);
-    const BACKPRESSURE_HIGH: usize = 4 * 1024 * 1024;
-    const BACKPRESSURE_MAX_SPINS: u32 = 750;
+    let (high_bytes, low_bytes) = dc_backpressure_watermarks(constrained);
 
-    let _guard = tx_lock.lock().await;
     let id = format!("anative-{}", NATIVE_TX_SEQ.fetch_add(1, Ordering::Relaxed));
     let rtf_bytes = payload.rtf.len();
     let html_bytes = payload.html.len();
@@ -14587,37 +14876,34 @@ async fn send_clipboard_native(
         "text_bytes": text_bytes as u64,
         "req_id": req_id,
     });
-    let Ok(s) = serde_json::to_string(&begin) else {
-        return;
-    };
-    if dc.send_text(s).await.is_err() {
-        return;
-    }
-    let mut combined = Vec::with_capacity(rtf_bytes + html_bytes + text_bytes);
-    combined.extend_from_slice(&payload.rtf);
-    combined.extend_from_slice(payload.html.as_bytes());
-    combined.extend_from_slice(payload.text.as_bytes());
-    for chunk in combined.chunks(crate::clipboard::IMG_FRAME_BYTES_TX) {
-        let mut spins = 0u32;
-        while dc.buffered_amount().await > BACKPRESSURE_HIGH {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            spins += 1;
-            if spins > BACKPRESSURE_MAX_SPINS {
-                debug!(%session_id, %id, "clipboard: backpressure stall; abandoning native send");
-                return;
-            }
-        }
-        if dc.send(&Bytes::copy_from_slice(chunk)).await.is_err() {
-            debug!(%session_id, %id, "clipboard: DC closed mid-native-send; abandoning");
-            return;
-        }
-    }
     let end = serde_json::json!({
         "t": "clipboard:native-end",
         "id": id,
     });
-    if let Ok(s) = serde_json::to_string(&end) {
-        let _ = dc.send_text(s).await;
+    let (Ok(begin_json), Ok(end_json)) = (serde_json::to_string(&begin), serde_json::to_string(&end))
+    else {
+        return;
+    };
+    let mut combined = Vec::with_capacity(rtf_bytes + html_bytes + text_bytes);
+    combined.extend_from_slice(&payload.rtf);
+    combined.extend_from_slice(payload.html.as_bytes());
+    combined.extend_from_slice(payload.text.as_bytes());
+    if let Err(e) = send_clipboard_framed_bounded(
+        dc,
+        begin_json,
+        &combined,
+        crate::clipboard::IMG_FRAME_BYTES_TX,
+        end_json,
+        tx_lock,
+        drain_notify,
+        dc_cancel,
+        high_bytes,
+        low_bytes,
+        CLIPBOARD_BACKPRESSURE_DEADLINE,
+    )
+    .await
+    {
+        debug!(%session_id, %id, %e, "clipboard: native send interrupted; channel aborted");
     }
 }
 
@@ -14628,19 +14914,21 @@ async fn send_clipboard_native(
 /// image sender's serialization lock so anonymous binary frames always
 /// belong to the last announced header.
 #[cfg(feature = "clipboard")]
+#[allow(clippy::too_many_arguments)]
 async fn send_clipboard_html(
     dc: &Arc<RTCDataChannel>,
     session_id: meshharbor_id::ObjectId,
     payload: crate::clipboard::HtmlPayload,
     req_id: Option<u64>,
     tx_lock: &tokio::sync::Mutex<()>,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    dc_cancel: &tokio_util::sync::CancellationToken,
+    constrained: bool,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static HTML_TX_SEQ: AtomicU64 = AtomicU64::new(0);
-    const BACKPRESSURE_HIGH: usize = 4 * 1024 * 1024;
-    const BACKPRESSURE_MAX_SPINS: u32 = 750;
+    let (high_bytes, low_bytes) = dc_backpressure_watermarks(constrained);
 
-    let _guard = tx_lock.lock().await;
     let id = format!("ahtml-{}", HTML_TX_SEQ.fetch_add(1, Ordering::Relaxed));
     let html_bytes = payload.html.len();
     let text_bytes = payload.text.len();
@@ -14657,36 +14945,33 @@ async fn send_clipboard_html(
         "text_bytes": text_bytes as u64,
         "req_id": req_id,
     });
-    let Ok(s) = serde_json::to_string(&begin) else {
-        return;
-    };
-    if dc.send_text(s).await.is_err() {
-        return;
-    }
-    let mut combined = Vec::with_capacity(html_bytes + text_bytes);
-    combined.extend_from_slice(payload.html.as_bytes());
-    combined.extend_from_slice(payload.text.as_bytes());
-    for chunk in combined.chunks(crate::clipboard::IMG_FRAME_BYTES_TX) {
-        let mut spins = 0u32;
-        while dc.buffered_amount().await > BACKPRESSURE_HIGH {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            spins += 1;
-            if spins > BACKPRESSURE_MAX_SPINS {
-                debug!(%session_id, %id, "clipboard: backpressure stall; abandoning html send");
-                return;
-            }
-        }
-        if dc.send(&Bytes::copy_from_slice(chunk)).await.is_err() {
-            debug!(%session_id, %id, "clipboard: DC closed mid-html-send; abandoning");
-            return;
-        }
-    }
     let end = serde_json::json!({
         "t": "clipboard:html-end",
         "id": id,
     });
-    if let Ok(s) = serde_json::to_string(&end) {
-        let _ = dc.send_text(s).await;
+    let (Ok(begin_json), Ok(end_json)) = (serde_json::to_string(&begin), serde_json::to_string(&end))
+    else {
+        return;
+    };
+    let mut combined = Vec::with_capacity(html_bytes + text_bytes);
+    combined.extend_from_slice(payload.html.as_bytes());
+    combined.extend_from_slice(payload.text.as_bytes());
+    if let Err(e) = send_clipboard_framed_bounded(
+        dc,
+        begin_json,
+        &combined,
+        crate::clipboard::IMG_FRAME_BYTES_TX,
+        end_json,
+        tx_lock,
+        drain_notify,
+        dc_cancel,
+        high_bytes,
+        low_bytes,
+        CLIPBOARD_BACKPRESSURE_DEADLINE,
+    )
+    .await
+    {
+        debug!(%session_id, %id, %e, "clipboard: html send interrupted; channel aborted");
     }
 }
 
@@ -14699,8 +14984,11 @@ async fn send_clipboard_text_event(
     session_id: meshharbor_id::ObjectId,
     text: &str,
     event_seq: u64,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    dc_cancel: &tokio_util::sync::CancellationToken,
 ) {
     let bytes = text.len();
+    let deadline_at = tokio::time::Instant::now() + CLIPBOARD_BACKPRESSURE_DEADLINE;
     tally_clipboard(session_id, TransferDirection::FromHost, bytes);
     if bytes <= crate::clipboard::CHUNK_BYTES {
         debug!(%session_id, bytes, "clipboard: pushing text change");
@@ -14709,8 +14997,14 @@ async fn send_clipboard_text_event(
             "kind": "text",
             "text": text,
         });
-        if let Ok(s) = serde_json::to_string(&msg) {
-            let _ = dc.send_text(s).await;
+        if let Ok(s) = serde_json::to_string(&msg)
+            && !matches!(
+                await_bounded(deadline_at, Some(dc_cancel), dc.send_text(s)).await,
+                Ok(Ok(_))
+            )
+        {
+            debug!(%session_id, "clipboard: text event send failed or timed out; aborting channel");
+            abort_clipboard_dc(dc, dc_cancel, drain_notify);
         }
         return;
     }
@@ -14727,9 +15021,13 @@ async fn send_clipboard_text_event(
             "last": i + 1 == total,
         });
         if let Ok(s) = serde_json::to_string(&msg)
-            && dc.send_text(s).await.is_err()
+            && !matches!(
+                await_bounded(deadline_at, Some(dc_cancel), dc.send_text(s)).await,
+                Ok(Ok(_))
+            )
         {
-            debug!(%session_id, "clipboard: DC closed mid-event-send; abandoning");
+            debug!(%session_id, %event_id, "clipboard: DC closed or stalled mid-event-send; aborting channel");
+            abort_clipboard_dc(dc, dc_cancel, drain_notify);
             return;
         }
     }
@@ -14741,22 +15039,21 @@ async fn send_clipboard_text_event(
 /// unsolicited change event. `tx_lock` serializes image streams so the
 /// anonymous binary frames always belong to the last announced header.
 #[cfg(feature = "clipboard")]
+#[allow(clippy::too_many_arguments)]
 async fn send_clipboard_image(
     dc: &Arc<RTCDataChannel>,
     session_id: meshharbor_id::ObjectId,
     img: crate::clipboard::PngImage,
     req_id: Option<u64>,
     tx_lock: &tokio::sync::Mutex<()>,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    dc_cancel: &tokio_util::sync::CancellationToken,
+    constrained: bool,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static IMG_TX_SEQ: AtomicU64 = AtomicU64::new(0);
-    const BACKPRESSURE_HIGH: usize = 4 * 1024 * 1024;
-    // 20 ms × 750 = 15 s of sustained full buffer → the DC is wedged
-    // (or the viewer is gone); abandon rather than hold the tx_lock
-    // forever.
-    const BACKPRESSURE_MAX_SPINS: u32 = 750;
+    let (high_bytes, low_bytes) = dc_backpressure_watermarks(constrained);
 
-    let _guard = tx_lock.lock().await;
     let id = format!("aimg-{}", IMG_TX_SEQ.fetch_add(1, Ordering::Relaxed));
     let bytes = img.png.len();
     debug!(%session_id, %id, w = img.w, h = img.h, bytes, ?req_id, "clipboard: sending image");
@@ -14770,34 +15067,31 @@ async fn send_clipboard_image(
         "format": "png",
         "req_id": req_id,
     });
-    let Ok(s) = serde_json::to_string(&begin) else {
-        return;
-    };
-    if dc.send_text(s).await.is_err() {
-        return;
-    }
-    for chunk in img.png.chunks(crate::clipboard::IMG_FRAME_BYTES_TX) {
-        let mut spins = 0u32;
-        while dc.buffered_amount().await > BACKPRESSURE_HIGH {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            spins += 1;
-            if spins > BACKPRESSURE_MAX_SPINS {
-                debug!(%session_id, %id, "clipboard: backpressure stall; abandoning image send");
-                return;
-            }
-        }
-        if dc.send(&Bytes::copy_from_slice(chunk)).await.is_err() {
-            debug!(%session_id, %id, "clipboard: DC closed mid-image-send; abandoning");
-            return;
-        }
-    }
     let end = serde_json::json!({
         "t": "clipboard:img-end",
         "id": id,
         "bytes": bytes as u64,
     });
-    if let Ok(s) = serde_json::to_string(&end) {
-        let _ = dc.send_text(s).await;
+    let (Ok(begin_json), Ok(end_json)) = (serde_json::to_string(&begin), serde_json::to_string(&end))
+    else {
+        return;
+    };
+    if let Err(e) = send_clipboard_framed_bounded(
+        dc,
+        begin_json,
+        &img.png,
+        crate::clipboard::IMG_FRAME_BYTES_TX,
+        end_json,
+        tx_lock,
+        drain_notify,
+        dc_cancel,
+        high_bytes,
+        low_bytes,
+        CLIPBOARD_BACKPRESSURE_DEADLINE,
+    )
+    .await
+    {
+        debug!(%session_id, %id, %e, "clipboard: image send interrupted; channel aborted");
     }
 }
 
@@ -14906,6 +15200,372 @@ fn files_handler_for(
     }
 }
 
+/// Event-driven DataChannel backpressure high watermark on non-constrained hosts (4 MiB).
+pub const DC_BACKPRESSURE_HIGH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Event-driven DataChannel backpressure low watermark on non-constrained hosts (1 MiB).
+pub const DC_BACKPRESSURE_LOW_BYTES: usize = 1024 * 1024;
+
+/// Event-driven DataChannel backpressure high watermark on constrained links (512 KiB).
+pub const DC_BACKPRESSURE_CONSTRAINED_HIGH_BYTES: usize = 512 * 1024;
+
+/// Event-driven DataChannel backpressure low watermark on constrained links (128 KiB).
+pub const DC_BACKPRESSURE_CONSTRAINED_LOW_BYTES: usize = 128 * 1024;
+
+/// Bounded safety re-check interval while awaiting `on_buffered_amount_low` so
+/// a missed callback can never wedge a transfer.
+pub const DC_BACKPRESSURE_SAFETY_WAKE: Duration = Duration::from_millis(250);
+
+/// Return `(high_watermark_bytes, low_watermark_bytes)` for a DataChannel send pump.
+pub const fn dc_backpressure_watermarks(constrained: bool) -> (usize, usize) {
+    if constrained {
+        (
+            DC_BACKPRESSURE_CONSTRAINED_HIGH_BYTES,
+            DC_BACKPRESSURE_CONSTRAINED_LOW_BYTES,
+        )
+    } else {
+        (DC_BACKPRESSURE_HIGH_BYTES, DC_BACKPRESSURE_LOW_BYTES)
+    }
+}
+
+/// X14 download child initial rate on non-constrained hosts (4 MiB/s).
+pub const X14_DOWNLOAD_INITIAL_RATE_BPS: u64 = 4 * 1024 * 1024;
+
+/// X14 download child minimum rate floor under interactive load / congestion (1 MiB/s).
+pub const X14_DOWNLOAD_MIN_RATE_BPS: u64 = 1024 * 1024;
+
+/// X14 download child adaptive rate ceiling on non-constrained hosts (64 MiB/s).
+pub const X14_DOWNLOAD_MAX_RATE_BPS: u64 = 64 * 1024 * 1024;
+
+/// X14 download child burst budget on non-constrained hosts (32 KiB).
+pub const X14_DOWNLOAD_BURST_BYTES: usize = 32 * 1024;
+
+/// X14 download child initial rate on constrained relay links (2 MiB/s).
+pub const X14_DOWNLOAD_CONSTRAINED_INITIAL_RATE_BPS: u64 = 2 * 1024 * 1024;
+
+/// X14 download child maximum rate on constrained relay links (4 MiB/s).
+pub const X14_DOWNLOAD_CONSTRAINED_MAX_RATE_BPS: u64 = 4 * 1024 * 1024;
+
+/// X14 download child burst budget on constrained relay links (16 KiB).
+pub const X14_DOWNLOAD_CONSTRAINED_BURST_BYTES: usize = 16 * 1024;
+
+/// Evaluation interval for adaptive X14 download rate ramp-up / cut decisions.
+pub const X14_DOWNLOAD_ADJUST_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Immutable bounds used to spawn an [`AdaptiveDownloadPacer`] for an X14
+/// download child transfer.
+#[derive(Debug, Clone, Copy)]
+struct ChildDownloadPacingConfig {
+    initial_rate_bps: u64,
+    min_rate_bps: u64,
+    max_rate_bps: u64,
+    burst_bytes: usize,
+    queue_backlog_threshold: usize,
+}
+
+impl ChildDownloadPacingConfig {
+    fn for_transport(
+        constrained: bool,
+        explicit_rate_bps: Option<u64>,
+        burst_bytes: usize,
+    ) -> Self {
+        let (_, low_watermark) = dc_backpressure_watermarks(constrained);
+        let default_initial = if constrained {
+            X14_DOWNLOAD_CONSTRAINED_INITIAL_RATE_BPS
+        } else {
+            X14_DOWNLOAD_INITIAL_RATE_BPS
+        };
+        let default_max = if constrained {
+            X14_DOWNLOAD_CONSTRAINED_MAX_RATE_BPS
+        } else {
+            X14_DOWNLOAD_MAX_RATE_BPS
+        };
+        let max_rate_bps = explicit_rate_bps.unwrap_or(default_max).max(1);
+        let initial_rate_bps = default_initial.min(max_rate_bps).max(1);
+        let min_rate_bps = X14_DOWNLOAD_MIN_RATE_BPS.min(initial_rate_bps).max(1);
+        Self {
+            initial_rate_bps,
+            min_rate_bps,
+            max_rate_bps,
+            burst_bytes: burst_bytes.max(1280),
+            queue_backlog_threshold: low_watermark,
+        }
+    }
+
+    fn build(self, now: std::time::Instant) -> AdaptiveDownloadPacer {
+        AdaptiveDownloadPacer::with_bounds(
+            self.initial_rate_bps,
+            self.min_rate_bps,
+            self.max_rate_bps,
+            self.burst_bytes,
+            self.queue_backlog_threshold,
+            now,
+        )
+    }
+}
+
+/// Adaptive rate controller + token-bucket pacer for X14 child downloads.
+///
+/// * Starts at `4 MiB/s` (`32 KiB` burst) on non-constrained hosts (`2 MiB/s`,
+///   `16 KiB` burst on constrained transports).
+/// * Ramps smoothly (+25% per [`X14_DOWNLOAD_ADJUST_INTERVAL`]) up to `64 MiB/s`
+///   when `parent_under_load` is `false` and the DataChannel drains smoothly
+///   without persistent queue buildup.
+/// * Immediately cuts rate ×0.5 down to `1 MiB/s` floor when `parent_under_load`
+///   activates (protecting interactive remote-desktop video/input/audio latency),
+///   and continues halving per interval while load or DC queue backlog persists.
+#[derive(Debug, Clone)]
+pub struct AdaptiveDownloadPacer {
+    rate_bps: u64,
+    min_rate_bps: u64,
+    max_rate_bps: u64,
+    burst_bytes: usize,
+    queue_backlog_threshold: usize,
+    adjust_interval: Duration,
+    credit_byte_ns: u128,
+    last_refill_at: std::time::Instant,
+    last_adjust_at: std::time::Instant,
+    interval_bytes_sent: u64,
+    interval_saw_backpressure: bool,
+    interval_saw_queue_backlog: bool,
+    was_parent_under_load: bool,
+}
+
+impl AdaptiveDownloadPacer {
+    const NS_PER_SEC: u128 = 1_000_000_000;
+
+    pub fn new(constrained: bool, now: std::time::Instant) -> Self {
+        let burst = if constrained {
+            X14_DOWNLOAD_CONSTRAINED_BURST_BYTES
+        } else {
+            X14_DOWNLOAD_BURST_BYTES
+        };
+        ChildDownloadPacingConfig::for_transport(constrained, None, burst).build(now)
+    }
+
+    pub fn with_bounds(
+        initial_rate_bps: u64,
+        min_rate_bps: u64,
+        max_rate_bps: u64,
+        burst_bytes: usize,
+        queue_backlog_threshold: usize,
+        now: std::time::Instant,
+    ) -> Self {
+        let max_rate = max_rate_bps.max(1);
+        let min_rate = min_rate_bps.min(max_rate).max(1);
+        let initial_rate = initial_rate_bps.clamp(min_rate, max_rate);
+        let burst = burst_bytes.max(1280);
+        Self {
+            rate_bps: initial_rate,
+            min_rate_bps: min_rate,
+            max_rate_bps: max_rate,
+            burst_bytes: burst,
+            queue_backlog_threshold,
+            adjust_interval: X14_DOWNLOAD_ADJUST_INTERVAL,
+            credit_byte_ns: (burst as u128).saturating_mul(Self::NS_PER_SEC),
+            last_refill_at: now,
+            last_adjust_at: now,
+            interval_bytes_sent: 0,
+            interval_saw_backpressure: false,
+            interval_saw_queue_backlog: false,
+            was_parent_under_load: false,
+        }
+    }
+
+    pub fn current_rate_bps(&self) -> u64 {
+        self.rate_bps
+    }
+
+    pub fn burst_bytes(&self) -> usize {
+        self.burst_bytes
+    }
+
+    /// Update the adaptive rate estimate from parent load and DC queue state.
+    pub fn observe(
+        &mut self,
+        now: std::time::Instant,
+        parent_under_load: bool,
+        dc_buffered_bytes: usize,
+        waited_for_backpressure: bool,
+    ) -> u64 {
+        if waited_for_backpressure {
+            self.interval_saw_backpressure = true;
+        }
+        if dc_buffered_bytes > self.queue_backlog_threshold {
+            self.interval_saw_queue_backlog = true;
+        }
+
+        // Immediate yield on rising edge of interactive desktop load so video,
+        // input, and audio latency never wait out an adjustment interval.
+        if parent_under_load && !self.was_parent_under_load {
+            self.rate_bps = (self.rate_bps / 2).max(self.min_rate_bps);
+            self.last_adjust_at = now;
+            self.interval_bytes_sent = 0;
+            self.interval_saw_backpressure = false;
+            self.interval_saw_queue_backlog = false;
+            self.was_parent_under_load = true;
+            return self.rate_bps;
+        }
+        self.was_parent_under_load = parent_under_load;
+
+        if now.saturating_duration_since(self.last_adjust_at) >= self.adjust_interval {
+            let persistent_backlog =
+                self.interval_saw_queue_backlog && dc_buffered_bytes > self.queue_backlog_threshold;
+            if parent_under_load || self.interval_saw_backpressure || persistent_backlog {
+                self.rate_bps = (self.rate_bps / 2).max(self.min_rate_bps);
+            } else if self.interval_bytes_sent > 0
+                && dc_buffered_bytes <= self.queue_backlog_threshold
+            {
+                let step = (self.rate_bps / 4).max(1);
+                self.rate_bps = self.rate_bps.saturating_add(step).min(self.max_rate_bps);
+            }
+            self.last_adjust_at = now;
+            self.interval_bytes_sent = 0;
+            self.interval_saw_backpressure = false;
+            self.interval_saw_queue_backlog = false;
+        }
+
+        self.rate_bps
+    }
+
+    /// Debit `bytes` from the token bucket at `now`, returning the duration
+    /// the caller should wait before sending so average throughput matches
+    /// [`Self::current_rate_bps`] without bursts exceeding [`Self::burst_bytes`].
+    pub fn take_send_delay(&mut self, bytes: usize, now: std::time::Instant) -> Duration {
+        let elapsed_ns = now.saturating_duration_since(self.last_refill_at).as_nanos();
+        let cap = (self.burst_bytes as u128).saturating_mul(Self::NS_PER_SEC);
+        let refill = elapsed_ns.saturating_mul(self.rate_bps as u128);
+        self.credit_byte_ns = self.credit_byte_ns.saturating_add(refill).min(cap);
+        if now > self.last_refill_at {
+            self.last_refill_at = now;
+        }
+
+        self.interval_bytes_sent = self.interval_bytes_sent.saturating_add(bytes as u64);
+        let needed = (bytes as u128).saturating_mul(Self::NS_PER_SEC);
+        if self.credit_byte_ns >= needed {
+            self.credit_byte_ns -= needed;
+            Duration::ZERO
+        } else {
+            let missing = needed - self.credit_byte_ns;
+            self.credit_byte_ns = 0;
+            let rate = (self.rate_bps as u128).max(1);
+            let wait_ns = missing.div_ceil(rate);
+            let wait = Duration::from_nanos(wait_ns.min(u64::MAX as u128) as u64);
+            self.last_refill_at = self.last_refill_at + wait;
+            wait
+        }
+    }
+}
+
+/// Configure `dc.set_buffered_amount_low_threshold(low_bytes)` and register
+/// `dc.on_buffered_amount_low` to wake `drain_notify`. Call BEFORE entering
+/// any send/backpressure wait loop (alongside an `on_close` handler that also
+/// notifies `drain_notify`).
+pub async fn register_dc_backpressure_low(
+    dc: &Arc<RTCDataChannel>,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    low_bytes: usize,
+) {
+    dc.set_buffered_amount_low_threshold(low_bytes).await;
+    let notify = Arc::clone(drain_notify);
+    dc.on_buffered_amount_low(Box::new(move || {
+        let notify = Arc::clone(&notify);
+        Box::pin(async move {
+            notify.notify_waiters();
+        })
+    }))
+    .await;
+}
+
+/// Await `fut` bounded by both an absolute `deadline_at` instant and an
+/// optional cancellation token so blocking internal DataChannel mutexes or
+/// stalled SCTP sends can never outlive the stall deadline.
+async fn await_bounded<T>(
+    deadline_at: tokio::time::Instant,
+    stop: Option<&tokio_util::sync::CancellationToken>,
+    fut: impl std::future::Future<Output = T>,
+) -> anyhow::Result<T> {
+    if stop.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(anyhow!("stopped: cancelled, or the session ended"));
+    }
+    if tokio::time::Instant::now() >= deadline_at {
+        return Err(anyhow!("backpressure stall deadline exceeded"));
+    }
+    match stop {
+        Some(tok) => {
+            tokio::select! {
+                biased;
+                () = tok.cancelled() => Err(anyhow!("stopped: cancelled, or the session ended")),
+                res = tokio::time::timeout_at(deadline_at, fut) => {
+                    res.map_err(|_| anyhow!("backpressure stall deadline exceeded"))
+                }
+            }
+        }
+        None => tokio::time::timeout_at(deadline_at, fut)
+            .await
+            .map_err(|_| anyhow!("backpressure stall deadline exceeded")),
+    }
+}
+
+/// Race-free event-driven DataChannel backpressure wait with bounded safety
+/// wake ([`DC_BACKPRESSURE_SAFETY_WAKE`]) and overall stall `deadline`.
+///
+/// Registers the `Notify` waiter (`enable()`) BEFORE checking `ready_state()`
+/// and `buffered_amount()`, so an `on_buffered_amount_low` or `on_close` firing
+/// concurrently can never be lost. Both `buffered_amount().await` and the wait
+/// loop are bounded by the absolute deadline and optional cancellation token.
+/// Returns `Ok(waited)` once `buffered_amount <= high_bytes`, or `Err` if
+/// closed, cancelled, or `deadline` expires.
+pub async fn wait_for_dc_backpressure(
+    dc: &Arc<RTCDataChannel>,
+    drain_notify: &Arc<tokio::sync::Notify>,
+    high_bytes: usize,
+    deadline: Duration,
+    stop: Option<&tokio_util::sync::CancellationToken>,
+) -> anyhow::Result<bool> {
+    let deadline_at = tokio::time::Instant::now() + deadline;
+    let mut waited = false;
+    loop {
+        let notified = drain_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if stop.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(anyhow!("stopped: cancelled, or the session ended"));
+        }
+        if channel_gone(dc.ready_state()) {
+            return Err(anyhow!("the channel closed"));
+        }
+        let buffered = await_bounded(deadline_at, stop, dc.buffered_amount()).await?;
+        if buffered <= high_bytes {
+            return Ok(waited);
+        }
+        waited = true;
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline_at {
+            return Err(anyhow!("backpressure stall deadline exceeded"));
+        }
+        let sleep_dur = (deadline_at - now).min(DC_BACKPRESSURE_SAFETY_WAKE);
+        if let Some(tok) = stop {
+            tokio::select! {
+                biased;
+                () = tok.cancelled() => {
+                    return Err(anyhow!("stopped: cancelled, or the session ended"));
+                }
+                () = &mut notified => {}
+                () = tokio::time::sleep(sleep_dur) => {}
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut notified => {}
+                () = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+    }
+}
+
 pub fn attach_files_handler(
     dc: Arc<RTCDataChannel>,
     session_id: meshharbor_id::ObjectId,
@@ -14913,7 +15573,13 @@ pub fn attach_files_handler(
     // ends, whether or not the channel says it closed.
     session_end: &tokio_util::sync::CancellationToken,
 ) {
-    attach_files_handler_scoped(dc, session_id, session_end, None);
+    attach_files_handler_scoped(
+        dc,
+        session_id,
+        session_end,
+        None,
+        crate::virtual_desktop::prefer_ice_relay_tcp(),
+    );
 }
 
 fn attach_files_handler_scoped(
@@ -14921,6 +15587,7 @@ fn attach_files_handler_scoped(
     session_id: meshharbor_id::ObjectId,
     session_end: &tokio_util::sync::CancellationToken,
     org_scope: Option<String>,
+    constrained: bool,
 ) {
     let handler = match files_handler_for(session_id, org_scope) {
         Ok(h) => h,
@@ -14930,31 +15597,46 @@ fn attach_files_handler_scoped(
         }
     };
     let dc_cancel = tokio_util::sync::CancellationToken::new();
+    let drain_notify = Arc::new(tokio::sync::Notify::new());
     let dc_for_handler = dc.clone();
     let handler_for_close = handler.clone();
     let dc_cancel_for_close = dc_cancel.clone();
+    let drain_notify_for_close = drain_notify.clone();
     dc.on_close(Box::new(move || {
         let h = handler_for_close.clone();
         let cancel = dc_cancel_for_close.clone();
+        let drain_notify = drain_notify_for_close.clone();
         Box::pin(async move {
             cancel.cancel();
+            drain_notify.notify_waiters();
             h.abort().await;
             h.cancel_all_outgoing().await;
         })
     }));
     let handler_for_end = handler.clone();
     let dc_cancel_for_msg = dc_cancel.clone();
+    let drain_notify_for_msg = drain_notify.clone();
     dc.on_message(Box::new(move |msg| {
         let dc = dc_for_handler.clone();
         let handler = handler.clone();
         let dc_cancel = dc_cancel_for_msg.clone();
+        let drain_notify = drain_notify_for_msg.clone();
         Box::pin(async move {
             // FR-101 P4b-2 — every message the controller sends here (an
             // upload's chunks, a request to browse or download) is activity
             // for the session's idle limit.
             crate::session_telemetry::counters(session_id).note_transfer();
             if msg.is_string {
-                handle_files_control(dc, handler, session_id, &msg.data, dc_cancel).await;
+                handle_files_control(
+                    dc,
+                    handler,
+                    session_id,
+                    &msg.data,
+                    dc_cancel,
+                    drain_notify,
+                    constrained,
+                )
+                .await;
             } else {
                 handle_files_chunk(dc, handler, session_id, &msg.data).await;
             }
@@ -14964,6 +15646,7 @@ fn attach_files_handler_scoped(
     // upload's state goes, and a download's pump stops (`end_session`).
     on_session_end(&dc, session_end, move || async move {
         dc_cancel.cancel();
+        drain_notify.notify_waiters();
         handler_for_end.end_session().await;
     });
 }
@@ -14971,6 +15654,34 @@ fn attach_files_handler_scoped(
 pub fn attach_child_files_handler(
     dc: Arc<RTCDataChannel>,
     session_id: meshharbor_id::ObjectId,
+    child_end: &tokio_util::sync::CancellationToken,
+) {
+    let constrained = crate::virtual_desktop::prefer_ice_relay_tcp();
+    let default_burst = if constrained {
+        X14_DOWNLOAD_CONSTRAINED_BURST_BYTES
+    } else {
+        X14_DOWNLOAD_BURST_BYTES
+    };
+    attach_child_files_handler_with_feedback(
+        dc,
+        session_id,
+        None,
+        constrained,
+        Some(ChildDownloadPacingConfig::for_transport(
+            constrained,
+            None,
+            default_burst,
+        )),
+        child_end,
+    );
+}
+
+fn attach_child_files_handler_with_feedback(
+    dc: Arc<RTCDataChannel>,
+    session_id: meshharbor_id::ObjectId,
+    viewer_report: Option<Arc<crate::encode::viewer_rate::ViewerFeedback>>,
+    constrained: bool,
+    pacing_cfg: Option<ChildDownloadPacingConfig>,
     child_end: &tokio_util::sync::CancellationToken,
 ) {
     // The hub never gives a shared session file children; were one to
@@ -14985,28 +15696,46 @@ pub fn attach_child_files_handler(
     }
     let handler = crate::files::FilesHandler::new();
     let dc_cancel = tokio_util::sync::CancellationToken::new();
+    let drain_notify = Arc::new(tokio::sync::Notify::new());
     let dc_for_handler = dc.clone();
     let handler_for_close = handler.clone();
     let dc_cancel_for_close = dc_cancel.clone();
+    let drain_notify_for_close = drain_notify.clone();
     dc.on_close(Box::new(move || {
         let h = handler_for_close.clone();
         let cancel = dc_cancel_for_close.clone();
+        let drain_notify = drain_notify_for_close.clone();
         Box::pin(async move {
             cancel.cancel();
+            drain_notify.notify_waiters();
             h.abort().await;
             h.cancel_all_outgoing().await;
         })
     }));
     let handler_for_end = handler.clone();
     let dc_cancel_for_msg = dc_cancel.clone();
+    let drain_notify_for_msg = drain_notify.clone();
     dc.on_message(Box::new(move |msg| {
         let dc = dc_for_handler.clone();
         let handler = handler.clone();
         let dc_cancel = dc_cancel_for_msg.clone();
+        let drain_notify = drain_notify_for_msg.clone();
+        let viewer_report = viewer_report.clone();
         Box::pin(async move {
             crate::session_telemetry::counters(session_id).note_transfer();
             if msg.is_string {
-                handle_child_files_control(dc, handler, session_id, &msg.data, dc_cancel).await;
+                handle_child_files_control(
+                    dc,
+                    handler,
+                    session_id,
+                    &msg.data,
+                    dc_cancel,
+                    drain_notify,
+                    constrained,
+                    pacing_cfg,
+                    viewer_report,
+                )
+                .await;
             } else {
                 send_files_json(
                     &dc,
@@ -15021,16 +15750,22 @@ pub fn attach_child_files_handler(
     }));
     on_session_end(&dc, child_end, move || async move {
         dc_cancel.cancel();
+        drain_notify.notify_waiters();
         handler_for_end.end_session().await;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_child_files_control(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
     session_id: meshharbor_id::ObjectId,
     data: &[u8],
     dc_cancel: tokio_util::sync::CancellationToken,
+    drain_notify: Arc<tokio::sync::Notify>,
+    constrained: bool,
+    pacing_cfg: Option<ChildDownloadPacingConfig>,
+    viewer_report: Option<Arc<crate::encode::viewer_rate::ViewerFeedback>>,
 ) {
     let Ok(text) = std::str::from_utf8(data) else {
         debug!(%session_id, "child files: non-UTF8 control frame, dropped");
@@ -15071,6 +15806,7 @@ async fn handle_child_files_control(
                 ?length,
                 "child files: get (range download requested)"
             );
+            let (backpressure_high, backpressure_low) = dc_backpressure_watermarks(constrained);
             spawn_outgoing_pump_range(
                 dc.clone(),
                 handler,
@@ -15080,7 +15816,11 @@ async fn handle_child_files_control(
                 offset,
                 length,
                 if_etag,
-                crate::files::CHILD_OUTGOING_BUFFER_HIGH_BYTES,
+                backpressure_high,
+                backpressure_low,
+                drain_notify,
+                pacing_cfg,
+                viewer_report,
                 dc_cancel,
             );
         }
@@ -15537,12 +16277,15 @@ fn on_session_end<F, Fut>(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_files_control(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
     session_id: meshharbor_id::ObjectId,
     data: &[u8],
     dc_cancel: tokio_util::sync::CancellationToken,
+    drain_notify: Arc<tokio::sync::Notify>,
+    constrained: bool,
 ) {
     let Ok(text) = std::str::from_utf8(data) else {
         debug!(%session_id, bytes = data.len(), "files: non-UTF8 control ignored");
@@ -15660,6 +16403,7 @@ async fn handle_files_control(
                 return;
             }
             info!(%session_id, %id, path = %path, ?offset, ?length, "files: get (download requested)");
+            let (backpressure_high, backpressure_low) = dc_backpressure_watermarks(constrained);
             spawn_outgoing_pump_range(
                 dc.clone(),
                 handler,
@@ -15669,7 +16413,11 @@ async fn handle_files_control(
                 offset,
                 length,
                 if_etag,
-                4 * 1024 * 1024,
+                backpressure_high,
+                backpressure_low,
+                drain_notify,
+                None,
+                None,
                 dc_cancel,
             );
         }
@@ -15702,7 +16450,18 @@ async fn handle_files_control(
                 return;
             }
             info!(%session_id, %id, path = %path, "files: get-folder (zip) requested");
-            spawn_outgoing_zip_pump(dc.clone(), handler, session_id, id, path, dc_cancel);
+            let (backpressure_high, backpressure_low) = dc_backpressure_watermarks(constrained);
+            spawn_outgoing_zip_pump(
+                dc.clone(),
+                handler,
+                session_id,
+                id,
+                path,
+                backpressure_high,
+                backpressure_low,
+                drain_notify,
+                dc_cancel,
+            );
         }
         crate::files::FilesIncoming::Cancel { id } => {
             // rc.19: try both directions. cancel_outgoing flips a
@@ -15858,6 +16617,10 @@ fn spawn_outgoing_pump_range(
     length: Option<u64>,
     if_etag: Option<String>,
     backpressure_high: usize,
+    backpressure_low: usize,
+    drain_notify: Arc<tokio::sync::Notify>,
+    pacing_cfg: Option<ChildDownloadPacingConfig>,
+    viewer_report: Option<Arc<crate::encode::viewer_rate::ViewerFeedback>>,
     dc_cancel: tokio_util::sync::CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -15915,6 +16678,19 @@ fn spawn_outgoing_pump_range(
             }
         });
 
+        // Race-free backpressure registration BEFORE sending offer / entering pump loop.
+        if or_stopped(
+            &offer.cancel,
+            register_dc_backpressure_low(&dc, &drain_notify, backpressure_low),
+        )
+        .await
+        .is_err()
+        {
+            link_task.abort();
+            handler.finish_outgoing(&offer.id).await;
+            return;
+        }
+
         if or_stopped(
             &offer.cancel,
             send_files_json(
@@ -15937,12 +16713,19 @@ fn spawn_outgoing_pump_range(
             return;
         }
 
-        let (bytes_sent, segment_sha256) = match pump_outgoing_file_with_hash(
-            &dc,
+        let sink = EventDrivenDataChannel {
+            dc: dc.clone(),
+            drain_notify,
+        };
+        let pacer = pacing_cfg.map(|cfg| cfg.build(std::time::Instant::now()));
+        let (bytes_sent, segment_sha256) = match pump_outgoing_file_with_hash_paced(
+            &sink,
             &handler,
             &offer,
             session_id,
             backpressure_high,
+            pacer,
+            viewer_report,
         )
         .await
         {
@@ -16006,12 +16789,16 @@ fn spawn_outgoing_pump_range(
 /// The bounded duplex buffer (256 KiB) is what gives async_zip
 /// natural backpressure: if the DC drains slowly, the pipe fills
 /// and async_zip's writes block.
+#[allow(clippy::too_many_arguments)]
 fn spawn_outgoing_zip_pump(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
     session_id: meshharbor_id::ObjectId,
     id: String,
     requested_path: String,
+    backpressure_high: usize,
+    backpressure_low: usize,
+    drain_notify: Arc<tokio::sync::Notify>,
     dc_cancel: tokio_util::sync::CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -16063,6 +16850,19 @@ fn spawn_outgoing_zip_pump(
             }
         });
 
+        // Race-free backpressure registration BEFORE spawning the zip pump.
+        if or_stopped(
+            &offer.cancel,
+            register_dc_backpressure_low(&dc, &drain_notify, backpressure_low),
+        )
+        .await
+        .is_err()
+        {
+            link_task.abort();
+            handler.finish_outgoing(&offer.id).await;
+            return;
+        }
+
         if or_stopped(
             &offer.cancel,
             send_files_json(
@@ -16103,11 +16903,21 @@ fn spawn_outgoing_zip_pump(
             .await
         });
 
-        let dc_for_pump = dc.clone();
+        let sink_for_pump = EventDrivenDataChannel {
+            dc: dc.clone(),
+            drain_notify,
+        };
         let pump_cancel = cancel.clone();
         let id_for_pump = offer.id.clone();
         let pump_handle = tokio::spawn(async move {
-            zip_pump_loop_with_hash(dc_for_pump, reader_half, pump_cancel, id_for_pump).await
+            zip_pump_loop_with_hash(
+                sink_for_pump,
+                reader_half,
+                pump_cancel,
+                id_for_pump,
+                backpressure_high,
+            )
+            .await
         });
 
         let walk_res = walk_handle.await;
@@ -16185,6 +16995,55 @@ fn spawn_outgoing_zip_pump(
     });
 }
 
+/// Wait for a [`DownloadSink`]'s buffered amount to drop at or below
+/// `high_watermark`, waking immediately on `on_buffered_amount_low` or channel
+/// close (`on_close`) with a bounded [`DC_BACKPRESSURE_SAFETY_WAKE`] fallback.
+/// Returns `Ok((waited, buffered_now))`.
+async fn wait_for_sink_drain<S: DownloadSink>(
+    dc: &S,
+    stop: &tokio_util::sync::CancellationToken,
+    high_watermark: usize,
+) -> anyhow::Result<(bool, usize)> {
+    let mut waited = false;
+    loop {
+        if let Some(notify) = dc.drain_notify() {
+            // Register waiter BEFORE checking `gone()` and `buffered()` so an
+            // `on_buffered_amount_low` or `on_close` event firing concurrently
+            // can never be missed.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if dc.gone() {
+                return Err(anyhow::anyhow!("the channel closed"));
+            }
+            let buffered = or_stopped(stop, dc.buffered()).await?;
+            if buffered <= high_watermark {
+                return Ok((waited, buffered));
+            }
+            waited = true;
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    return Err(anyhow::anyhow!("stopped: cancelled, or the session ended"));
+                }
+                () = &mut notified => {}
+                () = tokio::time::sleep(DC_BACKPRESSURE_SAFETY_WAKE) => {}
+            }
+        } else {
+            if dc.gone() {
+                return Err(anyhow::anyhow!("the channel closed"));
+            }
+            let buffered = or_stopped(stop, dc.buffered()).await?;
+            if buffered <= high_watermark {
+                return Ok((waited, buffered));
+            }
+            waited = true;
+            or_stopped(stop, tokio::time::sleep(DC_BACKPRESSURE_SAFETY_WAKE)).await?;
+        }
+    }
+}
+
 #[cfg(test)]
 async fn zip_pump_loop<S: DownloadSink>(
     dc: S,
@@ -16192,7 +17051,8 @@ async fn zip_pump_loop<S: DownloadSink>(
     stop: tokio_util::sync::CancellationToken,
     id: String,
 ) -> anyhow::Result<u64> {
-    let (total, _sha) = zip_pump_loop_with_hash(dc, reader, stop, id).await?;
+    let (total, _sha) =
+        zip_pump_loop_with_hash(dc, reader, stop, id, DC_BACKPRESSURE_HIGH_BYTES).await?;
     Ok(total)
 }
 
@@ -16201,10 +17061,10 @@ async fn zip_pump_loop_with_hash<S: DownloadSink>(
     mut reader: tokio::io::DuplexStream,
     stop: tokio_util::sync::CancellationToken,
     id: String,
+    backpressure_high: usize,
 ) -> anyhow::Result<(u64, String)> {
     use tokio::io::AsyncReadExt;
     const CHUNK: usize = 64 * 1024;
-    const BACKPRESSURE_HIGH: usize = 4 * 1024 * 1024;
 
     let mut buf = vec![0u8; CHUNK];
     let mut total: u64 = 0;
@@ -16216,12 +17076,7 @@ async fn zip_pump_loop_with_hash<S: DownloadSink>(
             Ok(n) => n,
             Err(e) => return Err(anyhow::anyhow!("duplex read: {e}")),
         };
-        while or_stopped(&stop, dc.buffered()).await? > BACKPRESSURE_HIGH {
-            or_stopped(&stop, tokio::time::sleep(Duration::from_millis(20))).await?;
-            if dc.gone() {
-                return Err(anyhow::anyhow!("the channel closed"));
-            }
-        }
+        let _ = wait_for_sink_drain(&dc, &stop, backpressure_high).await?;
         hasher.update(&buf[..n]);
         let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
         or_stopped(&stop, dc.send_chunk(&chunk)).await??;
@@ -16254,7 +17109,7 @@ async fn pump_outgoing_file<S: DownloadSink>(
     offer: &crate::files::OutgoingOffer,
     session_id: meshharbor_id::ObjectId,
 ) -> anyhow::Result<u64> {
-    pump_outgoing_file_with_limit(dc, handler, offer, session_id, 4 * 1024 * 1024).await
+    pump_outgoing_file_with_limit(dc, handler, offer, session_id, DC_BACKPRESSURE_HIGH_BYTES).await
 }
 
 #[cfg(test)]
@@ -16265,20 +17120,32 @@ async fn pump_outgoing_file_with_limit<S: DownloadSink>(
     session_id: meshharbor_id::ObjectId,
     backpressure_high: usize,
 ) -> anyhow::Result<u64> {
-    let (total, _sha) =
-        pump_outgoing_file_with_hash(dc, handler, offer, session_id, backpressure_high).await?;
+    let (total, _sha) = pump_outgoing_file_with_hash_paced(
+        dc,
+        handler,
+        offer,
+        session_id,
+        backpressure_high,
+        None,
+        None,
+    )
+    .await?;
     Ok(total)
 }
 
-async fn pump_outgoing_file_with_hash<S: DownloadSink>(
+async fn pump_outgoing_file_with_hash_paced<S: DownloadSink>(
     dc: &S,
     handler: &crate::files::FilesHandler,
     offer: &crate::files::OutgoingOffer,
     session_id: meshharbor_id::ObjectId,
     backpressure_high: usize,
+    mut pacer: Option<AdaptiveDownloadPacer>,
+    viewer_report: Option<Arc<crate::encode::viewer_rate::ViewerFeedback>>,
 ) -> anyhow::Result<(u64, String)> {
     use tokio::io::AsyncReadExt;
-    const CHUNK: usize = 64 * 1024;
+    let chunk_cap: usize = pacer
+        .as_ref()
+        .map_or(64 * 1024, |p| p.burst_bytes().clamp(16 * 1024, 64 * 1024));
     let stop = &offer.cancel;
 
     let mut file = or_stopped(stop, handler.open_outgoing(&offer.id)).await??;
@@ -16303,20 +17170,16 @@ async fn pump_outgoing_file_with_hash<S: DownloadSink>(
         return Ok((0, sha_hex));
     }
     let mut remaining = offer.length;
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = vec![0u8; chunk_cap];
     let mut total: u64 = 0;
     let mut last_progress: u64 = 0;
     loop {
         if remaining == Some(0) {
             break;
         }
-        let max_read = remaining.map_or(CHUNK, |rem| (rem.min(CHUNK as u64)) as usize);
-        while or_stopped(stop, dc.buffered()).await? > backpressure_high.saturating_sub(max_read) {
-            or_stopped(stop, tokio::time::sleep(Duration::from_millis(20))).await?;
-            if dc.gone() {
-                return Err(anyhow::anyhow!("the channel closed"));
-            }
-        }
+        let max_read = remaining.map_or(chunk_cap, |rem| (rem.min(chunk_cap as u64)) as usize);
+        let (waited, buffered_now) =
+            wait_for_sink_drain(dc, stop, backpressure_high.saturating_sub(max_read)).await?;
         let n = or_stopped(stop, file.read(&mut buf[..max_read])).await??;
         if n == 0 {
             if remaining.is_some_and(|rem| rem > 0) {
@@ -16325,6 +17188,17 @@ async fn pump_outgoing_file_with_hash<S: DownloadSink>(
                 ));
             }
             break;
+        }
+        if let Some(pacer) = pacer.as_mut() {
+            let now = std::time::Instant::now();
+            let parent_under_load = viewer_report
+                .as_ref()
+                .is_some_and(|vr| vr.peek_is_under_load());
+            pacer.observe(now, parent_under_load, buffered_now, waited);
+            let delay = pacer.take_send_delay(n, now);
+            if !delay.is_zero() {
+                or_stopped(stop, tokio::time::sleep(delay)).await?;
+            }
         }
         if let Some(rem) = &mut remaining {
             *rem = rem.saturating_sub(n as u64);
@@ -16432,6 +17306,39 @@ trait DownloadSink: Send + Sync {
     ) -> impl std::future::Future<Output = ()> + Send;
     /// Closed, or begun to ([`channel_gone`]).
     fn gone(&self) -> bool;
+    /// Optional event-driven `on_buffered_amount_low` + `on_close` notifier.
+    fn drain_notify(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        None
+    }
+}
+
+/// Production [`DownloadSink`] pairing an [`RTCDataChannel`] with its shared
+/// event-driven drain/close [`tokio::sync::Notify`].
+struct EventDrivenDataChannel {
+    dc: Arc<RTCDataChannel>,
+    drain_notify: Arc<tokio::sync::Notify>,
+}
+
+impl DownloadSink for EventDrivenDataChannel {
+    async fn buffered(&self) -> usize {
+        self.dc.buffered_amount().await
+    }
+    async fn send_chunk(&self, chunk: &bytes::Bytes) -> anyhow::Result<()> {
+        self.dc
+            .send(chunk)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("dc.send failed: {e}"))
+    }
+    async fn send_json(&self, msg: &crate::files::FilesOutgoing<'_>) {
+        send_files_json(&self.dc, msg).await
+    }
+    fn gone(&self) -> bool {
+        channel_gone(self.dc.ready_state())
+    }
+    fn drain_notify(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        Some(&self.drain_notify)
+    }
 }
 
 impl DownloadSink for Arc<RTCDataChannel> {
@@ -20089,6 +20996,167 @@ mod download_stop_tests {
         assert_eq!(reassembled, want);
     }
 
+    struct EventDrivenMockSink {
+        buffered: Arc<std::sync::atomic::AtomicUsize>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DownloadSink for EventDrivenMockSink {
+        async fn buffered(&self) -> usize {
+            self.buffered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn send_chunk(&self, _chunk: &bytes::Bytes) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_json(&self, _msg: &crate::files::FilesOutgoing<'_>) {}
+        fn gone(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn drain_notify(&self) -> Option<&Arc<tokio::sync::Notify>> {
+            Some(&self.notify)
+        }
+    }
+
+    #[tokio::test]
+    async fn event_driven_wait_for_sink_drain_wakes_promptly_on_drain_and_close() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Wakes cleanly and immediately when `on_buffered_amount_low` notifies drain
+        //    (well under the 250 ms safety fallback).
+        let buffered = Arc::new(AtomicUsize::new(DC_BACKPRESSURE_HIGH_BYTES + 64 * 1024));
+        let closed = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let sink = EventDrivenMockSink {
+            buffered: buffered.clone(),
+            closed: closed.clone(),
+            notify: notify.clone(),
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let started = std::time::Instant::now();
+        let buf_for_drain = buffered.clone();
+        let notify_for_drain = notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            buf_for_drain.store(DC_BACKPRESSURE_LOW_BYTES, Ordering::SeqCst);
+            notify_for_drain.notify_waiters();
+        });
+        let (waited, now_buf) = wait_for_sink_drain(&sink, &stop, DC_BACKPRESSURE_HIGH_BYTES)
+            .await
+            .expect("drain wakeup");
+        let elapsed = started.elapsed();
+        assert!(waited);
+        assert_eq!(now_buf, DC_BACKPRESSURE_LOW_BYTES);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "expected event-driven drain wakeup well under 250ms safety timer, took {elapsed:?}"
+        );
+
+        // 2. Wakes immediately with error when `on_close` fires while parked (no deadlock!).
+        buffered.store(DC_BACKPRESSURE_HIGH_BYTES + 64 * 1024, Ordering::SeqCst);
+        let started_close = std::time::Instant::now();
+        let closed_for_task = closed.clone();
+        let notify_for_close = notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            closed_for_task.store(true, Ordering::SeqCst);
+            notify_for_close.notify_waiters();
+        });
+        let err = wait_for_sink_drain(&sink, &stop, DC_BACKPRESSURE_HIGH_BYTES)
+            .await
+            .expect_err("channel close must unblock backpressure wait");
+        let close_elapsed = started_close.elapsed();
+        assert!(err.to_string().contains("closed"), "unexpected err: {err}");
+        assert!(
+            close_elapsed < Duration::from_millis(150),
+            "expected immediate close wakeup, took {close_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn adaptive_x14_pacer_scales_up_when_clear_and_yields_under_parent_load() {
+        let t0 = std::time::Instant::now();
+        let mut pacer = AdaptiveDownloadPacer::new(false, t0);
+        assert_eq!(pacer.current_rate_bps(), X14_DOWNLOAD_INITIAL_RATE_BPS);
+        assert_eq!(pacer.burst_bytes(), X14_DOWNLOAD_BURST_BYTES);
+
+        let constrained_pacer = AdaptiveDownloadPacer::new(true, t0);
+        assert_eq!(
+            constrained_pacer.current_rate_bps(),
+            X14_DOWNLOAD_CONSTRAINED_INITIAL_RATE_BPS
+        );
+        assert_eq!(
+            constrained_pacer.burst_bytes(),
+            X14_DOWNLOAD_CONSTRAINED_BURST_BYTES
+        );
+
+        // Ramp smoothly (+25% per interval) when parent is clear and DC drains smoothly.
+        let mut now = t0;
+        let mut prev_rate = pacer.current_rate_bps();
+        for _ in 0..20 {
+            let _ = pacer.take_send_delay(32 * 1024, now);
+            now += X14_DOWNLOAD_ADJUST_INTERVAL;
+            let next_rate = pacer.observe(now, false, 0, false);
+            assert!(next_rate >= prev_rate);
+            prev_rate = next_rate;
+        }
+        assert_eq!(
+            pacer.current_rate_bps(),
+            X14_DOWNLOAD_MAX_RATE_BPS,
+            "clean link must ramp smoothly to 64 MiB/s ceiling"
+        );
+
+        // Immediate yield on rising edge of `parent_under_load = true` (even +1 ms later!).
+        now += Duration::from_millis(1);
+        let yielded = pacer.observe(now, true, 0, false);
+        assert_eq!(
+            yielded,
+            X14_DOWNLOAD_MAX_RATE_BPS / 2,
+            "parent_under_load must cut rate immediately by half"
+        );
+
+        // Sustained interactive load keeps halving down to the 1 MiB/s floor.
+        for _ in 0..10 {
+            now += X14_DOWNLOAD_ADJUST_INTERVAL;
+            pacer.observe(now, true, 0, false);
+        }
+        assert_eq!(
+            pacer.current_rate_bps(),
+            X14_DOWNLOAD_MIN_RATE_BPS,
+            "sustained load must clamp at 1 MiB/s floor"
+        );
+
+        // Once parent load clears and DC queue stays empty, rate ramps back up.
+        for _ in 0..4 {
+            let _ = pacer.take_send_delay(32 * 1024, now);
+            now += X14_DOWNLOAD_ADJUST_INTERVAL;
+            pacer.observe(now, false, 0, false);
+        }
+        let recovered = pacer.current_rate_bps();
+        assert!(recovered > X14_DOWNLOAD_MIN_RATE_BPS);
+
+        // Persistent DC queue backlog (> low watermark) also cuts rate promptly.
+        let _ = pacer.take_send_delay(32 * 1024, now);
+        now += X14_DOWNLOAD_ADJUST_INTERVAL;
+        let cut_for_queue = pacer.observe(now, false, DC_BACKPRESSURE_LOW_BYTES + 1, false);
+        assert_eq!(
+            cut_for_queue,
+            (recovered / 2).max(X14_DOWNLOAD_MIN_RATE_BPS)
+        );
+    }
+
+    #[test]
+    fn dc_backpressure_watermarks_match_transport_profiles() {
+        assert_eq!(
+            dc_backpressure_watermarks(false),
+            (4 * 1024 * 1024, 1024 * 1024)
+        );
+        assert_eq!(
+            dc_backpressure_watermarks(true),
+            (512 * 1024, 128 * 1024)
+        );
+    }
+
     async fn connected_webrtc_files_pair(
         stop: &tokio_util::sync::CancellationToken,
     ) -> (
@@ -20915,6 +21983,236 @@ mod download_stop_tests {
 
         let _ = b_dc.close().await;
         let _ = b_pc.close().await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum ClipboardStallPoint {
+        None,
+        RegisterLow,
+        Buffered,
+        SendBegin,
+        SendBinary,
+        SendEnd,
+    }
+
+    struct MockClipboardSink {
+        stall_at: ClipboardStallPoint,
+        aborted: Arc<std::sync::atomic::AtomicBool>,
+        parked: Arc<tokio::sync::Notify>,
+        frames: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl MockClipboardSink {
+        fn new(stall_at: ClipboardStallPoint) -> Self {
+            Self {
+                stall_at,
+                aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                parked: Arc::new(tokio::sync::Notify::new()),
+                frames: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl ClipboardSendSink for MockClipboardSink {
+        async fn register_low(&self, _drain_notify: &Arc<tokio::sync::Notify>, _low_bytes: usize) {
+            if matches!(self.stall_at, ClipboardStallPoint::RegisterLow) {
+                self.parked.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+        async fn buffered(&self) -> usize {
+            if matches!(self.stall_at, ClipboardStallPoint::Buffered) {
+                self.parked.notify_one();
+                std::future::pending::<usize>().await
+            } else {
+                0
+            }
+        }
+        async fn send_text(&self, text: String) -> anyhow::Result<()> {
+            let is_begin = text.contains("begin");
+            if (is_begin && matches!(self.stall_at, ClipboardStallPoint::SendBegin))
+                || (!is_begin && matches!(self.stall_at, ClipboardStallPoint::SendEnd))
+            {
+                self.parked.notify_one();
+                std::future::pending::<anyhow::Result<()>>().await
+            } else {
+                self.frames.lock().unwrap().push(text);
+                Ok(())
+            }
+        }
+        async fn send_binary(&self, data: &Bytes) -> anyhow::Result<()> {
+            if matches!(self.stall_at, ClipboardStallPoint::SendBinary) {
+                self.parked.notify_one();
+                std::future::pending::<anyhow::Result<()>>().await
+            } else {
+                self.frames
+                    .lock()
+                    .unwrap()
+                    .push(format!("bin:{}", data.len()));
+                Ok(())
+            }
+        }
+        fn gone(&self) -> bool {
+            self.aborted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn abort_channel(&self) {
+            self.aborted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn clipboard_framed_send_deadline_bounds_stalled_ops_and_aborts_channel() {
+        use std::sync::atomic::Ordering;
+
+        let deadline = Duration::from_millis(60);
+        let payload = vec![0x5Au8; 128];
+
+        // 1. Every stalled op (register_low, buffered_amount, begin, binary
+        //    send, end) is strictly bounded by the absolute deadline and aborts
+        //    the clipboard channel so subsequent sends cannot interleave.
+        for (name, stall_at) in [
+            ("register_low", ClipboardStallPoint::RegisterLow),
+            ("buffered", ClipboardStallPoint::Buffered),
+            ("send_begin", ClipboardStallPoint::SendBegin),
+            ("send_binary", ClipboardStallPoint::SendBinary),
+            ("send_end", ClipboardStallPoint::SendEnd),
+        ] {
+            let sink = MockClipboardSink::new(stall_at);
+            let tx_lock = tokio::sync::Mutex::new(());
+            let drain_notify = Arc::new(tokio::sync::Notify::new());
+            let dc_cancel = tokio_util::sync::CancellationToken::new();
+
+            let started = std::time::Instant::now();
+            let err = send_clipboard_framed_bounded(
+                &sink,
+                r#"{"t":"clipboard:img-begin","id":"t1"}"#.into(),
+                &payload,
+                64,
+                r#"{"t":"clipboard:img-end","id":"t1"}"#.into(),
+                &tx_lock,
+                &drain_notify,
+                &dc_cancel,
+                64 * 1024,
+                16 * 1024,
+                deadline,
+            )
+            .await
+            .expect_err(&format!("{name} stall must return Err at deadline"));
+            let elapsed = started.elapsed();
+            assert!(
+                err.to_string().contains("deadline"),
+                "{name}: expected deadline error, got {err:#}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{name}: stalled op exceeded deadline bound: {elapsed:?}"
+            );
+            assert!(
+                sink.aborted.load(Ordering::SeqCst),
+                "{name}: interrupted send must abort/close clipboard channel"
+            );
+            assert!(
+                dc_cancel.is_cancelled(),
+                "{name}: interrupted send must cancel dc_cancel to block subsequent frames"
+            );
+
+            // A subsequent clipboard send on the same channel must fail
+            // immediately without emitting any partial/out-of-order frames.
+            let frames_before = sink.frames.lock().unwrap().len();
+            let follow_err = send_clipboard_framed_bounded(
+                &sink,
+                r#"{"t":"clipboard:img-begin","id":"t2"}"#.into(),
+                &payload,
+                64,
+                r#"{"t":"clipboard:img-end","id":"t2"}"#.into(),
+                &tx_lock,
+                &drain_notify,
+                &dc_cancel,
+                64 * 1024,
+                16 * 1024,
+                deadline,
+            )
+            .await
+            .expect_err("subsequent send after abort must fail immediately");
+            assert!(follow_err.to_string().contains("stopped"));
+            assert_eq!(
+                sink.frames.lock().unwrap().len(),
+                frames_before,
+                "{name}: no frames may be emitted after channel abort"
+            );
+        }
+
+        // 2. Cancellation interrupts a stalled ordered send immediately and
+        //    aborts the channel before the 15s deadline.
+        let sink = Arc::new(MockClipboardSink::new(ClipboardStallPoint::SendBinary));
+        let parked = Arc::clone(&sink.parked);
+        let aborted = Arc::clone(&sink.aborted);
+        let dc_cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_for_task = dc_cancel.clone();
+        let payload_c = payload.clone();
+        let task = tokio::spawn(async move {
+            let tx_lock = tokio::sync::Mutex::new(());
+            let drain_notify = Arc::new(tokio::sync::Notify::new());
+            send_clipboard_framed_bounded(
+                &*sink,
+                r#"{"t":"clipboard:img-begin","id":"c1"}"#.into(),
+                &payload_c,
+                64,
+                r#"{"t":"clipboard:img-end","id":"c1"}"#.into(),
+                &tx_lock,
+                &drain_notify,
+                &cancel_for_task,
+                64 * 1024,
+                16 * 1024,
+                CLIPBOARD_BACKPRESSURE_DEADLINE,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), parked.notified())
+            .await
+            .expect("send_binary parked");
+        let cancel_at = std::time::Instant::now();
+        dc_cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancelled send returned promptly")
+            .expect("join");
+        assert!(res.is_err());
+        assert!(cancel_at.elapsed() < Duration::from_millis(200));
+        assert!(aborted.load(Ordering::SeqCst));
+
+        // 3. Positive control: healthy ordered send emits begin + binary chunks + end intact.
+        let ok_sink = MockClipboardSink::new(ClipboardStallPoint::None);
+        let tx_lock = tokio::sync::Mutex::new(());
+        let drain_notify = Arc::new(tokio::sync::Notify::new());
+        let dc_cancel = tokio_util::sync::CancellationToken::new();
+        send_clipboard_framed_bounded(
+            &ok_sink,
+            r#"{"t":"clipboard:img-begin","id":"ok1"}"#.into(),
+            &payload,
+            64,
+            r#"{"t":"clipboard:img-end","id":"ok1"}"#.into(),
+            &tx_lock,
+            &drain_notify,
+            &dc_cancel,
+            64 * 1024,
+            16 * 1024,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("healthy clipboard send succeeds");
+        assert!(!ok_sink.aborted.load(Ordering::SeqCst));
+        assert!(!dc_cancel.is_cancelled());
+        assert_eq!(
+            *ok_sink.frames.lock().unwrap(),
+            vec![
+                r#"{"t":"clipboard:img-begin","id":"ok1"}"#.to_string(),
+                "bin:64".to_string(),
+                "bin:64".to_string(),
+                r#"{"t":"clipboard:img-end","id":"ok1"}"#.to_string(),
+            ]
+        );
     }
 }
 

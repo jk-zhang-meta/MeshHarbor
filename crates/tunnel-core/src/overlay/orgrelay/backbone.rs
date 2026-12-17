@@ -26,7 +26,11 @@
 use super::{
     bind::{BindSecret, Nonce, tag1, tag2},
     client,
-    wire::{ControlFrame, HEADER_LEN, build_data, parse_data, vni_is_mintable},
+    wire::{ControlFrame, HEADER_LEN, OrgRelayHeader, parse_data, vni_is_mintable},
+};
+use crate::overlay::udp_batch::{
+    self, BatchRecv, COMPACT_SLOTS_CONSTRAINED, COMPACT_SLOTS_DEFAULT, GSO_MAX_CAP, GSO_MIN_CAP,
+    SEND_BATCH_MAX, UdpSocketTelemetry,
 };
 use ipnet::IpNet;
 use std::{
@@ -445,6 +449,27 @@ pub async fn start_authorized_bridge(
     actual_local_listener: SocketAddr,
     policy: &LocalBackbonePolicy,
 ) -> io::Result<BridgeHandle> {
+    start_authorized_bridge_via(grant, actual_local_listener, policy, None).await
+}
+
+/// Like [`start_authorized_bridge`], optionally routing the remote leg's UDP
+/// datagrams through a local `fabricd` loopback listener (`remote_via_local`).
+///
+/// Security and health invariants stay keyed to the REAL remote endpoint:
+/// - `policy.permits(grant.remote.relay)` is ALWAYS validated against the real
+///   remote IP (never `remote_via_local`).
+/// - [`link_failures`] ALWAYS reports `grant.remote.relay` (never the loopback
+///   proxy port).
+/// - When `remote_via_local` is `Some(local_fabric_addr)`, `SO_BINDTODEVICE` is
+///   skipped on the `right` socket because `fabricd` pins its own upstream
+///   socket to `egress_if`. When `None`, `right` pins directly to
+///   `policy.interface` verbatim as today.
+pub async fn start_authorized_bridge_via(
+    grant: AuthorizedBridgeGrant,
+    actual_local_listener: SocketAddr,
+    policy: &LocalBackbonePolicy,
+    remote_via_local: Option<SocketAddr>,
+) -> io::Result<BridgeHandle> {
     if grant.source_relay_id.is_empty()
         || grant.target_relay_id.is_empty()
         || grant.source_relay_id == grant.target_relay_id
@@ -457,19 +482,43 @@ pub async fn start_authorized_bridge(
             "backbone grant/local policy refused",
         ));
     }
-    bind_and_start(grant, Some(&policy.interface)).await
+    if let Some(via) = remote_via_local
+        && (!via.ip().is_loopback() || via.port() == 0 || via == actual_local_listener)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "remote_via_local must be a non-zero loopback address distinct from local relay",
+        ));
+    }
+    let interface = if remote_via_local.is_some() {
+        None
+    } else {
+        Some(policy.interface.as_str())
+    };
+    bind_and_start_via(grant, interface, remote_via_local, Keeper::from_env()).await
 }
 
+#[cfg(test)]
 async fn bind_and_start(
     grant: AuthorizedBridgeGrant,
     interface: Option<&str>,
 ) -> io::Result<BridgeHandle> {
-    bind_and_start_with(grant, interface, Keeper::from_env()).await
+    bind_and_start_via(grant, interface, None, Keeper::from_env()).await
 }
 
+#[cfg(test)]
 async fn bind_and_start_with(
     grant: AuthorizedBridgeGrant,
     interface: Option<&str>,
+    keeper: Option<Keeper>,
+) -> io::Result<BridgeHandle> {
+    bind_and_start_via(grant, interface, None, keeper).await
+}
+
+async fn bind_and_start_via(
+    grant: AuthorizedBridgeGrant,
+    interface: Option<&str>,
+    remote_via_local: Option<SocketAddr>,
     keeper: Option<Keeper>,
 ) -> io::Result<BridgeHandle> {
     let started = std::time::Instant::now();
@@ -486,26 +535,32 @@ async fn bind_and_start_with(
             "invalid two-leg backbone grant",
         ));
     }
+    let remote_wire = remote_via_local.unwrap_or(grant.remote.relay);
+    let constrained = crate::env::is_constrained_memory_host();
     let bind_sock = |ip: IpAddr| async move {
-        UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
-            .await
-            .map(Arc::new)
+        let sock = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+        let _ = crate::overlay::sockbuf::tune_relay_socket(&sock, constrained);
+        Ok::<_, io::Error>(Arc::new(sock))
     };
     let left = bind_sock(grant.local.relay.ip()).await?;
-    let right = bind_sock(grant.remote.relay.ip()).await?;
-    // Only the private REMOTE leg is pinned. Pinning the local 127.0.0.1
-    // leg to an underlay NIC would make our own listener unreachable.
+    let right = bind_sock(remote_wire.ip()).await?;
+    // Only the direct private REMOTE leg is pinned to a physical NIC. Pinning a
+    // loopback hop (our own 127.0.0.1 listener or local `fabricd` proxy) to an
+    // underlay NIC would make loopback unreachable; `fabricd` pins its own
+    // upstream socket to `egress_if`.
     if let Some(interface) = interface {
         pin_interface(&socket2::SockRef::from(right.as_ref()), interface)?;
     }
-    tokio::try_join!(bind_leg(&left, &grant.local), async {
-        bind_leg(&right, &grant.remote).await.inspect_err(|e| {
-            // Only "nobody answered" is news about the link; a local socket
-            // error is about this host.
-            if e.kind() == io::ErrorKind::TimedOut {
-                report_link_failure(grant.remote.relay);
-            }
-        })
+    tokio::try_join!(bind_leg(&left, &grant.local, grant.local.relay), async {
+        bind_leg(&right, &grant.remote, remote_wire)
+            .await
+            .inspect_err(|e| {
+                // Only "nobody answered" is news about the link; a local socket
+                // error is about this host. Always report the REAL remote endpoint.
+                if e.kind() == io::ErrorKind::TimedOut {
+                    report_link_failure(grant.remote.relay);
+                }
+            })
     })?;
     let local_addrs = [left.local_addr()?, right.local_addr()?];
     let (cancel, mut cancelled) = watch::channel(false);
@@ -520,8 +575,8 @@ async fn bind_and_start_with(
         // No application queue: one bounded datagram per direction; awaiting
         // send propagates backpressure instead of retaining unbounded packets.
         tokio::select! {
-            r = forward(&left, &grant.local, &right, &grant.remote) => r,
-            r = forward_remote(&right, &grant.remote, &left, &grant.local, keeper) => r,
+            r = forward(&left, &grant.local, grant.local.relay, &right, &grant.remote, remote_wire) => r,
+            r = forward_remote(&right, &grant.remote, remote_wire, &left, &grant.local, grant.local.relay, keeper) => r,
             _ = tokio::time::sleep(lifetime) => Ok(()),
             _ = cancelled.changed() => Ok(()),
         }
@@ -533,7 +588,7 @@ async fn bind_and_start_with(
     })
 }
 
-async fn bind_leg(sock: &UdpSocket, leg: &BridgeLeg) -> io::Result<()> {
+async fn bind_leg(sock: &UdpSocket, leg: &BridgeLeg, wire_addr: SocketAddr) -> io::Result<()> {
     // Control-WS delivery to the two relays is independent. Retry a fresh
     // nonce inside one bounded budget when Serve has not arrived remotely.
     let started = std::time::Instant::now();
@@ -547,7 +602,7 @@ async fn bind_leg(sock: &UdpSocket, leg: &BridgeLeg) -> io::Result<()> {
         }
         match client::bind(
             sock,
-            leg.relay,
+            wire_addr,
             leg.vni,
             leg.generation,
             &leg.secret,
@@ -567,33 +622,95 @@ async fn bind_leg(sock: &UdpSocket, leg: &BridgeLeg) -> io::Result<()> {
     }
 }
 
+fn new_backbone_batch_recv(input: &UdpSocket, constrained: bool) -> io::Result<BatchRecv> {
+    if constrained {
+        BatchRecv::new_compact(input, COMPACT_SLOTS_CONSTRAINED)
+    } else {
+        BatchRecv::new_gro(input)
+            .or_else(|_| BatchRecv::new_compact(input, COMPACT_SLOTS_DEFAULT))
+    }
+}
+
 async fn forward(
     input: &UdpSocket,
     from: &BridgeLeg,
+    from_wire: SocketAddr,
     output: &UdpSocket,
     to: &BridgeLeg,
+    to_wire: SocketAddr,
 ) -> io::Result<()> {
-    // One extra byte detects oversized UDP without ever relaying a prefix.
-    let mut bytes = [0u8; HEADER_LEN + MAX_CIPHERTEXT + 1];
+    let constrained = crate::env::is_constrained_memory_host();
+    let mut batch = new_backbone_batch_recv(input, constrained)?;
+    let out_hdr = OrgRelayHeader {
+        control: false,
+        vni: to.vni,
+    }
+    .encode();
+    let gso_cap = if constrained { GSO_MIN_CAP } else { GSO_MAX_CAP };
+    let telemetry = UdpSocketTelemetry::default();
+    let mut scratch = Vec::<u8>::with_capacity(if constrained { 16 * 1024 } else { 64 * 1024 });
+    let mut slices = Vec::<(usize, usize)>::with_capacity(SEND_BATCH_MAX);
     let mut dropped = 0u8;
+
     loop {
-        let (n, source) = input.recv_from(&mut bytes).await?;
-        let valid = if source == from.relay && n <= HEADER_LEN + MAX_CIPHERTEXT {
-            parse_data(&bytes[..n]).filter(|(vni, _)| *vni == from.vni)
-        } else {
-            None
-        };
-        if let Some((_, payload)) = valid {
-            output
-                .send_to(&build_data(to.vni, payload), to.relay)
-                .await?;
-            dropped = 0;
-        } else {
-            dropped += 1;
-            if dropped == 64 {
-                tokio::task::yield_now().await;
-                dropped = 0;
+        let msgs = batch.recv_with_telemetry(input, Some(&telemetry)).await?;
+        scratch.clear();
+        slices.clear();
+
+        for slot in 0..msgs {
+            let (source, dgs) = batch.datagrams_ref(slot);
+            if source != from_wire {
+                for _ in dgs {
+                    dropped = dropped.saturating_add(1);
+                }
+                continue;
             }
+            for pkt in dgs {
+                if pkt.len() <= HEADER_LEN + MAX_CIPHERTEXT
+                    && let Some((vni, payload)) = parse_data(pkt)
+                    && vni == from.vni
+                {
+                    let off = scratch.len();
+                    scratch.extend_from_slice(&out_hdr);
+                    scratch.extend_from_slice(payload);
+                    slices.push((off, HEADER_LEN + payload.len()));
+                    dropped = 0;
+                    if slices.len() == SEND_BATCH_MAX {
+                        udp_batch::send_same_dst_packed(
+                            output,
+                            to_wire,
+                            &scratch,
+                            &slices,
+                            gso_cap,
+                            Some(&telemetry),
+                        )
+                        .await?;
+                        scratch.clear();
+                        slices.clear();
+                    }
+                } else {
+                    dropped = dropped.saturating_add(1);
+                }
+            }
+        }
+
+        if !slices.is_empty() {
+            udp_batch::send_same_dst_packed(
+                output,
+                to_wire,
+                &scratch,
+                &slices,
+                gso_cap,
+                Some(&telemetry),
+            )
+            .await?;
+            scratch.clear();
+            slices.clear();
+        }
+
+        if dropped >= 64 {
+            tokio::task::yield_now().await;
+            dropped = 0;
         }
     }
 }
@@ -603,13 +720,28 @@ async fn forward(
 async fn forward_remote(
     input: &UdpSocket,
     from: &BridgeLeg,
+    from_wire: SocketAddr,
     output: &UdpSocket,
     to: &BridgeLeg,
+    to_wire: SocketAddr,
     keeper: Option<Keeper>,
 ) -> io::Result<()> {
     let Some(k) = keeper else {
-        return forward(input, from, output, to).await;
+        return forward(input, from, from_wire, output, to, to_wire).await;
     };
+    let constrained = crate::env::is_constrained_memory_host();
+    let mut batch = new_backbone_batch_recv(input, constrained)?;
+    let out_hdr = OrgRelayHeader {
+        control: false,
+        vni: to.vni,
+    }
+    .encode();
+    let gso_cap = if constrained { GSO_MIN_CAP } else { GSO_MAX_CAP };
+    let telemetry = UdpSocketTelemetry::default();
+    let mut scratch = Vec::<u8>::with_capacity(if constrained { 16 * 1024 } else { 64 * 1024 });
+    let mut slices = Vec::<(usize, usize)>::with_capacity(SEND_BATCH_MAX);
+    let mut answers = Vec::<[u8; super::wire::CONTROL_FRAME_LEN]>::new();
+
     let bind_frame = |nonce: &Nonce| {
         ControlFrame::Bind {
             nonce: *nonce,
@@ -617,7 +749,6 @@ async fn forward_remote(
         }
         .encode(from.vni)
     };
-    let mut bytes = [0u8; HEADER_LEN + MAX_CIPHERTEXT + 1];
     let mut dropped = 0u8;
     // The bind that started the bridge was just answered.
     let mut last_heard = Instant::now();
@@ -626,42 +757,94 @@ async fn forward_remote(
     let mut unanswered = 0u32;
     let mut tick = tokio::time::interval(k.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
-            r = input.recv_from(&mut bytes) => {
-                let (n, source) = r?;
-                if source == from.relay && n <= HEADER_LEN + MAX_CIPHERTEXT {
-                    if let Some((vni, payload)) = parse_data(&bytes[..n]) {
-                        if vni == from.vni {
-                            output.send_to(&build_data(to.vni, payload), to.relay).await?;
-                            last_heard = Instant::now();
-                            unanswered = 0;
-                            dropped = 0;
-                            continue;
+            r = batch.recv_with_telemetry(input, Some(&telemetry)) => {
+                let msgs = r?;
+                scratch.clear();
+                slices.clear();
+                answers.clear();
+
+                for slot in 0..msgs {
+                    let (source, dgs) = batch.datagrams_ref(slot);
+                    if source != from_wire {
+                        for _ in dgs {
+                            dropped = dropped.saturating_add(1);
                         }
-                    } else if let Some((
-                        vni,
-                        ControlFrame::Challenge { nonce, cookie },
-                    )) = ControlFrame::decode(&bytes[..n])
-                    {
-                        // Only the Challenge echoing OUR outstanding Bind.
-                        if vni == from.vni && pending.is_some_and(|(p, _, _)| p == nonce) {
-                            let answer = ControlFrame::Answer {
-                                nonce,
-                                cookie,
-                                tag2: tag2(&from.secret, &cookie, &nonce),
+                        continue;
+                    }
+                    for pkt in dgs {
+                        if pkt.len() <= HEADER_LEN + MAX_CIPHERTEXT {
+                            if let Some((vni, payload)) = parse_data(pkt) {
+                                if vni == from.vni {
+                                    let off = scratch.len();
+                                    scratch.extend_from_slice(&out_hdr);
+                                    scratch.extend_from_slice(payload);
+                                    slices.push((off, HEADER_LEN + payload.len()));
+                                    last_heard = Instant::now();
+                                    unanswered = 0;
+                                    dropped = 0;
+                                    if slices.len() == SEND_BATCH_MAX {
+                                        udp_batch::send_same_dst_packed(
+                                            output,
+                                            to_wire,
+                                            &scratch,
+                                            &slices,
+                                            gso_cap,
+                                            Some(&telemetry),
+                                        )
+                                        .await?;
+                                        scratch.clear();
+                                        slices.clear();
+                                    }
+                                    continue;
+                                }
+                            } else if let Some((
+                                vni,
+                                ControlFrame::Challenge { nonce, cookie },
+                            )) = ControlFrame::decode(pkt)
+                            {
+                                // Only the Challenge echoing OUR outstanding Bind.
+                                if vni == from.vni && pending.is_some_and(|(p, _, _)| p == nonce) {
+                                    let answer = ControlFrame::Answer {
+                                        nonce,
+                                        cookie,
+                                        tag2: tag2(&from.secret, &cookie, &nonce),
+                                    }
+                                    .encode(from.vni);
+                                    answers.push(answer);
+                                    pending = None;
+                                    last_heard = Instant::now();
+                                    unanswered = 0;
+                                    continue;
+                                }
                             }
-                            .encode(from.vni);
-                            input.send_to(&answer, from.relay).await?;
-                            pending = None;
-                            last_heard = Instant::now();
-                            unanswered = 0;
-                            continue;
                         }
+                        dropped = dropped.saturating_add(1);
                     }
                 }
-                dropped += 1;
-                if dropped == 64 {
+
+                for answer in &answers {
+                    input.send_to(answer, from_wire).await?;
+                }
+                answers.clear();
+
+                if !slices.is_empty() {
+                    udp_batch::send_same_dst_packed(
+                        output,
+                        to_wire,
+                        &scratch,
+                        &slices,
+                        gso_cap,
+                        Some(&telemetry),
+                    )
+                    .await?;
+                    scratch.clear();
+                    slices.clear();
+                }
+
+                if dropped >= 64 {
                     tokio::task::yield_now().await;
                     dropped = 0;
                 }
@@ -671,12 +854,12 @@ async fn forward_remote(
                 match pending {
                     None if now.duration_since(last_heard) >= k.idle => {
                         let nonce = client::fresh_nonce();
-                        input.send_to(&bind_frame(&nonce), from.relay).await?;
+                        input.send_to(&bind_frame(&nonce), from_wire).await?;
                         pending = Some((nonce, now, 1));
                     }
                     Some((nonce, sent, n)) if now.duration_since(sent) >= k.retry => {
                         if n < k.sends {
-                            input.send_to(&bind_frame(&nonce), from.relay).await?;
+                            input.send_to(&bind_frame(&nonce), from_wire).await?;
                             pending = Some((nonce, now, n + 1));
                         } else {
                             pending = None;
@@ -709,6 +892,7 @@ mod tests {
         bind::CookieKey,
         server::{RelayHandle, RelayServer, RelayStats},
         session::{Member, Session},
+        wire::build_data,
     };
     use std::time::Instant;
     #[test]
@@ -1142,5 +1326,176 @@ mod tests {
                 .is_err(),
             "no local or private-leg bind may be sent after interface pin failure"
         );
+    }
+
+    /// Batched GSO/`sendmmsg` bursts crossing the two-leg backbone bridge in
+    /// both directions rewrite every single datagram's Geneve VNI cleanly while
+    /// dropping forged sources and oversized frames.
+    #[tokio::test]
+    async fn batched_burst_rewrites_vni_both_ways_and_drops_oversize_or_forged() {
+        let a = relay(41, [[11; 32], [12; 32]]).await;
+        let b = relay(83, [[21; 32], [22; 32]]).await;
+        let left = end(&a, 41, [11; 32]).await;
+        let right = end(&b, 83, [22; 32]).await;
+        let h = bind_and_start_with(grant_through(&a, b.addr), None, Some(fast_keeper()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while a.stats.snapshot().bound < 2 || b.stats.snapshot().bound < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Inject an oversized frame (MAX_CIPHERTEXT + 1) followed by a 24-packet burst.
+        left.send_to(&build_data(41, &vec![0xFF; MAX_CIPHERTEXT + 1]), a.addr)
+            .await
+            .unwrap();
+
+        let hdr_a = OrgRelayHeader {
+            control: false,
+            vni: 41,
+        }
+        .encode();
+        let mut wire = Vec::new();
+        let mut slices = Vec::new();
+        for i in 0..24usize {
+            let off = wire.len();
+            let plen = if i == 23 { 512 } else { 1280 };
+            wire.extend_from_slice(&hdr_a);
+            wire.extend(std::iter::repeat_n(i as u8, plen));
+            slices.push((off, HEADER_LEN + plen));
+        }
+        udp_batch::send_same_dst_packed(&left, a.addr, &wire, &slices, GSO_MAX_CAP, None)
+            .await
+            .unwrap();
+
+        let mut recv = [0u8; 2048];
+        for i in 0..24usize {
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(5), right.recv_from(&mut recv))
+                    .await
+                    .expect("right burst frame")
+                    .unwrap();
+            assert_eq!(from, b.addr);
+            let (vni, payload) = parse_data(&recv[..n]).expect("valid rewritten data frame");
+            assert_eq!(vni, 83, "VNI must be rewritten to remote leg");
+            let expected_len = if i == 23 { 512 } else { 1280 };
+            assert_eq!(payload.len(), expected_len);
+            assert!(payload.iter().all(|&byte| byte == i as u8));
+        }
+
+        // Reverse burst (right -> left) through forward_remote + keeper.
+        let hdr_b = OrgRelayHeader {
+            control: false,
+            vni: 83,
+        }
+        .encode();
+        wire.clear();
+        slices.clear();
+        for i in 0..16usize {
+            let off = wire.len();
+            let plen = if i % 2 == 0 { 1200 } else { 300 };
+            wire.extend_from_slice(&hdr_b);
+            wire.extend(std::iter::repeat_n(0xA0 + i as u8, plen));
+            slices.push((off, HEADER_LEN + plen));
+        }
+        udp_batch::send_same_dst_packed(&right, b.addr, &wire, &slices, GSO_MAX_CAP, None)
+            .await
+            .unwrap();
+
+        for i in 0..16usize {
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(5), left.recv_from(&mut recv))
+                    .await
+                    .expect("left reverse burst frame")
+                    .unwrap();
+            assert_eq!(from, a.addr);
+            let (vni, payload) = parse_data(&recv[..n]).expect("valid rewritten reverse frame");
+            assert_eq!(vni, 41, "VNI must be rewritten to local leg");
+            let expected_len = if i % 2 == 0 { 1200 } else { 300 };
+            assert_eq!(payload.len(), expected_len);
+            assert!(payload.iter().all(|&byte| byte == 0xA0 + i as u8));
+        }
+
+        h.shutdown().await.unwrap();
+    }
+
+    /// `start_authorized_bridge_via` validates `policy.permits` against the REAL
+    /// remote IP (never the loopback proxy), bridges traffic bidirectionally
+    /// through the local proxy without pinning `right` to an interface, and keys
+    /// `link_failures()` on the REAL remote endpoint when the far relay dies.
+    #[tokio::test]
+    async fn bridge_via_local_proxy_validates_real_remote_and_reports_real_link_failure() {
+        // 1. Policy gate refuses disallowed real remote even when `remote_via_local` is loopback.
+        let disallowed_grant = AuthorizedBridgeGrant {
+            source_relay_id: "a".into(),
+            target_relay_id: "b".into(),
+            local: BridgeLeg {
+                relay: "127.0.0.1:3478".parse().unwrap(),
+                vni: 41,
+                generation: 1,
+                secret: BindSecret::from_bytes([1; 32]),
+            },
+            remote: BridgeLeg {
+                relay: "100.64.0.2:3478".parse().unwrap(),
+                vni: 83,
+                generation: 1,
+                secret: BindSecret::from_bytes([2; 32]),
+            },
+            lifetime: Duration::from_secs(30),
+        };
+        let policy = LocalBackbonePolicy {
+            enabled: true,
+            interface: "eth-test".into(),
+            allowed_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+            overlay_cidrs: vec!["100.64.0.0/10".parse().unwrap()],
+        };
+        let err = start_authorized_bridge_via(
+            disallowed_grant,
+            "127.0.0.1:3478".parse().unwrap(),
+            &policy,
+            Some("127.0.0.1:45000".parse().unwrap()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 2. Real two-leg bridge routed through a local UDP forwarder mimicking `fabricd`.
+        let a = relay(41, [[11; 32], [12; 32]]).await;
+        let b = relay(83, [[21; 32], [22; 32]]).await;
+        let (proxy_addr, proxy_task) = line_nat(b.addr, Duration::from_secs(60)).await;
+        let left = end(&a, 41, [11; 32]).await;
+        let right = end(&b, 83, [22; 32]).await;
+
+        let logical_remote: SocketAddr = "203.0.113.7:3478".parse().unwrap();
+        let mut failures = link_failures();
+        let mut h = bind_and_start_via(
+            grant_through(&a, logical_remote),
+            None,
+            Some(proxy_addr),
+            Some(fast_keeper()),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            round_trip(&left, &a, &right, &b, 0x5A).await,
+            "bridge must carry bidirectional frames via local fabricd proxy"
+        );
+
+        // Kill far relay `b` -> keeper must report the REAL `logical_remote`, NOT `proxy_addr`.
+        drop(b);
+        let r = tokio::time::timeout(Duration::from_secs(3), h.wait())
+            .await
+            .expect("bridge ends after far relay dies");
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            reported(&mut failures, logical_remote).await,
+            "link_failures must key on the real remote endpoint, not the loopback proxy"
+        );
+        proxy_task.abort();
     }
 }

@@ -18,6 +18,10 @@ use crate::wire::{
 };
 
 mod congestion;
+#[cfg(feature = "socket-tcp-delivery-rate")]
+mod delivery_rate;
+#[cfg(any(feature = "socket-tcp-rack", feature = "socket-tcp-tlp"))]
+mod recovery;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -253,13 +257,15 @@ impl RttEstimator {
         }
     }
 
-    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) {
+    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) -> bool {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
             self.sample((timestamp - sent_timestamp).total_millis() as u32);
             self.timestamp = None;
+            return true;
         }
+        false
     }
 
     /// `thin`: fewer than four segments' worth of data was in flight when the
@@ -499,6 +505,9 @@ pub enum CongestionControl {
 
     #[cfg(feature = "socket-tcp-cubic")]
     Cubic,
+
+    #[cfg(feature = "socket-tcp-bbr")]
+    Bbr,
 }
 
 /// A Transmission Control Protocol socket.
@@ -599,6 +608,22 @@ pub struct Socket<'a> {
     /// a hole resent before it that is still not SACKed was lost again.
     rexmit_mark: Option<TcpSeqNumber>,
 
+    /// MESHHARBOR PATCH: delivery-rate sampler for BBR, RACK, and TLP.
+    #[cfg(feature = "socket-tcp-delivery-rate")]
+    delivery_rate: delivery_rate::DeliveryRateSampler,
+
+    /// MESHHARBOR PATCH: RFC 8985 RACK loss detection (opt-in via `set_rack_enabled`).
+    #[cfg(feature = "socket-tcp-rack")]
+    rack_enabled: bool,
+    #[cfg(feature = "socket-tcp-rack")]
+    rack: recovery::RackState,
+
+    /// MESHHARBOR PATCH: RFC 8985 Tail Loss Probe (opt-in via `set_tlp_enabled`).
+    #[cfg(feature = "socket-tcp-tlp")]
+    tlp_enabled: bool,
+    #[cfg(feature = "socket-tcp-tlp")]
+    tlp: recovery::TlpState,
+
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
 
@@ -685,6 +710,19 @@ impl<'a> Socket<'a> {
             lost_edge: TcpSeqNumber::default(),
             rexmit_mark: None,
 
+            #[cfg(feature = "socket-tcp-delivery-rate")]
+            delivery_rate: delivery_rate::DeliveryRateSampler::new(),
+
+            #[cfg(feature = "socket-tcp-rack")]
+            rack_enabled: false,
+            #[cfg(feature = "socket-tcp-rack")]
+            rack: recovery::RackState::new(),
+
+            #[cfg(feature = "socket-tcp-tlp")]
+            tlp_enabled: false,
+            #[cfg(feature = "socket-tcp-tlp")]
+            tlp: recovery::TlpState::new(),
+
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -736,7 +774,16 @@ impl<'a> Socket<'a> {
 
             #[cfg(feature = "socket-tcp-cubic")]
             CongestionControl::Cubic => AnyController::Cubic(cubic::Cubic::new()),
+
+            #[cfg(feature = "socket-tcp-bbr")]
+            CongestionControl::Bbr => AnyController::Bbr(bbr::Bbr::new()),
+        };
+        let cc = self.congestion_controller.inner_mut();
+        cc.set_mss(self.remote_mss);
+        if self.remote_win_len > 0 {
+            cc.set_remote_window(self.remote_win_len);
         }
+        cc.set_seed(self.local_seq_no.0 as u32);
     }
 
     /// Return the current congestion control algorithm.
@@ -751,6 +798,9 @@ impl<'a> Socket<'a> {
 
             #[cfg(feature = "socket-tcp-cubic")]
             AnyController::Cubic(_) => CongestionControl::Cubic,
+
+            #[cfg(feature = "socket-tcp-bbr")]
+            AnyController::Bbr(_) => CongestionControl::Bbr,
         }
     }
 
@@ -893,32 +943,56 @@ impl<'a> Socket<'a> {
     }
 
     /// MESHHARBOR PATCH: the pacing rate in bytes per second, `None` when nothing
-    /// is paced (pacing off, no RTT sample yet, or no congestion window). The
-    /// gain follows Linux (`tcp_update_pacing_rate`): 200% in slow start so the
-    /// window can still double per round trip, then 125% (Linux: 120%).
+    /// is paced (pacing off, no RTT sample yet, or no congestion window).
+    /// Rate-based controllers (e.g. BBR) return their exact pacing rate directly
+    /// and are NEVER multiplied again by CUBIC/Reno's 125%/200% gain.
     fn pacing_rate(&self) -> Option<u64> {
-        if !self.pacing || !self.rtte.have_measurement {
+        if !self.pacing {
             return None;
         }
         let cc = self.congestion_controller.inner();
+        if let Some(rate) = cc.pacing_rate_bytes_per_sec() {
+            return Some(rate.max(1));
+        }
+        if !self.rtte.have_measurement {
+            return None;
+        }
         let cwnd = cc.window();
         if cwnd >= 1 << 32 {
             return None; // `CongestionControl::None`: the window is unbounded
         }
         let gain_pct: u64 = if cc.in_slow_start() { 200 } else { 125 };
         let srtt_us = u64::from(self.rtte.srtt.max(1)) * 1000;
-        Some((cwnd as u64 * gain_pct * 10_000 / srtt_us).max(1))
+        Some(
+            ((cwnd as u128)
+                .saturating_mul(gain_pct as u128)
+                .saturating_mul(10_000)
+                / (srtt_us as u128))
+                .max(1)
+                .min(u64::MAX as u128) as u64,
+        )
     }
 
-    /// MESHHARBOR PATCH: the pacer's credit at `now`. It refills at `rate` up to
-    /// two segments or 2 ms of the rate, whichever is more: the netstack's poll
-    /// loop wakes on a millisecond timer, so a smaller cap would idle the path.
+    /// MESHHARBOR PATCH: burst quantum cap for the unified token-bucket pacer.
+    /// Scales smoothly with pacing rate (`min(1 ms of rate, 64 KiB)`), floored at
+    /// `2 * MSS` so a full segment can always be released without rounding livelock.
+    fn pace_burst_cap(&self, rate: u64) -> usize {
+        let min_burst = (2 * self.remote_mss).max(1);
+        let max_burst = (64 * 1024).max(min_burst);
+        let scaled = (rate / 1000).min(max_burst as u64) as usize;
+        scaled.max(min_burst)
+    }
+
+    /// MESHHARBOR PATCH: the pacer's credit at `now`, refilled at `rate` with
+    /// microsecond precision up to the burst quantum cap.
     fn pace_credit_at(&self, now: Instant, rate: u64) -> usize {
-        let cap = (2 * self.remote_mss).max((rate / 500) as usize);
+        let cap = self.pace_burst_cap(rate);
         let refill = match self.pace_at {
             None => cap,
             Some(at) if now > at => {
-                (rate.saturating_mul((now - at).total_micros()) / 1_000_000) as usize
+                let elapsed = (now - at).total_micros() as u128;
+                ((rate as u128).saturating_mul(elapsed) / 1_000_000u128)
+                    .min(cap as u128) as usize
             }
             Some(_) => 0,
         };
@@ -927,12 +1001,192 @@ impl<'a> Socket<'a> {
 
     /// MESHHARBOR PATCH: when the pacer lets a `seg`-byte segment out, if not now.
     fn pace_wait(&self, now: Instant, seg: usize) -> Option<Instant> {
+        if seg == 0 {
+            return None;
+        }
         let rate = self.pacing_rate()?;
         let credit = self.pace_credit_at(now, rate);
         (credit < seg).then(|| {
-            let need = (seg - credit) as u64;
-            now + Duration::from_micros((need * 1_000_000).div_ceil(rate).max(1))
+            let need = (seg - credit) as u128;
+            let wait_us = (need.saturating_mul(1_000_000))
+                .div_ceil(rate as u128)
+                .clamp(1, u64::MAX as u128) as u64;
+            now + Duration::from_micros(wait_us)
         })
+    }
+
+    /// MESHHARBOR PATCH: enable or disable RFC 8985 RACK loss detection.
+    /// Off by default; requires peer SACK support to activate on a connection.
+    #[cfg(feature = "socket-tcp-rack")]
+    pub fn set_rack_enabled(&mut self, enabled: bool) {
+        self.rack_enabled = enabled;
+        if !enabled {
+            self.rack.reset();
+        }
+    }
+
+    /// Return whether RFC 8985 RACK loss detection is enabled.
+    #[cfg(feature = "socket-tcp-rack")]
+    pub fn rack_enabled(&self) -> bool {
+        self.rack_enabled
+    }
+
+    /// MESHHARBOR PATCH: enable or disable RFC 8985 Tail Loss Probe (TLP).
+    /// Off by default.
+    #[cfg(feature = "socket-tcp-tlp")]
+    pub fn set_tlp_enabled(&mut self, enabled: bool) {
+        self.tlp_enabled = enabled;
+        if !enabled {
+            self.tlp.reset();
+        }
+    }
+
+    /// Return whether RFC 8985 Tail Loss Probe (TLP) is enabled.
+    #[cfg(feature = "socket-tcp-tlp")]
+    pub fn tlp_enabled(&self) -> bool {
+        self.tlp_enabled
+    }
+
+    #[inline]
+    fn rack_flag(&self) -> bool {
+        #[cfg(feature = "socket-tcp-rack")]
+        {
+            self.rack_enabled
+        }
+        #[cfg(not(feature = "socket-tcp-rack"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn rack_on(&self) -> bool {
+        #[cfg(feature = "socket-tcp-rack")]
+        {
+            self.rack_enabled && self.remote_has_sack
+        }
+        #[cfg(not(feature = "socket-tcp-rack"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(any(feature = "socket-tcp-rack", feature = "socket-tcp-tlp"))]
+    #[inline]
+    fn high_tx_seq_or_last(&self) -> TcpSeqNumber {
+        #[cfg(feature = "socket-tcp-delivery-rate")]
+        if self.delivery_rate.has_tx() {
+            return self.delivery_rate.high_tx_seq.max(self.remote_last_seq);
+        }
+        self.remote_last_seq
+    }
+
+    #[cfg(any(feature = "socket-tcp-rack", feature = "socket-tcp-tlp"))]
+    #[inline]
+    fn effective_srtt_us(&self) -> Option<u64> {
+        #[cfg(feature = "socket-tcp-delivery-rate")]
+        if let Some(srtt) = self.delivery_rate.srtt_us {
+            return Some(srtt);
+        }
+        self.rtte
+            .have_measurement
+            .then(|| (u64::from(self.rtte.srtt) * 1000).max(1_000))
+    }
+
+    #[cfg(feature = "socket-tcp-tlp")]
+    fn update_tlp_timer(&mut self, now: Instant) {
+        if !self.tlp_enabled {
+            self.tlp.disarm();
+            return;
+        }
+        let active_data_state = matches!(
+            self.state,
+            State::Established
+                | State::FinWait1
+                | State::Closing
+                | State::CloseWait
+                | State::LastAck
+        );
+        if !active_data_state || self.timer.is_zero_window_probe() || self.remote_win_len == 0 {
+            self.tlp.disarm();
+            return;
+        }
+        let tlp_max_end = (self.local_seq_no + self.remote_win_len).min(self.remote_last_seq);
+        let eligible_flight = self
+            .delivery_rate
+            .has_tlp_eligible_flight(self.local_seq_no, tlp_max_end);
+        let unsacked = self.delivery_rate.unsacked_bytes();
+        let single_segment = unsacked > 0 && unsacked <= self.remote_mss;
+        let rack_pending = {
+            #[cfg(feature = "socket-tcp-rack")]
+            {
+                self.rack_on()
+                    && (self.rack.reorder_deadline.is_some()
+                        || self.delivery_rate.lost_bytes() > 0)
+            }
+            #[cfg(not(feature = "socket-tcp-rack"))]
+            {
+                false
+            }
+        };
+        let in_recovery_or_rack = self.recovery_point.is_some() || rack_pending;
+        let rto_deadline = match self.timer {
+            Timer::Retransmit { expires_at } => Some(expires_at),
+            _ => None,
+        };
+        let max_ack_delay = self
+            .ack_delay
+            .unwrap_or(ACK_DELAY_DEFAULT)
+            .max(ACK_DELAY_DEFAULT);
+        let srtt_us = self.effective_srtt_us();
+        self.tlp.update_timer(
+            now,
+            eligible_flight,
+            single_segment,
+            in_recovery_or_rack,
+            srtt_us,
+            max_ack_delay,
+            rto_deadline,
+        );
+    }
+
+    #[inline]
+    fn rack_should_fire(&self, now: Instant) -> bool {
+        #[cfg(feature = "socket-tcp-rack")]
+        {
+            self.rack_on() && self.rack.should_fire(now)
+        }
+        #[cfg(not(feature = "socket-tcp-rack"))]
+        {
+            let _ = now;
+            false
+        }
+    }
+
+    #[inline]
+    fn tlp_should_fire(&self, now: Instant) -> bool {
+        #[cfg(feature = "socket-tcp-tlp")]
+        {
+            self.tlp_enabled && self.remote_win_len > 0 && self.tlp.should_fire(now)
+        }
+        #[cfg(not(feature = "socket-tcp-tlp"))]
+        {
+            let _ = now;
+            false
+        }
+    }
+
+    fn reset_transport_telemetry(&mut self) {
+        self.pace_credit = 0;
+        self.pace_at = None;
+        self.sack_clear();
+        self.congestion_controller.reset();
+        #[cfg(feature = "socket-tcp-delivery-rate")]
+        self.delivery_rate.reset();
+        #[cfg(feature = "socket-tcp-rack")]
+        self.rack.reset();
+        #[cfg(feature = "socket-tcp-tlp")]
+        self.tlp.reset();
     }
 
     /// MESHHARBOR PATCH: recover losses from the peer's SACK blocks (RFC 6675,
@@ -1044,6 +1298,10 @@ impl<'a> Socket<'a> {
     /// counts it.
     fn pipe(&self) -> usize {
         let outstanding = self.remote_last_seq - self.local_seq_no;
+        #[cfg(feature = "socket-tcp-rack")]
+        if self.rack_on() {
+            return self.delivery_rate.in_flight_bytes(self.remote_last_seq);
+        }
         if !self.sack_on() {
             return outstanding;
         }
@@ -1070,7 +1328,7 @@ impl<'a> Socket<'a> {
         self.congestion_controller
             .inner()
             .window()
-            .saturating_add(outstanding - self.pipe())
+            .saturating_add(outstanding.saturating_sub(self.pipe()))
     }
 
     /// The next lost bytes to resend in recovery, at most `mss`: the first
@@ -1094,16 +1352,49 @@ impl<'a> Socket<'a> {
         (s < end).then(|| (s, (end - s).min(mss)))
     }
 
-    /// The hole to resend now, if recovery has one the window admits. The
-    /// first resend of a recovery (or after a partial ACK) is the segment at
-    /// `local_seq_no` and goes whatever the window (RFC 6675 step 4.3).
-    fn recovery_hole(&self, now: Instant, mss: usize) -> Option<(TcpSeqNumber, usize)> {
+    /// The hole eligible to resend (admitted by rwnd and cwnd/first-resend rule), ignoring pacing.
+    fn recovery_hole_unpaced(&self, mss: usize) -> Option<(TcpSeqNumber, usize)> {
+        if self.remote_win_len == 0 {
+            return None;
+        }
+        let win_right = self.local_seq_no + self.remote_win_len;
+        #[cfg(feature = "socket-tcp-rack")]
+        if self.rack_on() {
+            let (seq, raw_len) = self.delivery_rate.next_lost_hole(self.local_seq_no, mss)?;
+            if seq >= win_right {
+                return None;
+            }
+            let len = raw_len.min(win_right - seq);
+            if len == 0 {
+                return None;
+            }
+            let first = seq == self.local_seq_no;
+            if !first && self.pipe() + len > self.congestion_controller.inner().window() {
+                return None;
+            }
+            return Some((seq, len));
+        }
         self.recovery_point?;
-        let (seq, len) = self.next_hole(mss)?;
+        let (seq, raw_len) = self.next_hole(mss)?;
+        if seq >= win_right {
+            return None;
+        }
+        let len = raw_len.min(win_right - seq);
+        if len == 0 {
+            return None;
+        }
         let first = seq == self.local_seq_no && self.rexmit_next <= seq;
         if !first && self.pipe() + len > self.congestion_controller.inner().window() {
             return None;
         }
+        Some((seq, len))
+    }
+
+    /// The hole to resend now, if recovery has one the window and pacer admit. The
+    /// first resend of a recovery (or after a partial ACK) is the segment at
+    /// `local_seq_no` and goes whatever the window (RFC 6675 step 4.3).
+    fn recovery_hole(&self, now: Instant, mss: usize) -> Option<(TcpSeqNumber, usize)> {
+        let (seq, len) = self.recovery_hole_unpaced(mss)?;
         if self.pace_wait(now, len).is_some() {
             return None;
         }
@@ -1111,14 +1402,18 @@ impl<'a> Socket<'a> {
     }
 
     /// MESHHARBOR PATCH: SACK recovery's part of processing an ACK, after
-    /// `local_seq_no` has moved to it.
-    fn sack_on_ack(&mut self, now: Instant, repr: &TcpRepr, advanced: bool) {
+    /// `local_seq_no` has moved to it. Returns newly inferred loss bytes (approx) for telemetry.
+    fn sack_on_ack(&mut self, now: Instant, repr: &TcpRepr, advanced: bool) -> usize {
+        let mut newly_lost = 0usize;
         if let Some(point) = self.recovery_point
             && self.local_seq_no >= point
         {
             // Everything outstanding at the loss is acknowledged.
             net_debug!("SACK recovery done");
             self.sack_clear();
+            self.congestion_controller
+                .inner_mut()
+                .on_exit_recovery(now);
         }
         self.sack_prune();
         for (l, r) in repr.sack_ranges.into_iter().flatten() {
@@ -1149,6 +1444,7 @@ impl<'a> Socket<'a> {
             // The segment at SND.UNA is lost whatever the SACK blocks say.
             self.lost_edge =
                 high_sacked.max((self.local_seq_no + self.remote_mss).min(self.remote_last_seq));
+            newly_lost = self.remote_mss;
             self.rtte.on_fast_retransmit();
             self.congestion_controller
                 .inner_mut()
@@ -1177,11 +1473,13 @@ impl<'a> Socket<'a> {
                 net_debug!("SACK recovery: a resent hole was lost again");
                 self.rexmit_next = self.local_seq_no;
                 self.rexmit_mark = None;
+                newly_lost = self.remote_mss;
                 self.congestion_controller
                     .inner_mut()
                     .on_fast_retransmit(now);
             }
         }
+        newly_lost
     }
 
     /// Return the keep-alive interval.
@@ -1293,9 +1591,7 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
-        self.pace_credit = 0;
-        self.pace_at = None;
-        self.sack_clear();
+        self.reset_transport_telemetry();
 
         #[cfg(feature = "async")]
         {
@@ -1433,6 +1729,9 @@ impl<'a> Socket<'a> {
         let seq = Self::random_seq_no(cx);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
+        self.congestion_controller
+            .inner_mut()
+            .set_seed(seq.0 as u32);
         Ok(())
     }
 
@@ -1888,10 +2187,10 @@ impl<'a> Socket<'a> {
                     .map(|(left, right)| (left.0 as u32, right.0 as u32));
             }
 
-            // MESHHARBOR PATCH: with SACK recovery on, fill the other two blocks
+            // MESHHARBOR PATCH: with SACK recovery or RACK on, fill the other two blocks
             // with the lowest other ranges (RFC 2018: report as many distinct
             // blocks as fit), so a sender learns several holes per ACK.
-            if self.sack_recovery {
+            if self.sack_recovery || self.rack_flag() {
                 let mut i = 1;
                 for range in self
                     .assembler
@@ -2177,6 +2476,7 @@ impl<'a> Socket<'a> {
         let mut ack_len = 0;
         let mut ack_of_fin = false;
         let mut ack_all = false;
+        let mut rtte_sampled = false;
         if repr.control != TcpControl::Rst
             && let Some(ack_number) = repr.ack_number
         {
@@ -2199,11 +2499,12 @@ impl<'a> Socket<'a> {
                 ack_all = self.remote_last_seq <= ack_number;
             }
 
-            self.rtte.on_ack(cx.now(), ack_number);
+            rtte_sampled = self.rtte.on_ack(cx.now(), ack_number);
             self.congestion_controller
                 .inner_mut()
                 .on_ack(cx.now(), ack_len, &self.rtte);
         }
+        let _ = rtte_sampled;
 
         // Disregard control flags we don't care about or shouldn't act on yet.
         let mut control = repr.control;
@@ -2241,6 +2542,7 @@ impl<'a> Socket<'a> {
                 tcp_trace!("received RST");
                 self.set_state(State::Closed);
                 self.tuple = None;
+                self.reset_transport_telemetry();
                 return None;
             }
 
@@ -2265,6 +2567,9 @@ impl<'a> Socket<'a> {
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
+                self.congestion_controller
+                    .inner_mut()
+                    .set_seed(self.local_seq_no.0 as u32);
                 self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
@@ -2389,6 +2694,7 @@ impl<'a> Socket<'a> {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
                     self.tuple = None;
+                    self.reset_transport_telemetry();
                 } else if ack_len == 0 {
                     // Duplicate ACK; our FIN has not been acknowledged.
                     // Per RFC 9293 (3.10.7.4), send a challenge ACK.
@@ -2472,8 +2778,8 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    // MESHHARBOR PATCH: SACK recovery enters on its own below.
-                    if self.local_rx_dup_acks == 3 && !self.sack_on() {
+                    // MESHHARBOR PATCH: SACK recovery and RACK enter on their own below.
+                    if self.local_rx_dup_acks == 3 && !self.sack_on() && !self.rack_on() {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2487,6 +2793,15 @@ impl<'a> Socket<'a> {
                     self.local_rx_last_ack = Some(ack_number);
                 }
             };
+            #[cfg(feature = "socket-tcp-delivery-rate")]
+            let prior_in_flight = self.pipe();
+            #[cfg(feature = "socket-tcp-delivery-rate")]
+            let payload_new_una = if ack_of_fin {
+                ack_number - 1
+            } else {
+                ack_number
+            };
+
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
             self.local_seq_no = ack_number;
@@ -2498,9 +2813,97 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
-            // MESHHARBOR PATCH: SACK recovery (see `set_sack_recovery_enabled`).
-            if self.sack_on() {
-                self.sack_on_ack(cx.now(), repr, ack_len > 0);
+
+            #[cfg(feature = "socket-tcp-delivery-rate")]
+            let mut rate_sample = {
+                let now = cx.now();
+                #[cfg(feature = "socket-tcp-rack")]
+                let rack_active = self.rack_on();
+                #[cfg(feature = "socket-tcp-rack")]
+                let rack = &mut self.rack;
+                self.delivery_rate.on_ack(
+                    now,
+                    payload_new_una,
+                    &repr.sack_ranges,
+                    prior_in_flight,
+                    |s, e, ts, retrans| {
+                        #[cfg(feature = "socket-tcp-rack")]
+                        if rack_active {
+                            rack.on_delivered(now, s, e, ts, retrans);
+                        }
+                        #[cfg(not(feature = "socket-tcp-rack"))]
+                        let _ = (s, e, ts, retrans);
+                    },
+                )
+            };
+
+            // MESHHARBOR PATCH: RFC 8985 RACK loss detection or SACK recovery.
+            #[cfg(feature = "socket-tcp-rack")]
+            let handled_by_rack = if self.rack_on() {
+                if let Some(point) = self.recovery_point
+                    && self.local_seq_no >= point
+                {
+                    net_debug!("RACK loss recovery done");
+                    self.recovery_point = None;
+                    self.sack_clear();
+                    self.rack.on_exit_recovery();
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_exit_recovery(cx.now());
+                }
+                let srtt_us = self.effective_srtt_us();
+                let newly_lost = self.rack.detect_loss(
+                    cx.now(),
+                    self.local_seq_no,
+                    self.remote_last_seq,
+                    &mut self.delivery_rate,
+                    srtt_us,
+                );
+                if newly_lost > 0 {
+                    rate_sample.losses = newly_lost;
+                    if self.recovery_point.is_none() {
+                        net_debug!("entering RACK loss recovery");
+                        self.recovery_point = Some(self.high_tx_seq_or_last());
+                        self.rtte.on_fast_retransmit();
+                        self.congestion_controller
+                            .inner_mut()
+                            .on_fast_retransmit(cx.now());
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "socket-tcp-rack"))]
+            let handled_by_rack = false;
+
+            if !handled_by_rack && self.sack_on() {
+                let sack_losses = self.sack_on_ack(cx.now(), repr, ack_len > 0);
+                #[cfg(feature = "socket-tcp-delivery-rate")]
+                if sack_losses > 0 {
+                    rate_sample.losses = sack_losses;
+                }
+                #[cfg(not(feature = "socket-tcp-delivery-rate"))]
+                let _ = sack_losses;
+            }
+
+            #[cfg(feature = "socket-tcp-delivery-rate")]
+            {
+                let in_flight_now = self.pipe();
+                let in_recovery = self.recovery_point.is_some();
+                self.congestion_controller.inner_mut().on_rate_sample(
+                    &rate_sample,
+                    cx.now(),
+                    in_flight_now,
+                    in_recovery,
+                    &self.rtte,
+                );
+                #[cfg(feature = "socket-tcp-tlp")]
+                if self.tlp_enabled {
+                    let fresh_rtt = rtte_sampled || rate_sample.rtt_us.is_some();
+                    self.tlp
+                        .on_ack(self.local_seq_no, fresh_rtt, in_recovery);
+                }
             }
         }
 
@@ -2540,6 +2943,12 @@ impl<'a> Socket<'a> {
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+        }
+
+        // MESHHARBOR PATCH: update TLP timer after RTO and ZWP timers are settled.
+        #[cfg(feature = "socket-tcp-tlp")]
+        if repr.ack_number.is_some() && self.tlp_enabled {
+            self.update_tlp_timer(cx.now());
         }
 
         let payload_len = payload.len();
@@ -2635,39 +3044,39 @@ impl<'a> Socket<'a> {
         }
     }
 
-    fn seq_to_transmit(&self, cx: &mut Context) -> bool {
+    fn effective_mss(&self, cx: &Context) -> usize {
         let ip_header_len = match self.tuple.unwrap().local.addr {
             #[cfg(feature = "proto-ipv4")]
             IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
             #[cfg(feature = "proto-ipv6")]
             IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
         };
-
-        // Max segment size we're able to send due to MTU limitations.
         let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
+        local_mss.min(self.remote_mss)
+    }
 
-        // The effective max segment size, taking into account our and remote's limits.
-        let effective_mss = local_mss.min(self.remote_mss);
+    /// Next new-data segment length eligible to transmit (passing rwnd, cwnd, Nagle, and SWS),
+    /// ignoring pacing credit. Returns `None` if blocked or nothing unsent.
+    fn next_new_data_len_unpaced(&self, effective_mss: usize) -> Option<usize> {
+        if !matches!(
+            self.state,
+            State::Established
+                | State::FinWait1
+                | State::Closing
+                | State::CloseWait
+                | State::LastAck
+        ) {
+            return None;
+        }
 
-        // Have we sent data that hasn't been ACKed yet?
         let data_in_flight = self.remote_last_seq != self.local_seq_no;
-
-        // If we want to send a SYN and we haven't done so, do it!
-        if matches!(self.state, State::SynSent | State::SynReceived) && !data_in_flight {
-            return true;
-        }
-
-        // MESHHARBOR PATCH: in SACK recovery a hole the window admits goes first.
-        if self.recovery_hole(cx.now(), effective_mss).is_some() {
-            return true;
-        }
 
         // max sequence number we can send. MESHHARBOR PATCH: the congestion
         // window bounds the bytes IN FLIGHT, like the remote window, rather
         // than clipping only the space the remote window leaves (upstream
         // `max_send.min(window())` let a sender fill the whole remote window
         // whatever cwnd said, so no controller ever paced anything). Under
-        // SACK recovery the bytes in flight are `pipe`, hence `cwnd_reach`.
+        // SACK/RACK recovery the bytes in flight are `pipe`, hence `cwnd_reach`.
         let max_send_seq = self.local_seq_no
             + self
                 .remote_win_len
@@ -2680,54 +3089,71 @@ impl<'a> Socket<'a> {
         } else {
             0
         };
+        if max_send == 0 {
+            return None;
+        }
 
-        // Can we send at least 1 octet?
-        let mut can_send = max_send != 0;
-        // Can we send at least 1 full segment?
         let can_send_full = max_send >= effective_mss;
+        let want_fin = matches!(self.state, State::FinWait1 | State::Closing | State::LastAck);
 
-        // Do we have to send a FIN?
-        let want_fin = match self.state {
-            State::FinWait1 => true,
-            State::Closing => true,
-            State::LastAck => true,
-            _ => false,
-        };
-
-        // If we're applying the Nagle algorithm we don't want to send more
-        // until one of:
-        // * There's no data in flight
-        // * We can send a full packet
-        // * We have all the data we'll ever send (we're closing send)
+        // Nagle's algorithm.
         if self.nagle && data_in_flight && !can_send_full && !want_fin {
-            can_send = false;
+            return None;
         }
 
         // MESHHARBOR PATCH: sender-side silly-window avoidance against the
-        // congestion window (RFC 9293 §3.8.6.2.1). With data in flight a
-        // window with less than a segment of room waits for the next ACK
-        // rather than sending the sliver, unless the sliver is all there is.
-        // A byte-granular cwnd (CUBIC) otherwise sent a full segment plus a
-        // few-byte one per ACK, multiplying the packet rate.
-        if can_send && data_in_flight && !can_send_full {
+        // congestion window (RFC 9293 §3.8.6.2.1).
+        if data_in_flight && !can_send_full {
             let unsent = self
                 .tx_buffer
                 .len()
                 .saturating_sub(self.remote_last_seq - self.local_seq_no);
             if unsent > max_send {
-                can_send = false;
+                return None;
             }
         }
 
-        // MESHHARBOR PATCH: and the pacer must have credit for the next segment.
-        if can_send && self.pace_wait(cx.now(), max_send.min(effective_mss)).is_some() {
-            can_send = false;
+        Some(max_send.min(effective_mss))
+    }
+
+    /// Length of the next segment (either a pending recovery/RACK hole OR new unsent data)
+    /// that is eligible to transmit except possibly for pacing credit.
+    fn next_paced_segment_len(&self, cx: &Context) -> Option<usize> {
+        let effective_mss = self.effective_mss(cx);
+        if let Some((_, len)) = self.recovery_hole_unpaced(effective_mss) {
+            return Some(len);
         }
+        self.next_new_data_len_unpaced(effective_mss)
+    }
+
+    fn seq_to_transmit(&self, cx: &mut Context) -> bool {
+        let effective_mss = self.effective_mss(cx);
+
+        // Have we sent data that hasn't been ACKed yet?
+        let data_in_flight = self.remote_last_seq != self.local_seq_no;
+
+        // If we want to send a SYN and we haven't done so, do it!
+        if matches!(self.state, State::SynSent | State::SynReceived) && !data_in_flight {
+            return true;
+        }
+
+        // MESHHARBOR PATCH: in SACK/RACK recovery a hole the window admits goes first.
+        if let Some((_, hole_len)) = self.recovery_hole_unpaced(effective_mss) {
+            return self.pace_wait(cx.now(), hole_len).is_none();
+        }
+
+        // New data segment admitted by rwnd/cwnd/Nagle/SWS AND pacer credit.
+        let can_send = self
+            .next_new_data_len_unpaced(effective_mss)
+            .is_some_and(|seg_len| self.pace_wait(cx.now(), seg_len).is_none());
+
+        // Do we have to send a FIN?
+        let want_fin = matches!(self.state, State::FinWait1 | State::Closing | State::LastAck);
 
         // Can we actually send the FIN? We can send it if:
         // 1. We have unsent data that fits in the remote window.
         // 2. We have no unsent data.
-        // This condition matches only if #2, because #1 is already covered by can_data and we're ORing them.
+        // This condition matches only if #2, because #1 is already covered by can_send and we're ORing them.
         let can_fin = want_fin && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len();
 
         can_send || can_fin
@@ -2823,15 +3249,94 @@ impl<'a> Socket<'a> {
             self.remote_last_ts = Some(cx.now());
         }
 
+        let in_flight_pre = self.pipe();
         self.congestion_controller
             .inner_mut()
-            .pre_transmit(cx.now());
+            .pre_transmit_with_flight(cx.now(), in_flight_pre);
+
+        // MESHHARBOR PATCH: idle restart handling when resuming data transmission with
+        // nothing in flight — notify controller (clears expired ProbeRTT/min_rtt) and
+        // clamp stale pacing burst credit so a long idle never unleashes a giant burst.
+        if self.remote_last_seq == self.local_seq_no
+            && !self.tx_buffer.is_empty()
+            && matches!(
+                self.state,
+                State::Established
+                    | State::FinWait1
+                    | State::Closing
+                    | State::CloseWait
+                    | State::LastAck
+            )
+            && self.pace_at.is_some_and(|at| cx.now() > at)
+        {
+            self.congestion_controller
+                .inner_mut()
+                .on_idle_restart(cx.now());
+            if let Some(rate) = self.pacing_rate() {
+                let restart_cap = (2 * self.remote_mss).max(1);
+                if self.pace_credit_at(cx.now(), rate) > restart_cap {
+                    self.pace_credit = restart_cap;
+                    self.pace_at = Some(cx.now());
+                }
+            }
+        }
+
+        // MESHHARBOR PATCH: RFC 8985 RACK reorder timer expiry marks earlier unsacked
+        // transmissions lost WITHOUT rewinding SND.NXT or triggering RTO backoff,
+        // and delivers a loss-only RateSample so BBR enters packet conservation and
+        // accounts for additional timer-detected losses during recovery.
+        #[cfg(feature = "socket-tcp-rack")]
+        if self.rack_should_fire(cx.now()) {
+            let prior_in_flight = self.pipe();
+            let srtt_us = self.effective_srtt_us();
+            let newly_lost = self.rack.detect_loss(
+                cx.now(),
+                self.local_seq_no,
+                self.remote_last_seq,
+                &mut self.delivery_rate,
+                srtt_us,
+            );
+            if newly_lost > 0 {
+                if self.recovery_point.is_none() {
+                    net_debug!("entering RACK loss recovery (reorder timer)");
+                    self.recovery_point = Some(self.high_tx_seq_or_last());
+                    self.rtte.on_fast_retransmit();
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_fast_retransmit(cx.now());
+                }
+                let loss_sample = delivery_rate::RateSample {
+                    losses: newly_lost,
+                    prior_in_flight,
+                    round_count: self.delivery_rate.round_count,
+                    delivered_bytes: self.delivery_rate.delivered_bytes,
+                    ..delivery_rate::RateSample::default()
+                };
+                let in_flight_now = self.pipe();
+                let in_recovery = self.recovery_point.is_some();
+                self.congestion_controller.inner_mut().on_rate_sample(
+                    &loss_sample,
+                    cx.now(),
+                    in_flight_now,
+                    in_recovery,
+                    &self.rtte,
+                );
+            }
+            #[cfg(feature = "socket-tcp-tlp")]
+            self.update_tlp_timer(cx.now());
+        }
+
+        let tlp_due = self.tlp_should_fire(cx.now()) && !self.seq_to_transmit(cx);
 
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
+        } else if tlp_due {
+            // Handled below as a Tail Loss Probe (RFC 8985 §7.4):
+            // NEVER enters the RTO timeout branch (never rewinds remote_last_seq,
+            // never clears SACK scoreboard, never collapses cwnd, never backs off RTO).
         } else if !self.seq_to_transmit(cx) && self.timer.should_retransmit(cx.now()) {
             // If a retransmit timer expired, we should resend data starting at the last ACK.
             net_debug!("retransmitting");
@@ -2850,6 +3355,12 @@ impl<'a> Socket<'a> {
             // MESHHARBOR PATCH: a timeout ends SACK recovery and forgets the
             // scoreboard; the receiver may have reneged (RFC 2018 §8).
             self.sack_clear();
+            #[cfg(feature = "socket-tcp-delivery-rate")]
+            self.delivery_rate.on_rto_timeout();
+            #[cfg(feature = "socket-tcp-rack")]
+            self.rack.on_rto();
+            #[cfg(feature = "socket-tcp-tlp")]
+            self.tlp.on_rto();
 
             // Clear the `should_retransmit` state. If we can't retransmit right
             // now for whatever reason (like zero window), this avoids an
@@ -2862,6 +3373,12 @@ impl<'a> Socket<'a> {
                 self.rtte.on_retransmit(thin);
             } else {
                 self.rtte.on_fast_retransmit();
+            }
+
+            // If the peer advertised a zero window, arm ZWP so we don't stall after RTO.
+            if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
+                let rto = self.rtte.retransmission_timeout();
+                self.timer.set_for_zero_window_probe(cx.now(), rto);
             }
 
             // Inform the congestion controller that we're retransmitting.
@@ -2879,6 +3396,8 @@ impl<'a> Socket<'a> {
         if self.seq_to_transmit(cx) {
             // If we have data to transmit and it fits into partner's window, do it.
             tcp_trace!("outgoing segment will send data or flags");
+        } else if tlp_due {
+            tcp_trace!("outgoing segment is tail loss probe");
         } else if self.ack_to_transmit() && self.delayed_ack_expired(cx.now()) {
             // If we have data to acknowledge, do it.
             tcp_trace!("outgoing segment will acknowledge");
@@ -2933,14 +3452,18 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        let effective_mss = self
+            .remote_mss
+            .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
 
-        // MESHHARBOR PATCH: SACK recovery resends a hole before any new data.
-        let hole = self.recovery_hole(
-            cx.now(),
-            self.remote_mss
-                .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN),
-        );
+        // MESHHARBOR PATCH: SACK/RACK recovery resends a hole before any new data.
+        let hole_unpaced = self.recovery_hole_unpaced(effective_mss);
+        let hole = self.recovery_hole(cx.now(), effective_mss);
         let mut is_hole = false;
+        #[allow(unused_mut)]
+        let mut is_tlp_new = false;
+        #[allow(unused_mut)]
+        let mut is_tlp_retrans = false;
 
         match self.state {
             // We transmit an RST in the CLOSED state. If we ended up in the CLOSED state
@@ -2985,6 +3508,64 @@ impl<'a> Socket<'a> {
                 is_hole = true;
             }
 
+            // MESHHARBOR PATCH: RFC 8985 §7.4 Tail Loss Probe (TLP).
+            // Send 1 new segment if unsent data & rwnd permit, else retransmit the
+            // highest outstanding segment WITHOUT rewinding SND.NXT or entering RTO.
+            #[cfg(feature = "socket-tcp-tlp")]
+            State::Established
+            | State::FinWait1
+            | State::Closing
+            | State::CloseWait
+            | State::LastAck
+                if tlp_due =>
+            {
+                let win_right_edge = self.local_seq_no + self.remote_win_len;
+                let win_limit = if win_right_edge >= self.remote_last_seq {
+                    win_right_edge - self.remote_last_seq
+                } else {
+                    0
+                };
+                let offset = self.remote_last_seq - self.local_seq_no;
+                let unsent = self.tx_buffer.len().saturating_sub(offset);
+
+                if win_limit > 0 && unsent > 0 {
+                    let size = win_limit.min(unsent).min(effective_mss);
+                    repr.seq_number = self.remote_last_seq;
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    if offset + repr.payload.len() == self.tx_buffer.len()
+                        && matches!(self.state, State::Established | State::CloseWait)
+                        && !repr.payload.is_empty()
+                    {
+                        repr.control = TcpControl::Psh;
+                    }
+                    is_tlp_new = true;
+                } else if self.remote_win_len > 0
+                    && let Some((seq, len)) = self.delivery_rate.highest_unsacked_segment(
+                        self.local_seq_no,
+                        win_right_edge.min(self.remote_last_seq),
+                        effective_mss,
+                    )
+                {
+                    repr.seq_number = seq;
+                    repr.payload = self.tx_buffer.get_allocated(seq - self.local_seq_no, len);
+                    is_tlp_retrans = true;
+                }
+
+                if repr.payload.is_empty() {
+                    // Nothing eligible within the advertised receive window; disarm TLP
+                    // to prevent any poll spin and fall back to ZWP if rwnd == 0.
+                    self.tlp.disarm();
+                    if self.remote_win_len == 0
+                        && !self.tx_buffer.is_empty()
+                        && !self.timer.is_zero_window_probe()
+                    {
+                        let delay = self.rtte.retransmission_timeout();
+                        self.timer.set_for_zero_window_probe(cx.now(), delay);
+                    }
+                    return Ok(());
+                }
+            }
+
             // We transmit data in all states where we may have data in the buffer,
             // or the transmit half of the connection is still open.
             State::Established
@@ -3021,25 +3602,27 @@ impl<'a> Socket<'a> {
                 // zero-window probe is exempt: it is one byte, and the remote
                 // window, not cwnd, is what it tests.
                 if !is_zero_window_probe {
-                    let in_flight = self.remote_last_seq - self.local_seq_no;
-                    let cwnd = self.congestion_controller.inner().window();
-                    win_limit = win_limit.min(cwnd.saturating_sub(self.pipe()));
-                    // MESHHARBOR PATCH: and the pacer's credit. Short of the next
-                    // segment it lets no data out, so an ACK sent meanwhile
-                    // carries no tinygram. A go-back-N resend is paced too.
-                    let unsent = self.tx_buffer.len().saturating_sub(in_flight);
-                    let mss = self
-                        .remote_mss
-                        .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
-                    if self
-                        .pace_wait(cx.now(), win_limit.min(mss).min(unsent))
-                        .is_some()
-                    {
+                    if hole_unpaced.is_some() {
+                        // A recovery hole is waiting for pacing credit; don't let new data jump ahead.
                         win_limit = 0;
-                    }
-                    // MESHHARBOR PATCH: and no sliver (see `seq_to_transmit`).
-                    if in_flight > 0 && win_limit < mss && unsent > win_limit {
-                        win_limit = 0;
+                    } else {
+                        let in_flight = self.remote_last_seq - self.local_seq_no;
+                        let cwnd = self.congestion_controller.inner().window();
+                        win_limit = win_limit.min(cwnd.saturating_sub(self.pipe()));
+                        // MESHHARBOR PATCH: and the pacer's credit. Short of the next
+                        // segment it lets no data out, so an ACK sent meanwhile
+                        // carries no tinygram. A go-back-N resend is paced too.
+                        let unsent = self.tx_buffer.len().saturating_sub(in_flight);
+                        if self
+                            .pace_wait(cx.now(), win_limit.min(effective_mss).min(unsent))
+                            .is_some()
+                        {
+                            win_limit = 0;
+                        }
+                        // MESHHARBOR PATCH: and no sliver (see `seq_to_transmit`).
+                        if in_flight > 0 && win_limit < effective_mss && unsent > win_limit {
+                            win_limit = 0;
+                        }
                     }
                 }
 
@@ -3047,9 +3630,7 @@ impl<'a> Socket<'a> {
                 // 1. remote window
                 // 2. MSS the remote is willing to accept, probably determined by their MTU
                 // 3. MSS we can send, determined by our MTU.
-                let size = win_limit
-                    .min(self.remote_mss)
-                    .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
+                let size = win_limit.min(effective_mss);
 
                 let offset = self.remote_last_seq - self.local_seq_no;
                 repr.payload = self.tx_buffer.get_allocated(offset, size);
@@ -3153,18 +3734,59 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        // Capture flight BEFORE advancing `remote_last_seq` so `pipe_after` never
+        // double-counts `repr.payload.len()` when RACK is disabled or SACK unavailable.
+        #[cfg(feature = "socket-tcp-delivery-rate")]
+        let prior_pipe = self.pipe();
+
         // We've sent a packet successfully, so we can update the internal state now.
-        // MESHHARBOR PATCH: a resent hole moves HighRxt, not the last byte sent.
+        // MESHHARBOR PATCH: a resent hole or TLP retransmission never rewinds SND.NXT.
         if is_hole {
-            self.rexmit_next = repr.seq_number + repr.segment_len();
-            self.rexmit_mark = Some(self.remote_last_seq);
-        } else {
+            if !self.rack_on() {
+                self.rexmit_next = repr.seq_number + repr.segment_len();
+                self.rexmit_mark = Some(self.remote_last_seq);
+            }
+            let hole_end = repr.seq_number + repr.segment_len();
+            if hole_end > self.remote_last_seq {
+                self.remote_last_seq = hole_end;
+            }
+        } else if !is_tlp_retrans {
             self.remote_last_seq = repr.seq_number + repr.segment_len();
         }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
 
-        // MESHHARBOR PATCH: the segment spent the pacer's credit.
+        // MESHHARBOR PATCH: commit delivery-rate TX record ONLY AFTER emit succeeds (Invariant 10),
+        // and ONLY for actual TCP payload bytes (Invariant 3: SYN/FIN/pure ACKs excluded).
+        #[cfg(feature = "socket-tcp-delivery-rate")]
+        if !repr.payload.is_empty() {
+            let is_retrans = is_hole || is_tlp_retrans;
+            if !is_retrans {
+                // App-limited detection: ONLY when TX buffer is drained (and not full of in-flight
+                // data) despite remaining cwnd, rwnd, and non-recovery capacity.
+                let in_flight_after = self.remote_last_seq - self.local_seq_no;
+                let remaining_unsent = self.tx_buffer.len().saturating_sub(in_flight_after);
+                let tx_has_room = self.tx_buffer.window() >= effective_mss;
+                let pipe_after = prior_pipe.saturating_add(repr.payload.len());
+                let cwnd = self.congestion_controller.inner().window();
+                let win_right = self.local_seq_no + self.remote_win_len;
+                let rwnd_avail = win_right > self.remote_last_seq
+                    && (win_right - self.remote_last_seq) >= effective_mss;
+                let no_recovery = self.recovery_point.is_none() && hole_unpaced.is_none();
+                if remaining_unsent < effective_mss
+                    && tx_has_room
+                    && pipe_after.saturating_add(effective_mss) <= cwnd
+                    && rwnd_avail
+                    && no_recovery
+                {
+                    self.delivery_rate.mark_app_limited(pipe_after);
+                }
+            }
+            self.delivery_rate
+                .on_transmit(cx.now(), repr.seq_number, repr.payload.len(), is_retrans);
+        }
+
+        // MESHHARBOR PATCH: the segment spent the pacer's credit (retransmissions & TLP included).
         if !repr.payload.is_empty()
             && let Some(rate) = self.pacing_rate()
         {
@@ -3175,24 +3797,45 @@ impl<'a> Socket<'a> {
         }
 
         if repr.segment_len() > 0 {
-            self.rtte
-                .on_send(cx.now(), repr.seq_number + repr.segment_len());
+            if is_tlp_retrans {
+                // Karn's algorithm: clear any pending ambiguous RTT timestamp so a TLP
+                // retransmission ACK never adds PTO into SRTT or falsely satisfies TLP's
+                // fresh-RTT gate.
+                self.rtte.on_fast_retransmit();
+            } else {
+                self.rtte
+                    .on_send(cx.now(), repr.seq_number + repr.segment_len());
+            }
             self.congestion_controller
                 .inner_mut()
                 .post_transmit(cx.now(), repr.segment_len());
         }
 
-        if repr.segment_len() > 0 && !self.timer.is_retransmit() {
-            // RFC 6298 (5.1) Every time a packet containing data is sent (including a
-            // retransmission), if the timer is not running, start it running
-            // so that it will expire after RTO seconds.
+        if is_tlp_new || is_tlp_retrans {
+            // RFC 8985 §7.4: after emitting a TLP probe, record outstanding probe and
+            // re-arm RTO so a dropped probe still falls back cleanly to RTO.
+            #[cfg(feature = "socket-tcp-tlp")]
+            self.tlp.on_probe_sent(self.high_tx_seq_or_last());
             let rto = self.rtte.retransmission_timeout();
             self.timer.set_for_retransmit(cx.now(), rto);
+        } else {
+            if repr.segment_len() > 0 && !self.timer.is_retransmit() {
+                // RFC 6298 (5.1) Every time a packet containing data is sent (including a
+                // retransmission), if the timer is not running, start it running
+                // so that it will expire after RTO seconds.
+                let rto = self.rtte.retransmission_timeout();
+                self.timer.set_for_retransmit(cx.now(), rto);
+            }
+            #[cfg(feature = "socket-tcp-tlp")]
+            if !repr.payload.is_empty() && self.tlp_enabled {
+                self.update_tlp_timer(cx.now());
+            }
         }
 
         if self.state == State::Closed {
             // When aborting a connection, forget about it after sending a single RST packet.
             self.tuple = None;
+            self.reset_transport_telemetry();
             #[cfg(feature = "async")]
             {
                 // Wake tx now so that async users can wait for the RST to be sent
@@ -3206,6 +3849,11 @@ impl<'a> Socket<'a> {
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.
+        let cc_poll_at = self
+            .congestion_controller
+            .inner()
+            .poll_at(cx.now(), self.pipe());
+
         if self.tuple.is_none() {
             // No one to talk to, nothing to transmit.
             PollAt::Ingress
@@ -3214,6 +3862,15 @@ impl<'a> Socket<'a> {
             PollAt::Now
         } else if self.state == State::Closed {
             // Socket was aborted, we have an RST packet to transmit.
+            PollAt::Now
+        } else if cc_poll_at == PollAt::Now {
+            // Congestion controller needs immediate timer action (e.g. BBR ProbeRTT exit).
+            PollAt::Now
+        } else if self.rack_should_fire(cx.now()) {
+            // RACK reorder timer expired; mark lost segments immediately.
+            PollAt::Now
+        } else if self.tlp_should_fire(cx.now()) {
+            // TLP probe deadline expired; emit probe immediately.
             PollAt::Now
         } else if self.seq_to_transmit(cx) {
             // We have a data or flag packet to transmit.
@@ -3239,16 +3896,55 @@ impl<'a> Socket<'a> {
                 (_, _) => PollAt::Ingress,
             };
 
-            // MESHHARBOR PATCH: unsent data the pacer holds goes when it has credit.
+            // MESHHARBOR PATCH: unified pacing deadline for BOTH new unsent data AND
+            // pending recovery/RACK retransmissions. Never schedules when blocked by
+            // rwnd/zero-window/cwnd/Nagle/SWS.
             let pace_poll_at = if self.pacing_rate().is_some() {
-                let in_flight = self.remote_last_seq - self.local_seq_no;
-                let unsent = self.tx_buffer.len().saturating_sub(in_flight);
-                match self.pace_wait(cx.now(), unsent.min(self.remote_mss)) {
-                    Some(at) => PollAt::Time(at),
+                match self.next_paced_segment_len(cx) {
+                    Some(seg_len) => match self.pace_wait(cx.now(), seg_len) {
+                        Some(at) => PollAt::Time(at),
+                        None => PollAt::Ingress,
+                    },
                     None => PollAt::Ingress,
                 }
             } else {
                 PollAt::Ingress
+            };
+
+            let rack_poll_at = {
+                #[cfg(feature = "socket-tcp-rack")]
+                {
+                    if self.rack_on() {
+                        match self.rack.reorder_deadline {
+                            Some(dl) if dl > cx.now() => PollAt::Time(dl),
+                            _ => PollAt::Ingress,
+                        }
+                    } else {
+                        PollAt::Ingress
+                    }
+                }
+                #[cfg(not(feature = "socket-tcp-rack"))]
+                {
+                    PollAt::Ingress
+                }
+            };
+
+            let tlp_poll_at = {
+                #[cfg(feature = "socket-tcp-tlp")]
+                {
+                    if self.tlp_enabled && self.remote_win_len > 0 {
+                        match self.tlp.deadline {
+                            Some(dl) if dl > cx.now() => PollAt::Time(dl),
+                            _ => PollAt::Ingress,
+                        }
+                    } else {
+                        PollAt::Ingress
+                    }
+                }
+                #[cfg(not(feature = "socket-tcp-tlp"))]
+                {
+                    PollAt::Ingress
+                }
             };
 
             // We wait for the earliest of our timers to fire.
@@ -3257,6 +3953,9 @@ impl<'a> Socket<'a> {
                 timeout_poll_at,
                 delayed_ack_poll_at,
                 pace_poll_at,
+                rack_poll_at,
+                tlp_poll_at,
+                cc_poll_at,
             ]
             .iter()
             .min()
@@ -9651,6 +10350,12 @@ mod test {
             assert_eq!(s.congestion_control(), CongestionControl::Cubic);
         }
 
+        #[cfg(feature = "socket-tcp-bbr")]
+        {
+            s.set_congestion_control(CongestionControl::Bbr);
+            assert_eq!(s.congestion_control(), CongestionControl::Bbr);
+        }
+
         s.set_congestion_control(CongestionControl::None);
         assert_eq!(s.congestion_control(), CongestionControl::None);
     }
@@ -9922,5 +10627,1897 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[cfg(all(
+        feature = "socket-tcp-bbr",
+        feature = "socket-tcp-rack",
+        feature = "socket-tcp-tlp",
+    ))]
+    #[test]
+    fn test_rack_timer_loss_delivers_loss_sample_to_bbr() {
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.remote_mss = 1000;
+        s.remote_win_len = 65535;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+        s.set_congestion_control(CongestionControl::Bbr);
+        s.congestion_controller.inner_mut().set_mss(1000);
+        s.set_pacing_enabled(true);
+        s.set_sack_recovery_enabled(true);
+        s.set_rack_enabled(true);
+        s.set_tlp_enabled(true);
+        s.set_min_rto(Duration::from_millis(200));
+
+        // Warm up 40ms RTT & 250 KB/s delivery rate (10 segments at t=0, ACKed at t=40ms)
+        // so RACK has `min_rtt = 40ms` (`reo_wnd = 10ms`) and BBR paces >700 KB/s.
+        let warmup = [0x11u8; 10_000];
+        s.send_slice(&warmup).unwrap();
+        for i in 0..10usize {
+            recv(&mut s, Instant::from_millis(0), |res| {
+                let repr = res.unwrap();
+                assert_eq!(repr.seq_number, LOCAL_SEQ + 1 + i * 1000);
+                assert_eq!(repr.payload.len(), 1000);
+            });
+        }
+        let base = LOCAL_SEQ + 1 + 10_000;
+        send!(
+            s,
+            time 40,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+
+        // Send 4 segments spaced 2ms apart (< 10ms reo_wnd) at t=100,102,104,106ms.
+        let burst = [0x22u8; 4000];
+        s.send_slice(&burst).unwrap();
+        for i in 0..4usize {
+            let t = Instant::from_millis(100 + (i as i64) * 2);
+            recv(&mut s, t, |res| {
+                let repr = res.unwrap();
+                assert_eq!(repr.seq_number, base + i * 1000);
+                assert_eq!(repr.payload.len(), 1000);
+            });
+        }
+
+        // SACK only segment 4 at t=146ms: seg 1..3 are within reo_wnd (6ms < 10ms),
+        // so RACK arms reorder_deadline at t=100+40+10=150ms instead of marking lost now.
+        send!(
+            s,
+            time 146,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 65535,
+                sack_ranges: [
+                    Some(((base + 3000).0 as u32, (base + 4000).0 as u32)),
+                    None,
+                    None,
+                ],
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.recovery_point.is_none());
+        assert_eq!(s.rack.reorder_deadline, Some(Instant::from_millis(150)));
+        let cwnd_before = s.congestion_controller.inner().window();
+        if let congestion::AnyController::Bbr(b) = &s.congestion_controller {
+            assert!(!b.in_recovery());
+        } else {
+            panic!("expected BBR controller");
+        }
+
+        // At t=150ms RACK reorder timer marks seg 1 lost -> must feed loss-only RateSample
+        // to BBR so BBR enters packet conservation immediately and retransmits seg 1.
+        recv(&mut s, Instant::from_millis(150), |res| {
+            let repr = res.unwrap();
+            assert_eq!(repr.seq_number, base);
+            assert_eq!(repr.payload.len(), 1000);
+        });
+        assert!(s.recovery_point.is_some());
+        let cwnd_after_first = s.congestion_controller.inner().window();
+        if let congestion::AnyController::Bbr(b) = &s.congestion_controller {
+            assert!(
+                b.in_recovery(),
+                "timer-triggered RACK loss must transition BBR into recovery"
+            );
+            assert!(
+                b.packet_conservation(),
+                "timer-triggered RACK loss must enable BBR packet conservation"
+            );
+        } else {
+            panic!("expected BBR controller");
+        }
+        assert!(
+            cwnd_after_first < cwnd_before,
+            "BBR cwnd must contract into packet conservation on timer loss ({cwnd_after_first} vs {cwnd_before})"
+        );
+        assert_eq!(cwnd_after_first, 3000); // in_flight (2000: seg 2+3) + 1 MSS (1000)
+
+        // At t=152ms seg 2's reorder timer expires while already in recovery -> must deliver
+        // another loss-only RateSample so BBR reduces cwnd by newly_lost (1000).
+        recv_nothing!(s, time 152);
+        let cwnd_after_second = s.congestion_controller.inner().window();
+        assert_eq!(
+            cwnd_after_second,
+            cwnd_after_first - 1000,
+            "additional timer-triggered RACK loss during recovery must account in BBR cwnd"
+        );
+    }
+
+    #[cfg(all(
+        feature = "socket-tcp-bbr",
+        feature = "socket-tcp-rack",
+        feature = "socket-tcp-tlp",
+    ))]
+    #[test]
+    fn test_tlp_retransmission_does_not_contaminate_rtt_or_fresh_rtt_gate() {
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.remote_mss = 1000;
+        s.remote_win_len = 65535;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+        s.set_congestion_control(CongestionControl::Bbr);
+        s.congestion_controller.inner_mut().set_mss(1000);
+        s.set_pacing_enabled(true);
+        s.set_sack_recovery_enabled(true);
+        s.set_rack_enabled(true);
+        s.set_tlp_enabled(true);
+        s.set_min_rto(Duration::from_millis(200));
+
+        // Establish 40ms SRTT on segment 1.
+        let seg = [0x33u8; 1000];
+        s.send_slice(&seg).unwrap();
+        recv(&mut s, Instant::from_millis(0), |res| {
+            assert_eq!(res.unwrap().seq_number, LOCAL_SEQ + 1);
+        });
+        let base = LOCAL_SEQ + 1 + 1000;
+        send!(
+            s,
+            time 40,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.rtte.srtt, 40);
+
+        // Send tail segment 2 at t=40ms (arming rtte.timestamp and TLP PTO = 2*40+10 = 90ms).
+        s.send_slice(&seg).unwrap();
+        recv(&mut s, Instant::from_millis(40), |res| {
+            let repr = res.unwrap();
+            assert_eq!(repr.seq_number, base);
+            assert_eq!(repr.payload.len(), 1000);
+        });
+        assert!(s.rtte.timestamp.is_some());
+        assert_eq!(s.tlp.deadline, Some(Instant::from_millis(130)));
+
+        // Segment 2 is dropped; TLP retransmits it at t=130ms -> MUST clear rtte.timestamp!
+        recv(&mut s, Instant::from_millis(130), |res| {
+            let repr = res.unwrap();
+            assert_eq!(repr.seq_number, base);
+            assert_eq!(repr.payload.len(), 1000);
+        });
+        assert!(
+            s.rtte.timestamp.is_none(),
+            "TLP retransmission must clear pending ambiguous RTT sample (Karn's algorithm)"
+        );
+
+        // Probe ACK arrives at t=170ms (130ms after original send):
+        // must NOT contaminate SRTT with PTO and must NOT clear TLP's needs_fresh_rtt gate.
+        send!(
+            s,
+            time 170,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base + 1000),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.rtte.srtt, 40, "SRTT must not be contaminated by TLP PTO");
+        assert!(
+            s.tlp.needs_fresh_rtt,
+            "ambiguous TLP probe ACK must not falsely satisfy TLP's fresh-RTT gate"
+        );
+
+        // Sending segment 3 must keep TLP disarmed until a fresh unambiguous RTT arrives.
+        s.send_slice(&seg).unwrap();
+        recv(&mut s, Instant::from_millis(170), |res| {
+            assert_eq!(res.unwrap().seq_number, base + 1000);
+        });
+        assert!(s.tlp.deadline.is_none());
+
+        // Fresh ACK for non-retransmitted segment 3 clears needs_fresh_rtt.
+        send!(
+            s,
+            time 210,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base + 2000),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        assert!(!s.tlp.needs_fresh_rtt);
+        assert_eq!(s.rtte.srtt, 40);
+    }
+
+    #[cfg(feature = "socket-tcp-bbr")]
+    #[test]
+    fn test_bbr_respects_set_pacing_enabled_false() {
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.remote_mss = 1000;
+        s.set_congestion_control(CongestionControl::Bbr);
+        s.congestion_controller.inner_mut().set_mss(1000);
+        s.rtte.sample(40);
+        let rtt = s.rtte;
+        s.congestion_controller
+            .inner_mut()
+            .on_ack(Instant::from_millis(40), 1000, &rtt);
+
+        s.set_pacing_enabled(true);
+        assert!(
+            s.pacing_rate().is_some(),
+            "BBR with pacing enabled must report its pacing rate"
+        );
+
+        s.set_pacing_enabled(false);
+        assert!(
+            s.pacing_rate().is_none(),
+            "pacing_rate() must honor set_pacing_enabled(false) even when CC is BBR"
+        );
+    }
+
+    #[cfg(all(feature = "socket-tcp-bbr", feature = "socket-tcp-rack"))]
+    #[test]
+    fn test_app_limited_flight_matches_with_rack_on_and_off() {
+        let mk = |rack_on: bool, sack_on: bool| {
+            let mut s = socket_established_with_buffer_sizes(65536, 65536);
+            s.remote_mss = 1000;
+            s.remote_win_len = 65535;
+            s.remote_has_sack = sack_on;
+            s.set_nagle_enabled(false);
+            s.set_congestion_control(CongestionControl::Bbr);
+            s.congestion_controller.inner_mut().set_mss(1000);
+            s.set_pacing_enabled(false);
+            s.set_sack_recovery_enabled(sack_on);
+            s.set_rack_enabled(rack_on);
+            s
+        };
+
+        let mut s_rack = mk(true, true);
+        let mut s_no_rack = mk(false, true);
+        let mut s_no_sack = mk(false, false);
+
+        let seg = [0x55u8; 1000];
+        for s in [&mut s_rack, &mut s_no_rack, &mut s_no_sack] {
+            s.send_slice(&seg).unwrap();
+            recv(s, Instant::from_millis(0), |res| {
+                assert_eq!(res.unwrap().payload.len(), 1000);
+            });
+            assert_eq!(
+                s.delivery_rate.app_limited_until, 1000,
+                "first draining segment must set app_limited_until == 1000 (no double-count)"
+            );
+        }
+
+        // Send a second draining segment while the first 1000 bytes are still in flight.
+        for s in [&mut s_rack, &mut s_no_rack, &mut s_no_sack] {
+            s.send_slice(&seg).unwrap();
+            recv(s, Instant::from_millis(5), |res| {
+                assert_eq!(res.unwrap().payload.len(), 1000);
+            });
+            assert_eq!(
+                s.delivery_rate.app_limited_until, 2000,
+                "second draining segment must set app_limited_until == 2000 (no double-count)"
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "socket-tcp-bbr",
+        feature = "socket-tcp-rack",
+        feature = "socket-tcp-tlp",
+    ))]
+    #[test]
+    fn test_rack_hole_and_tlp_respect_shrunken_receive_window() {
+        // Part A: RACK lost hole clipped to shrunken rwnd and suppressed at rwnd=0 (falls back to ZWP).
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.remote_mss = 1000;
+        s.remote_win_len = 65535;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+        s.set_congestion_control(CongestionControl::Bbr);
+        s.congestion_controller.inner_mut().set_mss(1000);
+        s.set_pacing_enabled(false);
+        s.set_sack_recovery_enabled(true);
+        s.set_rack_enabled(true);
+        s.set_tlp_enabled(true);
+        s.set_min_rto(Duration::from_millis(200));
+
+        // Establish 40ms RTT.
+        let seg = [0x44u8; 1000];
+        s.send_slice(&seg).unwrap();
+        recv(&mut s, Instant::from_millis(0), |res| {
+            assert_eq!(res.unwrap().seq_number, LOCAL_SEQ + 1);
+        });
+        let base = LOCAL_SEQ + 1 + 1000;
+        send!(
+            s,
+            time 40,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+
+        // Send 3 segments spaced 15ms apart (> 10ms reo_wnd).
+        let burst = [0x45u8; 3000];
+        s.send_slice(&burst).unwrap();
+        for i in 0..3usize {
+            let t = Instant::from_millis(40 + (i as i64) * 15);
+            recv(&mut s, t, |res| {
+                assert_eq!(res.unwrap().seq_number, base + i * 1000);
+            });
+        }
+
+        // Peer SACKs seg 3 while shrinking rwnd to 400 bytes -> RACK marks seg 1 & 2 lost,
+        // but retransmission MUST be clipped strictly to [base, base + 400).
+        send!(
+            s,
+            time 110,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 400,
+                sack_ranges: [
+                    Some(((base + 2000).0 as u32, (base + 3000).0 as u32)),
+                    None,
+                    None,
+                ],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.recovery_hole_unpaced(1000), Some((base, 400)));
+        recv(&mut s, Instant::from_millis(110), |res| {
+            let repr = res.unwrap();
+            assert_eq!(repr.seq_number, base);
+            assert_eq!(
+                repr.payload.len(),
+                400,
+                "RACK hole dispatch must not exceed shrunken rwnd"
+            );
+        });
+
+        // Peer shrinks rwnd to 0 -> RACK hole suppressed, TLP disarmed, RTO falls back to ZWP.
+        send!(
+            s,
+            time 115,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 0,
+                sack_ranges: [
+                    Some(((base + 2000).0 as u32, (base + 3000).0 as u32)),
+                    None,
+                    None,
+                ],
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.recovery_hole_unpaced(1000).is_none());
+        assert!(s.tlp.deadline.is_none());
+        recv_nothing!(s, time 115);
+
+        // When RTO expires at t=400ms with rwnd=0, socket arms ZeroWindowProbe instead of sending.
+        recv_nothing!(s, time 400);
+        assert!(s.timer.is_zero_window_probe());
+        // Once ZWP fires, a 1-byte persist probe is emitted.
+        recv(&mut s, Instant::from_millis(1000), |res| {
+            let repr = res.unwrap();
+            assert_eq!(repr.seq_number, base);
+            assert_eq!(repr.payload.len(), 1);
+        });
+
+        // Part B: TLP retransmission clipped to shrunken rwnd and disarmed at rwnd=0.
+        let mut t = socket_established_with_buffer_sizes(65536, 65536);
+        t.remote_mss = 1000;
+        t.remote_win_len = 65535;
+        t.remote_has_sack = true;
+        t.set_nagle_enabled(false);
+        t.set_congestion_control(CongestionControl::Bbr);
+        t.congestion_controller.inner_mut().set_mss(1000);
+        t.set_pacing_enabled(false);
+        t.set_sack_recovery_enabled(true);
+        t.set_rack_enabled(true);
+        t.set_tlp_enabled(true);
+        t.set_min_rto(Duration::from_millis(200));
+
+        t.send_slice(&seg).unwrap();
+        recv(&mut t, Instant::from_millis(0), |res| {
+            assert_eq!(res.unwrap().seq_number, LOCAL_SEQ + 1);
+        });
+        send!(
+            t,
+            time 40,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+
+        // Send 3 segments [base, base+3000).
+        t.send_slice(&burst).unwrap();
+        for i in 0..3usize {
+            recv(&mut t, Instant::from_millis(40), |res| {
+                assert_eq!(res.unwrap().seq_number, base + i * 1000);
+            });
+        }
+
+        // Peer shrinks window to 1500 bytes (win_right = base + 1500).
+        send!(
+            t,
+            time 50,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                window_len: 1500,
+                ..SEND_TEMPL
+            }
+        );
+        let tlp_at = t.tlp.deadline.expect("TLP must arm when in-window flight exists");
+        recv(&mut t, tlp_at, |res| {
+            let repr = res.unwrap();
+            assert_eq!(repr.seq_number, base + 1000);
+            assert_eq!(repr.payload.len(), 500);
+            assert!(
+                repr.seq_number + repr.payload.len() <= base + 1500,
+                "TLP retransmission must stay within shrunken receive window"
+            );
+        });
+
+        // Peer advances ACK and shrinks rwnd to 0 -> TLP disarmed and ZWP armed.
+        send!(
+            t,
+            time 180,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base + 1000),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        assert!(t.tlp.deadline.is_none());
+        assert!(!t.tlp_should_fire(Instant::from_millis(500)));
+        assert!(t.timer.is_zero_window_probe());
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "std",
+    feature = "medium-ip",
+    feature = "proto-ipv4",
+    feature = "socket-tcp-cubic",
+    feature = "socket-tcp-bbr",
+    feature = "socket-tcp-rack",
+    feature = "socket-tcp-tlp",
+))]
+mod bbr_rack_tlp_sim_tests {
+    use super::*;
+    use crate::iface::{Config, Interface, SocketSet};
+    use crate::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+    use crate::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Packet, TcpPacket};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha20Rng;
+    use std::boxed::Box;
+    use std::cell::RefCell;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use std::vec;
+    use std::vec::Vec;
+
+    const IP_SENDER: IpAddress = IpAddress::v4(10, 42, 0, 1);
+    const IP_RECEIVER: IpAddress = IpAddress::v4(10, 42, 0, 2);
+
+    #[derive(Eq, PartialEq)]
+    struct WirePacket {
+        deliver_at: Instant,
+        order: u64,
+        data: Vec<u8>,
+    }
+
+    impl Ord for WirePacket {
+        fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+            (self.deliver_at, self.order).cmp(&(other.deliver_at, other.order))
+        }
+    }
+
+    impl PartialOrd for WirePacket {
+        fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    type DropPredicate = Box<dyn FnMut(usize, &[u8]) -> bool>;
+
+    struct LinkConfig {
+        bandwidth_bps: u64,
+        one_way_delay_us: u64,
+        queue_bytes: usize,
+        loss_rate: f64,
+        /// Optional reordering: every `reorder_burst` packets, delay packet 0 of the
+        /// burst by `reorder_delay_us` so subsequent packets overtake it.
+        reorder_every: Option<usize>,
+        reorder_delay_us: u64,
+        /// Optional ACK compression: hold ACKs until `ack_compress_batch` arrive (or
+        /// `ack_compress_max_hold_us` passes), then release them together in 100 us.
+        ack_compress_batch: Option<usize>,
+        ack_compress_hold_us: u64,
+        seed: u64,
+    }
+
+    impl Default for LinkConfig {
+        fn default() -> Self {
+            Self {
+                bandwidth_bps: 12_500_000, // 100 Mbps
+                one_way_delay_us: 20_000,  // 40 ms RTT
+                queue_bytes: 1_048_576,    // 1 MiB bottleneck queue
+                loss_rate: 0.0,
+                reorder_every: None,
+                reorder_delay_us: 0,
+                ack_compress_batch: None,
+                ack_compress_hold_us: 0,
+                seed: 0xB1B2_0001,
+            }
+        }
+    }
+
+    struct SimLink {
+        cfg: LinkConfig,
+        rng: ChaCha20Rng,
+        busy_until: Instant,
+        heap: BinaryHeap<Reverse<WirePacket>>,
+        pending_compressed: Vec<Vec<u8>>,
+        compress_flush_at: Option<Instant>,
+        next_order: u64,
+        tx_count: usize,
+        data_pkt_count: usize,
+        dropped_random: usize,
+        dropped_queue: usize,
+        dropped_filter: usize,
+        drop_filter: Option<DropPredicate>,
+        max_burst_in_1ms: usize,
+        window_1ms_start: Instant,
+        window_1ms_bytes: usize,
+    }
+
+    impl SimLink {
+        fn new(cfg: LinkConfig) -> Self {
+            let rng = ChaCha20Rng::seed_from_u64(cfg.seed);
+            Self {
+                cfg,
+                rng,
+                busy_until: Instant::ZERO,
+                heap: BinaryHeap::new(),
+                pending_compressed: Vec::new(),
+                compress_flush_at: None,
+                next_order: 0,
+                tx_count: 0,
+                data_pkt_count: 0,
+                dropped_random: 0,
+                dropped_queue: 0,
+                dropped_filter: 0,
+                drop_filter: None,
+                max_burst_in_1ms: 0,
+                window_1ms_start: Instant::ZERO,
+                window_1ms_bytes: 0,
+            }
+        }
+
+        fn with_drop_filter(mut self, f: DropPredicate) -> Self {
+            self.drop_filter = Some(f);
+            self
+        }
+
+        fn tcp_payload_len(pkt: &[u8]) -> usize {
+            if let Ok(ip) = Ipv4Packet::new_checked(pkt)
+                && let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+            {
+                return tcp.payload().len();
+            }
+            0
+        }
+
+        fn enqueue(&mut self, now: Instant, data: Vec<u8>) {
+            self.tx_count += 1;
+            let payload_len = Self::tcp_payload_len(&data);
+            if payload_len > 0 {
+                self.data_pkt_count += 1;
+                if now >= self.window_1ms_start + Duration::from_millis(1) {
+                    self.window_1ms_start = now;
+                    self.window_1ms_bytes = payload_len;
+                } else {
+                    self.window_1ms_bytes += payload_len;
+                }
+                self.max_burst_in_1ms = self.max_burst_in_1ms.max(self.window_1ms_bytes);
+            }
+
+            if let Some(ref mut pred) = self.drop_filter
+                && pred(self.data_pkt_count, &data)
+            {
+                self.dropped_filter += 1;
+                return;
+            }
+
+            // Never randomly drop the 3-way handshake SYN/SYN-ACK so comparisons measure
+            // steady transfer rather than handshake luck.
+            if self.cfg.loss_rate > 0.0
+                && payload_len > 0
+                && self.rng.r#gen::<f64>() < self.cfg.loss_rate
+            {
+                self.dropped_random += 1;
+                return;
+            }
+
+            // Bottleneck FIFO serialization + bounded tail-drop queue.
+            let tx_us = ((data.len() as u128).saturating_mul(1_000_000))
+                .div_ceil(self.cfg.bandwidth_bps.max(1) as u128) as u64;
+            let backlog_us = if self.busy_until > now {
+                (self.busy_until - now).total_micros()
+            } else {
+                0
+            };
+            let queued_bytes =
+                ((backlog_us as u128 * self.cfg.bandwidth_bps as u128) / 1_000_000u128) as usize;
+            if queued_bytes + data.len() > self.cfg.queue_bytes {
+                self.dropped_queue += 1;
+                return;
+            }
+
+            let depart_at = self.busy_until.max(now) + Duration::from_micros(tx_us);
+            self.busy_until = depart_at;
+
+            if let Some(batch) = self.cfg.ack_compress_batch {
+                self.pending_compressed.push(data);
+                if self.compress_flush_at.is_none() {
+                    self.compress_flush_at =
+                        Some(now + Duration::from_micros(self.cfg.ack_compress_hold_us));
+                }
+                if self.pending_compressed.len() >= batch {
+                    self.flush_compressed(depart_at);
+                }
+                return;
+            }
+
+            let mut extra_delay_us = 0u64;
+            if let Some(every) = self.cfg.reorder_every
+                && every > 0
+                && payload_len > 0
+                && self.data_pkt_count % every == 1
+            {
+                extra_delay_us = self.cfg.reorder_delay_us;
+            }
+
+            let deliver_at =
+                depart_at + Duration::from_micros(self.cfg.one_way_delay_us + extra_delay_us);
+            self.next_order += 1;
+            self.heap.push(Reverse(WirePacket {
+                deliver_at,
+                order: self.next_order,
+                data,
+            }));
+        }
+
+        fn flush_compressed(&mut self, base_depart: Instant) {
+            self.compress_flush_at = None;
+            let batch = core::mem::take(&mut self.pending_compressed);
+            for (i, pkt) in batch.into_iter().enumerate() {
+                let deliver_at = base_depart
+                    + Duration::from_micros(self.cfg.one_way_delay_us + (i as u64) * 20);
+                self.next_order += 1;
+                self.heap.push(Reverse(WirePacket {
+                    deliver_at,
+                    order: self.next_order,
+                    data: pkt,
+                }));
+            }
+        }
+
+        fn flush_if_due(&mut self, now: Instant) {
+            if let Some(flush_at) = self.compress_flush_at
+                && now >= flush_at
+            {
+                let base = self.busy_until.max(now);
+                self.flush_compressed(base);
+            }
+        }
+
+        fn pop_ready(&mut self, now: Instant) -> Option<Vec<u8>> {
+            self.flush_if_due(now);
+            if let Some(Reverse(top)) = self.heap.peek()
+                && top.deliver_at <= now
+            {
+                return Some(self.heap.pop().unwrap().0.data);
+            }
+            None
+        }
+
+        fn next_event(&self) -> Option<Instant> {
+            let h = self.heap.peek().map(|Reverse(p)| p.deliver_at);
+            match (h, self.compress_flush_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+    }
+
+    struct SimRxToken(Vec<u8>);
+    impl RxToken for SimRxToken {
+        fn consume<R, F>(self, f: F) -> R
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            f(&self.0)
+        }
+    }
+
+    struct SimTxToken<'a>(&'a RefCell<SimLink>, Instant);
+    impl<'a> TxToken for SimTxToken<'a> {
+        fn consume<R, F>(self, len: usize, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut buf = vec![0u8; len];
+            let res = f(&mut buf);
+            self.0.borrow_mut().enqueue(self.1, buf);
+            res
+        }
+    }
+
+    struct SimDevice<'a> {
+        rx: &'a RefCell<SimLink>,
+        tx: &'a RefCell<SimLink>,
+    }
+
+    impl<'a> Device for SimDevice<'a> {
+        type RxToken<'b>
+            = SimRxToken
+        where
+            Self: 'b;
+        type TxToken<'b>
+            = SimTxToken<'b>
+        where
+            Self: 'b;
+
+        fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let pkt = self.rx.borrow_mut().pop_ready(timestamp)?;
+            Some((SimRxToken(pkt), SimTxToken(self.tx, timestamp)))
+        }
+
+        fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
+            Some(SimTxToken(self.tx, timestamp))
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut caps = DeviceCapabilities::default();
+            caps.medium = Medium::Ip;
+            caps.max_transmission_unit = 1500;
+            caps.checksum = ChecksumCapabilities::ignored();
+            caps
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct StackProfile {
+        cc: CongestionControl,
+        pacing: bool,
+        sack: bool,
+        rack: bool,
+        tlp: bool,
+        min_rto_ms: u64,
+        buf_bytes: usize,
+        initial_seq: Option<TcpSeqNumber>,
+    }
+
+    impl StackProfile {
+        fn bbr_full() -> Self {
+            Self {
+                cc: CongestionControl::Bbr,
+                pacing: true,
+                sack: true,
+                rack: true,
+                tlp: true,
+                min_rto_ms: 200,
+                buf_bytes: 2 * 1024 * 1024,
+                initial_seq: None,
+            }
+        }
+
+        fn cubic_baseline() -> Self {
+            Self {
+                cc: CongestionControl::Cubic,
+                pacing: true,
+                sack: true,
+                rack: false,
+                tlp: false,
+                min_rto_ms: 200,
+                buf_bytes: 2 * 1024 * 1024,
+                initial_seq: None,
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct TransferStats {
+        bytes_received: usize,
+        elapsed_us: u64,
+        throughput_mbps: f64,
+        throughput_mbs: f64,
+        delivered_bytes_sampler: u64,
+        rto_count_approx: u32,
+        #[allow(dead_code)]
+        max_burst_1ms: usize,
+        final_rack_reo_wnd_us: u64,
+        final_bbr_max_bw: u64,
+        final_bbr_cwnd: usize,
+        final_bbr_mode: congestion::bbr::BbrMode,
+        dropped_random: usize,
+        dropped_queue: usize,
+    }
+
+    fn configure_socket(sock: &mut Socket<'_>, profile: StackProfile) {
+        sock.set_congestion_control(profile.cc);
+        sock.set_pacing_enabled(profile.pacing);
+        sock.set_sack_recovery_enabled(profile.sack);
+        sock.set_rack_enabled(profile.rack);
+        sock.set_tlp_enabled(profile.tlp);
+        sock.set_min_rto(Duration::from_millis(profile.min_rto_ms));
+        sock.set_nagle_enabled(false);
+    }
+
+    /// Run a deterministic single-flow bulk transfer with a strict mechanical livelock
+    /// detector asserting zero repeated identical states at the same timestamp.
+    fn run_transfer(
+        profile: StackProfile,
+        fwd: SimLink,
+        rev: SimLink,
+        total_bytes: usize,
+        max_sim_duration: Duration,
+    ) -> TransferStats {
+        let link_fwd = RefCell::new(fwd);
+        let link_rev = RefCell::new(rev);
+        let mut dev_s = SimDevice {
+            rx: &link_rev,
+            tx: &link_fwd,
+        };
+        let mut dev_r = SimDevice {
+            rx: &link_fwd,
+            tx: &link_rev,
+        };
+
+        let mut now = Instant::ZERO;
+        let mut iface_s = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_s, now);
+        iface_s.update_ip_addrs(|a| a.push(IpCidr::new(IP_SENDER, 24)).unwrap());
+        let mut iface_r = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_r, now);
+        iface_r.update_ip_addrs(|a| a.push(IpCidr::new(IP_RECEIVER, 24)).unwrap());
+
+        let mut sock_s = Socket::new(
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+            SocketBuffer::new(vec![0u8; profile.buf_bytes]),
+        );
+        configure_socket(&mut sock_s, profile);
+
+        let mut sock_r = Socket::new(
+            SocketBuffer::new(vec![0u8; profile.buf_bytes]),
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        configure_socket(&mut sock_r, profile);
+
+        sock_r.listen(9000).unwrap();
+        sock_s.connect(iface_s.context(), (IP_RECEIVER, 9000), 40000).unwrap();
+        if let Some(seq) = profile.initial_seq {
+            sock_s.local_seq_no = seq;
+            sock_s.remote_last_seq = seq;
+            sock_s.congestion_controller.inner_mut().set_seed(seq.0 as u32);
+        }
+
+        let mut store_s = [crate::iface::SocketStorage::EMPTY; 1];
+        let mut set_s = SocketSet::new(&mut store_s[..]);
+        let h_s = set_s.add(sock_s);
+
+        let mut store_r = [crate::iface::SocketStorage::EMPTY; 1];
+        let mut set_r = SocketSet::new(&mut store_r[..]);
+        let h_r = set_r.add(sock_r);
+
+        let mut sent_total = 0usize;
+        let mut recv_total = 0usize;
+        let mut data_start: Option<Instant> = None;
+        let mut prev_rto = 0u32;
+        let mut rto_bumps = 0u32;
+
+        // Mechanical livelock detector: exact state signature at same timestamp must never repeat.
+        let mut last_sig: Option<(Instant, usize, usize, usize, usize, i32, i32, usize, usize)> =
+            None;
+        let mut same_time_iters = 0usize;
+
+        while recv_total < total_bytes {
+            assert!(
+                now <= Instant::ZERO + max_sim_duration,
+                "transfer timed out at t={now}: recv={recv_total}/{total_bytes} sent={sent_total}"
+            );
+
+            iface_s.poll(now, &mut dev_s, &mut set_s);
+            {
+                let s = set_s.get_mut::<Socket>(h_s);
+                if s.rtte.rto > prev_rto && prev_rto > 0 {
+                    rto_bumps += 1;
+                }
+                prev_rto = s.rtte.rto;
+                if s.state() == State::Established {
+                    if data_start.is_none() {
+                        data_start = Some(now);
+                    }
+                    while sent_total < total_bytes && s.can_send() {
+                        let rem = total_bytes - sent_total;
+                        let n = s
+                            .send(|buf| {
+                                let k = buf.len().min(rem);
+                                for (i, b) in buf[..k].iter_mut().enumerate() {
+                                    *b = ((sent_total + i) & 0xff) as u8;
+                                }
+                                (k, k)
+                            })
+                            .unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        sent_total += n;
+                    }
+                }
+            }
+            iface_s.poll(now, &mut dev_s, &mut set_s);
+
+            iface_r.poll(now, &mut dev_r, &mut set_r);
+            {
+                let r = set_r.get_mut::<Socket>(h_r);
+                while r.can_recv() {
+                    let n = r
+                        .recv(|buf| {
+                            for (i, &b) in buf.iter().enumerate() {
+                                assert_eq!(
+                                    b,
+                                    ((recv_total + i) & 0xff) as u8,
+                                    "data corruption at byte {}",
+                                    recv_total + i
+                                );
+                            }
+                            (buf.len(), buf.len())
+                        })
+                        .unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    recv_total += n;
+                }
+            }
+            iface_r.poll(now, &mut dev_r, &mut set_r);
+
+            if recv_total >= total_bytes {
+                break;
+            }
+
+            let d_s = iface_s.poll_delay(now, &set_s);
+            let d_r = iface_r.poll_delay(now, &set_r);
+            let mut next_time: Option<Instant> = None;
+            for cand in [
+                link_fwd.borrow().next_event(),
+                link_rev.borrow().next_event(),
+                d_s.map(|d| now + d),
+                d_r.map(|d| now + d),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                next_time = Some(next_time.map_or(cand, |cur| cur.min(cand)));
+            }
+
+            let next = next_time.expect("simulation stalled with no pending events or timers");
+
+            let sig = {
+                let s = set_s.get::<Socket>(h_s);
+                let lf = link_fwd.borrow();
+                let lr = link_rev.borrow();
+                (
+                    now,
+                    sent_total,
+                    recv_total,
+                    lf.tx_count,
+                    lr.tx_count,
+                    s.local_seq_no.0,
+                    s.remote_last_seq.0,
+                    s.tx_buffer.len(),
+                    lf.heap.len() + lr.heap.len(),
+                )
+            };
+            if next <= now {
+                same_time_iters += 1;
+                assert_ne!(
+                    last_sig,
+                    Some(sig),
+                    "MECHANICAL LIVELOCK: identical state repeated at t={now} with poll_delay=ZERO (d_s={d_s:?}, d_r={d_r:?})"
+                );
+                assert!(
+                    same_time_iters < 4096,
+                    "excessive zero-time iterations at t={now} (d_s={d_s:?}, d_r={d_r:?})"
+                );
+                last_sig = Some(sig);
+            } else {
+                same_time_iters = 0;
+                last_sig = None;
+                now = next;
+            }
+        }
+
+        let start = data_start.unwrap_or(Instant::ZERO);
+        let elapsed_us = if now > start {
+            (now - start).total_micros().max(1)
+        } else {
+            1
+        };
+        let bytes_per_sec = (recv_total as f64) * 1_000_000.0 / (elapsed_us as f64);
+        let s = set_s.get::<Socket>(h_s);
+        let final_bbr_cwnd = s.congestion_controller.inner().window();
+        let (final_bbr_max_bw, final_bbr_mode) = match &s.congestion_controller {
+            congestion::AnyController::Bbr(b) => (b.max_bw(), b.mode()),
+            _ => (0, congestion::bbr::BbrMode::Startup),
+        };
+        let lf = link_fwd.borrow();
+        TransferStats {
+            bytes_received: recv_total,
+            elapsed_us,
+            throughput_mbps: bytes_per_sec * 8.0 / 1_000_000.0,
+            throughput_mbs: bytes_per_sec / (1024.0 * 1024.0),
+            delivered_bytes_sampler: s.delivery_rate.delivered_bytes,
+            rto_count_approx: rto_bumps,
+            max_burst_1ms: lf.max_burst_in_1ms,
+            final_rack_reo_wnd_us: s.rack.reo_wnd_us,
+            final_bbr_max_bw,
+            final_bbr_cwnd,
+            final_bbr_mode,
+            dropped_random: lf.dropped_random,
+            dropped_queue: lf.dropped_queue,
+        }
+    }
+
+    #[test]
+    fn sim_clean_link_bbr_vs_cubic() {
+        let bytes = 6 * 1024 * 1024; // 6 MiB on 100 Mbps, 40ms RTT
+        let bbr = run_transfer(
+            StackProfile::bbr_full(),
+            SimLink::new(LinkConfig::default()),
+            SimLink::new(LinkConfig::default()),
+            bytes,
+            Duration::from_secs(10),
+        );
+        let cubic = run_transfer(
+            StackProfile::cubic_baseline(),
+            SimLink::new(LinkConfig::default()),
+            SimLink::new(LinkConfig::default()),
+            bytes,
+            Duration::from_secs(10),
+        );
+        std::eprintln!(
+            "[CLEAN 40ms 0% 100Mbps] BBR={:.2} MB/s ({:.1} Mbps, mode={:?}, max_bw={:.2} MB/s, cwnd={}, qdrop={}, rto={}) vs CUBIC={:.2} MB/s ({:.1} Mbps, qdrop={}, rto={}) ratio={:.2}x",
+            bbr.throughput_mbs,
+            bbr.throughput_mbps,
+            bbr.final_bbr_mode,
+            bbr.final_bbr_max_bw as f64 / (1024.0 * 1024.0),
+            bbr.final_bbr_cwnd,
+            bbr.dropped_queue,
+            bbr.rto_count_approx,
+            cubic.throughput_mbs,
+            cubic.throughput_mbps,
+            cubic.dropped_queue,
+            cubic.rto_count_approx,
+            bbr.throughput_mbs / cubic.throughput_mbs
+        );
+        assert!(
+            bbr.throughput_mbs >= 0.95 * cubic.throughput_mbs,
+            "BBR ({:.2} MB/s) must be >= 95% of CUBIC ({:.2} MB/s) on clean link",
+            bbr.throughput_mbs,
+            cubic.throughput_mbs
+        );
+    }
+
+    #[test]
+    fn sim_lossy_7pct_bbr_rack_tlp_vs_cubic() {
+        let bytes = 4 * 1024 * 1024; // 4 MiB on 100 Mbps, 40ms RTT, 7% random loss
+        let mk_fwd = || {
+            SimLink::new(LinkConfig {
+                loss_rate: 0.07,
+                seed: 0x7777_0001,
+                ..LinkConfig::default()
+            })
+        };
+        let mk_rev = || {
+            SimLink::new(LinkConfig {
+                loss_rate: 0.0,
+                seed: 0x7777_0002,
+                ..LinkConfig::default()
+            })
+        };
+        let bbr = run_transfer(
+            StackProfile::bbr_full(),
+            mk_fwd(),
+            mk_rev(),
+            bytes,
+            Duration::from_secs(30),
+        );
+        let cubic = run_transfer(
+            StackProfile::cubic_baseline(),
+            mk_fwd(),
+            mk_rev(),
+            bytes,
+            Duration::from_secs(60),
+        );
+        let ratio = bbr.throughput_mbs / cubic.throughput_mbs;
+        std::eprintln!(
+            "[LOSS 40ms 7% 100Mbps] BBR+RACK+TLP={:.2} MB/s ({:.1} Mbps, mode={:?}, max_bw={:.2} MB/s, cwnd={}, rdrop={}, qdrop={}, rto={}) vs CUBIC={:.2} MB/s ({:.1} Mbps, rto={}) ratio={:.2}x",
+            bbr.throughput_mbs,
+            bbr.throughput_mbps,
+            bbr.final_bbr_mode,
+            bbr.final_bbr_max_bw as f64 / (1024.0 * 1024.0),
+            bbr.final_bbr_cwnd,
+            bbr.dropped_random,
+            bbr.dropped_queue,
+            bbr.rto_count_approx,
+            cubic.throughput_mbs,
+            cubic.throughput_mbps,
+            cubic.rto_count_approx,
+            ratio
+        );
+        assert!(
+            ratio >= 2.5,
+            "BBR+RACK+TLP ({:.2} MB/s) must be >= 2.5x CUBIC ({:.2} MB/s) at 7% loss (got {:.2}x)",
+            bbr.throughput_mbs,
+            cubic.throughput_mbs,
+            ratio
+        );
+    }
+
+    #[test]
+    fn sim_lossy_3pct_and_5pct_bbr_vs_cubic() {
+        let bytes = 4 * 1024 * 1024;
+        for (pct, seed) in [(0.03, 0x3333_0001u64), (0.05, 0x5555_0001u64)] {
+            let mk_fwd = || {
+                SimLink::new(LinkConfig {
+                    loss_rate: pct,
+                    seed,
+                    ..LinkConfig::default()
+                })
+            };
+            let bbr = run_transfer(
+                StackProfile::bbr_full(),
+                mk_fwd(),
+                SimLink::new(LinkConfig::default()),
+                bytes,
+                Duration::from_secs(30),
+            );
+            let cubic = run_transfer(
+                StackProfile::cubic_baseline(),
+                mk_fwd(),
+                SimLink::new(LinkConfig::default()),
+                bytes,
+                Duration::from_secs(60),
+            );
+            let ratio = bbr.throughput_mbs / cubic.throughput_mbs;
+            std::eprintln!(
+                "[LOSS 40ms {:.0}% 100Mbps] BBR+RACK+TLP={:.2} MB/s ({:.1} Mbps) vs CUBIC={:.2} MB/s ({:.1} Mbps) ratio={:.2}x",
+                pct * 100.0,
+                bbr.throughput_mbs,
+                bbr.throughput_mbps,
+                cubic.throughput_mbs,
+                cubic.throughput_mbps,
+                ratio
+            );
+            assert!(
+                bbr.throughput_mbs > cubic.throughput_mbs * 1.8,
+                "at {:.0}% loss BBR ({:.2} MB/s) should strongly outperform CUBIC ({:.2} MB/s)",
+                pct * 100.0,
+                bbr.throughput_mbs,
+                cubic.throughput_mbs
+            );
+        }
+    }
+
+    #[test]
+    fn sim_high_bdp_150ms_1pct_loss() {
+        let bytes = 6 * 1024 * 1024;
+        let mk_fwd = || {
+            SimLink::new(LinkConfig {
+                bandwidth_bps: 12_500_000, // 100 Mbps -> BDP = 1.875 MB
+                one_way_delay_us: 75_000,  // 150 ms RTT
+                queue_bytes: 3 * 1024 * 1024,
+                loss_rate: 0.01,
+                seed: 0x1501_0001,
+                ..LinkConfig::default()
+            })
+        };
+        let mk_rev = || {
+            SimLink::new(LinkConfig {
+                bandwidth_bps: 12_500_000,
+                one_way_delay_us: 75_000,
+                queue_bytes: 3 * 1024 * 1024,
+                loss_rate: 0.0,
+                seed: 0x1501_0002,
+                ..LinkConfig::default()
+            })
+        };
+        let mut p_bbr = StackProfile::bbr_full();
+        p_bbr.buf_bytes = 4 * 1024 * 1024;
+        let mut p_cubic = StackProfile::cubic_baseline();
+        p_cubic.buf_bytes = 4 * 1024 * 1024;
+
+        let bbr = run_transfer(p_bbr, mk_fwd(), mk_rev(), bytes, Duration::from_secs(30));
+        let cubic = run_transfer(p_cubic, mk_fwd(), mk_rev(), bytes, Duration::from_secs(60));
+        let ratio = bbr.throughput_mbs / cubic.throughput_mbs;
+        std::eprintln!(
+            "[HIGH-BDP 150ms 1% 100Mbps] BBR+RACK+TLP={:.2} MB/s ({:.1} Mbps) vs CUBIC={:.2} MB/s ({:.1} Mbps) ratio={:.2}x",
+            bbr.throughput_mbs,
+            bbr.throughput_mbps,
+            cubic.throughput_mbs,
+            cubic.throughput_mbps,
+            ratio
+        );
+        assert!(
+            bbr.throughput_mbs > cubic.throughput_mbs * 2.0,
+            "High-BDP 150ms 1% loss: BBR ({:.2} MB/s) should beat CUBIC ({:.2} MB/s) by >2x",
+            bbr.throughput_mbs,
+            cubic.throughput_mbs
+        );
+    }
+
+    #[test]
+    fn edge_tlp_recovers_dropped_final_segment_before_rto() {
+        // Send 5 full segments (7300 bytes) and drop segment #5 (the final data segment).
+        // With 40ms RTT and 200ms min_rto, TLP (PTO = 2*40 + 10 = 90ms) recovers at ~130ms
+        // after seg 1..4 ACK, well before 200ms RTO, with zero RTO backoff!
+        let total = 5 * 1460;
+        let dropped_once = RefCell::new(false);
+        let fwd = SimLink::new(LinkConfig::default()).with_drop_filter(Box::new(move |idx, _| {
+            if idx == 5 && !*dropped_once.borrow() {
+                *dropped_once.borrow_mut() = true;
+                return true;
+            }
+            false
+        }));
+        let stats = run_transfer(
+            StackProfile::bbr_full(),
+            fwd,
+            SimLink::new(LinkConfig::default()),
+            total,
+            Duration::from_secs(2),
+        );
+        assert_eq!(stats.bytes_received, total);
+        assert_eq!(stats.rto_count_approx, 0, "TLP must NOT trigger RTO backoff");
+        assert!(
+            stats.elapsed_us < 190_000,
+            "TLP should recover final segment well before 200ms RTO (got {} us)",
+            stats.elapsed_us
+        );
+    }
+
+    #[test]
+    fn edge_tlp_and_rack_recover_dropped_final_two_segments() {
+        // Drop segments #5 and #6 of a 6-segment burst: TLP probes #6, receiver SACKs #6,
+        // RACK immediately detects #5 lost and retransmits it — zero RTO, zero stall!
+        let total = 6 * 1460;
+        let dropped_5 = RefCell::new(false);
+        let dropped_6 = RefCell::new(false);
+        let fwd = SimLink::new(LinkConfig::default()).with_drop_filter(Box::new(move |idx, _| {
+            if idx == 5 && !*dropped_5.borrow() {
+                *dropped_5.borrow_mut() = true;
+                return true;
+            }
+            if idx == 6 && !*dropped_6.borrow() {
+                *dropped_6.borrow_mut() = true;
+                return true;
+            }
+            false
+        }));
+        let stats = run_transfer(
+            StackProfile::bbr_full(),
+            fwd,
+            SimLink::new(LinkConfig::default()),
+            total,
+            Duration::from_secs(2),
+        );
+        assert_eq!(stats.bytes_received, total);
+        assert_eq!(
+            stats.rto_count_approx, 0,
+            "TLP + RACK should recover final 2 dropped segments without RTO"
+        );
+        assert!(
+            stats.elapsed_us < 240_000,
+            "TLP+RACK 2-tail recovery should finish promptly (got {} us)",
+            stats.elapsed_us
+        );
+    }
+
+    #[test]
+    fn edge_dropped_tlp_probe_falls_back_to_rto() {
+        // Drop segment #5 AND drop the TLP retransmission (data pkt #6) -> RTO must recover cleanly!
+        let total = 5 * 1460;
+        let fwd = SimLink::new(LinkConfig::default()).with_drop_filter(Box::new(|idx, _| {
+            idx == 5 || idx == 6
+        }));
+        let stats = run_transfer(
+            StackProfile::bbr_full(),
+            fwd,
+            SimLink::new(LinkConfig::default()),
+            total,
+            Duration::from_secs(3),
+        );
+        assert_eq!(stats.bytes_received, total);
+        assert!(
+            stats.elapsed_us >= 200_000 && stats.elapsed_us < 1_000_000,
+            "dropped TLP probe must fall back to RTO cleanly (got {} us)",
+            stats.elapsed_us
+        );
+    }
+
+    #[test]
+    fn edge_cumulative_ack_over_sacked_no_double_count() {
+        // Drop every 3rd packet for first 6 packets so SACKs cover gaps, then cum-ACK fills all.
+        let total = 20 * 1460;
+        let dropped = RefCell::new(0usize);
+        let fwd = SimLink::new(LinkConfig::default()).with_drop_filter(Box::new(move |idx, _| {
+            if (idx == 2 || idx == 5) && *dropped.borrow() < 2 {
+                *dropped.borrow_mut() += 1;
+                return true;
+            }
+            false
+        }));
+        let stats = run_transfer(
+            StackProfile::bbr_full(),
+            fwd,
+            SimLink::new(LinkConfig::default()),
+            total,
+            Duration::from_secs(3),
+        );
+        assert_eq!(stats.bytes_received, total);
+        // Unique delivered payload bytes MUST equal `total` (never > total from SACK+cum-ACK double count!).
+        assert!(
+            stats.delivered_bytes_sampler <= total as u64,
+            "delivered_bytes ({}) exceeded unique sent bytes ({}) — double counting!",
+            stats.delivered_bytes_sampler,
+            total
+        );
+    }
+
+    #[test]
+    fn edge_64_packet_reordering_no_rate_inflation_or_livelock() {
+        // Delay every 64th packet by 18ms so 64+ subsequent packets overtake it.
+        // Verify: zero livelock, RACK adapts reorder window upward, delivery rate not wildly inflated.
+        let total = 2 * 1024 * 1024;
+        let fwd = SimLink::new(LinkConfig {
+            bandwidth_bps: 12_500_000,
+            one_way_delay_us: 20_000,
+            reorder_every: Some(64),
+            reorder_delay_us: 18_000,
+            ..LinkConfig::default()
+        });
+        let stats = run_transfer(
+            StackProfile::bbr_full(),
+            fwd,
+            SimLink::new(LinkConfig::default()),
+            total,
+            Duration::from_secs(10),
+        );
+        assert_eq!(stats.bytes_received, total);
+        assert!(
+            stats.final_rack_reo_wnd_us >= 20_000,
+            "RACK should adapt reorder window upward on 64-packet reordering (got {} us)",
+            stats.final_rack_reo_wnd_us
+        );
+        assert!(
+            stats.final_bbr_max_bw <= 20_000_000,
+            "BBR max_bw ({}) must not wildly inflate above 12.5 MB/s link under reordering",
+            stats.final_bbr_max_bw
+        );
+    }
+
+    #[test]
+    fn edge_ack_compression_rate_bounded_by_send_elapsed() {
+        // Compress every 16 ACKs into a tight burst every 8ms on a 12.5 MB/s link.
+        let total = 2 * 1024 * 1024;
+        let rev = SimLink::new(LinkConfig {
+            bandwidth_bps: 12_500_000,
+            one_way_delay_us: 20_000,
+            ack_compress_batch: Some(16),
+            ack_compress_hold_us: 8_000,
+            ..LinkConfig::default()
+        });
+        let stats = run_transfer(
+            StackProfile::bbr_full(),
+            SimLink::new(LinkConfig::default()),
+            rev,
+            total,
+            Duration::from_secs(10),
+        );
+        assert_eq!(stats.bytes_received, total);
+        assert!(
+            stats.final_bbr_max_bw <= 18_000_000,
+            "ACK compression must NOT inflate BBR max_bw far above 12.5 MB/s (got {} B/s)",
+            stats.final_bbr_max_bw
+        );
+    }
+
+    #[test]
+    fn edge_zero_receiver_window_persist_no_livelock() {
+        // Receiver stops reading after 16 KiB so its 64 KiB rx_buffer fills completely -> rwnd=0.
+        // Hold zero window for 1.5s, then drain everything and finish 256 KiB cleanly with ZERO livelock!
+        let link_fwd = RefCell::new(SimLink::new(LinkConfig::default()));
+        let link_rev = RefCell::new(SimLink::new(LinkConfig::default()));
+        let mut dev_s = SimDevice {
+            rx: &link_rev,
+            tx: &link_fwd,
+        };
+        let mut dev_r = SimDevice {
+            rx: &link_fwd,
+            tx: &link_rev,
+        };
+
+        let mut now = Instant::ZERO;
+        let mut iface_s = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_s, now);
+        iface_s.update_ip_addrs(|a| a.push(IpCidr::new(IP_SENDER, 24)).unwrap());
+        let mut iface_r = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_r, now);
+        iface_r.update_ip_addrs(|a| a.push(IpCidr::new(IP_RECEIVER, 24)).unwrap());
+
+        let mut sock_s = Socket::new(
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            SocketBuffer::new(vec![0u8; 256 * 1024]),
+        );
+        configure_socket(&mut sock_s, StackProfile::bbr_full());
+
+        let mut sock_r = Socket::new(
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+        );
+        configure_socket(&mut sock_r, StackProfile::bbr_full());
+
+        sock_r.listen(9001).unwrap();
+        sock_s.connect(iface_s.context(), (IP_RECEIVER, 9001), 40001).unwrap();
+
+        let mut store_s = [crate::iface::SocketStorage::EMPTY; 1];
+        let mut set_s = SocketSet::new(&mut store_s[..]);
+        let h_s = set_s.add(sock_s);
+        let mut store_r = [crate::iface::SocketStorage::EMPTY; 1];
+        let mut set_r = SocketSet::new(&mut store_r[..]);
+        let h_r = set_r.add(sock_r);
+
+        let total = 256 * 1024;
+        let mut sent = 0usize;
+        let mut recvd = 0usize;
+        let mut saw_zero_win = false;
+        let mut zero_win_since: Option<Instant> = None;
+        let mut last_sig = None;
+
+        while recvd < total {
+            assert!(now < Instant::from_secs(10), "zero-window recovery stalled");
+            iface_s.poll(now, &mut dev_s, &mut set_s);
+            {
+                let s = set_s.get_mut::<Socket>(h_s);
+                if s.state() == State::Established {
+                    if s.remote_win_len == 0 && sent > 0 {
+                        saw_zero_win = true;
+                        zero_win_since.get_or_insert(now);
+                    }
+                    while sent < total && s.can_send() {
+                        let rem = total - sent;
+                        let n = s.send(|b| {
+                            let k = b.len().min(rem);
+                            (k, k)
+                        }).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        sent += n;
+                    }
+                }
+            }
+            iface_s.poll(now, &mut dev_s, &mut set_s);
+
+            iface_r.poll(now, &mut dev_r, &mut set_r);
+            let allow_drain = match zero_win_since {
+                None => recvd < 16 * 1024,
+                Some(t0) => now >= t0 + Duration::from_millis(1500),
+            };
+            if allow_drain {
+                let r = set_r.get_mut::<Socket>(h_r);
+                while r.can_recv() {
+                    let n = r.recv(|b| (b.len(), b.len())).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    recvd += n;
+                }
+            }
+            iface_r.poll(now, &mut dev_r, &mut set_r);
+            if recvd >= total {
+                break;
+            }
+
+            let d_s = iface_s.poll_delay(now, &set_s);
+            let d_r = iface_r.poll_delay(now, &set_r);
+            let mut next = [
+                link_fwd.borrow().next_event(),
+                link_rev.borrow().next_event(),
+                d_s.map(|d| now + d),
+                d_r.map(|d| now + d),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap();
+            if let Some(t0) = zero_win_since {
+                let wake = t0 + Duration::from_millis(1500);
+                if wake > now {
+                    next = next.min(wake);
+                }
+            }
+
+            let sig = {
+                let s = set_s.get::<Socket>(h_s);
+                (
+                    now,
+                    sent,
+                    recvd,
+                    link_fwd.borrow().tx_count,
+                    link_rev.borrow().tx_count,
+                    s.remote_win_len,
+                    s.local_seq_no.0,
+                    s.remote_last_seq.0,
+                )
+            };
+            if next <= now {
+                assert_ne!(
+                    last_sig,
+                    Some(sig),
+                    "ZERO-WINDOW LIVELOCK at t={now} (d_s={d_s:?}, d_r={d_r:?})"
+                );
+                last_sig = Some(sig);
+            } else {
+                last_sig = None;
+                now = next;
+            }
+        }
+        assert!(saw_zero_win, "test must actually exercise zero receiver window");
+        assert_eq!(recvd, total);
+    }
+
+    #[test]
+    fn edge_idle_30s_probe_rtt_expired_clean_restart() {
+        // Send 512 KiB, go completely idle for 30s (expiring BBR's 10s min_rtt window),
+        // then resume sending 512 KiB: must restart cleanly without deadlock, without
+        // ProbeRTT stranding, and without a giant accumulated pacing burst.
+        let link_fwd = RefCell::new(SimLink::new(LinkConfig::default()));
+        let link_rev = RefCell::new(SimLink::new(LinkConfig::default()));
+        let mut dev_s = SimDevice {
+            rx: &link_rev,
+            tx: &link_fwd,
+        };
+        let mut dev_r = SimDevice {
+            rx: &link_fwd,
+            tx: &link_rev,
+        };
+
+        let mut now = Instant::ZERO;
+        let mut iface_s = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_s, now);
+        iface_s.update_ip_addrs(|a| a.push(IpCidr::new(IP_SENDER, 24)).unwrap());
+        let mut iface_r = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_r, now);
+        iface_r.update_ip_addrs(|a| a.push(IpCidr::new(IP_RECEIVER, 24)).unwrap());
+
+        let mut sock_s = Socket::new(
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+            SocketBuffer::new(vec![0u8; 1024 * 1024]),
+        );
+        configure_socket(&mut sock_s, StackProfile::bbr_full());
+        let mut sock_r = Socket::new(
+            SocketBuffer::new(vec![0u8; 1024 * 1024]),
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        configure_socket(&mut sock_r, StackProfile::bbr_full());
+        sock_r.listen(9002).unwrap();
+        sock_s.connect(iface_s.context(), (IP_RECEIVER, 9002), 40002).unwrap();
+
+        let mut store_s = [crate::iface::SocketStorage::EMPTY; 1];
+        let mut set_s = SocketSet::new(&mut store_s[..]);
+        let h_s = set_s.add(sock_s);
+        let mut store_r = [crate::iface::SocketStorage::EMPTY; 1];
+        let mut set_r = SocketSet::new(&mut store_r[..]);
+        let h_r = set_r.add(sock_r);
+
+        let phase_bytes = 512 * 1024;
+        let mut sent = 0usize;
+        let mut recvd = 0usize;
+        let mut restart_at = now;
+
+        for phase in 0..2 {
+            let target_total = (phase + 1) * phase_bytes;
+            let mut last_sig = None;
+            while recvd < target_total {
+                iface_s.poll(now, &mut dev_s, &mut set_s);
+                {
+                    let s = set_s.get_mut::<Socket>(h_s);
+                    if s.state() == State::Established {
+                        while sent < target_total && s.can_send() {
+                            let rem = target_total - sent;
+                            let n = s
+                                .send(|b| {
+                                    let k = b.len().min(rem);
+                                    (k, k)
+                                })
+                                .unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            sent += n;
+                        }
+                    }
+                }
+                iface_s.poll(now, &mut dev_s, &mut set_s);
+                iface_r.poll(now, &mut dev_r, &mut set_r);
+                {
+                    let r = set_r.get_mut::<Socket>(h_r);
+                    while r.can_recv() {
+                        let n = r.recv(|b| (b.len(), b.len())).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        recvd += n;
+                    }
+                }
+                iface_r.poll(now, &mut dev_r, &mut set_r);
+                if recvd >= target_total {
+                    break;
+                }
+                let d_s = iface_s.poll_delay(now, &set_s);
+                let d_r = iface_r.poll_delay(now, &set_r);
+                let next = [
+                    link_fwd.borrow().next_event(),
+                    link_rev.borrow().next_event(),
+                    d_s.map(|d| now + d),
+                    d_r.map(|d| now + d),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("stalled during idle-restart phase");
+                let sig = (
+                    now,
+                    sent,
+                    recvd,
+                    link_fwd.borrow().tx_count,
+                    link_rev.borrow().tx_count,
+                );
+                if next <= now {
+                    assert_ne!(last_sig, Some(sig), "LIVELOCK at t={now}");
+                    last_sig = Some(sig);
+                } else {
+                    last_sig = None;
+                    now = next;
+                }
+            }
+
+            if phase == 0 {
+                // Drain final ACKs so sender returns to idle (in_flight == 0).
+                loop {
+                    let ev = {
+                        let a = link_fwd.borrow().next_event();
+                        let b = link_rev.borrow().next_event();
+                        match (a, b) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (x, y) => x.or(y),
+                        }
+                    };
+                    let Some(ev) = ev else { break };
+                    now = now.max(ev);
+                    iface_s.poll(now, &mut dev_s, &mut set_s);
+                    iface_r.poll(now, &mut dev_r, &mut set_r);
+                }
+                // Advance virtual clock by 30 seconds of complete idle!
+                now += Duration::from_secs(30);
+                // Reset burst counter right before restart to verify no giant burst on idle wake!
+                {
+                    let mut lf = link_fwd.borrow_mut();
+                    lf.max_burst_in_1ms = 0;
+                    lf.window_1ms_start = now;
+                    lf.window_1ms_bytes = 0;
+                }
+                restart_at = now;
+            }
+        }
+
+        let restart_elapsed_ms = (now - restart_at).total_millis();
+        let max_burst = link_fwd.borrow().max_burst_in_1ms;
+        assert_eq!(recvd, 2 * phase_bytes);
+        assert!(
+            restart_elapsed_ms < 1000,
+            "idle restart should complete 512 KiB cleanly without deadlock (took {restart_elapsed_ms} ms)"
+        );
+        // At 12.5 MB/s (12.5 KB/ms), a clean restart burst should stay well under 32 KB in 1ms.
+        assert!(
+            max_burst <= 36 * 1024,
+            "idle restart unleashed giant burst: {max_burst} bytes in 1 ms"
+        );
+    }
+
+    #[test]
+    fn edge_seq_wraparound_delivery_and_bbr() {
+        let mut profile = StackProfile::bbr_full();
+        profile.initial_seq = Some(TcpSeqNumber((u32::MAX - 2000) as i32));
+        let fwd = SimLink::new(LinkConfig {
+            loss_rate: 0.03,
+            seed: 0xFFFF_1234,
+            ..LinkConfig::default()
+        });
+        let total = 256 * 1024;
+        let stats = run_transfer(
+            profile,
+            fwd,
+            SimLink::new(LinkConfig::default()),
+            total,
+            Duration::from_secs(10),
+        );
+        assert_eq!(stats.bytes_received, total);
+        assert!(
+            stats.delivered_bytes_sampler <= total as u64,
+            "seq wraparound must not double-count delivered bytes"
+        );
+    }
+
+    #[test]
+    fn edge_competing_bbr_and_cubic_flows() {
+        // Two flows (1 BBR+RACK+TLP, 1 CUBIC) sharing a single 100 Mbps / 40ms bottleneck queue.
+        let link_fwd = RefCell::new(SimLink::new(LinkConfig {
+            bandwidth_bps: 12_500_000,
+            one_way_delay_us: 20_000,
+            queue_bytes: 512 * 1024,
+            loss_rate: 0.0,
+            ..LinkConfig::default()
+        }));
+        let link_rev = RefCell::new(SimLink::new(LinkConfig::default()));
+        let mut dev_s = SimDevice {
+            rx: &link_rev,
+            tx: &link_fwd,
+        };
+        let mut dev_r = SimDevice {
+            rx: &link_fwd,
+            tx: &link_rev,
+        };
+
+        let mut now = Instant::ZERO;
+        let mut iface_s = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_s, now);
+        iface_s.update_ip_addrs(|a| a.push(IpCidr::new(IP_SENDER, 24)).unwrap());
+        let mut iface_r = Interface::new(Config::new(HardwareAddress::Ip), &mut dev_r, now);
+        iface_r.update_ip_addrs(|a| a.push(IpCidr::new(IP_RECEIVER, 24)).unwrap());
+
+        let mut s_bbr = Socket::new(
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+            SocketBuffer::new(vec![0u8; 1024 * 1024]),
+        );
+        configure_socket(&mut s_bbr, StackProfile::bbr_full());
+        let mut r_bbr = Socket::new(
+            SocketBuffer::new(vec![0u8; 1024 * 1024]),
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        configure_socket(&mut r_bbr, StackProfile::bbr_full());
+        r_bbr.listen(9100).unwrap();
+        s_bbr.connect(iface_s.context(), (IP_RECEIVER, 9100), 41000).unwrap();
+
+        let mut s_cub = Socket::new(
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+            SocketBuffer::new(vec![0u8; 1024 * 1024]),
+        );
+        configure_socket(&mut s_cub, StackProfile::cubic_baseline());
+        let mut r_cub = Socket::new(
+            SocketBuffer::new(vec![0u8; 1024 * 1024]),
+            SocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        configure_socket(&mut r_cub, StackProfile::cubic_baseline());
+        r_cub.listen(9101).unwrap();
+        s_cub.connect(iface_s.context(), (IP_RECEIVER, 9101), 41001).unwrap();
+
+        let mut store_s = [crate::iface::SocketStorage::EMPTY; 2];
+        let mut set_s = SocketSet::new(&mut store_s[..]);
+        let hs_bbr = set_s.add(s_bbr);
+        let hs_cub = set_s.add(s_cub);
+
+        let mut store_r = [crate::iface::SocketStorage::EMPTY; 2];
+        let mut set_r = SocketSet::new(&mut store_r[..]);
+        let hr_bbr = set_r.add(r_bbr);
+        let hr_cub = set_r.add(r_cub);
+
+        let duration = Duration::from_secs(3);
+        let mut bbr_recv = 0usize;
+        let mut cub_recv = 0usize;
+        let mut last_sig = None;
+
+        while now < Instant::ZERO + duration {
+            iface_s.poll(now, &mut dev_s, &mut set_s);
+            for h in [hs_bbr, hs_cub] {
+                let s = set_s.get_mut::<Socket>(h);
+                if s.state() == State::Established {
+                    while s.can_send() {
+                        let n = s.send(|b| (b.len(), b.len())).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            iface_s.poll(now, &mut dev_s, &mut set_s);
+
+            iface_r.poll(now, &mut dev_r, &mut set_r);
+            for (h, acc) in [(hr_bbr, &mut bbr_recv), (hr_cub, &mut cub_recv)] {
+                let r = set_r.get_mut::<Socket>(h);
+                while r.can_recv() {
+                    let n = r.recv(|b| (b.len(), b.len())).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    *acc += n;
+                }
+            }
+            iface_r.poll(now, &mut dev_r, &mut set_r);
+
+            let d_s = iface_s.poll_delay(now, &set_s);
+            let d_r = iface_r.poll_delay(now, &set_r);
+            let next = [
+                link_fwd.borrow().next_event(),
+                link_rev.borrow().next_event(),
+                d_s.map(|d| now + d),
+                d_r.map(|d| now + d),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap();
+            let sig = (now, bbr_recv, cub_recv, link_fwd.borrow().tx_count, link_rev.borrow().tx_count);
+            if next <= now {
+                assert_ne!(last_sig, Some(sig), "COMPETING FLOWS LIVELOCK at t={now}");
+                last_sig = Some(sig);
+            } else {
+                last_sig = None;
+                now = next;
+            }
+        }
+
+        let bbr_mb = bbr_recv as f64 / (1024.0 * 1024.0);
+        let cub_mb = cub_recv as f64 / (1024.0 * 1024.0);
+        let total_mb = bbr_mb + cub_mb;
+        std::eprintln!(
+            "[COMPETING 3s 100Mbps 40ms] BBR={bbr_mb:.2} MiB ({:.1}%) vs CUBIC={cub_mb:.2} MiB ({:.1}%)",
+            100.0 * bbr_mb / total_mb,
+            100.0 * cub_mb / total_mb
+        );
+        assert!(
+            bbr_mb >= 0.15 * total_mb && cub_mb >= 0.15 * total_mb,
+            "neither competing flow may starve: BBR={bbr_mb:.2} MiB, CUBIC={cub_mb:.2} MiB"
+        );
     }
 }

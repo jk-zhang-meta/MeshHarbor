@@ -518,18 +518,36 @@ impl Redactor {
     }
 
     pub fn apply(&self, input: &str) -> String {
-        mask_patterns(&self.mask_literals(input))
+        let after_lit = self.mask_literals_cow(input);
+        mask_patterns_cow(&after_lit).into_owned()
+    }
+
+    /// Fast byte-level check: whether ANY registered literal appears as a raw
+    /// byte substring in `data`. Zero false negatives because every literal is
+    /// valid UTF-8 and every valid UTF-8 run of `data` is a contiguous subslice.
+    #[inline]
+    fn contains_any_literal(&self, data: &[u8]) -> bool {
+        self.literals
+            .iter()
+            .any(|lit| bytes_contains(data, lit.as_bytes()))
     }
 
     /// The literal pass alone: every registered secret, replaced.
     fn mask_literals(&self, input: &str) -> String {
+        self.mask_literals_cow(input).into_owned()
+    }
+
+    fn mask_literals_cow<'a>(&self, input: &'a str) -> std::borrow::Cow<'a, str> {
+        if !self.contains_any_literal(input.as_bytes()) {
+            return std::borrow::Cow::Borrowed(input);
+        }
         let mut out = input.to_string();
         for lit in &self.literals {
             if out.contains(lit.as_str()) {
                 out = out.replace(lit.as_str(), MASK);
             }
         }
-        out
+        std::borrow::Cow::Owned(out)
     }
 
     /// [`Self::apply`] over raw output: each valid UTF-8 run is redacted as
@@ -537,18 +555,154 @@ impl Redactor {
     /// exactly as `apply` masks it and binary output stays byte-exact. A
     /// secret is ASCII, so it can never straddle a byte that is not UTF-8.
     pub fn apply_bytes(&self, input: &[u8]) -> Vec<u8> {
+        if !self.contains_any_literal(input)
+            && !contains_bearer_prefix(input)
+            && !contains_jwt_shaped(input)
+        {
+            return input.to_vec();
+        }
         map_utf8_runs(input, |s| self.apply(s))
+    }
+
+    /// Owned-buffer variant of [`Self::apply_bytes`]: passes clean chunks
+    /// through with zero allocations and zero copies.
+    fn apply_owned(&self, buf: Vec<u8>) -> Vec<u8> {
+        if !self.contains_any_literal(&buf)
+            && !contains_bearer_prefix(&buf)
+            && !contains_jwt_shaped(&buf)
+        {
+            return buf;
+        }
+        map_utf8_runs(&buf, |s| self.apply(s))
     }
 }
 
 /// The two pattern masks, in the order [`Redactor::apply`] runs them.
 fn mask_patterns(input: &str) -> String {
-    mask_jwt_shaped(&mask_bearer(input))
+    mask_patterns_cow(input).into_owned()
+}
+
+fn mask_patterns_cow(input: &str) -> std::borrow::Cow<'_, str> {
+    let after_bearer = mask_bearer_cow(input);
+    match after_bearer {
+        std::borrow::Cow::Borrowed(s) => mask_jwt_shaped_cow(s),
+        std::borrow::Cow::Owned(s) => match mask_jwt_shaped_cow(&s) {
+            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(s),
+            std::borrow::Cow::Owned(masked) => std::borrow::Cow::Owned(masked),
+        },
+    }
 }
 
 /// [`mask_patterns`] over raw bytes — see [`Redactor::apply_bytes`].
 fn mask_patterns_bytes(input: &[u8]) -> Vec<u8> {
+    if !contains_bearer_prefix(input) && !contains_jwt_shaped(input) {
+        return input.to_vec();
+    }
     map_utf8_runs(input, mask_patterns)
+}
+
+/// Owned-buffer variant of [`mask_patterns_bytes`]: returns `buf` untouched
+/// with zero allocations when the conservative byte pre-scan proves neither
+/// Bearer nor JWT patterns can match.
+fn mask_patterns_owned(buf: Vec<u8>) -> Vec<u8> {
+    if !contains_bearer_prefix(&buf) && !contains_jwt_shaped(&buf) {
+        return buf;
+    }
+    map_utf8_runs(&buf, mask_patterns)
+}
+
+/// Fast byte-slice substring check leveraging SIMD-vectorized first-byte search.
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    let limit = haystack.len() - needle.len();
+    while start <= limit {
+        let Some(off) = haystack[start..=limit].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = start + off;
+        if haystack[pos + 1..pos + needle.len()] == *rest {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Fast conservative byte-level check: returns `true` iff `data` contains ASCII
+/// case-insensitive `"bearer "` (the sole trigger of `mask_bearer`).
+fn contains_bearer_prefix(data: &[u8]) -> bool {
+    if data.len() < BEARER.len() {
+        return false;
+    }
+    let mut i = 0;
+    let limit = data.len() - BEARER.len();
+    while i <= limit {
+        let Some(off) = data[i..=limit].iter().position(|&b| (b | 0x20) == b'b') else {
+            return false;
+        };
+        let pos = i + off;
+        if data[pos..pos + BEARER.len()].eq_ignore_ascii_case(BEARER) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+#[inline]
+fn is_b64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Exact byte-level check: returns `true` iff `data` contains a JWT-shaped
+/// `<8+ b64url>.<8+ b64url>.<8+ b64url>` run. Because every byte in a JWT shape
+/// is 1-byte ASCII (`< 0x80`), it can never span or be obscured by invalid
+/// UTF-8 sequences, so this scan has zero false negatives and zero false positives.
+fn contains_jwt_shaped(data: &[u8]) -> bool {
+    const MIN_SEG: usize = 8;
+    let len = data.len();
+    if len < MIN_SEG * 3 + 2 {
+        return false;
+    }
+    let mut i = MIN_SEG;
+    while i + MIN_SEG * 2 + 1 < len {
+        if data[i] != b'.' {
+            i += 1;
+            continue;
+        }
+        let mut back = 0;
+        while back < MIN_SEG && is_b64_byte(data[i - 1 - back]) {
+            back += 1;
+        }
+        if back < MIN_SEG {
+            i += 1;
+            continue;
+        }
+        let seg2_start = i + 1;
+        let mut seg2_end = seg2_start;
+        while seg2_end < len && is_b64_byte(data[seg2_end]) {
+            seg2_end += 1;
+        }
+        if seg2_end - seg2_start >= MIN_SEG && seg2_end < len && data[seg2_end] == b'.' {
+            let seg3_start = seg2_end + 1;
+            if seg3_start + MIN_SEG <= len
+                && data[seg3_start..seg3_start + MIN_SEG]
+                    .iter()
+                    .all(|&b| is_b64_byte(b))
+            {
+                return true;
+            }
+        }
+        // Every byte in (i, seg2_end) satisfied `is_b64_byte`, so none is '.'.
+        i = seg2_end.max(i + 1);
+    }
+    false
 }
 
 /// `f` over each valid UTF-8 run of `input`; every other byte passes through
@@ -661,17 +815,63 @@ impl StreamRedactor {
             return Vec::new();
         }
         self.idle_settled = false;
+        if self.carry.is_empty() && !self.redactor.contains_any_literal(bytes) {
+            let p = self.settle_point(bytes);
+            if bytes.len() - p > CARRY_CAP {
+                return self.force_settle(bytes.to_vec());
+            }
+            if p == 0 {
+                self.carry.extend_from_slice(bytes);
+                return Vec::new();
+            }
+            if p < bytes.len() {
+                self.carry.extend_from_slice(&bytes[p..]);
+            }
+            return mask_patterns_bytes(&bytes[..p]);
+        }
         let mut buf = std::mem::take(&mut self.carry);
         buf.extend_from_slice(bytes);
+        self.push_buf(buf)
+    }
+
+    /// Owned-buffer twin of [`Self::push`]: when `carry` is empty and the
+    /// conservative byte pre-scan proves no literal, Bearer, or JWT trigger
+    /// exists in the settled prefix, emits `bytes` straight through with zero
+    /// intermediate UTF-8 decoding or heap allocations.
+    pub fn push_owned(&mut self, bytes: Vec<u8>) -> Vec<u8> {
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        self.idle_settled = false;
+        let buf = if self.carry.is_empty() {
+            bytes
+        } else {
+            let mut buf = std::mem::take(&mut self.carry);
+            buf.extend_from_slice(&bytes);
+            buf
+        };
+        self.push_buf(buf)
+    }
+
+    fn push_buf(&mut self, mut buf: Vec<u8>) -> Vec<u8> {
         // Literals over everything visible: one that straddled the previous
         // cut is complete now; one still arriving is wholly in the carry.
-        let mut buf = map_utf8_runs(&buf, |s| self.redactor.mask_literals(s));
+        if self.redactor.contains_any_literal(&buf) {
+            buf = map_utf8_runs(&buf, |s| self.redactor.mask_literals(s));
+        }
         let p = self.settle_point(&buf);
         if buf.len() - p > CARRY_CAP {
             return self.force_settle(buf);
         }
-        self.carry = buf.split_off(p);
-        mask_patterns_bytes(&buf)
+        if p == 0 {
+            self.carry = buf;
+            return Vec::new();
+        }
+        if p < buf.len() {
+            self.carry.extend_from_slice(&buf[p..]);
+            buf.truncate(p);
+        }
+        mask_patterns_owned(buf)
     }
 
     /// Flush a carry that has waited for more bytes long enough.
@@ -692,15 +892,22 @@ impl StreamRedactor {
             p = p.min(word_boundary_at_or_before(&buf, word_start - BEARER.len()));
         }
         p = char_boundary_at_or_before(&buf, p);
-        self.carry = buf.split_off(p);
-        mask_patterns_bytes(&buf)
+        if p == 0 {
+            self.carry = buf;
+            return Vec::new();
+        }
+        if p < buf.len() {
+            self.carry.extend_from_slice(&buf[p..]);
+            buf.truncate(p);
+        }
+        mask_patterns_owned(buf)
     }
 
     /// End of stream: everything left, masked.
     pub fn finish(&mut self) -> Vec<u8> {
         self.idle_settled = false;
         let buf = std::mem::take(&mut self.carry);
-        self.redactor.apply_bytes(&buf)
+        self.redactor.apply_owned(buf)
     }
 
     /// The largest prefix of `buf` that can be emitted without cutting a
@@ -721,14 +928,21 @@ impl StreamRedactor {
     }
 
     /// A whitespace-free run past [`CARRY_CAP`]: settle most of it.
-    fn force_settle(&mut self, buf: Vec<u8>) -> Vec<u8> {
+    fn force_settle(&mut self, mut buf: Vec<u8>) -> Vec<u8> {
         // Patterns over everything visible, so a token straddling the cut is
         // masked wherever it is complete; the carry comes back through this
         // pass again later, which is harmless — `[redacted]` matches nothing.
-        let mut buf = mask_patterns_bytes(&buf);
+        buf = mask_patterns_owned(buf);
         let hold = FORCED_HOLD.max(self.longest_literal.saturating_sub(1));
         let p = char_boundary_at_or_before(&buf, buf.len().saturating_sub(hold));
-        self.carry = buf.split_off(p);
+        if p == 0 {
+            self.carry = buf;
+            return Vec::new();
+        }
+        if p < buf.len() {
+            self.carry.extend_from_slice(&buf[p..]);
+            buf.truncate(p);
+        }
         buf
     }
 }
@@ -771,13 +985,16 @@ fn longest_literal_prefix_suffix(literals: &[String], buf: &[u8]) -> usize {
 
 /// Mask the token after a `Bearer ` / `bearer ` prefix, up to the next
 /// whitespace.
-fn mask_bearer(input: &str) -> String {
+fn mask_bearer_cow(input: &str) -> std::borrow::Cow<'_, str> {
+    if !contains_bearer_prefix(input.as_bytes()) {
+        return std::borrow::Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     loop {
         let Some(pos) = find_ignore_ascii_case(rest, "bearer ") else {
             out.push_str(rest);
-            return out;
+            return std::borrow::Cow::Owned(out);
         };
         let after = pos + "bearer ".len();
         out.push_str(&rest[..after]);
@@ -798,39 +1015,57 @@ fn find_ignore_ascii_case(haystack: &str, needle_lower: &str) -> Option<usize> {
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    (0..=h.len() - n.len()).find(|&i| {
-        h[i..i + n.len()]
+    let first = n[0];
+    let mut start = 0;
+    let limit = h.len() - n.len();
+    while start <= limit {
+        let off = h[start..=limit]
             .iter()
-            .zip(n)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    })
+            .position(|b| b.to_ascii_lowercase() == first)?;
+        let pos = start + off;
+        if h[pos..pos + n.len()].eq_ignore_ascii_case(n) {
+            return Some(pos);
+        }
+        start = pos + 1;
+    }
+    None
 }
 
 /// Mask `xxx.yyy.zzz` runs of base64url characters — the JWT shape. Three
 /// segments of ≥8 base64url chars each is not a thing ordinary command output
 /// produces, so this is safe to be blunt about.
-fn mask_jwt_shaped(input: &str) -> String {
+///
+/// Operates directly on UTF-8 bytes without allocating a `Vec<char>`: every
+/// matched character (`[A-Za-z0-9_-]` and `.`) is 1-byte ASCII and therefore
+/// always lies on a UTF-8 char boundary.
+fn mask_jwt_shaped_cow(input: &str) -> std::borrow::Cow<'_, str> {
     const MIN_SEG: usize = 8;
-    let is_b64 = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let bytes = input.as_bytes();
+    if !contains_jwt_shaped(bytes) {
+        return std::borrow::Cow::Borrowed(input);
+    }
 
     let mut out = String::with_capacity(input.len());
-    let bytes: Vec<char> = input.chars().collect();
+    let mut last_emitted = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if !is_b64(bytes[i]) {
-            out.push(bytes[i]);
+        if !is_b64_byte(bytes[i]) {
             i += 1;
             continue;
         }
         // Try to consume seg '.' seg '.' seg starting at i.
         let start = i;
         let mut cursor = i;
+        let mut first_run_end = i;
         let mut segs = 0;
         let mut ok = true;
         while segs < 3 {
             let seg_start = cursor;
-            while cursor < bytes.len() && is_b64(bytes[cursor]) {
+            while cursor < bytes.len() && is_b64_byte(bytes[cursor]) {
                 cursor += 1;
+            }
+            if segs == 0 {
+                first_run_end = cursor;
             }
             if cursor - seg_start < MIN_SEG {
                 ok = false;
@@ -838,7 +1073,7 @@ fn mask_jwt_shaped(input: &str) -> String {
             }
             segs += 1;
             if segs < 3 {
-                if cursor < bytes.len() && bytes[cursor] == '.' {
+                if cursor < bytes.len() && bytes[cursor] == b'.' {
                     cursor += 1;
                 } else {
                     ok = false;
@@ -847,19 +1082,20 @@ fn mask_jwt_shaped(input: &str) -> String {
             }
         }
         if ok && segs == 3 {
+            out.push_str(&input[last_emitted..start]);
             out.push_str(MASK);
+            last_emitted = cursor;
             i = cursor;
         } else {
-            // Not a JWT — emit the first run verbatim and re-scan from there.
-            let mut run_end = start;
-            while run_end < bytes.len() && is_b64(bytes[run_end]) {
-                run_end += 1;
-            }
-            out.extend(&bytes[start..run_end]);
-            i = run_end;
+            // Not a JWT — skip the first base64url run and re-scan after it.
+            i = first_run_end;
         }
     }
-    out
+    if last_emitted == 0 {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    out.push_str(&input[last_emitted..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Which program + fixed args implement a shell name on this host.
@@ -2366,10 +2602,23 @@ impl ExecEngine {
         };
         let pid = child.id();
 
-        let feeder = stdin.map(|feed| tokio::spawn(feed_child_stdin(child.stdin.take(), feed)));
-
+        let child_stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            if let Some(ref s) = child_stdin {
+                tunnel_core::tcp_perf::tune_pipe_fd(s.as_raw_fd());
+            }
+            if let Some(ref s) = stdout {
+                tunnel_core::tcp_perf::tune_pipe_fd(s.as_raw_fd());
+            }
+            if let Some(ref s) = stderr {
+                tunnel_core::tcp_perf::tune_pipe_fd(s.as_raw_fd());
+            }
+        }
+        let feeder = stdin.map(|feed| tokio::spawn(feed_child_stdin(child_stdin, feed)));
         let (out_task, err_task) = match output {
             // One shared budget across both streams — "combined ceiling" is
             // what the wire promises, so per-stream caps would silently
@@ -2469,8 +2718,18 @@ enum Output {
     },
 }
 
-/// One pipe read, and so one chunk at most. 32 KiB matches the sftp pump.
-const STREAM_READ: usize = 32 * 1024;
+/// One pipe read, and so one chunk at most. 128 KiB on normal hosts (32 KiB on
+/// constrained hosts) matches the SFTP pump and amortizes pipe/redaction overhead.
+const STREAM_READ: usize = 128 * 1024;
+const STREAM_READ_CONSTRAINED: usize = 32 * 1024;
+
+fn stream_read_buf_size() -> usize {
+    if tunnel_core::tcp_perf::is_constrained() {
+        STREAM_READ_CONSTRAINED
+    } else {
+        STREAM_READ
+    }
+}
 /// Raw chunks, both streams, waiting for the redaction stage.
 const RAW_QUEUE: usize = 4;
 /// How long a held partial word waits for more bytes before the stage
@@ -2496,7 +2755,7 @@ where
     let Some(mut reader) = reader else {
         return (Vec::new(), false);
     };
-    let mut buf = vec![0u8; STREAM_READ];
+    let mut buf = vec![0u8; stream_read_buf_size()];
     let mut delivering = true;
     loop {
         match reader.read(&mut buf).await {
@@ -2565,7 +2824,7 @@ async fn redact_stage(
                     OutStream::Stdout => &mut out,
                     OutStream::Stderr => &mut err,
                 };
-                let bytes = r.push(&bytes);
+                let bytes = r.push_owned(bytes);
                 if !bytes.is_empty() {
                     sent += bytes.len() as u64;
                     if sink.send(Chunk { stream, bytes }).await.is_err() {
@@ -3739,6 +3998,241 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Reference unoptimized pattern masker (mirrors the pre-fast-scan
+    /// implementation verbatim) used solely to verify 100% behavioral parity.
+    fn ref_mask_patterns(input: &str) -> String {
+        fn ref_mask_bearer(input: &str) -> String {
+            let mut out = String::with_capacity(input.len());
+            let mut rest = input;
+            loop {
+                let h = rest.as_bytes();
+                let n = b"bearer ";
+                let pos = if h.len() < n.len() {
+                    None
+                } else {
+                    (0..=h.len() - n.len())
+                        .find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+                };
+                let Some(pos) = pos else {
+                    out.push_str(rest);
+                    return out;
+                };
+                let after = pos + n.len();
+                out.push_str(&rest[..after]);
+                let tail = &rest[after..];
+                let end = tail.find(|c: char| c.is_whitespace()).unwrap_or(tail.len());
+                if end >= MIN_LITERAL_LEN {
+                    out.push_str(MASK);
+                } else {
+                    out.push_str(&tail[..end]);
+                }
+                rest = &tail[end..];
+            }
+        }
+        fn ref_mask_jwt(input: &str) -> String {
+            const MIN_SEG: usize = 8;
+            let is_b64 = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            let mut out = String::with_capacity(input.len());
+            let chars: Vec<char> = input.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                if !is_b64(chars[i]) {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                let mut cursor = i;
+                let mut segs = 0;
+                let mut ok = true;
+                while segs < 3 {
+                    let seg_start = cursor;
+                    while cursor < chars.len() && is_b64(chars[cursor]) {
+                        cursor += 1;
+                    }
+                    if cursor - seg_start < MIN_SEG {
+                        ok = false;
+                        break;
+                    }
+                    segs += 1;
+                    if segs < 3 {
+                        if cursor < chars.len() && chars[cursor] == '.' {
+                            cursor += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && segs == 3 {
+                    out.push_str(MASK);
+                    i = cursor;
+                } else {
+                    let mut run_end = start;
+                    while run_end < chars.len() && is_b64(chars[run_end]) {
+                        run_end += 1;
+                    }
+                    out.extend(&chars[start..run_end]);
+                    i = run_end;
+                }
+            }
+            out
+        }
+        ref_mask_jwt(&ref_mask_bearer(input))
+    }
+
+    fn ref_apply_bytes(literals: &[String], input: &[u8]) -> Vec<u8> {
+        map_utf8_runs(input, |s| {
+            let mut out = s.to_string();
+            for lit in literals {
+                if out.contains(lit.as_str()) {
+                    out = out.replace(lit.as_str(), MASK);
+                }
+            }
+            ref_mask_patterns(&out)
+        })
+    }
+
+    fn stream_owned_in_pieces(r: &Redactor, input: &[u8], size: usize) -> Vec<u8> {
+        let mut sr = StreamRedactor::new(r);
+        let mut out = Vec::new();
+        for piece in input.chunks(size.max(1)) {
+            out.extend_from_slice(&sr.push_owned(piece.to_vec()));
+        }
+        out.extend_from_slice(&sr.finish());
+        out
+    }
+
+    #[test]
+    fn stream_redactor_fast_scan_has_exact_parity_across_text_binary_utf8_and_boundaries() {
+        let lit_plain = shaped("secretlit", 20);
+        let lit_space = format!("{} {}", shaped("partone", 10), shaped("parttwo", 10));
+        let eyj_jwt = [
+            format!("eyJ{}", shaped("hbGciOiJIUzI1NiJ9", 17)),
+            format!("eyJ{}", shaped("zdWIiOiIxMjM0NTY3", 19)),
+            shaped("sig_part-1234", 24),
+        ]
+        .join(".");
+        let generic_jwt = [
+            shaped("abcdefgh", 8),
+            shaped("12345678", 8),
+            shaped("zyxwvuts", 8),
+        ]
+        .join(".");
+        let near_miss = format!(
+            "{}.{}.{}.{}.{}",
+            shaped("aaaaaaaa", 8),
+            shaped("bbbbbbbb", 8),
+            "1234567",
+            shaped("cccccccc", 8),
+            shaped("dddddddd", 8)
+        );
+        let bearer_val = shaped("tokvalue", 18);
+
+        // 1. Empty literal list MUST still mask Bearer + eyJ JWT + generic JWT
+        //    even inside raw binary payloads!
+        let empty_r = Redactor::default();
+        let mut mixed_empty = Vec::new();
+        mixed_empty.extend_from_slice(&[0xff, 0x00, 0x80, 0xfe]);
+        mixed_empty.extend_from_slice(format!("Authorization: bEaReR {bearer_val}\n").as_bytes());
+        mixed_empty.extend_from_slice(b"short bearer abcdefg stays\n");
+        mixed_empty.extend_from_slice(format!("eyj={eyj_jwt} gen={generic_jwt} near={near_miss}\n").as_bytes());
+        mixed_empty.extend_from_slice("multi-byte UTF-8: ä ö ü ß — 中文 🚀\n".as_bytes());
+        mixed_empty.extend_from_slice(&[0xc3, 0xa4, 0xf0, 0x9f, 0x9a, 0x80, 0xff, 0xc2]);
+        let want_empty = ref_apply_bytes(&[], &mixed_empty);
+        assert!(want_empty.windows(bearer_val.len()).all(|w| w != bearer_val.as_bytes()));
+        assert!(want_empty.windows(16).all(|w| w != &eyj_jwt.as_bytes()[..16]));
+        assert!(want_empty.windows(16).all(|w| w != &generic_jwt.as_bytes()[..16]));
+        assert!(want_empty.windows(near_miss.len()).any(|w| w == near_miss.as_bytes()));
+        assert_eq!(empty_r.apply_bytes(&mixed_empty), want_empty);
+        for chunk_sz in [1usize, 5, 32, 64, 128 * 1024] {
+            assert_eq!(
+                stream_in_pieces(&empty_r, &mixed_empty, chunk_sz),
+                want_empty,
+                "empty-literal push diverged at chunk_sz={chunk_sz}"
+            );
+            assert_eq!(
+                stream_owned_in_pieces(&empty_r, &mixed_empty, chunk_sz),
+                want_empty,
+                "empty-literal push_owned diverged at chunk_sz={chunk_sz}"
+            );
+        }
+
+        // 2. Populated literals (including whitespace-bearing literal) + Bearer
+        //    + JWT split across 32B and 128KiB boundaries + trailing partial UTF-8.
+        let lits = vec![lit_plain.clone(), lit_space.clone()];
+        let r = Redactor::new(lits.clone());
+        let mut big = Vec::with_capacity(260 * 1024);
+        // Deterministic pseudo-random binary prefix (128 KiB - 10 bytes) so the
+        // embedded secrets straddle the exact 128 KiB chunk boundary!
+        let mut x: u64 = 0xdead_beef_cafe_babe;
+        for _ in 0..(128 * 1024 - 10) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            big.push((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8);
+        }
+        big.extend_from_slice(format!(" Bearer {bearer_val} ").as_bytes());
+        big.extend_from_slice(format!("jwt={eyj_jwt} lit={lit_plain} sp={lit_space} 🚀\n").as_bytes());
+        // Add another 128 KiB pure random binary tail.
+        for _ in 0..(128 * 1024) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            big.push((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8);
+        }
+        // Trailing partial UTF-8 lead bytes at EOF.
+        big.extend_from_slice(&[0xe4, 0xb8]);
+
+        let want_big = ref_apply_bytes(&lits, &big);
+        assert_eq!(r.apply_bytes(&big), want_big);
+        assert!(want_big.windows(bearer_val.len()).all(|w| w != bearer_val.as_bytes()));
+        assert!(want_big.windows(lit_plain.len()).all(|w| w != lit_plain.as_bytes()));
+        assert!(want_big.windows(lit_space.len()).all(|w| w != lit_space.as_bytes()));
+        for chunk_sz in [32usize, 4096, 128 * 1024] {
+            assert_eq!(
+                stream_in_pieces(&r, &big, chunk_sz),
+                want_big,
+                "push diverged on 256KiB mixed stream at chunk_sz={chunk_sz}"
+            );
+            assert_eq!(
+                stream_owned_in_pieces(&r, &big, chunk_sz),
+                want_big,
+                "push_owned diverged on 256KiB mixed stream at chunk_sz={chunk_sz}"
+            );
+        }
+
+        // 3. Prove `push_owned` performs true zero-copy pass-through on clean
+        //    line-terminated chunks when no whitespace-bearing literal requires
+        //    hold-back (same backing heap pointer, full length, zero realloc).
+        let normal_r = Redactor::new([lit_plain.clone()]);
+        let mut sr = StreamRedactor::new(&normal_r);
+        let clean = b"clean log line with no secrets or tokens\n".to_vec();
+        let orig_ptr = clean.as_ptr();
+        let orig_len = clean.len();
+        let emitted = sr.push_owned(clean);
+        assert_eq!(
+            emitted.as_ptr(),
+            orig_ptr,
+            "clean settled chunk with empty carry must pass through zero-copy"
+        );
+        assert_eq!(emitted.len(), orig_len);
+        assert!(!sr.is_holding());
+
+        // With a whitespace-bearing literal registered, hold-back MUST still
+        // hold the trailing window so a secret straddling a space never leaks.
+        let mut sr_ws = StreamRedactor::new(&r);
+        let ws_clean = b"clean log line with no secrets or tokens\n".to_vec();
+        let ws_ptr = ws_clean.as_ptr();
+        let ws_emitted = sr_ws.push_owned(ws_clean);
+        assert_eq!(ws_emitted.as_ptr(), ws_ptr);
+        assert!(sr_ws.is_holding());
+        assert_eq!(
+            [ws_emitted, sr_ws.finish()].concat(),
+            b"clean log line with no secrets or tokens\n"
+        );
     }
 
     // ─── The streaming engine (FR-89) ────────────────────────────────────

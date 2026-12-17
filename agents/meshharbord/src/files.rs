@@ -51,7 +51,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tunnel_core::env::node_env_os;
 
@@ -591,8 +590,10 @@ pub(crate) static PARTIAL_REGISTRY: std::sync::LazyLock<
 
 /// One registered partial: its `meta.json`, who staged it, owner scope
 /// (isolating ordinary org sessions from per-grant share sessions), monotonic
-/// writer generation, and a per-transfer async lease serializing writes,
-/// resume takeover, verification, and atomic publication.
+/// writer generation, a per-transfer async lease serializing writes, resume
+/// takeover, verification, and atomic publication, and the active generation's
+/// single-owner writer handle so takeover/cancel drains and closes the old
+/// descriptor before a new generation touches disk.
 #[derive(Debug, Clone)]
 pub(crate) struct PartialEntry {
     pub(crate) meta_path: PathBuf,
@@ -600,6 +601,7 @@ pub(crate) struct PartialEntry {
     pub(crate) owner_scope: String,
     pub(crate) active_gen: u64,
     pub(crate) io_lock: Arc<Mutex<()>>,
+    pub(crate) active_writer: Option<GenerationWriter>,
 }
 
 static NEXT_PARTIAL_GEN: AtomicU64 = AtomicU64::new(1);
@@ -2061,19 +2063,708 @@ pub(crate) struct PartialMeta {
 /// get their dir + sidecar deleted at agent startup.
 pub(crate) const PARTIAL_ORPHAN_TTL_SECS: i64 = 24 * 3600;
 
-/// Granularity at which `chunk()` calls `sync_data()` so that the
-/// page cache is flushed to disk at sub-1-MiB intervals.
+/// Early durability checkpoint granularity (first 256 KiB): preserves
+/// sub-1-MiB recovery if the agent process is killed before `files:end`.
 ///
-/// rc.24 — was 1 MiB. the field-test host field repro showed sub-1-MiB files
-/// never had a sync point mid-upload; if the agent process was
-/// killed before `end()` flushed (e.g. msiexec auto-update,
-/// SCM service restart), the file stayed 0 bytes on disk and
-/// resume couldn't make progress because `bytesAcked` reset to 0
-/// each cycle. Drop to 256 KiB so even small files persist
-/// incrementally. Overhead on Windows: 4× more `FlushFileBuffers`
-/// per MB ≈ 4-120 ms per MB vs the prior 1-30 ms; acceptable
-/// because resume durability is the harder problem to solve.
+/// Sustained transfers transition to [`SUSTAINED_FSYNC_THRESHOLD_BYTES`] (4 MiB)
+/// or [`SUSTAINED_FSYNC_INTERVAL`] (500 ms), whichever elapses first, avoiding
+/// the per-256-KiB `sync_data()` storm on large uploads.
 pub(crate) const FSYNC_THRESHOLD_BYTES: u64 = 256 * 1024;
+
+/// Sustained durability checkpoint byte interval (4 MiB) once the initial
+/// 256 KiB early checkpoint has succeeded (or after resuming at >= 256 KiB).
+pub(crate) const SUSTAINED_FSYNC_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Sustained durability checkpoint time interval (500 ms) so slow links still
+/// persist incrementally without waiting for 4 MiB.
+pub(crate) const SUSTAINED_FSYNC_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+/// Bounded write-coalescing size (256 KiB) for [`GenerationWriter`].
+/// Incoming 16 KiB DC packets coalesce into a single blocking OS `write_all`
+/// instead of flushing on every chunk.
+pub(crate) const UPLOAD_WRITE_COALESCE_BYTES: usize = 256 * 1024;
+
+/// Smart durability schedule for single-DC resumable uploads.
+///
+/// * Early checkpoint at first [`FSYNC_THRESHOLD_BYTES`] (256 KiB).
+/// * Sustained transfers sync every [`SUSTAINED_FSYNC_THRESHOLD_BYTES`] (4 MiB)
+///   OR [`SUSTAINED_FSYNC_INTERVAL`] (500 ms), whichever comes first.
+/// * `last_synced` ONLY advances when `sync_data()` returns `Ok(())`.
+#[derive(Debug, Clone)]
+pub(crate) struct DurabilitySchedule {
+    pub(crate) last_synced: u64,
+    early_checkpoint_done: bool,
+    last_attempt_offset: u64,
+    last_attempt_at: std::time::Instant,
+}
+
+impl DurabilitySchedule {
+    pub(crate) fn new(initial_durable_offset: u64, now: std::time::Instant) -> Self {
+        Self {
+            last_synced: initial_durable_offset,
+            early_checkpoint_done: initial_durable_offset >= FSYNC_THRESHOLD_BYTES,
+            last_attempt_offset: initial_durable_offset,
+            last_attempt_at: now,
+        }
+    }
+
+    pub(crate) fn should_sync(&self, received: u64, now: std::time::Instant) -> bool {
+        if received <= self.last_synced {
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(self.last_attempt_at);
+        if !self.early_checkpoint_done {
+            if self.last_attempt_offset == 0 {
+                received >= FSYNC_THRESHOLD_BYTES
+            } else {
+                // Prior early sync attempt failed: retry on the next 256 KiB
+                // or 500 ms window without hammering every 16 KiB packet.
+                received.saturating_sub(self.last_attempt_offset) >= FSYNC_THRESHOLD_BYTES
+                    || elapsed >= SUSTAINED_FSYNC_INTERVAL
+            }
+        } else {
+            received.saturating_sub(self.last_attempt_offset) >= SUSTAINED_FSYNC_THRESHOLD_BYTES
+                || elapsed >= SUSTAINED_FSYNC_INTERVAL
+        }
+    }
+
+    pub(crate) fn record_sync_result(
+        &mut self,
+        attempted_offset: u64,
+        now: std::time::Instant,
+        ok: bool,
+    ) {
+        self.last_attempt_offset = attempted_offset;
+        self.last_attempt_at = now;
+        if ok {
+            self.last_synced = attempted_offset;
+            if attempted_offset >= FSYNC_THRESHOLD_BYTES {
+                self.early_checkpoint_done = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) type TestSyncHook =
+    Arc<dyn Fn(&std::fs::File) -> std::io::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestWriteHook =
+    Arc<dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestClock = Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterSyncMode {
+    None,
+    SyncData,
+    SyncDataStrict,
+    SyncAll,
+}
+
+enum WriterCmd {
+    Write(bytes::Bytes),
+    Flush {
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    WriteAndSync {
+        data: bytes::Bytes,
+        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+    },
+    RetireAndDrain {
+        sync: bool,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    Finalize {
+        reply: tokio::sync::oneshot::Sender<Result<std::fs::File>>,
+    },
+}
+
+/// Generation-scoped single-owner writer for a staged upload `data` file.
+///
+/// One writer task exclusively owns the `std::fs::File` for its generation:
+/// * Coalesces incoming DC packets up to [`UPLOAD_WRITE_COALESCE_BYTES`]
+///   before executing a single serialized `spawn_blocking` `write_all`.
+/// * Never runs two concurrent OS writes on the same descriptor.
+/// * On resume takeover (`retire_and_drain(true)`), atomically marks itself
+///   retired, flushes all accepted bytes, executes `sync_data()`, and closes
+///   the descriptor BEFORE releasing the caller.
+/// * On `files:end` (`finalize()`), flushes all remaining bytes, calls
+///   `sync_all()`, and hands back the exact open `std::fs::File` for SHA-256
+///   verification and atomic publication.
+#[derive(Clone)]
+pub(crate) struct GenerationWriter {
+    tx: tokio::sync::mpsc::Sender<WriterCmd>,
+    retired: Arc<AtomicBool>,
+    sync_on_retire: Arc<AtomicBool>,
+    fatal_error: Arc<std::sync::Mutex<Option<String>>>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for GenerationWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerationWriter")
+            .field("retired", &self.retired.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl GenerationWriter {
+    pub(crate) fn spawn(
+        file: std::fs::File,
+        #[cfg(test)] sync_hook: Option<TestSyncHook>,
+        #[cfg(test)] write_hook: Option<TestWriteHook>,
+    ) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterCmd>(32);
+        let retired = Arc::new(AtomicBool::new(false));
+        let sync_on_retire = Arc::new(AtomicBool::new(false));
+        let fatal_error: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+
+        let retired_task = retired.clone();
+        let sync_on_retire_task = sync_on_retire.clone();
+        let fatal_task = fatal_error.clone();
+
+        tokio::spawn(async move {
+            struct DoneGuard {
+                tx: tokio::sync::watch::Sender<bool>,
+                retired: Arc<AtomicBool>,
+            }
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.retired.store(true, Ordering::Release);
+                    let _ = self.tx.send(true);
+                }
+            }
+            let _done = DoneGuard {
+                tx: done_tx,
+                retired: retired_task.clone(),
+            };
+
+            let mut file_opt = Some(file);
+            let mut pending: Vec<u8> = Vec::with_capacity(UPLOAD_WRITE_COALESCE_BYTES);
+
+            async fn flush_io(
+                file_opt: &mut Option<std::fs::File>,
+                pending: &mut Vec<u8>,
+                sync_mode: WriterSyncMode,
+                fatal_task: &Arc<std::sync::Mutex<Option<String>>>,
+                #[cfg(test)] sync_hook: &Option<TestSyncHook>,
+                #[cfg(test)] write_hook: &Option<TestWriteHook>,
+            ) -> Result<bool> {
+                if pending.is_empty() && sync_mode == WriterSyncMode::None {
+                    return Ok(true);
+                }
+                let mut f = file_opt
+                    .take()
+                    .ok_or_else(|| anyhow!("staging writer file already closed"))?;
+                let mut buf = std::mem::take(pending);
+                #[cfg(test)]
+                let sync_hook_c = sync_hook.clone();
+                #[cfg(test)]
+                let write_hook_c = write_hook.clone();
+
+                let joined = tokio::task::spawn_blocking(move || {
+                    use std::io::Write as _;
+                    if !buf.is_empty() {
+                        #[cfg(test)]
+                        let write_res = if let Some(ref hook) = write_hook_c {
+                            hook(&mut f, &buf)
+                        } else {
+                            f.write_all(&buf)
+                        };
+                        #[cfg(not(test))]
+                        let write_res = f.write_all(&buf);
+                        buf.clear();
+                        if let Err(e) = write_res {
+                            return (
+                                f,
+                                buf,
+                                Err(anyhow::Error::from(e).context("writing staging upload chunk")),
+                            );
+                        }
+                    }
+                    let outcome = match sync_mode {
+                        WriterSyncMode::None => Ok(true),
+                        WriterSyncMode::SyncData => {
+                            #[cfg(test)]
+                            let sync_res = if let Some(ref hook) = sync_hook_c {
+                                hook(&f)
+                            } else {
+                                f.sync_data()
+                            };
+                            #[cfg(not(test))]
+                            let sync_res = f.sync_data();
+                            match sync_res {
+                                Ok(()) => Ok(true),
+                                Err(e) => {
+                                    tracing::debug!(
+                                        %e,
+                                        "files: sync_data failed; last_synced unchanged, will retry next window"
+                                    );
+                                    Ok(false)
+                                }
+                            }
+                        }
+                        WriterSyncMode::SyncDataStrict => {
+                            #[cfg(test)]
+                            let sync_res = if let Some(ref hook) = sync_hook_c {
+                                hook(&f)
+                            } else {
+                                f.sync_data()
+                            };
+                            #[cfg(not(test))]
+                            let sync_res = f.sync_data();
+                            match sync_res {
+                                Ok(()) => Ok(true),
+                                Err(e) => Err(anyhow::Error::from(e)
+                                    .context("syncing staging upload data during retirement")),
+                            }
+                        }
+                        WriterSyncMode::SyncAll => match f.sync_all() {
+                            Ok(()) => Ok(true),
+                            Err(e) => Err(anyhow::Error::from(e)
+                                .context("flushing upload data to disk before verification")),
+                        },
+                    };
+                    (f, buf, outcome)
+                })
+                .await;
+
+                match joined {
+                    Ok((f, buf, Ok(sync_ok))) => {
+                        *pending = buf;
+                        *file_opt = Some(f);
+                        Ok(sync_ok)
+                    }
+                    Ok((f, buf, Err(e))) => {
+                        drop(f);
+                        *pending = buf;
+                        *fatal_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("{e:#}"));
+                        Err(e)
+                    }
+                    Err(join_err) => {
+                        let msg = format!("staging writer task join error: {join_err}");
+                        *fatal_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
+                        Err(anyhow!(msg))
+                    }
+                }
+            }
+
+            fn fail_cmd(cmd: WriterCmd, fatal_task: &Arc<std::sync::Mutex<Option<String>>>) {
+                let msg = fatal_task
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "staging writer failed".to_string());
+                match cmd {
+                    WriterCmd::Write(_) => {}
+                    WriterCmd::Flush { reply } => {
+                        let _ = reply.send(Err(anyhow!(msg)));
+                    }
+                    WriterCmd::WriteAndSync { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!(msg)));
+                    }
+                    WriterCmd::RetireAndDrain { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!(msg)));
+                    }
+                    WriterCmd::Finalize { reply } => {
+                        let _ = reply.send(Err(anyhow!(msg)));
+                    }
+                }
+            }
+
+            async fn handle_cmd(
+                cmd: WriterCmd,
+                file_opt: &mut Option<std::fs::File>,
+                pending: &mut Vec<u8>,
+                rx: &mut tokio::sync::mpsc::Receiver<WriterCmd>,
+                retired_task: &Arc<AtomicBool>,
+                sync_on_retire_task: &Arc<AtomicBool>,
+                fatal_task: &Arc<std::sync::Mutex<Option<String>>>,
+                #[cfg(test)] sync_hook: &Option<TestSyncHook>,
+                #[cfg(test)] write_hook: &Option<TestWriteHook>,
+            ) -> bool {
+                match cmd {
+                    WriterCmd::Write(bytes) => {
+                        pending.extend_from_slice(&bytes);
+                        false
+                    }
+                    WriterCmd::Flush { reply } => {
+                        let res = flush_io(
+                            file_opt,
+                            pending,
+                            WriterSyncMode::None,
+                            fatal_task,
+                            #[cfg(test)]
+                            sync_hook,
+                            #[cfg(test)]
+                            write_hook,
+                        )
+                        .await;
+                        let is_err = res.is_err();
+                        let _ = reply.send(res.map(|_| ()));
+                        is_err
+                    }
+                    WriterCmd::WriteAndSync { data, reply } => {
+                        pending.extend_from_slice(&data);
+                        let res = flush_io(
+                            file_opt,
+                            pending,
+                            WriterSyncMode::SyncData,
+                            fatal_task,
+                            #[cfg(test)]
+                            sync_hook,
+                            #[cfg(test)]
+                            write_hook,
+                        )
+                        .await;
+                        let is_err = res.is_err();
+                        let _ = reply.send(res);
+                        is_err
+                    }
+                    WriterCmd::RetireAndDrain { sync, reply } => {
+                        retired_task.store(true, Ordering::Release);
+                        rx.close();
+                        let need_sync = sync || sync_on_retire_task.load(Ordering::Acquire);
+                        let res = flush_io(
+                            file_opt,
+                            pending,
+                            if need_sync {
+                                WriterSyncMode::SyncDataStrict
+                            } else {
+                                WriterSyncMode::None
+                            },
+                            fatal_task,
+                            #[cfg(test)]
+                            sync_hook,
+                            #[cfg(test)]
+                            write_hook,
+                        )
+                        .await;
+                        // Close OS descriptor BEFORE waking takeover caller.
+                        drop(file_opt.take());
+                        let reply_res = match res {
+                            Ok(true) => Ok(()),
+                            Ok(false) => {
+                                Err(anyhow!("staging writer sync_data failed during retirement"))
+                            }
+                            Err(e) => Err(e),
+                        };
+                        let _ = reply.send(reply_res);
+                        true
+                    }
+                    WriterCmd::Finalize { reply } => {
+                        retired_task.store(true, Ordering::Release);
+                        rx.close();
+                        let res = flush_io(
+                            file_opt,
+                            pending,
+                            WriterSyncMode::SyncAll,
+                            fatal_task,
+                            #[cfg(test)]
+                            sync_hook,
+                            #[cfg(test)]
+                            write_hook,
+                        )
+                        .await;
+                        match res {
+                            Ok(_) => match file_opt.take() {
+                                Some(f) => {
+                                    let _ = reply.send(Ok(f));
+                                }
+                                None => {
+                                    let _ = reply
+                                        .send(Err(anyhow!("staging writer file already closed")));
+                                }
+                            },
+                            Err(e) => {
+                                drop(file_opt.take());
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                        true
+                    }
+                }
+            }
+
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    WriterCmd::Write(bytes) => {
+                        pending.extend_from_slice(&bytes);
+                        let mut deferred: Option<WriterCmd> = None;
+                        while pending.len() < UPLOAD_WRITE_COALESCE_BYTES {
+                            match rx.try_recv() {
+                                Ok(WriterCmd::Write(more)) => pending.extend_from_slice(&more),
+                                Ok(other) => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if pending.len() >= UPLOAD_WRITE_COALESCE_BYTES
+                            && flush_io(
+                                &mut file_opt,
+                                &mut pending,
+                                WriterSyncMode::None,
+                                &fatal_task,
+                                #[cfg(test)]
+                                &sync_hook,
+                                #[cfg(test)]
+                                &write_hook,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            if let Some(other) = deferred {
+                                fail_cmd(other, &fatal_task);
+                            }
+                            break;
+                        }
+                        if let Some(other) = deferred
+                            && handle_cmd(
+                                other,
+                                &mut file_opt,
+                                &mut pending,
+                                &mut rx,
+                                &retired_task,
+                                &sync_on_retire_task,
+                                &fatal_task,
+                                #[cfg(test)]
+                                &sync_hook,
+                                #[cfg(test)]
+                                &write_hook,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    other => {
+                        if handle_cmd(
+                            other,
+                            &mut file_opt,
+                            &mut pending,
+                            &mut rx,
+                            &retired_task,
+                            &sync_on_retire_task,
+                            &fatal_task,
+                            #[cfg(test)]
+                            &sync_hook,
+                            #[cfg(test)]
+                            &write_hook,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Channel closed naturally (all handles dropped): flush any
+            // remaining coalesced bytes before closing the file descriptor.
+            if file_opt.is_some() && !pending.is_empty() {
+                let _ = flush_io(
+                    &mut file_opt,
+                    &mut pending,
+                    WriterSyncMode::None,
+                    &fatal_task,
+                    #[cfg(test)]
+                    &sync_hook,
+                    #[cfg(test)]
+                    &write_hook,
+                )
+                .await;
+            }
+            drop(file_opt.take());
+        });
+
+        Self {
+            tx,
+            retired,
+            sync_on_retire,
+            fatal_error,
+            done_rx,
+        }
+    }
+
+    fn check_fatal_or_retired(&self, transfer_id: &str) -> Result<()> {
+        if let Some(err) = self
+            .fatal_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Err(anyhow!(err));
+        }
+        if self.retired.load(Ordering::Acquire) {
+            return Err(anyhow!(
+                "upload {transfer_id} was superseded by a newer resume generation"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn write(&self, transfer_id: &str, data: bytes::Bytes) -> Result<()> {
+        self.check_fatal_or_retired(transfer_id)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.tx.send(WriterCmd::Write(data)).await.is_err() {
+            self.check_fatal_or_retired(transfer_id)?;
+            return Err(anyhow!(
+                "upload {transfer_id} was superseded by a newer resume generation"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush(&self, transfer_id: &str) -> Result<()> {
+        self.check_fatal_or_retired(transfer_id)?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(WriterCmd::Flush { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            self.check_fatal_or_retired(transfer_id)?;
+            return Err(anyhow!(
+                "upload {transfer_id} was superseded by a newer resume generation"
+            ));
+        }
+        match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => {
+                self.check_fatal_or_retired(transfer_id)?;
+                Err(anyhow!(
+                    "upload {transfer_id} was superseded by a newer resume generation"
+                ))
+            }
+        }
+    }
+
+    pub(crate) async fn write_and_sync(
+        &self,
+        transfer_id: &str,
+        data: bytes::Bytes,
+    ) -> Result<bool> {
+        self.check_fatal_or_retired(transfer_id)?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(WriterCmd::WriteAndSync {
+                data,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            self.check_fatal_or_retired(transfer_id)?;
+            return Err(anyhow!(
+                "upload {transfer_id} was superseded by a newer resume generation"
+            ));
+        }
+        match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => {
+                self.check_fatal_or_retired(transfer_id)?;
+                Err(anyhow!(
+                    "upload {transfer_id} was superseded by a newer resume generation"
+                ))
+            }
+        }
+    }
+
+    /// Retire this generation, drain all previously accepted writes to disk,
+    /// optionally run `sync_data()`, and wait until the OS file descriptor is
+    /// completely closed before returning. Safe to call multiple times;
+    /// propagates write or retirement sync failures rather than silently
+    /// returning `Ok(())`.
+    pub(crate) async fn retire_and_drain(&self, sync: bool) -> Result<()> {
+        if sync {
+            self.sync_on_retire.store(true, Ordering::Release);
+        }
+        self.retired.store(true, Ordering::Release);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let reply_res = if self
+            .tx
+            .send(WriterCmd::RetireAndDrain {
+                sync,
+                reply: reply_tx,
+            })
+            .await
+            .is_ok()
+        {
+            reply_rx.await.ok()
+        } else {
+            None
+        };
+        let mut done = self.done_rx.clone();
+        let _ = done.wait_for(|&d| d).await;
+        if let Some(res) = reply_res {
+            return res;
+        }
+        if let Some(err) = self
+            .fatal_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Err(anyhow!(err));
+        }
+        Ok(())
+    }
+
+    /// Flush all remaining coalesced bytes, run `sync_all()`, retire the
+    /// writer, and return the exact open `std::fs::File` for `files:end`
+    /// SHA-256 verification and atomic publication.
+    pub(crate) async fn finalize(&self, transfer_id: &str) -> Result<std::fs::File> {
+        self.check_fatal_or_retired(transfer_id)?;
+        self.retired.store(true, Ordering::Release);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(WriterCmd::Finalize { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            if let Some(err) = self
+                .fatal_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                return Err(anyhow!(err));
+            }
+            return Err(anyhow!(
+                "upload {transfer_id} was superseded by a newer resume generation"
+            ));
+        }
+        match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(err) = self
+                    .fatal_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    return Err(anyhow!(err));
+                }
+                Err(anyhow!(
+                    "upload {transfer_id} was superseded by a newer resume generation"
+                ))
+            }
+        }
+    }
+}
 
 /// rc.22 — staging-strategy flag. When `true`, all upload staging on
 /// Windows happens under `%PROGRAMDATA%\meshharbor\<segment>\staging\`
@@ -2322,6 +3013,7 @@ async fn sweep_orphans_dir_as(who: &FsAs, dir: PathBuf) -> (usize, usize) {
                     owner_scope,
                     active_gen: next_partial_gen(),
                     io_lock: Arc::new(Mutex::new(())),
+                    active_writer: None,
                 },
             );
         }
@@ -2868,7 +3560,9 @@ pub(crate) struct IncomingTransfer {
     pub id: String,
     pub expected: u64,
     pub received: u64,
-    pub file: File,
+    /// Generation-scoped single-owner writer holding the open staging `data`
+    /// file descriptor and coalesced write pipeline.
+    pub writer: GenerationWriter,
     /// Last byte count reported via files:progress. Progress is sent
     /// every ~256 KiB to keep the browser UI lively without flooding.
     pub last_progress: u64,
@@ -2883,11 +3577,11 @@ pub(crate) struct IncomingTransfer {
     /// rc.19: sanitized basename captured at begin time for the same
     /// reason as `dest_dir`.
     pub filename: String,
-    /// rc.19: byte count at the most recent `sync_data()` call. The
-    /// `chunk()` path advances this every [`FSYNC_THRESHOLD_BYTES`]
-    /// so kernel writeback is durable at the moment we ack progress
-    /// over the wire (B2 fix — survives msiexec TerminateProcess).
+    /// Highest byte offset confirmed durable by a successful `sync_data()`
+    /// call. Never advances when `sync_data()` returns `Err`.
     pub last_synced: u64,
+    /// Smart durability schedule (256 KiB early checkpoint, then 4 MiB / 500 ms).
+    pub sync_schedule: DurabilitySchedule,
     /// rc.19: folder-upload context preserved for end-time rename
     /// (used by `commit_partial` to recreate the directory tree).
     pub rel_path: Option<String>,
@@ -2902,7 +3596,7 @@ pub(crate) struct IncomingTransfer {
     /// writes, resume takeover, final verification, and atomic publication.
     pub io_lock: Arc<Mutex<()>>,
     /// rc.19: increments [`ACTIVE_TRANSFERS`] on creation, decrements
-    /// on drop. Last field so it drops AFTER `file` — guarantees the
+    /// on drop. Last field so it drops AFTER `writer` — guarantees the
     /// kernel page cache has reached the disk-flush queue before the
     /// updater sees `active == 0`.
     pub _active_guard: ActiveTransferGuard,
@@ -2967,6 +3661,12 @@ pub struct FilesHandler {
     /// cancels, and receipts across distinct share grants even when they map to
     /// the same OS account.
     scope_tag: Option<String>,
+    #[cfg(test)]
+    test_sync_hook: Arc<std::sync::Mutex<Option<TestSyncHook>>>,
+    #[cfg(test)]
+    test_write_hook: Arc<std::sync::Mutex<Option<TestWriteHook>>>,
+    #[cfg(test)]
+    test_clock: Arc<std::sync::Mutex<Option<TestClock>>>,
 }
 
 impl Default for FilesHandler {
@@ -2984,7 +3684,59 @@ impl FilesHandler {
             commit_gate: Arc::new(tokio::sync::RwLock::new(())),
             who: None,
             scope_tag: None,
+            #[cfg(test)]
+            test_sync_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            test_write_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            test_clock: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_sync_hook(&self, hook: Option<TestSyncHook>) {
+        *self.test_sync_hook.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_write_hook(&self, hook: Option<TestWriteHook>) {
+        *self
+            .test_write_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_clock(&self, clock: Option<TestClock>) {
+        *self.test_clock.lock().unwrap_or_else(|p| p.into_inner()) = clock;
+    }
+
+    fn now_instant(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(clock) = self
+            .test_clock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return clock();
+        }
+        std::time::Instant::now()
+    }
+
+    #[cfg(test)]
+    fn current_test_hooks(&self) -> (Option<TestSyncHook>, Option<TestWriteHook>) {
+        let sync = self
+            .test_sync_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let write = self
+            .test_write_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        (sync, write)
     }
 
     /// An unshared org channel bound to an explicit principal/org scope string
@@ -3142,6 +3894,7 @@ impl FilesHandler {
                     owner_scope: owner_scope.clone(),
                     active_gen: generation,
                     io_lock: io_lock.clone(),
+                    active_writer: None,
                 },
             );
             if let Ok(mut c) = COMMITTED_RECEIPTS.lock() {
@@ -3451,8 +4204,6 @@ impl FilesHandler {
             })
             .await?
         };
-        let file = File::from_std(file);
-
         let mut guard = self.incoming.lock().await;
         if let Err(ended_err) = self.refuse_if_ended() {
             drop(guard);
@@ -3472,8 +4223,18 @@ impl FilesHandler {
                 .await;
             return Err(ended_err);
         }
+        #[cfg(test)]
+        let (test_sync_hook, test_write_hook) = self.current_test_hooks();
+        let writer = GenerationWriter::spawn(
+            file,
+            #[cfg(test)]
+            test_sync_hook,
+            #[cfg(test)]
+            test_write_hook,
+        );
         // Update the claimed registry entry with the resolved `meta_path` and
-        // disarm the RAII cleanup guard ONLY once session is confirmed active.
+        // active generation writer, and disarm the RAII cleanup guard ONLY once
+        // session is confirmed active.
         if let Ok(mut g) = PARTIAL_REGISTRY.lock() {
             g.insert(
                 reg_key,
@@ -3483,35 +4244,43 @@ impl FilesHandler {
                     owner_scope,
                     active_gen: generation,
                     io_lock: io_lock.clone(),
+                    active_writer: Some(writer.clone()),
                 },
             );
         }
         claim_guard.key = None;
-        if guard.is_some() {
-            // Drop any abandoned in-flight handle on THIS DC.
-        }
-        *guard = Some(IncomingTransfer {
+        let abandoned = guard.replace(IncomingTransfer {
             id,
             expected,
             received: 0,
-            file,
+            writer,
             last_progress: 0,
             partial_dir,
             dest_dir: target_dir,
             filename,
             last_synced: 0,
+            sync_schedule: DurabilitySchedule::new(0, self.now_instant()),
             rel_path: rel_path.map(|s| s.to_string()),
             who,
             generation,
             io_lock: io_lock.clone(),
             _active_guard: ActiveTransferGuard::new(),
         });
+        drop(guard);
+        if let Some(old) = abandoned {
+            let _ = old.writer.retire_and_drain(false).await;
+        }
         Ok(reserved_final)
     }
 
     /// Append binary data to the active incoming transfer. Acquires the
     /// per-transfer `io_lock` and verifies writer generation so a superseded
     /// DC handle can NEVER mutate a staging file after takeover or publication.
+    ///
+    /// Writes are coalesced into [`UPLOAD_WRITE_COALESCE_BYTES`] blocks via the
+    /// generation's single-owner [`GenerationWriter`], and `sync_data()` follows
+    /// [`DurabilitySchedule`] (256 KiB early checkpoint, then every 4 MiB or
+    /// 500 ms). `last_synced` ONLY advances after `sync_data()` returns `Ok(())`.
     pub async fn chunk(&self, data: &[u8]) -> Result<Option<ChunkProgress>> {
         let owner_scope = self.owner_scope();
         let mut guard = self.incoming.lock().await;
@@ -3533,24 +4302,27 @@ impl FilesHandler {
                 }
             }
         }
-        state.received = state.received.saturating_add(data.len() as u64);
-        if state.received > state.expected {
+        let next_received = state.received.saturating_add(data.len() as u64);
+        if next_received > state.expected {
             return Err(anyhow!(
                 "received {} bytes, expected {}",
-                state.received,
+                next_received,
                 state.expected
             ));
         }
-        state.file.write_all(data).await?;
-        // Drain Tokio's background `spawn_blocking` write before releasing
-        // `_io_guard` so a concurrent resume takeover can never race a pending
-        // kernel write on the old descriptor.
-        state.file.flush().await?;
-        if state.received - state.last_synced >= FSYNC_THRESHOLD_BYTES {
-            if let Err(e) = state.file.sync_data().await {
-                tracing::debug!(%e, "files: sync_data failed; will retry next window");
-            }
-            state.last_synced = state.received;
+        let now = self.now_instant();
+        let payload = bytes::Bytes::copy_from_slice(data);
+        if state.sync_schedule.should_sync(next_received, now) {
+            let sync_ok = state.writer.write_and_sync(&state.id, payload).await?;
+            let after_sync = self.now_instant();
+            state.received = next_received;
+            state
+                .sync_schedule
+                .record_sync_result(next_received, after_sync, sync_ok);
+            state.last_synced = state.sync_schedule.last_synced;
+        } else {
+            state.writer.write(&state.id, payload).await?;
+            state.received = next_received;
         }
         let progress = if state.received - state.last_progress >= 256 * 1024 {
             state.last_progress = state.received;
@@ -3601,7 +4373,7 @@ impl FilesHandler {
         self.refuse_if_ended()?;
         let owner_scope = self.owner_scope();
         let mut guard = self.incoming.lock().await;
-        let Some(mut state) = guard.take() else {
+        let Some(state) = guard.take() else {
             return Err(anyhow!("no active transfer to end"));
         };
         if state.id != id {
@@ -3618,25 +4390,55 @@ impl FilesHandler {
         // resume can touch this inode during verification or commit.
         let io_lock = state.io_lock.clone();
         let _io_guard = io_lock.lock().await;
-        self.refuse_if_ended()?;
         let reg_key = (owner_scope.clone(), state.id.clone());
-        {
-            let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            match g.get(&reg_key) {
-                Some(reg_entry) if reg_entry.active_gen == state.generation => {}
-                _ => {
-                    return Err(anyhow!(
-                        "upload {id} was superseded by a newer resume generation"
-                    ));
-                }
+        if let Err(ended_err) = self.refuse_if_ended() {
+            // Session terminated after `incoming` was taken: unregister this
+            // generation's strong writer handle from PARTIAL_REGISTRY and drain/
+            // retire the writer so its task and OS fd are released cleanly.
+            if let Ok(mut g) = PARTIAL_REGISTRY.lock()
+                && let Some(entry) = g.get_mut(&reg_key)
+                && entry.active_gen == state.generation
+            {
+                entry.active_writer = None;
             }
+            let _ = state.writer.retire_and_drain(false).await;
+            return Err(ended_err);
         }
-        state.file.flush().await?;
-        state
-            .file
-            .sync_all()
+        let is_active_gen = {
+            let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&reg_key)
+                .is_some_and(|reg_entry| reg_entry.active_gen == state.generation)
+        };
+        if !is_active_gen {
+            let _ = state.writer.retire_and_drain(false).await;
+            return Err(anyhow!(
+                "upload {id} was superseded by a newer resume generation"
+            ));
+        }
+        // Flush all coalesced bytes + mandatory `sync_all()` commit barrier on
+        // the generation's single-owner writer, and reclaim the exact open OS
+        // descriptor (`O_RDWR` / read+write) into `who.run` so SHA-256
+        // verification reads THIS exact verified handle (zero blocking pathname
+        // reopen, zero FIFO hang, zero swap TOCTOU), captures its OS file
+        // identity, and closes right before atomic no-replace publication.
+        let finalize_res = state
+            .writer
+            .finalize(&state.id)
             .await
-            .context("flushing upload data to disk before verification")?;
+            .context("flushing upload data to disk before verification");
+        if let Ok(mut g) = PARTIAL_REGISTRY.lock()
+            && let Some(entry) = g.get_mut(&reg_key)
+            && entry.active_gen == state.generation
+        {
+            entry.active_writer = None;
+        }
+        let std_file = match finalize_res {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = state.writer.retire_and_drain(false).await;
+                return Err(e);
+            }
+        };
         if state.received != state.expected {
             return Err(anyhow!(
                 "short transfer: received {} of {} bytes",
@@ -3644,12 +4446,6 @@ impl FilesHandler {
                 state.expected
             ));
         }
-        // Retain the exact open OS handle (`O_RDWR` / read+write) into `who.run`
-        // so SHA-256 verification reads THIS exact verified descriptor (zero
-        // blocking pathname reopen, zero FIFO hang, zero swap TOCTOU), captures
-        // its OS file identity (`(dev, ino)` on Unix / `(vol, index)` on Windows),
-        // and closes right before atomic no-replace publication.
-        let std_file = state.file.into_std().await;
 
         let (dest_dir, filename, rel, partial_dir, expected_bytes, id_for_tmp) = (
             state.dest_dir.clone(),
@@ -3814,13 +4610,20 @@ impl FilesHandler {
     }
 
     /// Drop any in-flight incoming transfer (DC closed mid-upload).
-    /// The staging dir is left on disk so a future `files:resume`
-    /// can pick up where it left off. The 24h orphan sweep at the
-    /// next agent startup cleans abandoned partials. Browser-driven
-    /// `files:cancel` (rc.19 P2) deletes the staging dir immediately.
+    /// Drains and closes the generation's single-owner writer so all previously
+    /// accepted coalesced bytes land on disk and no stale descriptor stays open.
+    /// The staging dir is left on disk so a future `files:resume` can pick up
+    /// where it left off. The 24h orphan sweep at the next agent startup cleans
+    /// abandoned partials. Browser-driven `files:cancel` (rc.19 P2) deletes the
+    /// staging dir immediately.
     pub async fn abort(&self) {
-        let mut guard = self.incoming.lock().await;
-        *guard = None;
+        let taken = {
+            let mut guard = self.incoming.lock().await;
+            guard.take()
+        };
+        if let Some(state) = taken {
+            let _ = state.writer.retire_and_drain(false).await;
+        }
     }
 
     /// The session is over: drop an upload's state (its file closes; the
@@ -3856,16 +4659,22 @@ impl FilesHandler {
     /// browser's reconnect budget is exhausted. Returns true when an
     /// upload matched the id (caller logs this for audit clarity).
     pub async fn cancel_incoming(&self, id: &str) -> bool {
-        // First clear in-flight state if it matches.
-        let mut cleared_state = false;
-        {
+        // First clear in-flight state if it matches and capture generation A's
+        // ID BEFORE awaiting retirement of generation A's writer so a
+        // concurrent resume installing replacement generation B can never be
+        // mistaken for A and deleted.
+        let taken_local = {
             let mut guard = self.incoming.lock().await;
-            if let Some(state) = guard.as_ref()
-                && state.id == id
-            {
-                *guard = None;
-                cleared_state = true;
+            if guard.as_ref().is_some_and(|state| state.id == id) {
+                guard.take()
+            } else {
+                None
             }
+        };
+        let cleared_state = taken_local.is_some();
+        let expected_local_gen = taken_local.as_ref().map(|state| state.generation);
+        if let Some(state) = taken_local {
+            let _ = state.writer.retire_and_drain(false).await;
         }
         // Remove the staging dir if known via the registry. Even if
         // in-flight state didn't match, a partial from a previous DC
@@ -3881,31 +4690,39 @@ impl FilesHandler {
                 Err(_) => return cleared_state,
             };
             g.get(&reg_key).and_then(|e| {
+                if let Some(orig_gen) = expected_local_gen
+                    && e.active_gen != orig_gen
+                {
+                    return None;
+                }
                 e.meta_path.parent().map(|p| {
                     (
                         p.to_path_buf(),
                         e.who.clone(),
                         e.io_lock.clone(),
-                        e.active_gen,
+                        expected_local_gen.unwrap_or(e.active_gen),
                     )
                 })
             })
         };
-        if let Some((dir, who, io_lock, snapped_gen)) = staging {
+        if let Some((dir, who, io_lock, expected_gen)) = staging {
             let _io_guard = io_lock.lock().await;
-            let removed_matching_gen = {
+            let removed_writer = {
                 if let Ok(mut g) = PARTIAL_REGISTRY.lock()
                     && g.get(&reg_key)
-                        .is_some_and(|e| e.active_gen == snapped_gen)
+                        .is_some_and(|e| e.active_gen == expected_gen)
                 {
-                    g.remove(&reg_key);
-                    true
+                    let entry = g.remove(&reg_key);
+                    Some(entry.and_then(|e| e.active_writer))
                 } else {
-                    false
+                    None
                 }
             };
-            if !removed_matching_gen {
+            let Some(prev_writer) = removed_writer else {
                 return cleared_state;
+            };
+            if let Some(w) = prev_writer {
+                let _ = w.retire_and_drain(false).await;
             }
             // FR-97 P3d — removed as whoever staged it, verifying pinned
             // `meta.json.owner_scope == caller_scope` before unlinking so a
@@ -3989,7 +4806,11 @@ impl FilesHandler {
                     let received = active.received;
                     let data_path = active.partial_dir.join("data");
                     let who = active.who.clone();
+                    let writer = active.writer.clone();
                     drop(guard);
+                    // Ensure all coalesced bytes for this active transfer have
+                    // reached the OS file before hashing [0, received).
+                    writer.flush(id).await?;
                     let prefix_sha256 = if received > 0 {
                         Some(
                             who.run(move || sha256_file_prefix(&data_path, received))
@@ -4140,6 +4961,7 @@ impl FilesHandler {
                             owner_scope: caller_scope.clone(),
                             active_gen: next_partial_gen(),
                             io_lock: Arc::new(Mutex::new(())),
+                            active_writer: None,
                         })
                         .io_lock
                         .clone()
@@ -4148,10 +4970,20 @@ impl FilesHandler {
             }
         };
 
-        // Acquire the per-transfer `io_lock` BEFORE reading/hashing/truncating so
-        // any in-flight `chunk()` on a dropped DC drains completely before
-        // truncation and generation bump.
+        // Acquire the per-transfer `io_lock` BEFORE retiring the prior
+        // generation or reading/hashing/truncating so any in-flight writer on
+        // an older DC drains, flushes, syncs, and closes its descriptor
+        // completely before the new generation touches disk.
         let _io_guard = io_lock.lock().await;
+        let prev_writer = {
+            let mut g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            g.get_mut(&reg_key).and_then(|e| e.active_writer.take())
+        };
+        if let Some(prev) = prev_writer {
+            prev.retire_and_drain(true)
+                .await
+                .context("draining and syncing prior upload generation before resume")?;
+        }
         let id_for_log = id.to_string();
         let expected_scope = caller_scope.clone();
         let meta_path_for_reg = meta_path.clone();
@@ -4165,6 +4997,10 @@ impl FilesHandler {
                 .ok(),
             Err(_) => None,
         };
+        #[cfg(test)]
+        let (test_sync_hook, test_write_hook) = self.current_test_hooks();
+        #[cfg(test)]
+        let post_trunc_sync_hook = test_sync_hook.clone();
         let (meta, partial_dir, accepted, prefix_sha256, file) = who
             .run(move || {
                 let partial_dir = meta_path
@@ -4375,6 +5211,20 @@ impl FilesHandler {
                     df.set_len(accepted).with_context(|| {
                         format!("truncating {}/data to {accepted}", partial_dir.display())
                     })?;
+                    #[cfg(test)]
+                    let sync_res = if let Some(ref hook) = post_trunc_sync_hook {
+                        hook(&df)
+                    } else {
+                        df.sync_data()
+                    };
+                    #[cfg(not(test))]
+                    let sync_res = df.sync_data();
+                    sync_res.with_context(|| {
+                        format!(
+                            "syncing truncated {}/data at {accepted}",
+                            partial_dir.display()
+                        )
+                    })?;
                     df.seek(SeekFrom::End(0)).with_context(|| {
                         format!("seeking {}/data to end", partial_dir.display())
                     })?;
@@ -4510,6 +5360,17 @@ impl FilesHandler {
                     df.set_len(accepted).with_context(|| {
                         format!("truncating {} to {accepted}", data_path.display())
                     })?;
+                    #[cfg(test)]
+                    let sync_res = if let Some(ref hook) = post_trunc_sync_hook {
+                        hook(&df)
+                    } else {
+                        df.sync_data()
+                    };
+                    #[cfg(not(test))]
+                    let sync_res = df.sync_data();
+                    sync_res.with_context(|| {
+                        format!("syncing truncated {} at {accepted}", data_path.display())
+                    })?;
                     df.seek(SeekFrom::End(0)).with_context(|| {
                         format!("seeking {} to end", data_path.display())
                     })?;
@@ -4517,16 +5378,23 @@ impl FilesHandler {
                 }
             })
             .await?;
-        let file = File::from_std(file);
 
         let generation = next_partial_gen();
         let mut guard = self.incoming.lock().await;
         self.refuse_if_ended()?;
         if guard.is_some() {
+            drop(file);
             return Err(anyhow!(
                 "files:resume {id} but another transfer is in-flight on this DC"
             ));
         }
+        let writer = GenerationWriter::spawn(
+            file,
+            #[cfg(test)]
+            test_sync_hook,
+            #[cfg(test)]
+            test_write_hook,
+        );
         if let Ok(mut g) = PARTIAL_REGISTRY.lock() {
             g.insert(
                 reg_key,
@@ -4536,6 +5404,7 @@ impl FilesHandler {
                     owner_scope: caller_scope,
                     active_gen: generation,
                     io_lock: io_lock.clone(),
+                    active_writer: Some(writer.clone()),
                 },
             );
         }
@@ -4543,12 +5412,13 @@ impl FilesHandler {
             id: id.to_string(),
             expected: meta.expected_size,
             received: accepted,
-            file,
+            writer,
             last_progress: accepted,
             partial_dir,
             dest_dir: meta.dest_dir.clone(),
             filename: meta.filename.clone(),
             last_synced: accepted,
+            sync_schedule: DurabilitySchedule::new(accepted, self.now_instant()),
             rel_path: meta.rel_path.clone(),
             who,
             generation,
@@ -6501,11 +7371,30 @@ fn default_download_dir(log: bool) -> Result<PathBuf> {
 /// Maximum concurrent child upload stripes per transfer (`1..=MAX_UPLOAD_CHILD_STRIPES`).
 pub const MAX_UPLOAD_CHILD_STRIPES: u8 = 8;
 
-/// Default SCTP `a_rwnd` advertised on upload-only child PeerConnections.
+/// Default SCTP `a_rwnd` advertised on upload-only child PeerConnections
+/// (4 MiB on non-constrained hosts; constrained transports keep 1 MiB).
 /// Coordinated with the application-layer credit window so the browser's SCTP
 /// sender can fill a high-BDP WAN path when healthy while remaining bounded by
 /// receiver credit grants.
-pub const UPLOAD_CHILD_SCTP_RWND_BYTES: u32 = 1024 * 1024;
+pub const UPLOAD_CHILD_SCTP_RWND_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Default SCTP `a_rwnd` advertised on primary remote-control PeerConnections
+/// on non-constrained hosts (4 MiB).
+pub const PRIMARY_SCTP_RWND_BYTES: u32 = 4 * 1024 * 1024;
+
+/// SCTP `a_rwnd` advertised on constrained (relay-TCP / relay-only) transports
+/// (1 MiB) so relay buffering stays tight.
+pub const CONSTRAINED_SCTP_RWND_BYTES: u32 = 1024 * 1024;
+
+/// Select the SCTP receive window (`a_rwnd`) for a transport path:
+/// 4 MiB on non-constrained hosts, 1 MiB on constrained relay paths.
+pub const fn sctp_rwnd_for_transport(constrained: bool) -> u32 {
+    if constrained {
+        CONSTRAINED_SCTP_RWND_BYTES
+    } else {
+        PRIMARY_SCTP_RWND_BYTES
+    }
+}
 
 /// Maximum chunk size requested by the receiver credit controller.
 pub const UPLOAD_CREDIT_CHUNK_BYTES: u64 = 16 * 1024;
@@ -11962,5 +12851,965 @@ mod x14_child_upload_tests {
             err.to_string().contains("revoked"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn durability_schedule_cadence_early_256k_sustained_4m_500ms_and_error_hold() {
+        let t0 = std::time::Instant::now();
+        let mut sched = DurabilitySchedule::new(0, t0);
+
+        // Below 256 KiB early checkpoint: never triggers.
+        assert!(!sched.should_sync(16 * 1024, t0));
+        assert!(!sched.should_sync(FSYNC_THRESHOLD_BYTES - 1, t0));
+        assert!(sched.should_sync(FSYNC_THRESHOLD_BYTES, t0));
+
+        // Inject sync_data failure at 256 KiB: last_synced MUST stay 0!
+        sched.record_sync_result(FSYNC_THRESHOLD_BYTES, t0, false);
+        assert_eq!(sched.last_synced, 0);
+        // No immediate storm retry on the next 16 KiB packet.
+        assert!(!sched.should_sync(FSYNC_THRESHOLD_BYTES + 16 * 1024, t0));
+        // Retries at next +256 KiB window (or 500 ms).
+        assert!(sched.should_sync(
+            FSYNC_THRESHOLD_BYTES + 16 * 1024,
+            t0 + SUSTAINED_FSYNC_INTERVAL
+        ));
+        assert!(sched.should_sync(2 * FSYNC_THRESHOLD_BYTES, t0));
+
+        // Retry succeeds at 512 KiB -> enters sustained 4 MiB / 500 ms mode.
+        let t1 = t0 + std::time::Duration::from_millis(20);
+        sched.record_sync_result(2 * FSYNC_THRESHOLD_BYTES, t1, true);
+        assert_eq!(sched.last_synced, 2 * FSYNC_THRESHOLD_BYTES);
+
+        // Sustained mode: < 4 MiB and < 500 ms does NOT sync.
+        let before_4m = 2 * FSYNC_THRESHOLD_BYTES + SUSTAINED_FSYNC_THRESHOLD_BYTES - 16 * 1024;
+        assert!(!sched.should_sync(before_4m, t1 + std::time::Duration::from_millis(100)));
+        // Crossing +4 MiB triggers sync immediately even when < 500 ms.
+        let at_4m = 2 * FSYNC_THRESHOLD_BYTES + SUSTAINED_FSYNC_THRESHOLD_BYTES;
+        assert!(sched.should_sync(at_4m, t1 + std::time::Duration::from_millis(100)));
+
+        // Record successful 4 MiB sync.
+        let t2 = t1 + std::time::Duration::from_millis(100);
+        sched.record_sync_result(at_4m, t2, true);
+        assert_eq!(sched.last_synced, at_4m);
+
+        // Slow-link time trigger: +16 KiB at 499 ms does NOT sync, at 500 ms DOES sync.
+        assert!(!sched.should_sync(at_4m + 16 * 1024, t2 + std::time::Duration::from_millis(499)));
+        assert!(sched.should_sync(at_4m + 16 * 1024, t2 + SUSTAINED_FSYNC_INTERVAL));
+
+        // Failure in sustained mode MUST NOT advance last_synced either.
+        let t3 = t2 + SUSTAINED_FSYNC_INTERVAL;
+        sched.record_sync_result(at_4m + 16 * 1024, t3, false);
+        assert_eq!(sched.last_synced, at_4m);
+        // Succeeds on next window.
+        let t4 = t3 + SUSTAINED_FSYNC_INTERVAL;
+        assert!(sched.should_sync(at_4m + 32 * 1024, t4));
+        sched.record_sync_result(at_4m + 32 * 1024, t4, true);
+        assert_eq!(sched.last_synced, at_4m + 32 * 1024);
+    }
+
+    #[tokio::test]
+    async fn last_synced_does_not_advance_when_sync_data_fails() {
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let dest_dir = test_upload_tempdir();
+        let dest = dest_dir.path().to_path_buf();
+        let h = FilesHandler::new();
+        let sync_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_hook = sync_calls.clone();
+        h.set_test_sync_hook(Some(Arc::new(move |file| {
+            let n = calls_for_hook.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 2 {
+                Err(std::io::Error::other("injected sync_data failure"))
+            } else {
+                file.sync_data()
+            }
+        })));
+
+        let id = format!(
+            "v72-sync-err-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let total = 1024 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        let expected_sha = sha256_hex(&payload);
+        h.begin(
+            id.clone(),
+            "sync-err.bin".into(),
+            total as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin");
+
+        // 1. Send first 256 KiB -> sync attempt #1 fails -> last_synced MUST remain 0.
+        for chunk in payload[..256 * 1024].chunks(64 * 1024) {
+            h.chunk(chunk).await.expect("chunk");
+        }
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+        {
+            let guard = h.incoming.lock().await;
+            let state = guard.as_ref().expect("active state");
+            assert_eq!(
+                state.last_synced, 0,
+                "last_synced MUST NOT advance when sync_data fails"
+            );
+            assert_eq!(state.received, 256 * 1024);
+        }
+
+        // 2. One extra 16 KiB packet does NOT storm sync_data.
+        h.chunk(&payload[256 * 1024..256 * 1024 + 16 * 1024])
+            .await
+            .expect("chunk");
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Complete next 256 KiB window (to 512 KiB) -> attempt #2 fails -> still 0.
+        for chunk in payload[256 * 1024 + 16 * 1024..512 * 1024].chunks(16 * 1024) {
+            h.chunk(chunk).await.expect("chunk");
+        }
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        {
+            let guard = h.incoming.lock().await;
+            assert_eq!(guard.as_ref().expect("active state").last_synced, 0);
+        }
+
+        // 4. Complete next 256 KiB window (to 768 KiB) -> attempt #3 succeeds -> advances!
+        for chunk in payload[512 * 1024..768 * 1024].chunks(16 * 1024) {
+            h.chunk(chunk).await.expect("chunk");
+        }
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+        {
+            let guard = h.incoming.lock().await;
+            assert_eq!(
+                guard.as_ref().expect("active state").last_synced,
+                768 * 1024
+            );
+        }
+
+        // 5. Final 256 KiB + verified commit succeeds byte-for-byte.
+        for chunk in payload[768 * 1024..].chunks(16 * 1024) {
+            h.chunk(chunk).await.expect("chunk");
+        }
+        let (final_path, bytes, sha) = h
+            .end_verified(&id, Some(&expected_sha))
+            .await
+            .expect("end_verified");
+        assert_eq!(bytes, total as u64);
+        assert_eq!(sha, expected_sha);
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn generation_takeover_barrier_drains_old_writer_before_new_generation_proceeds() {
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let dest_dir = test_upload_tempdir();
+        let dest = dest_dir.path().to_path_buf();
+
+        let part1: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        let part2: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+        let part3: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 23 + 11) & 0xff) as u8).collect();
+        let mut prefix_512k = Vec::with_capacity(part1.len() + part2.len());
+        prefix_512k.extend_from_slice(&part1);
+        prefix_512k.extend_from_slice(&part2);
+        let mut full = prefix_512k.clone();
+        full.extend_from_slice(&part3);
+        let prefix_sha = sha256_hex(&prefix_512k);
+        let full_sha = sha256_hex(&full);
+
+        // Deterministic gate that lets the first 256 KiB early-sync write finish,
+        // then pauses generation 1's SECOND (pipelined, non-sync!) coalesced
+        // 256 KiB write INSIDE `spawn_blocking` AFTER `chunk()` has already
+        // returned and released `io_lock`. Generation 2's takeover MUST still
+        // block inside `retire_and_drain(true)` until that background write
+        // finishes, syncs, and closes its descriptor!
+        struct GateReleaseGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl GateReleaseGuard {
+            fn release(&self) {
+                let (mu, cv) = &*self.0;
+                *mu.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                cv.notify_all();
+            }
+        }
+        impl Drop for GateReleaseGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        let write_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let write2_entered = Arc::new(tokio::sync::Notify::new());
+        let write2_finished = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate_guard = GateReleaseGuard(release_gate.clone());
+        let sync_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let wc_hook = write_count.clone();
+        let entered_hook = write2_entered.clone();
+        let finished_hook = write2_finished.clone();
+        let gate_hook = release_gate.clone();
+        let sync_hook_cnt = sync_count.clone();
+
+        let h1 = FilesHandler::new();
+        // Decouple from wall-clock 500 ms sync timing so slow disk syncs in
+        // phase 1 can never cause phase 2 to enter `write_and_sync()` before
+        // the test releases the write gate.
+        let fixed_now = std::time::Instant::now();
+        h1.set_test_clock(Some(Arc::new(move || fixed_now)));
+        h1.set_test_write_hook(Some(Arc::new(move |file, buf| {
+            use std::io::Write as _;
+            let call = wc_hook.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 2 {
+                entered_hook.notify_one();
+                let (mu, cv) = &*gate_hook;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut released = mu.lock().unwrap_or_else(|p| p.into_inner());
+                while !*released {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "test write gate timed out after 5s",
+                        ));
+                    }
+                    let (guard, wait_res) =
+                        cv.wait_timeout(released, rem).unwrap_or_else(|p| p.into_inner());
+                    released = guard;
+                    if wait_res.timed_out() && !*released {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "test write gate timed out after 5s",
+                        ));
+                    }
+                }
+                file.write_all(buf)?;
+                finished_hook.store(true, Ordering::SeqCst);
+                Ok(())
+            } else {
+                file.write_all(buf)
+            }
+        })));
+        h1.set_test_sync_hook(Some(Arc::new(move |file| {
+            sync_hook_cnt.fetch_add(1, Ordering::SeqCst);
+            file.sync_data()
+        })));
+
+        let id = format!(
+            "v72-takeover-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        h1.begin(
+            id.clone(),
+            "takeover.bin".into(),
+            full.len() as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin");
+
+        // Phase 1: send first 256 KiB -> early sync completes cleanly (sync #1).
+        for c in part1.chunks(16 * 1024) {
+            h1.chunk(c).await.expect("gen1 part1 chunk");
+        }
+        assert_eq!(sync_count.load(Ordering::SeqCst), 1);
+
+        // Phase 2: send next 256 KiB -> sustained mode (4 MiB cadence) with
+        // pinned test clock, so EVERY `h1.chunk()` returns immediately and
+        // releases `io_lock`, while the background single-owner writer
+        // coalesces and enters blocking write #2!
+        for c in part2.chunks(16 * 1024) {
+            h1.chunk(c).await.expect("gen1 part2 chunk");
+        }
+
+        // Wait until generation 1's background writer is paused INSIDE write #2.
+        tokio::time::timeout(std::time::Duration::from_secs(3), write2_entered.notified())
+            .await
+            .expect("gen1 background writer entered blocking write #2");
+        assert!(!write2_finished.load(Ordering::SeqCst));
+
+        // Concurrently start generation 2 resume takeover on a new DC handler!
+        // `io_lock` is NOT held by h1, so takeover MUST block specifically on
+        // `prev_writer.retire_and_drain(true)`!
+        let h2 = FilesHandler::new();
+        let id_for_h2 = id.clone();
+        let prefix_for_h2 = prefix_sha.clone();
+        let mut takeover_task = tokio::spawn(async move {
+            h2.resume_incoming_verified(&id_for_h2, 512 * 1024, Some(&prefix_for_h2))
+                .await
+                .map(|acc| (h2, acc))
+        });
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut takeover_task)
+                .await
+                .is_err(),
+            "generation 2 takeover MUST block until generation 1 background writer drains"
+        );
+        assert!(!write2_finished.load(Ordering::SeqCst));
+
+        // Release generation 1's background write -> gen1 finishes, runs mandatory
+        // takeover `sync_data()` (sync #2), closes fd, and gen2 takes over cleanly!
+        gate_guard.release();
+        let (h2, accepted) = tokio::time::timeout(std::time::Duration::from_secs(3), takeover_task)
+            .await
+            .expect("takeover completed after drain")
+            .expect("takeover join")
+            .expect("takeover ok");
+
+        assert!(write2_finished.load(Ordering::SeqCst));
+        assert!(
+            sync_count.load(Ordering::SeqCst) >= 2,
+            "takeover barrier must sync generation 1 before gen2 proceeds (got {})",
+            sync_count.load(Ordering::SeqCst)
+        );
+        assert_eq!(accepted.accepted_offset, 512 * 1024);
+        assert_eq!(accepted.prefix_sha256.as_deref(), Some(prefix_sha.as_str()));
+
+        // Any subsequent write from superseded generation 1 MUST be rejected!
+        let stale_err = h1
+            .chunk(b"stale-gen1-bytes")
+            .await
+            .err()
+            .expect("superseded generation 1 must be rejected");
+        assert!(
+            stale_err.to_string().contains("superseded"),
+            "unexpected error: {stale_err}"
+        );
+
+        // Generation 2 finishes cleanly and commits the exact verified file.
+        for c in part3.chunks(16 * 1024) {
+            h2.chunk(c).await.expect("gen2 chunk");
+        }
+        let (final_path, bytes, sha) = h2
+            .end_verified(&id, Some(&full_sha))
+            .await
+            .expect("gen2 end_verified");
+        assert_eq!(bytes, full.len() as u64);
+        assert_eq!(sha, full_sha);
+        assert_eq!(std::fs::read(&final_path).unwrap(), full);
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn sync_cadence_end_to_end_early_256k_sustained_4m_500ms_and_final_commit() {
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let dest_dir = test_upload_tempdir();
+        let dest = dest_dir.path().to_path_buf();
+        let h = FilesHandler::new();
+
+        let sync_offsets = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let offsets_hook = sync_offsets.clone();
+        h.set_test_sync_hook(Some(Arc::new(move |file| {
+            let len = file.metadata()?.len();
+            file.sync_data()?;
+            offsets_hook.lock().unwrap().push(len);
+            Ok(())
+        })));
+
+        let id = format!(
+            "v72-cadence-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let total = 5 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+        let expected_sha = sha256_hex(&payload);
+        h.begin(
+            id.clone(),
+            "cadence.bin".into(),
+            total as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin");
+
+        // Pump 4 MiB + 512 KiB in 16 KiB packets without sleeping:
+        // Expect EXACTLY 2 sync_data() calls:
+        //   1) Early checkpoint at 256 KiB
+        //   2) Sustained checkpoint at 256 KiB + 4 MiB = 4,456,448 B
+        // (Zero per-256-KiB storm in between!)
+        let phase1_end = 4 * 1024 * 1024 + 512 * 1024;
+        for chunk in payload[..phase1_end].chunks(16 * 1024) {
+            h.chunk(chunk).await.expect("phase1 chunk");
+        }
+        {
+            let recorded = sync_offsets.lock().unwrap().clone();
+            assert_eq!(
+                recorded,
+                vec![
+                    FSYNC_THRESHOLD_BYTES,
+                    FSYNC_THRESHOLD_BYTES + SUSTAINED_FSYNC_THRESHOLD_BYTES
+                ],
+                "expected early 256 KiB + sustained 4 MiB syncs only, got {recorded:?}"
+            );
+            let guard = h.incoming.lock().await;
+            assert_eq!(
+                guard.as_ref().unwrap().last_synced,
+                FSYNC_THRESHOLD_BYTES + SUSTAINED_FSYNC_THRESHOLD_BYTES
+            );
+        }
+
+        // Wait past 500 ms sustained time interval, then send 16 KiB -> must trigger sync #3!
+        tokio::time::sleep(std::time::Duration::from_millis(520)).await;
+        h.chunk(&payload[phase1_end..phase1_end + 16 * 1024])
+            .await
+            .expect("time-triggered chunk");
+        {
+            let recorded = sync_offsets.lock().unwrap().clone();
+            assert_eq!(
+                recorded.len(),
+                3,
+                "expected 500 ms interval to trigger 3rd sync_data, got {recorded:?}"
+            );
+            assert_eq!(recorded[2], (phase1_end + 16 * 1024) as u64);
+        }
+
+        // Finish remaining bytes and commit atomically with SHA-256 verification.
+        for chunk in payload[phase1_end + 16 * 1024..].chunks(16 * 1024) {
+            h.chunk(chunk).await.expect("final chunks");
+        }
+        let (final_path, bytes, sha) = h
+            .end_verified(&id, Some(&expected_sha))
+            .await
+            .expect("end_verified");
+        assert_eq!(bytes, total as u64);
+        assert_eq!(sha, expected_sha);
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+    }
+
+    #[test]
+    fn sctp_rwnd_constants_match_transport_profiles() {
+        assert_eq!(PRIMARY_SCTP_RWND_BYTES, 4 * 1024 * 1024);
+        assert_eq!(UPLOAD_CHILD_SCTP_RWND_BYTES, 4 * 1024 * 1024);
+        assert_eq!(CONSTRAINED_SCTP_RWND_BYTES, 1024 * 1024);
+        assert_eq!(sctp_rwnd_for_transport(false), 4 * 1024 * 1024);
+        assert_eq!(sctp_rwnd_for_transport(true), 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn resume_fails_closed_when_retirement_or_post_truncation_sync_fails() {
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let dest_dir = test_upload_tempdir();
+        let dest = dest_dir.path().to_path_buf();
+
+        let total = 768 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        let full_sha = sha256_hex(&payload);
+
+        // Case 1: Retirement `sync_data()` fails during takeover -> resume MUST
+        // fail closed instead of acknowledging durability (`last_synced = accepted`).
+        let h1 = FilesHandler::new();
+        let fixed_now = std::time::Instant::now();
+        h1.set_test_clock(Some(Arc::new(move || fixed_now)));
+        let sync_calls_1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc1 = sync_calls_1.clone();
+        h1.set_test_sync_hook(Some(Arc::new(move |file| {
+            let n = sc1.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                file.sync_data()
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected retirement sync_data failure",
+                ))
+            }
+        })));
+
+        let id1 = format!(
+            "v72-retire-sync-fail-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        h1.begin(
+            id1.clone(),
+            "retire-fail.bin".into(),
+            total as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin id1");
+        for c in payload[..512 * 1024].chunks(16 * 1024) {
+            h1.chunk(c).await.expect("chunk id1");
+        }
+        assert_eq!(sync_calls_1.load(Ordering::SeqCst), 1);
+
+        let h2 = FilesHandler::new();
+        let retire_err = h2
+            .resume_incoming_verified(&id1, 512 * 1024, None)
+            .await
+            .expect_err("resume must fail when prior generation retirement sync fails");
+        assert!(
+            retire_err
+                .to_string()
+                .contains("draining and syncing prior upload generation"),
+            "unexpected error: {retire_err:#}"
+        );
+        assert!(
+            h2.incoming.lock().await.is_none(),
+            "failed takeover must not install replacement generation"
+        );
+        assert_eq!(sync_calls_1.load(Ordering::SeqCst), 2);
+        let _ = h2.cancel_incoming(&id1).await;
+
+        // Case 2: Post-truncation `sync_data()` fails during resume -> takeover
+        // MUST fail closed and never install `last_synced = accepted`; a
+        // subsequent resume once disk sync succeeds recovers cleanly.
+        let h3 = FilesHandler::new();
+        let id2 = format!(
+            "v72-posttrunc-sync-fail-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        h3.begin(
+            id2.clone(),
+            "posttrunc-fail.bin".into(),
+            total as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin id2");
+        for c in payload[..256 * 1024].chunks(16 * 1024) {
+            h3.chunk(c).await.expect("chunk id2");
+        }
+        h3.abort().await;
+
+        let h4 = FilesHandler::new();
+        h4.set_test_sync_hook(Some(Arc::new(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected post-truncation sync_data failure",
+            ))
+        })));
+        let post_err = h4
+            .resume_incoming_verified(&id2, 256 * 1024, None)
+            .await
+            .expect_err("resume must fail when post-truncation sync_data fails");
+        assert!(
+            post_err.to_string().contains("syncing truncated"),
+            "unexpected error: {post_err:#}"
+        );
+        assert!(
+            h4.incoming.lock().await.is_none(),
+            "failed post-truncation sync must not install replacement generation"
+        );
+
+        // Once disk sync recovers, resuming succeeds with durable last_synced
+        // and commits byte-for-byte.
+        h4.set_test_sync_hook(None);
+        let acc = h4
+            .resume_incoming_verified(&id2, 256 * 1024, None)
+            .await
+            .expect("resume recovers after sync failure clears");
+        assert_eq!(acc.accepted_offset, 256 * 1024);
+        assert_eq!(
+            h4.incoming.lock().await.as_ref().unwrap().last_synced,
+            256 * 1024
+        );
+        for c in payload[256 * 1024..].chunks(16 * 1024) {
+            h4.chunk(c).await.expect("rest chunk id2");
+        }
+        let (final_path, bytes, sha) = h4
+            .end_verified(&id2, Some(&full_sha))
+            .await
+            .expect("end_verified id2");
+        assert_eq!(bytes, total as u64);
+        assert_eq!(sha, full_sha);
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn stale_generation_cancel_does_not_delete_replacement_generation() {
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let dest_dir = test_upload_tempdir();
+        let dest = dest_dir.path().to_path_buf();
+
+        let part1: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 5 + 1) & 0xff) as u8).collect();
+        let part2: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 11 + 3) & 0xff) as u8).collect();
+        let part3: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 17 + 7) & 0xff) as u8).collect();
+        let mut prefix_512k = Vec::with_capacity(part1.len() + part2.len());
+        prefix_512k.extend_from_slice(&part1);
+        prefix_512k.extend_from_slice(&part2);
+        let mut full = prefix_512k.clone();
+        full.extend_from_slice(&part3);
+        let prefix_sha = sha256_hex(&prefix_512k);
+        let full_sha = sha256_hex(&full);
+
+        struct GateReleaseGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl GateReleaseGuard {
+            fn release(&self) {
+                let (mu, cv) = &*self.0;
+                *mu.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                cv.notify_all();
+            }
+        }
+        impl Drop for GateReleaseGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        // Case 1: Concurrent takeover installs generation B while generation A's
+        // `cancel_incoming` is awaiting retirement of A's writer.
+        let write_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let write2_entered = Arc::new(tokio::sync::Notify::new());
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate_guard = GateReleaseGuard(release_gate.clone());
+
+        let wc_hook = write_count.clone();
+        let entered_hook = write2_entered.clone();
+        let gate_hook = release_gate.clone();
+
+        let h1 = FilesHandler::new();
+        let fixed_now = std::time::Instant::now();
+        h1.set_test_clock(Some(Arc::new(move || fixed_now)));
+        h1.set_test_write_hook(Some(Arc::new(move |file, buf| {
+            use std::io::Write as _;
+            let call = wc_hook.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 2 {
+                entered_hook.notify_one();
+                let (mu, cv) = &*gate_hook;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut released = mu.lock().unwrap_or_else(|p| p.into_inner());
+                while !*released {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "stale cancel test write gate timed out",
+                        ));
+                    }
+                    let (g, r) =
+                        cv.wait_timeout(released, rem).unwrap_or_else(|p| p.into_inner());
+                    released = g;
+                    if r.timed_out() && !*released {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "stale cancel test write gate timed out",
+                        ));
+                    }
+                }
+            }
+            file.write_all(buf)
+        })));
+
+        let id1 = format!(
+            "v72-stale-cancel-race-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        h1.begin(
+            id1.clone(),
+            "stale-cancel-1.bin".into(),
+            full.len() as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin id1");
+        for c in part1.chunks(16 * 1024) {
+            h1.chunk(c).await.expect("id1 part1");
+        }
+        for c in part2.chunks(16 * 1024) {
+            h1.chunk(c).await.expect("id1 part2");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), write2_entered.notified())
+            .await
+            .expect("write2 entered");
+
+        // Start generation B takeover FIRST so B holds `io_lock` while waiting
+        // for A's writer to drain.
+        let h2 = FilesHandler::new();
+        let id1_h2 = id1.clone();
+        let prefix_h2 = prefix_sha.clone();
+        let resume_task = tokio::spawn(async move {
+            h2.resume_incoming_verified(&id1_h2, 512 * 1024, Some(&prefix_h2))
+                .await
+                .map(|acc| (h2, acc))
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Now start stale cancel on generation A (`h1`); it takes local gen A
+        // and blocks awaiting retirement of A's writer while B holds `io_lock`.
+        let h1_for_cancel = h1.clone();
+        let id1_cancel = id1.clone();
+        let cancel_task = tokio::spawn(async move { h1_for_cancel.cancel_incoming(&id1_cancel).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Unblock A's writer -> B installs gen B, then stale cancel wakes and
+        // MUST NOT remove gen B or delete B's staging directory.
+        gate_guard.release();
+        let (h2, acc) = tokio::time::timeout(std::time::Duration::from_secs(3), resume_task)
+            .await
+            .expect("resume join timeout")
+            .expect("resume join")
+            .expect("resume ok");
+        assert_eq!(acc.accepted_offset, 512 * 1024);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), cancel_task)
+            .await
+            .expect("cancel join timeout")
+            .expect("cancel join");
+
+        // Generation B must remain intact and finish cleanly!
+        let pd1 = partial_dir_for(&dest, &id1);
+        assert!(
+            pd1.exists(),
+            "stale generation A cancel must NOT delete generation B staging dir"
+        );
+        for c in part3.chunks(16 * 1024) {
+            h2.chunk(c).await.expect("gen B chunk after stale cancel");
+        }
+        let (final1, bytes1, sha1) = h2
+            .end_verified(&id1, Some(&full_sha))
+            .await
+            .expect("gen B end_verified after stale cancel");
+        assert_eq!(bytes1, full.len() as u64);
+        assert_eq!(sha1, full_sha);
+        assert_eq!(std::fs::read(&final1).unwrap(), full);
+
+        // Case 2: Generation B ALREADY superseded generation A before `h1`
+        // calls `cancel_incoming` while `h1.incoming` still holds stale gen A.
+        let h3 = FilesHandler::new();
+        let id2 = format!(
+            "v72-stale-cancel-post-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        h3.begin(
+            id2.clone(),
+            "stale-cancel-2.bin".into(),
+            full.len() as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin id2");
+        for c in prefix_512k.chunks(16 * 1024) {
+            h3.chunk(c).await.expect("id2 prefix");
+        }
+        let h4 = FilesHandler::new();
+        let acc2 = h4
+            .resume_incoming_verified(&id2, 512 * 1024, Some(&prefix_sha))
+            .await
+            .expect("h4 resume");
+        assert_eq!(acc2.accepted_offset, 512 * 1024);
+
+        // Stale handler `h3` cancels after `h4` already installed gen B.
+        let _ = h3.cancel_incoming(&id2).await;
+        assert!(
+            partial_dir_for(&dest, &id2).exists(),
+            "post-takeover stale cancel must NOT delete generation B staging dir"
+        );
+        for c in part3.chunks(16 * 1024) {
+            h4.chunk(c).await.expect("h4 chunk");
+        }
+        let (final2, bytes2, sha2) = h4
+            .end_verified(&id2, Some(&full_sha))
+            .await
+            .expect("h4 end_verified");
+        assert_eq!(bytes2, full.len() as u64);
+        assert_eq!(sha2, full_sha);
+        assert_eq!(std::fs::read(&final2).unwrap(), full);
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn slow_sync_uses_post_sync_timestamp_for_500ms_checkpoint_batching() {
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let dest_dir = test_upload_tempdir();
+        let dest = dest_dir.path().to_path_buf();
+
+        let t0 = std::time::Instant::now();
+        let clock = Arc::new(std::sync::Mutex::new(t0));
+        let sync_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let h = FilesHandler::new();
+        let clock_for_read = clock.clone();
+        h.set_test_clock(Some(Arc::new(move || {
+            *clock_for_read.lock().unwrap_or_else(|p| p.into_inner())
+        })));
+        let clock_for_sync = clock.clone();
+        let sc_hook = sync_calls.clone();
+        h.set_test_sync_hook(Some(Arc::new(move |file| {
+            let n = sc_hook.fetch_add(1, Ordering::SeqCst) + 1;
+            file.sync_data()?;
+            if n == 1 {
+                // Simulate a slow 600 ms disk sync (> 500 ms interval).
+                let mut now = clock_for_sync.lock().unwrap_or_else(|p| p.into_inner());
+                *now += std::time::Duration::from_millis(600);
+            }
+            Ok(())
+        })));
+
+        let total = 512 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 13) & 0xff) as u8).collect();
+        let id = format!(
+            "v72-slow-sync-ts-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        h.begin(
+            id.clone(),
+            "slow-sync.bin".into(),
+            total as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin");
+
+        // Trigger early 256 KiB sync #1; sync hook advances clock to t0 + 600 ms.
+        for c in payload[..256 * 1024].chunks(16 * 1024) {
+            h.chunk(c).await.expect("early chunks");
+        }
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+
+        // Only 10 ms after sync #1 finished (610 ms after sync #1 started):
+        // MUST NOT trigger an immediate sync on the next 16 KiB packet!
+        *clock.lock().unwrap() = t0 + std::time::Duration::from_millis(610);
+        h.chunk(&payload[256 * 1024..272 * 1024])
+            .await
+            .expect("chunk +10ms after slow sync");
+        assert_eq!(
+            sync_calls.load(Ordering::SeqCst),
+            1,
+            "slow sync must record post-sync timestamp, not pre-sync timestamp"
+        );
+
+        // Still within 500 ms of post-sync completion (+480 ms -> t0 + 1080 ms).
+        *clock.lock().unwrap() = t0 + std::time::Duration::from_millis(1080);
+        h.chunk(&payload[272 * 1024..288 * 1024])
+            .await
+            .expect("chunk +480ms after slow sync");
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+
+        // Past 500 ms after sync #1 completed (+510 ms -> t0 + 1110 ms) -> sync #2 fires!
+        *clock.lock().unwrap() = t0 + std::time::Duration::from_millis(1110);
+        h.chunk(&payload[288 * 1024..304 * 1024])
+            .await
+            .expect("chunk +510ms after slow sync");
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+
+        let _ = h.cancel_incoming(&id).await;
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn end_verified_early_exit_on_session_end_releases_writer_and_clears_registry() {
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let dest_dir = test_upload_tempdir();
+        let dest = dest_dir.path().to_path_buf();
+
+        let h = FilesHandler::new();
+        let payload = vec![0xABu8; 256 * 1024];
+        let id = format!(
+            "v72-end-early-exit-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        h.begin(
+            id.clone(),
+            "early-exit.bin".into(),
+            payload.len() as u64,
+            None,
+            Some(dest.to_str().unwrap()),
+        )
+        .await
+        .expect("begin");
+        for c in payload.chunks(16 * 1024) {
+            h.chunk(c).await.expect("chunk");
+        }
+
+        let reg_key = (h.owner_scope(), id.clone());
+        let (io_lock, writer_ref) = {
+            let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = g.get(&reg_key).expect("registry entry present");
+            (
+                entry.io_lock.clone(),
+                entry
+                    .active_writer
+                    .clone()
+                    .expect("active_writer registered"),
+            )
+        };
+        assert!(
+            !*writer_ref.done_rx.borrow(),
+            "writer task must still be running before end_verified"
+        );
+
+        // Hold `io_lock` so `end_verified()` takes `incoming` state and pauses
+        // right before `self.refuse_if_ended()`.
+        let held_io = io_lock.lock().await;
+        let h_end = h.clone();
+        let id_end = id.clone();
+        let end_task = tokio::spawn(async move { h_end.end_verified(&id_end, None).await });
+
+        // Wait until `end_verified` has taken `self.incoming`.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if h.incoming.lock().await.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("end_verified took incoming state");
+
+        // Now terminate the session while `end_verified` holds `commit_gate`
+        // read lock and waits on `io_lock`.
+        let h_sess = h.clone();
+        let sess_task = tokio::spawn(async move { h_sess.end_session().await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if h.ended.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("end_session flagged session ended");
+
+        // Release `io_lock` -> `end_verified` hits `refuse_if_ended()`, drains/
+        // retires the writer, and clears `active_writer` from PARTIAL_REGISTRY.
+        drop(held_io);
+        let end_res = tokio::time::timeout(std::time::Duration::from_secs(3), end_task)
+            .await
+            .expect("end_verified completed")
+            .expect("end_verified join");
+        let err = end_res.expect_err("end_verified must fail once session ended");
+        assert!(
+            err.to_string().contains("session is over"),
+            "unexpected error: {err:#}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), sess_task)
+            .await
+            .expect("end_session completed")
+            .expect("end_session join");
+
+        // Verify strong writer reference was removed from PARTIAL_REGISTRY AND
+        // the writer task exited (OS fd released).
+        {
+            let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = g
+                .get(&reg_key)
+                .expect("partial entry remains for resume after session end");
+            assert!(
+                entry.active_writer.is_none(),
+                "PARTIAL_REGISTRY must not retain leaked active_writer after end_verified early exit"
+            );
+        }
+        assert!(
+            *writer_ref.done_rx.borrow(),
+            "GenerationWriter task must have exited and closed its OS fd on early exit"
+        );
+
+        let _ = FilesHandler::new().cancel_incoming(&id).await;
+        let _ = tokio::fs::remove_dir_all(&dest).await;
     }
 }

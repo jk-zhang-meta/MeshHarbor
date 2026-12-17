@@ -30,27 +30,202 @@
 //! which is exactly P1's behaviour.
 
 use meshharbor_id::ObjectId;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 use tokio::sync::watch;
 use tunnel_core::overlay::orgrelay::backbone::{self, AuthorizedBridgeGrant, BridgeLeg};
 
 use tunnel_core::overlay::orgrelay;
 use tunnel_core::overlay::orgrelay::bind::CookieKey;
 use tunnel_core::overlay::orgrelay::responder::ResponderCounts;
-use tunnel_core::overlay::orgrelay::server::{RelayCounts, RelayHandle, RelayServer, RelayStats};
+use tunnel_core::overlay::orgrelay::server::{
+    RelayCounts, RelayHandle, RelayServer, RelayStats, UdpSocketTelemetrySnapshot,
+};
+
+use crate::vpn::fabric_client::{
+    self, EligibleLink, FabricBusinessPolicy, FabricClientConfig, FabricClientHandle,
+    LinkDirection, NetworkScope, RegisterRouteRequest, RouteDataplaneMode, TrafficClass,
+};
+
+/// Business identifier registered with local `fabricd` for org-relay backbone UDP + outbound `/derp`.
+const RELAY_FABRIC_BUSINESS_ID: &str = "meshharbor-relay";
+/// Human-readable display name registered with local `fabricd`.
+const RELAY_FABRIC_DISPLAY_NAME: &str = "MeshHarbor Relay";
+/// Managed route ID prefix for backbone UDP routes (`mh-bb-<hash12>`).
+const RELAY_FABRIC_BACKBONE_PREFIX: &str = "mh-bb-";
+/// Managed route ID prefix for outbound `/derp` TCP `splice` routes (`mh-derp-<hash12>`).
+const RELAY_FABRIC_DERP_PREFIX: &str = "mh-derp-";
+/// Logical peer identifier for backbone remote relays in `fabricd` reachability policy.
+const RELAY_FABRIC_BACKBONE_TARGET_NODE: &str = "meshharbor-backbone";
+/// Logical peer identifier for outbound `/derp` relays in `fabricd` reachability policy.
+const RELAY_FABRIC_DERP_TARGET_NODE: &str = "meshharbor-derp";
+/// Initial backoff when retrying `fabricd` discovery/registration after an unavailable startup.
+const FABRIC_RETRY_BASE: Duration = Duration::from_secs(2);
+/// Maximum backoff when retrying `fabricd` discovery/registration.
+const FABRIC_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Periodic interval for reconciling `ctl_dns` / backbone endpoints against `fabricd`.
+const FABRIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+/// Bounded wait for a retiring `fabricd` supervisor to finish an in-flight
+/// reconcile + `client.shutdown()` route teardown before aborting it.
+/// Exceeds `fabric_client`'s `RECONCILE_OVERALL_DEADLINE` (10s) +
+/// `SHUTDOWN_TEARDOWN_DEADLINE` (5s).
+const FABRIC_SUPERVISOR_JOIN_TIMEOUT: Duration = Duration::from_secs(18);
+
+type RelayFabricSlot = Arc<RwLock<Option<FabricClientHandle>>>;
+type RelayDesiredSnapshotFn =
+    Arc<dyn Fn() -> (Option<backbone::LocalBackbonePolicy>, Vec<String>, Vec<String>) + Send + Sync>;
+
+struct RelayController {
+    server_task: tokio::task::JoinHandle<()>,
+    fabric_stop: watch::Sender<bool>,
+    fabric_supervisor: Option<tokio::task::JoinHandle<()>>,
+}
 
 /// Process-wide listener snapshot populated while bound and cleared on stop.
 static RUNNING: OnceLock<RwLock<Option<Running>>> = OnceLock::new();
-static CONTROLLER: OnceLock<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
-    OnceLock::new();
+static CONTROLLER: OnceLock<tokio::sync::Mutex<Option<RelayController>>> = OnceLock::new();
+/// Refcounted outbound `/derp` upstream `host:port`s registered by active `derp.rs` owners.
+static DERP_FABRIC_UPSTREAMS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+/// Monotonic revision signal waking the `fabricd` supervisor on endpoint/policy/DERP changes.
+static FABRIC_RECONCILE_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
 
 fn running_slot() -> &'static RwLock<Option<Running>> {
     RUNNING.get_or_init(|| RwLock::new(None))
 }
 
-fn controller_lock() -> &'static tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>> {
+fn controller_lock() -> &'static tokio::sync::Mutex<Option<RelayController>> {
     CONTROLLER.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+fn derp_fabric_upstreams_slot() -> &'static Mutex<HashMap<String, usize>> {
+    DERP_FABRIC_UPSTREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fabric_reconcile_sender() -> &'static watch::Sender<u64> {
+    FABRIC_RECONCILE_TX.get_or_init(|| watch::channel(0).0)
+}
+
+fn notify_fabric_reconcile() {
+    fabric_reconcile_sender().send_modify(|n| *n = n.wrapping_add(1));
+}
+
+fn registered_derp_upstreams() -> Vec<String> {
+    let mut out: Vec<String> = derp_fabric_upstreams_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    out.sort();
+    out
+}
+
+/// RAII registration of an outbound `/derp` upstream `host:port` so the active
+/// Linux `relay_server` `fabricd` supervisor maintains a `mh-derp-<hash12>` TCP
+/// `splice` route while the `/derp` owner is alive and tears it down on drop.
+pub struct DerpFabricUpstreamGuard {
+    upstream: Option<String>,
+}
+
+impl Drop for DerpFabricUpstreamGuard {
+    fn drop(&mut self) {
+        if let Some(upstream) = self.upstream.take() {
+            let mut map = derp_fabric_upstreams_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            if let Some(count) = map.get_mut(&upstream) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&upstream);
+                    changed = true;
+                }
+            }
+            drop(map);
+            if changed {
+                notify_fabric_reconcile();
+            }
+        }
+    }
+}
+
+/// Register an outbound `/derp` URL's `host:port` for optional local `fabricd`
+/// TCP `splice` routing on Linux forwarding nodes. Inert (zero-cost) off Linux.
+pub fn register_derp_fabric_upstream(url: &str) -> DerpFabricUpstreamGuard {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = url;
+        DerpFabricUpstreamGuard { upstream: None }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some((host, port)) = crate::ws_connect::host_port(url) else {
+            return DerpFabricUpstreamGuard { upstream: None };
+        };
+        let hostport = tunnel_core::ctl_dns::hostport(&host, port);
+        let inserted_new = {
+            let mut map = derp_fabric_upstreams_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(hostport.clone()).or_insert(0);
+            let was_zero = *entry == 0;
+            *entry += 1;
+            was_zero
+        };
+        if inserted_new {
+            notify_fabric_reconcile();
+        }
+        DerpFabricUpstreamGuard {
+            upstream: Some(hostport),
+        }
+    }
+}
+
+/// Fast lock-free-style check whether local `fabricd` is currently attached to
+/// the running org-relay server. Always `false` off Linux, when not serving, or
+/// when `fabricd` is absent.
+pub fn has_active_fabric() -> bool {
+    active_running().is_some_and(|r| {
+        r.fabric
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    })
+}
+
+/// Look up an active managed `mh-derp-<hash12>` TCP `splice` route in local
+/// `fabricd` for `target`, returning `(route_id, local_listen_addr)`.
+pub fn lookup_derp_fabric_route(target: SocketAddr) -> Option<(String, SocketAddr)> {
+    let running = active_running()?;
+    let client = running
+        .fabric
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    let route =
+        client.lookup_managed_tcp_route_by_target(&[RELAY_FABRIC_DERP_PREFIX], target)?;
+    Some((route.route_id, route.local_listen_addr))
+}
+
+/// Invalidate a stale `mh-derp-*` loopback listener entry after a dial failure
+/// and wake background lease/route recovery.
+pub fn invalidate_derp_fabric_route(route_id: &str, failed_addr: SocketAddr) {
+    let Some(running) = active_running() else {
+        return;
+    };
+    let Some(client) = running
+        .fabric
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    client.invalidate_live_route_addr(route_id, failed_addr);
+    client.trigger_background_recovery();
 }
 
 #[derive(Clone)]
@@ -60,6 +235,7 @@ struct Running {
     handle: RelayHandle,
     readiness: watch::Receiver<Option<u16>>,
     bridges: Arc<Mutex<HashMap<ObjectId, NativeBridge>>>,
+    fabric: RelayFabricSlot,
 }
 struct NativeBridge {
     generation: u64,
@@ -116,10 +292,13 @@ struct ServingGuard {
     reporter: tokio::task::JoinHandle<()>,
     /// FR-142 — the `/derp` side channel, when this relay serves one.
     derp_bridge: Option<tokio::task::JoinHandle<()>>,
+    /// Signals the background `fabricd` supervisor to unregister routes and exit.
+    fabric_stop: watch::Sender<bool>,
 }
 
 impl Drop for ServingGuard {
     fn drop(&mut self) {
+        self.fabric_stop.send_replace(true);
         self.readiness.send_replace(None);
         self.bridges
             .lock()
@@ -301,6 +480,24 @@ pub async fn set_serving(serve: bool) -> bool {
     set_serving_on_port(serve, orgrelay::relay_server_port()).await
 }
 
+async fn stop_controller(ctrl: RelayController) {
+    ctrl.fabric_stop.send_replace(true);
+    ctrl.server_task.abort();
+    let _ = ctrl.server_task.await;
+    if let Some(mut sup) = ctrl.fabric_supervisor
+        && tokio::time::timeout(FABRIC_SUPERVISOR_JOIN_TIMEOUT, &mut sup)
+            .await
+            .is_err()
+    {
+        tracing::warn!(
+            timeout = ?FABRIC_SUPERVISOR_JOIN_TIMEOUT,
+            "org-relay: previous fabric supervisor did not finish teardown in time; aborting"
+        );
+        sup.abort();
+        let _ = sup.await;
+    }
+}
+
 async fn set_serving_on_port(serve: bool, port: u16) -> bool {
     // FR-127 — the one place a listener is bound: a protected device refuses here, whoever
     // asked (startup config, env, or the control plane's serve push).
@@ -315,14 +512,29 @@ async fn set_serving_on_port(serve: bool, port: u16) -> bool {
         if listening_port().is_some() {
             return true;
         }
-        match start_listener(port, readiness_sender().clone()).await {
-            Ok((running, task)) => {
+        // If a previous listener exited unexpectedly, explicitly cancel and join
+        // its controller (including any in-flight `fabricd` supervisor teardown)
+        // BEFORE spawning a replacement supervisor with identically named routes.
+        if let Some(prev) = task_guard.take() {
+            *running_slot().write().unwrap_or_else(|e| e.into_inner()) = None;
+            stop_controller(prev).await;
+        }
+        match start_listener_with_fabric(
+            port,
+            readiness_sender().clone(),
+            default_relay_fabric_config(),
+            fabric_reconcile_sender().subscribe(),
+            default_relay_desired_provider(),
+        )
+        .await
+        {
+            Ok((running, ctrl)) => {
                 tracing::info!(
                     listening = %running.listening,
                     "org-relay server dynamically started (binding is local; reachability still depends on firewall/NAT)"
                 );
                 *running_slot().write().unwrap_or_else(|e| e.into_inner()) = Some(running);
-                *task_guard = Some(task);
+                *task_guard = Some(ctrl);
                 true
             }
             Err(e) => {
@@ -335,9 +547,8 @@ async fn set_serving_on_port(serve: bool, port: u16) -> bool {
         }
     } else {
         *running_slot().write().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(task) = task_guard.take() {
-            task.abort();
-            let _ = task.await;
+        if let Some(ctrl) = task_guard.take() {
+            stop_controller(ctrl).await;
             tracing::info!("org-relay server dynamically stopped");
         }
         readiness_sender().send_replace(None);
@@ -518,6 +729,9 @@ async fn apply_server_policy_on_port(
     let backbone_changed =
         backbone::set_runtime_server_backbone_endpoints(serve, backbone_endpoints);
     tunnel_core::overlay::runtime::set_runtime_backbone_probe_endpoints(serve, backbone_endpoints);
+    if endpoints_changed || backbone_changed || serve_changed {
+        notify_fabric_reconcile();
+    }
     let is_backbone_ready = backbone::configured_local_policy().is_some();
     let backbone_readiness_changed = was_backbone_ready != is_backbone_ready;
     orgrelay::set_runtime_relay_server_enabled(Some(serve));
@@ -546,14 +760,435 @@ async fn apply_server_policy_on_port(
     }
 }
 
+/// Deterministic, path-safe `fabricd` route identifier (`mh-bb-<sha256_hex_12>`)
+/// strictly satisfying [`fabric_client::is_valid_route_id`].
+fn relay_backbone_route_id(target_addr: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mh-bb\0");
+    hasher.update(target_addr.as_bytes());
+    let digest = hasher.finalize();
+    let id = format!("{RELAY_FABRIC_BACKBONE_PREFIX}{}", hex::encode(&digest[..6]));
+    debug_assert!(fabric_client::is_valid_route_id(&id));
+    id
+}
+
+/// Deterministic, path-safe `fabricd` route identifier (`mh-derp-<sha256_hex_12>`)
+/// strictly satisfying [`fabric_client::is_valid_route_id`].
+fn relay_derp_route_id(upstream: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mh-derp\0");
+    hasher.update(upstream.as_bytes());
+    let digest = hasher.finalize();
+    let id = format!("{RELAY_FABRIC_DERP_PREFIX}{}", hex::encode(&digest[..6]));
+    debug_assert!(fabric_client::is_valid_route_id(&id));
+    id
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+fn canonical_sock_addr(sa: SocketAddr) -> SocketAddr {
+    SocketAddr::new(canonical_ip(sa.ip()), sa.port())
+}
+
+fn infer_sock_network_scope(sa: SocketAddr) -> NetworkScope {
+    let is_private = match canonical_ip(sa.ip()) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || (s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c)
+        }
+    };
+    if is_private {
+        NetworkScope::PrivateIntranet
+    } else {
+        NetworkScope::PublicInternet
+    }
+}
+
+fn default_relay_fabric_config() -> Option<FabricClientConfig> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cfg = FabricClientConfig::from_env();
+        cfg.business_id = RELAY_FABRIC_BUSINESS_ID.to_owned();
+        cfg.display_name = RELAY_FABRIC_DISPLAY_NAME.to_owned();
+        Some(cfg)
+    }
+}
+
+fn default_relay_desired_provider() -> RelayDesiredSnapshotFn {
+    Arc::new(|| {
+        (
+            backbone::configured_local_policy(),
+            runtime_server_backbone_endpoints(),
+            registered_derp_upstreams(),
+        )
+    })
+}
+
+/// Resolve an outbound `/derp` `host:port` via `ctl_dns` and return a canonical
+/// `SocketAddr` ONLY when it yields a unique single IP (preserving multi-IP
+/// direct failover when multiple addresses resolve).
+async fn resolve_single_derp_addr(upstream: &str) -> Option<SocketAddr> {
+    if let Ok(sa) = upstream.trim().parse::<SocketAddr>() {
+        return Some(canonical_sock_addr(sa));
+    }
+    let mut addrs: Vec<SocketAddr> = tunnel_core::ctl_dns::resolve(upstream)
+        .await
+        .into_iter()
+        .map(canonical_sock_addr)
+        .collect();
+    addrs.dedup();
+    if addrs.len() == 1 {
+        addrs.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Build the unified `FabricBusinessPolicy` and desired managed L4 routes
+/// (`mh-bb-<hash12>` UDP backbone routes + `mh-derp-<hash12>` TCP `splice`
+/// outbound DERP routes) for the `"meshharbor-relay"` `fabricd` client.
+async fn build_relay_fabric_desired(
+    client: &FabricClientHandle,
+    policy: Option<&backbone::LocalBackbonePolicy>,
+    backbone_endpoints: &[String],
+    derp_upstreams: &[String],
+) -> (FabricBusinessPolicy, Vec<RegisterRouteRequest>) {
+    let source_node = {
+        let node = client.health().node_id.trim();
+        if node.is_empty() {
+            "relay-local".to_owned()
+        } else {
+            node.to_owned()
+        }
+    };
+
+    let mut allowed_targets: BTreeSet<String> = BTreeSet::new();
+    let mut allowed_peers: BTreeSet<String> = BTreeSet::new();
+    let mut eligible_links: Vec<EligibleLink> = Vec::new();
+    let mut desired: Vec<RegisterRouteRequest> = Vec::new();
+    let mut seen_bb: BTreeSet<SocketAddr> = BTreeSet::new();
+
+    if let Some(bb_policy) = policy {
+        for raw in backbone_endpoints {
+            let Ok(ep) = raw.trim().parse::<SocketAddr>() else {
+                continue;
+            };
+            let ep = canonical_sock_addr(ep);
+            if !bb_policy.permits(ep) || !seen_bb.insert(ep) {
+                continue;
+            }
+            let target_str = ep.to_string();
+            let route_id = relay_backbone_route_id(&target_str);
+            let scope = infer_sock_network_scope(ep);
+
+            allowed_targets.insert(target_str.clone());
+            allowed_peers.insert(RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned());
+            eligible_links.push(EligibleLink {
+                from_node: source_node.clone(),
+                to_node: RELAY_FABRIC_BACKBONE_TARGET_NODE.to_owned(),
+                direction: LinkDirection::Bidirectional,
+                scope,
+                endpoint: target_str.clone(),
+                pinned_hops: Vec::new(),
+            });
+
+            let mut req = RegisterRouteRequest::udp(
+                client.business_id(),
+                route_id,
+                RELAY_FABRIC_BACKBONE_TARGET_NODE,
+                target_str,
+            )
+            .with_egress_if(bb_policy.interface.clone());
+            req.source_node_id = Some(source_node.clone());
+            req.link_direction = LinkDirection::Bidirectional;
+            req.network_scope = scope;
+            req.bind_local = None;
+            req.source_allowlist = vec!["127.0.0.1/32".to_owned()];
+            req.dataplane_mode = RouteDataplaneMode::UdpBatch;
+            desired.push(req);
+        }
+    }
+
+    let mut seen_derp_ids: BTreeSet<String> = BTreeSet::new();
+    for upstream in derp_upstreams {
+        let Some(derp_addr) = resolve_single_derp_addr(upstream).await else {
+            continue;
+        };
+        let route_id = relay_derp_route_id(upstream);
+        if !seen_derp_ids.insert(route_id.clone()) {
+            continue;
+        }
+        let target_str = derp_addr.to_string();
+        let scope = infer_sock_network_scope(derp_addr);
+
+        allowed_targets.insert(target_str.clone());
+        allowed_peers.insert(RELAY_FABRIC_DERP_TARGET_NODE.to_owned());
+        eligible_links.push(EligibleLink {
+            from_node: source_node.clone(),
+            to_node: RELAY_FABRIC_DERP_TARGET_NODE.to_owned(),
+            direction: LinkDirection::Unidirectional,
+            scope,
+            endpoint: target_str.clone(),
+            pinned_hops: Vec::new(),
+        });
+
+        let mut req = RegisterRouteRequest::tcp(
+            client.business_id(),
+            route_id,
+            RELAY_FABRIC_DERP_TARGET_NODE,
+            target_str,
+        );
+        req.source_node_id = Some(source_node.clone());
+        req.link_direction = LinkDirection::Unidirectional;
+        req.network_scope = scope;
+        req.bind_local = None;
+        req.source_allowlist = vec!["127.0.0.1/32".to_owned()];
+        req.dataplane_mode = RouteDataplaneMode::Splice;
+        desired.push(req);
+    }
+
+    let business_policy = FabricBusinessPolicy {
+        allowed_targets: allowed_targets.into_iter().collect(),
+        allowed_peers: allowed_peers.into_iter().collect(),
+        eligible_links,
+        default_traffic_class: TrafficClass::RealtimeUdp,
+        quota_share_pct: 100,
+    };
+    (business_policy, desired)
+}
+
+/// Cancellable background supervisor for `relay_server`'s optional local
+/// `fabricd` integration (`business_id = "meshharbor-relay"`):
+/// - Runs concurrently with the UDP relay listener so startup has ZERO latency
+///   when `fabricd` is absent, unprivileged, or non-Linux.
+/// - Discovers `fabricd` with bounded exponential backoff (`2s -> 30s`).
+/// - Reconciles `mh-bb-<hash12>` UDP backbone routes (with `egress_if`) and
+///   optional `mh-derp-<hash12>` TCP `splice` outbound `/derp` routes whenever
+///   policy, endpoints, or DERP upstreams change (and periodically every 30s).
+/// - Cleanly shuts down and unregisters all managed routes on `stop_rx`.
+async fn run_relay_fabric_supervisor(
+    fabric_cfg: Option<FabricClientConfig>,
+    slot: RelayFabricSlot,
+    mut stop_rx: watch::Receiver<bool>,
+    mut reconcile_rx: watch::Receiver<u64>,
+    desired_provider: RelayDesiredSnapshotFn,
+) {
+    let Some(mut cfg) = fabric_cfg else {
+        return;
+    };
+    if cfg.business_id.trim().is_empty() || cfg.business_id == fabric_client::DEFAULT_BUSINESS_ID {
+        cfg.business_id = RELAY_FABRIC_BUSINESS_ID.to_owned();
+    }
+    if cfg.display_name.trim().is_empty() || cfg.display_name == fabric_client::DEFAULT_DISPLAY_NAME
+    {
+        cfg.display_name = RELAY_FABRIC_DISPLAY_NAME.to_owned();
+    }
+
+    let managed_prefixes = [RELAY_FABRIC_BACKBONE_PREFIX, RELAY_FABRIC_DERP_PREFIX];
+    let mut backoff = FABRIC_RETRY_BASE;
+    let mut active_client: Option<FabricClientHandle> = None;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        // Mark any pending reconcile notification seen before computing this pass.
+        let _ = *reconcile_rx.borrow_and_update();
+
+        // 1. Connect to `fabricd` if not yet connected (cancellable immediately on stop).
+        if active_client.is_none() {
+            let connect_res = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = FabricClientHandle::detect_and_connect_with_config(cfg.clone()) => res,
+            };
+            match connect_res {
+                Some(client) => {
+                    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
+                    active_client = Some(client);
+                    backoff = FABRIC_RETRY_BASE;
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(backoff) => {
+                            backoff = (backoff * 2).min(FABRIC_RETRY_MAX);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let Some(client) = active_client.as_ref() else {
+            continue;
+        };
+
+        // 2. Build desired policy + routes and reconcile against `fabricd`.
+        let (bb_policy, bb_endpoints, derp_upstreams) = desired_provider();
+        let (business_policy, desired) = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = build_relay_fabric_desired(client, bb_policy.as_ref(), &bb_endpoints, &derp_upstreams) => res,
+        };
+        if *stop_rx.borrow() {
+            break;
+        }
+
+        let next_wait = {
+            client.set_policy(business_policy).await;
+            let has_tracked = !client.tracked_route_ids().await.is_empty();
+            let sync_res = if desired.is_empty() && !has_tracked {
+                Ok::<Option<fabric_client::ReconcileReport>, fabric_client::FabricClientError>(None)
+            } else {
+                // Do NOT `select!`-cancel mid-way through bounded `reconcile_managed_routes`:
+                // aborting between `POST /v1/routes/register` and `tracked_routes.insert`
+                // leaves newly registered routes outside `client.shutdown()` cleanup.
+                match client.ensure_registered().await {
+                    Ok(_) => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        client.spawn_heartbeat_loop();
+                        client
+                            .reconcile_managed_routes(&managed_prefixes, desired)
+                            .await
+                            .map(Some)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if *stop_rx.borrow() {
+                break;
+            }
+            match sync_res {
+                Ok(Some(report)) => {
+                    if report.registered > 0 || report.updated > 0 || report.unregistered > 0 {
+                        tracing::info!(
+                            kept = report.kept,
+                            registered = report.registered,
+                            updated = report.updated,
+                            unregistered = report.unregistered,
+                            failed = report.failed,
+                            "org-relay: reconciled local fabricd routes"
+                        );
+                    }
+                    if report.failed == 0 {
+                        backoff = FABRIC_RETRY_BASE;
+                        FABRIC_RECONCILE_INTERVAL
+                    } else {
+                        let wait = backoff;
+                        backoff = (backoff * 2).min(FABRIC_RETRY_MAX);
+                        wait
+                    }
+                }
+                Ok(None) => {
+                    backoff = FABRIC_RETRY_BASE;
+                    FABRIC_RECONCILE_INTERVAL
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        %e,
+                        "org-relay: fabricd route sync failed; retaining direct fallback and retrying"
+                    );
+                    let wait = backoff;
+                    backoff = (backoff * 2).min(FABRIC_RETRY_MAX);
+                    wait
+                }
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = reconcile_rx.changed() => {}
+            _ = tokio::time::sleep(next_wait) => {}
+        }
+    }
+
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(client) = active_client {
+        client.shutdown().await;
+    }
+}
+
 /// Separate per-instance seam so real bind/failure/teardown tests never change
-/// process globals or environment and can run concurrently.
+/// process globals or environment and can run concurrently (does not touch any
+/// host `/run/harbor-fabric/fabricd.sock`).
+#[cfg(any(test, all(feature = "backbone-test-support", target_os = "linux")))]
 async fn start_listener(
     port: u16,
     readiness: watch::Sender<Option<u16>>,
 ) -> std::io::Result<(Running, tokio::task::JoinHandle<()>)> {
+    let (_reconcile_tx, reconcile_rx) = watch::channel(0u64);
+    let (running, ctrl) = start_listener_with_fabric(
+        port,
+        readiness,
+        None,
+        reconcile_rx,
+        default_relay_desired_provider(),
+    )
+    .await?;
+    Ok((running, ctrl.server_task))
+}
+
+async fn start_listener_with_fabric(
+    port: u16,
+    readiness: watch::Sender<Option<u16>>,
+    fabric_cfg: Option<FabricClientConfig>,
+    reconcile_rx: watch::Receiver<u64>,
+    desired_provider: RelayDesiredSnapshotFn,
+) -> std::io::Result<(Running, RelayController)> {
     let sock = Arc::new(tokio::net::UdpSocket::bind(("0.0.0.0", port)).await?);
     let addr = sock.local_addr()?;
+    let sockbuf = orgrelay::server::tune_relay_socket(&sock);
+    tracing::info!(
+        listening = %addr,
+        requested = sockbuf.requested,
+        effective_recv = sockbuf.effective_recv,
+        effective_send = sockbuf.effective_send,
+        recv_how = ?sockbuf.recv_how,
+        send_how = ?sockbuf.send_how,
+        rxq_ovfl = sockbuf.rxq_ovfl_enabled,
+        "org-relay listener UDP buffers tuned"
+    );
     let mut key = [0u8; 32];
     {
         use rand::RngCore;
@@ -561,6 +1196,7 @@ async fn start_listener(
     }
     let stats = Arc::new(RelayStats::default());
     let (server, handle) = RelayServer::new(CookieKey::from_bytes(key), stats.clone());
+    let server = server.with_pre_tuned_socket();
     // FR-142 — members whose network cuts their UDP to us reach the same
     // server over the primary org's `/derp`, through a bounded side channel.
     let (server, derp_bridge) = if tunnel_core::overlay::direct::org_relay_derp_enabled() {
@@ -574,37 +1210,70 @@ async fn start_listener(
         (server, None)
     };
     let bridges = Arc::new(Mutex::new(HashMap::new()));
+    let fabric: RelayFabricSlot = Arc::new(RwLock::new(None));
+    let (fabric_stop, fabric_stop_rx) = watch::channel(false);
+    let fabric_supervisor = fabric_cfg.map(|cfg| {
+        tokio::spawn(run_relay_fabric_supervisor(
+            Some(cfg),
+            Arc::clone(&fabric),
+            fabric_stop_rx,
+            reconcile_rx,
+            desired_provider,
+        ))
+    });
     let running = Running {
         listening: addr.to_string(),
         stats: stats.clone(),
         handle,
         readiness: readiness.subscribe(),
         bridges: bridges.clone(),
+        fabric,
     };
     let guard = ServingGuard {
         bridges,
         reporter: tokio::spawn(report_loop(stats)),
         readiness: readiness.clone(),
         derp_bridge,
+        fabric_stop: fabric_stop.clone(),
     };
     // Published only once the socket and server exist. The captured guard
     // clears it even if the task is cancelled before its first poll.
     readiness.send_replace(Some(addr.port()));
-    let task = tokio::spawn(async move {
+    let server_task = tokio::spawn(async move {
         let _guard = guard;
         server.serve(sock).await;
     });
-    Ok((running, task))
+    Ok((
+        running,
+        RelayController {
+            server_task,
+            fabric_stop,
+            fabric_supervisor,
+        },
+    ))
 }
 
-/// Summarise the counters whenever they change. Silent while nothing happens,
-/// so an idle relay does not fill the log.
+#[inline]
+fn report_counters_changed(
+    prev_relay: &RelayCounts,
+    cur_relay: &RelayCounts,
+    prev_udp: &UdpSocketTelemetrySnapshot,
+    cur_udp: &UdpSocketTelemetrySnapshot,
+) -> bool {
+    cur_relay != prev_relay || cur_udp != prev_udp
+}
+
+/// Summarise the counters whenever EITHER legacy relay counters OR batched UDP
+/// telemetry counters change. Silent while nothing happens, so an idle relay
+/// does not fill the log.
 async fn report_loop(stats: Arc<RelayStats>) {
     let mut last = RelayCounts::default();
+    let mut last_udp = UdpSocketTelemetrySnapshot::default();
     loop {
         tokio::time::sleep(REPORT_EVERY).await;
         let now = stats.snapshot();
-        if now == last {
+        let udp = stats.udp_telemetry();
+        if !report_counters_changed(&last, &now, &last_udp, &udp) {
             continue;
         }
         tracing::info!(
@@ -621,9 +1290,17 @@ async fn report_loop(stats: Arc<RelayStats>) {
             drop_bad_tag2 = now.drop_bad_tag2,
             refused_rate_limited = now.refused_rate_limited,
             panics_caught = now.panics_caught,
+            udp_rx_datagrams = udp.rx_datagrams,
+            udp_tx_datagrams = udp.tx_datagrams,
+            udp_gso_runs = udp.gso_runs,
+            udp_gro_segments = udp.gro_segments,
+            udp_partial_sends = udp.partial_sends,
+            udp_rxq_overflows = udp.rxq_overflows,
+            udp_errors = udp.errors,
             "org-relay server counters"
         );
         last = now;
+        last_udp = udp;
     }
 }
 
@@ -751,16 +1428,15 @@ fn install_bridge_for(
     if !policy.permits(remote) {
         return;
     }
-    let secret = |s: &str| {
+    let secret_bytes = |s: &str| -> Option<[u8; 32]> {
         BASE64
             .decode(s)
             .ok()
             .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-            .map(orgrelay::bind::BindSecret::from_bytes)
     };
-    let (Some(local_secret), Some(remote_secret)) = (
-        secret(&grant.local_bind_secret),
-        secret(&grant.remote_bind_secret),
+    let (Some(local_secret_bytes), Some(remote_secret_bytes)) = (
+        secret_bytes(&grant.local_bind_secret),
+        secret_bytes(&grant.remote_bind_secret),
     ) else {
         return;
     };
@@ -769,6 +1445,7 @@ fn install_bridge_for(
         return;
     }
     let registry = Arc::downgrade(&running.bridges);
+    let fabric_slot = Arc::clone(&running.fabric);
     let id = grant.trial_id;
     let generation = grant.generation;
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -778,35 +1455,53 @@ fn install_bridge_for(
     let task = tokio::spawn(async move {
         #[cfg(all(any(test, feature = "backbone-test-support"), target_os = "linux"))]
         let _evidence = BridgeSocketEvidence(socket_tx.clone());
-        let lifetime = std::time::Duration::from_secs(u64::from(grant.max_lifetime_secs))
-            .saturating_sub(received.elapsed());
-        let grant = AuthorizedBridgeGrant {
-            source_relay_id: grant.source_agent_id.to_hex(),
-            target_relay_id: grant.target_agent_id.to_hex(),
-            local: BridgeLeg {
-                relay: local,
-                vni: grant.local_vni,
-                generation: grant.local_generation,
-                secret: local_secret,
-            },
-            remote: BridgeLeg {
-                relay: remote,
-                vni: grant.remote_vni,
-                generation: grant.remote_generation,
-                secret: remote_secret,
-            },
-            lifetime,
+        let build_grant = || {
+            let lifetime = std::time::Duration::from_secs(u64::from(grant.max_lifetime_secs))
+                .saturating_sub(received.elapsed());
+            AuthorizedBridgeGrant {
+                source_relay_id: grant.source_agent_id.to_hex(),
+                target_relay_id: grant.target_agent_id.to_hex(),
+                local: BridgeLeg {
+                    relay: local,
+                    vni: grant.local_vni,
+                    generation: grant.local_generation,
+                    secret: orgrelay::bind::BindSecret::from_bytes(local_secret_bytes),
+                },
+                remote: BridgeLeg {
+                    relay: remote,
+                    vni: grant.remote_vni,
+                    generation: grant.remote_generation,
+                    secret: orgrelay::bind::BindSecret::from_bytes(remote_secret_bytes),
+                },
+                lifetime,
+            }
         };
-        match backbone::start_authorized_bridge(grant, local, &policy).await {
-            Ok(mut bridge) => {
+        let fabric_client = fabric_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let remote_key = canonical_sock_addr(remote).to_string();
+        let via_route = fabric_client.as_ref().and_then(|c| {
+            c.lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &remote_key)
+        });
+        run_bridge_with_fabric_fallback(
+            build_grant,
+            remote,
+            fabric_client,
+            via_route,
+            |grant, via| {
+                let policy = policy.clone();
+                async move {
+                    backbone::start_authorized_bridge_via(grant, local, &policy, via).await
+                }
+            },
+            |mut bridge| async move { bridge.wait().await },
+            |_bridge| {
                 #[cfg(all(any(test, feature = "backbone-test-support"), target_os = "linux"))]
-                socket_tx.send_replace(Some(bridge.local_addrs()));
-                let _ = bridge.wait().await;
-            }
-            Err(error) => {
-                tracing::warn!(%error,"backbone bridge refused/failed; active direct remains unchanged")
-            }
-        }
+                socket_tx.send_replace(Some(_bridge.local_addrs()));
+            },
+        )
+        .await;
         if let Some(registry) = registry.upgrade() {
             let mut entries = registry.lock().unwrap_or_else(|e| e.into_inner());
             if entries.get(&id).is_some_and(|e| e.generation == generation) {
@@ -823,6 +1518,104 @@ fn install_bridge_for(
             sockets: socket_rx,
         },
     );
+}
+
+async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnStart, B>(
+    build_grant: impl Fn() -> AuthorizedBridgeGrant,
+    remote: SocketAddr,
+    fabric_client: Option<FabricClientHandle>,
+    via_route: Option<fabric_client::ActiveFabricRoute>,
+    mut start_bridge: FStart,
+    mut wait_bridge: FWait,
+    mut on_started: FOnStart,
+) where
+    FStart: FnMut(AuthorizedBridgeGrant, Option<SocketAddr>) -> FutStart,
+    FutStart: std::future::Future<Output = std::io::Result<B>>,
+    FWait: FnMut(B) -> FutWait,
+    FutWait: std::future::Future<Output = std::io::Result<()>>,
+    FOnStart: FnMut(&B),
+{
+    let invalidate_route = || {
+        if let (Some(client), Some(route)) = (fabric_client.as_ref(), via_route.as_ref()) {
+            client.invalidate_live_route_addr(&route.route_id, route.local_listen_addr);
+            client.trigger_background_recovery();
+        }
+    };
+
+    let remote_via_local = via_route.as_ref().map(|r| r.local_listen_addr);
+    let mut used_fabric = remote_via_local.is_some();
+    let bridge_res = match start_bridge(build_grant(), remote_via_local).await {
+        Ok(bridge) => Ok(bridge),
+        Err(err) if used_fabric => {
+            invalidate_route();
+            used_fabric = false;
+            let retry_grant = build_grant();
+            if retry_grant.lifetime.is_zero() {
+                Err(err)
+            } else {
+                tracing::debug!(
+                    %err,
+                    %remote,
+                    "backbone bridge via local fabricd failed; falling back to direct SO_BINDTODEVICE"
+                );
+                start_bridge(retry_grant, None).await
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    match bridge_res {
+        Ok(bridge) => {
+            on_started(&bridge);
+            if let Err(err) = wait_bridge(bridge).await {
+                if used_fabric {
+                    invalidate_route();
+                    let retry_grant = build_grant();
+                    if !retry_grant.lifetime.is_zero() {
+                        tracing::warn!(
+                            %err,
+                            %remote,
+                            remaining_secs = retry_grant.lifetime.as_secs(),
+                            "established backbone bridge via local fabricd failed; retrying direct SO_BINDTODEVICE"
+                        );
+                        match start_bridge(retry_grant, None).await {
+                            Ok(direct_bridge) => {
+                                on_started(&direct_bridge);
+                                if let Err(direct_err) = wait_bridge(direct_bridge).await {
+                                    tracing::warn!(
+                                        error = %direct_err,
+                                        %remote,
+                                        "direct fallback backbone bridge ended with error"
+                                    );
+                                }
+                            }
+                            Err(direct_err) => {
+                                tracing::warn!(
+                                    error = %direct_err,
+                                    %remote,
+                                    "direct fallback backbone bridge failed; active direct remains unchanged"
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::debug!(
+                            %err,
+                            %remote,
+                            "established backbone bridge via local fabricd failed with no grant lifetime remaining"
+                        );
+                    }
+                } else {
+                    tracing::debug!(%err, %remote, "backbone bridge ended with error");
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "backbone bridge refused/failed; active direct remains unchanged"
+            )
+        }
+    }
 }
 
 fn bridge_slot_allows(
@@ -1608,6 +2401,1340 @@ machine_name = "box"
         backbone::set_runtime_server_backbone_endpoints(false, &[]);
         tunnel_core::overlay::runtime::set_runtime_backbone_probe_endpoints(false, &[]);
         orgrelay::set_runtime_relay_server_enabled(None);
+    }
+
+    #[test]
+    fn report_counters_changed_detects_udp_only_deltas_including_errors() {
+        let base_relay = RelayCounts::default();
+        let base_udp = UdpSocketTelemetrySnapshot::default();
+        assert!(!report_counters_changed(
+            &base_relay,
+            &base_relay,
+            &base_udp,
+            &base_udp
+        ));
+
+        let mut udp_err = base_udp;
+        udp_err.errors = 1;
+        assert!(
+            report_counters_changed(&base_relay, &base_relay, &base_udp, &udp_err),
+            "UDP-only error increments must trigger periodic report_loop logging"
+        );
+
+        let mut udp_ovfl = base_udp;
+        udp_ovfl.rxq_overflows = 3;
+        assert!(
+            report_counters_changed(&base_relay, &base_relay, &base_udp, &udp_ovfl),
+            "UDP-only RXQ overflow increments must trigger periodic report_loop logging"
+        );
+    }
+
+    /// End-to-end Grand Unification test on Linux:
+    /// - Spins up a mock `fabricd` Unix Domain Socket server with a real local UDP
+    ///   proxy for `mh-bb-<hash12>` routes and a real local TCP proxy for
+    ///   `mh-derp-<hash12>` routes.
+    /// - Verifies the background supervisor attaches under `business_id = "meshharbor-relay"`,
+    ///   reconciles UDP backbone routes (`egress_if`, `UdpBatch`, `127.0.0.1/32`) and
+    ///   single-IP `/derp` TCP `Splice` routes (skipping multi-IP DERP hosts),
+    ///   routes an authorized backbone bridge THROUGH the local `fabricd` UDP proxy,
+    ///   and definitively unregisters all routes on stop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn relay_fabric_supervisor_reconciles_udp_backbone_and_tcp_derp_and_bridges_via_fabric() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use orgrelay::{
+            bind::BindSecret,
+            build_data, client, parse_data,
+            session::{Member, Session},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream, UnixListener};
+
+        let overlay: ipnet::IpNet = "100.64.0.0/10".parse().unwrap();
+        let (interface, host) = if_addrs::get_if_addrs()
+            .unwrap()
+            .into_iter()
+            .map(|i| {
+                let ip = i.ip();
+                (i.name, ip)
+            })
+            .find(|(name, ip)| {
+                let IpAddr::V4(_) = ip else { return false };
+                backbone::LocalBackbonePolicy {
+                    enabled: true,
+                    interface: name.clone(),
+                    allowed_cidrs: vec![format!("{ip}/32").parse().unwrap()],
+                    overlay_cidrs: vec![overlay],
+                }
+                .permits(SocketAddr::new(*ip, 1))
+            })
+            .expect("requires a production-permitted underlay IPv4 NIC");
+
+        // Start real target relay and register single-IP & multi-IP DERP entries in ctl_dns.
+        let (two, _two_ready) = watch::channel(None);
+        let (target, target_task) = start_listener(0, two).await.unwrap();
+        let target_port = target.readiness.borrow().unwrap();
+        let target_addr = SocketAddr::from(([127, 0, 0, 1], target_port));
+        let target_underlay = SocketAddr::new(host, target_port);
+
+        let derp_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let derp_backend_addr = derp_backend.local_addr().unwrap();
+        let single_derp_host = format!("single-derp-fabric.invalid:{}", derp_backend_addr.port());
+        let multi_derp_host = "multi-derp-fabric.invalid:443".to_string();
+        tunnel_core::ctl_dns::remember(&single_derp_host, &[derp_backend_addr]);
+        tunnel_core::ctl_dns::remember(
+            &multi_derp_host,
+            &[
+                "198.51.100.11:443".parse().unwrap(),
+                "198.51.100.12:443".parse().unwrap(),
+            ],
+        );
+
+        // Spin up isolated mock `fabricd` UDS server.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fabricd.sock");
+        let uds = UnixListener::bind(&sock_path).unwrap();
+        let (uds_stop_tx, mut uds_stop_rx) = watch::channel(false);
+
+        let registered_reqs: Arc<tokio::sync::Mutex<HashMap<String, RegisterRouteRequest>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let route_stops: Arc<tokio::sync::Mutex<HashMap<String, watch::Sender<bool>>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let deleted_ids: Arc<tokio::sync::Mutex<Vec<String>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let udp_proxied_packets = Arc::new(AtomicUsize::new(0));
+
+        let srv_reqs = Arc::clone(&registered_reqs);
+        let srv_stops = Arc::clone(&route_stops);
+        let srv_deleted = Arc::clone(&deleted_ids);
+        let srv_udp_cnt = Arc::clone(&udp_proxied_packets);
+        let expected_iface = interface.clone();
+        let uds_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = uds_stop_rx.changed() => {
+                        if *uds_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    acc = uds.accept() => {
+                        let Ok((mut stream, _)) = acc else { break; };
+                        let srv_reqs = Arc::clone(&srv_reqs);
+                        let srv_stops = Arc::clone(&srv_stops);
+                        let srv_deleted = Arc::clone(&srv_deleted);
+                        let srv_udp_cnt = Arc::clone(&srv_udp_cnt);
+                        let expected_iface = expected_iface.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut chunk = [0u8; 2048];
+                            let end = loop {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p;
+                                }
+                                let Ok(n) = stream.read(&mut chunk).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            };
+                            let head = std::str::from_utf8(&buf[..end]).unwrap();
+                            let mut lines = head.split("\r\n");
+                            let mut parts = lines.next().unwrap().split_whitespace();
+                            let method = parts.next().unwrap().to_owned();
+                            let path = parts.next().unwrap().to_owned();
+                            let content_len: usize = lines
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            let mut body = buf[end + 4..].to_vec();
+                            if body.len() < content_len {
+                                let start = body.len();
+                                body.resize(content_len, 0);
+                                if stream.read_exact(&mut body[start..]).await.is_err() {
+                                    return;
+                                }
+                            } else {
+                                body.truncate(content_len);
+                            }
+
+                            let (status, resp_bytes) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/v1/health") => (
+                                    200u16,
+                                    serde_json::to_vec(&fabric_client::HealthResponse {
+                                        status: "ok".into(),
+                                        node_id: "relay-hk-1".into(),
+                                        version: "0.3.0-test".into(),
+                                        protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                        kernel_fastpath: true,
+                                        dataplane_name: "linux-udp-batch".into(),
+                                        capabilities: Default::default(),
+                                        active_businesses: 1,
+                                        active_routes: srv_stops.lock().await.len(),
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/businesses/register") => {
+                                    let req: fabric_client::RegisterBusinessRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    assert_eq!(req.business_id, RELAY_FABRIC_BUSINESS_ID);
+                                    assert_eq!(req.display_name, RELAY_FABRIC_DISPLAY_NAME);
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::RegisterBusinessResponse {
+                                            lease_id: "lease-relay-1".into(),
+                                            ttl_secs: 60,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("POST", "/v1/businesses/heartbeat") => {
+                                    let req: fabric_client::HeartbeatRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::HeartbeatResponse {
+                                            lease_id: req.lease_id,
+                                            ttl_secs: 60,
+                                            active_routes: srv_stops.lock().await.len(),
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("POST", "/v1/routes/register") => {
+                                    let req: RegisterRouteRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    let (r_tx, mut r_rx) = watch::channel(false);
+                                    let local_listen = match req.protocol {
+                                        fabric_client::L4Protocol::Udp => {
+                                            assert!(req.route_id.starts_with(RELAY_FABRIC_BACKBONE_PREFIX));
+                                            assert_eq!(req.dataplane_mode, RouteDataplaneMode::UdpBatch);
+                                            assert_eq!(req.bind_local, None);
+                                            assert_eq!(req.source_allowlist, vec!["127.0.0.1/32"]);
+                                            assert_eq!(req.egress_if.as_deref(), Some(expected_iface.as_str()));
+                                            let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                                            let front_addr = front.local_addr().unwrap();
+                                            let back = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+                                            let tgt: SocketAddr = req.target_addr.parse().unwrap();
+                                            let cnt = Arc::clone(&srv_udp_cnt);
+                                            tokio::spawn(async move {
+                                                let mut peer: Option<SocketAddr> = None;
+                                                let mut b1 = [0u8; 2048];
+                                                let mut b2 = [0u8; 2048];
+                                                loop {
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = r_rx.changed() => {
+                                                            if *r_rx.borrow() { break; }
+                                                        }
+                                                        r = front.recv_from(&mut b1) => {
+                                                            let Ok((n, from)) = r else { break; };
+                                                            peer = Some(from);
+                                                            cnt.fetch_add(1, Ordering::SeqCst);
+                                                            let _ = back.send_to(&b1[..n], tgt).await;
+                                                        }
+                                                        r = back.recv_from(&mut b2) => {
+                                                            let Ok((n, _)) = r else { break; };
+                                                            if let Some(p) = peer {
+                                                                cnt.fetch_add(1, Ordering::SeqCst);
+                                                                let _ = front.send_to(&b2[..n], p).await;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            front_addr
+                                        }
+                                        fabric_client::L4Protocol::Tcp => {
+                                            assert!(req.route_id.starts_with(RELAY_FABRIC_DERP_PREFIX));
+                                            assert_eq!(req.dataplane_mode, RouteDataplaneMode::Splice);
+                                            assert_eq!(req.source_allowlist, vec!["127.0.0.1/32"]);
+                                            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                                            let l_addr = l.local_addr().unwrap();
+                                            let tgt = req.target_addr.clone();
+                                            tokio::spawn(async move {
+                                                loop {
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = r_rx.changed() => {
+                                                            if *r_rx.borrow() { break; }
+                                                        }
+                                                        acc = l.accept() => {
+                                                            let Ok((mut inbound, _)) = acc else { break; };
+                                                            let tgt = tgt.clone();
+                                                            tokio::spawn(async move {
+                                                                if let Ok(mut out) = TcpStream::connect(&tgt).await {
+                                                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            l_addr
+                                        }
+                                    };
+                                    srv_reqs.lock().await.insert(req.route_id.clone(), req.clone());
+                                    srv_stops.lock().await.insert(req.route_id.clone(), r_tx);
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::RegisterRouteResponse {
+                                            route_id: req.route_id,
+                                            local_listen_addr: local_listen,
+                                            next_hop_addr: req.target_addr,
+                                            effective_chain: vec!["relay-hk-1".into(), req.target_node_id],
+                                            kernel_fastpath: true,
+                                            direction: req.link_direction,
+                                            scope: req.network_scope,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("DELETE", p) if p.starts_with("/v1/routes/") => {
+                                    let id = &p["/v1/routes/".len()..];
+                                    if let Some(tx) = srv_stops.lock().await.remove(id) {
+                                        tx.send_replace(true);
+                                    }
+                                    srv_deleted.lock().await.push(id.to_owned());
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::UnregisterRouteResponse {
+                                            route_id: id.to_owned(),
+                                            removed: true,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                _ => (404, b"{}".to_vec()),
+                            };
+                            let header = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let policy = backbone::LocalBackbonePolicy {
+            enabled: true,
+            interface: interface.clone(),
+            allowed_cidrs: vec![format!("{host}/32").parse().unwrap()],
+            overlay_cidrs: vec![overlay],
+        };
+        let policy_for_provider = policy.clone();
+        let target_ep_str = target_underlay.to_string();
+        let single_derp_for_provider = single_derp_host.clone();
+        let multi_derp_for_provider = multi_derp_host.clone();
+        let desired_provider: RelayDesiredSnapshotFn = Arc::new(move || {
+            (
+                Some(policy_for_provider.clone()),
+                vec![target_ep_str.clone()],
+                vec![
+                    single_derp_for_provider.clone(),
+                    multi_derp_for_provider.clone(),
+                ],
+            )
+        });
+
+        let mut fcfg = FabricClientConfig::for_socket(&sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+
+        let (one, mut one_ready) = watch::channel(None);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let (source, ctrl) = start_listener_with_fabric(
+            0,
+            one,
+            Some(fcfg),
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+        let source_port = one_ready.borrow_and_update().unwrap();
+        let source_addr = SocketAddr::from(([127, 0, 0, 1], source_port));
+
+        // Wait for the background supervisor to reconcile BOTH `mh-bb-*` and `mh-derp-*`.
+        let expected_bb_id = relay_backbone_route_id(&target_underlay.to_string());
+        let expected_derp_id = relay_derp_route_id(&single_derp_host);
+        let multi_derp_id = relay_derp_route_id(&multi_derp_host);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = {
+                    let guard = source.fabric.read().unwrap();
+                    guard.as_ref().is_some_and(|c| {
+                        c.lookup_managed_udp_route_by_target(
+                            &[RELAY_FABRIC_BACKBONE_PREFIX],
+                            &target_underlay.to_string(),
+                        )
+                        .is_some()
+                            && c.lookup_managed_tcp_route_by_target(
+                                &[RELAY_FABRIC_DERP_PREFIX],
+                                derp_backend_addr,
+                            )
+                            .is_some()
+                    })
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("supervisor must register mh-bb-* UDP and single-IP mh-derp-* TCP routes");
+
+        {
+            let reqs = registered_reqs.lock().await;
+            assert!(reqs.contains_key(&expected_bb_id));
+            assert!(reqs.contains_key(&expected_derp_id));
+            assert!(
+                !reqs.contains_key(&multi_derp_id),
+                "multi-IP DERP host must be skipped to preserve direct failover"
+            );
+        }
+
+        // Install sessions on both relays and start a bridge on `source`: must flow via `fabricd`!
+        for (running, vni, secrets) in [
+            (&source, 41, [[11; 32], [12; 32]]),
+            (&target, 83, [[21; 32], [22; 32]]),
+        ] {
+            let now = Instant::now();
+            assert!(running.handle.install(Session {
+                vni,
+                generation: 1,
+                members: [
+                    Member {
+                        wg_public: [1; 32],
+                        secret: BindSecret::from_bytes(secrets[0]),
+                    },
+                    Member {
+                        wg_public: [2; 32],
+                        secret: BindSecret::from_bytes(secrets[1]),
+                    },
+                ],
+                bound: [None, None],
+                max_lifetime: now + Duration::from_secs(30),
+                idle_deadline: now + Duration::from_secs(30),
+                bind_deadline: now + Duration::from_secs(10),
+            }));
+        }
+
+        let a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client::bind(
+            &a,
+            source_addr,
+            41,
+            1,
+            &BindSecret::from_bytes([11; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        client::bind(
+            &b,
+            target_addr,
+            83,
+            1,
+            &BindSecret::from_bytes([22; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let trial_id = ObjectId::new();
+        install_bridge_for(
+            &source,
+            meshharbor_remote_control::signaling::RelayBridgeWire {
+                trial_id,
+                generation: 1,
+                source_agent_id: ObjectId::new(),
+                target_agent_id: ObjectId::new(),
+                local_vni: 41,
+                local_generation: 1,
+                local_bind_secret: BASE64.encode([12; 32]),
+                remote_endpoint: target_underlay.to_string(),
+                remote_vni: 83,
+                remote_generation: 1,
+                remote_bind_secret: BASE64.encode([21; 32]),
+                max_lifetime_secs: 30,
+            },
+            policy,
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while source.stats.snapshot().bound < 2 || target.stats.snapshot().bound < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let payload = vec![0x5Du8; 512];
+        let mut recv_buf = [0u8; 2048];
+        a.send_to(&build_data(41, &payload), source_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), b.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_data(&recv_buf[..n]), Some((83, payload.as_slice())));
+
+        b.send_to(&build_data(83, &payload), target_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), a.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_data(&recv_buf[..n]), Some((41, payload.as_slice())));
+        assert!(
+            udp_proxied_packets.load(Ordering::SeqCst) >= 4,
+            "backbone bridge traffic must have traversed the local fabricd UDP proxy"
+        );
+
+        // Definitive teardown: stop supervisor and verify both managed routes were deleted.
+        ctrl.fabric_stop.send_replace(true);
+        ctrl.server_task.abort();
+        let _ = ctrl.server_task.await;
+        if let Some(sup) = ctrl.fabric_supervisor {
+            tokio::time::timeout(Duration::from_secs(5), sup)
+                .await
+                .expect("fabric supervisor exits cleanly")
+                .unwrap();
+        }
+        assert!(source.fabric.read().unwrap().is_none());
+        let deleted = deleted_ids.lock().await;
+        assert!(deleted.contains(&expected_bb_id));
+        assert!(deleted.contains(&expected_derp_id));
+
+        uds_stop_tx.send_replace(true);
+        let _ = uds_task.await;
+        target_task.abort();
+        let _ = target_task.await;
+    }
+
+    /// Stopping the relay fabric supervisor while `POST /v1/routes/register` is
+    /// in flight must NOT cancel reconciliation mid-way; it must finish tracking
+    /// the newly registered route and deterministically delete it on shutdown.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn relay_fabric_supervisor_stop_during_inflight_reconcile_cleans_up_registered_routes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fabricd.sock");
+        let uds = UnixListener::bind(&sock_path).unwrap();
+        let (uds_stop_tx, mut uds_stop_rx) = watch::channel(false);
+
+        let (in_register_tx, in_register_rx) = tokio::sync::oneshot::channel::<String>();
+        let (release_register_tx, release_register_rx) = tokio::sync::oneshot::channel::<()>();
+        let in_register_tx = Arc::new(tokio::sync::Mutex::new(Some(in_register_tx)));
+        let release_register_rx = Arc::new(tokio::sync::Mutex::new(Some(release_register_rx)));
+        let deleted_ids: Arc<tokio::sync::Mutex<Vec<String>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let srv_in_reg = Arc::clone(&in_register_tx);
+        let srv_rel_reg = Arc::clone(&release_register_rx);
+        let srv_deleted = Arc::clone(&deleted_ids);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = uds_stop_rx.changed() => {
+                        if *uds_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    acc = uds.accept() => {
+                        let Ok((mut stream, _)) = acc else { break; };
+                        let srv_in_reg = Arc::clone(&srv_in_reg);
+                        let srv_rel_reg = Arc::clone(&srv_rel_reg);
+                        let srv_deleted = Arc::clone(&srv_deleted);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut chunk = [0u8; 2048];
+                            let end = loop {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p;
+                                }
+                                let Ok(n) = stream.read(&mut chunk).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            };
+                            let head = std::str::from_utf8(&buf[..end]).unwrap();
+                            let mut lines = head.split("\r\n");
+                            let mut parts = lines.next().unwrap().split_whitespace();
+                            let method = parts.next().unwrap().to_owned();
+                            let path = parts.next().unwrap().to_owned();
+                            let content_len: usize = lines
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            let mut body = buf[end + 4..].to_vec();
+                            if body.len() < content_len {
+                                let start = body.len();
+                                body.resize(content_len, 0);
+                                if stream.read_exact(&mut body[start..]).await.is_err() {
+                                    return;
+                                }
+                            } else {
+                                body.truncate(content_len);
+                            }
+
+                            let (status, resp_bytes) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/v1/health") => (
+                                    200u16,
+                                    serde_json::to_vec(&fabric_client::HealthResponse {
+                                        status: "ok".into(),
+                                        node_id: "relay-hk-1".into(),
+                                        version: "0.3.0-test".into(),
+                                        protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                        kernel_fastpath: true,
+                                        dataplane_name: "linux-udp-batch".into(),
+                                        capabilities: Default::default(),
+                                        active_businesses: 1,
+                                        active_routes: 0,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/businesses/register") => (
+                                    200,
+                                    serde_json::to_vec(&fabric_client::RegisterBusinessResponse {
+                                        lease_id: "lease-inflight-1".into(),
+                                        ttl_secs: 60,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/businesses/heartbeat") => {
+                                    let req: fabric_client::HeartbeatRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::HeartbeatResponse {
+                                            lease_id: req.lease_id,
+                                            ttl_secs: 60,
+                                            active_routes: 1,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("POST", "/v1/routes/register") => {
+                                    let req: RegisterRouteRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    if let Some(tx) = srv_in_reg.lock().await.take() {
+                                        let _ = tx.send(req.route_id.clone());
+                                    }
+                                    if let Some(rx) = srv_rel_reg.lock().await.take() {
+                                        let _ = rx.await;
+                                    }
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::RegisterRouteResponse {
+                                            route_id: req.route_id,
+                                            local_listen_addr: "127.0.0.1:45555".parse().unwrap(),
+                                            next_hop_addr: req.target_addr,
+                                            effective_chain: vec![
+                                                "relay-hk-1".into(),
+                                                req.target_node_id,
+                                            ],
+                                            kernel_fastpath: true,
+                                            direction: req.link_direction,
+                                            scope: req.network_scope,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("DELETE", p) if p.starts_with("/v1/routes/") => {
+                                    let id = &p["/v1/routes/".len()..];
+                                    srv_deleted.lock().await.push(id.to_owned());
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::UnregisterRouteResponse {
+                                            route_id: id.to_owned(),
+                                            removed: true,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                _ => (404, b"{}".to_vec()),
+                            };
+                            let header = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let mut fcfg = FabricClientConfig::for_socket(&sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let slot: RelayFabricSlot = Arc::new(RwLock::new(None));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let desired_provider: RelayDesiredSnapshotFn =
+            Arc::new(|| (None, Vec::new(), vec!["198.51.100.77:443".to_owned()]));
+
+        let sup = tokio::spawn(run_relay_fabric_supervisor(
+            Some(fcfg),
+            Arc::clone(&slot),
+            stop_rx,
+            rec_rx,
+            desired_provider,
+        ));
+
+        let registered_id = tokio::time::timeout(Duration::from_secs(5), in_register_rx)
+            .await
+            .expect("supervisor must enter POST /v1/routes/register")
+            .unwrap();
+
+        // Trigger stop while `POST /v1/routes/register` is still in flight.
+        stop_tx.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !sup.is_finished(),
+            "supervisor must NOT cancel in-flight reconcile before tracking the route"
+        );
+
+        // Release the mock server's registration response and await clean shutdown.
+        let _ = release_register_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), sup)
+            .await
+            .expect("supervisor finishes in-flight reconcile and tears down")
+            .unwrap();
+
+        assert!(slot.read().unwrap().is_none());
+        let deleted = deleted_ids.lock().await;
+        assert!(
+            deleted.contains(&registered_id),
+            "route registered in flight during stop must be tracked and deleted on shutdown (deleted={deleted:?})"
+        );
+
+        uds_stop_tx.send_replace(true);
+        let _ = uds_task.await;
+    }
+
+    /// Restarting after an unexpected listener termination must explicitly stop
+    /// and join the previous `fabricd` supervisor before spawning a replacement
+    /// listener/supervisor whose routes share identical deterministic IDs.
+    #[tokio::test]
+    async fn restart_after_unexpected_listener_exit_joins_previous_fabric_supervisor_first() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = global_state_test_lock().lock().await;
+        orgrelay::set_device_protected(false);
+        set_serving(false).await;
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (stop_seen_tx, stop_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let prev_cleanup_done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&prev_cleanup_done);
+
+        let prev_sup = tokio::spawn(async move {
+            while !*stop_rx.borrow() {
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            let _ = stop_seen_tx.send(());
+            let _ = release_rx.await;
+            done_flag.store(true, Ordering::SeqCst);
+        });
+        let dead_server = tokio::spawn(async {});
+        while !dead_server.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        *controller_lock().lock().await = Some(RelayController {
+            server_task: dead_server,
+            fabric_stop: stop_tx,
+            fabric_supervisor: Some(prev_sup),
+        });
+        assert_eq!(listening_port(), None);
+
+        let restart_task = tokio::spawn(async move { set_serving_on_port(true, 0).await });
+
+        tokio::time::timeout(Duration::from_secs(2), stop_seen_rx)
+            .await
+            .expect("restart must signal previous fabric supervisor to stop")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !prev_cleanup_done.load(Ordering::SeqCst),
+            "previous supervisor is still running teardown"
+        );
+        assert_eq!(
+            listening_port(),
+            None,
+            "replacement listener/supervisor must wait until previous supervisor exits"
+        );
+        assert!(!restart_task.is_finished());
+
+        let _ = release_tx.send(());
+        let started = tokio::time::timeout(Duration::from_secs(5), restart_task)
+            .await
+            .expect("restart completes after previous supervisor joins")
+            .unwrap();
+        assert!(started);
+        assert!(prev_cleanup_done.load(Ordering::SeqCst));
+        assert!(listening_port().is_some());
+
+        set_serving(false).await;
+    }
+
+    /// When an established backbone UDP bridge started via `fabricd` fails in
+    /// `bridge.wait()` while grant lifetime remains (e.g. `fabricd` restarted
+    /// and changed its loopback proxy port), it must invalidate the stale
+    /// `mh-bb-*` route and immediately retry directly (`remote_via_local = None`)
+    /// within the remaining grant lifetime.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn established_fabric_bridge_drop_invalidates_route_and_retries_direct() {
+        use orgrelay::{
+            bind::BindSecret,
+            build_data, client, parse_data,
+            session::{Member, Session},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let overlay: ipnet::IpNet = "100.64.0.0/10".parse().unwrap();
+        let (interface, host) = if_addrs::get_if_addrs()
+            .unwrap()
+            .into_iter()
+            .map(|i| {
+                let ip = i.ip();
+                (i.name, ip)
+            })
+            .find(|(name, ip)| {
+                let IpAddr::V4(_) = ip else { return false };
+                backbone::LocalBackbonePolicy {
+                    enabled: true,
+                    interface: name.clone(),
+                    allowed_cidrs: vec![format!("{ip}/32").parse().unwrap()],
+                    overlay_cidrs: vec![overlay],
+                }
+                .permits(SocketAddr::new(*ip, 1))
+            })
+            .expect("requires a production-permitted underlay IPv4 NIC");
+
+        let (one, mut one_ready) = watch::channel(None);
+        let (source, source_task) = start_listener(0, one).await.unwrap();
+        let source_port = one_ready.borrow_and_update().unwrap();
+        let source_addr = SocketAddr::from(([127, 0, 0, 1], source_port));
+
+        let (two, mut two_ready) = watch::channel(None);
+        let (target, target_task) = start_listener(0, two).await.unwrap();
+        let target_port = two_ready.borrow_and_update().unwrap();
+        let target_addr = SocketAddr::from(([127, 0, 0, 1], target_port));
+        let target_underlay = SocketAddr::new(host, target_port);
+        let target_underlay_str = target_underlay.to_string();
+
+        // Isolated mock `fabricd` UDS server with a real UDP proxy we can kill mid-session.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fabricd.sock");
+        let uds = UnixListener::bind(&sock_path).unwrap();
+        let (uds_stop_tx, mut uds_stop_rx) = watch::channel(false);
+        let (proxy_stop_tx, proxy_stop_rx) = watch::channel(false);
+        let udp_proxied_packets = Arc::new(AtomicUsize::new(0));
+        let proxy_stop_slot = Arc::new(tokio::sync::Mutex::new(Some(proxy_stop_rx.clone())));
+        let srv_udp_cnt = Arc::clone(&udp_proxied_packets);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = uds_stop_rx.changed() => {
+                        if *uds_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    acc = uds.accept() => {
+                        let Ok((mut stream, _)) = acc else { break; };
+                        let srv_udp_cnt = Arc::clone(&srv_udp_cnt);
+                        let proxy_stop_slot = Arc::clone(&proxy_stop_slot);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut chunk = [0u8; 2048];
+                            let end = loop {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p;
+                                }
+                                let Ok(n) = stream.read(&mut chunk).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            };
+                            let head = std::str::from_utf8(&buf[..end]).unwrap();
+                            let mut lines = head.split("\r\n");
+                            let mut parts = lines.next().unwrap().split_whitespace();
+                            let method = parts.next().unwrap().to_owned();
+                            let path = parts.next().unwrap().to_owned();
+                            let content_len: usize = lines
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            let mut body = buf[end + 4..].to_vec();
+                            if body.len() < content_len {
+                                let start = body.len();
+                                body.resize(content_len, 0);
+                                if stream.read_exact(&mut body[start..]).await.is_err() {
+                                    return;
+                                }
+                            } else {
+                                body.truncate(content_len);
+                            }
+
+                            let (status, resp_bytes) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/v1/health") => (
+                                    200u16,
+                                    serde_json::to_vec(&fabric_client::HealthResponse {
+                                        status: "ok".into(),
+                                        node_id: "relay-hk-1".into(),
+                                        version: "0.3.0-test".into(),
+                                        protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                        kernel_fastpath: true,
+                                        dataplane_name: "linux-udp-batch".into(),
+                                        capabilities: Default::default(),
+                                        active_businesses: 1,
+                                        active_routes: 0,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/businesses/register") => (
+                                    200,
+                                    serde_json::to_vec(&fabric_client::RegisterBusinessResponse {
+                                        lease_id: "lease-drop-1".into(),
+                                        ttl_secs: 60,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/routes/register") => {
+                                    let req: RegisterRouteRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                                    let front_addr = front.local_addr().unwrap();
+                                    let back = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+                                    let tgt: SocketAddr = req.target_addr.parse().unwrap();
+                                    let cnt = Arc::clone(&srv_udp_cnt);
+                                    let mut r_rx = proxy_stop_slot
+                                        .lock()
+                                        .await
+                                        .clone()
+                                        .unwrap();
+                                    tokio::spawn(async move {
+                                        let mut peer: Option<SocketAddr> = None;
+                                        let mut b1 = [0u8; 2048];
+                                        let mut b2 = [0u8; 2048];
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                _ = r_rx.changed() => {
+                                                    if *r_rx.borrow() { break; }
+                                                }
+                                                r = front.recv_from(&mut b1) => {
+                                                    let Ok((n, from)) = r else { break; };
+                                                    peer = Some(from);
+                                                    cnt.fetch_add(1, Ordering::SeqCst);
+                                                    let _ = back.send_to(&b1[..n], tgt).await;
+                                                }
+                                                r = back.recv_from(&mut b2) => {
+                                                    let Ok((n, _)) = r else { break; };
+                                                    if let Some(p) = peer {
+                                                        cnt.fetch_add(1, Ordering::SeqCst);
+                                                        let _ = front.send_to(&b2[..n], p).await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::RegisterRouteResponse {
+                                            route_id: req.route_id,
+                                            local_listen_addr: front_addr,
+                                            next_hop_addr: req.target_addr,
+                                            effective_chain: vec![
+                                                "relay-hk-1".into(),
+                                                req.target_node_id,
+                                            ],
+                                            kernel_fastpath: true,
+                                            direction: req.link_direction,
+                                            scope: req.network_scope,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("DELETE", p) if p.starts_with("/v1/routes/") => {
+                                    let id = &p["/v1/routes/".len()..];
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::UnregisterRouteResponse {
+                                            route_id: id.to_owned(),
+                                            removed: true,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                _ => (404, b"{}".to_vec()),
+                            };
+                            let header = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let policy = backbone::LocalBackbonePolicy {
+            enabled: true,
+            interface: interface.clone(),
+            allowed_cidrs: vec![format!("{host}/32").parse().unwrap()],
+            overlay_cidrs: vec![overlay],
+        };
+        let mut fcfg = FabricClientConfig::for_socket(&sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let fabric_client = FabricClientHandle::detect_and_connect_with_config(fcfg)
+            .await
+            .expect("connect to mock fabricd");
+        let (business_policy, desired) = build_relay_fabric_desired(
+            &fabric_client,
+            Some(&policy),
+            std::slice::from_ref(&target_underlay_str),
+            &[],
+        )
+        .await;
+        fabric_client.set_policy(business_policy).await;
+        fabric_client.ensure_registered().await.unwrap();
+        fabric_client
+            .reconcile_managed_routes(&[RELAY_FABRIC_BACKBONE_PREFIX], desired)
+            .await
+            .unwrap();
+
+        let via_route = fabric_client
+            .lookup_managed_udp_route_by_target(
+                &[RELAY_FABRIC_BACKBONE_PREFIX],
+                &target_underlay_str,
+            )
+            .expect("active mh-bb-* route");
+        let proxy_addr = via_route.local_listen_addr;
+
+        // Install sessions on both relays and bind members `a` and `b`.
+        for (running, vni, secrets) in [
+            (&source, 41, [[11; 32], [12; 32]]),
+            (&target, 83, [[21; 32], [22; 32]]),
+        ] {
+            let now = Instant::now();
+            assert!(running.handle.install(Session {
+                vni,
+                generation: 1,
+                members: [
+                    Member {
+                        wg_public: [1; 32],
+                        secret: BindSecret::from_bytes(secrets[0]),
+                    },
+                    Member {
+                        wg_public: [2; 32],
+                        secret: BindSecret::from_bytes(secrets[1]),
+                    },
+                ],
+                bound: [None, None],
+                max_lifetime: now + Duration::from_secs(30),
+                idle_deadline: now + Duration::from_secs(30),
+                bind_deadline: now + Duration::from_secs(10),
+            }));
+        }
+        let a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client::bind(
+            &a,
+            source_addr,
+            41,
+            1,
+            &BindSecret::from_bytes([11; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        client::bind(
+            &b,
+            target_addr,
+            83,
+            1,
+            &BindSecret::from_bytes([22; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let received = Instant::now();
+        let src_hex = ObjectId::new().to_hex();
+        let dst_hex = ObjectId::new().to_hex();
+        let build_grant = move || AuthorizedBridgeGrant {
+            source_relay_id: src_hex.clone(),
+            target_relay_id: dst_hex.clone(),
+            local: BridgeLeg {
+                relay: source_addr,
+                vni: 41,
+                generation: 1,
+                secret: BindSecret::from_bytes([12; 32]),
+            },
+            remote: BridgeLeg {
+                relay: target_underlay,
+                vni: 83,
+                generation: 1,
+                secret: BindSecret::from_bytes([21; 32]),
+            },
+            lifetime: Duration::from_secs(30).saturating_sub(received.elapsed()),
+        };
+
+        let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let fault_rx = Arc::new(tokio::sync::Mutex::new(Some(fault_rx)));
+        let done_rx = Arc::new(tokio::sync::Mutex::new(Some(done_rx)));
+        let (sockets_tx, mut sockets_rx) = watch::channel::<Option<[SocketAddr; 2]>>(None);
+        let started_vias: Arc<Mutex<Vec<Option<SocketAddr>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let vias_for_task = Arc::clone(&started_vias);
+        let client_for_check = fabric_client.clone();
+        let target_key_check = target_underlay_str.clone();
+        let policy_for_task = policy.clone();
+        let bridge_task = tokio::spawn(run_bridge_with_fabric_fallback(
+            build_grant,
+            target_underlay,
+            Some(fabric_client.clone()),
+            Some(via_route.clone()),
+            move |grant, via| {
+                vias_for_task.lock().unwrap().push(via);
+                if via.is_none() {
+                    assert!(
+                        client_for_check
+                            .lookup_managed_udp_route_by_target(
+                                &[RELAY_FABRIC_BACKBONE_PREFIX],
+                                &target_key_check,
+                            )
+                            .is_none(),
+                        "stale mh-bb-* route must be invalidated BEFORE direct retry"
+                    );
+                }
+                let policy = policy_for_task.clone();
+                async move {
+                    backbone::start_authorized_bridge_via(grant, source_addr, &policy, via).await
+                }
+            },
+            move |mut bridge| {
+                let fault_rx = Arc::clone(&fault_rx);
+                let done_rx = Arc::clone(&done_rx);
+                async move {
+                    if let Some(rx) = fault_rx.lock().await.take() {
+                        tokio::select! {
+                            res = bridge.wait() => res,
+                            _ = rx => {
+                                let _ = bridge.shutdown().await;
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "simulated fabricd loopback proxy drop",
+                                ))
+                            }
+                        }
+                    } else if let Some(rx) = done_rx.lock().await.take() {
+                        tokio::select! {
+                            res = bridge.wait() => res,
+                            _ = rx => {
+                                let _ = bridge.shutdown().await;
+                                Ok(())
+                            }
+                        }
+                    } else {
+                        bridge.wait().await
+                    }
+                }
+            },
+            move |bridge| {
+                sockets_tx.send_replace(Some(bridge.local_addrs()));
+            },
+        ));
+
+        // 1. Wait for initial fabricd-proxied bridge and verify traffic traverses the proxy.
+        let first_addrs = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(addrs) = *sockets_rx.borrow_and_update() {
+                    return addrs;
+                }
+                sockets_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("initial fabricd bridge starts");
+
+        let payload1 = vec![0x5Du8; 256];
+        let mut recv_buf = [0u8; 2048];
+        a.send_to(&build_data(41, &payload1), source_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), b.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_data(&recv_buf[..n]), Some((83, payload1.as_slice())));
+
+        b.send_to(&build_data(83, &payload1), target_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), a.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_data(&recv_buf[..n]), Some((41, payload1.as_slice())));
+        let proxied_before_drop = udp_proxied_packets.load(Ordering::SeqCst);
+        assert!(proxied_before_drop >= 4);
+
+        // 2. Kill the mock `fabricd` UDS server & UDP proxy and fail the established bridge.
+        uds_stop_tx.send_replace(true);
+        proxy_stop_tx.send_replace(true);
+        let _ = uds_task.await;
+        drop(proxy_stop_rx);
+        let _ = fault_tx.send(());
+
+        // 3. Wait for direct fallback bridge to take over within remaining grant lifetime.
+        let second_addrs = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                sockets_rx.changed().await.unwrap();
+                if let Some(addrs) = *sockets_rx.borrow_and_update()
+                    && addrs != first_addrs
+                {
+                    return addrs;
+                }
+            }
+        })
+        .await
+        .expect("bridge drop must trigger direct fallback retry");
+        assert_ne!(second_addrs, first_addrs);
+        assert_eq!(
+            *started_vias.lock().unwrap(),
+            vec![Some(proxy_addr), None],
+            "must try fabricd proxy first and then retry direct (None) after wait() failure"
+        );
+        assert!(
+            fabric_client
+                .lookup_managed_udp_route_by_target(
+                    &[RELAY_FABRIC_BACKBONE_PREFIX],
+                    &target_underlay_str,
+                )
+                .is_none(),
+            "failed mh-bb-* route must remain invalidated"
+        );
+
+        // 4. Verify bidirectional traffic flows directly without touching the dead proxy.
+        let payload2 = vec![0x9Eu8; 256];
+        a.send_to(&build_data(41, &payload2), source_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), b.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_data(&recv_buf[..n]), Some((83, payload2.as_slice())));
+
+        b.send_to(&build_data(83, &payload2), target_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), a.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_data(&recv_buf[..n]), Some((41, payload2.as_slice())));
+        assert_eq!(
+            udp_proxied_packets.load(Ordering::SeqCst),
+            proxied_before_drop,
+            "direct retry must bypass the dead fabricd UDP proxy"
+        );
+
+        let _ = done_tx.send(());
+        tokio::time::timeout(Duration::from_secs(3), bridge_task)
+            .await
+            .expect("direct bridge exits cleanly")
+            .unwrap();
+
+        // 5. Verify zero remaining grant lifetime skips direct retry after proxy drop.
+        let grant_calls = Arc::new(AtomicUsize::new(0));
+        let grant_calls_c = Arc::clone(&grant_calls);
+        let expired_vias: Arc<Mutex<Vec<Option<SocketAddr>>>> = Arc::new(Mutex::new(Vec::new()));
+        let expired_vias_c = Arc::clone(&expired_vias);
+        run_bridge_with_fabric_fallback(
+            move || {
+                let n = grant_calls_c.fetch_add(1, Ordering::SeqCst);
+                AuthorizedBridgeGrant {
+                    source_relay_id: "src".into(),
+                    target_relay_id: "dst".into(),
+                    local: BridgeLeg {
+                        relay: source_addr,
+                        vni: 41,
+                        generation: 1,
+                        secret: BindSecret::from_bytes([12; 32]),
+                    },
+                    remote: BridgeLeg {
+                        relay: target_underlay,
+                        vni: 83,
+                        generation: 1,
+                        secret: BindSecret::from_bytes([21; 32]),
+                    },
+                    lifetime: if n == 0 {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::ZERO
+                    },
+                }
+            },
+            target_underlay,
+            Some(fabric_client.clone()),
+            Some(via_route),
+            move |_grant, via| {
+                expired_vias_c.lock().unwrap().push(via);
+                async { Ok(()) }
+            },
+            |()| async { Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "dropped")) },
+            |()| {},
+        )
+        .await;
+        assert_eq!(
+            *expired_vias.lock().unwrap(),
+            vec![Some(proxy_addr)],
+            "must NOT retry direct when grant lifetime is already exhausted"
+        );
+
+        fabric_client.shutdown().await;
+        source_task.abort();
+        let _ = source_task.await;
+        target_task.abort();
+        let _ = target_task.await;
     }
 }
 

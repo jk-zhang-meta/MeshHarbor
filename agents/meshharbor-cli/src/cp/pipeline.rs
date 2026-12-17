@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 //! High-throughput pipelined async SFTP I/O (`16–64` in-flight requests bounded
-//! by an `8 MiB` window), contiguous ACK checkpointing, adaptive deflate
-//! compression, and shared reservation-based token-bucket bandwidth limiting.
+//! by a `16 MiB` window / `1 MiB` constrained), 4-offset durable download
+//! checkpointing, non-blocking adaptive deflate compression with a runtime
+//! compressibility circuit breaker, multi-stream work-stealing ranged downloads,
+//! and shared reservation-based token-bucket bandwidth limiting.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::io::{Read as _, Write as _};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -20,15 +23,398 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, Semaphore};
 
+use super::args::is_constrained_host;
 use super::progress::ProgressTracker;
 use crate::cpcmd::{SftpClient, TransferAttemptErr, classify_sftp};
 
-/// Maximum in-flight bytes per file pipeline (8 MiB).
-pub const MAX_INFLIGHT_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum buffered out-of-order bytes before pausing speculative read dispatch.
-const MAX_REORDER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum in-flight bytes per file pipeline on normal hosts (16 MiB).
+pub const MAX_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum in-flight bytes per file pipeline on constrained/router hosts (1 MiB).
+pub const CONSTRAINED_MAX_INFLIGHT_BYTES: usize = 1024 * 1024;
+/// Maximum buffered out-of-order bytes before pausing speculative read dispatch (32 MiB).
+pub const MAX_REORDER_BYTES: usize = 32 * 1024 * 1024;
+/// Constrained/router cap on out-of-order reorder buffering (4 MiB).
+pub const CONSTRAINED_MAX_REORDER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Early recovery checkpoint threshold after transfer start/resume (256 KiB).
+pub const EARLY_CHECKPOINT_BYTES: u64 = 256 * 1024;
+/// Steady-state dirty-byte threshold between durable download checkpoints (16 MiB).
+pub const STEADY_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+/// Steady-state elapsed-time threshold between durable download checkpoints (1 s).
+pub const STEADY_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Number of initial chunks sampled before the compressibility breaker may trip.
+pub const COMPRESS_WARMUP_SAMPLES: usize = 4;
+/// Consecutive chunks saving `< 5%` before temporarily bypassing deflate.
+pub const COMPRESS_MISS_THRESHOLD: usize = 8;
+/// Raw bytes bypassed before probing 1 chunk for compressibility again (16 MiB).
+pub const COMPRESS_BYPASS_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Work-stealing extent size for multi-stream ranged downloads (4 MiB).
+pub const MULTISTREAM_EXTENT_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum speculative lead ahead of the contiguous prefix for multi-stream downloads (32 MiB).
+pub const MULTISTREAM_MAX_SPECULATIVE_LEAD: u64 = 32 * 1024 * 1024;
+
+pub fn max_inflight_bytes_for(constrained: bool) -> usize {
+    if constrained {
+        CONSTRAINED_MAX_INFLIGHT_BYTES
+    } else {
+        MAX_INFLIGHT_BYTES
+    }
+}
+
+pub fn max_inflight_bytes() -> usize {
+    max_inflight_bytes_for(is_constrained_host())
+}
+
+pub fn max_reorder_bytes_for(constrained: bool) -> usize {
+    if constrained {
+        CONSTRAINED_MAX_REORDER_BYTES
+    } else {
+        MAX_REORDER_BYTES
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_DEFLATE_CPU_SEMAPHORE: Arc<Semaphore>;
+    static TEST_MAX_REORDER_BYTES: usize;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_test_deflate_semaphore<F: Future>(
+    sem: Arc<Semaphore>,
+    fut: F,
+) -> F::Output {
+    TEST_DEFLATE_CPU_SEMAPHORE.scope(sem, fut).await
+}
+
+#[cfg(test)]
+pub(crate) async fn with_test_reorder_cap<F: Future>(cap: usize, fut: F) -> F::Output {
+    TEST_MAX_REORDER_BYTES.scope(cap, fut).await
+}
+
+pub fn max_reorder_bytes() -> usize {
+    #[cfg(test)]
+    if let Ok(cap) = TEST_MAX_REORDER_BYTES.try_with(|c| *c) {
+        return cap;
+    }
+    max_reorder_bytes_for(is_constrained_host())
+}
+
+fn deflate_cpu_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let permits = if is_constrained_host() {
+            cpus.clamp(1, 2)
+        } else {
+            cpus.clamp(2, 8)
+        };
+        Arc::new(Semaphore::new(permits))
+    })
+}
+
+fn current_deflate_cpu_semaphore() -> Arc<Semaphore> {
+    #[cfg(test)]
+    if let Ok(sem) = TEST_DEFLATE_CPU_SEMAPHORE.try_with(Arc::clone) {
+        return sem;
+    }
+    deflate_cpu_semaphore().clone()
+}
+
+/// Explicit 4-offset download progress state.
+///
+/// Invariant:
+/// `durable_offset <= verified_contiguous_offset <= written_offset <= received_offset`.
+/// ONLY `durable_offset` is ever persisted as crash-resumable progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadOffsets {
+    /// High-water mark of bytes received over SFTP.
+    pub received_offset: u64,
+    /// Contiguous bytes written to the local `.part` file.
+    pub written_offset: u64,
+    /// Contiguous bytes written AND hashed into the running SHA-256 prefix state.
+    pub verified_contiguous_offset: u64,
+    /// Contiguous bytes durably `sync_all()`'d in `.part` AND persisted in `data.part.meta`.
+    pub durable_offset: u64,
+}
+
+impl DownloadOffsets {
+    pub fn new(start_offset: u64) -> Self {
+        Self {
+            received_offset: start_offset,
+            written_offset: start_offset,
+            verified_contiguous_offset: start_offset,
+            durable_offset: start_offset,
+        }
+    }
+}
+
+/// Configurable trigger thresholds for durable download checkpointing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointPolicy {
+    pub early_bytes: u64,
+    pub steady_bytes: u64,
+    pub steady_interval: Duration,
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            early_bytes: EARLY_CHECKPOINT_BYTES,
+            steady_bytes: STEADY_CHECKPOINT_BYTES,
+            steady_interval: STEADY_CHECKPOINT_INTERVAL,
+        }
+    }
+}
+
+/// Tracks the 4 download offsets and decides when a durable checkpoint
+/// (`sync_all()` + `write_private_meta_in_stage`) should execute.
+#[derive(Debug, Clone)]
+pub struct DownloadCheckpointTracker {
+    offsets: DownloadOffsets,
+    policy: CheckpointPolicy,
+    start_offset: u64,
+    early_done: bool,
+    last_checkpoint_at: Instant,
+}
+
+impl DownloadCheckpointTracker {
+    pub fn new(start_offset: u64, policy: CheckpointPolicy, now: Instant) -> Self {
+        Self {
+            offsets: DownloadOffsets::new(start_offset),
+            policy,
+            start_offset,
+            early_done: policy.early_bytes == 0,
+            last_checkpoint_at: now,
+        }
+    }
+
+    pub fn offsets(&self) -> DownloadOffsets {
+        self.offsets
+    }
+
+    pub fn record_received(&mut self, end_offset: u64) {
+        if end_offset > self.offsets.received_offset {
+            self.offsets.received_offset = end_offset;
+        }
+    }
+
+    pub fn record_written(&mut self, contiguous_written: u64) {
+        if contiguous_written > self.offsets.written_offset {
+            self.offsets.written_offset = contiguous_written;
+        }
+        if self.offsets.received_offset < self.offsets.written_offset {
+            self.offsets.received_offset = self.offsets.written_offset;
+        }
+    }
+
+    pub fn record_verified(&mut self, contiguous_verified: u64) {
+        let clamped = contiguous_verified.min(self.offsets.written_offset);
+        if clamped > self.offsets.verified_contiguous_offset {
+            self.offsets.verified_contiguous_offset = clamped;
+        }
+    }
+
+    pub fn dirty_bytes(&self) -> u64 {
+        self.offsets
+            .verified_contiguous_offset
+            .saturating_sub(self.offsets.durable_offset)
+    }
+
+    pub fn has_dirty_bytes(&self) -> bool {
+        self.dirty_bytes() > 0
+    }
+
+    /// Returns `true` when a durable checkpoint should be triggered:
+    /// 1. First `256 KiB` completed (early small-file recovery checkpoint), OR
+    /// 2. At least `16 MiB` of verified dirty bytes accumulated, OR
+    /// 3. At least `1 second` elapsed since last checkpoint with dirty bytes.
+    pub fn should_checkpoint(&self, now: Instant) -> bool {
+        let dirty = self.dirty_bytes();
+        if dirty == 0 {
+            return false;
+        }
+        if !self.early_done && self.policy.early_bytes > 0 && dirty >= self.policy.early_bytes {
+            return true;
+        }
+        if self.policy.steady_bytes > 0 && dirty >= self.policy.steady_bytes {
+            return true;
+        }
+        if !self.policy.steady_interval.is_zero()
+            && now.saturating_duration_since(self.last_checkpoint_at) >= self.policy.steady_interval
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Advance `durable_offset` ONLY after `sync_all()` AND metadata persistence
+    /// BOTH succeed. Never call this when a checkpoint fails!
+    pub fn mark_durable(&mut self, persisted_offset: u64, now: Instant) {
+        let clamped = persisted_offset.min(self.offsets.verified_contiguous_offset);
+        if clamped > self.offsets.durable_offset {
+            self.offsets.durable_offset = clamped;
+        }
+        if self.offsets.durable_offset.saturating_sub(self.start_offset) >= self.policy.early_bytes
+        {
+            self.early_done = true;
+        }
+        self.last_checkpoint_at = now;
+    }
+}
+
+/// Per-file runtime compressibility circuit breaker:
+/// samples at least the first `4` chunks; if `8` consecutive chunks save `< 5%`
+/// (`compressed_len * 100 >= raw_len * 95`), bypasses deflate for the next
+/// `16 MiB` of raw bytes, then probes 1 chunk again.
+#[derive(Debug, Clone)]
+pub struct CompressibilityBreaker {
+    samples_seen: usize,
+    consecutive_misses: usize,
+    bypass_remaining_bytes: u64,
+    probe_inflight: bool,
+    warmup_samples: usize,
+    miss_threshold: usize,
+    bypass_bytes: u64,
+}
+
+impl Default for CompressibilityBreaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompressibilityBreaker {
+    pub fn new() -> Self {
+        Self::with_params(
+            COMPRESS_WARMUP_SAMPLES,
+            COMPRESS_MISS_THRESHOLD,
+            COMPRESS_BYPASS_BYTES,
+        )
+    }
+
+    pub fn with_params(warmup_samples: usize, miss_threshold: usize, bypass_bytes: u64) -> Self {
+        Self {
+            samples_seen: 0,
+            consecutive_misses: 0,
+            bypass_remaining_bytes: 0,
+            probe_inflight: false,
+            warmup_samples,
+            miss_threshold: miss_threshold.max(1),
+            bypass_bytes,
+        }
+    }
+
+    /// Returns `true` if this chunk should attempt compression/deflate, or
+    /// `false` if the circuit breaker is bypassing compression for this region.
+    pub fn should_try_compress(&mut self, raw_len: usize) -> bool {
+        if self.bypass_remaining_bytes > 0 {
+            self.bypass_remaining_bytes = self
+                .bypass_remaining_bytes
+                .saturating_sub(raw_len as u64);
+            return false;
+        }
+        if self.probe_inflight {
+            return false;
+        }
+        if self.samples_seen >= self.warmup_samples
+            && self.consecutive_misses >= self.miss_threshold
+        {
+            // Re-probe 1 chunk after completing a bypass window.
+            self.probe_inflight = true;
+            return true;
+        }
+        true
+    }
+
+    /// Record compression outcome for a chunk of `raw_len` bytes.
+    /// Pass `Some(compressed_len)` if deflate produced a compressed buffer, or
+    /// `None` if deflate did not shrink the chunk.
+    pub fn record_outcome(&mut self, raw_len: usize, compressed_len: Option<usize>) {
+        self.probe_inflight = false;
+        self.samples_seen = self.samples_seen.saturating_add(1);
+        let saved_at_least_5pct = match compressed_len {
+            Some(c_len) if raw_len > 0 => c_len.saturating_mul(100) < raw_len.saturating_mul(95),
+            _ => false,
+        };
+        if saved_at_least_5pct {
+            self.consecutive_misses = 0;
+            self.bypass_remaining_bytes = 0;
+        } else {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+            if self.samples_seen >= self.warmup_samples
+                && self.consecutive_misses >= self.miss_threshold
+            {
+                self.bypass_remaining_bytes = self.bypass_bytes;
+            }
+        }
+    }
+
+    /// Clear `probe_inflight` if an in-flight probe aborted due to transport error
+    /// or `OpUnsupported` before producing a compression measurement.
+    pub fn cancel_probe(&mut self) {
+        self.probe_inflight = false;
+    }
+
+    pub fn is_bypassing(&self) -> bool {
+        self.bypass_remaining_bytes > 0
+    }
+
+    pub fn bypass_remaining_bytes(&self) -> u64 {
+        self.bypass_remaining_bytes
+    }
+
+    pub fn consecutive_misses(&self) -> usize {
+        self.consecutive_misses
+    }
+}
+
+/// Thread-safe handle to a per-file [`CompressibilityBreaker`] shared across
+/// pipelined chunks or parallel download streams.
+#[derive(Debug, Clone, Default)]
+pub struct SharedCompressibilityBreaker {
+    inner: Arc<std::sync::Mutex<CompressibilityBreaker>>,
+}
+
+impl SharedCompressibilityBreaker {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(CompressibilityBreaker::new())),
+        }
+    }
+
+    pub fn should_try_compress(&self, raw_len: usize) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_try_compress(raw_len)
+    }
+
+    pub fn record_outcome(&self, raw_len: usize, compressed_len: Option<usize>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_outcome(raw_len, compressed_len);
+    }
+
+    pub fn cancel_probe(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_probe();
+    }
+}
+
+/// Returns `true` iff `compressed_len` saves at least 5% relative to `raw_len`.
+pub fn saves_at_least_five_percent(raw_len: usize, compressed_len: usize) -> bool {
+    raw_len > 0 && compressed_len.saturating_mul(100) < raw_len.saturating_mul(95)
+}
 
 #[derive(Debug)]
 struct BucketState {
@@ -38,7 +424,8 @@ struct BucketState {
     capacity: f64,
 }
 
-/// Shared async reservation-based token-bucket rate limiter across `-j` workers.
+/// Shared async reservation-based token-bucket rate limiter across `-j` workers
+/// and `--streams` download flows.
 #[derive(Debug)]
 pub struct BandwidthLimiter {
     state: Mutex<BucketState>,
@@ -132,6 +519,35 @@ impl ContiguousTracker {
         }
         self.contiguous
     }
+
+    /// Return the exact disjoint sub-ranges within `[self.contiguous .. range_end)`
+    /// that have NOT yet been acknowledged/written.
+    pub fn unwritten_gaps(&self, range_end: u64) -> Vec<DownloadExtent> {
+        let mut gaps = Vec::new();
+        let mut cur = self.contiguous;
+        for (&start, &len) in &self.completed {
+            if cur >= range_end {
+                break;
+            }
+            if start > cur {
+                gaps.push(DownloadExtent {
+                    start: cur,
+                    end: start.min(range_end),
+                });
+            }
+            let seg_end = start.saturating_add(len);
+            if seg_end > cur {
+                cur = seg_end;
+            }
+        }
+        if cur < range_end {
+            gaps.push(DownloadExtent {
+                start: cur,
+                end: range_end,
+            });
+        }
+        gaps
+    }
 }
 
 /// Compress a chunk with raw deflate (`flate2::Compression::fast()`), returning
@@ -152,6 +568,30 @@ pub fn maybe_deflate_chunk(raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Non-blocking raw-deflate compression offloaded onto `tokio::task::spawn_blocking`
+/// under a bounded CPU semaphore so Tokio async worker threads are never blocked.
+///
+/// The `OwnedSemaphorePermit` is moved INSIDE the blocking closure so it is always
+/// released as soon as CPU compression finishes, independent of future polling.
+pub async fn maybe_deflate_chunk_async(
+    raw: Vec<u8>,
+) -> std::io::Result<(Vec<u8>, Option<Vec<u8>>)> {
+    if raw.len() < 128 {
+        return Ok((raw, None));
+    }
+    let permit = current_deflate_cpu_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| std::io::Error::other("deflate semaphore closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let compressed = maybe_deflate_chunk(&raw);
+        (raw, compressed)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("join deflate task: {e}")))
+}
+
 /// Decompress a raw-deflate chunk bounded strictly to `expected_len` bytes.
 pub fn inflate_chunk_bounded(compressed: &[u8], expected_len: usize) -> std::io::Result<Vec<u8>> {
     let dec = DeflateDecoder::new(compressed);
@@ -170,9 +610,108 @@ pub fn inflate_chunk_bounded(compressed: &[u8], expected_len: usize) -> std::io:
     Ok(out)
 }
 
-pub fn effective_pipeline_window(concurrency: usize, chunk_size: usize) -> usize {
-    let max_by_bytes = (MAX_INFLIGHT_BYTES / chunk_size.max(1)).max(1);
+/// Non-blocking raw-deflate decompression offloaded onto `tokio::task::spawn_blocking`
+/// under a bounded CPU semaphore so Tokio async worker threads are never blocked.
+///
+/// The `OwnedSemaphorePermit` is moved INSIDE the blocking closure so it is always
+/// released as soon as CPU decompression finishes, independent of future polling.
+pub async fn inflate_chunk_bounded_async(
+    compressed: Vec<u8>,
+    expected_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    let permit = current_deflate_cpu_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| std::io::Error::other("deflate semaphore closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        inflate_chunk_bounded(&compressed, expected_len)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("join inflate task: {e}")))?
+}
+
+/// Compute active multi-stream worker budgets given available sessions and the
+/// user's effective `--concurrency` budget.
+///
+/// Caps active streams to `effective_concurrency` and distributes the budget
+/// across active streams with a minimum of `1` request per stream so total
+/// in-flight reads never exceed `effective_concurrency`.
+pub fn multistream_request_budgets(available_streams: usize, concurrency: usize) -> Vec<usize> {
+    let effective_concurrency = concurrency.clamp(1, 64);
+    let active_streams = available_streams.max(1).min(effective_concurrency);
+    let base = effective_concurrency / active_streams;
+    let remainder = effective_concurrency % active_streams;
+    (0..active_streams)
+        .map(|i| base + usize::from(i < remainder))
+        .collect()
+}
+
+/// Select the next `(offset, len)` read range for a pipelined SFTP reader with
+/// an out-of-order reorder buffer.
+///
+/// Always dispatches a range starting at `cursor` (`range.start == cursor`)
+/// regardless of current reorder buffer occupancy so a delayed short read at
+/// the contiguous frontier can never deadlock or silently truncate output.
+pub(crate) fn pop_next_pipelined_read_range(
+    cursor: u64,
+    next_req: &mut u64,
+    end: u64,
+    effective_chunk: usize,
+    pending_subranges: &mut BTreeMap<u64, u32>,
+    reorder_bytes: usize,
+    reorder_cap: usize,
+) -> Option<(u64, u32)> {
+    while let Some((&off, &len)) = pending_subranges.first_key_value() {
+        let seg_end = off.saturating_add(u64::from(len));
+        if seg_end <= cursor {
+            pending_subranges.remove(&off);
+        } else if off < cursor {
+            pending_subranges.remove(&off);
+            let trimmed = (seg_end - cursor).min(u64::from(u32::MAX)) as u32;
+            pending_subranges
+                .entry(cursor)
+                .and_modify(|prev| *prev = (*prev).max(trimmed))
+                .or_insert(trimmed);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let earliest_pending = pending_subranges.first_key_value().map(|(&off, _)| off);
+    let next_start = match earliest_pending {
+        Some(off) if *next_req >= end || off <= *next_req => off,
+        _ if *next_req < end => *next_req,
+        _ => return None,
+    };
+
+    if reorder_bytes >= reorder_cap && next_start != cursor {
+        return None;
+    }
+
+    if earliest_pending == Some(next_start) {
+        let len = pending_subranges.remove(&next_start).expect("key exists");
+        Some((next_start, len))
+    } else {
+        let w = (end - *next_req).min(effective_chunk as u64) as u32;
+        let o = *next_req;
+        *next_req += u64::from(w);
+        Some((o, w))
+    }
+}
+
+pub fn effective_pipeline_window_for(
+    concurrency: usize,
+    chunk_size: usize,
+    constrained: bool,
+) -> usize {
+    let max_by_bytes = (max_inflight_bytes_for(constrained) / chunk_size.max(1)).max(1);
     concurrency.clamp(1, 64).min(max_by_bytes)
+}
+
+pub fn effective_pipeline_window(concurrency: usize, chunk_size: usize) -> usize {
+    effective_pipeline_window_for(concurrency, chunk_size, is_constrained_host())
 }
 
 /// Read `[start_offset .. total_size)` sequentially from `local_file` (computing
@@ -198,6 +737,7 @@ pub(crate) async fn pipelined_upload_range(
     let mut tracker = ContiguousTracker::new(start_offset);
     let mut read_offset = start_offset;
     let deflate_allowed = Arc::new(AtomicBool::new(use_compress && sftp.has_write_deflate));
+    let breaker = SharedCompressibilityBreaker::new();
 
     let mut inflight = FuturesUnordered::new();
     let mut read_err: Option<TransferAttemptErr> = None;
@@ -237,22 +777,41 @@ pub(crate) async fn pipelined_upload_range(
             }
 
             let deflate_flag = deflate_allowed.clone();
+            let breaker_c = breaker.clone();
             let fut = async move {
-                if deflate_flag.load(Ordering::Relaxed)
-                    && let Some(compressed) = maybe_deflate_chunk(&buf)
-                {
-                    match sftp
-                        .write_deflate_chunk(handle, off, buf.len() as u32, compressed)
-                        .await
-                    {
-                        Ok(()) => return (off, want, Ok(())),
-                        Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
-                            deflate_flag.store(false, Ordering::Relaxed);
+                let mut raw = buf;
+                if deflate_flag.load(Ordering::Relaxed) && breaker_c.should_try_compress(want) {
+                    let (returned_raw, maybe_comp) = match maybe_deflate_chunk_async(raw).await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            breaker_c.cancel_probe();
+                            return (
+                                off,
+                                want,
+                                Err(SftpError::IO(format!("deflate chunk at {off}: {e}"))),
+                            );
                         }
-                        Err(e) => return (off, want, Err(e)),
+                    };
+                    raw = returned_raw;
+                    breaker_c.record_outcome(want, maybe_comp.as_ref().map(Vec::len));
+                    if let Some(compressed) = maybe_comp
+                        && saves_at_least_five_percent(want, compressed.len())
+                    {
+                        match sftp
+                            .write_deflate_chunk(handle, off, want as u32, compressed)
+                            .await
+                        {
+                            Ok(()) => return (off, want, Ok(())),
+                            Err(SftpError::Status(s))
+                                if s.status_code == StatusCode::OpUnsupported =>
+                            {
+                                deflate_flag.store(false, Ordering::Relaxed);
+                            }
+                            Err(e) => return (off, want, Err(e)),
+                        }
                     }
                 }
-                let res = sftp.write_chunk(handle, off, buf).await;
+                let res = sftp.write_chunk(handle, off, raw).await;
                 (off, want, res)
             };
             inflight.push(fut);
@@ -297,12 +856,13 @@ pub(crate) async fn pipelined_upload_range(
 }
 
 /// Pipelined SFTP download starting at `start_offset`, reordering out-of-order
-/// read responses into sequential local writes and incremental SHA-256 updates.
+/// read responses into sequential local writes, incremental SHA-256 updates,
+/// and 4-offset durable checkpointing (`256 KiB` early, then `16 MiB` or `1s`).
 ///
 /// Handles arbitrary SFTP short reads cleanly by re-queueing gaps and adapting
 /// chunk size to the server's actual per-read return ceiling.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn pipelined_download_range<F>(
+pub(crate) async fn pipelined_download_range<F, Fut>(
     sftp: &SftpClient,
     remote_handle: &str,
     local_file: &mut tokio::fs::File,
@@ -313,48 +873,76 @@ pub(crate) async fn pipelined_download_range<F>(
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
     progress: Option<(&ProgressTracker, usize)>,
-    checkpoint_interval: u64,
+    checkpoint_policy: CheckpointPolicy,
+    cancel: Option<&AtomicBool>,
     mut on_checkpoint: F,
-) -> (u64, Sha256, std::result::Result<(), TransferAttemptErr>)
+) -> (DownloadOffsets, Sha256, std::result::Result<(), TransferAttemptErr>)
 where
-    F: FnMut(u64, &Sha256) -> anyhow::Result<()>,
+    F: FnMut(u64, String) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
 {
     let mut effective_chunk = sftp.max_read_len.max(1);
+    let reorder_cap = max_reorder_bytes();
     let mut hasher = initial_hasher;
     let mut write_cursor = start_offset;
     let mut next_req_offset = start_offset;
-    let mut last_checkpoint_offset = start_offset;
-    let mut pending_subranges: VecDeque<(u64, u32)> = VecDeque::new();
+    let mut cp = DownloadCheckpointTracker::new(start_offset, checkpoint_policy, Instant::now());
+    let mut pending_subranges: BTreeMap<u64, u32> = BTreeMap::new();
     let mut reorder: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut reorder_bytes = 0usize;
     let deflate_allowed = Arc::new(AtomicBool::new(use_compress && sftp.has_read_deflate));
+    let breaker = SharedCompressibilityBreaker::new();
 
     let mut inflight = FuturesUnordered::new();
 
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            best_effort_checkpoint_async(local_file, &mut cp, &hasher, &mut on_checkpoint).await;
+            return (
+                cp.offsets(),
+                hasher,
+                Err(TransferAttemptErr::Fatal(anyhow!("download cancelled"))),
+            );
+        }
+
         let window = effective_pipeline_window(concurrency, effective_chunk);
-        while inflight.len() < window
-            && reorder_bytes < MAX_REORDER_BYTES
-            && (!pending_subranges.is_empty() || next_req_offset < total_size)
-        {
-            let (off, want) = if let Some(pair) = pending_subranges.pop_front() {
-                pair
-            } else {
-                let w = (total_size - next_req_offset).min(effective_chunk as u64) as u32;
-                let o = next_req_offset;
-                next_req_offset += w as u64;
-                (o, w)
+        while inflight.len() < window {
+            let Some((off, want)) = pop_next_pipelined_read_range(
+                write_cursor,
+                &mut next_req_offset,
+                total_size,
+                effective_chunk,
+                &mut pending_subranges,
+                reorder_bytes,
+                reorder_cap,
+            ) else {
+                break;
             };
 
             let deflate_flag = deflate_allowed.clone();
+            let breaker_c = breaker.clone();
             let fut = async move {
-                if deflate_flag.load(Ordering::Relaxed) {
-                    match sftp.read_deflate_chunk(remote_handle, off, want).await {
-                        Ok(data) => return (off, want, Ok(data)),
+                if deflate_flag.load(Ordering::Relaxed)
+                    && breaker_c.should_try_compress(want as usize)
+                {
+                    match sftp.read_deflate_chunk_meta(remote_handle, off, want).await {
+                        Ok(chunk) => {
+                            let comp_len = if chunk.was_compressed {
+                                Some(chunk.wire_len)
+                            } else {
+                                None
+                            };
+                            breaker_c.record_outcome(chunk.data.len(), comp_len);
+                            return (off, want, Ok(chunk.data));
+                        }
                         Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
                             deflate_flag.store(false, Ordering::Relaxed);
+                            breaker_c.cancel_probe();
                         }
-                        Err(e) => return (off, want, Err(e)),
+                        Err(e) => {
+                            breaker_c.cancel_probe();
+                            return (off, want, Err(e));
+                        }
                     }
                 }
                 let res = sftp.read_chunk(remote_handle, off, want).await;
@@ -369,11 +957,10 @@ where
         let data = match res {
             Ok(d) => d,
             Err(e) => {
-                let _ = local_file.flush().await;
-                let _ = local_file.sync_all().await;
-                let _ = on_checkpoint(write_cursor, &hasher);
+                best_effort_checkpoint_async(local_file, &mut cp, &hasher, &mut on_checkpoint)
+                    .await;
                 return (
-                    write_cursor,
+                    cp.offsets(),
                     hasher,
                     Err(classify_sftp(e, &format!("SFTP read at {off}"))),
                 );
@@ -381,11 +968,9 @@ where
         };
 
         if data.is_empty() {
-            let _ = local_file.flush().await;
-            let _ = local_file.sync_all().await;
-            let _ = on_checkpoint(write_cursor, &hasher);
+            best_effort_checkpoint_async(local_file, &mut cp, &hasher, &mut on_checkpoint).await;
             return (
-                write_cursor,
+                cp.offsets(),
                 hasher,
                 Err(TransferAttemptErr::Transient(anyhow!(
                     "unexpected EOF reading remote file at {off}/{total_size}"
@@ -398,10 +983,14 @@ where
         }
 
         let take = (data.len() as u64).min(total_size - off) as usize;
+        cp.record_received(off.saturating_add(take as u64));
         if take < want as usize && off + (take as u64) < total_size {
             let rem_off = off + (take as u64);
             let rem_len = want - (take as u32);
-            pending_subranges.push_front((rem_off, rem_len));
+            pending_subranges
+                .entry(rem_off)
+                .and_modify(|prev| *prev = (*prev).max(rem_len))
+                .or_insert(rem_len);
             if take >= 4096 && take < effective_chunk && off + (want as u64) <= total_size {
                 effective_chunk = take;
             }
@@ -413,23 +1002,25 @@ where
             reorder_bytes = reorder_bytes.saturating_sub(chunk.len());
             if let Err(e) = local_file.write_all(&chunk).await {
                 return (
-                    write_cursor,
+                    cp.offsets(),
                     hasher,
                     Err(TransferAttemptErr::Fatal(anyhow!(
                         "write local partial: {e}"
                     ))),
                 );
             }
-            hasher.update(&chunk);
             write_cursor += chunk.len() as u64;
+            cp.record_written(write_cursor);
+            hasher.update(&chunk);
+            cp.record_verified(write_cursor);
             if let Some((prog, slot)) = progress {
                 prog.advance_worker(slot, chunk.len() as u64, write_cursor);
             }
-            if checkpoint_interval > 0 && write_cursor - last_checkpoint_offset >= checkpoint_interval
-            {
+            let now = Instant::now();
+            if cp.should_checkpoint(now) {
                 if let Err(e) = local_file.flush().await {
                     return (
-                        write_cursor,
+                        cp.offsets(),
                         hasher,
                         Err(TransferAttemptErr::Fatal(anyhow!(
                             "flush local partial: {e}"
@@ -438,22 +1029,805 @@ where
                 }
                 if let Err(e) = local_file.sync_all().await {
                     return (
-                        write_cursor,
+                        cp.offsets(),
                         hasher,
                         Err(TransferAttemptErr::Fatal(anyhow!(
                             "fsync local partial: {e}"
                         ))),
                     );
                 }
-                if let Err(e) = on_checkpoint(write_cursor, &hasher) {
-                    return (write_cursor, hasher, Err(TransferAttemptErr::Fatal(e)));
+                let verified = cp.offsets().verified_contiguous_offset;
+                let digest = if verified > 0 {
+                    hex::encode(hasher.clone().finalize())
+                } else {
+                    String::new()
+                };
+                if let Err(e) = on_checkpoint(verified, digest).await {
+                    // Never advance `durable_offset` if metadata persistence fails!
+                    return (cp.offsets(), hasher, Err(TransferAttemptErr::Fatal(e)));
                 }
-                last_checkpoint_offset = write_cursor;
+                cp.mark_durable(verified, Instant::now());
             }
         }
     }
 
-    (write_cursor, hasher, Ok(()))
+    if write_cursor != total_size {
+        best_effort_checkpoint_async(local_file, &mut cp, &hasher, &mut on_checkpoint).await;
+        let err = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "pipelined download incomplete at {write_cursor}/{total_size} (pending_gaps={}, reorder_bytes={reorder_bytes})",
+                pending_subranges.len()
+            ),
+        );
+        return (
+            cp.offsets(),
+            hasher,
+            Err(TransferAttemptErr::Transient(anyhow::Error::new(err))),
+        );
+    }
+
+    (cp.offsets(), hasher, Ok(()))
+}
+
+async fn best_effort_checkpoint_async<F, Fut>(
+    local_file: &mut tokio::fs::File,
+    cp: &mut DownloadCheckpointTracker,
+    hasher: &Sha256,
+    on_checkpoint: &mut F,
+) where
+    F: FnMut(u64, String) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    if !cp.has_dirty_bytes() {
+        return;
+    }
+    if local_file.flush().await.is_err() || local_file.sync_all().await.is_err() {
+        return;
+    }
+    let verified = cp.offsets().verified_contiguous_offset;
+    let digest = if verified > 0 {
+        hex::encode(hasher.clone().finalize())
+    } else {
+        String::new()
+    };
+    if on_checkpoint(verified, digest).await.is_ok() {
+        cp.mark_durable(verified, Instant::now());
+    }
+}
+
+/// One contiguous byte range assigned to a multi-stream download worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadExtent {
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimResult {
+    Claimed(DownloadExtent),
+    WaitForLead,
+    Done,
+}
+
+/// Dynamic work-stealing `4 MiB` extent scheduler that generates untouched
+/// extents lazily from `next_unassigned_offset` (O(1) memory even for multi-TiB
+/// sparse files), always prioritizes the earliest incomplete extent, and caps
+/// speculative lead ahead of the contiguous prefix at `32 MiB`.
+#[derive(Debug, Clone)]
+pub struct ExtentScheduler {
+    retry_extents: BTreeMap<u64, DownloadExtent>,
+    next_unassigned_offset: u64,
+    end: u64,
+    extent_bytes: u64,
+    max_speculative_lead: u64,
+}
+
+impl ExtentScheduler {
+    pub fn new(
+        start_offset: u64,
+        total_size: u64,
+        extent_bytes: u64,
+        max_speculative_lead: u64,
+    ) -> Self {
+        Self {
+            retry_extents: BTreeMap::new(),
+            next_unassigned_offset: start_offset.min(total_size),
+            end: total_size,
+            extent_bytes: extent_bytes.max(1),
+            max_speculative_lead,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.retry_extents.is_empty() && self.next_unassigned_offset >= self.end
+    }
+
+    pub fn remaining_count(&self) -> usize {
+        let untouched = self
+            .end
+            .saturating_sub(self.next_unassigned_offset)
+            .div_ceil(self.extent_bytes);
+        usize::try_from(untouched)
+            .unwrap_or(usize::MAX)
+            .saturating_add(self.retry_extents.len())
+    }
+
+    pub fn retry_map_len(&self) -> usize {
+        self.retry_extents.len()
+    }
+
+    pub fn try_claim(&mut self, contiguous_prefix: u64) -> ClaimResult {
+        let retry_start = self.retry_extents.first_key_value().map(|(&s, _)| s);
+        let lazy_start = (self.next_unassigned_offset < self.end)
+            .then_some(self.next_unassigned_offset);
+        let (candidate_start, from_retry) = match (retry_start, lazy_start) {
+            (Some(r), Some(l)) if r <= l => (r, true),
+            (Some(r), None) => (r, true),
+            (_, Some(l)) => (l, false),
+            (None, None) => return ClaimResult::Done,
+        };
+        let lead_ceiling = contiguous_prefix.saturating_add(self.max_speculative_lead);
+        if candidate_start <= contiguous_prefix || candidate_start < lead_ceiling {
+            if from_retry {
+                let ext = self
+                    .retry_extents
+                    .remove(&candidate_start)
+                    .expect("first key exists");
+                ClaimResult::Claimed(ext)
+            } else {
+                let start = self.next_unassigned_offset;
+                let end = start.saturating_add(self.extent_bytes).min(self.end);
+                self.next_unassigned_offset = end;
+                ClaimResult::Claimed(DownloadExtent { start, end })
+            }
+        } else {
+            ClaimResult::WaitForLead
+        }
+    }
+
+    pub fn requeue(&mut self, extent: DownloadExtent) {
+        let clamped_end = extent.end.min(self.end);
+        if extent.start < clamped_end {
+            self.retry_extents
+                .entry(extent.start)
+                .and_modify(|prev| prev.end = prev.end.max(clamped_end))
+                .or_insert(DownloadExtent {
+                    start: extent.start,
+                    end: clamped_end,
+                });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_all_at_file(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at_file(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "seek_write returned 0 bytes",
+            ));
+        }
+        buf = &buf[n..];
+        offset = offset.saturating_add(n as u64);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(
+    file: &std::fs::File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during read_at",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at_file(
+    file: &std::fs::File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during seek_read",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset = offset.saturating_add(n as u64);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_all_at_file(_file: &std::fs::File, _buf: &[u8], _offset: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positioned pwrite unsupported on this platform",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at_file(
+    _file: &std::fs::File,
+    _buf: &mut [u8],
+    _offset: u64,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positioned pread unsupported on this platform",
+    ))
+}
+
+async fn hash_file_range_at(
+    file: Arc<std::fs::File>,
+    #[cfg(windows)] win_io_lock: Arc<std::sync::Mutex<()>>,
+    mut hasher: Sha256,
+    start: u64,
+    end: u64,
+) -> std::io::Result<Sha256> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<Sha256> {
+        let mut cur = start;
+        let mut buf = vec![0u8; 256 * 1024];
+        while cur < end {
+            let want = (end - cur).min(buf.len() as u64) as usize;
+            #[cfg(windows)]
+            {
+                let _guard = win_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                read_exact_at_file(&file, &mut buf[..want], cur)?;
+            }
+            #[cfg(not(windows))]
+            {
+                read_exact_at_file(&file, &mut buf[..want], cur)?;
+            }
+            hasher.update(&buf[..want]);
+            cur += want as u64;
+        }
+        Ok(hasher)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("join hash_file_range_at: {e}")))?
+}
+
+struct MultiStreamCoord {
+    scheduler: ExtentScheduler,
+    tracker: ContiguousTracker,
+    received_offset: u64,
+    inflight_extents: usize,
+    live_workers: usize,
+    aborted: bool,
+    fatal_err: Option<anyhow::Error>,
+    last_transient_err: Option<anyhow::Error>,
+}
+
+struct MultiStreamCheckpointState {
+    hasher: Sha256,
+    cp: DownloadCheckpointTracker,
+}
+
+/// Multi-stream parallel ranged SFTP download across `N` independent
+/// [`SftpClient`] connections using dynamic work-stealing `4 MiB` extents,
+/// a `32 MiB` speculative lead cap, positioned `pwrite` into the shared staged
+/// `.part` file, incremental contiguous SHA-256 hashing, 4-offset durable
+/// checkpointing (`256 KiB` early, then `16 MiB` / `1s`), and shared `--bwlimit`.
+///
+/// If a subset of streams drops transiently mid-download, surviving streams
+/// steal the unfinished extents transparently.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pipelined_download_multistream<F, Fut>(
+    sftps: &[&SftpClient],
+    remote_handles: &[String],
+    local_file: Arc<std::fs::File>,
+    start_offset: u64,
+    total_size: u64,
+    initial_hasher: Sha256,
+    concurrency: usize,
+    use_compress: bool,
+    bw: Option<&Arc<BandwidthLimiter>>,
+    progress: Option<(&ProgressTracker, usize)>,
+    checkpoint_policy: CheckpointPolicy,
+    cancel: Option<&AtomicBool>,
+    on_checkpoint: F,
+) -> (DownloadOffsets, Sha256, std::result::Result<(), TransferAttemptErr>)
+where
+    F: Fn(u64, String) -> Fut + Send + Sync,
+    Fut: Future<Output = anyhow::Result<()>> + Send,
+{
+    debug_assert_eq!(sftps.len(), remote_handles.len());
+    let stream_budgets = multistream_request_budgets(sftps.len(), concurrency);
+    let active_streams = stream_budgets.len();
+    let coord = Arc::new(std::sync::Mutex::new(MultiStreamCoord {
+        scheduler: ExtentScheduler::new(
+            start_offset,
+            total_size,
+            MULTISTREAM_EXTENT_BYTES,
+            MULTISTREAM_MAX_SPECULATIVE_LEAD,
+        ),
+        tracker: ContiguousTracker::new(start_offset),
+        received_offset: start_offset,
+        inflight_extents: 0,
+        live_workers: active_streams,
+        aborted: false,
+        fatal_err: None,
+        last_transient_err: None,
+    }));
+    let lead_notify = Arc::new(Notify::new());
+    let cp_lock = Arc::new(Mutex::new(MultiStreamCheckpointState {
+        hasher: initial_hasher,
+        cp: DownloadCheckpointTracker::new(start_offset, checkpoint_policy, Instant::now()),
+    }));
+    let durable_hint = Arc::new(AtomicU64::new(start_offset));
+    let breaker = SharedCompressibilityBreaker::new();
+    #[cfg(windows)]
+    let win_io_lock = Arc::new(std::sync::Mutex::new(()));
+
+    let on_checkpoint_ref = &on_checkpoint;
+
+    let mut workers = FuturesUnordered::new();
+    for (stream_idx, ((&sftp, remote_handle), per_stream_conc)) in sftps
+        .iter()
+        .zip(remote_handles.iter())
+        .zip(stream_budgets.into_iter())
+        .enumerate()
+    {
+        let coord = coord.clone();
+        let lead_notify = lead_notify.clone();
+        let cp_lock = cp_lock.clone();
+        let durable_hint = durable_hint.clone();
+        let file_arc = local_file.clone();
+        let breaker_c = breaker.clone();
+        let deflate_allowed = Arc::new(AtomicBool::new(use_compress && sftp.has_read_deflate));
+        #[cfg(windows)]
+        let win_io = win_io_lock.clone();
+
+        workers.push(async move {
+            let mut effective_chunk = sftp.max_read_len.max(1);
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                    st.aborted = true;
+                    lead_notify.notify_waiters();
+                    break;
+                }
+
+                let ext = loop {
+                    let notified = lead_notify.notified();
+                    let next_action = {
+                        let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.aborted || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            st.aborted = true;
+                            None
+                        } else {
+                            let contig = st.tracker.contiguous();
+                            match st.scheduler.try_claim(contig) {
+                                ClaimResult::Claimed(ext) => {
+                                    st.inflight_extents += 1;
+                                    Some(Some(ext))
+                                }
+                                ClaimResult::Done => {
+                                    if st.inflight_extents == 0 {
+                                        None
+                                    } else {
+                                        Some(None)
+                                    }
+                                }
+                                ClaimResult::WaitForLead => Some(None),
+                            }
+                        }
+                    };
+                    match next_action {
+                        None => break None,
+                        Some(Some(ext)) => break Some(ext),
+                        Some(None) => notified.await,
+                    }
+                };
+
+                let Some(ext) = ext else {
+                    break;
+                };
+
+                let mut next_req = ext.start;
+                let mut pending_subranges: VecDeque<(u64, u32)> = VecDeque::new();
+                let mut ext_tracker = ContiguousTracker::new(ext.start);
+                let mut inflight = FuturesUnordered::new();
+                let mut worker_failed: Option<TransferAttemptErr> = None;
+
+                while ext_tracker.contiguous() < ext.end && worker_failed.is_none() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        || coord.lock().unwrap_or_else(|e| e.into_inner()).aborted
+                    {
+                        break;
+                    }
+
+                    let window = effective_pipeline_window(per_stream_conc, effective_chunk);
+                    while inflight.len() < window
+                        && (!pending_subranges.is_empty() || next_req < ext.end)
+                    {
+                        let (off, want) = if let Some(pair) = pending_subranges.pop_front() {
+                            pair
+                        } else {
+                            let w = (ext.end - next_req).min(effective_chunk as u64) as u32;
+                            let o = next_req;
+                            next_req += w as u64;
+                            (o, w)
+                        };
+                        let df = deflate_allowed.clone();
+                        let br = breaker_c.clone();
+                        let handle_s = remote_handle.as_str();
+                        inflight.push(async move {
+                            if df.load(Ordering::Relaxed) && br.should_try_compress(want as usize) {
+                                match sftp.read_deflate_chunk_meta(handle_s, off, want).await {
+                                    Ok(chunk) => {
+                                        let comp_len = if chunk.was_compressed {
+                                            Some(chunk.wire_len)
+                                        } else {
+                                            None
+                                        };
+                                        br.record_outcome(chunk.data.len(), comp_len);
+                                        return (off, want, Ok(chunk.data));
+                                    }
+                                    Err(SftpError::Status(s))
+                                        if s.status_code == StatusCode::OpUnsupported =>
+                                    {
+                                        df.store(false, Ordering::Relaxed);
+                                        br.cancel_probe();
+                                    }
+                                    Err(e) => {
+                                        br.cancel_probe();
+                                        return (off, want, Err(e));
+                                    }
+                                }
+                            }
+                            let res = sftp.read_chunk(handle_s, off, want).await;
+                            (off, want, res)
+                        });
+                    }
+
+                    let Some((off, want, res)) = inflight.next().await else {
+                        if ext_tracker.contiguous() < ext.end
+                            && worker_failed.is_none()
+                            && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                            && !coord.lock().unwrap_or_else(|e| e.into_inner()).aborted
+                        {
+                            worker_failed = Some(TransferAttemptErr::Transient(anyhow!(
+                                "SFTP stream#{stream_idx} ended extent early at {}/{}",
+                                ext_tracker.contiguous(),
+                                ext.end
+                            )));
+                        }
+                        break;
+                    };
+                    let data = match res {
+                        Ok(d) => d,
+                        Err(e) => {
+                            worker_failed = Some(classify_sftp(
+                                e,
+                                &format!("SFTP stream#{stream_idx} read at {off}"),
+                            ));
+                            break;
+                        }
+                    };
+                    if data.is_empty() {
+                        worker_failed = Some(TransferAttemptErr::Transient(anyhow!(
+                            "unexpected EOF reading remote file on stream#{stream_idx} at {off}/{total_size}"
+                        )));
+                        break;
+                    }
+
+                    if let Some(limiter) = bw {
+                        limiter.acquire(data.len()).await;
+                    }
+
+                    let take = (data.len() as u64).min(ext.end - off) as usize;
+                    if take < want as usize && off + (take as u64) < ext.end {
+                        let rem_off = off + (take as u64);
+                        let rem_len = want - (take as u32);
+                        pending_subranges.push_front((rem_off, rem_len));
+                        if take >= 4096 && take < effective_chunk && off + (want as u64) <= ext.end
+                        {
+                            effective_chunk = take;
+                        }
+                    }
+
+                    let write_buf = data[..take].to_vec();
+                    let f_wr = file_arc.clone();
+                    #[cfg(windows)]
+                    let win_io_w = win_io.clone();
+                    let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                        #[cfg(windows)]
+                        {
+                            let _g = win_io_w.lock().unwrap_or_else(|e| e.into_inner());
+                            write_all_at_file(&f_wr, &write_buf, off)?;
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            write_all_at_file(&f_wr, &write_buf, off)?;
+                        }
+                        Ok(write_buf)
+                    })
+                    .await;
+                    let written_chunk = match write_res {
+                        Ok(Ok(buf)) => buf,
+                        Ok(Err(e)) => {
+                            worker_failed = Some(TransferAttemptErr::Fatal(anyhow!(
+                                "pwrite local partial at {off}: {e}"
+                            )));
+                            break;
+                        }
+                        Err(e) => {
+                            worker_failed = Some(TransferAttemptErr::Fatal(anyhow!(
+                                "join pwrite task at {off}: {e}"
+                            )));
+                            break;
+                        }
+                    };
+
+                    ext_tracker.mark_acked(off, take as u64);
+                    let (received_now, prev_contig, new_contig) = {
+                        let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                        st.received_offset = st.received_offset.max(off.saturating_add(take as u64));
+                        let prev = st.tracker.contiguous();
+                        let next = st.tracker.mark_acked(off, take as u64);
+                        if next > prev {
+                            lead_notify.notify_waiters();
+                        }
+                        (st.received_offset, prev, next)
+                    };
+
+                    if let Some((prog, slot)) = progress {
+                        prog.advance_worker(slot, take as u64, new_contig);
+                    }
+
+                    if new_contig > prev_contig {
+                        let must_wait = new_contig
+                            .saturating_sub(durable_hint.load(Ordering::Relaxed))
+                            >= checkpoint_policy.steady_bytes.max(1);
+                        let guard_opt = if must_wait {
+                            Some(cp_lock.lock().await)
+                        } else {
+                            cp_lock.try_lock().ok()
+                        };
+                        if let Some(mut cpg) = guard_opt {
+                            let (cur_recv, cur_written) = {
+                                let st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                                (st.received_offset.max(received_now), st.tracker.contiguous())
+                            };
+                            cpg.cp.record_received(cur_recv);
+                            cpg.cp.record_written(cur_written);
+                            let verified_before = cpg.cp.offsets().verified_contiguous_offset;
+                            if cur_written > verified_before {
+                                if verified_before == off
+                                    && cur_written == off.saturating_add(take as u64)
+                                {
+                                    // Contiguous frontier chunk is still in RAM — zero pread!
+                                    cpg.hasher.update(&written_chunk);
+                                    cpg.cp.record_verified(cur_written);
+                                } else {
+                                    let prev_hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+                                    match hash_file_range_at(
+                                        file_arc.clone(),
+                                        #[cfg(windows)]
+                                        win_io.clone(),
+                                        prev_hasher,
+                                        verified_before,
+                                        cur_written,
+                                    )
+                                    .await
+                                    {
+                                        Ok(updated_hasher) => {
+                                            cpg.hasher = updated_hasher;
+                                            cpg.cp.record_verified(cur_written);
+                                        }
+                                        Err(e) => {
+                                            worker_failed = Some(TransferAttemptErr::Fatal(anyhow!(
+                                                "hash contiguous range [{verified_before}..{cur_written}): {e}"
+                                            )));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let now = Instant::now();
+                            if cpg.cp.should_checkpoint(now) {
+                                let f_sync = file_arc.clone();
+                                let sync_res = tokio::task::spawn_blocking(move || f_sync.sync_all()).await;
+                                match sync_res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        worker_failed = Some(TransferAttemptErr::Fatal(anyhow!(
+                                            "fsync local partial: {e}"
+                                        )));
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        worker_failed = Some(TransferAttemptErr::Fatal(anyhow!(
+                                            "join fsync local partial: {e}"
+                                        )));
+                                        break;
+                                    }
+                                }
+                                let verified = cpg.cp.offsets().verified_contiguous_offset;
+                                let digest = if verified > 0 {
+                                    hex::encode(cpg.hasher.clone().finalize())
+                                } else {
+                                    String::new()
+                                };
+                                match on_checkpoint_ref(verified, digest).await {
+                                    Ok(()) => {
+                                        cpg.cp.mark_durable(verified, Instant::now());
+                                        durable_hint.store(
+                                            cpg.cp.offsets().durable_offset,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        worker_failed = Some(TransferAttemptErr::Fatal(e));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Finished or failed this extent: release inflight slot and requeue ONLY
+                // the exact unwritten gaps (never re-exposing any already-written or verified offset!).
+                let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                st.inflight_extents = st.inflight_extents.saturating_sub(1);
+                let contig_floor = st.tracker.contiguous();
+                for gap in ext_tracker.unwritten_gaps(ext.end) {
+                    let start = gap.start.max(contig_floor);
+                    if start < gap.end {
+                        st.scheduler.requeue(DownloadExtent {
+                            start,
+                            end: gap.end,
+                        });
+                    }
+                }
+                match worker_failed {
+                    None => {
+                        lead_notify.notify_waiters();
+                    }
+                    Some(TransferAttemptErr::Fatal(e)) => {
+                        if st.fatal_err.is_none() {
+                            st.fatal_err = Some(e);
+                        }
+                        st.aborted = true;
+                        lead_notify.notify_waiters();
+                        break;
+                    }
+                    Some(TransferAttemptErr::Transient(e)) => {
+                        st.last_transient_err = Some(e);
+                        st.live_workers = st.live_workers.saturating_sub(1);
+                        if st.live_workers == 0 {
+                            st.aborted = true;
+                        }
+                        lead_notify.notify_waiters();
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    while workers.next().await.is_some() {}
+
+    // Catch up verified contiguous hashing & run final error/cancellation checkpoint if needed.
+    let mut cpg = cp_lock.lock().await;
+    let (final_recv, final_written, fatal_err, last_transient_err) = {
+        let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.received_offset,
+            st.tracker.contiguous(),
+            st.fatal_err.take(),
+            st.last_transient_err.take(),
+        )
+    };
+    cpg.cp.record_received(final_recv);
+    cpg.cp.record_written(final_written);
+    let verified_before = cpg.cp.offsets().verified_contiguous_offset;
+    if final_written > verified_before {
+        let prev_hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+        match hash_file_range_at(
+            local_file.clone(),
+            #[cfg(windows)]
+            win_io_lock.clone(),
+            prev_hasher,
+            verified_before,
+            final_written,
+        )
+        .await
+        {
+            Ok(updated_hasher) => {
+                cpg.hasher = updated_hasher;
+                cpg.cp.record_verified(final_written);
+            }
+            Err(e) => {
+                let offsets = cpg.cp.offsets();
+                let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+                return (
+                    offsets,
+                    hasher,
+                    Err(TransferAttemptErr::Fatal(anyhow!(
+                        "final contiguous hash [{verified_before}..{final_written}): {e}"
+                    ))),
+                );
+            }
+        }
+    }
+
+    let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if let Some(err) = fatal_err {
+        let offsets = cpg.cp.offsets();
+        let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+        return (offsets, hasher, Err(TransferAttemptErr::Fatal(err)));
+    }
+    if cancelled || final_written < total_size {
+        if cpg.cp.has_dirty_bytes() {
+            let f_sync = local_file.clone();
+            if tokio::task::spawn_blocking(move || f_sync.sync_all())
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let verified = cpg.cp.offsets().verified_contiguous_offset;
+                let digest = if verified > 0 {
+                    hex::encode(cpg.hasher.clone().finalize())
+                } else {
+                    String::new()
+                };
+                if on_checkpoint(verified, digest).await.is_ok() {
+                    cpg.cp.mark_durable(verified, Instant::now());
+                }
+            }
+        }
+        let offsets = cpg.cp.offsets();
+        let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+        let err = if cancelled {
+            TransferAttemptErr::Fatal(anyhow!("download cancelled"))
+        } else {
+            TransferAttemptErr::Transient(last_transient_err.unwrap_or_else(|| {
+                anyhow!(
+                    "multi-stream download incomplete at {final_written}/{total_size}"
+                )
+            }))
+        };
+        return (offsets, hasher, Err(err));
+    }
+
+    let offsets = cpg.cp.offsets();
+    let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+    (offsets, hasher, Ok(()))
 }
 
 /// Pipelined streaming SHA-256 of `[start_offset, start_offset + len)` through an
@@ -468,10 +1842,11 @@ pub async fn hash_remote_handle_pipelined(
     concurrency: usize,
 ) -> std::result::Result<String, SftpError> {
     let mut effective_chunk = sftp.max_read_len.max(1);
+    let reorder_cap = max_reorder_bytes();
     let end = start_offset.saturating_add(len);
     let mut cursor = start_offset;
     let mut next_req = start_offset;
-    let mut pending_subranges: VecDeque<(u64, u32)> = VecDeque::new();
+    let mut pending_subranges: BTreeMap<u64, u32> = BTreeMap::new();
     let mut reorder: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut reorder_bytes = 0usize;
     let mut hasher = Sha256::new();
@@ -479,17 +1854,17 @@ pub async fn hash_remote_handle_pipelined(
 
     while cursor < end {
         let window = effective_pipeline_window(concurrency, effective_chunk);
-        while inflight.len() < window
-            && reorder_bytes < MAX_REORDER_BYTES
-            && (!pending_subranges.is_empty() || next_req < end)
-        {
-            let (off, want) = if let Some(pair) = pending_subranges.pop_front() {
-                pair
-            } else {
-                let w = (end - next_req).min(effective_chunk as u64) as u32;
-                let o = next_req;
-                next_req += w as u64;
-                (o, w)
+        while inflight.len() < window {
+            let Some((off, want)) = pop_next_pipelined_read_range(
+                cursor,
+                &mut next_req,
+                end,
+                effective_chunk,
+                &mut pending_subranges,
+                reorder_bytes,
+                reorder_cap,
+            ) else {
+                break;
             };
             inflight.push(async move {
                 let res = sftp.read_chunk(handle, off, want).await;
@@ -508,7 +1883,12 @@ pub async fn hash_remote_handle_pipelined(
         }
         let take = (chunk.len() as u64).min(end - off) as usize;
         if take < want as usize && off + (take as u64) < end {
-            pending_subranges.push_front((off + take as u64, want - take as u32));
+            let rem_off = off + take as u64;
+            let rem_len = want - take as u32;
+            pending_subranges
+                .entry(rem_off)
+                .and_modify(|prev| *prev = (*prev).max(rem_len))
+                .or_insert(rem_len);
             if take >= 4096 && take < effective_chunk && off + want as u64 <= end {
                 effective_chunk = take;
             }
@@ -521,6 +1901,17 @@ pub async fn hash_remote_handle_pipelined(
             hasher.update(&ordered);
             cursor += ordered.len() as u64;
         }
+    }
+
+    if cursor != end {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "remote file {label} hash truncated at {cursor}/{end} (pending_gaps={}, reorder_bytes={reorder_bytes})",
+                pending_subranges.len()
+            ),
+        );
+        return Err(SftpError::IO(err.to_string()));
     }
 
     Ok(hex::encode(hasher.finalize()))
@@ -562,6 +1953,287 @@ mod tests {
             })
             .collect();
         assert!(maybe_deflate_chunk(&incompressible).is_none());
+    }
+
+    #[test]
+    fn checkpoint_tracker_4_offset_policy_and_failure_preserves_durable_offset() {
+        let t0 = Instant::now();
+        let mut tracker = DownloadCheckpointTracker::new(0, CheckpointPolicy::default(), t0);
+
+        // Receive out-of-order up to 512 KiB while only 128 KiB is written/verified.
+        tracker.record_received(512 * 1024);
+        tracker.record_written(128 * 1024);
+        tracker.record_verified(128 * 1024);
+        assert_eq!(tracker.offsets().received_offset, 512 * 1024);
+        assert_eq!(tracker.offsets().written_offset, 128 * 1024);
+        assert_eq!(tracker.offsets().verified_contiguous_offset, 128 * 1024);
+        assert_eq!(tracker.offsets().durable_offset, 0);
+        assert!(!tracker.should_checkpoint(t0 + Duration::from_millis(100)));
+
+        // Reaching 256 KiB triggers early recovery checkpoint!
+        tracker.record_written(256 * 1024);
+        tracker.record_verified(256 * 1024);
+        assert!(tracker.should_checkpoint(t0 + Duration::from_millis(120)));
+
+        // Simulate checkpoint failure: do NOT call mark_durable -> durable_offset stays 0!
+        assert_eq!(tracker.offsets().durable_offset, 0);
+        assert!(tracker.should_checkpoint(t0 + Duration::from_millis(130)));
+
+        // Checkpoint succeeds at 256 KiB:
+        let t1 = t0 + Duration::from_millis(150);
+        tracker.mark_durable(256 * 1024, t1);
+        assert_eq!(tracker.offsets().durable_offset, 256 * 1024);
+        assert!(!tracker.should_checkpoint(t1 + Duration::from_secs(5))); // 0 dirty bytes => never fsync!
+
+        // Steady state: 10 MiB within <1s does NOT trigger checkpoint (no 1 MiB fsync storm!).
+        tracker.record_received(256 * 1024 + 10 * 1024 * 1024);
+        tracker.record_written(256 * 1024 + 10 * 1024 * 1024);
+        tracker.record_verified(256 * 1024 + 10 * 1024 * 1024);
+        assert!(!tracker.should_checkpoint(t1 + Duration::from_millis(500)));
+
+        // At 1 second elapsed with dirty bytes -> triggers checkpoint!
+        assert!(tracker.should_checkpoint(t1 + Duration::from_secs(1)));
+
+        // Or at 16 MiB dirty even before 1 second -> triggers checkpoint!
+        tracker.record_written(256 * 1024 + 16 * 1024 * 1024);
+        tracker.record_verified(256 * 1024 + 16 * 1024 * 1024);
+        assert!(tracker.should_checkpoint(t1 + Duration::from_millis(200)));
+        tracker.mark_durable(256 * 1024 + 16 * 1024 * 1024, t1 + Duration::from_millis(200));
+        assert_eq!(
+            tracker.offsets().durable_offset,
+            256 * 1024 + 16 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn compressibility_circuit_breaker_bypasses_16mib_after_8_misses_and_reprobes() {
+        let mut br = CompressibilityBreaker::new();
+        let chunk_len = 256 * 1024usize;
+
+        // First 7 misses (< 5% savings: 96% size or None) keep sampling.
+        for i in 0..7 {
+            assert!(br.should_try_compress(chunk_len), "chunk {i} should sample");
+            br.record_outcome(chunk_len, Some((chunk_len * 96) / 100));
+            assert!(!br.is_bypassing(), "must not bypass after {} misses", i + 1);
+        }
+
+        // 8th consecutive miss trips the 16 MiB bypass window!
+        assert!(br.should_try_compress(chunk_len));
+        br.record_outcome(chunk_len, None);
+        assert!(br.is_bypassing());
+        assert_eq!(br.bypass_remaining_bytes(), COMPRESS_BYPASS_BYTES);
+
+        // Next 16 MiB (64 x 256 KiB) are bypassed without calling deflate!
+        for i in 0..64 {
+            assert!(
+                !br.should_try_compress(chunk_len),
+                "bypass chunk {i} must skip deflate"
+            );
+        }
+        assert_eq!(br.bypass_remaining_bytes(), 0);
+
+        // After 16 MiB, exactly 1 probe chunk is allowed (concurrent sibling sees false).
+        assert!(br.should_try_compress(chunk_len), "probe chunk must be allowed");
+        assert!(
+            !br.should_try_compress(chunk_len),
+            "concurrent sibling must not duplicate probe while probe is inflight"
+        );
+
+        // Probe misses again (`compressed * 100 >= raw * 95`, i.e. < 5% saved) ->
+        // trips another 16 MiB bypass!
+        let bare_miss = (chunk_len * 95).div_ceil(100);
+        assert!(bare_miss * 100 >= chunk_len * 95);
+        assert!(!saves_at_least_five_percent(chunk_len, bare_miss));
+        br.record_outcome(chunk_len, Some(bare_miss));
+        assert_eq!(br.bypass_remaining_bytes(), COMPRESS_BYPASS_BYTES);
+        for _ in 0..64 {
+            assert!(!br.should_try_compress(chunk_len));
+        }
+
+        // Next probe saves > 5% (50% size) -> resumes active compression immediately!
+        assert!(br.should_try_compress(chunk_len));
+        br.record_outcome(chunk_len, Some(chunk_len / 2));
+        assert!(!br.is_bypassing());
+        assert_eq!(br.consecutive_misses(), 0);
+        assert!(br.should_try_compress(chunk_len));
+    }
+
+    #[test]
+    fn extent_scheduler_prioritizes_earliest_caps_lead_at_32mib_and_requeues_failures() {
+        let mut sched = ExtentScheduler::new(
+            0,
+            48 * 1024 * 1024,
+            MULTISTREAM_EXTENT_BYTES,
+            MULTISTREAM_MAX_SPECULATIVE_LEAD,
+        );
+        assert_eq!(sched.remaining_count(), 12);
+
+        // With contiguous prefix at 0, can claim extents starting at 0, 4M, ..., 28M (8 extents = 32 MiB lead).
+        for idx in 0..8u64 {
+            assert_eq!(
+                sched.try_claim(0),
+                ClaimResult::Claimed(DownloadExtent {
+                    start: idx * MULTISTREAM_EXTENT_BYTES,
+                    end: (idx + 1) * MULTISTREAM_EXTENT_BYTES,
+                })
+            );
+        }
+        // Next extent starts at 32 MiB == 0 + 32 MiB lead cap -> MUST wait!
+        assert_eq!(sched.try_claim(0), ClaimResult::WaitForLead);
+
+        // Requeue failed extent [4M..8M) tail [5M..8M): earliest incomplete extent is stolen FIRST!
+        sched.requeue(DownloadExtent {
+            start: 5 * 1024 * 1024,
+            end: 8 * 1024 * 1024,
+        });
+        assert_eq!(
+            sched.try_claim(0),
+            ClaimResult::Claimed(DownloadExtent {
+                start: 5 * 1024 * 1024,
+                end: 8 * 1024 * 1024,
+            })
+        );
+
+        // Once contiguous prefix advances to 4 MiB, extent starting at 32 MiB unlocks!
+        assert_eq!(
+            sched.try_claim(4 * 1024 * 1024),
+            ClaimResult::Claimed(DownloadExtent {
+                start: 32 * 1024 * 1024,
+                end: 36 * 1024 * 1024,
+            })
+        );
+    }
+
+    #[test]
+    fn pipeline_limits_scale_between_normal_and_constrained_hosts() {
+        assert_eq!(max_inflight_bytes_for(false), 16 * 1024 * 1024);
+        assert_eq!(max_inflight_bytes_for(true), 1024 * 1024);
+        assert_eq!(max_reorder_bytes_for(false), 32 * 1024 * 1024);
+        assert_eq!(max_reorder_bytes_for(true), 4 * 1024 * 1024);
+        // Normal: 32 x 256 KiB = 8 MiB <= 16 MiB -> full 32 window!
+        assert_eq!(effective_pipeline_window_for(32, 256 * 1024, false), 32);
+        // Constrained: 1 MiB / 256 KiB = 4 -> capped cleanly at 4!
+        assert_eq!(effective_pipeline_window_for(32, 256 * 1024, true), 4);
+    }
+
+    #[tokio::test]
+    async fn async_deflate_and_inflate_run_off_worker_thread_and_roundtrip() {
+        let raw = vec![b'M'; 128 * 1024];
+        let (returned, comp) = maybe_deflate_chunk_async(raw.clone()).await.unwrap();
+        assert_eq!(returned, raw);
+        let comp = comp.expect("compressible payload must deflate");
+        let inflated = inflate_chunk_bounded_async(comp, raw.len()).await.unwrap();
+        assert_eq!(inflated, raw);
+
+        // Closed deflate semaphore must return Err(io::Error), NEVER an empty Vec!
+        let closed_sem = Arc::new(Semaphore::new(1));
+        closed_sem.close();
+        let err = with_test_deflate_semaphore(closed_sem, maybe_deflate_chunk_async(raw))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("closed"));
+    }
+
+    #[test]
+    fn extent_scheduler_64tib_is_lazy_o1_memory_with_bounded_retry_map() {
+        let huge_end: u64 = 64u64 << 40; // 64 TiB!
+        let mut sched = ExtentScheduler::new(
+            0,
+            huge_end,
+            MULTISTREAM_EXTENT_BYTES,
+            MULTISTREAM_MAX_SPECULATIVE_LEAD,
+        );
+        assert_eq!(sched.retry_map_len(), 0);
+        assert!(!sched.is_empty());
+        assert_eq!(
+            sched.remaining_count(),
+            (huge_end / MULTISTREAM_EXTENT_BYTES) as usize
+        );
+
+        // Claim 8 extents (32 MiB speculative lead) without allocating anything in retry map.
+        for idx in 0..8u64 {
+            assert_eq!(
+                sched.try_claim(0),
+                ClaimResult::Claimed(DownloadExtent {
+                    start: idx * MULTISTREAM_EXTENT_BYTES,
+                    end: (idx + 1) * MULTISTREAM_EXTENT_BYTES,
+                })
+            );
+        }
+        assert_eq!(sched.retry_map_len(), 0);
+        assert_eq!(sched.try_claim(0), ClaimResult::WaitForLead);
+
+        // Requeue two disjoint unwritten gaps -> retry map only tracks those 2 gaps!
+        sched.requeue(DownloadExtent {
+            start: 0,
+            end: 256 * 1024,
+        });
+        sched.requeue(DownloadExtent {
+            start: 512 * 1024,
+            end: MULTISTREAM_EXTENT_BYTES,
+        });
+        assert_eq!(sched.retry_map_len(), 2);
+        assert_eq!(
+            sched.try_claim(0),
+            ClaimResult::Claimed(DownloadExtent {
+                start: 0,
+                end: 256 * 1024,
+            })
+        );
+        assert_eq!(
+            sched.try_claim(0),
+            ClaimResult::Claimed(DownloadExtent {
+                start: 512 * 1024,
+                end: MULTISTREAM_EXTENT_BYTES,
+            })
+        );
+        assert_eq!(sched.retry_map_len(), 0);
+    }
+
+    #[test]
+    fn multistream_request_budgets_respect_effective_concurrency_including_one() {
+        // `--concurrency 1 --streams auto` (4 streams offered) => 1 active stream with budget 1!
+        assert_eq!(multistream_request_budgets(4, 1), vec![1]);
+        assert_eq!(multistream_request_budgets(4, 2), vec![1, 1]);
+        assert_eq!(multistream_request_budgets(4, 3), vec![1, 1, 1]);
+        assert_eq!(multistream_request_budgets(4, 4), vec![1, 1, 1, 1]);
+        assert_eq!(multistream_request_budgets(4, 6), vec![2, 2, 1, 1]);
+        assert_eq!(multistream_request_budgets(4, 32), vec![8, 8, 8, 8]);
+        for streams in 1..=8 {
+            for conc in [1usize, 2, 3, 4, 5, 7, 16, 32, 64] {
+                let budgets = multistream_request_budgets(streams, conc);
+                assert!(budgets.len() <= streams);
+                assert!(budgets.len() <= conc);
+                assert!(budgets.iter().all(|&b| b >= 1));
+                assert_eq!(budgets.iter().sum::<usize>(), conc);
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_tracker_unwritten_gaps_never_reexposes_written_chunks() {
+        let mut t = ContiguousTracker::new(0);
+        // Chunk B [256K..512K) and Chunk D [1M..1.25M) written before Chunk A [0..256K).
+        t.mark_acked(256 * 1024, 256 * 1024);
+        t.mark_acked(1024 * 1024, 256 * 1024);
+        assert_eq!(t.contiguous(), 0);
+        assert_eq!(
+            t.unwritten_gaps(4 * 1024 * 1024),
+            vec![
+                DownloadExtent {
+                    start: 0,
+                    end: 256 * 1024,
+                },
+                DownloadExtent {
+                    start: 512 * 1024,
+                    end: 1024 * 1024,
+                },
+                DownloadExtent {
+                    start: 1280 * 1024,
+                    end: 4 * 1024 * 1024,
+                },
+            ]
+        );
     }
 
     #[tokio::test]

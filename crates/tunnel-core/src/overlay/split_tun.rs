@@ -102,8 +102,8 @@ const OUTBOUND_QUEUE: usize = 1024;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
-const SVC_TCP_RX_BUF: usize = 128 * 1024;
-const SVC_TCP_TX_BUF: usize = 128 * 1024;
+const SVC_TCP_RX_BUF: usize = 512 * 1024;
+const SVC_TCP_TX_BUF: usize = 512 * 1024;
 const SVC_TCP_CONSTRAINED_BUF: usize = 64 * 1024;
 const SVC_TCP_BUF_MIN: usize = 16 * 1024;
 const SVC_MAX_TOTAL_TCP_BUF: usize = 32 * 1024 * 1024;
@@ -340,13 +340,40 @@ fn dst_overlay_v4(pkt: &[u8]) -> Option<Ipv4Addr> {
     }
 }
 
+struct SplitReadState {
+    /// Merged outbound queue fed by active pumps (Pump A / Pump B / Pump C).
+    out_rx: mpsc::Receiver<Vec<u8>>,
+    /// Tracks `(pump_active, generation)` so `Direct <-> ActivePump` transitions
+    /// wake a parked `read_packet` / `read_packets` immediately without losing a
+    /// single wakeup.
+    mode_rx: watch::Receiver<(bool, u64)>,
+    /// Signals that `inner` died (`Err`), so `SplitTun::read_packet(s)` returns
+    /// cleanly instead of hanging on idle internal senders.
+    dead_rx: watch::Receiver<bool>,
+}
+
+enum DirectLockAcquire<'a> {
+    Acquired(tokio::sync::MutexGuard<'a, ()>),
+    ModeChanged,
+    Dead,
+    Out(Option<Vec<u8>>),
+}
+
+struct TxControlState {
+    active: bool,
+    generation: u64,
+    svc_egress_rx: Option<mpsc::Receiver<Vec<u8>>>,
+}
+
 /// A [`TunIo`] that diverts:
 /// 1. Optional static TCP ports on `self_ip` (in-process MeshHarbor SSH), AND
 /// 2. Dynamic hot-reloadable Service VIP TCP/UDP traffic (`ServiceInterceptTable`)
 ///    using a dedicated `smoltcp` stack with `Interface::set_any_ip(true)` (supporting
 ///    100+ Service VIPs without OS binds) plus a bounded per-client UDP NAT mux.
 ///
-/// Everything else passes straight through to `inner`.
+/// Everything else passes straight through to `inner`. When constructed via
+/// [`SplitTun::wrap_services`] with 0 active service rules, both `write_packets`
+/// and `read_packets` bypass internal pumps and channels directly to `inner`.
 pub struct SplitTun {
     /// The real device (OS TUN, or a netstack in OS-free mode).
     inner: Arc<dyn TunIo>,
@@ -359,16 +386,27 @@ pub struct SplitTun {
     mtu: u16,
     /// The statically intercepted SSH TCP ports on `self_ip`.
     ports: Vec<u16>,
-    /// Merged outbound queue fed by all pumps (read by `WgDevice` via `SplitTun::read_packet`).
-    out_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    /// Serialized reader state (`out_rx`, `mode_rx`, `dead_rx`) for `read_packet(s)`.
+    read_state: Mutex<SplitReadState>,
+    /// Sender half of `read_state.out_rx`, cloned into lazily spawned Pump A / Pump C.
+    out_tx: mpsc::Sender<Vec<u8>>,
     /// Service-egress router input (TCP stack + UDP mux + external proxy write here;
     /// replies addressed to `self_ip` loop back to `inner.write_packet`, remote replies
     /// forward to `out_rx` -> WireGuard).
     svc_egress_tx: mpsc::Sender<Vec<u8>>,
-    /// Signals that the wrapped `inner` TUN reader died (`Err`), so
-    /// `SplitTun::read_packet` propagates TUN failure cleanly instead of
-    /// hanging forever on idle internal senders.
-    inner_dead_rx: watch::Receiver<bool>,
+    /// Shared death signal for `inner` read errors across Direct and ActivePump modes.
+    inner_dead_tx: watch::Sender<bool>,
+    /// Exclusive read ownership lock on `inner` so `Direct` fast-path and Pump A
+    /// never hold concurrent `inner.read_packets` futures across transitions.
+    inner_read_lock: Arc<Mutex<()>>,
+    /// Publishes `(pump_active, generation)` transitions (`Direct <-> ActivePump`).
+    tx_mode_tx: watch::Sender<(bool, u64)>,
+    /// Serializes lazy Pump A / Pump C lifecycle transitions in `set_service_rules`.
+    tx_ctl: std::sync::Mutex<TxControlState>,
+    /// Set once any service egress pump has been activated so `Direct` mode also
+    /// drains late revocation RSTs / replies queued on `out_rx`. Stays `false` on
+    /// hosts that never configure services so `Direct` skips `out_rx` entirely.
+    ever_active_tx: AtomicBool,
     /// Background task handles, aborted on drop.
     pumps: std::sync::Mutex<Vec<JoinHandle<()>>>,
     /// Shared dynamic Service VIP intercept state (also held by Pump A).
@@ -425,6 +463,119 @@ impl SplitTun {
         Self::wrap_inner(inner, self_ip, prefix, mtu, &[])
     }
 
+    fn spawn_pump_a(
+        inner: Arc<dyn TunIo>,
+        out_tx: mpsc::Sender<Vec<u8>>,
+        svc: Arc<ServiceDispatch>,
+        inner_dead_tx: watch::Sender<bool>,
+        inner_read_lock: Arc<Mutex<()>>,
+        mut mode_rx: watch::Receiver<(bool, u64)>,
+        my_gen: u64,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(64);
+            loop {
+                batch.clear();
+                let read_res = {
+                    let _guard = tokio::select! {
+                        biased;
+                        _ = mode_rx.wait_for(|&m| m != (true, my_gen)) => break,
+                        guard = inner_read_lock.lock() => guard,
+                    };
+                    if *mode_rx.borrow_and_update() != (true, my_gen) {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = mode_rx.wait_for(|&m| m != (true, my_gen)) => break,
+                        res = inner.read_packets(&mut batch) => res,
+                    }
+                };
+                match read_res {
+                    Ok(()) => {
+                        for pkt in batch.drain(..) {
+                            if svc.try_intercept_packet(&pkt) {
+                                continue;
+                            }
+                            if out_tx.send(pkt).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!(%e, "split-tun: inner device read ended; egress pump exiting");
+                        let _ = inner_dead_tx.send(true);
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    fn spawn_pump_c(
+        inner: Arc<dyn TunIo>,
+        self_ip: Ipv4Addr,
+        out_tx: mpsc::Sender<Vec<u8>>,
+        mut svc_egress_rx: mpsc::Receiver<Vec<u8>>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(pkt) = svc_egress_rx.recv().await {
+                if dst_overlay_v4(&pkt) == Some(self_ip) {
+                    if let Err(e) = inner.write_packet(&pkt).await {
+                        debug!(%e, "split-tun: local service loopback TUN write failed");
+                    }
+                } else if out_tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn activate_dynamic_tx_pumps(&self) {
+        let mut ctl = self.tx_ctl.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spawned = Vec::new();
+        if let Some(svc_egress_rx) = ctl.svc_egress_rx.take() {
+            spawned.push(Self::spawn_pump_c(
+                self.inner.clone(),
+                self.self_ip,
+                self.out_tx.clone(),
+                svc_egress_rx,
+            ));
+        }
+        self.ever_active_tx.store(true, Ordering::Release);
+        if !ctl.active {
+            ctl.generation = ctl.generation.wrapping_add(1);
+            ctl.active = true;
+            let my_gen = ctl.generation;
+            let _ = self.tx_mode_tx.send((true, my_gen));
+            spawned.push(Self::spawn_pump_a(
+                self.inner.clone(),
+                self.out_tx.clone(),
+                self.svc.clone(),
+                self.inner_dead_tx.clone(),
+                self.inner_read_lock.clone(),
+                self.tx_mode_tx.subscribe(),
+                my_gen,
+            ));
+        }
+        drop(ctl);
+        if !spawned.is_empty() {
+            let mut pumps = self.pumps.lock().unwrap_or_else(|e| e.into_inner());
+            pumps.retain(|h| !h.is_finished());
+            pumps.extend(spawned);
+        }
+    }
+
+    fn deactivate_dynamic_tx_pump(&self) {
+        let mut ctl = self.tx_ctl.lock().unwrap_or_else(|e| e.into_inner());
+        if ctl.active {
+            ctl.generation = ctl.generation.wrapping_add(1);
+            ctl.active = false;
+            let my_gen = ctl.generation;
+            let _ = self.tx_mode_tx.send((false, my_gen));
+        }
+    }
+
     fn wrap_inner(
         inner: Arc<dyn TunIo>,
         self_ip: Ipv4Addr,
@@ -433,10 +584,14 @@ impl SplitTun {
         ports: &[u16],
     ) -> Arc<Self> {
         let ports = ports.to_vec();
+        let has_ns = !ports.is_empty();
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_QUEUE);
-        let (svc_egress_tx, mut svc_egress_rx) = mpsc::channel(OUTBOUND_QUEUE);
+        let (svc_egress_tx, svc_egress_rx) = mpsc::channel(OUTBOUND_QUEUE);
         let (inner_dead_tx, inner_dead_rx) = watch::channel(false);
-        let mut pumps = Vec::with_capacity(3);
+        let initial_gen = if has_ns { 1u64 } else { 0u64 };
+        let (tx_mode_tx, tx_mode_rx) = watch::channel((has_ns, initial_gen));
+        let inner_read_lock = Arc::new(Mutex::new(()));
+        let mut pumps = Vec::with_capacity(if has_ns { 3 } else { 0 });
 
         let (service_tcp_tx, service_tcp_rx) = mpsc::channel(SVC_ACCEPT_QUEUE);
         let (service_udp_tx, service_udp_rx) = mpsc::channel(SVC_UDP_QUEUE);
@@ -460,56 +615,24 @@ impl SplitTun {
             drop_logged_at_ms: AtomicU64::new(0),
         });
 
-        // Pump A — the real device's egress. Uses batched `read_packets` so
-        // Linux `VnetIo` TSO bursts stay intact instead of splitting into
-        // single-packet reads. Diverts outbound packets from the local host
-        // targeting a locally hosted Service VIP straight into `ServiceDispatch`
-        // (self-consumption loopback), forwarding everything else to `out_tx` -> WG.
-        let a_dev = inner.clone();
-        let a_tx = out_tx.clone();
-        let a_svc = svc.clone();
-        pumps.push(tokio::spawn(async move {
-            let mut batch = Vec::with_capacity(64);
-            loop {
-                batch.clear();
-                match a_dev.read_packets(&mut batch).await {
-                    Ok(()) => {
-                        for pkt in batch.drain(..) {
-                            if a_svc.try_intercept_packet(&pkt) {
-                                continue;
-                            }
-                            if a_tx.send(pkt).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        debug!(%e, "split-tun: inner device read ended; egress pump exiting");
-                        let _ = inner_dead_tx.send(true);
-                        break;
-                    }
-                }
-            }
-        }));
-
-        // Pump C — Service VIP egress router. Replies addressed to `self_ip` go straight
-        // back up `inner.write_packet` (local self-consumption); replies for remote peers
-        // enter `out_tx` -> WireGuard.
-        let c_inner = inner.clone();
-        let c_tx = out_tx.clone();
-        pumps.push(tokio::spawn(async move {
-            while let Some(pkt) = svc_egress_rx.recv().await {
-                if dst_overlay_v4(&pkt) == Some(self_ip) {
-                    if let Err(e) = c_inner.write_packet(&pkt).await {
-                        debug!(%e, "split-tun: local service loopback TUN write failed");
-                    }
-                } else if c_tx.send(pkt).await.is_err() {
-                    break;
-                }
-            }
-        }));
-
-        let ns = if !ports.is_empty() {
+        let (ns, pending_svc_egress_rx) = if has_ns {
+            // Static SSH intercept mode: spawn Pump A (inner), Pump C (service
+            // egress router), and Pump B (SSH netstack) up front.
+            pumps.push(Self::spawn_pump_a(
+                inner.clone(),
+                out_tx.clone(),
+                svc.clone(),
+                inner_dead_tx.clone(),
+                inner_read_lock.clone(),
+                tx_mode_tx.subscribe(),
+                initial_gen,
+            ));
+            pumps.push(Self::spawn_pump_c(
+                inner.clone(),
+                self_ip,
+                out_tx.clone(),
+                svc_egress_rx,
+            ));
             let ns = Arc::new(Netstack::start(self_ip, prefix, mtu));
             // Pump B — static SSH netstack egress.
             let b_ns = ns.clone();
@@ -537,9 +660,11 @@ impl SplitTun {
                 %self_ip, ?ports,
                 "split-tun: intercepting overlay TCP — the service answers in-process, no OS socket"
             );
-            Some(ns)
+            (Some(ns), None)
         } else {
-            None
+            // `wrap_services` starts idle in zero-hop Direct fast-path: Pump A
+            // and Pump C stay unspawned until the first non-empty rule set arrives.
+            (None, Some(svc_egress_rx))
         };
 
         Arc::new(Self {
@@ -549,9 +674,22 @@ impl SplitTun {
             prefix,
             mtu,
             ports,
-            out_rx: Mutex::new(out_rx),
+            read_state: Mutex::new(SplitReadState {
+                out_rx,
+                mode_rx: tx_mode_rx,
+                dead_rx: inner_dead_rx,
+            }),
+            out_tx,
             svc_egress_tx,
-            inner_dead_rx,
+            inner_dead_tx,
+            inner_read_lock,
+            tx_mode_tx,
+            tx_ctl: std::sync::Mutex::new(TxControlState {
+                active: has_ns,
+                generation: initial_gen,
+                svc_egress_rx: pending_svc_egress_rx,
+            }),
+            ever_active_tx: AtomicBool::new(has_ns),
             pumps: std::sync::Mutex::new(pumps),
             svc,
             service_tcp_rx: Mutex::new(Some(service_tcp_rx)),
@@ -565,6 +703,9 @@ impl SplitTun {
     /// Lazily spawns the `any_ip = true` `ServiceNetstack` on the first TCP rule
     /// and syncs both TCP wildcard listeners and the bounded UDP NAT mux so
     /// removed services or revoked `allowed_source_ips` take effect immediately.
+    /// On a `wrap_services` shim (`ns.is_none()`), activates Pump A / Pump C on
+    /// `0 -> non-empty` and returns to the direct zero-hop TX fast-path on
+    /// `non-empty -> 0`.
     pub fn set_service_rules(&self, rules: ServiceInterceptTable) {
         let tcp_ports: HashSet<u16> = rules
             .values()
@@ -610,6 +751,27 @@ impl SplitTun {
         if let Some(svc_ns) = svc_ns {
             svc_ns.sync_ports_and_rules(tcp_ports);
         }
+
+        if has_any {
+            self.activate_dynamic_tx_pumps();
+        } else if self.ns.is_none() {
+            self.deactivate_dynamic_tx_pump();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_direct_tx_fast_path(&self) -> bool {
+        self.ns.is_none() && !self.tx_mode_tx.borrow().0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_pump_count_for_test(&self) -> usize {
+        self.pumps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|h| !h.is_finished())
+            .count()
     }
 
     /// Snapshot of currently installed dynamic Service VIP intercept rules.
@@ -721,6 +883,44 @@ impl SplitTun {
     /// Active UDP NAT session count inside the built-in UDP mux.
     pub async fn udp_session_count(&self) -> usize {
         self.svc.udp_mux.session_count().await
+    }
+
+    async fn acquire_direct_inner_read_lock<'a>(
+        &'a self,
+        out_rx: &mut mpsc::Receiver<Vec<u8>>,
+        mode_rx: &mut watch::Receiver<(bool, u64)>,
+        dead_rx: &mut watch::Receiver<bool>,
+        observed_gen: u64,
+        listen_out: bool,
+    ) -> DirectLockAcquire<'a> {
+        if let Ok(guard) = self.inner_read_lock.try_lock() {
+            return DirectLockAcquire::Acquired(guard);
+        }
+        tokio::select! {
+            biased;
+            _ = mode_rx.wait_for(|&(active, generation)| active || generation != observed_gen) => {
+                DirectLockAcquire::ModeChanged
+            }
+            maybe = out_rx.recv(), if listen_out => DirectLockAcquire::Out(maybe),
+            _ = dead_rx.wait_for(|&dead| dead) => DirectLockAcquire::Dead,
+            guard = self.inner_read_lock.lock() => DirectLockAcquire::Acquired(guard),
+        }
+    }
+
+    fn drain_out_rx_batch(
+        out_rx: &mut mpsc::Receiver<Vec<u8>>,
+        first: Vec<u8>,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        out.push(first);
+        // Drain any immediately ready queued packets into the same batch so
+        // `WgDevice::send_ip_batch` can GSO-coalesce the run in one lock.
+        for _ in 0..63 {
+            match out_rx.try_recv() {
+                Ok(pkt) => out.push(pkt),
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -1717,6 +1917,7 @@ impl ServiceNetstack {
             desired_ports: HashSet::new(),
             pending_listen: HashMap::new(),
             conns: HashMap::new(),
+            conn_handles: Vec::new(),
             base,
         };
         let poll_handle = tokio::spawn(poll_loop.run());
@@ -1791,6 +1992,7 @@ struct ServicePollLoop {
     desired_ports: HashSet<u16>,
     pending_listen: HashMap<SocketHandle, PendingSvcListen>,
     conns: HashMap<SocketHandle, SvcConnState>,
+    conn_handles: Vec<SocketHandle>,
     base: Instant,
 }
 
@@ -1818,10 +2020,7 @@ impl ServicePollLoop {
             tcp::SocketBuffer::new(vec![0u8; rx]),
             tcp::SocketBuffer::new(vec![0u8; tx]),
         );
-        sock.set_nagle_enabled(false);
-        sock.set_congestion_control(tcp::CongestionControl::Cubic);
-        sock.set_pacing_enabled(true);
-        sock.set_sack_recovery_enabled(true);
+        super::netstack::TcpSocketPolicy::from_env().apply(&mut sock);
         sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
         sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
         sock
@@ -2117,9 +2316,11 @@ impl ServicePollLoop {
         let mut progressed = false;
         let mut dead = Vec::new();
         let now = Instant::now();
-        let handles: Vec<SocketHandle> = self.conns.keys().copied().collect();
+        let mut handles = std::mem::take(&mut self.conn_handles);
+        handles.clear();
+        handles.extend(self.conns.keys().copied());
 
-        for h in handles {
+        for &h in &handles {
             let sock = self.sockets.get_mut::<tcp::Socket>(h);
             let conn = self.conns.get_mut(&h).unwrap();
 
@@ -2229,6 +2430,7 @@ impl ServicePollLoop {
                 dead.push(h);
             }
         }
+        self.conn_handles = handles;
 
         for h in dead {
             self.conns.remove(&h);
@@ -2459,53 +2661,253 @@ fn tcp_dport_to(pkt: &[u8], self_ip: Ipv4Addr) -> Option<u16> {
 #[async_trait]
 impl TunIo for SplitTun {
     async fn read_packet(&self) -> std::io::Result<Vec<u8>> {
-        let mut rx = self.out_rx.lock().await;
-        let mut dead_rx = self.inner_dead_rx.clone();
-        if *dead_rx.borrow() {
-            return Err(std::io::Error::other(
-                "split-tun: inner device read ended",
-            ));
-        }
-        tokio::select! {
-            biased;
-            maybe = rx.recv() => maybe.ok_or_else(|| {
-                std::io::Error::other("split-tun: both egress pumps ended")
-            }),
-            _ = dead_rx.wait_for(|&dead| dead) => Err(std::io::Error::other(
-                "split-tun: inner device read ended",
-            )),
-        }
-    }
-
-    async fn read_packets(&self, out: &mut Vec<Vec<u8>>) -> std::io::Result<()> {
-        let mut rx = self.out_rx.lock().await;
-        let mut dead_rx = self.inner_dead_rx.clone();
-        if *dead_rx.borrow() {
-            return Err(std::io::Error::other(
-                "split-tun: inner device read ended",
-            ));
-        }
-        let first = tokio::select! {
-            biased;
-            maybe = rx.recv() => maybe.ok_or_else(|| {
-                std::io::Error::other("split-tun: both egress pumps ended")
-            })?,
-            _ = dead_rx.wait_for(|&dead| dead) => {
+        let mut state = self.read_state.lock().await;
+        let SplitReadState {
+            out_rx,
+            mode_rx,
+            dead_rx,
+        } = &mut *state;
+        loop {
+            if *dead_rx.borrow() {
                 return Err(std::io::Error::other(
                     "split-tun: inner device read ended",
                 ));
             }
-        };
-        out.push(first);
-        // Drain any immediately ready queued packets into the same batch so
-        // `WgDevice::send_ip_batch` can GSO-coalesce the run in one lock.
-        for _ in 0..63 {
-            match rx.try_recv() {
-                Ok(pkt) => out.push(pkt),
-                Err(_) => break,
+            let (active, observed_gen) = *mode_rx.borrow_and_update();
+            let pump_active = self.ns.is_some() || active;
+            if !pump_active {
+                let listen_out = self.ever_active_tx.load(Ordering::Acquire);
+                if listen_out && let Ok(pkt) = out_rx.try_recv() {
+                    return Ok(pkt);
+                }
+                let _inner_guard = match self
+                    .acquire_direct_inner_read_lock(
+                        out_rx,
+                        mode_rx,
+                        dead_rx,
+                        observed_gen,
+                        listen_out,
+                    )
+                    .await
+                {
+                    DirectLockAcquire::Acquired(guard) => guard,
+                    DirectLockAcquire::ModeChanged => continue,
+                    DirectLockAcquire::Dead => {
+                        return Err(std::io::Error::other(
+                            "split-tun: inner device read ended",
+                        ));
+                    }
+                    DirectLockAcquire::Out(Some(pkt)) => return Ok(pkt),
+                    DirectLockAcquire::Out(None) => {
+                        return Err(std::io::Error::other(
+                            "split-tun: both egress pumps ended",
+                        ));
+                    }
+                };
+                let (active, observed_gen) = *mode_rx.borrow_and_update();
+                if active {
+                    continue;
+                }
+                if *dead_rx.borrow() {
+                    return Err(std::io::Error::other(
+                        "split-tun: inner device read ended",
+                    ));
+                }
+                let listen_out = self.ever_active_tx.load(Ordering::Acquire);
+                if listen_out && let Ok(pkt) = out_rx.try_recv() {
+                    return Ok(pkt);
+                }
+                enum DirectSingleEvent {
+                    ModeChanged,
+                    Inner(std::io::Result<Vec<u8>>),
+                    Out(Option<Vec<u8>>),
+                }
+                let ev = tokio::select! {
+                    biased;
+                    _ = mode_rx.wait_for(|&(active, generation)| active || generation != observed_gen) => {
+                        DirectSingleEvent::ModeChanged
+                    }
+                    res = self.inner.read_packet() => DirectSingleEvent::Inner(res),
+                    maybe = out_rx.recv(), if listen_out => DirectSingleEvent::Out(maybe),
+                };
+                match ev {
+                    DirectSingleEvent::ModeChanged => continue,
+                    DirectSingleEvent::Inner(Ok(pkt)) => {
+                        if self.svc.has_services.load(Ordering::Acquire)
+                            && self.svc.try_intercept_packet(&pkt)
+                        {
+                            continue;
+                        }
+                        return Ok(pkt);
+                    }
+                    DirectSingleEvent::Inner(Err(e)) => {
+                        let _ = self.inner_dead_tx.send(true);
+                        return Err(e);
+                    }
+                    DirectSingleEvent::Out(Some(pkt)) => return Ok(pkt),
+                    DirectSingleEvent::Out(None) => {
+                        return Err(std::io::Error::other(
+                            "split-tun: both egress pumps ended",
+                        ));
+                    }
+                }
+            }
+
+            let allow_direct_fallback = self.ns.is_none();
+            tokio::select! {
+                biased;
+                maybe = out_rx.recv() => {
+                    return maybe.ok_or_else(|| {
+                        std::io::Error::other("split-tun: both egress pumps ended")
+                    });
+                }
+                _ = dead_rx.wait_for(|&dead| dead) => {
+                    return Err(std::io::Error::other(
+                        "split-tun: inner device read ended",
+                    ));
+                }
+                _ = mode_rx.wait_for(|&(active, _)| !active), if allow_direct_fallback => {
+                    continue;
+                }
             }
         }
-        Ok(())
+    }
+
+    async fn read_packets(&self, out: &mut Vec<Vec<u8>>) -> std::io::Result<()> {
+        let mut state = self.read_state.lock().await;
+        let SplitReadState {
+            out_rx,
+            mode_rx,
+            dead_rx,
+        } = &mut *state;
+        loop {
+            if *dead_rx.borrow() {
+                return Err(std::io::Error::other(
+                    "split-tun: inner device read ended",
+                ));
+            }
+            let (active, observed_gen) = *mode_rx.borrow_and_update();
+            let pump_active = self.ns.is_some() || active;
+            if !pump_active {
+                let listen_out = self.ever_active_tx.load(Ordering::Acquire);
+                if listen_out && let Ok(first) = out_rx.try_recv() {
+                    Self::drain_out_rx_batch(out_rx, first, out);
+                    return Ok(());
+                }
+                let _inner_guard = match self
+                    .acquire_direct_inner_read_lock(
+                        out_rx,
+                        mode_rx,
+                        dead_rx,
+                        observed_gen,
+                        listen_out,
+                    )
+                    .await
+                {
+                    DirectLockAcquire::Acquired(guard) => guard,
+                    DirectLockAcquire::ModeChanged => continue,
+                    DirectLockAcquire::Dead => {
+                        return Err(std::io::Error::other(
+                            "split-tun: inner device read ended",
+                        ));
+                    }
+                    DirectLockAcquire::Out(Some(first)) => {
+                        Self::drain_out_rx_batch(out_rx, first, out);
+                        return Ok(());
+                    }
+                    DirectLockAcquire::Out(None) => {
+                        return Err(std::io::Error::other(
+                            "split-tun: both egress pumps ended",
+                        ));
+                    }
+                };
+                let (active, observed_gen) = *mode_rx.borrow_and_update();
+                if active {
+                    continue;
+                }
+                if *dead_rx.borrow() {
+                    return Err(std::io::Error::other(
+                        "split-tun: inner device read ended",
+                    ));
+                }
+                let listen_out = self.ever_active_tx.load(Ordering::Acquire);
+                if listen_out && let Ok(first) = out_rx.try_recv() {
+                    Self::drain_out_rx_batch(out_rx, first, out);
+                    return Ok(());
+                }
+                let start_len = out.len();
+                enum DirectBatchEvent {
+                    ModeChanged,
+                    Inner(std::io::Result<()>),
+                    Out(Option<Vec<u8>>),
+                }
+                let ev = tokio::select! {
+                    biased;
+                    _ = mode_rx.wait_for(|&(active, generation)| active || generation != observed_gen) => {
+                        DirectBatchEvent::ModeChanged
+                    }
+                    res = self.inner.read_packets(out) => DirectBatchEvent::Inner(res),
+                    maybe = out_rx.recv(), if listen_out => DirectBatchEvent::Out(maybe),
+                };
+                match ev {
+                    DirectBatchEvent::ModeChanged => continue,
+                    DirectBatchEvent::Inner(Ok(())) => {
+                        if self.svc.has_services.load(Ordering::Acquire) {
+                            let mut w = start_len;
+                            for r in start_len..out.len() {
+                                if !self.svc.try_intercept_packet(&out[r]) {
+                                    if w != r {
+                                        out.swap(w, r);
+                                    }
+                                    w += 1;
+                                }
+                            }
+                            out.truncate(w);
+                            if out.len() == start_len {
+                                continue;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    DirectBatchEvent::Inner(Err(e)) => {
+                        let _ = self.inner_dead_tx.send(true);
+                        return Err(e);
+                    }
+                    DirectBatchEvent::Out(Some(first)) => {
+                        Self::drain_out_rx_batch(out_rx, first, out);
+                        return Ok(());
+                    }
+                    DirectBatchEvent::Out(None) => {
+                        return Err(std::io::Error::other(
+                            "split-tun: both egress pumps ended",
+                        ));
+                    }
+                }
+            }
+
+            let allow_direct_fallback = self.ns.is_none();
+            let first = tokio::select! {
+                biased;
+                maybe = out_rx.recv() => match maybe {
+                    Some(pkt) => pkt,
+                    None => {
+                        return Err(std::io::Error::other(
+                            "split-tun: both egress pumps ended",
+                        ));
+                    }
+                },
+                _ = dead_rx.wait_for(|&dead| dead) => {
+                    return Err(std::io::Error::other(
+                        "split-tun: inner device read ended",
+                    ));
+                }
+                _ = mode_rx.wait_for(|&(active, _)| !active), if allow_direct_fallback => {
+                    continue;
+                }
+            };
+            Self::drain_out_rx_batch(out_rx, first, out);
+            return Ok(());
+        }
     }
 
     async fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
@@ -3830,5 +4232,568 @@ mod tests {
         .await
         .expect("read_packets must yield batched egress packets");
         assert_eq!(got, vec![p0, p1, p2]);
+    }
+
+    #[test]
+    fn service_tcp_socket_uses_shared_policy_and_raised_buffers() {
+        assert_eq!(SVC_TCP_RX_BUF, 512 * 1024);
+        assert_eq!(SVC_TCP_TX_BUF, 512 * 1024);
+        assert_eq!(SVC_TCP_CONSTRAINED_BUF, 64 * 1024);
+        let policy = super::super::netstack::TcpSocketPolicy::from_env();
+        let sock = ServicePollLoop::new_tcp_socket_sized(64 * 1024, 64 * 1024);
+        assert_eq!(sock.congestion_control(), policy.cc);
+        assert_eq!(sock.rack_enabled(), policy.rack);
+        assert_eq!(sock.tlp_enabled(), policy.tlp);
+        assert_eq!(
+            sock.ack_delay(),
+            Some(smoltcp::time::Duration::from_millis(policy.ack_delay_ms))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_tun_idle_direct_fast_path_and_dynamic_reload_without_lost_wakeups() {
+        use smoltcp::wire::{TcpControl, TcpPacket, TcpRepr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ControllableBatchTun {
+            rx: Mutex<mpsc::UnboundedReceiver<Vec<Vec<u8>>>>,
+            read_calls: AtomicU64,
+        }
+
+        #[async_trait]
+        impl TunIo for ControllableBatchTun {
+            async fn read_packet(&self) -> io::Result<Vec<u8>> {
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                let mut rx = self.rx.lock().await;
+                let mut batch = rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::other("controllable tun closed"))?;
+                Ok(batch.remove(0))
+            }
+
+            async fn read_packets(&self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                let mut rx = self.rx.lock().await;
+                let batch = rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::other("controllable tun closed"))?;
+                out.extend(batch);
+                Ok(())
+            }
+
+            async fn write_packet(&self, _packet: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gateway_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let client_ip = Ipv4Addr::new(100, 64, 0, 10);
+        let vip = Ipv4Addr::new(100, 64, 250, 88);
+        let listen_port = 8443u16;
+
+        let (inner_tx, inner_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(ControllableBatchTun {
+            rx: Mutex::new(inner_rx),
+            read_calls: AtomicU64::new(0),
+        });
+        let split = SplitTun::wrap_services(inner.clone() as Arc<dyn TunIo>, gateway_ip, 10, 1280);
+        let mut accept_rx = split.take_service_tcp_rx().await.unwrap();
+
+        // 1. Idle (0 services): zero-hop Direct fast-path, 0 background pumps!
+        assert!(split.is_direct_tx_fast_path());
+        assert_eq!(split.live_pump_count_for_test(), 0);
+        assert_eq!(inner.read_calls.load(Ordering::Relaxed), 0);
+
+        let p0 = tcp_packet_v4(gateway_ip, 50000, client_ip, 9000, TcpControl::Syn, 1, None, &[]);
+        let p1 = tcp_packet_v4(gateway_ip, 50001, client_ip, 9001, TcpControl::Syn, 2, None, &[]);
+        inner_tx.send(vec![p0.clone(), p1.clone()]).unwrap();
+        let mut got = Vec::new();
+        split.read_packets(&mut got).await.unwrap();
+        assert_eq!(got, vec![p0, p1]);
+        assert_eq!(
+            inner.read_calls.load(Ordering::Relaxed),
+            1,
+            "direct fast-path must call inner.read_packets once with zero Pump A hop"
+        );
+        assert_eq!(split.live_pump_count_for_test(), 0);
+
+        // 2. Park a reader on `split.read_packets()` while `inner` stays completely
+        //    silent, THEN dynamically add a Service VIP rule (0 -> 1 transition!).
+        let split_reader = split.clone();
+        let parked_read = tokio::spawn(async move {
+            let mut batch = Vec::new();
+            split_reader.read_packets(&mut batch).await.unwrap();
+            batch
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let make_rule_table = || {
+            let mut table = ServiceInterceptTable::new();
+            table.insert(
+                ServiceInterceptKey {
+                    vip_v4: vip,
+                    proto: ServiceProto::Tcp,
+                    listen_port,
+                },
+                ServiceInterceptRule {
+                    service_id: "svc-reload".into(),
+                    name: "svc-reload".into(),
+                    vip_v4: vip,
+                    listen_port,
+                    proto: ServiceProto::Tcp,
+                    target: ServiceTargetWire::Loopback {
+                        port: 8443,
+                        bind_ip: None,
+                    },
+                    allowed_source_ips: [client_ip].into_iter().collect(),
+                    revision: 1,
+                },
+            );
+            table
+        };
+        split.set_service_rules(make_rule_table());
+        assert!(!split.is_direct_tx_fast_path());
+
+        let echo_task = tokio::spawn(async move {
+            if let Some(mut acc) = accept_rx.recv().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = acc.stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let mut reply = b"ok:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = acc.stream.write_all(&reply).await;
+                    // Hold stream open until revoked by empty rule reload!
+                    let mut drain = [0u8; 16];
+                    let _ = acc.stream.read(&mut drain).await;
+                }
+            }
+        });
+
+        // Remote SYN arrives; parked reader must wake and emit SYN-ACK immediately
+        // even though `inner` never delivered another packet!
+        let syn = tcp_packet_v4(client_ip, 42000, vip, listen_port, TcpControl::Syn, 1000, None, &[]);
+        split.write_packet(&syn).await.unwrap();
+        let syn_ack_batch = tokio::time::timeout(Duration::from_secs(3), parked_read)
+            .await
+            .expect("0->1 reload must wake parked read_packets without losing a wakeup")
+            .unwrap();
+        let caps = ChecksumCapabilities::default();
+        let syn_ack_pkt = syn_ack_batch
+            .into_iter()
+            .find(|pkt| {
+                Ipv4Packet::new_checked(pkt)
+                    .ok()
+                    .and_then(|ip| TcpPacket::new_checked(ip.payload()).ok())
+                    .is_some_and(|t| t.syn() && t.ack())
+            })
+            .expect("expected SYN-ACK from lazily activated ServiceNetstack");
+        let ip = Ipv4Packet::new_checked(&syn_ack_pkt).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        let syn_ack_repr = TcpRepr::parse(
+            &tcp,
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr()),
+            &caps,
+        )
+        .unwrap();
+        let srv_seq = syn_ack_repr.seq_number.0;
+
+        // Complete handshake + send payload -> receive echoed reply.
+        let ack = tcp_packet_v4(
+            client_ip,
+            42000,
+            vip,
+            listen_port,
+            TcpControl::None,
+            1001,
+            Some(srv_seq + 1),
+            &[],
+        );
+        let data = tcp_packet_v4(
+            client_ip,
+            42000,
+            vip,
+            listen_port,
+            TcpControl::Psh,
+            1001,
+            Some(srv_seq + 1),
+            b"ping",
+        );
+        split.write_packet(&ack).await.unwrap();
+        split.write_packet(&data).await.unwrap();
+
+        let mut echoed = None;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut batch = Vec::new();
+            while echoed.is_none() {
+                batch.clear();
+                split.read_packets(&mut batch).await.unwrap();
+                for pkt in batch.drain(..) {
+                    if let Ok(ip) = Ipv4Packet::new_checked(&pkt)
+                        && let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+                        && let Ok(repr) = TcpRepr::parse(
+                            &tcp,
+                            &IpAddress::Ipv4(ip.src_addr()),
+                            &IpAddress::Ipv4(ip.dst_addr()),
+                            &caps,
+                        )
+                        && !repr.payload.is_empty()
+                    {
+                        echoed = Some(repr.payload.to_vec());
+                    }
+                }
+            }
+        })
+        .await
+        .expect("service TCP echo must flow after dynamic 0->1 reload");
+        assert_eq!(echoed.as_deref(), Some(b"ok:ping".as_slice()));
+
+        // 3. Remove all services (1 -> 0): must revoke open connection (emit RST)
+        //    AND return `SplitTun` to the zero-hop Direct fast-path!
+        split.set_service_rules(ServiceInterceptTable::new());
+        assert!(split.is_direct_tx_fast_path());
+
+        let mut saw_rst = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut batch = Vec::new();
+            while !saw_rst {
+                batch.clear();
+                split.read_packets(&mut batch).await.unwrap();
+                for pkt in batch.drain(..) {
+                    if let Ok(ip) = Ipv4Packet::new_checked(&pkt)
+                        && let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+                        && tcp.rst()
+                    {
+                        saw_rst = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("revocation RST must still flush cleanly after 1->0 transition");
+        let _ = tokio::time::timeout(Duration::from_secs(2), echo_task).await;
+
+        // 4. Rapid toggle `0 -> 1 -> 0 -> 1 -> 0`, then verify Direct fast-path
+        //    still delivers inner packets cleanly with zero lost wakeups.
+        for _ in 0..3 {
+            split.set_service_rules(make_rule_table());
+            split.set_service_rules(ServiceInterceptTable::new());
+        }
+        assert!(split.is_direct_tx_fast_path());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let p2 = tcp_packet_v4(gateway_ip, 50002, client_ip, 9002, TcpControl::Syn, 3, None, &[]);
+        inner_tx.send(vec![p2.clone()]).unwrap();
+        let mut after_batch = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), split.read_packets(&mut after_batch))
+            .await
+            .expect("direct fast-path must resume cleanly after service removal")
+            .unwrap();
+        assert_eq!(after_batch, vec![p2]);
+    }
+
+    #[tokio::test]
+    async fn split_tun_rapid_zero_one_zero_toggle_delivers_queued_egress_immediately() {
+        use smoltcp::wire::TcpControl;
+
+        struct SilentSignalingTun {
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl TunIo for SilentSignalingTun {
+            async fn read_packet(&self) -> io::Result<Vec<u8>> {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+
+            async fn read_packets(&self, _out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+
+            async fn write_packet(&self, _packet: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gateway_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let client_ip = Ipv4Addr::new(100, 64, 0, 10);
+        let vip = Ipv4Addr::new(100, 64, 250, 99);
+        let make_rule_table = || {
+            let mut table = ServiceInterceptTable::new();
+            table.insert(
+                ServiceInterceptKey {
+                    vip_v4: vip,
+                    proto: ServiceProto::Tcp,
+                    listen_port: 8443,
+                },
+                ServiceInterceptRule {
+                    service_id: "svc-toggle".into(),
+                    name: "svc-toggle".into(),
+                    vip_v4: vip,
+                    listen_port: 8443,
+                    proto: ServiceProto::Tcp,
+                    target: ServiceTargetWire::Loopback {
+                        port: 8443,
+                        bind_ip: None,
+                    },
+                    allowed_source_ips: [client_ip].into_iter().collect(),
+                    revision: 1,
+                },
+            );
+            table
+        };
+
+        // Case 1: parked `read_packets` captures `listen_out = false` at gen 0,
+        // then synchronous `0 -> 1 -> 0` completes before the reader polls again.
+        let entered_batch = Arc::new(tokio::sync::Notify::new());
+        let inner_batch = Arc::new(SilentSignalingTun {
+            entered: entered_batch.clone(),
+        });
+        let split_batch =
+            SplitTun::wrap_services(inner_batch as Arc<dyn TunIo>, gateway_ip, 10, 1280);
+        let reader_split = split_batch.clone();
+        let reader = tokio::spawn(async move {
+            let mut batch = Vec::new();
+            reader_split.read_packets(&mut batch).await.unwrap();
+            batch
+        });
+        entered_batch.notified().await;
+
+        let queued_rst =
+            tcp_packet_v4(vip, 8443, client_ip, 45000, TcpControl::Rst, 1, None, &[]);
+        // No `.await` between these three calls on a current_thread runtime guarantees
+        // the parked reader never observes `active == true` (only gen 0 -> gen 2).
+        split_batch.set_service_rules(make_rule_table());
+        split_batch
+            .svc_egress_tx
+            .try_send(queued_rst.clone())
+            .unwrap();
+        split_batch.set_service_rules(ServiceInterceptTable::new());
+        assert!(split_batch.is_direct_tx_fast_path());
+
+        let got = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("rapid 0->1->0 toggle must wake parked read_packets and drain queued egress")
+            .unwrap();
+        assert_eq!(got, vec![queued_rst.clone()]);
+
+        // Case 2: identical rapid `0 -> 1 -> 0` race for single-packet `read_packet`.
+        let entered_single = Arc::new(tokio::sync::Notify::new());
+        let inner_single = Arc::new(SilentSignalingTun {
+            entered: entered_single.clone(),
+        });
+        let split_single =
+            SplitTun::wrap_services(inner_single as Arc<dyn TunIo>, gateway_ip, 10, 1280);
+        let reader_split2 = split_single.clone();
+        let reader2 = tokio::spawn(async move { reader_split2.read_packet().await.unwrap() });
+        entered_single.notified().await;
+
+        split_single.set_service_rules(make_rule_table());
+        split_single
+            .svc_egress_tx
+            .try_send(queued_rst.clone())
+            .unwrap();
+        split_single.set_service_rules(ServiceInterceptTable::new());
+        assert!(split_single.is_direct_tx_fast_path());
+
+        let got_single = tokio::time::timeout(Duration::from_secs(2), reader2)
+            .await
+            .expect("rapid 0->1->0 toggle must wake parked read_packet and drain queued egress")
+            .unwrap();
+        assert_eq!(got_single, queued_rst);
+    }
+
+    #[tokio::test]
+    async fn split_tun_contended_inner_read_lock_does_not_strand_service_replies() {
+        use smoltcp::wire::TcpControl;
+
+        struct IdleSignalingTun {
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl TunIo for IdleSignalingTun {
+            async fn read_packet(&self) -> io::Result<Vec<u8>> {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+
+            async fn read_packets(&self, _out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+
+            async fn write_packet(&self, _packet: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gateway_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let client_ip = Ipv4Addr::new(100, 64, 0, 10);
+        let vip = Ipv4Addr::new(100, 64, 250, 101);
+        let make_rule_table = || {
+            let mut table = ServiceInterceptTable::new();
+            table.insert(
+                ServiceInterceptKey {
+                    vip_v4: vip,
+                    proto: ServiceProto::Tcp,
+                    listen_port: 8443,
+                },
+                ServiceInterceptRule {
+                    service_id: "svc-lock-race".into(),
+                    name: "svc-lock-race".into(),
+                    vip_v4: vip,
+                    listen_port: 8443,
+                    proto: ServiceProto::Tcp,
+                    target: ServiceTargetWire::Loopback {
+                        port: 8443,
+                        bind_ip: None,
+                    },
+                    allowed_source_ips: [client_ip].into_iter().collect(),
+                    revision: 1,
+                },
+            );
+            table
+        };
+
+        // Case 1: `read_packets` observed `!pump_active` and hit a contended
+        // `inner_read_lock` when services activate (0 -> 1); must break out to
+        // `out_rx` immediately instead of waiting for `inner_read_lock`.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let inner = Arc::new(IdleSignalingTun {
+            entered: entered.clone(),
+        });
+        let split = SplitTun::wrap_services(inner as Arc<dyn TunIo>, gateway_ip, 10, 1280);
+        let held = split.inner_read_lock.lock().await;
+        let reader_split = split.clone();
+        let reader = tokio::spawn(async move {
+            let mut batch = Vec::new();
+            reader_split.read_packets(&mut batch).await.unwrap();
+            batch
+        });
+        while split.read_state.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        let reply1 =
+            tcp_packet_v4(vip, 8443, client_ip, 45100, TcpControl::Syn, 10, Some(1), &[]);
+        split.set_service_rules(make_rule_table());
+        split.svc_egress_tx.try_send(reply1.clone()).unwrap();
+
+        let got1 = tokio::time::timeout(Duration::from_millis(100), reader)
+            .await
+            .expect("read_packets must break out of contended inner_read_lock on activation (< 100ms)")
+            .unwrap();
+        assert_eq!(got1, vec![reply1]);
+
+        // Case 2: release the guard so real Pump A acquires `inner_read_lock`
+        // and parks indefinitely on the idle physical TUN; queued service
+        // replies in `out_rx` must still be delivered immediately (< 100ms).
+        drop(held);
+        tokio::time::timeout(Duration::from_millis(100), entered.notified())
+            .await
+            .expect("Pump A must acquire inner_read_lock and enter idle inner.read_packets");
+        assert!(
+            split.inner_read_lock.try_lock().is_err(),
+            "Pump A must hold inner_read_lock while awaiting idle physical TUN"
+        );
+
+        let reply2 =
+            tcp_packet_v4(vip, 8443, client_ip, 45101, TcpControl::Psh, 20, Some(2), b"hi");
+        split.svc_egress_tx.try_send(reply2.clone()).unwrap();
+        // Verify that even if a reader observed pre-activation `observed_gen = 0`
+        // just before Pump A acquired `inner_read_lock`, lock acquisition breaks
+        // out immediately to `ModeChanged` instead of waiting on Pump A.
+        {
+            let mut state = split.read_state.lock().await;
+            let SplitReadState {
+                out_rx,
+                mode_rx,
+                dead_rx,
+            } = &mut *state;
+            let acquired = tokio::time::timeout(
+                Duration::from_millis(100),
+                split.acquire_direct_inner_read_lock(out_rx, mode_rx, dead_rx, 0, false),
+            )
+            .await
+            .expect("acquire_direct_inner_read_lock must not block on Pump A (< 100ms)");
+            assert!(
+                matches!(acquired, DirectLockAcquire::ModeChanged),
+                "already-active mode must immediately break out of inner_read_lock wait"
+            );
+        }
+        let mut batch2 = Vec::new();
+        tokio::time::timeout(Duration::from_millis(100), split.read_packets(&mut batch2))
+            .await
+            .expect("read_packets must deliver queued service reply while Pump A holds inner_read_lock (< 100ms)")
+            .unwrap();
+        assert_eq!(batch2, vec![reply2]);
+        assert!(
+            split.inner_read_lock.try_lock().is_err(),
+            "Pump A must still hold inner_read_lock on idle physical TUN"
+        );
+
+        // Case 3: back in Direct mode (`1 -> 0`) with `ever_active_tx == true`,
+        // a late service reply / RST queued in `out_rx` must be delivered
+        // immediately (< 100ms) even if `inner_read_lock` is still contended.
+        split.set_service_rules(ServiceInterceptTable::new());
+        assert!(split.is_direct_tx_fast_path());
+        let held_direct = tokio::time::timeout(
+            Duration::from_millis(100),
+            split.inner_read_lock.lock(),
+        )
+        .await
+        .expect("deactivated Pump A must release inner_read_lock promptly");
+        let reader_split3 = split.clone();
+        let reader3 = tokio::spawn(async move {
+            let mut batch = Vec::new();
+            reader_split3.read_packets(&mut batch).await.unwrap();
+            batch
+        });
+        while split.read_state.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let late_rst =
+            tcp_packet_v4(vip, 8443, client_ip, 45102, TcpControl::Rst, 30, None, &[]);
+        split.svc_egress_tx.try_send(late_rst.clone()).unwrap();
+        let got3 = tokio::time::timeout(Duration::from_millis(100), reader3)
+            .await
+            .expect("read_packets must deliver out_rx while inner_read_lock is contended (< 100ms)")
+            .unwrap();
+        assert_eq!(got3, vec![late_rst]);
+        drop(held_direct);
+
+        // Case 4: identical activation race for single-packet `read_packet`.
+        let entered_single = Arc::new(tokio::sync::Notify::new());
+        let inner_single = Arc::new(IdleSignalingTun {
+            entered: entered_single.clone(),
+        });
+        let split_single =
+            SplitTun::wrap_services(inner_single as Arc<dyn TunIo>, gateway_ip, 10, 1280);
+        let held_single = split_single.inner_read_lock.lock().await;
+        let reader_single_split = split_single.clone();
+        let reader_single = tokio::spawn(async move { reader_single_split.read_packet().await.unwrap() });
+        while split_single.read_state.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        let reply_single =
+            tcp_packet_v4(vip, 8443, client_ip, 45103, TcpControl::Syn, 40, Some(3), &[]);
+        split_single.set_service_rules(make_rule_table());
+        split_single
+            .svc_egress_tx
+            .try_send(reply_single.clone())
+            .unwrap();
+        let got_single = tokio::time::timeout(Duration::from_millis(100), reader_single)
+            .await
+            .expect("read_packet must break out of contended inner_read_lock on activation (< 100ms)")
+            .unwrap();
+        assert_eq!(got_single, reply_single);
+        drop(held_single);
     }
 }

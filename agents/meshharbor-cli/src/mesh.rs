@@ -122,7 +122,7 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
                 continue;
             }
         };
-        let _ = tcp.set_nodelay(true);
+        tunnel_core::tcp_perf::tune_tcp_stream(&tcp, false);
         let cfg = cfg.clone();
         let ports = Arc::clone(&ports);
         let roster = Arc::clone(&roster);
@@ -174,7 +174,9 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
                 }
             };
             socks5::reply(&mut tcp, socks5::REP_SUCCESS).await;
-            if let Err(e) = tokio::io::copy_bidirectional(&mut tcp, &mut inner).await {
+            if let Err(e) =
+                tunnel_core::tcp_perf::copy_bidirectional_tcp_zero_copy(&mut tcp, &mut inner).await
+            {
                 warn!(%peer_addr, %agent_id, %e, "mesh flow ended with error");
             }
         });
@@ -400,7 +402,7 @@ async fn connect_tcp(proxy_port: u16) -> Result<TcpStream> {
     loop {
         match TcpStream::connect(("127.0.0.1", proxy_port)).await {
             Ok(s) => {
-                let _ = s.set_nodelay(true);
+                tunnel_core::tcp_perf::tune_tcp_stream(&s, false);
                 return Ok(s);
             }
             Err(_) if tokio::time::Instant::now() < deadline => {

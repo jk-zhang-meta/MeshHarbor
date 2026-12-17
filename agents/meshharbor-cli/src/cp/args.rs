@@ -2,8 +2,149 @@
 // Copyright (C) 2026 G ROX EOOD
 //! Unified CLI grammar and validation for `mh cp`.
 
+use std::fmt;
+use std::str::FromStr;
+use std::sync::OnceLock;
+
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, ValueEnum};
+
+/// Default pipelined in-flight SFTP requests per file on normal hosts.
+pub const DEFAULT_CONCURRENCY: usize = 32;
+/// Default pipelined in-flight SFTP requests per file on constrained/router hosts.
+pub const CONSTRAINED_DEFAULT_CONCURRENCY: usize = 8;
+/// Minimum file size for `--streams auto` to open 2 parallel download streams (4 MiB).
+pub const AUTO_STREAMS_2_THRESHOLD: u64 = 4 * 1024 * 1024;
+/// Minimum file size for `--streams auto` to open 4 parallel download streams (16 MiB).
+pub const AUTO_STREAMS_4_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// Minimum file size for explicit `--streams N` (`N >= 2`) to fan out parallel streams (8 MiB).
+pub const EXPLICIT_STREAMS_MIN_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Returns `true` on constrained/router hosts (<= 512 MiB RAM, musl static
+/// router builds, or explicit `MESHHARBOR_CONSTRAINED=1` override).
+pub fn is_constrained_host() -> bool {
+    static CONSTRAINED: OnceLock<bool> = OnceLock::new();
+    *CONSTRAINED.get_or_init(|| {
+        for var in [
+            "MESHHARBOR_CONSTRAINED",
+            "MESHHARBORD_CONSTRAINED",
+            "MESHHARBORD_CONSTRAINED_LOGS",
+        ] {
+            if std::env::var(var)
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            {
+                return true;
+            }
+        }
+        if cfg!(all(target_os = "linux", target_env = "musl")) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+                && let Some(kb) = meminfo.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    rest.split_whitespace().next()?.parse::<u64>().ok()
+                })
+                && kb <= 512 * 1024
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+pub fn default_concurrency_for(constrained: bool) -> usize {
+    if constrained {
+        CONSTRAINED_DEFAULT_CONCURRENCY
+    } else {
+        DEFAULT_CONCURRENCY
+    }
+}
+
+pub fn default_concurrency() -> usize {
+    default_concurrency_for(is_constrained_host())
+}
+
+/// Parallel ranged download stream selection (`--streams auto|1..=8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamsSpec {
+    /// Automatically scale parallel streams by file size (`4` for >=16 MiB, `2` for >=4 MiB, `1` otherwise; `1` on constrained hosts).
+    #[default]
+    Auto,
+    /// Explicit parallel stream count (`1..=8`).
+    Fixed(usize),
+}
+
+impl StreamsSpec {
+    /// Resolve the parallel stream count for a single-file download of `file_size` bytes.
+    pub fn resolve_download_streams(self, file_size: u64, constrained: bool) -> usize {
+        if constrained {
+            return 1;
+        }
+        match self {
+            Self::Auto => {
+                if file_size >= AUTO_STREAMS_4_THRESHOLD {
+                    4
+                } else if file_size >= AUTO_STREAMS_2_THRESHOLD {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Fixed(n) => {
+                let clamped = n.clamp(1, 8);
+                if clamped >= 2 && file_size >= EXPLICIT_STREAMS_MIN_SIZE {
+                    clamped
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    /// Resolve the parallel stream count for a single-file download of `file_size`
+    /// bytes, capped by the effective in-flight request budget so total in-flight
+    /// reads never exceed `--concurrency`.
+    pub fn resolve_download_streams_with_concurrency(
+        self,
+        file_size: u64,
+        constrained: bool,
+        effective_concurrency: usize,
+    ) -> usize {
+        self.resolve_download_streams(file_size, constrained)
+            .min(effective_concurrency.max(1))
+            .max(1)
+    }
+}
+
+impl fmt::Display for StreamsSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for StreamsSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        match trimmed.parse::<usize>() {
+            Ok(n) if (1..=8).contains(&n) => Ok(Self::Fixed(n)),
+            _ => Err(format!(
+                "invalid --streams value {s:?}: expected 'auto' or an integer in 1..=8"
+            )),
+        }
+    }
+}
 
 /// Progress rendering mode for `mh cp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -123,9 +264,13 @@ pub struct CpCliArgs {
     #[arg(short = 'j', long, default_value_t = 4, value_name = "N")]
     pub jobs: usize,
 
-    /// Number of pipelined in-flight SFTP read/write requests per file (default 16, clamped 1..=64).
-    #[arg(long, default_value_t = 16, value_name = "N")]
-    pub concurrency: usize,
+    /// Number of pipelined in-flight SFTP read/write requests per file (default 32, or 8 on constrained hosts; clamped 1..=64).
+    #[arg(long, value_name = "N")]
+    pub concurrency: Option<usize>,
+
+    /// Parallel independent SSH/SFTP streams for large single-file downloads (`auto` or `1..=8`, default `auto`).
+    #[arg(long, default_value_t = StreamsSpec::Auto, value_name = "auto|1..=8")]
+    pub streams: StreamsSpec,
 
     /// Enable adaptive compression (`write-deflate@meshharbor.net` / `read-deflate@meshharbor.net`),
     /// auto-bypassing incompressible extensions and falling back cleanly on legacy servers.
@@ -225,7 +370,8 @@ impl Default for CpCliArgs {
             include: Vec::new(),
             literal: false,
             jobs: 4,
-            concurrency: 16,
+            concurrency: None,
+            streams: StreamsSpec::Auto,
             compress: false,
             bwlimit: None,
             session_secs: 0,
@@ -289,8 +435,22 @@ impl CpCliArgs {
         self.jobs.clamp(1, 32)
     }
 
+    pub fn effective_concurrency_for(&self, constrained: bool) -> usize {
+        self.concurrency
+            .unwrap_or_else(|| default_concurrency_for(constrained))
+            .clamp(1, 64)
+    }
+
     pub fn effective_concurrency(&self) -> usize {
-        self.concurrency.clamp(1, 64)
+        self.effective_concurrency_for(is_constrained_host())
+    }
+
+    pub fn resolve_download_streams_for(&self, file_size: u64, constrained: bool) -> usize {
+        self.streams.resolve_download_streams_with_concurrency(
+            file_size,
+            constrained,
+            self.effective_concurrency_for(constrained),
+        )
     }
 
     pub fn effective_progress(&self) -> ProgressMode {
@@ -315,8 +475,11 @@ impl CpCliArgs {
         if self.jobs == 0 {
             bail!("--jobs must be at least 1");
         }
-        if self.concurrency == 0 {
+        if self.concurrency == Some(0) {
             bail!("--concurrency must be at least 1");
+        }
+        if matches!(self.streams, StreamsSpec::Fixed(n) if !(1..=8).contains(&n)) {
+            bail!("--streams must be 'auto' or between 1 and 8");
         }
         if self.copy_links && self.links {
             bail!("--copy-links (-L) and --links cannot be used together");
@@ -475,5 +638,77 @@ mod tests {
         assert!(parse_bwlimit("0").is_err());
         assert!(parse_bwlimit("-5M").is_err());
         assert!(parse_bwlimit("20Z").is_err());
+    }
+
+    #[test]
+    fn streams_spec_parses_and_resolves_for_normal_and_constrained_hosts() {
+        assert_eq!("auto".parse::<StreamsSpec>().unwrap(), StreamsSpec::Auto);
+        assert_eq!("AUTO".parse::<StreamsSpec>().unwrap(), StreamsSpec::Auto);
+        assert_eq!("1".parse::<StreamsSpec>().unwrap(), StreamsSpec::Fixed(1));
+        assert_eq!("8".parse::<StreamsSpec>().unwrap(), StreamsSpec::Fixed(8));
+        assert!("0".parse::<StreamsSpec>().is_err());
+        assert!("9".parse::<StreamsSpec>().is_err());
+        assert!("fast".parse::<StreamsSpec>().is_err());
+
+        // Auto thresholds: <4 MiB => 1, 4..16 MiB => 2, >=16 MiB => 4; constrained => 1.
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(4 * 1024 * 1024 - 1, false), 1);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(4 * 1024 * 1024, false), 2);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(16 * 1024 * 1024 - 1, false), 2);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(16 * 1024 * 1024, false), 4);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(64 * 1024 * 1024, true), 1);
+
+        // Explicit N (2..=8): active for >=8 MiB, 1 below 8 MiB or when constrained.
+        assert_eq!(StreamsSpec::Fixed(6).resolve_download_streams(8 * 1024 * 1024 - 1, false), 1);
+        assert_eq!(StreamsSpec::Fixed(6).resolve_download_streams(8 * 1024 * 1024, false), 6);
+        assert_eq!(StreamsSpec::Fixed(6).resolve_download_streams(64 * 1024 * 1024, true), 1);
+        assert_eq!(StreamsSpec::Fixed(1).resolve_download_streams(64 * 1024 * 1024, false), 1);
+    }
+
+    #[test]
+    fn concurrency_defaults_to_32_or_8_constrained_and_honors_explicit_override() {
+        let mut args = CpCliArgs::default();
+        assert_eq!(args.effective_concurrency_for(false), 32);
+        assert_eq!(args.effective_concurrency_for(true), 8);
+
+        args.concurrency = Some(12);
+        assert_eq!(args.effective_concurrency_for(false), 12);
+        assert_eq!(args.effective_concurrency_for(true), 12);
+
+        args.concurrency = Some(0);
+        args.paths = vec!["a".into(), "b".into()];
+        assert!(args.validate().is_err());
+    }
+
+    #[test]
+    fn concurrency_caps_auto_and_fixed_download_streams() {
+        let big = 64 * 1024 * 1024;
+        // `--concurrency 1 --streams auto` must cap active streams to 1 (never 4x4=16!).
+        let args_c1 = CpCliArgs {
+            concurrency: Some(1),
+            streams: StreamsSpec::Auto,
+            ..Default::default()
+        };
+        assert_eq!(args_c1.effective_concurrency_for(false), 1);
+        assert_eq!(args_c1.resolve_download_streams_for(big, false), 1);
+
+        // `--concurrency 2 --streams auto` caps 4 auto streams down to 2.
+        let args_c2 = CpCliArgs {
+            concurrency: Some(2),
+            streams: StreamsSpec::Auto,
+            ..Default::default()
+        };
+        assert_eq!(args_c2.resolve_download_streams_for(big, false), 2);
+
+        // `--concurrency 3 --streams 8` caps 8 explicit streams down to 3.
+        let args_c3 = CpCliArgs {
+            concurrency: Some(3),
+            streams: StreamsSpec::Fixed(8),
+            ..Default::default()
+        };
+        assert_eq!(args_c3.resolve_download_streams_for(big, false), 3);
+
+        // Default concurrency (32) still allows full 4 auto streams for >=16 MiB files.
+        let args_def = CpCliArgs::default();
+        assert_eq!(args_def.resolve_download_streams_for(big, false), 4);
     }
 }

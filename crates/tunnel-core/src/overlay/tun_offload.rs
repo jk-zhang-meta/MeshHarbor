@@ -232,6 +232,9 @@ pub(crate) fn split_read(buf: &mut [u8], out: &mut Vec<Vec<u8>>) -> Result<(), S
     let gso_size = usize::from(hdr.gso_size);
     let first_seq = if tcp { be32(&pkt[iph + 4..]) } else { 0 };
     let first_id = if v6 { 0 } else { be16(&pkt[4..]) };
+    let addrs = if v6 { &pkt[8..40] } else { &pkt[12..20] };
+    let base_pseudo = add(sum(addrs, 0), u64::from(proto));
+    out.reserve((pkt.len() - hdrs).div_ceil(gso_size));
     let (mut at, mut i) = (hdrs, 0u16);
     while at < pkt.len() {
         let end = (at + gso_size).min(pkt.len());
@@ -264,7 +267,7 @@ pub(crate) fn split_read(buf: &mut [u8], out: &mut Vec<Vec<u8>>) -> Result<(), S
         let c = iph + csum_field;
         seg[c] = 0;
         seg[c + 1] = 0;
-        let seed = pseudo(proto, &seg, v6, len - iph);
+        let seed = add(base_pseudo, (len - iph) as u64);
         let check = finish(sum(&seg[iph..], seed));
         put16(&mut seg[c..], check);
         out.push(seg);
@@ -297,12 +300,29 @@ pub(crate) struct GroPacket {
     pub(crate) pkt: Vec<u8>,
 }
 
+/// Bounded pool parameters for recycled GRO super-packet buffers.
+const GRO_SCRATCH_POOL_CAP_DEFAULT: usize = 4;
+const GRO_SCRATCH_POOL_CAP_CONSTRAINED: usize = 1;
+const GRO_SCRATCH_MIN_CAP: usize = 4096;
+const GRO_SCRATCH_MAX_CAP: usize = MAX_COALESCED + 1024;
+
 /// TCP receive coalescing for one burst of decrypted inbound packets. Kept
-/// across bursts only to reuse its allocations.
-#[derive(Default)]
+/// across bursts to reuse its hash table, run storage, and super-packet
+/// scratch buffers without allocating per-flow `Vec`s on every burst.
 pub(crate) struct Gro {
-    flows: HashMap<FlowKey, Vec<usize>>,
+    /// Newest active run index per flow; older runs in the same flow form an
+    /// intrusive singly-linked list via [`Run::prev_in_flow`].
+    flows: HashMap<FlowKey, usize>,
     runs: Vec<Run>,
+    scratch_pool: Vec<Vec<u8>>,
+    /// Cached once at construction so per-packet recycling never hits `env.rs`.
+    scratch_pool_cap: usize,
+}
+
+impl Default for Gro {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Segments that may share a run: same addresses, ports and ACK number.
@@ -320,6 +340,8 @@ struct FlowKey {
 /// match.
 struct Run {
     out: usize,
+    /// Previous run in `Gro::runs` sharing the same [`FlowKey`], newest-first.
+    prev_in_flow: Option<usize>,
     v6: bool,
     iph: usize,
     tcph: usize,
@@ -437,6 +459,41 @@ fn ip_fields_match(a: &[u8], b: &[u8], v6: bool) -> bool {
 }
 
 impl Gro {
+    /// Construct a TCP GRO coalescer, caching the constrained-memory scratch
+    /// pool cap once instead of querying `env.rs` on every packet.
+    pub(crate) fn new() -> Self {
+        let scratch_pool_cap = if crate::env::is_constrained_memory_host() {
+            GRO_SCRATCH_POOL_CAP_CONSTRAINED
+        } else {
+            GRO_SCRATCH_POOL_CAP_DEFAULT
+        };
+        Self {
+            flows: HashMap::new(),
+            runs: Vec::new(),
+            scratch_pool: Vec::new(),
+            scratch_pool_cap,
+        }
+    }
+
+    /// Return a written packet buffer to this coalescer's bounded scratch pool
+    /// if it is a super-packet buffer (`4 KiB..=65 KiB`), avoiding repeated
+    /// 64 KiB heap allocations across GRO bursts.
+    #[cfg_attr(
+        not(any(all(target_os = "linux", feature = "overlay-l3"), test)),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn recycle(&mut self, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if !(GRO_SCRATCH_MIN_CAP..=GRO_SCRATCH_MAX_CAP).contains(&cap) {
+            return;
+        }
+        if self.scratch_pool.len() < self.scratch_pool_cap {
+            buf.clear();
+            self.scratch_pool.push(buf);
+        }
+    }
+
     /// Coalesce a burst of inbound IP packets (arrival order) into what to
     /// write to the device, appended to `out`; drains `pkts`. A TCP segment
     /// that continues a run of its flow joins the run's head, and each run is
@@ -447,8 +504,11 @@ impl Gro {
     pub(crate) fn coalesce(&mut self, pkts: &mut Vec<Vec<u8>>, out: &mut Vec<GroPacket>) {
         self.flows.clear();
         self.runs.clear();
-        for pkt in pkts.drain(..) {
-            self.push(pkt, out);
+        let total = pkts.len();
+        out.reserve(total);
+        for (idx, pkt) in pkts.drain(..).enumerate() {
+            let remaining_after = total.saturating_sub(idx + 1);
+            self.push(pkt, out, remaining_after);
         }
         for run in &self.runs {
             if run.merged > 0 {
@@ -457,7 +517,7 @@ impl Gro {
         }
     }
 
-    fn push(&mut self, pkt: Vec<u8>, out: &mut Vec<GroPacket>) {
+    fn push(&mut self, pkt: Vec<u8>, out: &mut Vec<GroPacket>, remaining_after: usize) {
         let Some(seg) = TcpSeg::parse(&pkt) else {
             out.push(GroPacket {
                 hdr: VnetHdr::default(),
@@ -465,20 +525,38 @@ impl Gro {
             });
             return;
         };
-        let flow = self.flows.entry(seg.key(&pkt)).or_default();
+        let key = seg.key(&pkt);
         // Newest first: in-order arrival extends the latest run.
-        for k in (0..flow.len()).rev() {
-            let run = &self.runs[flow[k]];
+        let mut prev_link: Option<usize> = None;
+        let mut cur = self.flows.get(&key).copied();
+        while let Some(run_idx) = cur {
+            let next_in_flow = self.runs[run_idx].prev_in_flow;
+            let run = &self.runs[run_idx];
             let head = &out[run.out].pkt;
             let Some(fit) = fits(run, head, &pkt, &seg) else {
+                prev_link = Some(run_idx);
+                cur = next_in_flow;
                 continue;
             };
             if head.len() + seg.payload > MAX_COALESCED {
+                prev_link = Some(run_idx);
+                cur = next_in_flow;
                 continue;
             }
             if run.merged == 0 && !tcp_checksum_ok(head, run.iph, run.v6) {
-                // The head stays written alone and leaves the table.
-                flow.remove(k);
+                // The head stays written alone and is unlinked from this flow's chain.
+                match prev_link {
+                    Some(parent) => self.runs[parent].prev_in_flow = next_in_flow,
+                    None => match next_in_flow {
+                        Some(next) => {
+                            self.flows.insert(key, next);
+                        }
+                        None => {
+                            self.flows.remove(&key);
+                        }
+                    },
+                }
+                cur = next_in_flow;
                 continue;
             }
             if !tcp_checksum_ok(&pkt, seg.iph, seg.v6) {
@@ -488,14 +566,29 @@ impl Gro {
                 });
                 return;
             }
-            let run = &mut self.runs[flow[k]];
+            let pooled = if self.runs[run_idx].merged == 0 || matches!(fit, Fit::Prepend) {
+                self.scratch_pool.pop()
+            } else {
+                None
+            };
+            let run = &mut self.runs[run_idx];
             let slot = run.out;
-            merge(run, &mut out[slot].pkt, pkt, &seg, fit);
+            merge(
+                run,
+                &mut out[slot].pkt,
+                pkt,
+                &seg,
+                fit,
+                pooled,
+                remaining_after,
+            );
             return;
         }
-        flow.push(self.runs.len());
+        let run_idx = self.runs.len();
+        let prev_in_flow = self.flows.insert(key, run_idx);
         self.runs.push(Run {
             out: out.len(),
+            prev_in_flow,
             v6: seg.v6,
             iph: seg.iph,
             tcph: seg.tcph,
@@ -511,21 +604,64 @@ impl Gro {
     }
 }
 
-fn merge(run: &mut Run, head: &mut Vec<u8>, pkt: Vec<u8>, seg: &TcpSeg, fit: Fit) {
+fn merge(
+    run: &mut Run,
+    head: &mut Vec<u8>,
+    pkt: Vec<u8>,
+    seg: &TcpSeg,
+    fit: Fit,
+    pooled: Option<Vec<u8>>,
+    remaining_after: usize,
+) {
+    let reserve_target = |base_len: usize| -> usize {
+        base_len
+            .saturating_add(seg.payload.saturating_mul(remaining_after.saturating_add(1)))
+            .min(MAX_COALESCED)
+    };
     match fit {
         Fit::Append => {
             if run.merged == 0 {
-                head.reserve_exact(MAX_COALESCED.saturating_sub(head.len()));
+                if let Some(mut buf) = pooled {
+                    buf.clear();
+                    let want = reserve_target(head.len());
+                    if buf.capacity() < want {
+                        buf.reserve(want - buf.len());
+                    }
+                    buf.extend_from_slice(head);
+                    buf.extend_from_slice(&pkt[seg.iph + seg.tcph..]);
+                    *head = buf;
+                } else {
+                    let want = reserve_target(head.len());
+                    if head.capacity() < want {
+                        head.reserve(want - head.len());
+                    }
+                    head.extend_from_slice(&pkt[seg.iph + seg.tcph..]);
+                }
+            } else {
+                head.extend_from_slice(&pkt[seg.iph + seg.tcph..]);
             }
-            head.extend_from_slice(&pkt[seg.iph + seg.tcph..]);
             if seg.psh {
                 head[run.iph + 13] |= TCP_PSH;
                 run.psh = true;
             }
         }
         Fit::Prepend => {
-            let mut lead = pkt;
-            lead.reserve_exact(MAX_COALESCED.saturating_sub(lead.len()));
+            let mut lead = if let Some(mut buf) = pooled {
+                buf.clear();
+                let want = reserve_target(head.len());
+                if buf.capacity() < want {
+                    buf.reserve(want - buf.len());
+                }
+                buf.extend_from_slice(&pkt);
+                buf
+            } else {
+                let mut lead = pkt;
+                let want = reserve_target(head.len());
+                if lead.capacity() < want {
+                    lead.reserve(want - lead.len());
+                }
+                lead
+            };
             lead.extend_from_slice(&head[run.iph + run.tcph..]);
             if run.psh {
                 lead[seg.iph + 13] |= TCP_PSH;
@@ -648,7 +784,10 @@ mod linux {
                     segs: Vec::new(),
                     pending: VecDeque::new(),
                 }),
-                wr: Mutex::new(Writer::default()),
+                wr: Mutex::new(Writer {
+                    gro: Gro::new(),
+                    out: Vec::new(),
+                }),
                 reads: AtomicU64::new(0),
                 read_packets: AtomicU64::new(0),
                 writes: AtomicU64::new(0),
@@ -694,16 +833,41 @@ mod linux {
         }
 
         /// Every IP packet of the next device read (all segments of one
-        /// super-packet), appended to `out`.
+        /// super-packet), appended to `out`. Splits straight into `out` when
+        /// `rd.pending` is empty to avoid copying segment handles through two
+        /// intermediate queues.
         pub(crate) async fn read(
             &self,
             dev: &tun::AsyncDevice,
             out: &mut Vec<Vec<u8>>,
         ) -> io::Result<()> {
             let mut rd = self.rd.lock().await;
-            self.fill(&mut rd, dev).await?;
-            out.extend(rd.pending.drain(..));
-            Ok(())
+            if !rd.pending.is_empty() {
+                out.extend(rd.pending.drain(..));
+                return Ok(());
+            }
+            loop {
+                let n = dev.recv(&mut rd.buf).await?;
+                self.reads.fetch_add(1, Relaxed);
+                let base_len = out.len();
+                match split_read(&mut rd.buf[..n], out) {
+                    Ok(()) => {
+                        let added = out.len() - base_len;
+                        if added > 0 {
+                            self.read_packets.fetch_add(added as u64, Relaxed);
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => {
+                        out.truncate(base_len);
+                        tracing::debug!(
+                            ?e,
+                            len = n,
+                            "overlay: dropped a TUN read that does not split"
+                        );
+                    }
+                }
+            }
         }
 
         /// One IP packet: the next queued segment, or the first of a new read.
@@ -718,7 +882,8 @@ mod linux {
 
         /// Write a burst in order, draining `pkts`: TCP runs coalesced into
         /// super-packets while the kernel takes them, everything behind a
-        /// virtio-net header.
+        /// virtio-net header. Recycles super-packet buffers back into `Gro`
+        /// after each write to avoid repeated 64 KiB heap allocations.
         pub(crate) async fn write(
             &self,
             dev: &tun::AsyncDevice,
@@ -735,10 +900,21 @@ mod linux {
                     pkt,
                 }));
             }
+            let mut first_err: Option<io::Error> = None;
             for p in out.drain(..) {
-                self.write_gso(dev, &p).await?;
+                if first_err.is_none()
+                    && let Err(e) = self.write_gso(dev, &p).await
+                {
+                    first_err = Some(e);
+                }
+                if p.pkt.capacity() >= super::GRO_SCRATCH_MIN_CAP {
+                    gro.recycle(p.pkt);
+                }
             }
-            Ok(())
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
 
         /// Write one plain IP packet.
@@ -1309,6 +1485,32 @@ mod tests {
             total += resplit(o).len();
         }
         assert_eq!(total, 120);
+    }
+
+    #[test]
+    fn gro_recycles_super_packet_buffer_across_bursts_without_realloc() {
+        let mut gro = Gro::default();
+        let mut out = Vec::new();
+
+        let mut burst1 = segments(false, 8, 1200, 0);
+        gro.coalesce(&mut burst1, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(resplit(&out[0]).len(), 8);
+        let ptr1 = out[0].pkt.as_ptr();
+        let cap1 = out[0].pkt.capacity();
+        assert!(cap1 >= GRO_SCRATCH_MIN_CAP);
+        for p in out.drain(..) {
+            gro.recycle(p.pkt);
+        }
+
+        // Second burst of <= same size must reuse the recycled super-packet
+        // buffer at the exact same heap pointer (zero realloc).
+        let mut burst2 = segments(false, 6, 1200, 0);
+        gro.coalesce(&mut burst2, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(resplit(&out[0]).len(), 6);
+        assert_eq!(out[0].pkt.as_ptr(), ptr1);
+        assert_eq!(out[0].pkt.capacity(), cap1);
     }
 }
 

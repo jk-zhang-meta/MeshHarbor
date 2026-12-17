@@ -361,6 +361,8 @@ pub struct RegisterRouteRequest {
     pub dataplane_mode: RouteDataplaneMode,
     #[serde(default)]
     pub udp_workers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_if: Option<String>,
     #[serde(default)]
     pub generation: u64,
 }
@@ -391,6 +393,7 @@ impl RegisterRouteRequest {
             source_allowlist: Vec::new(),
             dataplane_mode: RouteDataplaneMode::Auto,
             udp_workers: None,
+            egress_if: None,
             generation: 0,
         }
     }
@@ -406,6 +409,19 @@ impl RegisterRouteRequest {
             traffic_class: TrafficClass::RealtimeUdp,
             ..Self::tcp(business_id, route_id, target_node_id, target_addr)
         }
+    }
+
+    /// Pin `fabricd`'s upstream socket for this route to an explicit Linux
+    /// physical egress interface (`SO_BINDTODEVICE`). Blank values clear it.
+    pub fn with_egress_if(mut self, egress_if: impl Into<String>) -> Self {
+        let iface = egress_if.into();
+        let trimmed = iface.trim();
+        self.egress_if = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        self
     }
 }
 
@@ -755,25 +771,46 @@ mod unix_impl {
             && a.source_allowlist == b.source_allowlist
             && a.dataplane_mode == b.dataplane_mode
             && a.udp_workers == b.udp_workers
+            && a.egress_if == b.egress_if
+    }
+
+    fn canonical_target_key(target_addr: &str) -> String {
+        let trimmed = target_addr.trim();
+        if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+            canonical_socket_addr(sa).to_string()
+        } else {
+            trimmed.to_owned()
+        }
     }
 
     #[derive(Debug, Default)]
     struct LiveRouteTable {
         by_id: HashMap<String, ActiveFabricRoute>,
         tcp_by_target: HashMap<SocketAddr, Vec<String>>,
+        udp_by_target: HashMap<String, Vec<String>>,
     }
 
     impl LiveRouteTable {
         fn remove_from_target_index(&mut self, route_id: &str, route: &ActiveFabricRoute) {
-            if route.protocol != L4Protocol::Tcp {
-                return;
-            }
-            if let Ok(sa) = route.target_addr.trim().parse::<SocketAddr>() {
-                let canon = canonical_socket_addr(sa);
-                if let Some(ids) = self.tcp_by_target.get_mut(&canon) {
-                    ids.retain(|id| id != route_id);
-                    if ids.is_empty() {
-                        self.tcp_by_target.remove(&canon);
+            match route.protocol {
+                L4Protocol::Tcp => {
+                    if let Ok(sa) = route.target_addr.trim().parse::<SocketAddr>() {
+                        let canon = canonical_socket_addr(sa);
+                        if let Some(ids) = self.tcp_by_target.get_mut(&canon) {
+                            ids.retain(|id| id != route_id);
+                            if ids.is_empty() {
+                                self.tcp_by_target.remove(&canon);
+                            }
+                        }
+                    }
+                }
+                L4Protocol::Udp => {
+                    let key = canonical_target_key(&route.target_addr);
+                    if let Some(ids) = self.udp_by_target.get_mut(&key) {
+                        ids.retain(|id| id != route_id);
+                        if ids.is_empty() {
+                            self.udp_by_target.remove(&key);
+                        }
                     }
                 }
             }
@@ -783,14 +820,24 @@ mod unix_impl {
             if let Some(prev) = self.by_id.remove(&route.route_id) {
                 self.remove_from_target_index(&prev.route_id, &prev);
             }
-            if route.protocol == L4Protocol::Tcp
-                && let Ok(sa) = route.target_addr.trim().parse::<SocketAddr>()
-            {
-                let canon = canonical_socket_addr(sa);
-                let ids = self.tcp_by_target.entry(canon).or_default();
-                if !ids.iter().any(|id| id == &route.route_id) {
-                    ids.push(route.route_id.clone());
-                    ids.sort();
+            match route.protocol {
+                L4Protocol::Tcp => {
+                    if let Ok(sa) = route.target_addr.trim().parse::<SocketAddr>() {
+                        let canon = canonical_socket_addr(sa);
+                        let ids = self.tcp_by_target.entry(canon).or_default();
+                        if !ids.iter().any(|id| id == &route.route_id) {
+                            ids.push(route.route_id.clone());
+                            ids.sort();
+                        }
+                    }
+                }
+                L4Protocol::Udp => {
+                    let key = canonical_target_key(&route.target_addr);
+                    let ids = self.udp_by_target.entry(key).or_default();
+                    if !ids.iter().any(|id| id == &route.route_id) {
+                        ids.push(route.route_id.clone());
+                        ids.sort();
+                    }
                 }
             }
             self.by_id.insert(route.route_id.clone(), route);
@@ -822,6 +869,7 @@ mod unix_impl {
         fn clear(&mut self) {
             self.by_id.clear();
             self.tcp_by_target.clear();
+            self.udp_by_target.clear();
         }
 
         fn contains(&self, route_id: &str) -> bool {
@@ -843,6 +891,30 @@ mod unix_impl {
         ) -> Option<ActiveFabricRoute> {
             let canon = canonical_socket_addr(target_addr);
             let ids = self.tcp_by_target.get(&canon)?;
+            for id in ids {
+                if let Some(prefixes) = allowed_prefixes
+                    && !prefixes.iter().any(|p| id.starts_with(p))
+                {
+                    continue;
+                }
+                if let Some(route) = self.by_id.get(id) {
+                    return Some(route.clone());
+                }
+            }
+            None
+        }
+
+        fn lookup_udp_by_target(&self, target_addr: &str) -> Option<ActiveFabricRoute> {
+            self.lookup_udp_by_target_with_prefixes(target_addr, None)
+        }
+
+        fn lookup_udp_by_target_with_prefixes(
+            &self,
+            target_addr: &str,
+            allowed_prefixes: Option<&[&str]>,
+        ) -> Option<ActiveFabricRoute> {
+            let key = canonical_target_key(target_addr);
+            let ids = self.udp_by_target.get(&key)?;
             for id in ids {
                 if let Some(prefixes) = allowed_prefixes
                     && !prefixes.iter().any(|p| id.starts_with(p))
@@ -2365,6 +2437,35 @@ mod unix_impl {
             .lookup_tcp_by_target_with_prefixes(target_addr, Some(prefixes))
     }
 
+    pub(super) fn lookup_udp_route_by_target_unix(
+        inner: &FabricClientInner,
+        target_addr: &str,
+    ) -> Option<ActiveFabricRoute> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        inner
+            .live_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_udp_by_target(target_addr)
+    }
+
+    pub(super) fn lookup_managed_udp_route_by_target_unix(
+        inner: &FabricClientInner,
+        prefixes: &[&str],
+        target_addr: &str,
+    ) -> Option<ActiveFabricRoute> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        inner
+            .live_routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_udp_by_target_with_prefixes(target_addr, Some(prefixes))
+    }
+
     pub(super) fn lookup_active_route_unix(
         inner: &FabricClientInner,
         route_id: &str,
@@ -2687,6 +2788,21 @@ impl FabricClientHandle {
         unix_impl::lookup_managed_tcp_route_by_target_unix(&self.inner, prefixes, target_addr)
     }
 
+    /// Fast hot-path lookup of the live UDP [`ActiveFabricRoute`] forwarding to `target_addr`.
+    pub fn lookup_udp_route_by_target(&self, target_addr: &str) -> Option<ActiveFabricRoute> {
+        unix_impl::lookup_udp_route_by_target_unix(&self.inner, target_addr)
+    }
+
+    /// Fast hot-path lookup of a live UDP [`ActiveFabricRoute`] for `target_addr` restricted to
+    /// managed route ID prefixes.
+    pub fn lookup_managed_udp_route_by_target(
+        &self,
+        prefixes: &[&str],
+        target_addr: &str,
+    ) -> Option<ActiveFabricRoute> {
+        unix_impl::lookup_managed_udp_route_by_target_unix(&self.inner, prefixes, target_addr)
+    }
+
     /// Fast hot-path lookup of a live [`ActiveFabricRoute`] by exact `route_id`.
     pub fn lookup_active_route(&self, route_id: &str) -> Option<ActiveFabricRoute> {
         unix_impl::lookup_active_route_unix(&self.inner, route_id)
@@ -2838,6 +2954,18 @@ impl FabricClientHandle {
         &self,
         _prefixes: &[&str],
         _target_addr: SocketAddr,
+    ) -> Option<ActiveFabricRoute> {
+        match self._never {}
+    }
+
+    pub fn lookup_udp_route_by_target(&self, _target_addr: &str) -> Option<ActiveFabricRoute> {
+        match self._never {}
+    }
+
+    pub fn lookup_managed_udp_route_by_target(
+        &self,
+        _prefixes: &[&str],
+        _target_addr: &str,
     ) -> Option<ActiveFabricRoute> {
         match self._never {}
     }
@@ -4137,6 +4265,115 @@ mod tests {
             assert!(client.lookup_local_listen_addr(target_a).is_none());
             assert!(client.active_routes().is_empty());
 
+            server.stop().await;
+        }
+
+        #[tokio::test]
+        async fn egress_if_serializes_conditionally_and_live_table_indexes_managed_udp_routes() {
+            // 1. Wire compatibility: `egress_if: None` is omitted; `.with_egress_if("eth0")`
+            //    serializes `"egress_if":"eth0"` and blank clears back to None.
+            let plain = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-111111111111",
+                "meshharbor-backbone",
+                "203.0.113.10:3478",
+            );
+            let plain_json = serde_json::to_string(&plain).unwrap();
+            assert!(
+                !plain_json.contains("egress_if"),
+                "None egress_if must be omitted for backwards compatibility: {plain_json}"
+            );
+            let pinned = plain.clone().with_egress_if("eth0");
+            assert_eq!(pinned.egress_if.as_deref(), Some("eth0"));
+            let pinned_json = serde_json::to_string(&pinned).unwrap();
+            assert!(pinned_json.contains(r#""egress_if":"eth0""#));
+            let cleared = pinned.clone().with_egress_if("   ");
+            assert_eq!(cleared.egress_if, None);
+
+            // 2. End-to-end UDP route registration, managed prefix lookup, reconcile update on
+            //    `egress_if` change, invalidation, and clean removal from `udp_by_target`.
+            let state = MockFabricState::new(Some("tok-udp"), 60);
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+
+            let mut cfg = FabricClientConfig::for_socket(&server.socket_path);
+            cfg.business_id = "meshharbor-relay".into();
+            cfg.display_name = "MeshHarbor Relay".into();
+            cfg.auth_token = Some("tok-udp".into());
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .unwrap();
+
+            let target = "203.0.113.10:3478";
+            client
+                .set_policy(FabricBusinessPolicy {
+                    allowed_targets: vec![target.into()],
+                    allowed_peers: vec!["meshharbor-backbone".into()],
+                    ..Default::default()
+                })
+                .await;
+
+            let mut req_udp = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-abcdef012345",
+                "meshharbor-backbone",
+                target,
+            )
+            .with_egress_if("eth0");
+            req_udp.source_allowlist = vec!["127.0.0.1/32".into()];
+            req_udp.dataplane_mode = RouteDataplaneMode::UdpBatch;
+
+            let rep1 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req_udp.clone()])
+                .await
+                .unwrap();
+            assert_eq!(rep1.registered, 1);
+
+            // TCP target lookup must NOT return the UDP route.
+            assert!(
+                client
+                    .lookup_tcp_route_by_target(target.parse().unwrap())
+                    .is_none()
+            );
+            // UDP target lookup returns the exact managed route, enforcing prefixes.
+            let found = client
+                .lookup_managed_udp_route_by_target(&["mh-bb-"], target)
+                .expect("managed UDP route must be indexed by target");
+            assert_eq!(found.route_id, "mh-bb-abcdef012345");
+            assert_eq!(found.protocol, L4Protocol::Udp);
+            assert!(
+                client
+                    .lookup_managed_udp_route_by_target(&["mh-other-"], target)
+                    .is_none()
+            );
+            assert_eq!(
+                client.lookup_udp_route_by_target(target).map(|r| r.route_id),
+                Some("mh-bb-abcdef012345".into())
+            );
+
+            // Changing `egress_if` must trigger a reconcile update (not kept as identical).
+            let req_udp_v2 = req_udp.clone().with_egress_if("eth1");
+            let rep2 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req_udp_v2])
+                .await
+                .unwrap();
+            assert_eq!(rep2.updated, 1);
+            assert_eq!(rep2.kept, 0);
+
+            // Invalidating the local listen addr removes it cleanly from `udp_by_target`.
+            let updated_route = client.lookup_udp_route_by_target(target).unwrap();
+            assert!(client.invalidate_live_route_addr(
+                &updated_route.route_id,
+                updated_route.local_listen_addr
+            ));
+            assert!(client.lookup_udp_route_by_target(target).is_none());
+
+            // Re-registering and unregistering removes it cleanly as well.
+            client.register_route(req_udp).await.unwrap();
+            assert!(client.lookup_udp_route_by_target(target).is_some());
+            client.unregister_route("mh-bb-abcdef012345").await.unwrap();
+            assert!(client.lookup_udp_route_by_target(target).is_none());
+
+            client.shutdown().await;
             server.stop().await;
         }
     }

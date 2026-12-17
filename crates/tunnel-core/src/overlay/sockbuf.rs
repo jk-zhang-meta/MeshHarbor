@@ -32,6 +32,13 @@ use tokio::net::UdpSocket;
 /// Tailscale's size. 4 MiB already removed every drop in #2350's experiment.
 pub(crate) const CARRIER_SOCKBUF: usize = 7 << 20;
 
+/// What an org-relay / backbone socket asks for on normal hosts (8 MiB RX/TX).
+pub(crate) const RELAY_SOCKBUF: usize = 8 << 20;
+
+/// What an org-relay / backbone socket asks for on constrained-memory hosts
+/// (routers / <= 512 MiB RAM).
+pub(crate) const RELAY_SOCKBUF_CONSTRAINED: usize = 256 << 10;
+
 /// Below this the receive grant counts as degraded and is said at WARN: #2350
 /// measured drops at 208 KB and none at 4 MiB.
 const DEGRADED_BELOW: usize = 1 << 20;
@@ -44,7 +51,7 @@ pub(crate) fn enabled() -> bool {
 
 /// How one direction's request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Grant {
+pub enum Grant {
     /// Linux `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE`, past `net.core.*mem_max`.
     /// Only Linux has FORCE options, so only Linux builds this.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -65,14 +72,57 @@ pub(crate) struct Tuned {
     pub send_how: Grant,
 }
 
-/// The sizes the plain option tries, largest first. macOS refuses a size above
-/// its cap instead of capping it, so the request steps down.
+/// Effective kernel socket-buffer grants read back via
+/// `getsockopt(SO_RCVBUF / SO_SNDBUF)` after tuning a relay socket.
+///
+/// Note that Linux doubles the requested byte count in `getsockopt` for kernel
+/// `sk_buff` bookkeeping; logging both `requested` and `effective_*` surfaces
+/// silent `net.core.{r,w}mem_max` clamping immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockBufReport {
+    pub requested: usize,
+    pub effective_recv: usize,
+    pub effective_send: usize,
+    pub recv_how: Grant,
+    pub send_how: Grant,
+    pub rxq_ovfl_enabled: bool,
+    pub kill_switch_disabled: bool,
+}
+
+/// The sizes the plain option tries, largest first (`8→7→4→2→1 MiB` for 8 MiB
+/// requests). macOS refuses a size above its cap instead of capping it, so the
+/// request steps down.
 fn steps(want: usize) -> impl Iterator<Item = usize> {
     std::iter::once(want).chain(
-        [4usize << 20, 2 << 20, 1 << 20]
+        [7usize << 20, 4 << 20, 2 << 20, 1 << 20]
             .into_iter()
             .filter(move |s| *s < want),
     )
+}
+
+/// Enable Linux `SO_RXQ_OVFL` so `recvmmsg` control messages surface kernel
+/// RX queue drop counters. Best-effort: never fails bind or tuning.
+#[cfg(target_os = "linux")]
+pub(crate) fn enable_rxq_ovfl(sock: &UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+    let enable: libc::c_int = 1;
+    // SAFETY: `sock` is open for the duration of the call and `enable` is a
+    // valid `c_int` matching `SOL_SOCKET` / `SO_RXQ_OVFL`.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RXQ_OVFL,
+            (&raw const enable).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn enable_rxq_ovfl(_sock: &UdpSocket) -> bool {
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -127,17 +177,101 @@ fn ask(sock: &UdpSocket, dir: Dir, want: usize) -> Grant {
     Grant::Default
 }
 
+/// Read back effective kernel receive/send socket buffer sizes via
+/// `getsockopt(SO_RCVBUF / SO_SNDBUF)`.
+pub(crate) fn read_effective_sizes(sock: &UdpSocket) -> (usize, usize) {
+    let s = SockRef::from(sock);
+    (
+        s.recv_buffer_size().unwrap_or(0),
+        s.send_buffer_size().unwrap_or(0),
+    )
+}
+
 /// Ask for `want` in both directions and read back what the OS granted.
 pub(crate) fn tune(sock: &UdpSocket, want: usize) -> Tuned {
     let recv_how = ask(sock, Dir::Recv, want);
     let send_how = ask(sock, Dir::Send, want);
-    let s = SockRef::from(sock);
+    let (recv, send) = read_effective_sizes(sock);
     Tuned {
-        recv: s.recv_buffer_size().unwrap_or(0),
-        send: s.send_buffer_size().unwrap_or(0),
+        recv,
+        send,
         recv_how,
         send_how,
     }
+}
+
+/// Tune an org-relay / backbone / client relay UDP socket (`8 MiB` RX/TX on
+/// normal hosts, `256 KiB` on constrained hosts), enable Linux `SO_RXQ_OVFL`
+/// when supported, always read back effective kernel grants via
+/// `getsockopt(SO_RCVBUF / SO_SNDBUF)`, and log both requested and effective
+/// grants so silent clamping is visible.
+pub(crate) fn tune_relay_socket(sock: &UdpSocket, constrained: bool) -> SockBufReport {
+    let requested = if constrained {
+        RELAY_SOCKBUF_CONSTRAINED
+    } else {
+        RELAY_SOCKBUF
+    };
+    let local = sock.local_addr().map(|a| a.to_string()).unwrap_or_default();
+    if !enabled() {
+        let (effective_recv, effective_send) = read_effective_sizes(sock);
+        tracing::info!(
+            %local,
+            constrained,
+            requested,
+            effective_recv,
+            effective_send,
+            "overlay: relay socket buffers left at the OS default (MESHHARBORD_OVERLAY_SOCKBUF=0)"
+        );
+        return SockBufReport {
+            requested,
+            effective_recv,
+            effective_send,
+            recv_how: Grant::Default,
+            send_how: Grant::Default,
+            rxq_ovfl_enabled: false,
+            kill_switch_disabled: true,
+        };
+    }
+
+    let t = tune(sock, requested);
+    let rxq_ovfl_enabled = enable_rxq_ovfl(sock);
+    let report = SockBufReport {
+        requested,
+        effective_recv: t.recv,
+        effective_send: t.send,
+        recv_how: t.recv_how,
+        send_how: t.send_how,
+        rxq_ovfl_enabled,
+        kill_switch_disabled: false,
+    };
+
+    if !constrained && report.effective_recv < DEGRADED_BELOW {
+        tracing::warn!(
+            %local,
+            constrained,
+            requested = report.requested,
+            effective_recv = report.effective_recv,
+            effective_send = report.effective_send,
+            recv_how = ?report.recv_how,
+            send_how = ?report.send_how,
+            rxq_ovfl = report.rxq_ovfl_enabled,
+            "overlay: relay socket receive buffer clamped small; relay throughput may collapse under bursts \
+             (run as root/CAP_NET_ADMIN or raise net.core.rmem_max / net.core.wmem_max)"
+        );
+    } else {
+        tracing::info!(
+            %local,
+            constrained,
+            requested = report.requested,
+            effective_recv = report.effective_recv,
+            effective_send = report.effective_send,
+            recv_how = ?report.recv_how,
+            send_how = ?report.send_how,
+            rxq_ovfl = report.rxq_ovfl_enabled,
+            "overlay: relay socket buffers tuned"
+        );
+    }
+    report
 }
 
 /// The seam's call: tune a freshly bound carrier socket unless the kill switch
@@ -145,25 +279,30 @@ pub(crate) fn tune(sock: &UdpSocket, want: usize) -> Tuned {
 pub(crate) fn tune_carrier(sock: &UdpSocket, what: &'static str) {
     let local = sock.local_addr().map(|a| a.to_string()).unwrap_or_default();
     if !enabled() {
+        let (recv, send) = read_effective_sizes(sock);
         tracing::info!(
             what,
             %local,
+            requested = CARRIER_SOCKBUF,
+            recv,
+            send,
             "overlay: carrier socket buffers left at the OS default (MESHHARBORD_OVERLAY_SOCKBUF=0, FR-110)"
         );
         return;
     }
     let t = tune(sock, CARRIER_SOCKBUF);
+    let rxq_ovfl = enable_rxq_ovfl(sock);
     if t.recv < DEGRADED_BELOW {
         tracing::warn!(
-            what, %local, recv = t.recv, send = t.send,
-            recv_how = ?t.recv_how, send_how = ?t.send_how,
+            what, %local, requested = CARRIER_SOCKBUF, recv = t.recv, send = t.send,
+            recv_how = ?t.recv_how, send_how = ?t.send_how, rxq_ovfl,
             "overlay: the OS kept this carrier socket's receive buffer small; TCP over the overlay \
              may drop under bursts (FR-110: run the daemon as root, or raise net.core.rmem_max)"
         );
     } else {
         tracing::info!(
-            what, %local, recv = t.recv, send = t.send,
-            recv_how = ?t.recv_how, send_how = ?t.send_how,
+            what, %local, requested = CARRIER_SOCKBUF, recv = t.recv, send = t.send,
+            recv_how = ?t.recv_how, send_how = ?t.send_how, rxq_ovfl,
             "overlay: carrier socket buffers (FR-110; MESHHARBORD_OVERLAY_SOCKBUF=0 keeps the OS default)"
         );
     }
@@ -179,10 +318,14 @@ mod tests {
             .expect("a loopback socket")
     }
 
-    /// The plain option tries the request, then 4, 2 and 1 MiB, largest first,
+    /// The plain option tries the request, then 7, 4, 2 and 1 MiB, largest first,
     /// and never anything above the request.
     #[test]
     fn the_request_steps_down_and_never_up() {
+        assert_eq!(
+            steps(8 << 20).collect::<Vec<_>>(),
+            vec![8 << 20, 7 << 20, 4 << 20, 2 << 20, 1 << 20]
+        );
         assert_eq!(
             steps(7 << 20).collect::<Vec<_>>(),
             vec![7 << 20, 4 << 20, 2 << 20, 1 << 20]
@@ -191,6 +334,10 @@ mod tests {
         assert_eq!(
             steps(3 << 20).collect::<Vec<_>>(),
             vec![3 << 20, 2 << 20, 1 << 20]
+        );
+        assert_eq!(
+            steps(RELAY_SOCKBUF_CONSTRAINED).collect::<Vec<_>>(),
+            vec![RELAY_SOCKBUF_CONSTRAINED]
         );
     }
 
@@ -217,6 +364,52 @@ mod tests {
             t.recv
         );
         assert!(t.send >= send0, "send buffer shrank: {send0} -> {}", t.send);
+    }
+
+    /// `tune_relay_socket` requests 8 MiB (normal) / 256 KiB (constrained),
+    /// always reads back effective kernel `getsockopt` grants, and enables
+    /// `SO_RXQ_OVFL` on Linux.
+    #[tokio::test]
+    async fn relay_socket_tuning_reads_back_effective_getsockopt_grants() {
+        let normal_sock = bound().await;
+        let report = tune_relay_socket(&normal_sock, false);
+        let (actual_recv, actual_send) = read_effective_sizes(&normal_sock);
+        assert_eq!(report.requested, RELAY_SOCKBUF);
+        assert_eq!(report.effective_recv, actual_recv);
+        assert_eq!(report.effective_send, actual_send);
+        assert!(report.effective_recv > 0);
+        assert!(report.effective_send > 0);
+        if !report.kill_switch_disabled {
+            assert_ne!(report.recv_how, Grant::Default);
+            assert_ne!(report.send_how, Grant::Default);
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                assert!(report.rxq_ovfl_enabled, "SO_RXQ_OVFL must be enabled on Linux");
+                let mut val: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        normal_sock.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RXQ_OVFL,
+                        (&raw mut val).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(val, 1);
+            }
+        }
+
+        let constrained_sock = bound().await;
+        let c_report = tune_relay_socket(&constrained_sock, true);
+        let (c_recv, c_send) = read_effective_sizes(&constrained_sock);
+        assert_eq!(c_report.requested, RELAY_SOCKBUF_CONSTRAINED);
+        assert_eq!(c_report.effective_recv, c_recv);
+        assert_eq!(c_report.effective_send, c_send);
+        assert!(c_report.effective_recv > 0);
+        assert!(c_report.effective_send > 0);
     }
 
     /// As root on Linux, the FORCE options get the whole request past

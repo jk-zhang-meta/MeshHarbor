@@ -869,6 +869,46 @@ pub async fn request(
     .await;
 }
 
+/// Deterministic admission gate for bilateral path-trial requests:
+/// - Enforces same-tenant and primary-org-only (`org_primary == Some(true)`) isolation.
+/// - Preserves legacy v7.1 compatibility (both peers must advertise `supports_path_trial_v1`).
+/// - Allows single-hop regional UDP trials under `PeerRelayMode::On | PeerRelayMode::Auto`
+///   (matching `discover` in `org_relay.rs`), while keeping multi-hop backbone trials
+///   strictly gated on `PeerRelayMode::On`.
+/// - Forbids direct->relay trials when `direct_forbidden` (`backbone_only`) is set.
+fn trial_request_eligible(
+    mode: PeerRelayMode,
+    hop_count: usize,
+    requester_extras: JoinExtras,
+    peer_extras: JoinExtras,
+    same_tenant: bool,
+    direct_forbidden: bool,
+    bound_upgrade: bool,
+) -> bool {
+    if !same_tenant || hop_count == 0 {
+        return false;
+    }
+    let mode_ok = if hop_count >= 2 {
+        mode == PeerRelayMode::On
+    } else {
+        matches!(mode, PeerRelayMode::On | PeerRelayMode::Auto)
+    };
+    if !mode_ok {
+        return false;
+    }
+    if !requester_extras.supports_path_trial_v1
+        || !peer_extras.supports_path_trial_v1
+        || requester_extras.org_primary != Some(true)
+        || peer_extras.org_primary != Some(true)
+    {
+        return false;
+    }
+    if !bound_upgrade && direct_forbidden {
+        return false;
+    }
+    true
+}
+
 async fn request_inner(
     state: &NetworkState,
     requester: OverlayNode,
@@ -887,19 +927,26 @@ async fn request_inner(
     {
         return None;
     }
-    if peer_relay_mode(state, requester.tenant_id).await != PeerRelayMode::On {
-        return None;
-    }
-    if !state.org_relay.join_extras(req_id).supports_path_trial_v1
-        || !state.org_relay.join_extras(peer_id).supports_path_trial_v1
-    {
+    let nodes = path.relay_node_ids();
+    let mode = peer_relay_mode(state, requester.tenant_id).await;
+    let req_extras = state.org_relay.join_extras(req_id);
+    let peer_extras = state.org_relay.join_extras(peer_id);
+    if !trial_request_eligible(
+        mode,
+        nodes.len(),
+        req_extras,
+        peer_extras,
+        peer.tenant_id == requester.tenant_id,
+        false,
+        bound_upgrade,
+    ) {
         return None;
     }
     // Direct->relay trials cannot start when direct transport is forbidden for the pair;
     // bound-relay upgrade trials replace an already-authorized OrgRelay session.
     if !bound_upgrade {
-        let mode = crate::business_isolation::mode(state);
-        let topo = crate::business_isolation::lines(state, mode, requester.tenant_id).await;
+        let iso_mode = crate::business_isolation::mode(state);
+        let topo = crate::business_isolation::lines(state, iso_mode, requester.tenant_id).await;
         if crate::business_isolation::refuses_parties_with_lines(
             state,
             &topo,
@@ -917,7 +964,6 @@ async fn request_inner(
     if trial_pair_evidence(state, &requester, &peer).await != TrialPairEvidence::Allowed {
         return None;
     }
-    let nodes = path.relay_node_ids();
     if nodes.len() == 1 && requester_at_exit {
         return None;
     }
@@ -3052,5 +3098,163 @@ mod tests {
         let incumbents_after = finalized_incumbent_sessions(&state, tenant, a, false, now);
         assert_eq!(incumbents_after.len(), 1);
         assert_eq!(incumbents_after[0].relay.node_id, r2);
+    }
+
+    #[test]
+    fn trial_request_gate_enforces_primary_org_backbone_only_mode_and_legacy_v71() {
+        let primary_v72 = JoinExtras {
+            org_primary: Some(true),
+            supports_path_trial_v1: true,
+            ..Default::default()
+        };
+        let secondary_org = JoinExtras {
+            org_primary: Some(false),
+            supports_path_trial_v1: true,
+            ..Default::default()
+        };
+        let legacy_no_primary = JoinExtras {
+            org_primary: None,
+            supports_path_trial_v1: true,
+            ..Default::default()
+        };
+        let legacy_v71_off = JoinExtras {
+            org_primary: Some(true),
+            supports_path_trial_v1: false,
+            ..Default::default()
+        };
+
+        // Single-hop regional UDP trials are eligible in both On and Auto modes.
+        assert!(trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            primary_v72,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+        assert!(trial_request_eligible(
+            PeerRelayMode::Auto,
+            1,
+            primary_v72,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::Off,
+            1,
+            primary_v72,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::Warn,
+            1,
+            primary_v72,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+
+        // Multi-hop backbone trials stay strictly gated on PeerRelayMode::On.
+        assert!(trial_request_eligible(
+            PeerRelayMode::On,
+            2,
+            primary_v72,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::Auto,
+            2,
+            primary_v72,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+
+        // Scenario 11: Secondary-org isolation, cross-tenant isolation, and backbone_only!
+        assert!(!trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            secondary_org,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            primary_v72,
+            secondary_org,
+            true,
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            legacy_no_primary,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            primary_v72,
+            primary_v72,
+            false, // cross-tenant forbidden
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            primary_v72,
+            primary_v72,
+            true,
+            true, // backbone_only forbids direct->relay trial
+            false,
+        ));
+        assert!(trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            primary_v72,
+            primary_v72,
+            true,
+            true, // bound_upgrade replaces an existing authorized relay session
+            true,
+        ));
+
+        // Scenario 12: Legacy v7.1 peer without supports_path_trial_v1 cleanly refused.
+        assert!(!trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            primary_v72,
+            legacy_v71_off,
+            true,
+            false,
+            false,
+        ));
+        assert!(!trial_request_eligible(
+            PeerRelayMode::On,
+            1,
+            legacy_v71_off,
+            primary_v72,
+            true,
+            false,
+            false,
+        ));
     }
 }

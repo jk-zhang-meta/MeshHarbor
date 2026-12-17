@@ -243,7 +243,7 @@ async fn proxy_tcp_accept(accept: ServiceTcpAccept) -> io::Result<()> {
             let backend = tokio::time::timeout(TCP_DIAL_TIMEOUT, TcpStream::connect(addr))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback dial timed out"))??;
-            let _ = backend.set_nodelay(true);
+            tunnel_core::tcp_perf::tune_tcp_stream(&backend, false);
             splice_bidirectional(client, backend, &svc_name).await
         }
         ServiceTargetWire::Lan { host, port } => {
@@ -253,7 +253,7 @@ async fn proxy_tcp_accept(accept: ServiceTcpAccept) -> io::Result<()> {
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lan dial timed out"))??;
-            let _ = backend.set_nodelay(true);
+            tunnel_core::tcp_perf::tune_tcp_stream(&backend, false);
             splice_bidirectional(client, backend, &svc_name).await
         }
         ServiceTargetWire::UnixSocket { path } => {
@@ -287,7 +287,7 @@ async fn splice_bidirectional<B>(
 where
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional(&mut client, &mut backend).await {
+    match tunnel_core::tcp_perf::copy_bidirectional_adaptive(&mut client, &mut backend).await {
         Ok((from_client, from_backend)) => {
             debug!(
                 service = %svc_name,

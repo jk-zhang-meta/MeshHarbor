@@ -113,16 +113,75 @@ pub fn process_can_create_os_tun() -> bool {
     }
 }
 
+/// Why a Linux host cannot open an OS TUN device up front. Distinguishes
+/// missing `/dev/net/tun` (e.g. a container without `--device /dev/net/tun` or
+/// a kernel without the `tun` module) from missing root / `CAP_NET_ADMIN`
+/// privilege so operators see the true cause in logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxTunUnavailableReason {
+    MissingTunDevice,
+    MissingPrivilege,
+    MissingBoth,
+}
+
+impl LinuxTunUnavailableReason {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::MissingTunDevice => {
+                "missing /dev/net/tun device (process has root/CAP_NET_ADMIN privilege, \
+                 but /dev/net/tun is absent even after best-effort modprobe tun)"
+            }
+            Self::MissingPrivilege => {
+                "no root/CAP_NET_ADMIN privilege (required to create an OS TUN device)"
+            }
+            Self::MissingBoth => {
+                "no root/CAP_NET_ADMIN privilege and missing /dev/net/tun device"
+            }
+        }
+    }
+}
+
+/// Pure classifier for Linux OS-TUN availability. Returns `None` when both
+/// `/dev/net/tun` and `CAP_NET_ADMIN` are present.
+pub fn linux_tun_unavailability_reason(
+    tun_device_present: bool,
+    has_cap_net_admin: bool,
+) -> Option<LinuxTunUnavailableReason> {
+    match (tun_device_present, has_cap_net_admin) {
+        (true, true) => None,
+        (false, true) => Some(LinuxTunUnavailableReason::MissingTunDevice),
+        (true, false) => Some(LinuxTunUnavailableReason::MissingPrivilege),
+        (false, false) => Some(LinuxTunUnavailableReason::MissingBoth),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn unix_can_create_os_tun() -> bool {
-    if !std::path::Path::new("/dev/net/tun").exists() {
-        return false;
-    }
     let is_root = || unsafe { libc::geteuid() == 0 };
-    match std::fs::read_to_string("/proc/self/status") {
+    let has_cap_net_admin = match std::fs::read_to_string("/proc/self/status") {
         Ok(status) => cap_eff_has_net_admin(&status).unwrap_or_else(is_root),
         Err(_) => is_root(),
+    };
+    let mut tun_present = std::path::Path::new("/dev/net/tun").exists();
+    if !tun_present && has_cap_net_admin {
+        // Attempt one bounded `modprobe -q tun` before concluding `/dev/net/tun`
+        // is unavailable on this host.
+        tun_present = crate::linux_acceleration::try_ensure_tun_device();
     }
+    if let Some(reason) = linux_tun_unavailability_reason(tun_present, has_cap_net_admin) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                reason = ?reason,
+                tun_device_present = tun_present,
+                has_cap_net_admin,
+                "overlay: OS TUN unavailable on Linux ({}); using userspace netstack fallback",
+                reason.describe()
+            );
+        });
+        return false;
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -584,6 +643,26 @@ mod overlay_fallback_supervision_tests {
         assert_eq!(cap_eff_has_net_admin(dropped), Some(false));
         assert_eq!(cap_eff_has_net_admin("Name:\tx\n"), None);
         assert_eq!(cap_eff_has_net_admin("CapEff:\tzz\n"), None);
+    }
+
+    #[test]
+    fn linux_tun_unavailability_distinguishes_missing_device_from_missing_privilege() {
+        assert_eq!(linux_tun_unavailability_reason(true, true), None);
+
+        let missing_dev = linux_tun_unavailability_reason(false, true).unwrap();
+        assert_eq!(missing_dev, LinuxTunUnavailableReason::MissingTunDevice);
+        assert!(missing_dev.describe().contains("/dev/net/tun"));
+        assert!(!missing_dev.describe().contains("no root/CAP_NET_ADMIN"));
+
+        let missing_priv = linux_tun_unavailability_reason(true, false).unwrap();
+        assert_eq!(missing_priv, LinuxTunUnavailableReason::MissingPrivilege);
+        assert!(missing_priv.describe().contains("no root/CAP_NET_ADMIN"));
+        assert!(!missing_priv.describe().contains("missing /dev/net/tun"));
+
+        let missing_both = linux_tun_unavailability_reason(false, false).unwrap();
+        assert_eq!(missing_both, LinuxTunUnavailableReason::MissingBoth);
+        assert!(missing_both.describe().contains("/dev/net/tun"));
+        assert!(missing_both.describe().contains("CAP_NET_ADMIN"));
     }
 
     #[test]

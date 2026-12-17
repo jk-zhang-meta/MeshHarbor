@@ -54,6 +54,24 @@ pub(crate) use multipath_runtime::MultipathFailure;
 /// at this size).
 pub(crate) const WG_BUF: usize = 2048;
 
+/// Maximum plaintext IP packet length that fits inside [`WG_BUF`] after
+/// WireGuard's 32-byte transport encapsulation overhead (16 B header + 16 B tag).
+/// `boringtun::noise::Tunn::encapsulate` panics if `src.len() + 32 > dst.len()`.
+pub(crate) const MAX_WG_PLAINTEXT: usize = WG_BUF - 32;
+
+#[inline]
+fn drop_if_oversized_plaintext(packet: &[u8]) -> bool {
+    if packet.len() > MAX_WG_PLAINTEXT {
+        warn!(
+            len = packet.len(),
+            max = MAX_WG_PLAINTEXT,
+            "overlay: dropping oversized IP packet exceeding WireGuard plaintext buffer"
+        );
+        return true;
+    }
+    false
+}
+
 /// Bounded per-thread scratch buffer pool (`<= 16 * 2 KiB = 32 KiB/thread`)
 /// so the WireGuard encap/decap hot path reuses `WG_BUF` allocations without
 /// locking or allocating+zeroing 2 KiB on every packet.
@@ -114,6 +132,155 @@ impl Drop for PooledWgBuf {
                     pool.push(buf);
                 }
             });
+        }
+    }
+}
+
+/// Bounded process-wide pool of reusable batch encapsulation workspaces
+/// (`wire` arena + `(offset, len)` slice descriptors) so `SendPeer::send_batch`
+/// and `send_batch_controlled` avoid allocating up to 128 KiB per burst
+/// without permanently attaching scratch memory to every idle peer.
+const WG_BATCH_POOL_CAP_DEFAULT: usize = 4;
+const WG_BATCH_POOL_CAP_CONSTRAINED: usize = 1;
+const WG_BATCH_MAX_RETAINED_WIRE_BYTES: usize = 128 * 1024;
+const WG_BATCH_MAX_RETAINED_WIRE_BYTES_CONSTRAINED: usize = 64 * 1024;
+const WG_BATCH_MAX_RETAINED_SLICES: usize = 256;
+
+struct BatchWorkspace {
+    wire: Vec<u8>,
+    slices: Vec<(usize, usize)>,
+}
+
+impl BatchWorkspace {
+    fn new() -> Self {
+        Self {
+            wire: Vec::new(),
+            slices: Vec::new(),
+        }
+    }
+
+    /// Clear logical contents and drop oversized capacities so an isolated
+    /// huge burst never pins unbounded scratch memory in the pool.
+    fn reset_for_pool(&mut self, max_wire_cap: usize) {
+        self.wire.clear();
+        if self.wire.capacity() > max_wire_cap {
+            self.wire = Vec::new();
+        }
+        self.slices.clear();
+        if self.slices.capacity() > WG_BATCH_MAX_RETAINED_SLICES {
+            self.slices = Vec::new();
+        }
+    }
+}
+
+struct BatchWorkspacePool {
+    cap: usize,
+    max_wire: usize,
+    entries: std::sync::Mutex<Vec<BatchWorkspace>>,
+}
+
+impl BatchWorkspacePool {
+    fn new(cap: usize, max_wire: usize) -> Self {
+        Self {
+            cap,
+            max_wire,
+            entries: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn global() -> &'static Self {
+        static WG_BATCH_POOL: std::sync::OnceLock<BatchWorkspacePool> = std::sync::OnceLock::new();
+        WG_BATCH_POOL.get_or_init(|| {
+            if crate::env::is_constrained_memory_host() {
+                Self::new(
+                    WG_BATCH_POOL_CAP_CONSTRAINED,
+                    WG_BATCH_MAX_RETAINED_WIRE_BYTES_CONSTRAINED,
+                )
+            } else {
+                Self::new(WG_BATCH_POOL_CAP_DEFAULT, WG_BATCH_MAX_RETAINED_WIRE_BYTES)
+            }
+        })
+    }
+
+    #[inline]
+    fn take(&self) -> PooledBatchWorkspace<'_> {
+        let ws = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(BatchWorkspace::new);
+        PooledBatchWorkspace {
+            pool: self,
+            ws: Some(ws),
+        }
+    }
+}
+
+struct PooledBatchWorkspace<'a> {
+    pool: &'a BatchWorkspacePool,
+    ws: Option<BatchWorkspace>,
+}
+
+impl PooledBatchWorkspace<'static> {
+    #[inline]
+    fn take() -> Self {
+        BatchWorkspacePool::global().take()
+    }
+}
+
+impl PooledBatchWorkspace<'_> {
+    #[inline]
+    fn reserve_for_packets(&mut self, count: usize) {
+        let ws = self.ws.as_mut().expect("workspace present");
+        let hint = count
+            .saturating_mul(1400)
+            .saturating_add(WG_BUF)
+            .min(self.pool.max_wire);
+        if ws.wire.capacity() < hint {
+            ws.wire.reserve(hint - ws.wire.len());
+        }
+        let slice_hint = count.min(WG_BATCH_MAX_RETAINED_SLICES);
+        if ws.slices.capacity() < slice_hint {
+            ws.slices.reserve(slice_hint - ws.slices.len());
+        }
+    }
+
+    #[inline]
+    fn wire_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.ws.as_mut().expect("workspace present").wire
+    }
+
+    #[inline]
+    fn wire(&self) -> &[u8] {
+        &self.ws.as_ref().expect("workspace present").wire
+    }
+
+    #[inline]
+    fn slices(&self) -> &[(usize, usize)] {
+        &self.ws.as_ref().expect("workspace present").slices
+    }
+
+    #[inline]
+    fn parts_mut(&mut self) -> (&mut Vec<u8>, &mut Vec<(usize, usize)>) {
+        let ws = self.ws.as_mut().expect("workspace present");
+        (&mut ws.wire, &mut ws.slices)
+    }
+}
+
+impl Drop for PooledBatchWorkspace<'_> {
+    fn drop(&mut self) {
+        let Some(mut ws) = self.ws.take() else {
+            return;
+        };
+        ws.reset_for_pool(self.pool.max_wire);
+        let mut pool = self
+            .pool
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pool.len() < self.pool.cap {
+            pool.push(ws);
         }
     }
 }
@@ -546,7 +713,9 @@ impl Carrier {
             // waiting out the ~20 s rx-flat heuristic.
             Carrier::Relay { conn, dst, dead } => {
                 let r = conn.send_to(buf, *dst).await;
-                if r.is_err() {
+                if let Err(e) = &r
+                    && !crate::transport::relay::is_emsgsize(e)
+                {
                     dead.store(true, Ordering::Relaxed);
                 }
                 r
@@ -568,6 +737,25 @@ impl Carrier {
                 }
             }
         }
+    }
+
+    /// Batch-send `slices` packed inside `wire` over a `Carrier::Relay`,
+    /// preserving per-frame delivery across non-fatal `EMSGSIZE` drops and
+    /// latching `dead` only on hard carrier errors while keeping any already-sent
+    /// prefix intact. Returns `None` for non-relay carriers.
+    async fn send_relay_batch(
+        &self,
+        wire: &[u8],
+        slices: &[(usize, usize)],
+    ) -> Option<crate::transport::relay::RelayBatchOutcome> {
+        let Carrier::Relay { conn, dst, dead } = self else {
+            return None;
+        };
+        let outcome = conn.send_batch_outcome(wire, slices, *dst).await;
+        if outcome.fatal_err.is_some() {
+            dead.store(true, Ordering::Relaxed);
+        }
+        Some(outcome)
     }
 
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -2174,6 +2362,9 @@ impl SendPeer {
     }
 
     async fn send_inner(&self, packet: &[u8], authorization: SendAuthorization) -> bool {
+        if drop_if_oversized_plaintext(packet) {
+            return false;
+        }
         if self.stats.mp_control.get().is_none()
             && self.stats.pq_guard_active.load(Ordering::Acquire)
         {
@@ -2204,6 +2395,9 @@ impl SendPeer {
         authorization: SendAuthorization,
         buf: &mut [u8],
     ) -> SendStep {
+        if drop_if_oversized_plaintext(packet) {
+            return SendStep::Done(false);
+        }
         let releasing_hold = matches!(authorization, SendAuthorization::Held(_));
         let expected_binding = match authorization {
             SendAuthorization::Normal => None,
@@ -2383,15 +2577,21 @@ impl SendPeer {
     /// separate lock/encapsulate/sendmsg round trips, which cost ~80% of
     /// goodput in the B8 throughput lane (handoff 222).
     async fn send_batch_controlled(&self, packets: &[Vec<u8>], idxs: &[usize]) -> usize {
-        // Frames are encapsulated straight into one arena, back to back, as
-        // the uncontrolled batch path does: a run of frames is then already
-        // the contiguous GSO buffer — no per-frame allocation, no second copy.
-        let mut arena: Vec<u8> = Vec::with_capacity(idxs.len() * WG_BUF);
+        // Frames are encapsulated straight into one pooled arena, back to back,
+        // as the uncontrolled batch path does: a run of frames is then already
+        // the contiguous GSO / relay-batch buffer — no per-burst heap alloc.
+        let mut ws = PooledBatchWorkspace::take();
+        ws.reserve_for_packets(idxs.len());
         let steps: Vec<(usize, SendStep, usize)> = {
+            let arena = ws.wire_mut();
             let mut t = self.tunn.lock().await;
             let mut steps = Vec::with_capacity(idxs.len());
             for &i in idxs {
                 let off = arena.len();
+                if drop_if_oversized_plaintext(&packets[i]) {
+                    steps.push((i, SendStep::Done(false), off));
+                    continue;
+                }
                 arena.resize(off + WG_BUF, 0);
                 let step = self.send_step_locked(
                     &mut t,
@@ -2407,6 +2607,7 @@ impl SendPeer {
             }
             steps
         };
+        let arena = ws.wire();
         let mut sent = 0;
         let mut run: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
         let mut run_binding = None;
@@ -2419,7 +2620,7 @@ impl SendPeer {
                 } => {
                     if !run.is_empty() && run_binding != binding {
                         sent += self
-                            .emit_controlled_run(&arena, std::mem::take(&mut run), run_binding)
+                            .emit_controlled_run(arena, std::mem::take(&mut run), run_binding)
                             .await;
                     }
                     run_binding = binding;
@@ -2427,7 +2628,7 @@ impl SendPeer {
                 }
                 other => {
                     sent += self
-                        .emit_controlled_run(&arena, std::mem::take(&mut run), run_binding)
+                        .emit_controlled_run(arena, std::mem::take(&mut run), run_binding)
                         .await;
                     if self.finish_send_step(other, &packets[i], &[]).await {
                         sent += 1;
@@ -2435,7 +2636,7 @@ impl SendPeer {
                 }
             }
         }
-        sent + self.emit_controlled_run(&arena, run, run_binding).await
+        sent + self.emit_controlled_run(arena, run, run_binding).await
     }
 
     /// Emit one run of frames and apply the per-frame accounting the single
@@ -2604,27 +2805,75 @@ impl SendPeer {
                 self.emit_wire_on(carrier, wire, &lens).await
             }
             _ => {
-                let wire: Vec<u8> = members
-                    .iter()
-                    .flat_map(|(k, _)| arena[ranges[*k].clone()].iter().copied())
-                    .collect();
-                self.emit_wire_on(carrier, &wire, &lens).await
+                let mut gather = PooledBatchWorkspace::take();
+                let wire = gather.wire_mut();
+                let total: usize = lens.iter().sum();
+                wire.reserve(total);
+                for &(k, _) in members {
+                    wire.extend_from_slice(&arena[ranges[k].clone()]);
+                }
+                self.emit_wire_on(carrier, wire, &lens).await
             }
         }
     }
 
     /// Emit `wire`, the frames of lengths `lens` back to back, on ONE carrier
     /// in order. Runs of equal-size WG data frames on a direct carrier leave
-    /// as GSO `sendmsg`s; anything else, or a refused GSO run, goes datagram
-    /// by datagram through `send_wg_recorded`.
+    /// as GSO `sendmsg`s; runs of WG data frames on a relay carrier leave via
+    /// `RelayConn::send_batch_to`; anything else, or a refused GSO run, goes
+    /// datagram by datagram through `send_wg_recorded`.
     async fn emit_wire_on(&self, carrier: &Arc<Carrier>, wire: &[u8], lens: &[usize]) -> Vec<bool> {
         let mut oks = vec![false; lens.len()];
+        if self.stats.mp_control.get().is_some_and(|c| c.retired()) {
+            return oks;
+        }
         let max_segs = super::udp_batch::max_send_segments();
         let mut all_data = true;
         let mut off = 0;
-        for len in lens {
+        for &len in lens {
             all_data &= wire.get(off) == Some(&4);
             off += len;
+        }
+        if all_data && lens.len() >= 2 && matches!(**carrier, Carrier::Relay { .. }) {
+            let mut stack_slices = [(0usize, 0usize); 64];
+            let mut heap_slices = Vec::new();
+            let slices: &[(usize, usize)] = if lens.len() <= stack_slices.len() {
+                let mut off = 0;
+                for (slot, &len) in stack_slices.iter_mut().zip(lens.iter()) {
+                    *slot = (off, len);
+                    off += len;
+                }
+                &stack_slices[..lens.len()]
+            } else {
+                heap_slices.reserve(lens.len());
+                let mut off = 0;
+                for &len in lens {
+                    heap_slices.push((off, len));
+                    off += len;
+                }
+                &heap_slices
+            };
+            if let Some(outcome) = carrier.send_relay_batch(wire, slices).await {
+                let mut ok_n = 0u64;
+                let mut bytes = 0u64;
+                for ((ok_slot, &len), &sent_ok) in oks
+                    .iter_mut()
+                    .zip(lens.iter())
+                    .zip(outcome.sent_mask.iter())
+                {
+                    if sent_ok {
+                        *ok_slot = true;
+                        ok_n += 1;
+                        bytes += len as u64;
+                    }
+                }
+                if ok_n > 0 {
+                    self.stats
+                        .on_demand
+                        .record_wire_tx_data_batch(ok_n, bytes);
+                }
+            }
+            return oks;
         }
         let direct = carrier.direct_parts();
         let Some((sock, dst)) = direct.filter(|_| max_segs >= 2 && lens.len() >= 2 && all_data)
@@ -2642,7 +2891,7 @@ impl SendPeer {
         let mut i = 0;
         while i < lens.len() {
             let seg = lens[i];
-            let cap = max_segs.min((u16::MAX as usize - 512) / seg).max(1);
+            let cap = max_segs.min((u16::MAX as usize - 512) / seg.max(1)).max(1);
             let mut j = i + 1;
             while j < lens.len() && j - i < cap && lens[j] <= seg {
                 let last = lens[j] < seg;
@@ -2685,12 +2934,17 @@ impl SendPeer {
     }
 
     /// [`Self::send`] for several packets to this peer, in order. All are
-    /// encapsulated under ONE Tunn lock straight into one buffer; on a direct
-    /// carrier each run of equal-size WG data datagrams then leaves as one
-    /// GSO `sendmsg`. Handshake/cookie output (no session yet) keeps the
-    /// recorded single send; a refused GSO send is retried datagram by
-    /// datagram, so every path still ends in [`Carrier::send`]'s semantics.
+    /// encapsulated under ONE Tunn lock straight into a pooled batch workspace
+    /// (zero per-burst 128 KiB heap allocation); outside the lock, direct
+    /// carriers emit runs of equal-size WG data datagrams via GSO `sendmsg`
+    /// and relay carriers dispatch the packed buffer + slices straight to
+    /// [`RelayConn::send_batch_to`]. Handshake/cookie output (no session yet)
+    /// keeps the recorded single send; a refused GSO send is retried datagram
+    /// by datagram, so every path still ends in [`Carrier::send`]'s semantics.
     async fn send_batch(&self, packets: &[Vec<u8>], idxs: &[usize]) -> usize {
+        if idxs.is_empty() {
+            return 0;
+        }
         if self.stats.mp_control.get().is_some() {
             return self.send_batch_controlled(packets, idxs).await;
         }
@@ -2698,6 +2952,9 @@ impl SendPeer {
             let mut buffered = 0;
             if let Some(pq) = self.stats.pq.get() {
                 for &i in idxs {
+                    if drop_if_oversized_plaintext(&packets[i]) {
+                        continue;
+                    }
                     if pq.buffer_outbound_if_negotiating(&packets[i]).await {
                         buffered += 1;
                     }
@@ -2706,7 +2963,7 @@ impl SendPeer {
             return buffered;
         }
         if self.multipath.is_active() {
-            if self.stats.on_demand.is_dormant_or_waking() {
+            if self.stats.on_demand.is_dormant_or_waking() || idxs.len() < 2 {
                 let mut sent = 0;
                 for &i in idxs {
                     if self.send(&packets[i]).await {
@@ -2715,12 +2972,17 @@ impl SendPeer {
                 }
                 return sent;
             }
-            // Encapsulate the entire batch under a single Tunn lock acquisition,
-            // then dispatch each frame through the multipath scheduler.
-            let mut frames: Vec<Vec<u8>> = Vec::with_capacity(idxs.len());
+            // Encapsulate the entire batch under a single Tunn lock acquisition
+            // into a pooled workspace, then dispatch per-leg runs through
+            // `send_wire_frames` so direct legs use GSO and relay legs use
+            // `RelayConn::send_batch_to`.
+            let mut ws = PooledBatchWorkspace::take();
+            ws.reserve_for_packets(idxs.len());
+            let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(idxs.len());
             let mut queued_for_wake: usize = 0;
             let mut woke_on_batch = false;
             {
+                let wire = ws.wire_mut();
                 let mut t = self.tunn.lock().await;
                 let mut just_woke = self
                     .stats
@@ -2730,61 +2992,67 @@ impl SendPeer {
                     woke_on_batch = true;
                     self.stats.handshake.store(false, Ordering::Relaxed);
                 }
-                let mut buf = vec![0u8; WG_BUF];
                 for &i in idxs {
+                    if drop_if_oversized_plaintext(&packets[i]) {
+                        continue;
+                    }
+                    let off = wire.len();
+                    wire.resize(off + WG_BUF, 0);
                     match self.stats.on_demand.encapsulate_for_send(
                         &mut t,
                         &packets[i],
-                        &mut buf,
+                        &mut wire[off..],
                         just_woke,
                     ) {
                         super::on_demand::OutboundEncap::SendWire(n) => {
                             just_woke = false;
-                            frames.push(buf[..n].to_vec());
+                            wire.truncate(off + n);
+                            ranges.push(off..off + n);
                         }
                         super::on_demand::OutboundEncap::QueuedForWake => {
                             just_woke = false;
+                            wire.truncate(off);
                             queued_for_wake += 1;
                         }
                         super::on_demand::OutboundEncap::Dropped => {
                             just_woke = false;
+                            wire.truncate(off);
                         }
                     }
                 }
             }
             self.stats
-                .note_business_tx((frames.len() + queued_for_wake) as u64);
+                .note_business_tx((ranges.len() + queued_for_wake) as u64);
+            if ranges.is_empty() {
+                return queued_for_wake;
+            }
+            let arena = ws.wire();
+            let oks = self.send_wire_frames(arena, &ranges, None).await;
             let mut sent = 0;
-            for f in &frames {
-                if self.send_wire_frame(f, None).await {
+            for (range, ok) in ranges.iter().zip(oks) {
+                let frame = &arena[range.clone()];
+                if ok {
                     sent += 1;
-                } else if woke_on_batch && f.first() == Some(&1) {
+                } else if woke_on_batch && frame.first() == Some(&1) {
                     self.stats.on_demand.note_wake_init_send_failed();
                 }
-                if f.first() == Some(&4) {
-                    self.stats.standby.copy(f);
+                if frame.first() == Some(&4) {
+                    self.stats.standby.copy(frame);
                 }
             }
             self.stats.tx.fetch_add(sent as u64, Ordering::Relaxed);
             return sent + queued_for_wake;
         }
-        let direct = self.carrier.direct_parts();
-        let max_segs = super::udp_batch::max_send_segments();
-        if idxs.len() < 2 || max_segs < 2 || direct.is_none() {
-            let mut sent = 0;
-            for &i in idxs {
-                if self.send(&packets[i]).await {
-                    sent += 1;
-                }
-            }
-            return sent;
+        if idxs.len() < 2 {
+            return usize::from(self.send(&packets[idxs[0]]).await);
         }
-        let mut wire: Vec<u8> = Vec::with_capacity(idxs.len() * WG_BUF);
-        let mut lens: Vec<usize> = Vec::with_capacity(idxs.len());
+        let mut ws = PooledBatchWorkspace::take();
+        ws.reserve_for_packets(idxs.len());
         let mut control: Vec<Vec<u8>> = Vec::new();
         let mut queued_for_wake: usize = 0;
         let mut woke_on_batch = false;
         {
+            let (wire, slices) = ws.parts_mut();
             let mut t = self.tunn.lock().await;
             let mut just_woke = self
                 .stats
@@ -2795,6 +3063,9 @@ impl SendPeer {
                 self.stats.handshake.store(false, Ordering::Relaxed);
             }
             for &i in idxs {
+                if drop_if_oversized_plaintext(&packets[i]) {
+                    continue;
+                }
                 let off = wire.len();
                 wire.resize(off + WG_BUF, 0);
                 match self.stats.on_demand.encapsulate_for_send(
@@ -2807,7 +3078,7 @@ impl SendPeer {
                     super::on_demand::OutboundEncap::SendWire(n) if wire[off] == 4 => {
                         just_woke = false;
                         wire.truncate(off + n);
-                        lens.push(n);
+                        slices.push((off, n));
                     }
                     super::on_demand::OutboundEncap::SendWire(n) => {
                         just_woke = false;
@@ -2826,8 +3097,10 @@ impl SendPeer {
                 }
             }
         }
+        let wire = ws.wire();
+        let slices = ws.slices();
         let stats = &self.stats;
-        stats.note_business_tx((lens.len() + control.len() + queued_for_wake) as u64);
+        stats.note_business_tx((slices.len() + control.len() + queued_for_wake) as u64);
         let mut sent = 0;
         for c in &control {
             if send_wg_recorded(&self.carrier, stats, c).await.is_ok() {
@@ -2836,61 +3109,92 @@ impl SendPeer {
                 stats.on_demand.note_wake_init_send_failed();
             }
         }
-        let (sock, dst) = direct.expect("checked above");
-        let mut start = 0;
-        let mut i = 0;
-        while i < lens.len() {
-            // A GSO run: equal-size datagrams, the last possibly shorter, at
-            // most `max_segs` of them and within one UDP datagram's length.
-            let seg = lens[i];
-            let cap = max_segs.min((u16::MAX as usize - 512) / seg).max(1);
-            let mut j = i + 1;
-            while j < lens.len() && j - i < cap && lens[j] <= seg {
-                let last = lens[j] < seg;
-                j += 1;
-                if last {
-                    break;
+        if !slices.is_empty() {
+            if let Some(outcome) = self.carrier.send_relay_batch(wire, slices).await {
+                let mut ok_n = 0usize;
+                let mut bytes = 0u64;
+                for (&(_, len), &sent_ok) in slices.iter().zip(outcome.sent_mask.iter()) {
+                    if sent_ok {
+                        ok_n += 1;
+                        bytes += len as u64;
+                    }
                 }
-            }
-            let end = start + lens[i..j].iter().sum::<usize>();
-            let ok = if j - i == 1 {
-                send_wg_recorded(&self.carrier, stats, &wire[start..end])
-                    .await
-                    .is_ok()
-            } else {
-                let gso_ok = super::udp_batch::send_segments(&sock, dst, &wire[start..end], seg)
-                    .await
-                    .is_ok();
-                if gso_ok {
+                if ok_n > 0 {
                     stats
                         .on_demand
-                        .record_wire_tx_data_batch((j - i) as u64, (end - start) as u64);
+                        .record_wire_tx_data_batch(ok_n as u64, bytes);
+                    sent += ok_n;
                 }
-                gso_ok
-            };
-            if ok {
-                sent += j - i;
-            } else if j - i > 1 {
-                let mut off = start;
-                for &n in &lens[i..j] {
-                    if send_wg_recorded(&self.carrier, stats, &wire[off..off + n])
-                        .await
-                        .is_ok()
-                    {
-                        sent += 1;
+            } else {
+                let max_segs = super::udp_batch::max_send_segments();
+                if let Some((sock, dst)) = self.carrier.direct_parts().filter(|_| max_segs >= 2) {
+                    let mut i = 0;
+                    while i < slices.len() {
+                        // A GSO run: equal-size datagrams, the last possibly shorter, at
+                        // most `max_segs` of them and within one UDP datagram's length.
+                        let (start, seg) = slices[i];
+                        let cap = max_segs.min((u16::MAX as usize - 512) / seg.max(1)).max(1);
+                        let mut j = i + 1;
+                        while j < slices.len() && j - i < cap && slices[j].1 <= seg {
+                            let last = slices[j].1 < seg;
+                            j += 1;
+                            if last {
+                                break;
+                            }
+                        }
+                        let (last_off, last_len) = slices[j - 1];
+                        let end = last_off + last_len;
+                        let ok = if j - i == 1 {
+                            send_wg_recorded(&self.carrier, stats, &wire[start..end])
+                                .await
+                                .is_ok()
+                        } else {
+                            let gso_ok = super::udp_batch::send_segments(
+                                &sock,
+                                dst,
+                                &wire[start..end],
+                                seg,
+                            )
+                            .await
+                            .is_ok();
+                            if gso_ok {
+                                stats.on_demand.record_wire_tx_data_batch(
+                                    (j - i) as u64,
+                                    (end - start) as u64,
+                                );
+                            }
+                            gso_ok
+                        };
+                        if ok {
+                            sent += j - i;
+                        } else if j - i > 1 {
+                            for &(off, len) in &slices[i..j] {
+                                if send_wg_recorded(&self.carrier, stats, &wire[off..off + len])
+                                    .await
+                                    .is_ok()
+                                {
+                                    sent += 1;
+                                }
+                            }
+                        }
+                        i = j;
                     }
-                    off += n;
+                } else {
+                    for &(off, len) in slices {
+                        if send_wg_recorded(&self.carrier, stats, &wire[off..off + len])
+                            .await
+                            .is_ok()
+                        {
+                            sent += 1;
+                        }
+                    }
                 }
             }
-            start = end;
-            i = j;
         }
         stats.tx.fetch_add(sent as u64, Ordering::Relaxed);
         if stats.standby.armed() {
-            let mut off = 0;
-            for &n in &lens {
-                stats.standby.copy(&wire[off..off + n]);
-                off += n;
+            for &(off, len) in slices {
+                stats.standby.copy(&wire[off..off + len]);
             }
         }
         sent + queued_for_wake
@@ -7711,6 +8015,7 @@ pub(crate) fn decap_inbound(
                 });
             } else if send_reject
                 && let Some(reply_ip) = super::ingress::build_acl_reject_packet(pkt)
+                && !drop_if_oversized_plaintext(&reply_ip)
             {
                 let mut enc = PooledWgBuf::take();
                 if let TunnResult::WriteToNetwork(b) = t.encapsulate(&reply_ip, &mut enc) {
@@ -7738,6 +8043,7 @@ pub(crate) fn decap_inbound(
                 });
             } else if send_reject
                 && let Some(reply_ip) = super::ingress::build_acl_reject_packet(pkt)
+                && !drop_if_oversized_plaintext(&reply_ip)
             {
                 let mut enc = PooledWgBuf::take();
                 if let TunnResult::WriteToNetwork(b) = t.encapsulate(&reply_ip, &mut enc) {
@@ -14344,5 +14650,380 @@ NFT
             dev_a.peers.get(&pk_b).unwrap().stats.on_demand.timer_wakeups_for_test() > wakes_a_before,
             "timer task must resume once peer wakes to Active"
         );
+    }
+
+    #[test]
+    fn pooled_batch_workspace_reuses_buffer_and_reclaims_oversized() {
+        // Test-local pool isolates reuse assertions from parallel tests sharing the global pool.
+        let pool = BatchWorkspacePool::new(
+            WG_BATCH_POOL_CAP_DEFAULT,
+            WG_BATCH_MAX_RETAINED_WIRE_BYTES,
+        );
+        let mut ws = pool.take();
+        ws.wire_mut().reserve_exact(16 * 1024);
+        let ptr_before = ws.wire().as_ptr();
+        let cap_before = ws.wire_mut().capacity();
+        ws.wire_mut().extend_from_slice(&[0xAB; 1024]);
+        ws.parts_mut().1.push((0, 1024));
+        drop(ws);
+
+        // Immediately leasing again must reuse the warm allocation (zero realloc)
+        // with logical length cleared to 0.
+        let mut ws2 = pool.take();
+        assert!(ws2.wire().is_empty());
+        assert!(ws2.slices().is_empty());
+        assert_eq!(ws2.wire().as_ptr(), ptr_before);
+        assert_eq!(ws2.wire_mut().capacity(), cap_before);
+        drop(ws2);
+
+        // An oversized burst (> WG_BATCH_MAX_RETAINED_WIRE_BYTES) must be
+        // reclaimed on drop rather than pinned in the pool.
+        let mut big = BatchWorkspace::new();
+        big.wire = Vec::with_capacity(WG_BATCH_MAX_RETAINED_WIRE_BYTES + 4096);
+        big.wire.extend_from_slice(&[1u8; 64]);
+        big.slices = Vec::with_capacity(WG_BATCH_MAX_RETAINED_SLICES + 64);
+        big.slices.push((0, 64));
+        big.reset_for_pool(WG_BATCH_MAX_RETAINED_WIRE_BYTES);
+        assert_eq!(big.wire.capacity(), 0);
+        assert_eq!(big.slices.capacity(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_batch_over_relay_carrier_uses_send_batch_to_and_latches_dead_on_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SpyRelayConn {
+            sock: UdpSocket,
+            batch_calls: Arc<AtomicUsize>,
+            batch_slices_total: Arc<AtomicUsize>,
+            fail_batches: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl RelayConn for SpyRelayConn {
+            async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> io::Result<usize> {
+                self.sock.send_to(buf, dst).await
+            }
+
+            async fn send_batch_outcome(
+                &self,
+                wire: &[u8],
+                slices: &[(usize, usize)],
+                dst: SocketAddr,
+            ) -> crate::transport::relay::RelayBatchOutcome {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                self.batch_slices_total
+                    .fetch_add(slices.len(), Ordering::Relaxed);
+                let mut sent_mask = vec![false; slices.len()];
+                if self.fail_batches.load(Ordering::Relaxed) {
+                    return crate::transport::relay::RelayBatchOutcome {
+                        sent_mask,
+                        fatal_err: Some(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "simulated relay reset",
+                        )),
+                    };
+                }
+                for (idx, &(off, len)) in slices.iter().enumerate() {
+                    if let Err(e) = self.sock.send_to(&wire[off..off + len], dst).await {
+                        return crate::transport::relay::RelayBatchOutcome {
+                            sent_mask,
+                            fatal_err: Some(e),
+                        };
+                    }
+                    sent_mask[idx] = true;
+                }
+                crate::transport::relay::RelayBatchOutcome {
+                    sent_mask,
+                    fatal_err: None,
+                }
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                self.sock.recv_from(buf).await
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                self.sock.local_addr()
+            }
+        }
+
+        let kp_a = WgKeypair::generate();
+        let kp_b = WgKeypair::generate();
+        let pk_a = kp_a.public.to_bytes();
+        let pk_b = kp_b.public.to_bytes();
+
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let batch_slices_total = Arc::new(AtomicUsize::new(0));
+        let fail_batches = Arc::new(AtomicBool::new(false));
+        let relay_a: Arc<dyn RelayConn> = Arc::new(SpyRelayConn {
+            sock: sock_a,
+            batch_calls: Arc::clone(&batch_calls),
+            batch_slices_total: Arc::clone(&batch_slices_total),
+            fail_batches: Arc::clone(&fail_batches),
+        });
+        let relay_b: Arc<dyn RelayConn> = Arc::new(SpyRelayConn {
+            sock: sock_b,
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+            batch_slices_total: Arc::new(AtomicUsize::new(0)),
+            fail_batches: Arc::new(AtomicBool::new(false)),
+        });
+
+        let carrier_a = Carrier::relay(relay_a, addr_b);
+        let carrier_b = Carrier::relay(relay_b, addr_a);
+        let (mut dev_a, _rx_a) = WgDevice::new(kp_a.secret.clone());
+        let (mut dev_b, mut rx_b) = WgDevice::new(kp_b.secret.clone());
+        dev_a.add_peer(pk_b, IP_B, Arc::clone(&carrier_a), true);
+        dev_b.add_peer(pk_a, IP_A, carrier_b, false);
+
+        // Complete the WireGuard handshake via one probe packet first so the
+        // burst below emits pure type-4 data datagrams.
+        let warmup = synthetic_ipv4(IP_A, IP_B, b"warmup-relay-batch");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = dev_a.send_to_peer(&pk_b, &warmup).await;
+            if let Ok(Some(got)) =
+                tokio::time::timeout(Duration::from_millis(150), rx_b.recv()).await
+            {
+                assert_eq!(got, warmup);
+                break;
+            }
+            assert!(Instant::now() < deadline, "handshake timed out");
+        }
+
+        // Send a 6-packet burst: must go through `RelayConn::send_batch_to`
+        // in ONE batch call carrying all 6 encrypted slices.
+        let burst: Vec<Vec<u8>> = (0u8..6)
+            .map(|i| synthetic_ipv4(IP_A, IP_B, &[0x30 + i; 48]))
+            .collect();
+        let sent = dev_a.send_ip_batch(&burst).await;
+        assert_eq!(sent, burst.len());
+        assert_eq!(
+            batch_calls.load(Ordering::Relaxed),
+            1,
+            "6-packet relay burst must dispatch in a single send_batch_to call"
+        );
+        assert_eq!(
+            batch_slices_total.load(Ordering::Relaxed),
+            burst.len(),
+            "send_batch_to must receive all 6 encrypted slices"
+        );
+        for (i, expected) in burst.iter().enumerate() {
+            let got = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out receiving packet {i}"))
+                .unwrap();
+            assert_eq!(&got, expected, "decrypted payload mismatch at {i}");
+        }
+
+        // A hard relay batch error must latch `carrier.is_dead()` cleanly.
+        assert!(!carrier_a.is_dead());
+        fail_batches.store(true, Ordering::Relaxed);
+        let failed = dev_a.send_ip_batch(&burst[..2]).await;
+        assert_eq!(failed, 0);
+        assert!(
+            carrier_a.is_dead(),
+            "send_batch_to error must latch Carrier::Relay dead"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversized_2048_ip_packet_is_dropped_cleanly_without_panicking() {
+        let kp_a = WgKeypair::generate();
+        let kp_b = WgKeypair::generate();
+        let pk_a = kp_a.public.to_bytes();
+        let pk_b = kp_b.public.to_bytes();
+
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let (mut dev_a, _rx_a) = WgDevice::new(kp_a.secret.clone());
+        let (mut dev_b, mut rx_b) = WgDevice::new(kp_b.secret.clone());
+        dev_a.add_peer(pk_b, IP_B, Carrier::direct(sock_a, addr_b), true);
+        dev_b.add_peer(pk_a, IP_A, Carrier::direct(sock_b, addr_a), false);
+
+        // Complete handshake so outbound data packets go directly into `Tunn::encapsulate`.
+        let warmup = synthetic_ipv4(IP_A, IP_B, b"warmup-oversize-guard");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = dev_a.send_to_peer(&pk_b, &warmup).await;
+            if let Ok(Some(got)) =
+                tokio::time::timeout(Duration::from_millis(150), rx_b.recv()).await
+            {
+                assert_eq!(got, warmup);
+                break;
+            }
+            assert!(Instant::now() < deadline, "handshake timed out");
+        }
+
+        // Build a 2048-byte IPv4 packet (`2048 > MAX_WG_PLAINTEXT (2016)` — would panic boringtun).
+        let oversized = synthetic_ipv4(IP_A, IP_B, &vec![0xEE; 2048 - 20]);
+        assert_eq!(oversized.len(), 2048);
+        assert!(oversized.len() > MAX_WG_PLAINTEXT);
+
+        // Single-packet paths drop cleanly without panicking.
+        assert!(!dev_a.send_ip_packet(&oversized).await);
+        assert!(!dev_a.send_to_peer(&pk_b, &oversized).await);
+
+        // Batched path drops the oversized packet while still delivering valid neighbors.
+        let valid_before = synthetic_ipv4(IP_A, IP_B, b"before-oversize");
+        let valid_after = synthetic_ipv4(IP_A, IP_B, b"after-oversize");
+        let sent = dev_a
+            .send_ip_batch(&[valid_before.clone(), oversized, valid_after.clone()])
+            .await;
+        assert_eq!(sent, 2);
+
+        let got0 = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .expect("valid_before timeout")
+            .unwrap();
+        let got1 = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .expect("valid_after timeout")
+            .unwrap();
+        assert_eq!(got0, valid_before);
+        assert_eq!(got1, valid_after);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relay_batch_skips_emsgsize_and_preserves_prefix_on_fatal_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ScriptedRelayConn {
+            sock: UdpSocket,
+            send_index: Arc<AtomicUsize>,
+            /// 0 = normal, 1 = [ok, EMSGSIZE, ok], 2 = [ok, ConnectionReset, ok]
+            mode: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl RelayConn for ScriptedRelayConn {
+            async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> io::Result<usize> {
+                let mode = self.mode.load(Ordering::SeqCst);
+                if mode != 0 {
+                    let idx = self.send_index.fetch_add(1, Ordering::SeqCst);
+                    if idx == 1 {
+                        if mode == 1 {
+                            #[cfg(unix)]
+                            return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+                            #[cfg(windows)]
+                            return Err(io::Error::from_raw_os_error(10040));
+                        } else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "simulated mid-batch carrier death",
+                            ));
+                        }
+                    }
+                }
+                self.sock.send_to(buf, dst).await
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                self.sock.recv_from(buf).await
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                self.sock.local_addr()
+            }
+        }
+
+        let kp_a = WgKeypair::generate();
+        let kp_b = WgKeypair::generate();
+        let pk_a = kp_a.public.to_bytes();
+        let pk_b = kp_b.public.to_bytes();
+
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let send_index = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(AtomicUsize::new(0));
+        let relay_a: Arc<dyn RelayConn> = Arc::new(ScriptedRelayConn {
+            sock: sock_a,
+            send_index: Arc::clone(&send_index),
+            mode: Arc::clone(&mode),
+        });
+        let relay_b: Arc<dyn RelayConn> = Arc::new(ScriptedRelayConn {
+            sock: sock_b,
+            send_index: Arc::new(AtomicUsize::new(0)),
+            mode: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let carrier_a = Carrier::relay(relay_a, addr_b);
+        let carrier_b = Carrier::relay(relay_b, addr_a);
+        let (mut dev_a, _rx_a) = WgDevice::new(kp_a.secret.clone());
+        let (mut dev_b, mut rx_b) = WgDevice::new(kp_b.secret.clone());
+        dev_a.add_peer(pk_b, IP_B, Arc::clone(&carrier_a), true);
+        dev_b.add_peer(pk_a, IP_A, carrier_b, false);
+
+        let warmup = synthetic_ipv4(IP_A, IP_B, b"warmup-emsgsize");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = dev_a.send_to_peer(&pk_b, &warmup).await;
+            if let Ok(Some(got)) =
+                tokio::time::timeout(Duration::from_millis(150), rx_b.recv()).await
+            {
+                assert_eq!(got, warmup);
+                break;
+            }
+            assert!(Instant::now() < deadline, "handshake timed out");
+        }
+
+        // Case 1: [ok, EMSGSIZE, ok] skips frame 1 without killing carrier or retrying frame 0.
+        mode.store(1, Ordering::SeqCst);
+        send_index.store(0, Ordering::SeqCst);
+        let batch_emsg = vec![
+            synthetic_ipv4(IP_A, IP_B, b"frame-0-ok"),
+            synthetic_ipv4(IP_A, IP_B, b"frame-1-emsgsize"),
+            synthetic_ipv4(IP_A, IP_B, b"frame-2-ok"),
+        ];
+        let sent = dev_a.send_ip_batch(&batch_emsg).await;
+        assert_eq!(sent, 2, "frame 0 and frame 2 must both succeed");
+        assert!(
+            !carrier_a.is_dead(),
+            "non-fatal EMSGSIZE must NOT latch Carrier::Relay dead"
+        );
+        let got0 = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .expect("frame 0 timeout")
+            .unwrap();
+        let got2 = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .expect("frame 2 timeout")
+            .unwrap();
+        assert_eq!(got0, batch_emsg[0]);
+        assert_eq!(got2, batch_emsg[2]);
+
+        // Case 2: [ok, ConnectionReset, ok] preserves prefix count (1) and latches carrier dead.
+        mode.store(2, Ordering::SeqCst);
+        send_index.store(0, Ordering::SeqCst);
+        let batch_fatal = vec![
+            synthetic_ipv4(IP_A, IP_B, b"fatal-prefix-0"),
+            synthetic_ipv4(IP_A, IP_B, b"fatal-1-reset"),
+            synthetic_ipv4(IP_A, IP_B, b"fatal-2-unreached"),
+        ];
+        let sent_fatal = dev_a.send_ip_batch(&batch_fatal).await;
+        assert_eq!(
+            sent_fatal, 1,
+            "already-sent prefix frame 0 must be preserved in WG accounting"
+        );
+        assert!(
+            carrier_a.is_dead(),
+            "hard carrier error must latch Carrier::Relay dead"
+        );
+        let got_prefix = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .expect("prefix frame 0 timeout")
+            .unwrap();
+        assert_eq!(got_prefix, batch_fatal[0]);
     }
 }

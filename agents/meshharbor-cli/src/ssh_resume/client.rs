@@ -211,10 +211,15 @@ impl russh::client::Handler for PinnedHostKey {
         };
         match tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await {
             Ok(mut tcp) => {
+                tunnel_core::tcp_perf::tune_tcp_stream(&tcp, false);
                 reply.accept().await;
                 tokio::spawn(async move {
                     let mut ssh_stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut tcp).await;
+                    let _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(
+                        &mut ssh_stream,
+                        &mut tcp,
+                    )
+                    .await;
                 });
             }
             Err(_) => {
@@ -244,7 +249,11 @@ impl russh::client::Handler for PinnedHostKey {
                 reply.accept().await;
                 tokio::spawn(async move {
                     let mut ssh_stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut sock).await;
+                    let _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(
+                        &mut ssh_stream,
+                        &mut sock,
+                    )
+                    .await;
                 });
                 return Ok(());
             }
@@ -362,15 +371,15 @@ async fn dial_target(
                     tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, socks))
                         .await
                         .context("connecting to local daemon overlay SOCKS5 front")?;
+                tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
                 tunnel_core::socks5::client_connect(&mut stream, address, port).await?;
-                let _ = stream.set_nodelay(true);
                 Ok(Box::new(stream) as Box<dyn OverlayStream>)
             }
             None => {
                 let stream = tokio::net::TcpStream::connect((address, port))
                     .await
                     .with_context(|| format!("connecting to {address}:{port}"))?;
-                let _ = stream.set_nodelay(true);
+                tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
                 Ok(Box::new(stream) as Box<dyn OverlayStream>)
             }
         }
@@ -392,10 +401,63 @@ async fn dial_target(
 /// - classic interactive fallback drives post-auth `Handle::send_ping()` via
 ///   [`spawn_classic_keepalive`], resetting `inactivity_timeout` indefinitely on
 ///   live idle sessions while detecting dead peers within ~40 s.
+const SSH_WINDOW_DEFAULT: u32 = 16 * 1024 * 1024;
+const SSH_WINDOW_CONSTRAINED: u32 = 4 * 1024 * 1024;
+const SSH_MAX_PACKET_DEFAULT: u32 = 65_535;
+const SSH_MAX_PACKET_CONSTRAINED: u32 = 32_768;
+const SSH_CHANNEL_BUF_DEFAULT: usize = 128;
+const SSH_CHANNEL_BUF_CONSTRAINED: usize = 64;
+
+const CIPHERS_HW_AES: &[russh::cipher::Name] = &[
+    russh::cipher::AES_256_GCM,
+    russh::cipher::AES_128_GCM,
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+
+const CIPHERS_SW: &[russh::cipher::Name] = &[
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_GCM,
+    russh::cipher::AES_128_GCM,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+
+fn preferred_algorithms(hw_aes_gcm: bool) -> russh::Preferred {
+    let mut preferred = russh::Preferred::default();
+    preferred.cipher = std::borrow::Cow::Borrowed(if hw_aes_gcm {
+        CIPHERS_HW_AES
+    } else {
+        CIPHERS_SW
+    });
+    preferred
+}
+
 fn ssh_client_config() -> russh::client::Config {
+    let constrained = tunnel_core::tcp_perf::is_constrained();
     russh::client::Config {
         keepalive_interval: None,
         inactivity_timeout: Some(Duration::from_secs(45)),
+        window_size: if constrained {
+            SSH_WINDOW_CONSTRAINED
+        } else {
+            SSH_WINDOW_DEFAULT
+        },
+        maximum_packet_size: if constrained {
+            SSH_MAX_PACKET_CONSTRAINED
+        } else {
+            SSH_MAX_PACKET_DEFAULT
+        },
+        channel_buffer_size: if constrained {
+            SSH_CHANNEL_BUF_CONSTRAINED
+        } else {
+            SSH_CHANNEL_BUF_DEFAULT
+        },
+        preferred: preferred_algorithms(tunnel_core::tcp_perf::has_hw_aes_gcm()),
+        nodelay: true,
         ..Default::default()
     }
 }
@@ -653,6 +715,7 @@ async fn start_local_forward_listeners(
                         let Some((mut tcp, peer)) = accepted else {
                             break;
                         };
+                        tunnel_core::tcp_perf::tune_tcp_stream(&tcp, false);
                         let Some(h) = ctrl_task.handle.read().await.clone() else {
                             tracing::warn!(
                                 %target_host,
@@ -674,9 +737,11 @@ async fn start_local_forward_listeners(
                                 .await
                             {
                                 let mut ssh_stream = ch.into_stream();
-                                let _ =
-                                    tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream)
-                                        .await;
+                                let _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(
+                                    &mut tcp,
+                                    &mut ssh_stream,
+                                )
+                                .await;
                             }
                         });
                     }
@@ -702,6 +767,7 @@ async fn start_local_forward_listeners(
                         let Some((mut tcp, peer)) = accepted else {
                             break;
                         };
+                        tunnel_core::tcp_perf::tune_tcp_stream(&tcp, false);
                         let Some(h) = ctrl_task.handle.read().await.clone() else {
                             tracing::warn!(
                                 "SOCKS5 forward connection rejected: forwarding paused on resume-only reconnect"
@@ -789,7 +855,8 @@ async fn handle_socks5_dynamic(
             tcp.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
             let mut ssh_stream = ch.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream).await;
+            let _ =
+                tunnel_core::tcp_perf::copy_bidirectional_adaptive(&mut tcp, &mut ssh_stream).await;
             Ok(())
         }
         Err(e) => {
@@ -3228,6 +3295,33 @@ mod tests {
             "classic keepalive interval must fire before inactivity_timeout"
         );
         assert!(CLASSIC_KEEPALIVE_TIMEOUT >= CLASSIC_KEEPALIVE_INTERVAL * 2);
+        assert!(
+            cfg.maximum_packet_size <= 65_535,
+            "maximum_packet_size must stay <= 65535 for RFC 4254 / OpenSSH interop"
+        );
+        assert!(cfg.maximum_packet_size >= SSH_MAX_PACKET_CONSTRAINED);
+        assert!(cfg.window_size >= SSH_WINDOW_CONSTRAINED);
+        assert!(cfg.channel_buffer_size >= SSH_CHANNEL_BUF_CONSTRAINED);
+        assert!(cfg.nodelay);
+
+        let hw = preferred_algorithms(true);
+        assert_eq!(
+            &hw.cipher[..3],
+            &[
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+                russh::cipher::CHACHA20_POLY1305,
+            ]
+        );
+        let sw = preferred_algorithms(false);
+        assert_eq!(
+            &sw.cipher[..3],
+            &[
+                russh::cipher::CHACHA20_POLY1305,
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+            ]
+        );
     }
 
     #[tokio::test]

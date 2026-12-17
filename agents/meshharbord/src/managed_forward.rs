@@ -270,13 +270,18 @@ async fn start(
     }
 }
 
+enum Upstream {
+    Tcp(TcpStream),
+    Overlay(Box<dyn Io>),
+}
+
 async fn dial(
     a: &Assignment,
     overlay: Option<&Arc<dyn OverlayDial>>,
-) -> std::io::Result<Box<dyn Io>> {
+) -> std::io::Result<Upstream> {
     match overlay.filter(|_| a.via_overlay) {
-        Some(d) => d.tcp(a.dest).await,
-        None => Ok(Box::new(TcpStream::connect(a.dest).await?)),
+        Some(d) => Ok(Upstream::Overlay(d.tcp(a.dest).await?)),
+        None => Ok(Upstream::Tcp(TcpStream::connect(a.dest).await?)),
     }
 }
 
@@ -296,12 +301,25 @@ async fn serve_tcp(a: Assignment, l: TcpListener, overlay: Option<Arc<dyn Overla
             debug!(forward = %a.id, "managed forward: connection cap reached");
             continue;
         };
+        tunnel_core::tcp_perf::tune_tcp_stream(&client, true);
         let (a, overlay) = (a.clone(), overlay.clone());
         tokio::spawn(async move {
             let _permit = permit;
             match tokio::time::timeout(CONNECT_TIMEOUT, dial(&a, overlay.as_ref())).await {
-                Ok(Ok(mut up)) => {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                Ok(Ok(Upstream::Tcp(mut up))) => {
+                    tunnel_core::tcp_perf::tune_tcp_stream(&up, true);
+                    let _ = tunnel_core::tcp_perf::copy_bidirectional_tcp_zero_copy(
+                        &mut client,
+                        &mut up,
+                    )
+                    .await;
+                }
+                Ok(Ok(Upstream::Overlay(mut up))) => {
+                    let _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(
+                        &mut client,
+                        &mut up,
+                    )
+                    .await;
                 }
                 Ok(Err(e)) => debug!(forward = %a.id, %e, "managed forward: destination refused"),
                 Err(_) => debug!(forward = %a.id, "managed forward: destination timed out"),

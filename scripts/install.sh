@@ -503,6 +503,154 @@ disable_update_helper() {
     done
 }
 
+# Read the first unsigned integer from a /proc/sys file and return max(cur, floor)
+# so MeshHarbor never lowers an already higher admin-configured kernel limit.
+sysctl_max_u64() {
+    proc_path="$1"; floor="$2"
+    cur="$(awk 'NR==1 { print $1; exit }' "$proc_path" 2>/dev/null || true)"
+    awk -v c="$cur" -v f="$floor" 'BEGIN {
+        if (c ~ /^[0-9]+$/ && (c + 0) > (f + 0)) print c;
+        else print f;
+    }'
+}
+
+# Read 3 whitespace-separated unsigned integers from tcp_rmem / tcp_wmem and
+# return element-wise max(cur_i, floor_i) so none of min/default/max is lowered.
+sysctl_max_tuple3() {
+    proc_path="$1"; f1="$2"; f2="$3"; f3="$4"
+    cur="$(awk 'NR==1 { print $1, $2, $3; exit }' "$proc_path" 2>/dev/null || true)"
+    awk -v cur="$cur" -v f1="$f1" -v f2="$f2" -v f3="$f3" 'BEGIN {
+        n = split(cur, c, /[[:space:]]+/);
+        o1 = (n >= 1 && c[1] ~ /^[0-9]+$/ && (c[1] + 0) > (f1 + 0)) ? c[1] : f1;
+        o2 = (n >= 2 && c[2] ~ /^[0-9]+$/ && (c[2] + 0) > (f2 + 0)) ? c[2] : f2;
+        o3 = (n >= 3 && c[3] ~ /^[0-9]+$/ && (c[3] + 0) > (f3 + 0)) ? c[3] : f3;
+        print o1, o2, o3;
+    }'
+}
+
+# Read an unsigned integer from a /proc/sys bitmask file and return (cur | mask)
+# so existing feature bits (e.g. tcp_fastopen server/cookie flags) are preserved.
+sysctl_or_u32() {
+    proc_path="$1"; mask="$2"
+    cur="$(awk 'NR==1 { if ($1 ~ /^[0-9]+$/) printf "%.0f\n", $1 + 0; exit }' "$proc_path" 2>/dev/null || true)"
+    case "$cur" in
+        ''|*[!0-9]*) printf '%s\n' "$mask" ;;
+        *) printf '%s\n' "$(( cur | mask ))" ;;
+    esac
+}
+
+# Idempotent, non-decreasing Linux kernel socket/TCP buffer tuning for root
+# Linux daemon installs/upgrades. Skipped on OpenWrt/musl, non-root per-user
+# installs, containers without writable /proc/sys, and <= 512 MiB hosts.
+# Never modifies any WAN interface qdisc or overrides global TCP congestion
+# control unless MESHHARBOR_ENABLE_GLOBAL_BBR=1 is explicitly set.
+configure_linux_perf_sysctl() {
+    [ "$OS" = Linux ] || return 0
+    [ "$HOME_MODE" != 1 ] || return 0
+    [ "$DOWNLOAD_ONLY" != 1 ] || return 0
+    if [ "$SYSTEM" != 1 ] && [ "$(id -u)" != 0 ]; then
+        return 0
+    fi
+    # Skip OpenWrt / musl router targets.
+    if [ -f /etc/openwrt_release ] || [ -f /etc/openwrt_version ]; then
+        return 0
+    fi
+    for musl_ld in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+        [ -e "$musl_ld" ] && return 0
+    done
+    if command -v ldd >/dev/null 2>&1; then
+        if ldd --version 2>&1 | grep -qi musl; then
+            return 0
+        fi
+    fi
+    # Skip low-memory hosts (MemTotal <= 512 MiB = 524288 KiB).
+    mem_kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+    case "$mem_kb" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$mem_kb" -gt 524288 ] || return 0
+    # Skip containers or sandboxes without writable /proc/sys.
+    if [ ! -d /proc/sys/net/core ] || ! as_root test -w /proc/sys/net/core/rmem_max 2>/dev/null; then
+        return 0
+    fi
+
+    # Best-effort load tcp_bbr and sch_fq with a bounded timeout so per-socket
+    # TCP_CONGESTION=bbr and TUN fq pacing work on hosts where those modules are
+    # not built in without ever hanging install.sh.
+    modprobe_bin=""
+    for candidate in modprobe /sbin/modprobe /usr/sbin/modprobe; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            modprobe_bin="$candidate"
+            break
+        fi
+    done
+    if [ -n "$modprobe_bin" ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            as_root timeout 2 "$modprobe_bin" -q tcp_bbr 2>/dev/null || true
+            as_root timeout 2 "$modprobe_bin" -q sch_fq 2>/dev/null || true
+        else
+            as_root "$modprobe_bin" -q tcp_bbr 2>/dev/null || true
+            as_root "$modprobe_bin" -q sch_fq 2>/dev/null || true
+        fi
+    fi
+
+    rmem_max="$(sysctl_max_u64 /proc/sys/net/core/rmem_max 16777216)"
+    wmem_max="$(sysctl_max_u64 /proc/sys/net/core/wmem_max 16777216)"
+    rmem_default="$(sysctl_max_u64 /proc/sys/net/core/rmem_default 1048576)"
+    wmem_default="$(sysctl_max_u64 /proc/sys/net/core/wmem_default 1048576)"
+    tcp_rmem="$(sysctl_max_tuple3 /proc/sys/net/ipv4/tcp_rmem 4096 262144 33554432)"
+    tcp_wmem="$(sysctl_max_tuple3 /proc/sys/net/ipv4/tcp_wmem 4096 262144 33554432)"
+    backlog="$(sysctl_max_u64 /proc/sys/net/core/netdev_max_backlog 16384)"
+    tcp_mtu_probing="$(sysctl_max_u64 /proc/sys/net/ipv4/tcp_mtu_probing 1)"
+    tcp_fastopen="$(sysctl_or_u32 /proc/sys/net/ipv4/tcp_fastopen 3)"
+
+    sysctl_conf="/etc/sysctl.d/90-meshharbor-perf.conf"
+    tmp_conf="$STAGE/90-meshharbor-perf.conf"
+    cat > "$tmp_conf" <<EOF
+# Managed by MeshHarbor install.sh (non-decreasing kernel network tuning).
+net.core.rmem_max = ${rmem_max}
+net.core.wmem_max = ${wmem_max}
+net.core.rmem_default = ${rmem_default}
+net.core.wmem_default = ${wmem_default}
+net.ipv4.tcp_rmem = ${tcp_rmem}
+net.ipv4.tcp_wmem = ${tcp_wmem}
+net.core.netdev_max_backlog = ${backlog}
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = ${tcp_mtu_probing}
+net.ipv4.tcp_fastopen = ${tcp_fastopen}
+EOF
+
+    if [ "${MESHHARBOR_ENABLE_GLOBAL_BBR:-0}" = 1 ] &&
+        grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        cat >> "$tmp_conf" <<EOF
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+    fi
+
+    if as_root mkdir -p /etc/sysctl.d 2>/dev/null &&
+        as_root install -m 0644 "$tmp_conf" "$sysctl_conf" 2>/dev/null; then
+        say "configured non-decreasing Linux network sysctls in $sysctl_conf"
+        sysctl_bin=""
+        for candidate in sysctl /sbin/sysctl /usr/sbin/sysctl; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+                sysctl_bin="$candidate"
+                break
+            fi
+        done
+        if [ -n "$sysctl_bin" ]; then
+            # Apply ONLY MeshHarbor's drop-in (never `sysctl --system`, which
+            # would re-apply unrelated admin sysctl files) and report failures.
+            if ! sysctl_err="$(as_root "$sysctl_bin" -p "$sysctl_conf" 2>&1 >/dev/null)"; then
+                warn "some sysctls in $sysctl_conf failed to apply: ${sysctl_err:-unknown error}"
+            fi
+        fi
+    else
+        warn "could not write $sysctl_conf; continuing with existing kernel defaults"
+    fi
+    return 0
+}
+
 # Whether the helper is on, by the daemon's own test: one of these enable links
 # leads to a unit file (`UPDATE_HELPER_ENABLE_LINKS` in updater.rs; a unit test
 # pins the list, so the two cannot disagree about who installs).
@@ -660,6 +808,9 @@ install_daemon_linux() {
     fi
 
     [ "$LOCAL_MODE" != 1 ] || check_local_cli_after_package
+    if [ "$SYSTEM" = 1 ] || [ "$(id -u)" = 0 ]; then
+        configure_linux_perf_sysctl
+    fi
     enroll_daemon /usr/bin/meshharbord
 
     if [ "$SYSTEM" = 1 ]; then
@@ -1687,7 +1838,7 @@ uninstall_linux() {
     # RETIRED-NAME-ANCHOR: the pre-rename system config dir; a host that never
     # migrated holds its enrolled credential there.
     remove_paths /etc/meshharbor /etc/meshharbor-agent /etc/default/meshharbord \
-        /etc/systemd/system/meshharbord.service.d
+        /etc/systemd/system/meshharbord.service.d /etc/sysctl.d/90-meshharbor-perf.conf
     remove_listed "$list"
     report_other_config "$accounts"
 }

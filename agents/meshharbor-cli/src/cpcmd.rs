@@ -45,11 +45,9 @@ const SSH_USER: &str = "meshharbor";
 const MH_SFTP_SUBSYSTEM: &str = "mh-sftp@meshharbor.net";
 const CHUNK_SIZE: usize = 64 * 1024;
 const MAX_LIMITS_CHUNK_SIZE: u64 = 256 * 1024;
-const DEFAULT_CONCURRENCY: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SFTP_OP_TIMEOUT_SECS: u64 = 20;
 const MAX_META_BYTES: u64 = 4096;
-const META_CHECKPOINT_INTERVAL: u64 = 1024 * 1024;
 pub(crate) const RETRY_BACKOFF_MS: &[u64] = &[250, 500, 1000, 2000, 4000, 5000];
 const POSIX_RENAME_EXT: &str = "posix-rename@openssh.com";
 const STATVFS_EXT: &str = "statvfs@openssh.com";
@@ -58,6 +56,92 @@ const HASH_HANDLE_EXT: &str = "hash-handle@meshharbor.net";
 pub(crate) const COMMIT_HANDLE_EXT: &str = "commit-handle@meshharbor.net";
 const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
 const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
+
+/// Result of a `read-deflate@meshharbor.net` SFTP read including on-wire size
+/// metadata for the runtime compressibility circuit breaker.
+pub(crate) struct ReadDeflateChunk {
+    pub(crate) data: Vec<u8>,
+    pub(crate) wire_len: usize,
+    pub(crate) was_compressed: bool,
+}
+
+/// Detect whether this CPU exposes hardware-accelerated AES-GCM instructions
+/// (`aes` + `pclmulqdq` on x86/x86_64; `aes` + `pmull` on aarch64).
+pub(crate) fn has_hw_aes_gcm() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// Ordered SSH symmetric cipher preference for bulk SFTP transfers.
+/// Places AES-256-GCM / AES-128-GCM ahead of ChaCha20-Poly1305 when hardware
+/// AES-GCM acceleration is available; keeps ChaCha20-Poly1305 first otherwise.
+pub(crate) fn preferred_bulk_ciphers_for(
+    hw_aes_gcm: bool,
+) -> std::borrow::Cow<'static, [russh::cipher::Name]> {
+    const HW_AES_FIRST: &[russh::cipher::Name] = &[
+        russh::cipher::AES_256_GCM,
+        russh::cipher::AES_128_GCM,
+        russh::cipher::CHACHA20_POLY1305,
+        russh::cipher::AES_256_CTR,
+        russh::cipher::AES_192_CTR,
+        russh::cipher::AES_128_CTR,
+    ];
+    const CHACHA_FIRST: &[russh::cipher::Name] = &[
+        russh::cipher::CHACHA20_POLY1305,
+        russh::cipher::AES_256_GCM,
+        russh::cipher::AES_128_GCM,
+        russh::cipher::AES_256_CTR,
+        russh::cipher::AES_192_CTR,
+        russh::cipher::AES_128_CTR,
+    ];
+    if hw_aes_gcm {
+        std::borrow::Cow::Borrowed(HW_AES_FIRST)
+    } else {
+        std::borrow::Cow::Borrowed(CHACHA_FIRST)
+    }
+}
+
+pub(crate) fn preferred_bulk_ciphers() -> std::borrow::Cow<'static, [russh::cipher::Name]> {
+    preferred_bulk_ciphers_for(has_hw_aes_gcm())
+}
+
+/// Construct the bulk-transfer `russh::client::Config` (16 MiB window / 65,535
+/// max packet / 128 channel buffer on normal hosts; 2 MiB / 32,768 / 64 on
+/// constrained hosts) while preserving RFC 4253 1 GiB / 1h rekey limits.
+pub(crate) fn build_ssh_client_config(constrained: bool) -> russh::client::Config {
+    let mut preferred = russh::Preferred::default();
+    preferred.cipher = preferred_bulk_ciphers();
+    russh::client::Config {
+        window_size: if constrained {
+            2 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        },
+        maximum_packet_size: if constrained { 32_768 } else { 65_535 },
+        channel_buffer_size: if constrained { 64 } else { 128 },
+        preferred,
+        nodelay: true,
+        // Keepalives detect dead peers within ~30s while allowing long
+        // whole-file `hash-file@meshharbor.net` requests (up to 300s)
+        // on slow disks to finish without dropping a live SSH session.
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 3,
+        inactivity_timeout: Some(Duration::from_secs(330)),
+        ..Default::default()
+    }
+}
 
 /// Parsed options for `mh cp`.
 #[derive(Debug, Clone)]
@@ -431,6 +515,17 @@ impl SftpClient {
         offset: u64,
         len: u32,
     ) -> std::result::Result<Vec<u8>, SftpError> {
+        self.read_deflate_chunk_meta(handle, offset, len)
+            .await
+            .map(|c| c.data)
+    }
+
+    pub(crate) async fn read_deflate_chunk_meta(
+        &self,
+        handle: &str,
+        offset: u64,
+        len: u32,
+    ) -> std::result::Result<ReadDeflateChunk, SftpError> {
         let h_len = u32::try_from(handle.len())
             .map_err(|_| SftpError::UnexpectedBehavior("handle exceeds u32".into()))?;
         let mut payload = Vec::with_capacity(16 + handle.len());
@@ -463,19 +558,39 @@ impl SftpClient {
                             body.len()
                         )));
                     }
-                    Ok(body.to_vec())
+                    Ok(ReadDeflateChunk {
+                        data: body.to_vec(),
+                        wire_len: raw_len,
+                        was_compressed: false,
+                    })
                 } else {
-                    cp::pipeline::inflate_chunk_bounded(body, raw_len).map_err(|e| {
-                        SftpError::IO(format!("{READ_DEFLATE_EXT} inflate failed: {e}"))
+                    let wire_len = body.len();
+                    let data = cp::pipeline::inflate_chunk_bounded_async(body.to_vec(), raw_len)
+                        .await
+                        .map_err(|e| {
+                            SftpError::IO(format!("{READ_DEFLATE_EXT} inflate failed: {e}"))
+                        })?;
+                    Ok(ReadDeflateChunk {
+                        data,
+                        wire_len,
+                        was_compressed: true,
                     })
                 }
             }
-            Ok(Packet::Status(s)) if s.status_code == StatusCode::Eof => Ok(Vec::new()),
+            Ok(Packet::Status(s)) if s.status_code == StatusCode::Eof => Ok(ReadDeflateChunk {
+                data: Vec::new(),
+                wire_len: 0,
+                was_compressed: false,
+            }),
             Ok(Packet::Status(s)) => Err(SftpError::Status(s)),
             Ok(other) => Err(SftpError::UnexpectedBehavior(format!(
                 "unexpected reply to {READ_DEFLATE_EXT}: {other:?}"
             ))),
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => Ok(Vec::new()),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => Ok(ReadDeflateChunk {
+                data: Vec::new(),
+                wire_len: 0,
+                was_compressed: false,
+            }),
             Err(e) => Err(e),
         }
     }
@@ -944,15 +1059,7 @@ impl SftpConnector for MeshHarborSftpConnector {
                 expected: expected_host_key.clone(),
                 mismatch: mismatch.clone(),
             };
-            let config = Arc::new(russh::client::Config {
-                // Keepalives detect dead peers within ~30s while allowing long
-                // whole-file `hash-file@meshharbor.net` requests (up to 300s)
-                // on slow disks to finish without dropping a live SSH session.
-                keepalive_interval: Some(Duration::from_secs(10)),
-                keepalive_max: 3,
-                inactivity_timeout: Some(Duration::from_secs(330)),
-                ..Default::default()
-            });
+            let config = Arc::new(build_ssh_client_config(cp::args::is_constrained_host()));
             let mut handle = match russh::client::connect_stream(config, stream, handler).await {
                 Ok(h) => h,
                 Err(_) if mismatch.load(Ordering::SeqCst) => {
@@ -2293,6 +2400,18 @@ fn write_private_meta_in_stage(
     Ok(())
 }
 
+/// Offload synchronous metadata file write + `sync_all()` onto Tokio's blocking
+/// pool so async worker threads are never blocked by disk fsync latency.
+pub(crate) async fn write_private_meta_in_stage_async(
+    stage: Arc<PinnedStageDir>,
+    leaf: &'static str,
+    meta: DownloadMeta,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || write_private_meta_in_stage(&stage, leaf, &meta))
+        .await
+        .map_err(|e| anyhow!("join download meta checkpoint task: {e}"))?
+}
+
 /// Stream-hash `[0, prefix_len)` directly through an ALREADY-OPEN local handle.
 fn hash_handle_prefix(
     f: &mut std::fs::File,
@@ -2402,7 +2521,7 @@ pub(crate) async fn hash_remote_handle_range(
         label,
         start_offset,
         len,
-        DEFAULT_CONCURRENCY,
+        cp::args::default_concurrency(),
     )
     .await
 }
@@ -2523,7 +2642,7 @@ pub async fn upload_with_connector<C: SftpConnector>(
         preserve: false,
         compress: false,
         verify: false,
-        concurrency: DEFAULT_CONCURRENCY,
+        concurrency: cp::args::default_concurrency(),
         bw: None,
         remote_dst_raw: remote_dst_raw.to_string(),
         initial_resumed_from: None,
@@ -3305,7 +3424,12 @@ pub(crate) async fn upload_file_over_session(
             }
         }
     }
-    if let Err(e) = sftp.fsync(&handle).await {
+    // When the server advertises `commit-handle@meshharbor.net`, `commit-handle`
+    // performs the single authoritative `sync_all()` + atomic rename + parent-dir
+    // sync on the open handle; skip the redundant separate pre-commit `fsync`.
+    if !sftp.has_commit_handle
+        && let Err(e) = sftp.fsync(&handle).await
+    {
         let _ = sftp.close_handle(&handle).await;
         return Err(classify_sftp(e, "fsync remote partial"));
     }
@@ -3456,17 +3580,21 @@ pub(crate) async fn upload_file_over_session(
 /// Hash an already-open, validated local file handle from offset 0 to EOF
 /// without closing and reopening by pathname (prevents swap TOCTOU).
 fn hash_handle_sha256(f: &mut std::fs::File) -> Result<(u64, String)> {
+    const READBACK_BUF_SIZE: usize = 256 * 1024;
     f.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; READBACK_BUF_SIZE];
     let mut total = 0u64;
     loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
     }
     Ok((total, hex::encode(hasher.finalize())))
 }
@@ -3723,7 +3851,7 @@ pub(crate) struct DownloadFileState {
     pub remote_src: String,
     pub local_dst: PathBuf,
     pub local_stage_dir: PathBuf,
-    pub pinned_stage: PinnedStageDir,
+    pub pinned_stage: Arc<PinnedStageDir>,
     pub _local_lock: LocalLockGuard,
     pub preserve: bool,
     pub compress: bool,
@@ -3731,6 +3859,25 @@ pub(crate) struct DownloadFileState {
     pub concurrency: usize,
     pub bw: Option<Arc<cp::pipeline::BandwidthLimiter>>,
     pub initial_resumed_from: Option<u64>,
+    pub durable_offset: u64,
+}
+
+/// Open up to `desired_total_streams - 1` additional independent SFTP sessions
+/// for parallel ranged downloads. Any failure opening an extra session falls
+/// back gracefully to the sessions already established (at least 1).
+pub(crate) async fn open_extra_download_sessions<C: SftpConnector>(
+    connector: &mut C,
+    desired_total_streams: usize,
+) -> Vec<ConnectedSftp> {
+    let extra_needed = desired_total_streams.saturating_sub(1);
+    let mut extras = Vec::with_capacity(extra_needed);
+    for _ in 0..extra_needed {
+        match connector.connect().await {
+            Ok(c) => extras.push(c),
+            Err(_) => break,
+        }
+    }
+    extras
 }
 
 /// Resumable SFTP download with full-prefix & whole-source SHA-256 verification,
@@ -3740,6 +3887,36 @@ pub async fn download_with_connector<C: SftpConnector>(
     connector: &mut C,
     remote_src: &str,
     local_dst_raw: &Path,
+    max_retries: usize,
+    quiet: bool,
+    backoff_ms: &[u64],
+) -> Result<CpOutcome> {
+    download_with_connector_opts(
+        connector,
+        remote_src,
+        local_dst_raw,
+        cp::args::StreamsSpec::Auto,
+        false,
+        false,
+        cp::args::default_concurrency(),
+        None,
+        max_retries,
+        quiet,
+        backoff_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_with_connector_opts<C: SftpConnector>(
+    connector: &mut C,
+    remote_src: &str,
+    local_dst_raw: &Path,
+    streams: cp::args::StreamsSpec,
+    compress: bool,
+    verify: bool,
+    concurrency: usize,
+    bw: Option<Arc<cp::pipeline::BandwidthLimiter>>,
     max_retries: usize,
     quiet: bool,
     backoff_ms: &[u64],
@@ -3771,7 +3948,7 @@ pub async fn download_with_connector<C: SftpConnector>(
     let scope = connector.target_scope().to_string();
     let tag = part_tag("dn", &scope, remote_src, &local_dst.to_string_lossy());
     let local_stage_dir = local_stage_dir_path(&local_dst, &tag);
-    let pinned_stage = open_local_private_stage_dir_pinned(&local_stage_dir)?;
+    let pinned_stage = Arc::new(open_local_private_stage_dir_pinned(&local_stage_dir)?);
     let lock_file = local_lock_path(&tag)?;
     let local_lock = LocalLockGuard::acquire(&lock_file)?;
 
@@ -3782,15 +3959,17 @@ pub async fn download_with_connector<C: SftpConnector>(
         pinned_stage,
         _local_lock: local_lock,
         preserve: false,
-        compress: false,
-        verify: false,
-        concurrency: DEFAULT_CONCURRENCY,
-        bw: None,
+        compress,
+        verify,
+        concurrency: concurrency.clamp(1, 64),
+        bw,
         initial_resumed_from: None,
+        durable_offset: 0,
     };
 
     let mut reconnects = 0usize;
     let started = Instant::now();
+    let constrained = cp::args::is_constrained_host();
 
     for attempt in 0..=max_retries {
         if attempt > 0 {
@@ -3820,9 +3999,44 @@ pub async fn download_with_connector<C: SftpConnector>(
             }
         };
 
-        match download_file_over_session(&conn.sftp, &mut state, None).await {
+        let mut extra_conns = Vec::new();
+        if !constrained
+            && streams != cp::args::StreamsSpec::Fixed(1)
+            && let Ok(meta) = conn.sftp.stat(remote_src).await
+            && !meta.is_dir()
+            && let Some(file_size) = meta.size
+        {
+            let desired = streams.resolve_download_streams_with_concurrency(
+                file_size,
+                constrained,
+                state.concurrency,
+            );
+            if desired > 1 {
+                let remaining = file_size.saturating_sub(state.durable_offset);
+                let useful = remaining
+                    .div_ceil(cp::pipeline::MULTISTREAM_EXTENT_BYTES)
+                    .max(1) as usize;
+                let target = desired.min(useful);
+                if target > 1 {
+                    extra_conns = open_extra_download_sessions(connector, target).await;
+                }
+            }
+        }
+
+        let mut sftp_refs: Vec<&SftpClient> = Vec::with_capacity(1 + extra_conns.len());
+        sftp_refs.push(&conn.sftp);
+        for extra in &extra_conns {
+            sftp_refs.push(&extra.sftp);
+        }
+
+        let attempt_res = download_file_over_sessions(&sftp_refs, &mut state, None).await;
+        for extra in &extra_conns {
+            let _ = extra.sftp.close_session();
+        }
+        let _ = conn.sftp.close_session();
+
+        match attempt_res {
             Ok((total_size, sha256_hex)) => {
-                let _ = conn.sftp.close_session();
                 let resumed_from = state.initial_resumed_from.unwrap_or(0);
                 // Drop the pinned stage directory handle before removing the
                 // now-empty directory (required on Windows where an open dir
@@ -3838,11 +4052,9 @@ pub async fn download_with_connector<C: SftpConnector>(
                 });
             }
             Err(TransferAttemptErr::Fatal(e)) => {
-                let _ = conn.sftp.close_session();
                 return Err(e);
             }
             Err(TransferAttemptErr::Transient(e)) => {
-                let _ = conn.sftp.close_session();
                 if attempt >= max_retries {
                     return Err(e.context("download interrupted and exceeded max retries"));
                 }
@@ -3858,13 +4070,24 @@ pub(crate) async fn download_file_over_session(
     state: &mut DownloadFileState,
     progress: Option<(&cp::progress::ProgressTracker, usize)>,
 ) -> std::result::Result<(u64, String), TransferAttemptErr> {
+    download_file_over_sessions(&[sftp], state, progress).await
+}
+
+pub(crate) async fn download_file_over_sessions(
+    sftps: &[&SftpClient],
+    state: &mut DownloadFileState,
+    progress: Option<(&cp::progress::ProgressTracker, usize)>,
+) -> std::result::Result<(u64, String), TransferAttemptErr> {
     const PART_LEAF: &str = "data.part";
     const META_LEAF: &str = "data.part.meta";
-    let pinned_stage = &state.pinned_stage;
+    let primary = *sftps
+        .first()
+        .ok_or_else(|| TransferAttemptErr::Fatal(anyhow!("no SFTP session provided")))?;
+    let pinned_stage = state.pinned_stage.clone();
     let remote_src = state.remote_src.as_str();
     let local_part_label = pinned_stage.path.join(PART_LEAF);
 
-    let rmeta = sftp
+    let rmeta = primary
         .stat(remote_src)
         .await
         .map_err(|e| classify_sftp(e, "stat remote source"))?;
@@ -3878,21 +4101,31 @@ pub(crate) async fn download_file_over_session(
         .ok_or_else(|| TransferAttemptErr::Fatal(anyhow!("remote source size unknown")))?;
 
     // Open `data.part` ONCE strictly inside the pinned private stage directory
-    // WITHOUT pre-validation truncation. Inspect, hash any existing prefix,
-    // truncate/seek, write, verify whole-file SHA-256, and commit ALL through
-    // this exact single handle!
-    let mut std_local = pinned_stage
-        .open_private_file(PART_LEAF, true, true, true)
-        .map_err(TransferAttemptErr::Fatal)?;
-    let plen = std_local
-        .metadata()
-        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("fstat local partial: {e}")))?
-        .len();
+    // WITHOUT pre-validation truncation. Inspect, hash any existing prefix on
+    // resume, truncate/seek, write, verify whole-file SHA-256, and commit ALL
+    // through this exact single handle!
+    let stage_for_open = pinned_stage.clone();
+    let (mut std_local, plen, saved_meta) = tokio::task::spawn_blocking(move || {
+        let f = stage_for_open.open_private_file(PART_LEAF, true, true, true)?;
+        let plen = f
+            .metadata()
+            .map_err(|e| anyhow!("fstat local partial: {e}"))?
+            .len();
+        let saved = if plen > 0 {
+            read_bounded_meta_in_stage(&stage_for_open, META_LEAF)
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>((f, plen, saved))
+    })
+    .await
+    .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join open local partial: {e}")))?
+    .map_err(TransferAttemptErr::Fatal)?;
 
     let mut resume_offset: u64 = 0;
     let mut running_hasher = Sha256::new();
     if plen > 0
-        && let Some(saved) = read_bounded_meta_in_stage(pinned_stage, META_LEAF)
+        && let Some(saved) = saved_meta
         && saved.remote_size == total_size
         && saved.remote_mtime == rmeta.mtime
         && saved.prefix_bytes > 0
@@ -3901,11 +4134,19 @@ pub(crate) async fn download_file_over_session(
         && !saved.prefix_sha256.is_empty()
     {
         let candidate_len = saved.prefix_bytes;
-        if let Ok((local_prefix_sha, prefix_hasher)) =
-            hash_handle_prefix(&mut std_local, candidate_len, &local_part_label)
+        let label_for_hash = local_part_label.clone();
+        let (returned_file, prefix_res) = tokio::task::spawn_blocking(move || {
+            let mut f = std_local;
+            let res = hash_handle_prefix(&mut f, candidate_len, &label_for_hash);
+            (f, res)
+        })
+        .await
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join prefix hash task: {e}")))?;
+        std_local = returned_file;
+        if let Ok((local_prefix_sha, prefix_hasher)) = prefix_res
             && local_prefix_sha == saved.prefix_sha256
         {
-            let remote_prefix_sha = hash_remote_range(sftp, remote_src, 0, candidate_len)
+            let remote_prefix_sha = hash_remote_range(primary, remote_src, 0, candidate_len)
                 .await
                 .map_err(|e| classify_sftp(e, "verify remote prefix SHA-256 on resume"))?;
             if remote_prefix_sha == local_prefix_sha {
@@ -3919,6 +4160,7 @@ pub(crate) async fn download_file_over_session(
     if was_uninitialized_resume {
         state.initial_resumed_from = Some(resume_offset);
     }
+    state.durable_offset = resume_offset;
     if resume_offset > 0
         && let Some((prog, slot)) = progress
     {
@@ -3928,124 +4170,242 @@ pub(crate) async fn download_file_over_session(
         prog.advance_worker(slot, 0, resume_offset);
     }
 
-    std_local
-        .set_len(resume_offset)
-        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("truncate local partial: {e}")))?;
-    std_local
-        .seek(SeekFrom::Start(resume_offset))
-        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("seek local partial: {e}")))?;
-    let mut local_file = tokio::fs::File::from_std(std_local);
+    let std_local = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let mut f = std_local;
+        f.set_len(resume_offset).context("truncate local partial")?;
+        f.seek(SeekFrom::Start(resume_offset))
+            .context("seek local partial")?;
+        Ok(f)
+    })
+    .await
+    .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join truncate local partial: {e}")))?
+    .map_err(TransferAttemptErr::Fatal)?;
 
-    let checkpoint = |bytes: u64, hasher: &Sha256| -> Result<()> {
-        let meta = DownloadMeta {
-            remote_size: total_size,
-            remote_mtime: rmeta.mtime,
-            prefix_bytes: bytes,
-            prefix_sha256: if bytes > 0 {
-                hex::encode(hasher.clone().finalize())
-            } else {
-                String::new()
-            },
-        };
-        write_private_meta_in_stage(pinned_stage, META_LEAF, &meta)
+    let initial_meta = DownloadMeta {
+        remote_size: total_size,
+        remote_mtime: rmeta.mtime,
+        prefix_bytes: resume_offset,
+        prefix_sha256: if resume_offset > 0 {
+            hex::encode(running_hasher.clone().finalize())
+        } else {
+            String::new()
+        },
     };
-    checkpoint(resume_offset, &running_hasher).map_err(TransferAttemptErr::Fatal)?;
+    write_private_meta_in_stage_async(pinned_stage.clone(), META_LEAF, initial_meta)
+        .await
+        .map_err(TransferAttemptErr::Fatal)?;
 
-    let remote_handle = sftp
+    let primary_handle = primary
         .open(remote_src, OpenFlags::READ, FileAttributes::empty())
         .await
         .map_err(|e| classify_sftp(e, "open remote source"))?;
 
     let use_compress = state.compress && !cp::filters::is_already_compressed_path(remote_src);
-    let (_write_cursor, running_hasher, pipe_res) = cp::pipeline::pipelined_download_range(
-        sftp,
-        &remote_handle,
-        &mut local_file,
-        resume_offset,
-        total_size,
-        running_hasher,
-        state.concurrency,
-        use_compress,
-        state.bw.as_ref(),
-        progress,
-        META_CHECKPOINT_INTERVAL,
-        |bytes, h| checkpoint(bytes, h),
-    )
-    .await;
-    if let Err(err) = pipe_res {
-        let _ = sftp.close_handle(&remote_handle).await;
-        return Err(err);
+    let remaining = total_size.saturating_sub(resume_offset);
+    let max_useful_streams = remaining
+        .div_ceil(cp::pipeline::MULTISTREAM_EXTENT_BYTES)
+        .max(1) as usize;
+    let want_streams = sftps
+        .len()
+        .min(max_useful_streams)
+        .min(state.concurrency.max(1));
+
+    let mut open_sftps: Vec<&SftpClient> = Vec::with_capacity(want_streams);
+    let mut open_handles: Vec<String> = Vec::with_capacity(want_streams);
+    open_sftps.push(primary);
+    open_handles.push(primary_handle);
+
+    if want_streams > 1 {
+        for &sec_sftp in &sftps[1..want_streams] {
+            if let Ok(h) = sec_sftp
+                .open(remote_src, OpenFlags::READ, FileAttributes::empty())
+                .await
+            {
+                open_sftps.push(sec_sftp);
+                open_handles.push(h);
+            }
+        }
     }
 
-    // Probe 1 byte past `total_size` and fstat the retained remote handle to
-    // detect remote growth during download.
-    let trailing_probe = sftp
-        .read_chunk(&remote_handle, total_size, 1)
-        .await
-        .map_err(|e| {
-            let _ = sftp.close_handle(&remote_handle);
-            classify_sftp(e, "check EOF past remote source size")
+    let rmeta_mtime = rmeta.mtime;
+    let stage_for_cp = pinned_stage.clone();
+    let checkpoint_fn = move |bytes: u64, prefix_sha256: String| {
+        let stage_c = stage_for_cp.clone();
+        async move {
+            let meta = DownloadMeta {
+                remote_size: total_size,
+                remote_mtime: rmeta_mtime,
+                prefix_bytes: bytes,
+                prefix_sha256,
+            };
+            write_private_meta_in_stage_async(stage_c, META_LEAF, meta).await
+        }
+    };
+
+    let (offsets, running_hasher, std_part) = if open_sftps.len() >= 2 {
+        let file_arc = Arc::new(std_local);
+        let (offsets, running_hasher, pipe_res) = cp::pipeline::pipelined_download_multistream(
+            &open_sftps,
+            &open_handles,
+            file_arc.clone(),
+            resume_offset,
+            total_size,
+            running_hasher,
+            state.concurrency,
+            use_compress,
+            state.bw.as_ref(),
+            progress,
+            cp::pipeline::CheckpointPolicy::default(),
+            None,
+            checkpoint_fn,
+        )
+        .await;
+        state.durable_offset = offsets.durable_offset;
+
+        if let Err(err) = pipe_res {
+            for (sec_sftp, sec_h) in open_sftps.iter().zip(open_handles.iter()) {
+                let _ = sec_sftp.close_handle(sec_h).await;
+            }
+            return Err(err);
+        }
+
+        let std_part = Arc::try_unwrap(file_arc).map_err(|_| {
+            TransferAttemptErr::Fatal(anyhow!("multi-stream local file handle still shared at EOF"))
         })?;
-    let remote_fmeta = sftp.fstat(&remote_handle).await.ok();
-    let _ = sftp.close_handle(&remote_handle).await;
+        // Mandatory EOF durability sync before verification & atomic commit!
+        let std_part = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+            std_part.sync_all().context("fsync local partial")?;
+            Ok(std_part)
+        })
+        .await
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join EOF fsync: {e}")))?
+        .map_err(TransferAttemptErr::Fatal)?;
+        (offsets, running_hasher, std_part)
+    } else {
+        let mut local_file = tokio::fs::File::from_std(std_local);
+        let (offsets, running_hasher, pipe_res) = cp::pipeline::pipelined_download_range(
+            primary,
+            &open_handles[0],
+            &mut local_file,
+            resume_offset,
+            total_size,
+            running_hasher,
+            state.concurrency,
+            use_compress,
+            state.bw.as_ref(),
+            progress,
+            cp::pipeline::CheckpointPolicy::default(),
+            None,
+            checkpoint_fn,
+        )
+        .await;
+        state.durable_offset = offsets.durable_offset;
+        if let Err(err) = pipe_res {
+            let _ = primary.close_handle(&open_handles[0]).await;
+            return Err(err);
+        }
+
+        // Mandatory EOF durability sync before verification & atomic commit!
+        local_file
+            .flush()
+            .await
+            .map_err(|e| TransferAttemptErr::Fatal(anyhow!("flush local partial: {e}")))?;
+        local_file
+            .sync_all()
+            .await
+            .map_err(|e| TransferAttemptErr::Fatal(anyhow!("fsync local partial: {e}")))?;
+        let std_part = local_file.into_std().await;
+        (offsets, running_hasher, std_part)
+    };
+
+    // Select the first live SFTP session/handle (so even if stream 0 dropped
+    // mid-transfer while secondary streams stole and completed all extents,
+    // post-EOF verification completes in one attempt without reconnecting).
+    let mut live_idx: Option<usize> = None;
+    let mut trailing_probe = Vec::new();
+    let mut last_probe_err: Option<SftpError> = None;
+    for (idx, (sftp, h)) in open_sftps.iter().zip(open_handles.iter()).enumerate() {
+        match sftp.read_chunk(h, total_size, 1).await {
+            Ok(b) => {
+                live_idx = Some(idx);
+                trailing_probe = b;
+                break;
+            }
+            Err(e) if is_transient_sftp_err(&e) => {
+                let _ = sftp.close_handle(h).await;
+                last_probe_err = Some(e);
+            }
+            Err(e) => {
+                for (cs, ch) in open_sftps.iter().zip(open_handles.iter()) {
+                    let _ = cs.close_handle(ch).await;
+                }
+                return Err(classify_sftp(e, "check EOF past remote source size"));
+            }
+        }
+    }
+    let Some(live_idx) = live_idx else {
+        return Err(classify_sftp(
+            last_probe_err.unwrap_or(SftpError::Timeout),
+            "check EOF past remote source size",
+        ));
+    };
+    for (idx, (sftp, h)) in open_sftps.iter().zip(open_handles.iter()).enumerate() {
+        if idx != live_idx {
+            let _ = sftp.close_handle(h).await;
+        }
+    }
+    let live_sftp = open_sftps[live_idx];
+    let live_handle = &open_handles[live_idx];
+
+    let remote_fmeta = live_sftp.fstat(live_handle).await.ok();
     if !trailing_probe.is_empty()
         || remote_fmeta
             .as_ref()
             .and_then(|m| m.size)
             .is_some_and(|sz| sz != total_size)
     {
-        drop(local_file);
+        let _ = live_sftp.close_handle(live_handle).await;
+        drop(std_part);
         pinned_stage.unlink_leaf(PART_LEAF);
         pinned_stage.unlink_leaf(META_LEAF);
+        state.durable_offset = 0;
         return Err(TransferAttemptErr::Transient(anyhow!(
             "remote file grew during download; restarting cleanly"
         )));
     }
 
-    local_file
-        .flush()
-        .await
-        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("flush local partial: {e}")))?;
-    local_file
-        .sync_all()
-        .await
-        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("fsync local partial: {e}")))?;
-    let mut std_part = local_file.into_std().await;
-    let (final_local_len, disk_sha) =
-        hash_handle_sha256(&mut std_part).map_err(TransferAttemptErr::Fatal)?;
-    if final_local_len != total_size {
+    if offsets.verified_contiguous_offset != total_size {
+        let _ = live_sftp.close_handle(live_handle).await;
         drop(std_part);
         return Err(TransferAttemptErr::Transient(anyhow!(
-            "local partial size mismatch: expected {total_size}, got {final_local_len}"
+            "local partial verified offset mismatch: expected {total_size}, got verified={}",
+            offsets.verified_contiguous_offset
         )));
     }
 
-    let expected_sha = hex::encode(running_hasher.finalize());
-    if disk_sha != expected_sha {
-        drop(std_part);
-        pinned_stage.unlink_leaf(PART_LEAF);
-        pinned_stage.unlink_leaf(META_LEAF);
-        return Err(TransferAttemptErr::Transient(anyhow!(
-            "local partial SHA-256 verification failed before commit; restarting cleanly"
-        )));
-    }
+    let streamed_sha = hex::encode(running_hasher.finalize());
 
-    // Verify whole-source SHA-256 against the remote file AND re-stat after
-    // hashing so neither an interior edit nor remote growth can commit stale bytes.
-    let remote_whole_sha = hash_remote_range(sftp, remote_src, 0, total_size)
+    // Verify whole-source SHA-256 against the current remote pathname (`hash-file`
+    // or fresh pathname-opened handle fallback via `hash_remote_range`) AND re-stat
+    // after hashing so neither an interior edit nor an atomic same-size/same-mtime
+    // replacement can commit stale bytes from an old handle.
+    let _ = live_sftp.close_handle(live_handle).await;
+    let remote_whole_sha = hash_remote_range(live_sftp, remote_src, 0, total_size)
         .await
         .map_err(|e| classify_sftp(e, "verify remote whole-file SHA-256 before commit"))?;
-    let after_remote_meta = sftp
+
+    let after_remote_meta = live_sftp
         .stat(remote_src)
         .await
         .map_err(|e| classify_sftp(e, "re-stat remote source after whole-file hash"))?;
-    if remote_whole_sha != disk_sha
+    if remote_whole_sha != streamed_sha
         || after_remote_meta.size != Some(total_size)
         || after_remote_meta.mtime != rmeta.mtime
     {
         drop(std_part);
         pinned_stage.unlink_leaf(PART_LEAF);
         pinned_stage.unlink_leaf(META_LEAF);
+        state.durable_offset = 0;
         return Err(TransferAttemptErr::Transient(anyhow!(
             "remote file changed during download (SHA-256/size mismatch); restarting cleanly"
         )));
@@ -4058,20 +4418,84 @@ pub(crate) async fn download_file_over_session(
         None
     };
 
-    commit_local_atomic_with_opts(
-        std_part,
-        pinned_stage,
-        PART_LEAF,
-        &state.local_dst,
-        rmeta.permissions,
-        state.preserve,
-        preserve_times,
+    // Re-read the actual pinned on-disk bytes from the already-synced `std_part`
+    // handle inside `spawn_blocking` immediately before atomic commit so neither
+    // silent storage corruption nor a same-size in-place external mutation of
+    // `data.part` can bypass verification and replace `local_dst`.
+    let stage_for_commit = pinned_stage.clone();
+    let dst_for_commit = state.local_dst.clone();
+    let preserve = state.preserve;
+    let rmeta_perms = rmeta.permissions;
+    let verified_offset = offsets.verified_contiguous_offset;
+    let disk_sha = match tokio::task::spawn_blocking(
+        move || -> std::result::Result<String, TransferAttemptErr> {
+            let mut std_part = std_part;
+            let meta_len = std_part
+                .metadata()
+                .map_err(|e| {
+                    TransferAttemptErr::Fatal(anyhow!("fstat completed local partial: {e}"))
+                })?
+                .len();
+            if meta_len != total_size {
+                drop(std_part);
+                stage_for_commit.unlink_leaf(PART_LEAF);
+                stage_for_commit.unlink_leaf(META_LEAF);
+                return Err(TransferAttemptErr::Transient(anyhow!(
+                    "local partial size mismatch: expected {total_size}, got len={meta_len}, verified={verified_offset}"
+                )));
+            }
+            let (final_local_len, disk_sha) =
+                hash_handle_sha256(&mut std_part).map_err(TransferAttemptErr::Fatal)?;
+            if final_local_len != total_size {
+                drop(std_part);
+                stage_for_commit.unlink_leaf(PART_LEAF);
+                stage_for_commit.unlink_leaf(META_LEAF);
+                return Err(TransferAttemptErr::Transient(anyhow!(
+                    "local partial size mismatch: expected {total_size}, got len={final_local_len}, verified={verified_offset}"
+                )));
+            }
+            if disk_sha != remote_whole_sha || disk_sha != streamed_sha {
+                drop(std_part);
+                stage_for_commit.unlink_leaf(PART_LEAF);
+                stage_for_commit.unlink_leaf(META_LEAF);
+                return Err(TransferAttemptErr::Transient(anyhow!(
+                    "local partial SHA-256 verification failed before commit; restarting cleanly"
+                )));
+            }
+            commit_local_atomic_with_opts(
+                std_part,
+                &stage_for_commit,
+                PART_LEAF,
+                &dst_for_commit,
+                rmeta_perms,
+                preserve,
+                preserve_times,
+            )
+            .map_err(TransferAttemptErr::Fatal)?;
+            Ok(disk_sha)
+        },
     )
-    .map_err(TransferAttemptErr::Fatal)?;
+    .await
+    .map_err(|e| {
+        TransferAttemptErr::Fatal(anyhow!("join pre-commit verify and atomic local commit: {e}"))
+    })? {
+        Ok(sha) => sha,
+        Err(TransferAttemptErr::Transient(e)) => {
+            state.durable_offset = 0;
+            return Err(TransferAttemptErr::Transient(e));
+        }
+        Err(TransferAttemptErr::Fatal(e)) => return Err(TransferAttemptErr::Fatal(e)),
+    };
     pinned_stage.unlink_leaf(META_LEAF);
+    state.durable_offset = total_size;
 
+    // Explicit post-commit disk readback when `--verify` is requested!
     if state.verify {
-        let verified_sha = hash_file_sha256(&state.local_dst).map_err(TransferAttemptErr::Fatal)?;
+        let verify_dst = state.local_dst.clone();
+        let verified_sha = tokio::task::spawn_blocking(move || hash_file_sha256(&verify_dst))
+            .await
+            .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join post-commit --verify: {e}")))?
+            .map_err(TransferAttemptErr::Fatal)?;
         if verified_sha != disk_sha {
             return Err(TransferAttemptErr::Fatal(anyhow!(
                 "post-commit --verify SHA-256 mismatch on {}: expected {disk_sha}, got {verified_sha}",
@@ -4088,8 +4512,10 @@ pub(crate) mod tests {
     use super::*;
     use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Status, Version};
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use tokio::io::AsyncReadExt;
+
+    const FSYNC_EXT: &str = "fsync@openssh.com";
 
     #[test]
     fn parse_upload_and_download_plans() {
@@ -4153,6 +4579,7 @@ pub(crate) mod tests {
         advertise_posix_rename: bool,
         advertise_hash_file: bool,
         advertise_handle_ops: bool,
+        advertise_fsync: bool,
         advertise_statvfs: bool,
         advertise_deflate: bool,
         limits_override: Option<(u64, u64)>,
@@ -4174,6 +4601,7 @@ pub(crate) mod tests {
         posix_rename_calls: Arc<AtomicUsize>,
         hash_file_calls: Arc<AtomicUsize>,
         commit_handle_calls: Arc<AtomicUsize>,
+        fsync_calls: Arc<AtomicUsize>,
         remove_calls: Arc<AtomicUsize>,
         deflate_calls: Arc<AtomicUsize>,
         write_calls: Arc<AtomicUsize>,
@@ -4188,6 +4616,7 @@ pub(crate) mod tests {
             posix_rename_calls: Arc<AtomicUsize>,
             hash_file_calls: Arc<AtomicUsize>,
             commit_handle_calls: Arc<AtomicUsize>,
+            fsync_calls: Arc<AtomicUsize>,
             remove_calls: Arc<AtomicUsize>,
             deflate_calls: Arc<AtomicUsize>,
             write_calls: Arc<AtomicUsize>,
@@ -4202,6 +4631,7 @@ pub(crate) mod tests {
                 posix_rename_calls,
                 hash_file_calls,
                 commit_handle_calls,
+                fsync_calls,
                 remove_calls,
                 deflate_calls,
                 write_calls,
@@ -4381,6 +4811,9 @@ pub(crate) mod tests {
                     .insert(HASH_HANDLE_EXT.to_string(), "1".to_string());
                 v.extensions
                     .insert(COMMIT_HANDLE_EXT.to_string(), "1".to_string());
+            }
+            if self.opts.advertise_fsync {
+                v.extensions.insert(FSYNC_EXT.to_string(), "1".to_string());
             }
             if self.opts.advertise_statvfs {
                 v.extensions
@@ -4863,6 +5296,14 @@ pub(crate) mod tests {
                     russh_sftp::protocol::ExtendedReply { id, data: digest },
                 ));
             }
+            if request == FSYNC_EXT && self.opts.advertise_fsync {
+                let handle = decode_one_sftp_string(&data).ok_or(StatusCode::BadMessage)?;
+                let (f, _) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
+                f.flush().await.map_err(Self::map_err)?;
+                f.sync_all().await.map_err(Self::map_err)?;
+                self.fsync_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Packet::Status(Self::ok_status(id)));
+            }
             if request == COMMIT_HANDLE_EXT && self.opts.advertise_handle_ops {
                 let (handle, dest) = decode_two_sftp_strings(&data).ok_or(StatusCode::BadMessage)?;
                 let (mut f, src_full) = self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
@@ -4905,6 +5346,7 @@ pub(crate) mod tests {
         pub(crate) advertise_posix_rename: bool,
         pub(crate) advertise_hash_file: bool,
         pub(crate) advertise_handle_ops: bool,
+        pub(crate) advertise_fsync: bool,
         pub(crate) advertise_statvfs: bool,
         pub(crate) advertise_deflate: bool,
         pub(crate) limits_override: Option<(u64, u64)>,
@@ -4913,12 +5355,14 @@ pub(crate) mod tests {
         pub(crate) posix_rename_calls: Arc<AtomicUsize>,
         pub(crate) hash_file_calls: Arc<AtomicUsize>,
         pub(crate) commit_handle_calls: Arc<AtomicUsize>,
+        pub(crate) fsync_calls: Arc<AtomicUsize>,
         pub(crate) remove_calls: Arc<AtomicUsize>,
         pub(crate) deflate_calls: Arc<AtomicUsize>,
         pub(crate) write_calls: Arc<AtomicUsize>,
         pub(crate) fail_writes_with_failure: bool,
         pub(crate) fail_writes_after: Option<usize>,
         pub(crate) fail_symlink_op_unsupported: bool,
+        pub(crate) fail_connect_from_attempt: Option<usize>,
         pub(crate) modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
         pub(crate) on_attempt_start: Option<Box<dyn Fn(usize, &Path) + Send + Sync>>,
     }
@@ -4932,6 +5376,7 @@ pub(crate) mod tests {
                 advertise_posix_rename: true,
                 advertise_hash_file: true,
                 advertise_handle_ops: false,
+                advertise_fsync: false,
                 advertise_statvfs: false,
                 advertise_deflate: false,
                 limits_override: None,
@@ -4940,12 +5385,14 @@ pub(crate) mod tests {
                 posix_rename_calls: Arc::new(AtomicUsize::new(0)),
                 hash_file_calls: Arc::new(AtomicUsize::new(0)),
                 commit_handle_calls: Arc::new(AtomicUsize::new(0)),
+                fsync_calls: Arc::new(AtomicUsize::new(0)),
                 remove_calls: Arc::new(AtomicUsize::new(0)),
                 deflate_calls: Arc::new(AtomicUsize::new(0)),
                 write_calls: Arc::new(AtomicUsize::new(0)),
                 fail_writes_with_failure: false,
                 fail_writes_after: None,
                 fail_symlink_op_unsupported: false,
+                fail_connect_from_attempt: None,
                 modes: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 on_attempt_start: None,
             }
@@ -4960,6 +5407,13 @@ pub(crate) mod tests {
 
         async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
             let idx = self.attempt_idx.fetch_add(1, Ordering::SeqCst);
+            if let Some(limit) = self.fail_connect_from_attempt
+                && idx >= limit
+            {
+                return Err(ConnectFailure::Transient(anyhow!(
+                    "injected connection limit at attempt {idx}"
+                )));
+            }
             if let Some(ref hook) = self.on_attempt_start {
                 hook(idx, &self.remote_root);
             }
@@ -4972,6 +5426,7 @@ pub(crate) mod tests {
                 advertise_posix_rename: self.advertise_posix_rename,
                 advertise_hash_file: self.advertise_hash_file,
                 advertise_handle_ops: self.advertise_handle_ops,
+                advertise_fsync: self.advertise_fsync,
                 advertise_statvfs: self.advertise_statvfs,
                 advertise_deflate: self.advertise_deflate,
                 limits_override: self.limits_override,
@@ -4984,6 +5439,7 @@ pub(crate) mod tests {
             let calls = self.posix_rename_calls.clone();
             let hash_calls = self.hash_file_calls.clone();
             let commit_calls = self.commit_handle_calls.clone();
+            let fsync_calls = self.fsync_calls.clone();
             let remove_calls = self.remove_calls.clone();
             let deflate_calls = self.deflate_calls.clone();
             let write_calls = self.write_calls.clone();
@@ -4997,6 +5453,7 @@ pub(crate) mod tests {
                         calls,
                         hash_calls,
                         commit_calls,
+                        fsync_calls,
                         remove_calls,
                         deflate_calls,
                         write_calls,
@@ -5683,7 +6140,7 @@ pub(crate) mod tests {
         let prev_deflates = up_deflates.load(Ordering::SeqCst);
         let dn_dst = tmp.path().join("logs-dn.txt");
         let dn_stage_dir = local_stage_dir_path(&dn_dst, "t1");
-        let dn_pinned = open_local_private_stage_dir_pinned(&dn_stage_dir).unwrap();
+        let dn_pinned = Arc::new(open_local_private_stage_dir_pinned(&dn_stage_dir).unwrap());
         let dn_lock = LocalLockGuard::acquire(&local_lock_path("t1").unwrap()).unwrap();
         let mut dn_state = DownloadFileState {
             remote_src: "/logs.txt".into(),
@@ -5697,6 +6154,7 @@ pub(crate) mod tests {
             concurrency: 8,
             bw: None,
             initial_resumed_from: None,
+            durable_offset: 0,
         };
         let (dn_bytes, dn_sha) = download_file_over_session(&sess.sftp, &mut dn_state, None)
             .await
@@ -5908,7 +6366,7 @@ pub(crate) mod tests {
         // Now download with preserve=true into a fresh local path.
         let dn_dst = tmp.path().join("dn-script.sh");
         let dn_stage = local_stage_dir_path(&dn_dst, "pres");
-        let dn_pinned = open_local_private_stage_dir_pinned(&dn_stage).unwrap();
+        let dn_pinned = Arc::new(open_local_private_stage_dir_pinned(&dn_stage).unwrap());
         let dn_lock = LocalLockGuard::acquire(&local_lock_path("pres").unwrap()).unwrap();
         let mut dn_state = DownloadFileState {
             remote_src: "/script.sh".into(),
@@ -5922,6 +6380,7 @@ pub(crate) mod tests {
             concurrency: 4,
             bw: None,
             initial_resumed_from: None,
+            durable_offset: 0,
         };
         download_file_over_session(&sess.sftp, &mut dn_state, None)
             .await
@@ -6366,5 +6825,1450 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(tokio::fs::read(glob_dst.join("a.bin")).await.unwrap(), b"alpha-data");
         assert!(!glob_dst.join("keep.tmp").exists());
+    }
+
+    #[test]
+    fn ssh_client_config_scales_for_constrained_and_prefers_hw_aes_gcm() {
+        let normal = build_ssh_client_config(false);
+        assert_eq!(normal.window_size, 16 * 1024 * 1024);
+        assert_eq!(normal.maximum_packet_size, 65_535);
+        assert_eq!(normal.channel_buffer_size, 128);
+        assert_eq!(normal.limits.rekey_write_limit, 1024 * 1024 * 1024);
+        assert_eq!(normal.limits.rekey_read_limit, 1024 * 1024 * 1024);
+        assert_eq!(normal.limits.rekey_time_limit, Duration::from_secs(3600));
+
+        let constrained = build_ssh_client_config(true);
+        assert_eq!(constrained.window_size, 2 * 1024 * 1024);
+        assert_eq!(constrained.maximum_packet_size, 32_768);
+        assert_eq!(constrained.channel_buffer_size, 64);
+        assert_eq!(constrained.limits.rekey_write_limit, 1024 * 1024 * 1024);
+
+        let hw_ciphers = preferred_bulk_ciphers_for(true);
+        assert_eq!(
+            &hw_ciphers[..3],
+            &[
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+                russh::cipher::CHACHA20_POLY1305,
+            ]
+        );
+        let sw_ciphers = preferred_bulk_ciphers_for(false);
+        assert_eq!(
+            &sw_ciphers[..3],
+            &[
+                russh::cipher::CHACHA20_POLY1305,
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_skips_precommit_fsync_when_commit_handle_advertised_and_keeps_it_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+        let src = tmp.path().join("payload.bin");
+        let payload = vec![0x5Au8; 256 * 1024];
+        tokio::fs::write(&src, &payload).await.unwrap();
+
+        // 1. Server advertises both `commit-handle@meshharbor.net` and `fsync@openssh.com`:
+        //    upload must skip the redundant pre-commit `fsync` round-trip.
+        let mut conn_with_commit = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        conn_with_commit.advertise_handle_ops = true;
+        conn_with_commit.advertise_fsync = true;
+        let out1 = upload_with_connector(&mut conn_with_commit, &src, "/with_commit.bin", 0, true, &[])
+            .await
+            .unwrap();
+        assert_eq!(out1.bytes, payload.len() as u64);
+        assert_eq!(conn_with_commit.commit_handle_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            conn_with_commit.fsync_calls.load(Ordering::SeqCst),
+            0,
+            "must skip redundant pre-commit fsync@openssh.com when commit-handle is advertised"
+        );
+
+        // 2. Server advertises `fsync@openssh.com` WITHOUT `commit-handle@meshharbor.net`:
+        //    upload must keep calling `fsync@openssh.com` before close+rename.
+        let mut conn_no_commit = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        conn_no_commit.advertise_handle_ops = false;
+        conn_no_commit.advertise_fsync = true;
+        let out2 = upload_with_connector(&mut conn_no_commit, &src, "/no_commit.bin", 0, true, &[])
+            .await
+            .unwrap();
+        assert_eq!(out2.bytes, payload.len() as u64);
+        assert_eq!(conn_no_commit.commit_handle_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            conn_no_commit.fsync_calls.load(Ordering::SeqCst),
+            1,
+            "must preserve pre-commit fsync@openssh.com when commit-handle is absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_checkpoint_failure_preserves_durable_offset_and_cancels_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 73) % 251) as u8).collect();
+        tokio::fs::write(remote_root.join("big.bin"), &payload).await.unwrap();
+
+        let mut conn = FaultySftpConnector::new(remote_root.clone(), vec![None, None]);
+        let connected = conn.connect().await.unwrap();
+        let handle = connected
+            .sftp
+            .open("/big.bin", OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap();
+
+        // 1. Checkpoint callback fails on the 2nd checkpoint -> `durable_offset` must stay at the 1st!
+        let part1 = tmp.path().join("part1.bin");
+        let mut f1 = tokio::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&part1)
+            .await
+            .unwrap();
+        let policy = cp::pipeline::CheckpointPolicy {
+            early_bytes: 256 * 1024,
+            steady_bytes: 256 * 1024,
+            steady_interval: Duration::from_secs(60),
+        };
+        let cp_calls = Arc::new(AtomicUsize::new(0));
+        let cp_calls_c = cp_calls.clone();
+        let (offsets, _hasher, res) = cp::pipeline::pipelined_download_range(
+            &connected.sftp,
+            &handle,
+            &mut f1,
+            0,
+            payload.len() as u64,
+            Sha256::new(),
+            8,
+            false,
+            None,
+            None,
+            policy,
+            None,
+            move |_bytes, _sha| {
+                let n = cp_calls_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(())
+                    } else {
+                        Err(anyhow!("injected metadata persistence failure"))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(res.is_err(), "checkpoint persistence failure must fail transfer");
+        assert!(offsets.durable_offset >= 256 * 1024);
+        assert!(
+            offsets.durable_offset < offsets.verified_contiguous_offset,
+            "failed checkpoint must NEVER advance durable_offset (durable={} verified={})",
+            offsets.durable_offset,
+            offsets.verified_contiguous_offset
+        );
+        let _ = connected.sftp.close_handle(&handle).await;
+        let _ = connected.sftp.close_session();
+
+        // 2. Cancellation triggers best-effort final checkpoint and stops promptly.
+        let connected2 = conn.connect().await.unwrap();
+        let handle2 = connected2
+            .sftp
+            .open("/big.bin", OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap();
+        let part2 = tmp.path().join("part2.bin");
+        let mut f2 = tokio::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&part2)
+            .await
+            .unwrap();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_c = cancel.clone();
+        let persisted = Arc::new(AtomicU64::new(0));
+        let persisted_c = persisted.clone();
+        let (offsets2, _hasher2, res2) = cp::pipeline::pipelined_download_range(
+            &connected2.sftp,
+            &handle2,
+            &mut f2,
+            0,
+            payload.len() as u64,
+            Sha256::new(),
+            4,
+            false,
+            None,
+            None,
+            cp::pipeline::CheckpointPolicy {
+                early_bytes: 128 * 1024,
+                steady_bytes: 16 * 1024 * 1024,
+                steady_interval: Duration::from_secs(60),
+            },
+            Some(&cancel),
+            move |bytes, _sha| {
+                persisted_c.store(bytes, Ordering::SeqCst);
+                // Cancel right after the early checkpoint fires.
+                cancel_c.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert!(res2.is_err(), "cancelled download must return error");
+        assert!(offsets2.durable_offset >= 128 * 1024);
+        assert_eq!(offsets2.durable_offset, persisted.load(Ordering::SeqCst));
+        let _ = connected2.sftp.close_handle(&handle2).await;
+        let _ = connected2.sftp.close_session();
+    }
+
+    #[tokio::test]
+    async fn multistream_ranged_download_work_stealing_drop_recovery_bwlimit_resume_and_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        // Build a 10 MiB deterministic file (>= 8 MiB threshold for explicit `--streams 4`).
+        let file_size: usize = 10 * 1024 * 1024;
+        let mut payload = vec![0u8; file_size];
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        for (idx, chunk) in payload.chunks_mut(4096).enumerate() {
+            if idx % 3 == 0 {
+                // Compressible segment
+                chunk.fill((idx % 251) as u8);
+            } else {
+                // Pseudo-random incompressible segment
+                for b in chunk.iter_mut() {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (state >> 56) as u8;
+                }
+            }
+        }
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        tokio::fs::write(remote_root.join("large.bin"), &payload).await.unwrap();
+
+        // Case A: 4-stream ranged download where stream #1 drops mid-transfer ->
+        // surviving streams steal remaining 4 MiB extents and finish with 0 reconnects!
+        let dst_a = tmp.path().join("out_a.bin");
+        let mut conn_a = FaultySftpConnector::new(
+            remote_root.clone(),
+            vec![None, Some(96 * 1024), None, None],
+        );
+        conn_a.advertise_handle_ops = true;
+        conn_a.advertise_deflate = true;
+        let out_a = download_with_connector_opts(
+            &mut conn_a,
+            "/large.bin",
+            &dst_a,
+            cp::args::StreamsSpec::Fixed(4),
+            true,
+            true, // `--verify` post-commit disk readback!
+            16,
+            None,
+            2,
+            true,
+            &[0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_a.bytes, file_size as u64);
+        assert_eq!(out_a.sha256_hex, expected_sha);
+        assert_eq!(out_a.reconnects, 0, "work-stealing should finish without outer reconnect");
+        assert!(
+            conn_a.attempt_idx.load(Ordering::SeqCst) >= 3,
+            "expected multiple parallel streams to open (got {})",
+            conn_a.attempt_idx.load(Ordering::SeqCst)
+        );
+        assert_eq!(tokio::fs::read(&dst_a).await.unwrap(), payload);
+
+        // Case B: Stream #0 (the primary stream!) drops after reading one chunk ->
+        // surviving secondary streams finish stealing all extents AND live-session
+        // failover completes EOF verification with 0 outer reconnects!
+        let dst_b = tmp.path().join("out_b.bin");
+        let mut conn_b = FaultySftpConnector::new(
+            remote_root.clone(),
+            vec![Some(192 * 1024), None, None, None],
+        );
+        conn_b.advertise_handle_ops = true;
+        let out_b = download_with_connector_opts(
+            &mut conn_b,
+            "/large.bin",
+            &dst_b,
+            cp::args::StreamsSpec::Fixed(4),
+            false,
+            false,
+            16,
+            None,
+            2,
+            true,
+            &[0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_b.bytes, file_size as u64);
+        assert_eq!(out_b.sha256_hex, expected_sha);
+        assert_eq!(out_b.reconnects, 0, "primary stream drop must fail over seamlessly");
+        assert_eq!(tokio::fs::read(&dst_b).await.unwrap(), payload);
+
+        // Case C: Shared `--bwlimit` across 4 streams finishes byte-exact.
+        let dst_c = tmp.path().join("out_c.bin");
+        let mut conn_c = FaultySftpConnector::new(remote_root.clone(), vec![None; 4]);
+        let bw = Some(Arc::new(cp::pipeline::BandwidthLimiter::new(
+            512 * 1024 * 1024,
+        )));
+        let out_c = download_with_connector_opts(
+            &mut conn_c,
+            "/large.bin",
+            &dst_c,
+            cp::args::StreamsSpec::Fixed(4),
+            false,
+            false,
+            16,
+            bw,
+            1,
+            true,
+            &[0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_c.bytes, file_size as u64);
+        assert_eq!(out_c.sha256_hex, expected_sha);
+
+        // Case D: Resume compatibility with v7.1 `data.part` + `data.part.meta`
+        // (`durable_offset` = 2 MiB) in multi-stream mode!
+        let dst_d = tmp.path().join("out_d.bin");
+        let mut conn_d = FaultySftpConnector::new(remote_root.clone(), vec![None; 4]);
+        let scope_d = conn_d.target_scope().to_string();
+        let tag_d = part_tag("dn", &scope_d, "/large.bin", &dst_d.to_string_lossy());
+        let stage_d = local_stage_dir_path(&dst_d, &tag_d);
+        let pinned_d = open_local_private_stage_dir_pinned(&stage_d).unwrap();
+        let prefix_len: usize = 2 * 1024 * 1024;
+        {
+            let mut pf = pinned_d.open_private_file("data.part", true, true, true).unwrap();
+            // Write valid 2 MiB prefix PLUS 64 KiB of uncheckpointed dirty garbage tail
+            // to prove multi-stream resume truncates to `durable_offset` (`prefix_bytes`)!
+            pf.write_all(&payload[..prefix_len]).unwrap();
+            pf.write_all(&vec![0xEEu8; 64 * 1024]).unwrap();
+            pf.sync_all().unwrap();
+        }
+        let remote_mtime = std::fs::metadata(remote_root.join("large.bin"))
+            .unwrap()
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u32::try_from(d.as_secs()).ok());
+        write_private_meta_in_stage(
+            &pinned_d,
+            "data.part.meta",
+            &DownloadMeta {
+                remote_size: file_size as u64,
+                remote_mtime,
+                prefix_bytes: prefix_len as u64,
+                prefix_sha256: hex::encode(Sha256::digest(&payload[..prefix_len])),
+            },
+        )
+        .unwrap();
+        drop(pinned_d);
+
+        let out_d = download_with_connector_opts(
+            &mut conn_d,
+            "/large.bin",
+            &dst_d,
+            cp::args::StreamsSpec::Fixed(4),
+            false,
+            true,
+            16,
+            None,
+            1,
+            true,
+            &[0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_d.bytes, file_size as u64);
+        assert_eq!(out_d.resumed_from, prefix_len as u64);
+        assert_eq!(out_d.sha256_hex, expected_sha);
+        assert_eq!(tokio::fs::read(&dst_d).await.unwrap(), payload);
+
+        // Case E: Extra connections fail (e.g. server session limit) -> graceful fallback to 1 stream!
+        let dst_e = tmp.path().join("out_e.bin");
+        let mut conn_e = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        conn_e.fail_connect_from_attempt = Some(1);
+        let out_e = download_with_connector_opts(
+            &mut conn_e,
+            "/large.bin",
+            &dst_e,
+            cp::args::StreamsSpec::Fixed(4),
+            false,
+            false,
+            16,
+            None,
+            0,
+            true,
+            &[0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_e.bytes, file_size as u64);
+        assert_eq!(out_e.sha256_hex, expected_sha);
+        assert_eq!(tokio::fs::read(&dst_e).await.unwrap(), payload);
+    }
+
+    fn test_anchor_bytes_type<T>(_anchor: &T, val: T) -> T {
+        val
+    }
+
+    async fn test_read_sftp_packet<R: tokio::io::AsyncRead + Unpin>(
+        input: &mut R,
+    ) -> Option<russh_sftp::protocol::Packet> {
+        let len = input.read_u32().await.ok()? as usize;
+        if len == 0 || len > 1024 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        input.read_exact(&mut buf).await.ok()?;
+        let anchor = russh_sftp::ser::to_bytes(&0u8).ok()?;
+        let mut bytes = test_anchor_bytes_type(&anchor, buf.into());
+        russh_sftp::protocol::Packet::try_from(&mut bytes).ok()
+    }
+
+    async fn test_write_sftp_packet<W: tokio::io::AsyncWrite + Unpin>(
+        output: &mut W,
+        pkt: russh_sftp::protocol::Packet,
+    ) -> bool {
+        let Ok(anchor) = russh_sftp::ser::to_bytes(&0u8) else {
+            return false;
+        };
+        let Ok(bytes) = TryFrom::try_from(pkt) else {
+            return false;
+        };
+        let bytes = test_anchor_bytes_type(&anchor, bytes);
+        output.write_all(&bytes).await.is_ok() && output.flush().await.is_ok()
+    }
+
+    fn test_sftp_version_with_limits(
+        max_read: u64,
+        advertise_hash_handle: bool,
+    ) -> russh_sftp::protocol::Packet {
+        let mut ver = Version::new();
+        ver.extensions
+            .insert(russh_sftp::extensions::LIMITS.to_string(), "1".to_string());
+        if advertise_hash_handle {
+            ver.extensions
+                .insert(HASH_HANDLE_EXT.to_string(), "1".to_string());
+        }
+        let _ = max_read;
+        russh_sftp::protocol::Packet::Version(ver)
+    }
+
+    #[tokio::test]
+    async fn reorder_cap_delayed_short_first_chunk_completes_without_truncation_for_download_stdout_and_hash() {
+        use russh_sftp::extensions::LimitsExtension;
+        use russh_sftp::protocol::Packet;
+
+        // 5 MiB deterministic payload with a 4 MiB (CONSTRAINED_MAX_REORDER_BYTES) reorder cap.
+        let file_size: usize = 5 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..file_size)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 9)) & 0xff) as u8)
+                .collect(),
+        );
+        let expected_sha = hex::encode(Sha256::digest(&*payload));
+
+        let spawn_delayed_short_server = |payload: Arc<Vec<u8>>| {
+            let delayed_triggered = Arc::new(AtomicBool::new(false));
+            let gap_dispatched = Arc::new(AtomicBool::new(false));
+            let dt = delayed_triggered.clone();
+            let gd = gap_dispatched.clone();
+            let (client_io, mut server_io) = tokio::io::duplex(2 * 1024 * 1024);
+            tokio::spawn(async move {
+                let mut delayed_first: Option<(u32, u32)> = None;
+                let mut ooo_bytes_sent: usize = 0;
+                while let Some(pkt) = test_read_sftp_packet(&mut server_io).await {
+                    match pkt {
+                        Packet::Init(_) => {
+                            if !test_write_sftp_packet(
+                                &mut server_io,
+                                test_sftp_version_with_limits(256 * 1024, false),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Packet::Extended(ext) if ext.request == russh_sftp::extensions::LIMITS => {
+                            let lim = LimitsExtension {
+                                max_packet_len: 512 * 1024,
+                                max_read_len: 256 * 1024,
+                                max_write_len: 256 * 1024,
+                                max_open_handles: 64,
+                            };
+                            let data = russh_sftp::ser::to_bytes(&lim).unwrap().to_vec();
+                            let rep = Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                                id: ext.id,
+                                data,
+                            });
+                            if !test_write_sftp_packet(&mut server_io, rep).await {
+                                break;
+                            }
+                        }
+                        Packet::Stat(req) => {
+                            let attrs = FileAttributes {
+                                size: Some(payload.len() as u64),
+                                permissions: Some(0o100644),
+                                mtime: Some(1_700_000_000),
+                                ..FileAttributes::empty()
+                            };
+                            if !test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Attrs(Attrs { id: req.id, attrs }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Packet::Open(req) => {
+                            if !test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Handle(Handle {
+                                    id: req.id,
+                                    handle: "h1".into(),
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Packet::Close(req) => {
+                            let _ = test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Status(Status {
+                                    id: req.id,
+                                    status_code: StatusCode::Ok,
+                                    error_message: "Ok".into(),
+                                    language_tag: "en-US".into(),
+                                }),
+                            )
+                            .await;
+                        }
+                        Packet::Read(req) => {
+                            let off = req.offset as usize;
+                            let want = req.len as usize;
+                            // Hold the first chunk at offset 0 until >= 4 MiB of later chunks
+                            // have filled the client's 4 MiB reorder buffer, then reply SHORT (64 KiB)!
+                            if off == 0 && !dt.load(Ordering::SeqCst) && delayed_first.is_none() {
+                                delayed_first = Some((req.id, req.len));
+                                continue;
+                            }
+                            if off == 64 * 1024 && dt.load(Ordering::SeqCst) {
+                                gd.store(true, Ordering::SeqCst);
+                            }
+                            if off >= payload.len() {
+                                let _ = test_write_sftp_packet(
+                                    &mut server_io,
+                                    Packet::Status(Status {
+                                        id: req.id,
+                                        status_code: StatusCode::Eof,
+                                        error_message: "EOF".into(),
+                                        language_tag: "en-US".into(),
+                                    }),
+                                )
+                                .await;
+                                continue;
+                            }
+                            let end = off.saturating_add(want).min(payload.len());
+                            let data = payload[off..end].to_vec();
+                            if delayed_first.is_some() {
+                                ooo_bytes_sent += data.len();
+                            }
+                            if !test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Data(Data { id: req.id, data }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            if ooo_bytes_sent >= cp::pipeline::CONSTRAINED_MAX_REORDER_BYTES
+                                && let Some((first_id, _)) = delayed_first.take()
+                            {
+                                dt.store(true, Ordering::SeqCst);
+                                let short_first = payload[..64 * 1024].to_vec();
+                                if !test_write_sftp_packet(
+                                    &mut server_io,
+                                    Packet::Data(Data {
+                                        id: first_id,
+                                        data: short_first,
+                                    }),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        other => {
+                            let id = other.get_request_id();
+                            let _ = test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Status(Status {
+                                    id,
+                                    status_code: StatusCode::OpUnsupported,
+                                    error_message: "unsupported".into(),
+                                    language_tag: "en-US".into(),
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
+            (client_io, delayed_triggered, gap_dispatched)
+        };
+
+        // 1. Pipelined file download (`pipelined_download_range`)
+        let tmp = tempfile::tempdir().unwrap();
+        let (io1, dt1, gd1) = spawn_delayed_short_server(payload.clone());
+        let sftp1 = SftpClient::init(io1, Some(10)).await.unwrap();
+        let h1 = sftp1
+            .open("/big.bin", OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap();
+        let dl_path = tmp.path().join("dl.part");
+        let mut dl_file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&dl_path)
+            .await
+            .unwrap();
+        let (offsets, hasher, res) = cp::pipeline::with_test_reorder_cap(
+            cp::pipeline::CONSTRAINED_MAX_REORDER_BYTES,
+            cp::pipeline::pipelined_download_range(
+                &sftp1,
+                &h1,
+                &mut dl_file,
+                0,
+                file_size as u64,
+                Sha256::new(),
+                32,
+                false,
+                None,
+                None,
+                cp::pipeline::CheckpointPolicy::default(),
+                None,
+                |_bytes, _sha| async { Ok(()) },
+            ),
+        )
+        .await;
+        res.expect("pipelined_download_range must not truncate under full 4 MiB reorder cap");
+        assert!(dt1.load(Ordering::SeqCst), "delayed short first chunk must have triggered");
+        assert!(gd1.load(Ordering::SeqCst), "cursor gap at 64 KiB must have dispatched while reorder buffer was full");
+        assert_eq!(offsets.verified_contiguous_offset, file_size as u64);
+        assert_eq!(hex::encode(hasher.finalize()), expected_sha);
+        drop(dl_file);
+        assert_eq!(tokio::fs::read(&dl_path).await.unwrap(), *payload);
+        let _ = sftp1.close_handle(&h1).await;
+
+        // 2. Stdout streaming (`download_writer_over_session`)
+        let (io2, dt2, gd2) = spawn_delayed_short_server(payload.clone());
+        let sftp2 = SftpClient::init(io2, Some(10)).await.unwrap();
+        let mut out_buf = Vec::new();
+        let progress = cp::progress::ProgressTracker::new(cp::args::ProgressMode::None, 1, file_size as u64);
+        let (stdout_len, stdout_sha) = cp::pipeline::with_test_reorder_cap(
+            cp::pipeline::CONSTRAINED_MAX_REORDER_BYTES,
+            cp::sync::download_writer_over_session(
+                &sftp2,
+                "/big.bin",
+                false,
+                32,
+                None,
+                &progress,
+                &mut out_buf,
+            ),
+        )
+        .await
+        .expect("stdout stream must not truncate under full 4 MiB reorder cap");
+        assert!(dt2.load(Ordering::SeqCst));
+        assert!(gd2.load(Ordering::SeqCst));
+        assert_eq!(stdout_len, file_size as u64);
+        assert_eq!(stdout_sha, expected_sha);
+        assert_eq!(out_buf, *payload);
+
+        // 3. Fallback streaming hash (`hash_remote_handle_pipelined`)
+        let (io3, dt3, gd3) = spawn_delayed_short_server(payload.clone());
+        let sftp3 = SftpClient::init(io3, Some(10)).await.unwrap();
+        let h3 = sftp3
+            .open("/big.bin", OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap();
+        let fallback_sha = cp::pipeline::with_test_reorder_cap(
+            cp::pipeline::CONSTRAINED_MAX_REORDER_BYTES,
+            cp::pipeline::hash_remote_handle_pipelined(
+                &sftp3,
+                &h3,
+                "/big.bin",
+                0,
+                file_size as u64,
+                32,
+            ),
+        )
+        .await
+        .expect("fallback hash must not truncate under full 4 MiB reorder cap");
+        assert!(dt3.load(Ordering::SeqCst));
+        assert!(gd3.load(Ordering::SeqCst));
+        assert_eq!(fallback_sha, expected_sha);
+        let _ = sftp3.close_handle(&h3).await;
+    }
+
+    #[tokio::test]
+    async fn multistream_out_of_order_chunk_b_before_a_worker_drop_never_overwrites_verified_bytes() {
+        use russh_sftp::extensions::LimitsExtension;
+        use russh_sftp::protocol::Packet;
+
+        // Single 4 MiB extent with 256 KiB chunks:
+        // Stream #0 receives chunk B [256K..512K) BEFORE chunk A [0..256K), writes chunk B
+        // to disk and marks it in both ext_tracker and coord tracker, then drops when chunk C
+        // [512K..768K) is requested (leaving chunk A missing!).
+        // Replacement Stream #1 steals ONLY unwritten gaps [0..256K) and [512K..4M) and MUST
+        // NEVER request or overwrite [256K..512K)!
+        let file_size: usize = 4 * 1024 * 1024;
+        let payload_v1: Arc<Vec<u8>> = Arc::new(
+            (0..file_size)
+                .map(|i| ((i.wrapping_mul(97) ^ (i >> 8)) & 0xff) as u8)
+                .collect(),
+        );
+        let expected_sha = hex::encode(Sha256::digest(&*payload_v1));
+
+        let stream0_dropped_after_b = Arc::new(AtomicBool::new(false));
+        let stream1_touched_chunk_b = Arc::new(AtomicBool::new(false));
+
+        // Stream #0 server: serves [256K..512K) immediately while holding [0..256K), then
+        // drops the instant [512K..768K) arrives (proving [256K..512K) pwrite + mark_acked finished!).
+        let (c0, mut s0) = tokio::io::duplex(1024 * 1024);
+        let p0 = payload_v1.clone();
+        let dropped_flag = stream0_dropped_after_b.clone();
+        tokio::spawn(async move {
+            let mut held_a = false;
+            let mut served_b = false;
+            while let Some(pkt) = test_read_sftp_packet(&mut s0).await {
+                match pkt {
+                    Packet::Init(_) => {
+                        if !test_write_sftp_packet(&mut s0, test_sftp_version_with_limits(256 * 1024, false)).await {
+                            break;
+                        }
+                    }
+                    Packet::Extended(ext) if ext.request == russh_sftp::extensions::LIMITS => {
+                        let lim = LimitsExtension {
+                            max_packet_len: 512 * 1024,
+                            max_read_len: 256 * 1024,
+                            max_write_len: 256 * 1024,
+                            max_open_handles: 64,
+                        };
+                        let rep = Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                            id: ext.id,
+                            data: russh_sftp::ser::to_bytes(&lim).unwrap().to_vec(),
+                        });
+                        if !test_write_sftp_packet(&mut s0, rep).await {
+                            break;
+                        }
+                    }
+                    Packet::Open(req) => {
+                        if !test_write_sftp_packet(
+                            &mut s0,
+                            Packet::Handle(Handle {
+                                id: req.id,
+                                handle: "h0".into(),
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Read(req) => {
+                        if req.offset == 0 && !held_a {
+                            held_a = true;
+                            continue;
+                        }
+                        if req.offset == 256 * 1024 && !served_b {
+                            served_b = true;
+                            let end = (req.offset as usize + req.len as usize).min(p0.len());
+                            let data = p0[req.offset as usize..end].to_vec();
+                            if !test_write_sftp_packet(
+                                &mut s0,
+                                Packet::Data(Data { id: req.id, data }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if served_b {
+                            // Stream #0 already wrote & acked chunk B [256K..512K) and now issued
+                            // its next pipelined read while chunk A [0..256K) is still missing -> drop!
+                            dropped_flag.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    Packet::Close(req) => {
+                        let _ = test_write_sftp_packet(
+                            &mut s0,
+                            Packet::Status(Status {
+                                id: req.id,
+                                status_code: StatusCode::Ok,
+                                error_message: "Ok".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                    other => {
+                        let _ = test_write_sftp_packet(
+                            &mut s0,
+                            Packet::Status(Status {
+                                id: other.get_request_id(),
+                                status_code: StatusCode::OpUnsupported,
+                                error_message: "unsupported".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            drop(s0);
+        });
+
+        // Stream #1 server (replacement worker): poisons [256K..512K) with 0xEE if EVER
+        // requested again, proving NO byte in [256K..512K) is ever re-fetched or overwritten!
+        let (c1, mut s1) = tokio::io::duplex(1024 * 1024);
+        let p1 = payload_v1.clone();
+        let touched_b = stream1_touched_chunk_b.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = test_read_sftp_packet(&mut s1).await {
+                match pkt {
+                    Packet::Init(_) => {
+                        if !test_write_sftp_packet(&mut s1, test_sftp_version_with_limits(256 * 1024, false)).await {
+                            break;
+                        }
+                    }
+                    Packet::Extended(ext) if ext.request == russh_sftp::extensions::LIMITS => {
+                        let lim = LimitsExtension {
+                            max_packet_len: 512 * 1024,
+                            max_read_len: 256 * 1024,
+                            max_write_len: 256 * 1024,
+                            max_open_handles: 64,
+                        };
+                        let rep = Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                            id: ext.id,
+                            data: russh_sftp::ser::to_bytes(&lim).unwrap().to_vec(),
+                        });
+                        if !test_write_sftp_packet(&mut s1, rep).await {
+                            break;
+                        }
+                    }
+                    Packet::Open(req) => {
+                        if !test_write_sftp_packet(
+                            &mut s1,
+                            Packet::Handle(Handle {
+                                id: req.id,
+                                handle: "h1".into(),
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Read(req) => {
+                        let start = req.offset as usize;
+                        let end = start.saturating_add(req.len as usize).min(p1.len());
+                        let data = if start < 512 * 1024 && end > 256 * 1024 {
+                            touched_b.store(true, Ordering::SeqCst);
+                            vec![0xEE; end - start]
+                        } else {
+                            p1[start..end].to_vec()
+                        };
+                        if !test_write_sftp_packet(
+                            &mut s1,
+                            Packet::Data(Data { id: req.id, data }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Close(req) => {
+                        let _ = test_write_sftp_packet(
+                            &mut s1,
+                            Packet::Status(Status {
+                                id: req.id,
+                                status_code: StatusCode::Ok,
+                                error_message: "Ok".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                    other => {
+                        let _ = test_write_sftp_packet(
+                            &mut s1,
+                            Packet::Status(Status {
+                                id: other.get_request_id(),
+                                status_code: StatusCode::OpUnsupported,
+                                error_message: "unsupported".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+
+        let sftp0 = SftpClient::init(c0, Some(10)).await.unwrap();
+        let sftp1 = SftpClient::init(c1, Some(10)).await.unwrap();
+        let h0 = sftp0
+            .open("/target.bin", OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap();
+        let h1 = sftp1
+            .open("/target.bin", OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let part_path = tmp.path().join("data.part");
+        let std_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .unwrap();
+        let file_arc = Arc::new(std_file);
+
+        // concurrency = 4 across 2 streams => 2 requests/stream so Stream #0 issues
+        // [0..256K) and [256K..512K) concurrently!
+        let (offsets, hasher, res) = cp::pipeline::pipelined_download_multistream(
+            &[&sftp0, &sftp1],
+            &[h0, h1],
+            file_arc.clone(),
+            0,
+            file_size as u64,
+            Sha256::new(),
+            4,
+            false,
+            None,
+            None,
+            cp::pipeline::CheckpointPolicy::default(),
+            None,
+            |_bytes, _sha| async { Ok(()) },
+        )
+        .await;
+
+        res.expect("replacement worker must cleanly finish unwritten gaps after stream #0 drop");
+        assert!(
+            stream0_dropped_after_b.load(Ordering::SeqCst),
+            "test must have exercised out-of-order chunk B write + stream #0 drop before chunk A"
+        );
+        assert!(
+            !stream1_touched_chunk_b.load(Ordering::SeqCst),
+            "replacement worker MUST NEVER re-fetch or overwrite already-written chunk B [256K..512K)"
+        );
+        assert_eq!(offsets.verified_contiguous_offset, file_size as u64);
+
+        let streamed_sha = hex::encode(hasher.finalize());
+        drop(file_arc);
+        let disk_sha = hash_file_sha256(&part_path).unwrap();
+        assert_eq!(
+            streamed_sha, disk_sha,
+            "final disk SHA-256 MUST always match streaming digest"
+        );
+        assert_eq!(disk_sha, expected_sha);
+        assert_eq!(std::fs::read(&part_path).unwrap(), *payload_v1);
+    }
+
+    #[tokio::test]
+    async fn download_without_hash_file_detects_atomic_replacement_and_resets_durable_offset() {
+        use russh_sftp::extensions::LimitsExtension;
+        use russh_sftp::protocol::Packet;
+
+        // Reproduces P1 #5 + P2 #10:
+        // Server does NOT advertise `hash-file@meshharbor.net` (even if it advertises
+        // `hash-handle@meshharbor.net`!). Mid-download, remote pathname `/target.bin` is
+        // atomically replaced with a DIFFERENT file of the EXACT SAME size and mtime.
+        // Final verification MUST call `hash_remote_range()` (opening a fresh handle on
+        // pathname `/target.bin` rather than hashing the stale unlinked handle!), catch
+        // the mismatch, discard the partial, AND reset `state.durable_offset = 0`!
+        let file_size: usize = 512 * 1024;
+        let v1_bytes: Arc<Vec<u8>> = Arc::new(vec![0xAA; file_size]);
+        let v2_bytes: Arc<Vec<u8>> = Arc::new(vec![0xBB; file_size]);
+        let v2_sha = hex::encode(Sha256::digest(&*v2_bytes));
+        let fixed_mtime = 1_700_000_123u32;
+
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let v1_c = v1_bytes.clone();
+        let v2_c = v2_bytes.clone();
+        tokio::spawn(async move {
+            let mut open_count = 0usize;
+            let mut handle_data: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+            while let Some(pkt) = test_read_sftp_packet(&mut server_io).await {
+                match pkt {
+                    Packet::Init(_) => {
+                        // Advertise `hash-handle` WITHOUT `hash-file` to prove stale handle is NOT used!
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            test_sftp_version_with_limits(256 * 1024, true),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Extended(ext) if ext.request == russh_sftp::extensions::LIMITS => {
+                        let lim = LimitsExtension {
+                            max_packet_len: 512 * 1024,
+                            max_read_len: 256 * 1024,
+                            max_write_len: 256 * 1024,
+                            max_open_handles: 64,
+                        };
+                        let rep = Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                            id: ext.id,
+                            data: russh_sftp::ser::to_bytes(&lim).unwrap().to_vec(),
+                        });
+                        if !test_write_sftp_packet(&mut server_io, rep).await {
+                            break;
+                        }
+                    }
+                    Packet::Extended(ext) if ext.request == HASH_HANDLE_EXT => {
+                        // If the client mistakenly called `hash-handle` on stale handle "h1",
+                        // this would return v1's SHA-256 and silently approve stale data!
+                        let hlen = u32::from_be_bytes(ext.data[..4].try_into().unwrap()) as usize;
+                        let h = std::str::from_utf8(&ext.data[4..4 + hlen]).unwrap();
+                        let data = handle_data.get(h).unwrap();
+                        let digest = Sha256::digest(data.as_slice()).to_vec();
+                        let rep = Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                            id: ext.id,
+                            data: digest,
+                        });
+                        if !test_write_sftp_packet(&mut server_io, rep).await {
+                            break;
+                        }
+                    }
+                    Packet::Stat(russh_sftp::protocol::Stat { id, .. })
+                    | Packet::Lstat(russh_sftp::protocol::Lstat { id, .. }) => {
+                        let attrs = FileAttributes {
+                            size: Some(file_size as u64),
+                            permissions: Some(0o100644),
+                            mtime: Some(fixed_mtime),
+                            ..FileAttributes::empty()
+                        };
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Attrs(Attrs { id, attrs }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Fstat(req) => {
+                        let attrs = FileAttributes {
+                            size: Some(file_size as u64),
+                            permissions: Some(0o100644),
+                            mtime: Some(fixed_mtime),
+                            ..FileAttributes::empty()
+                        };
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Attrs(Attrs { id: req.id, attrs }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Open(req) => {
+                        open_count += 1;
+                        let h = format!("h{open_count}");
+                        // First open binds to v1; immediately afterward, pathname `/target.bin`
+                        // is atomically replaced with v2 (same size, same mtime), so any fresh
+                        // pathname open (`open_count >= 2`) sees v2!
+                        let data = if open_count == 1 {
+                            v1_c.clone()
+                        } else {
+                            v2_c.clone()
+                        };
+                        handle_data.insert(h.clone(), data);
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Handle(Handle { id: req.id, handle: h }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Read(req) => {
+                        let Some(data) = handle_data.get(&req.handle) else {
+                            let _ = test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Status(Status {
+                                    id: req.id,
+                                    status_code: StatusCode::Failure,
+                                    error_message: "bad handle".into(),
+                                    language_tag: "en-US".into(),
+                                }),
+                            )
+                            .await;
+                            continue;
+                        };
+                        let off = req.offset as usize;
+                        if off >= data.len() {
+                            let _ = test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Status(Status {
+                                    id: req.id,
+                                    status_code: StatusCode::Eof,
+                                    error_message: "EOF".into(),
+                                    language_tag: "en-US".into(),
+                                }),
+                            )
+                            .await;
+                            continue;
+                        }
+                        let end = off.saturating_add(req.len as usize).min(data.len());
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Data(Data {
+                                id: req.id,
+                                data: data[off..end].to_vec(),
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Close(req) => {
+                        handle_data.remove(&req.handle);
+                        let _ = test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Status(Status {
+                                id: req.id,
+                                status_code: StatusCode::Ok,
+                                error_message: "Ok".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                    other => {
+                        let _ = test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Status(Status {
+                                id: other.get_request_id(),
+                                status_code: StatusCode::OpUnsupported,
+                                error_message: "unsupported".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+
+        let sftp = SftpClient::init(client_io, Some(10)).await.unwrap();
+        assert!(!sftp.has_hash_file);
+        assert!(sftp.has_hash_handle);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("target.bin");
+        let tag = part_tag("dn", "test-scope", "/target.bin", &dst.to_string_lossy());
+        let stage_dir = local_stage_dir_path(&dst, &tag);
+        let pinned_stage = open_local_private_stage_dir_pinned(&stage_dir).unwrap();
+        let local_lock = LocalLockGuard::acquire(&stage_dir.join("transfer.lock")).unwrap();
+        let mut st = DownloadFileState {
+            remote_src: "/target.bin".into(),
+            local_dst: dst.clone(),
+            local_stage_dir: stage_dir.clone(),
+            pinned_stage: Arc::new(pinned_stage),
+            _local_lock: local_lock,
+            preserve: false,
+            compress: false,
+            verify: false,
+            concurrency: 8,
+            bw: None,
+            initial_resumed_from: None,
+            durable_offset: 0,
+        };
+
+        // Attempt 1: downloads v1 through handle h1, then verifies pathname via `hash_remote_range()`
+        // -> catches atomic replacement to v2, discards partial, AND resets `durable_offset` to 0!
+        let err1 = download_file_over_session(&sftp, &mut st, None)
+            .await
+            .expect_err("atomic same-size/same-mtime replacement must be rejected");
+        assert!(matches!(err1, TransferAttemptErr::Transient(_)));
+        assert_eq!(
+            st.durable_offset, 0,
+            "source mutation discard MUST reset durable_offset to 0 (no stale nonzero offset)"
+        );
+        assert!(!dst.exists(), "stale v1 bytes must NEVER be committed");
+
+        // Attempt 2: cleanly downloads and commits fresh v2!
+        let (bytes2, sha2) = download_file_over_session(&sftp, &mut st, None)
+            .await
+            .expect("retry after source mutation must succeed with fresh v2");
+        assert_eq!(bytes2, file_size as u64);
+        assert_eq!(sha2, v2_sha);
+        assert_eq!(st.durable_offset, file_size as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), *v2_bytes);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_refuses_to_commit_after_same_size_staged_part_mutation() {
+        use russh_sftp::extensions::LimitsExtension;
+        use russh_sftp::protocol::Packet;
+
+        let file_size: usize = 512 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new(make_pattern_bytes(file_size, 42));
+        let expected_sha = hex::encode(Sha256::digest(&*payload));
+        let fixed_mtime = 1_700_000_456u32;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("target.bin");
+        let sentinel = b"EXISTING-DEST-MUST-NOT-BE-REPLACED";
+        std::fs::write(&dst, sentinel).unwrap();
+
+        let tag = part_tag("dn", "test-scope", "/target.bin", &dst.to_string_lossy());
+        let stage_dir = local_stage_dir_path(&dst, &tag);
+        let pinned_stage = open_local_private_stage_dir_pinned(&stage_dir).unwrap();
+        let local_lock = LocalLockGuard::acquire(&stage_dir.join("transfer.lock")).unwrap();
+        let part_path = stage_dir.join("data.part");
+        let meta_path = stage_dir.join("data.part.meta");
+
+        let mutated_once = Arc::new(AtomicBool::new(false));
+        let mutated_srv = mutated_once.clone();
+        let part_path_srv = part_path.clone();
+        let payload_srv = payload.clone();
+
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        tokio::spawn(async move {
+            let mut open_count = 0usize;
+            while let Some(pkt) = test_read_sftp_packet(&mut server_io).await {
+                match pkt {
+                    Packet::Init(_) => {
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            test_sftp_version_with_limits(256 * 1024, false),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Extended(ext) if ext.request == russh_sftp::extensions::LIMITS => {
+                        let lim = LimitsExtension {
+                            max_packet_len: 512 * 1024,
+                            max_read_len: 256 * 1024,
+                            max_write_len: 256 * 1024,
+                            max_open_handles: 64,
+                        };
+                        let rep = Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                            id: ext.id,
+                            data: russh_sftp::ser::to_bytes(&lim).unwrap().to_vec(),
+                        });
+                        if !test_write_sftp_packet(&mut server_io, rep).await {
+                            break;
+                        }
+                    }
+                    Packet::Stat(russh_sftp::protocol::Stat { id, .. })
+                    | Packet::Lstat(russh_sftp::protocol::Lstat { id, .. }) => {
+                        let attrs = FileAttributes {
+                            size: Some(file_size as u64),
+                            permissions: Some(0o100644),
+                            mtime: Some(fixed_mtime),
+                            ..FileAttributes::empty()
+                        };
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Attrs(Attrs { id, attrs }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Fstat(req) => {
+                        let attrs = FileAttributes {
+                            size: Some(file_size as u64),
+                            permissions: Some(0o100644),
+                            mtime: Some(fixed_mtime),
+                            ..FileAttributes::empty()
+                        };
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Attrs(Attrs { id: req.id, attrs }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Open(req) => {
+                        open_count += 1;
+                        let h = format!("h{open_count}");
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Handle(Handle {
+                                id: req.id,
+                                handle: h,
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Read(req) => {
+                        let off = req.offset as usize;
+                        if off >= payload_srv.len() {
+                            // Post-EOF trailing probe arrives strictly after the
+                            // client flushed and synced `data.part` and computed
+                            // its in-memory streaming SHA-256. Mutate 1 byte
+                            // in-place (preserving exact size & inode) once!
+                            if !mutated_srv.swap(true, Ordering::SeqCst) {
+                                use std::io::{Read, Seek, SeekFrom, Write};
+                                let mut f = std::fs::OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .open(&part_path_srv)
+                                    .expect("open staged data.part for 1-byte mutation");
+                                let orig_len = f.metadata().unwrap().len();
+                                assert_eq!(orig_len, payload_srv.len() as u64);
+                                let flip_off = 300 * 1024u64;
+                                f.seek(SeekFrom::Start(flip_off)).unwrap();
+                                let mut b = [0u8; 1];
+                                f.read_exact(&mut b).unwrap();
+                                b[0] ^= 0xFF;
+                                f.seek(SeekFrom::Start(flip_off)).unwrap();
+                                f.write_all(&b).unwrap();
+                                f.sync_all().unwrap();
+                                assert_eq!(f.metadata().unwrap().len(), orig_len);
+                            }
+                            let _ = test_write_sftp_packet(
+                                &mut server_io,
+                                Packet::Status(Status {
+                                    id: req.id,
+                                    status_code: StatusCode::Eof,
+                                    error_message: "EOF".into(),
+                                    language_tag: "en-US".into(),
+                                }),
+                            )
+                            .await;
+                            continue;
+                        }
+                        let end = off.saturating_add(req.len as usize).min(payload_srv.len());
+                        if !test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Data(Data {
+                                id: req.id,
+                                data: payload_srv[off..end].to_vec(),
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Packet::Close(req) => {
+                        let _ = test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Status(Status {
+                                id: req.id,
+                                status_code: StatusCode::Ok,
+                                error_message: "Ok".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                    other => {
+                        let _ = test_write_sftp_packet(
+                            &mut server_io,
+                            Packet::Status(Status {
+                                id: other.get_request_id(),
+                                status_code: StatusCode::OpUnsupported,
+                                error_message: "unsupported".into(),
+                                language_tag: "en-US".into(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+
+        let sftp = SftpClient::init(client_io, Some(10)).await.unwrap();
+        let mut st = DownloadFileState {
+            remote_src: "/target.bin".into(),
+            local_dst: dst.clone(),
+            local_stage_dir: stage_dir.clone(),
+            pinned_stage: Arc::new(pinned_stage),
+            _local_lock: local_lock,
+            preserve: false,
+            compress: false,
+            verify: false,
+            concurrency: 8,
+            bw: None,
+            initial_resumed_from: None,
+            durable_offset: 0,
+        };
+
+        // Attempt 1: 1-byte same-size in-place mutation of `data.part` before
+        // final verify/commit MUST refuse to commit and preserve `dst` untouched.
+        let err1 = download_file_over_session(&sftp, &mut st, None)
+            .await
+            .expect_err("same-size 1-byte staged .part mutation MUST refuse to commit");
+        assert!(
+            mutated_once.load(Ordering::SeqCst),
+            "test server hook must have mutated data.part"
+        );
+        assert!(
+            matches!(err1, TransferAttemptErr::Transient(_)),
+            "expected Transient retryable error, got {err1:?}"
+        );
+        assert_eq!(
+            st.durable_offset, 0,
+            "failed pre-commit readback MUST reset durable_offset to 0"
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            sentinel,
+            "corrupted staged .part MUST NEVER replace existing destination"
+        );
+        assert!(!part_path.exists(), "corrupted data.part must be unlinked");
+        assert!(!meta_path.exists(), "stale data.part.meta must be unlinked");
+
+        // Attempt 2: clean retry without local mutation must succeed and commit exact bytes.
+        let (bytes2, sha2) = download_file_over_session(&sftp, &mut st, None)
+            .await
+            .expect("clean retry after staged-file corruption must succeed");
+        assert_eq!(bytes2, file_size as u64);
+        assert_eq!(sha2, expected_sha);
+        assert_eq!(st.durable_offset, file_size as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), *payload);
     }
 }

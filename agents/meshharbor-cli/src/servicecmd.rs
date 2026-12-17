@@ -578,14 +578,17 @@ pub async fn connect_service_stream(
         let mut stream = TcpStream::connect(proxy_addr)
             .await
             .with_context(|| format!("connecting to local overlay SOCKS5 at {proxy_addr}"))?;
+        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
         tunnel_core::socks5::client_connect(&mut stream, vip_v4, port)
             .await
             .with_context(|| format!("SOCKS5 CONNECT to {vip_v4}:{port} via {proxy_addr}"))?;
         Ok(stream)
     } else {
-        TcpStream::connect((vip_v4, port))
+        let stream = TcpStream::connect((vip_v4, port))
             .await
-            .with_context(|| format!("connecting directly to {vip_v4}:{port}"))
+            .with_context(|| format!("connecting directly to {vip_v4}:{port}"))?;
+        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
+        Ok(stream)
     }
 }
 
@@ -641,6 +644,7 @@ where
                         continue;
                     }
                 };
+                tunnel_core::tcp_perf::tune_tcp_stream(&inbound, true);
                 if let Err(err) = verify_service(&pinned).await {
                     drop(inbound);
                     tracing::error!(
@@ -657,7 +661,13 @@ where
                 tokio::spawn(async move {
                     match connect_service_stream(&target_vip, port, socks5_port).await {
                         Ok(mut upstream) => {
-                            if let Err(e) = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await {
+                            if let Err(e) =
+                                tunnel_core::tcp_perf::copy_bidirectional_tcp_zero_copy(
+                                    &mut inbound,
+                                    &mut upstream,
+                                )
+                                .await
+                            {
                                 tracing::debug!(%peer, error = %e, "service forward stream ended");
                             }
                         }

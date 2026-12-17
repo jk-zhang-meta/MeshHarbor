@@ -1146,6 +1146,373 @@ mod floor_tests {
     }
 }
 
+/// Maximum payload buffer length that stays inside `tun-0.8.10`'s stack fast
+/// path (`STACK_BUF_LEN = DEFAULT_MTU (1500) + PACKET_INFORMATION_LENGTH (4) = 1504`)
+/// on platforms with a 4-byte PI header (macOS `utun`).
+#[cfg_attr(not(any(feature = "overlay-l3", test)), allow(dead_code))]
+pub(crate) const MACOS_STACK_FAST_PATH_MAX_BUF: usize = 1500;
+
+/// Maximum number of packets drained per `read_packets` call on Windows WinTUN.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINTUN_BATCH_MAX: usize = 64;
+
+/// Step-down socket buffer sizes requested on the macOS `utun` fd (`4→2→1 MiB`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_UTUN_SOCKBUF_STEPS: [usize; 3] = [4 << 20, 2 << 20, 1 << 20];
+
+/// Choose the RX buffer length for plain (non-vnet) [`SystemTun::read_packet`]
+/// given the configured interface `mtu`.
+///
+/// `tun-0.8.10` adds `self.offset` (`4` bytes PI header on macOS `utun`) to
+/// `in_buf.len()` and compares against `STACK_BUF_LEN = 1504`. Passing `1600`
+/// (`1600 + 4 = 1604 > 1504`) forced a hidden heap allocation + copy on every
+/// macOS RX packet. Keeping the buffer at `1500` when `mtu <= 1500`
+/// (`1500 + 4 = 1504 <= 1504`) stays strictly inside the stack fast path while
+/// still growing cleanly up to [`super::wg::MAX_WG_PLAINTEXT`] (`2016`, the
+/// largest plaintext `boringtun` can encapsulate inside `WG_BUF = 2048` without
+/// panicking).
+#[cfg_attr(not(any(feature = "overlay-l3", test)), allow(dead_code))]
+pub(crate) fn plain_tun_read_buf_len(mtu: u16) -> usize {
+    usize::from(mtu).clamp(MACOS_STACK_FAST_PATH_MAX_BUF, super::wg::MAX_WG_PLAINTEXT)
+}
+
+/// Await the first packet from a WinTUN-backed `AsyncRead`, then immediately
+/// drain up to `max_batch - 1` additional ready packets without blocking.
+///
+/// `tun::DeviceReader` delegates to `wintun_bindings::AsyncSession::poll_read`,
+/// which reads directly from the 64 MiB WinTUN ring via `session.try_receive()`
+/// while packets are queued (`ReadState::Idle`) and stores at most one
+/// persistent `blocking::Task` inside `ReadState::Waiting` when the ring goes
+/// empty. The next `read_packets` call polls that exact task with Tokio's real
+/// waker — preserving cancellation and teardown safety without spawning a
+/// blocking waiter per packet.
+///
+/// If a non-blocking mid-drain poll encounters an error (or EOF) after `>= 1`
+/// packets were already collected, the error is stored in `pending_err` so the
+/// completed prefix is delivered immediately and the error is surfaced verbatim
+/// on the very next call rather than being swallowed.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) async fn drain_wintun_batch<R>(
+    reader: &mut R,
+    scratch: &mut [u8],
+    pending_err: &mut Option<std::io::Error>,
+    out: &mut Vec<Vec<u8>>,
+    max_batch: usize,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::{AsyncReadExt as _, ReadBuf};
+
+    if let Some(err) = pending_err.take() {
+        return Err(err);
+    }
+
+    let first_len = reader
+        .read(scratch)
+        .await
+        .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?;
+    if first_len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "wintun session closed",
+        ));
+    }
+    out.push(scratch[..first_len].to_vec());
+
+    let cap = max_batch.max(1);
+    if cap == 1 {
+        return Ok(());
+    }
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    for _ in 1..cap {
+        let mut rbuf = ReadBuf::new(scratch);
+        match Pin::new(&mut *reader).poll_read(&mut cx, &mut rbuf) {
+            Poll::Ready(Ok(())) => {
+                let filled = rbuf.filled();
+                if filled.is_empty() {
+                    *pending_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "wintun session closed",
+                    ));
+                    break;
+                }
+                out.push(filled.to_vec());
+            }
+            Poll::Pending => break,
+            Poll::Ready(Err(e)) => {
+                *pending_err = Some(e);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run a short-lived best-effort `tc` subprocess with a hard wall-clock
+/// timeout (`try_wait` + `kill` + `wait`) so a stalled `tc` can never hang
+/// TUN bring-up.
+#[cfg(all(target_os = "linux", any(feature = "overlay-l3", test)))]
+pub(crate) fn run_tc_bounded(
+    bin: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tun_perf_tests {
+    use super::{
+        MACOS_STACK_FAST_PATH_MAX_BUF, MACOS_UTUN_SOCKBUF_STEPS, WINTUN_BATCH_MAX,
+        drain_wintun_batch, plain_tun_read_buf_len,
+    };
+    use std::collections::VecDeque;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    #[test]
+    fn macos_plain_tun_read_buf_stays_within_stack_fast_path_for_mtu_le_1500() {
+        const TUN_PI_HEADER: usize = 4;
+        const TUN_STACK_BUF_LEN: usize = 1504;
+
+        for mtu in [576u16, 1280, 1400, 1420, 1500] {
+            let buf_len = plain_tun_read_buf_len(mtu);
+            assert!(
+                buf_len >= usize::from(mtu),
+                "mtu={mtu}: buffer {buf_len} must fit a full IP packet"
+            );
+            assert!(
+                buf_len <= MACOS_STACK_FAST_PATH_MAX_BUF,
+                "mtu={mtu}: buffer {buf_len} must stay <= {MACOS_STACK_FAST_PATH_MAX_BUF}"
+            );
+            assert!(
+                buf_len + TUN_PI_HEADER <= TUN_STACK_BUF_LEN,
+                "mtu={mtu}: buffer + PI header ({}) exceeds tun-0.8.10 STACK_BUF_LEN ({TUN_STACK_BUF_LEN})",
+                buf_len + TUN_PI_HEADER
+            );
+        }
+
+        // Above 1500 grows up to MAX_WG_PLAINTEXT (2016) and clamps jumbo MTUs
+        // so oversized packets can never panic boringtun (`pkt.len() + 32 > WG_BUF`).
+        assert_eq!(plain_tun_read_buf_len(1501), 1501);
+        assert_eq!(
+            plain_tun_read_buf_len(super::super::wg::MAX_WG_PLAINTEXT as u16),
+            super::super::wg::MAX_WG_PLAINTEXT
+        );
+        assert_eq!(
+            plain_tun_read_buf_len(9000),
+            super::super::wg::MAX_WG_PLAINTEXT
+        );
+        assert_eq!(MACOS_UTUN_SOCKBUF_STEPS, [4 << 20, 2 << 20, 1 << 20]);
+    }
+
+    enum MockStep {
+        Packet(Vec<u8>),
+        Pending,
+        Eof,
+        Err(io::ErrorKind),
+    }
+
+    struct MockWinTunReader {
+        steps: VecDeque<MockStep>,
+    }
+
+    impl AsyncRead for MockWinTunReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.steps.pop_front() {
+                Some(MockStep::Packet(pkt)) => {
+                    buf.put_slice(&pkt);
+                    Poll::Ready(Ok(()))
+                }
+                Some(MockStep::Pending) => Poll::Pending,
+                Some(MockStep::Eof) | None => Poll::Ready(Ok(())),
+                Some(MockStep::Err(kind)) => Poll::Ready(Err(io::Error::new(kind, "mock error"))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wintun_batch_drain_stops_on_pending_respects_64_cap_and_handles_eof() {
+        let mut scratch = vec![0u8; super::super::wg::MAX_WG_PLAINTEXT];
+        let mut out = Vec::new();
+        let mut pending_err = None;
+
+        // 1. Burst of 5 packets followed by Pending drains all 5 in one call.
+        let mut reader = MockWinTunReader {
+            steps: (0u8..5)
+                .map(|i| MockStep::Packet(vec![0x45, i, i, i]))
+                .chain(std::iter::once(MockStep::Pending))
+                .collect(),
+        };
+        drain_wintun_batch(
+            &mut reader,
+            &mut scratch,
+            &mut pending_err,
+            &mut out,
+            WINTUN_BATCH_MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[0], vec![0x45, 0, 0, 0]);
+        assert_eq!(out[4], vec![0x45, 4, 4, 4]);
+        assert!(pending_err.is_none());
+
+        // 2. Burst of 100 packets stops strictly at 64, then drains the remaining 36.
+        out.clear();
+        let mut reader = MockWinTunReader {
+            steps: (0u8..100)
+                .map(|i| MockStep::Packet(vec![0x45, i]))
+                .chain(std::iter::once(MockStep::Pending))
+                .collect(),
+        };
+        drain_wintun_batch(
+            &mut reader,
+            &mut scratch,
+            &mut pending_err,
+            &mut out,
+            WINTUN_BATCH_MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 64);
+        assert_eq!(out[63], vec![0x45, 63]);
+
+        out.clear();
+        drain_wintun_batch(
+            &mut reader,
+            &mut scratch,
+            &mut pending_err,
+            &mut out,
+            WINTUN_BATCH_MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 36);
+        assert_eq!(out[0], vec![0x45, 64]);
+        assert_eq!(out[35], vec![0x45, 99]);
+
+        // 3. Mid-burst EOF returns already-drained packets, and the next call errors cleanly.
+        out.clear();
+        let mut reader = MockWinTunReader {
+            steps: VecDeque::from([
+                MockStep::Packet(vec![0x45, 1]),
+                MockStep::Packet(vec![0x45, 2]),
+                MockStep::Eof,
+            ]),
+        };
+        drain_wintun_batch(
+            &mut reader,
+            &mut scratch,
+            &mut pending_err,
+            &mut out,
+            WINTUN_BATCH_MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(pending_err.is_some());
+
+        out.clear();
+        let err = drain_wintun_batch(
+            &mut reader,
+            &mut scratch,
+            &mut pending_err,
+            &mut out,
+            WINTUN_BATCH_MAX,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(pending_err.is_none());
+
+        // 4. Mid-burst Err after >= 1 packets returns the drained prefix and
+        //    surfaces the deferred error on the very next call (never swallowed).
+        out.clear();
+        let mut reader = MockWinTunReader {
+            steps: VecDeque::from([
+                MockStep::Packet(vec![0x45, 10]),
+                MockStep::Packet(vec![0x45, 11]),
+                MockStep::Err(io::ErrorKind::ConnectionAborted),
+                MockStep::Packet(vec![0x45, 12]),
+            ]),
+        };
+        drain_wintun_batch(
+            &mut reader,
+            &mut scratch,
+            &mut pending_err,
+            &mut out,
+            WINTUN_BATCH_MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, vec![vec![0x45, 10], vec![0x45, 11]]);
+        assert!(pending_err.is_some());
+
+        out.clear();
+        let err = drain_wintun_batch(
+            &mut reader,
+            &mut scratch,
+            &mut pending_err,
+            &mut out,
+            WINTUN_BATCH_MAX,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(out.is_empty());
+        assert!(pending_err.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_tc_bounded_kills_stalled_subprocess_within_timeout() {
+        let start = std::time::Instant::now();
+        let res = super::run_tc_bounded("sleep", &["5"], std::time::Duration::from_millis(80))
+            .expect("spawn sleep");
+        assert!(res.is_none(), "stalled subprocess must time out and be killed");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "timeout must bound elapsed time tightly"
+        );
+    }
+}
+
 /// The LEGACY/PRIMARY overlay NIC name — what [`SystemTun::up`] has always
 /// requested, and the fallback consumers use when a device cannot name
 /// itself ([`TunIo::os_name`] → `None`: mocks, netstack). Multi-org v2
@@ -1186,6 +1553,7 @@ mod system {
     // v6 exemptions + default-route discovery (S3b) are linux/windows-only.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     use std::net::Ipv6Addr;
+    #[cfg(not(target_os = "windows"))]
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -2575,11 +2943,29 @@ mod system {
         (m == if ones == 0 { 0 } else { !0u32 << (32 - ones) }).then_some(ones as u8)
     }
 
-    /// A live OS TUN device. `tun::AsyncDevice::{recv,send}` take `&self`,
-    /// so a single `Arc<AsyncDevice>` backs the bridge's concurrent read
-    /// + write loops.
+    #[cfg(target_os = "windows")]
+    struct WinTunReader {
+        reader: tun::DeviceReader,
+        scratch: Box<[u8]>,
+        pending_err: Option<std::io::Error>,
+    }
+
+    /// A live OS TUN device. Off Windows, `tun::AsyncDevice::{recv,send}` take
+    /// `&self`, so a single `Arc<AsyncDevice>` backs concurrent reads + writes.
+    /// On Windows, `AsyncDevice::split()` separates `DeviceReader` and
+    /// `DeviceWriter` so `read_packets` can drain up to 64 ready packets from
+    /// the 64 MiB WinTUN ring per wake via `AsyncSession::poll_read`.
     pub struct SystemTun {
+        #[cfg(not(target_os = "windows"))]
         dev: Arc<tun::AsyncDevice>,
+        #[cfg(not(target_os = "windows"))]
+        mtu: u16,
+        #[cfg(target_os = "windows")]
+        tun_luid: u64,
+        #[cfg(target_os = "windows")]
+        win_reader: tokio::sync::Mutex<WinTunReader>,
+        #[cfg(target_os = "windows")]
+        win_writer: tokio::sync::Mutex<tun::DeviceWriter>,
         /// The interface name the OS actually gave this device.
         ///
         /// On Windows and Linux it is the REQUESTED name ([`IF_NAME`] for
@@ -3786,7 +4172,7 @@ mod system {
         pub fn is_alive(&self) -> bool {
             #[cfg(target_os = "windows")]
             {
-                winroute::identity(self.dev.tun_luid()).0 != 0
+                winroute::identity(self.tun_luid).0 != 0
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -3844,7 +4230,7 @@ mod system {
                 // no delete-first, so the connected route never flaps under
                 // live traffic (the original reason the netsh path tolerated
                 // "already exists" at all).
-                let luid = self.dev.tun_luid();
+                let luid = self.tun_luid;
                 winaddr::ensure(luid, std::net::IpAddr::V4(ip), prefix)?;
                 Ok(())
             }
@@ -3918,7 +4304,7 @@ mod system {
             #[cfg(target_os = "windows")]
             {
                 let _ = (prefix, &run); // Linux/macOS shell out; Windows is typed (N1).
-                let luid = self.dev.tun_luid();
+                let luid = self.tun_luid;
                 winaddr::remove(luid, std::net::IpAddr::V4(ip));
             }
             #[cfg(target_os = "linux")]
@@ -3978,11 +4364,12 @@ mod system {
         /// org adapters can coexist. The legacy `up()` delegates here with
         /// [`TunOptions::legacy`] — byte-identical single-org behavior.
         pub fn up_with(opts: TunOptions) -> std::io::Result<Self> {
+            let effective_mtu = opts.mtu.min(crate::overlay::wg::MAX_WG_PLAINTEXT as u16);
             let mut config = tun::Configuration::default();
             config
                 .address(opts.ip)
                 .netmask(opts.netmask)
-                .mtu(opts.mtu)
+                .mtu(effective_mtu)
                 .up();
 
             // Stable adapter name (Wintun's `open` keys by name) + a STABLE
@@ -4055,7 +4442,6 @@ mod system {
                     );
                 },
             )?;
-            let dev = Arc::new(dev);
             #[cfg(target_os = "linux")]
             let vnet = offload.then(|| {
                 use std::os::fd::AsRawFd as _;
@@ -4087,6 +4473,21 @@ mod system {
             if if_name != opts.name {
                 tracing::info!(%if_name, "overlay: OS-assigned TUN interface name");
             }
+
+            // macOS — request larger SO_RCVBUF/SO_SNDBUF (step-down 4→2→1 MiB)
+            // on the utun control socket fd so bursts do not tail-drop inside
+            // the kernel utun queue. Best-effort; never fails TUN bring-up.
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd as _;
+                tune_macos_utun_sockbuf(dev.as_raw_fd(), &if_name);
+            }
+
+            // Linux — best-effort attach `fq` qdisc to our overlay TUN on
+            // non-constrained hosts for accurate BBR/TCP pacing across the
+            // virtual NIC without touching any WAN interface.
+            #[cfg(target_os = "linux")]
+            ensure_linux_tun_fq_qdisc(&if_name);
 
             // Pin the overlay NIC's interface metric so its routes (the
             // connected block + the per-peer `/32`s) are preferred over a
@@ -4309,8 +4710,28 @@ mod system {
 
             own_adapters::register(&if_name, tun_luid, connected_v4_block);
 
+            #[cfg(target_os = "windows")]
+            let (win_writer, win_reader) = dev
+                .split()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            #[cfg(target_os = "windows")]
+            let win_scratch_len = crate::overlay::wg::MAX_WG_PLAINTEXT;
+
             Ok(Self {
-                dev,
+                #[cfg(not(target_os = "windows"))]
+                dev: Arc::new(dev),
+                #[cfg(not(target_os = "windows"))]
+                mtu: effective_mtu,
+                #[cfg(target_os = "windows")]
+                tun_luid,
+                #[cfg(target_os = "windows")]
+                win_reader: tokio::sync::Mutex::new(WinTunReader {
+                    reader: win_reader,
+                    scratch: vec![0u8; win_scratch_len].into_boxed_slice(),
+                    pending_err: None,
+                }),
+                #[cfg(target_os = "windows")]
+                win_writer: tokio::sync::Mutex::new(win_writer),
                 if_name,
                 v6_onlink_plen: opts.v6_onlink_plen,
                 #[cfg(windows)]
@@ -4339,6 +4760,113 @@ mod system {
         #[cfg(target_os = "linux")]
         pub fn offload_stats(&self) -> Option<crate::overlay::tun_offload::OffloadStats> {
             self.vnet.as_ref().map(|v| v.stats())
+        }
+    }
+
+    /// macOS — request `SO_RCVBUF` and `SO_SNDBUF` (step-down `4→2→1 MiB`) on
+    /// the `utun` fd with `getsockopt` readback. Best-effort; never fails
+    /// bring-up if the kernel clamps or rejects sizes above `kern.ipc.maxsockbuf`.
+    #[cfg(target_os = "macos")]
+    fn tune_macos_utun_sockbuf(fd: std::os::fd::RawFd, if_name: &str) {
+        if !crate::overlay::sockbuf::enabled() {
+            return;
+        }
+        let try_set = |opt: libc::c_int| {
+            for &size in &super::MACOS_UTUN_SOCKBUF_STEPS {
+                let val = size as libc::c_int;
+                // SAFETY: `fd` is a valid open utun socket descriptor and `val`
+                // is a valid `c_int` for the duration of `setsockopt`.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&raw const val).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if rc == 0 {
+                    return;
+                }
+            }
+        };
+        let get_opt = |opt: libc::c_int| -> usize {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `val` and `len` are valid for writes of one `c_int`.
+            let rc = unsafe {
+                libc::getsockopt(fd, libc::SOL_SOCKET, opt, (&raw mut val).cast(), &mut len)
+            };
+            if rc == 0 && val > 0 {
+                val as usize
+            } else {
+                0
+            }
+        };
+        try_set(libc::SO_RCVBUF);
+        try_set(libc::SO_SNDBUF);
+        let recv = get_opt(libc::SO_RCVBUF);
+        let send = get_opt(libc::SO_SNDBUF);
+        tracing::info!(
+            %if_name,
+            recv,
+            send,
+            "overlay: macOS utun socket buffers configured"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    const TC_QDISC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Linux — best-effort attach `qdisc fq` to our overlay TUN interface on
+    /// non-constrained hosts. Never touches any WAN interface and never breaks
+    /// or stalls TUN bring-up if `tc` or `sch_fq` is absent or slow.
+    #[cfg(target_os = "linux")]
+    fn ensure_linux_tun_fq_qdisc(if_name: &str) {
+        if if_name.is_empty() || crate::env::is_constrained_memory_host() {
+            return;
+        }
+        let mut last_err: Option<String> = None;
+        for bin in ["tc", "/sbin/tc", "/usr/sbin/tc"] {
+            match super::run_tc_bounded(
+                bin,
+                &["qdisc", "replace", "dev", if_name, "root", "fq"],
+                TC_QDISC_TIMEOUT,
+            ) {
+                Ok(Some(status)) if status.success() => {
+                    tracing::info!(%if_name, qdisc = "fq", "overlay: attached fq qdisc to TUN device");
+                    return;
+                }
+                Ok(Some(status)) => {
+                    tracing::debug!(
+                        %if_name,
+                        bin,
+                        %status,
+                        "overlay: best-effort TUN fq qdisc replace skipped"
+                    );
+                    return;
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        %if_name,
+                        bin,
+                        timeout_ms = TC_QDISC_TIMEOUT.as_millis() as u64,
+                        "overlay: tc qdisc replace timed out; killed and continuing TUN bring-up"
+                    );
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            tracing::debug!(%if_name, %err, "overlay: tc unavailable; skipping TUN fq qdisc setup");
         }
     }
 
@@ -4391,16 +4919,43 @@ mod system {
             if let Some(v) = &self.vnet {
                 return v.read_one(&self.dev).await;
             }
-            // Overlay MTU is 1280; 1600 covers it plus any platform
-            // packet-information headroom the crate may surface.
-            let mut buf = vec![0u8; 1600];
-            let n = self
-                .dev
-                .recv(&mut buf)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            buf.truncate(n);
-            Ok(buf)
+            #[cfg(target_os = "windows")]
+            {
+                use tokio::io::AsyncReadExt as _;
+                let mut rd = self.win_reader.lock().await;
+                let WinTunReader {
+                    reader,
+                    scratch,
+                    pending_err,
+                } = &mut *rd;
+                if let Some(err) = pending_err.take() {
+                    return Err(err);
+                }
+                let n = reader
+                    .read(scratch)
+                    .await
+                    .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "wintun session closed",
+                    ));
+                }
+                Ok(scratch[..n].to_vec())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                // Keep buffer <= 1500 when mtu <= 1500 so macOS `utun` stays
+                // inside `tun-0.8.10`'s 1504-byte stack buffer (1500 + 4 PI).
+                let mut buf = vec![0u8; super::plain_tun_read_buf_len(self.mtu)];
+                let n = self
+                    .dev
+                    .recv(&mut buf)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                buf.truncate(n);
+                Ok(buf)
+            }
         }
 
         async fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
@@ -4408,11 +4963,23 @@ mod system {
             if let Some(v) = &self.vnet {
                 return v.write_one(&self.dev, packet).await;
             }
-            self.dev
-                .send(packet)
-                .await
-                .map(|_| ())
-                .map_err(|e| std::io::Error::other(e.to_string()))
+            #[cfg(target_os = "windows")]
+            {
+                use tokio::io::AsyncWriteExt as _;
+                let mut wr = self.win_writer.lock().await;
+                wr.write(packet)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.dev
+                    .send(packet)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            }
         }
 
         async fn read_packets(&self, out: &mut Vec<Vec<u8>>) -> std::io::Result<()> {
@@ -4420,8 +4987,28 @@ mod system {
             if let Some(v) = &self.vnet {
                 return v.read(&self.dev, out).await;
             }
-            out.push(self.read_packet().await?);
-            Ok(())
+            #[cfg(target_os = "windows")]
+            {
+                let mut rd = self.win_reader.lock().await;
+                let WinTunReader {
+                    reader,
+                    scratch,
+                    pending_err,
+                } = &mut *rd;
+                return super::drain_wintun_batch(
+                    reader,
+                    scratch,
+                    pending_err,
+                    out,
+                    super::WINTUN_BATCH_MAX,
+                )
+                .await;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                out.push(self.read_packet().await?);
+                Ok(())
+            }
         }
 
         async fn write_packets(&self, packets: &mut Vec<Vec<u8>>) -> std::io::Result<()> {
@@ -4429,10 +5016,25 @@ mod system {
             if let Some(v) = &self.vnet {
                 return v.write(&self.dev, packets).await;
             }
-            for p in packets.drain(..) {
-                self.write_packet(&p).await?;
+            #[cfg(target_os = "windows")]
+            {
+                use tokio::io::AsyncWriteExt as _;
+                let mut wr = self.win_writer.lock().await;
+                for p in packets.drain(..) {
+                    wr.write(&p)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                }
+                return Ok(());
             }
-            Ok(())
+            #[cfg(not(target_os = "windows"))]
+            {
+                for p in packets.drain(..) {
+                    self.write_packet(&p).await?;
+                }
+                Ok(())
+            }
         }
 
         fn os_name(&self) -> Option<String> {
@@ -4456,7 +5058,7 @@ mod system {
                 // (re-)add ours on the wintun so it wins even if the VPN re-adds
                 // later. Both calls are in-memory FIB ops (~µs), so they no longer
                 // head-of-line-stall the data plane.
-                let luid = self.dev.tun_luid();
+                let luid = self.tun_luid;
                 winroute::evict_competing_v4(luid, peer, 32);
                 // rc.411 (#23) — an ESCALATED peer keeps route metric 0 (see
                 // `SystemTun::escalated`); re-asserting it at 1 here would
@@ -4562,7 +5164,7 @@ mod system {
         async fn defend_self_route(&self, self_ip: Ipv4Addr) {
             #[cfg(target_os = "windows")]
             {
-                let luid = self.dev.tun_luid();
+                let luid = self.tun_luid;
                 winroute::evict_competing_v4(luid, self_ip, 32);
                 // rc.281 — the v6 twin. IPv6 survived the winhost-a hijack only
                 // because that VPN didn't claim ULA space — an assumption, not
@@ -4619,7 +5221,7 @@ mod system {
 
         async fn del_peer_route(&self, peer: Ipv4Addr) {
             #[cfg(target_os = "windows")]
-            winroute::del(self.dev.tun_luid(), std::net::IpAddr::V4(peer), 32);
+            winroute::del(self.tun_luid, std::net::IpAddr::V4(peer), 32);
             #[cfg(target_os = "linux")]
             let _ = run_cmd(
                 "ip",
@@ -4668,7 +5270,7 @@ mod system {
                 let (addr, plen) = parse_cidr(cidr).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad cidr")
                 })?;
-                let luid = self.dev.tun_luid();
+                let luid = self.tun_luid;
                 // #1282 — leave a route that is already ours alone. The wave
                 // re-asserts the block floors (and an exit client's /1s) every
                 // time, and this delete-then-add rewrote them every time: each
@@ -4840,7 +5442,7 @@ mod system {
                 // repointed by the reclaim step, which brings its own
                 // targeted eviction). Reclaim OFF restores the blind wave.
                 if safe {
-                    let ours = self.dev.tun_luid();
+                    let ours = self.tun_luid;
                     if !route_reclaim_enabled() {
                         winroute::evict_foreign_in_block_v4(ours, net, plen);
                     } else {
@@ -4887,7 +5489,7 @@ mod system {
                 if !route_reclaim_enabled() {
                     return;
                 }
-                let ours = self.dev.tun_luid();
+                let ours = self.tun_luid;
                 // Ask the FIB, per peer, which interface it would actually
                 // use. `GetBestRoute2` is the honest oracle here — unlike the
                 // OS path table it answers for every destination, not only
@@ -5023,7 +5625,7 @@ mod system {
                 // rc.208 — IP Helper (see `winroute`).
                 let _ = v6;
                 if let Some((addr, plen)) = parse_cidr(cidr) {
-                    winroute::del(self.dev.tun_luid(), addr, plen);
+                    winroute::del(self.tun_luid, addr, plen);
                 }
             }
             #[cfg(target_os = "linux")]

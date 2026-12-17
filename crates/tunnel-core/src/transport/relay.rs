@@ -51,6 +51,46 @@ use webrtc_util::conn::Conn as UtilConn;
 // no type bridging.
 use tcp_turn_conn::TcpTurnConn;
 
+/// Returns `true` when `e` is a per-datagram `EMSGSIZE` error (datagram too
+/// large for the path/socket MTU, NOT a fatal/dead carrier error).
+#[inline]
+pub(crate) fn is_emsgsize(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(10040) // WSAEMSGSIZE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Detailed outcome of a batched relay send that preserves per-frame delivery
+/// accuracy when individual datagrams hit non-fatal `EMSGSIZE` or when a hard
+/// carrier error terminates the batch after a successful prefix.
+#[derive(Debug)]
+pub struct RelayBatchOutcome {
+    /// Exact per-slice sent flags (`sent_mask.len() == slices.len()`).
+    pub sent_mask: Vec<bool>,
+    /// Fatal carrier error that ended the batch early (latches carrier dead),
+    /// or `None` when all frames completed or only non-fatal `EMSGSIZE` drops
+    /// occurred.
+    pub fatal_err: Option<io::Error>,
+}
+
+impl RelayBatchOutcome {
+    /// Number of datagrams actually transmitted across this batch.
+    #[inline]
+    pub fn sent_count(&self) -> usize {
+        self.sent_mask.iter().filter(|&&ok| ok).count()
+    }
+}
+
 /// A relayed datagram connection — the subset of a TURN-relayed
 /// `util::Conn` that [`RelayUdpSocket`] needs. Phase 3b implements this
 /// for the `turn` crate's allocated `Arc<dyn util::Conn>`; the tests
@@ -59,6 +99,61 @@ use tcp_turn_conn::TcpTurnConn;
 pub trait RelayConn: Send + Sync + 'static {
     /// Send one datagram to `dst` through the relay.
     async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> io::Result<usize>;
+    /// Send a batch of datagrams packed inside `wire` as `(offset, len)` slices
+    /// to `dst`, returning exact per-slice delivery and any hard carrier error.
+    ///
+    /// Non-fatal per-datagram `EMSGSIZE` errors skip only the oversized frame
+    /// without aborting the batch or discarding earlier/later valid frames.
+    /// Hard carrier errors stop immediately while preserving any already-sent
+    /// prefix in [`RelayBatchOutcome::sent_mask`].
+    async fn send_batch_outcome(
+        &self,
+        wire: &[u8],
+        slices: &[(usize, usize)],
+        dst: SocketAddr,
+    ) -> RelayBatchOutcome {
+        let mut sent_mask = vec![false; slices.len()];
+        for (idx, &(off, len)) in slices.iter().enumerate() {
+            match self.send_to(&wire[off..off + len], dst).await {
+                Ok(_) => sent_mask[idx] = true,
+                Err(e) if is_emsgsize(&e) => {
+                    tracing::debug!(
+                        %dst,
+                        len,
+                        error = %e,
+                        "relay send_batch_outcome dropped oversized datagram (EMSGSIZE); continuing"
+                    );
+                }
+                Err(e) => {
+                    return RelayBatchOutcome {
+                        sent_mask,
+                        fatal_err: Some(e),
+                    };
+                }
+            }
+        }
+        RelayBatchOutcome {
+            sent_mask,
+            fatal_err: None,
+        }
+    }
+    /// Send a batch of datagrams packed inside `wire` as `(offset, len)` slices
+    /// to `dst` in one batched operation. Raw-UDP relay implementations (such as
+    /// `OrgRelayConn`) override [`Self::send_batch_outcome`] to use
+    /// `UDP_SEGMENT` GSO / `sendmmsg` with reusable framing buffers; default
+    /// delegates to [`Self::send_batch_outcome`].
+    async fn send_batch_to(
+        &self,
+        wire: &[u8],
+        slices: &[(usize, usize)],
+        dst: SocketAddr,
+    ) -> io::Result<usize> {
+        let outcome = self.send_batch_outcome(wire, slices, dst).await;
+        if let Some(err) = outcome.fatal_err {
+            return Err(err);
+        }
+        Ok(outcome.sent_count())
+    }
     /// Receive one datagram, returning its length + the peer source.
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
     /// The relay-side local address (the allocated relay address for a

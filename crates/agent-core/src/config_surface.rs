@@ -838,7 +838,7 @@ const KEYS: &[KeyMeta] = &[
         live: false,
         kind: "number",
         description: "netstack per-socket TCP receive buffer in bytes, the window the stack advertises \
-         (16384-16777216). Built-in default: 8388608 (8 MiB).",
+         (16384-16777216). Built-in default: 4194304 (4 MiB; 256 KiB on constrained hosts).",
     },
     KeyMeta {
         key: "overlay_netstack_tcp_tx_buf",
@@ -848,7 +848,8 @@ const KEYS: &[KeyMeta] = &[
         kind: "number",
         description: "netstack per-socket TCP send buffer in bytes, the most the stack can have in flight; \
          the congestion window (overlay_netstack_tcp_cc) paces below it (16384-16777216). Built-in default: \
-         8388608 (8 MiB), sized for paced SACK recovery (overlay_netstack_tcp_pacing, overlay_netstack_tcp_sack).",
+         4194304 (4 MiB; 256 KiB on constrained hosts), sized for WAN BDP with BBR/CUBIC + paced SACK recovery \
+         (overlay_netstack_tcp_pacing, overlay_netstack_tcp_sack).",
     },
     KeyMeta {
         key: "overlay_netstack_tcp_cc",
@@ -856,7 +857,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "string",
-        description: "netstack TCP congestion control: cubic (built-in default; RFC 9438) | reno (NewReno-lite) | none (kill switch: the send buffer alone bounds bytes in flight). Env: MESHHARBORD_OVERLAY_NETSTACK_TCP_CC.",
+        description: "netstack TCP congestion control: auto (built-in default; BBRv1 on standard hosts when pacing is enabled, CUBIC on constrained hosts or with pacing disabled) | bbr (BBRv1) | cubic (RFC 9438) | reno (NewReno-lite) | none (kill switch: the send buffer alone bounds bytes in flight). Env: MESHHARBORD_OVERLAY_NETSTACK_TCP_CC.",
     },
     KeyMeta {
         key: "overlay_netstack_tcp_pacing",
@@ -2874,9 +2875,10 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
                 None => None,
                 Some(v) => {
                     let cc = v.to_ascii_lowercase();
-                    if !matches!(cc.as_str(), "cubic" | "reno" | "none") {
+                    if !matches!(cc.as_str(), "auto" | "bbr" | "cubic" | "reno" | "none") {
                         return Err(
-                            "overlay_netstack_tcp_cc must be cubic | reno | none".to_string()
+                            "overlay_netstack_tcp_cc must be auto | bbr | cubic | reno | none"
+                                .to_string(),
                         );
                     }
                     Some(cc)
@@ -5071,7 +5073,7 @@ mod tests {
         assert_eq!(
             current_value(&cfg, "overlay_netstack_tcp_cc"),
             None,
-            "unset → built-in cubic"
+            "unset → built-in auto"
         );
         apply(&mut cfg, "overlay_netstack_tcp_cc", Some(" NONE ")).unwrap();
         assert_eq!(cfg.overlay_netstack_tcp_cc.as_deref(), Some("none"));
@@ -5089,7 +5091,11 @@ mod tests {
         );
         apply(&mut cfg, "overlay_netstack_tcp_cc", Some("Cubic")).unwrap();
         assert_eq!(cfg.overlay_netstack_tcp_cc.as_deref(), Some("cubic"));
-        assert!(apply(&mut cfg, "overlay_netstack_tcp_cc", Some("bbr")).is_err());
+        apply(&mut cfg, "overlay_netstack_tcp_cc", Some("BBR")).unwrap();
+        assert_eq!(cfg.overlay_netstack_tcp_cc.as_deref(), Some("bbr"));
+        apply(&mut cfg, "overlay_netstack_tcp_cc", Some("Auto")).unwrap();
+        assert_eq!(cfg.overlay_netstack_tcp_cc.as_deref(), Some("auto"));
+        assert!(apply(&mut cfg, "overlay_netstack_tcp_cc", Some("vegas")).is_err());
         apply(&mut cfg, "overlay_netstack_tcp_cc", None).unwrap();
         assert_eq!(cfg.overlay_netstack_tcp_cc, None);
     }

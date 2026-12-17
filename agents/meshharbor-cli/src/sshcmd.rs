@@ -621,6 +621,7 @@ async fn socks_bridge(
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
                 let (mut client, _) = accept_res.context("accepting local SSH client")?;
+                tunnel_core::tcp_perf::tune_tcp_stream(&client, true);
                 let socks_port = socks_port;
                 let addr = target_addr.clone();
                 let mut conn_cancel = cancel.clone();
@@ -632,6 +633,7 @@ async fn socks_bridge(
                         ))
                         .await
                         .context("connecting to the daemon's overlay SOCKS5 front")?;
+                        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
                         tunnel_core::socks5::client_connect(&mut stream, &addr, port).await?;
                         Ok::<_, anyhow::Error>(stream)
                     });
@@ -646,12 +648,10 @@ async fn socks_bridge(
                             ))),
                         }
                     };
-                    let _ = client.set_nodelay(true);
-                    let _ = upstream.set_nodelay(true);
                     tokio::select! {
                         biased;
                         _ = conn_cancel.cancelled() => Ok(()),
-                        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                        res = tunnel_core::tcp_perf::copy_bidirectional_tcp_zero_copy(&mut client, &mut upstream) => {
                             if res.is_err() {
                                 Err(BridgeConnError::Io)
                             } else {
@@ -751,8 +751,8 @@ pub async fn proxy_with_grant(host: &str, port: u16, grant: bool) -> Result<()> 
         format!("connecting to {addr}:{port}{hint}")
     })?;
     // Nagle would add up to 40 ms to every keystroke of an interactive
-    // session riding this pipe.
-    let _ = sock.set_nodelay(true);
+    // session riding this pipe; enable TCP_NODELAY + per-socket tuning.
+    tunnel_core::tcp_perf::tune_tcp_stream(&sock, true);
 
     pump(sock, tokio::io::stdin(), tokio::io::stdout()).await
 }
@@ -792,7 +792,7 @@ async fn proxy_grant(host: &str) -> Result<()> {
     let sock = dial(&address, grant_port, socks_port)
         .await
         .with_context(|| format!("connecting to {address}:{grant_port}"))?;
-    let _ = sock.set_nodelay(true);
+    tunnel_core::tcp_perf::tune_tcp_stream(&sock, true);
     pump(sock, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
@@ -844,12 +844,15 @@ async fn discover_local_ed25519_pubkey() -> Result<String> {
 async fn dial(addr: &str, port: u16, socks: Option<u16>) -> Result<tokio::net::TcpStream> {
     use tokio::net::TcpStream;
     let Some(socks_port) = socks else {
-        return Ok(TcpStream::connect((addr, port)).await?);
+        let stream = TcpStream::connect((addr, port)).await?;
+        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
+        return Ok(stream);
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, socks_port))
             .await
             .context("connecting to the daemon's overlay SOCKS5 front")?;
+        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
         tunnel_core::socks5::client_connect(&mut stream, addr, port).await?;
         Ok::<_, anyhow::Error>(stream)
     })
@@ -900,24 +903,55 @@ fn is_overlay_address(ip: std::net::IpAddr) -> bool {
 /// `echo |` into the proxy returned an empty banner instead of the target's
 /// `SSH-2.0-…`.) Correct behaviour is netcat's: on input EOF send FIN and keep
 /// draining, then exit when the peer closes.
+/// Copy `reader` → `writer` in sized chunks, flushing after each write so
+/// short binary frames without newlines (such as OpenSSH KEX/handshake
+/// packets) never stall inside buffered sinks like `tokio::io::stdout()`.
+async fn copy_flushing<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    buf_cap: usize,
+) -> std::io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = vec![0u8; buf_cap.max(1)];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            writer.flush().await?;
+            return Ok(total);
+        }
+        writer.write_all(&buf[..n]).await?;
+        writer.flush().await?;
+        total += n as u64;
+    }
+}
+
 async fn pump<I, O>(sock: tokio::net::TcpStream, mut input: I, mut output: O) -> Result<()>
 where
     I: tokio::io::AsyncRead + Unpin + Send + 'static,
     O: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncWriteExt, copy};
+    use tokio::io::AsyncWriteExt;
 
+    let buf_cap = tunnel_core::tcp_perf::adaptive_copy_buf_size();
     let (mut sr, mut sw) = sock.into_split();
 
     let up = tokio::spawn(async move {
         // Errors here are the ordinary way a session ends (the peer resets, we
         // are killed mid-write); the downstream copy is what decides the exit
         // status, so nothing is gained by surfacing them twice.
-        let _ = copy(&mut input, &mut sw).await;
+        let _ = copy_flushing(&mut input, &mut sw, buf_cap).await;
         let _ = sw.shutdown().await;
     });
 
-    let r = copy(&mut sr, &mut output).await.context("peer → output");
+    let r = copy_flushing(&mut sr, &mut output, buf_cap)
+        .await
+        .context("peer → output");
     let _ = output.flush().await;
     // The uploader may still be parked on a read that will never complete
     // (an interactive stdin nobody is typing into). The session is over.
@@ -1340,6 +1374,60 @@ mod tests {
 
         assert_eq!(echo.await.unwrap(), b"hello", "the peer must receive input");
         assert_eq!(&out, b"ack", "and its answer must reach the output");
+    }
+
+    #[tokio::test]
+    async fn pump_flushes_short_binary_frame_to_buffered_output_without_eof() {
+        // Regression test for P0 #6: `tokio::io::stdout()` wraps Rust's
+        // line-buffered `std::io::Stdout` (`LineWriter`). A short binary SSH
+        // handshake/KEX frame without a newline or EOF must be flushed to the
+        // buffered sink immediately instead of stalling while the socket stays
+        // open waiting for the client's reply.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex};
+        use tokio::net::{TcpListener, TcpStream};
+
+        const BINARY_FRAME: [u8; 17] = [
+            0x00, 0x00, 0x00, 0x0c, 0x06, 0x14, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04,
+            0x05, 0x06, 0x07,
+        ];
+        const CLIENT_REPLY: [u8; 5] = [0x15, 0x00, 0x01, 0x02, 0x03];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let peer = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // Send a 17-byte binary frame with no newline and keep the socket
+            // open until the client replies (exact SSH handshake flow).
+            s.write_all(&BINARY_FRAME).await.unwrap();
+            let mut reply = [0u8; CLIENT_REPLY.len()];
+            s.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, CLIENT_REPLY);
+            s.shutdown().await.unwrap();
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (mut in_w, in_r) = duplex(4096);
+        let (out_w, mut out_r) = duplex(4096);
+        let buffered_out = BufWriter::with_capacity(4096, out_w);
+
+        let pump_task = tokio::spawn(async move { pump(sock, in_r, buffered_out).await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut got = [0u8; BINARY_FRAME.len()];
+            out_r.read_exact(&mut got).await.unwrap();
+            assert_eq!(
+                got, BINARY_FRAME,
+                "17-byte binary frame must arrive immediately without closing the socket"
+            );
+
+            // Socket is still open; send binary reply back to unblock peer EOF.
+            in_w.write_all(&CLIENT_REPLY).await.unwrap();
+            peer.await.unwrap();
+            pump_task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("short binary frame must not stall in buffered output");
     }
 
     /// A loopback port nothing listens on: bound to learn a free number, then

@@ -81,6 +81,9 @@ fn cap_send_buffer(
             return;
         }
     };
+    if let Err(e) = tcp.set_nodelay(true) {
+        debug!(%relay, %e, "overlay derp: set_nodelay(true) failed");
+    }
     if let Err(e) = SockRef::from(tcp).set_send_buffer_size(DERP_SNDBUF_BYTES) {
         debug!(%relay, %e, "overlay derp: set_send_buffer_size failed — OS default retained");
     }
@@ -237,6 +240,8 @@ async fn run(
     // rather than a line every 25 s on a carrier that shed nothing.
     let mut last_reported_stale: u64 = 0;
     let mut backoff = Duration::from_secs(1);
+    let mut registered_fabric_upstream: Option<String> = None;
+    let mut _fabric_upstream_guard: Option<crate::relay_server::DerpFabricUpstreamGuard> = None;
     loop {
         // The mux is gone (runtime torn down) ⇒ stop reconnecting.
         if mux.upgrade().is_none() {
@@ -257,14 +262,49 @@ async fn run(
             backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
             continue;
         };
+        // Register our active `/derp` upstream `host:port` so Linux forwarding
+        // nodes with local `fabricd` maintain an optional `mh-derp-<hash12>`
+        // TCP `splice` route (zero-cost no-op off Linux / without `fabricd`).
+        let upstream_key = crate::ws_connect::host_port(&url)
+            .map(|(h, p)| tunnel_core::ctl_dns::hostport(&h, p));
+        if upstream_key != registered_fabric_upstream {
+            _fabric_upstream_guard =
+                Some(crate::relay_server::register_derp_fabric_upstream(&url));
+            registered_fabric_upstream = upstream_key;
+        }
         // FR-134 — central `/derp` follows the management path ladder (entries first when the
         // zone forbids direct, direct last resort); regional PoP DERP relays connect to their
-        // own host through `ctl_dns`.
+        // own host through `ctl_dns`. When local `fabricd` is active on a Linux forwarding
+        // node, the direct leg transparently prefers the `mh-derp-*` TCP `splice` loopback
+        // route with instant direct fallback and exact TLS SNI / cert verification.
         let route_gen = meshharbor_node_core::management_path::route_generation();
+        let use_fabric = crate::relay_server::has_active_fabric();
         let dial_res = if is_central {
+            if use_fabric {
+                tokio::time::timeout(
+                    DERP_CONNECT_TIMEOUT,
+                    crate::ws_connect::connect_centre_with_fabric_lookup(
+                        &url,
+                        crate::relay_server::lookup_derp_fabric_route,
+                        crate::relay_server::invalidate_derp_fabric_route,
+                    ),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    DERP_CONNECT_TIMEOUT,
+                    crate::ws_connect::connect_centre(&url),
+                )
+                .await
+            }
+        } else if use_fabric {
             tokio::time::timeout(
                 DERP_CONNECT_TIMEOUT,
-                crate::ws_connect::connect_centre(&url),
+                crate::ws_connect::connect_with_fabric_lookup(
+                    &url,
+                    crate::relay_server::lookup_derp_fabric_route,
+                    crate::relay_server::invalidate_derp_fabric_route,
+                ),
             )
             .await
         } else {

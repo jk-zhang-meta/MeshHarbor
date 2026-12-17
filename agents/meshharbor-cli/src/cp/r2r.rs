@@ -6,7 +6,7 @@
 //! channel directly into `devB`'s private `.stage/data.part` with end-to-end
 //! SHA-256 verification before atomic `commit-handle` / `posix-rename`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -20,7 +20,11 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 
 use super::filters::is_already_compressed_path;
-use super::pipeline::{BandwidthLimiter, ContiguousTracker, effective_pipeline_window, maybe_deflate_chunk};
+use super::pipeline::{
+    BandwidthLimiter, ContiguousTracker, SharedCompressibilityBreaker, effective_pipeline_window,
+    max_reorder_bytes, maybe_deflate_chunk_async, pop_next_pipelined_read_range,
+    saves_at_least_five_percent,
+};
 use super::progress::ProgressTracker;
 use crate::cpcmd::{
     COMMIT_HANDLE_EXT, ConnectFailure, CpOutcome, SftpClient, SftpConnector, TransferAttemptErr,
@@ -32,7 +36,6 @@ use crate::cpcmd::{
 };
 
 const BRIDGE_CHANNEL_CAPACITY: usize = 24;
-const MAX_READ_REORDER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct R2rFileState {
@@ -442,38 +445,53 @@ pub(crate) async fn r2r_file_over_sessions(
         let mut effective_chunk = src_sftp.max_read_len.max(1);
         let mut cursor = resume_offset;
         let mut next_req = resume_offset;
-        let mut pending_subranges: VecDeque<(u64, u32)> = VecDeque::new();
+        let mut pending_subranges: BTreeMap<u64, u32> = BTreeMap::new();
         let mut reorder: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut reorder_bytes = 0usize;
+        let reorder_cap = max_reorder_bytes();
         let deflate_allowed = Arc::new(AtomicBool::new(use_read_compress));
+        let breaker = SharedCompressibilityBreaker::new();
         let mut inflight = FuturesUnordered::new();
 
         loop {
             let window = effective_pipeline_window(state.concurrency, effective_chunk);
-            while inflight.len() < window
-                && reorder_bytes < MAX_READ_REORDER_BYTES
-                && (!pending_subranges.is_empty() || next_req < total_size)
-            {
-                let (off, want) = if let Some(pair) = pending_subranges.pop_front() {
-                    pair
-                } else {
-                    let w = (total_size - next_req).min(effective_chunk as u64) as u32;
-                    let o = next_req;
-                    next_req += w as u64;
-                    (o, w)
+            while inflight.len() < window {
+                let Some((off, want)) = pop_next_pipelined_read_range(
+                    cursor,
+                    &mut next_req,
+                    total_size,
+                    effective_chunk,
+                    &mut pending_subranges,
+                    reorder_bytes,
+                    reorder_cap,
+                ) else {
+                    break;
                 };
                 let df = deflate_allowed.clone();
+                let breaker_c = breaker.clone();
                 let src_h = src_handle.as_str();
                 inflight.push(async move {
-                    if df.load(Ordering::Relaxed) {
-                        match src_sftp.read_deflate_chunk(src_h, off, want).await {
-                            Ok(d) => return (off, want, Ok(d)),
+                    if df.load(Ordering::Relaxed) && breaker_c.should_try_compress(want as usize) {
+                        match src_sftp.read_deflate_chunk_meta(src_h, off, want).await {
+                            Ok(chunk) => {
+                                let comp_len = if chunk.was_compressed {
+                                    Some(chunk.wire_len)
+                                } else {
+                                    None
+                                };
+                                breaker_c.record_outcome(chunk.data.len(), comp_len);
+                                return (off, want, Ok(chunk.data));
+                            }
                             Err(SftpError::Status(s))
                                 if s.status_code == StatusCode::OpUnsupported =>
                             {
                                 df.store(false, Ordering::Relaxed);
+                                breaker_c.cancel_probe();
                             }
-                            Err(e) => return (off, want, Err(e)),
+                            Err(e) => {
+                                breaker_c.cancel_probe();
+                                return (off, want, Err(e));
+                            }
                         }
                     }
                     let res = src_sftp.read_chunk(src_h, off, want).await;
@@ -495,7 +513,12 @@ pub(crate) async fn r2r_file_over_sessions(
             }
             let take = (chunk.len() as u64).min(total_size - off) as usize;
             if take < want as usize && off + (take as u64) < total_size {
-                pending_subranges.push_front((off + take as u64, want - take as u32));
+                let rem_off = off + take as u64;
+                let rem_len = want - take as u32;
+                pending_subranges
+                    .entry(rem_off)
+                    .and_modify(|prev| *prev = (*prev).max(rem_len))
+                    .or_insert(rem_len);
                 if take >= 4096 && take < effective_chunk && off + (want as u64) <= total_size {
                     effective_chunk = take;
                 }
@@ -514,44 +537,103 @@ pub(crate) async fn r2r_file_over_sessions(
                 cursor += len;
             }
         }
+        if cursor != total_size {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "r2r remote source {src_query:?} truncated at {cursor}/{total_size} (pending_gaps={}, reorder_bytes={reorder_bytes})",
+                    pending_subranges.len()
+                ),
+            );
+            return Err(TransferAttemptErr::Transient(anyhow::Error::new(err)));
+        }
         drop(tx);
         Ok::<(), TransferAttemptErr>(())
     };
 
     let writer_fut = async {
+        enum WriterEvent {
+            Chunk(u64, Vec<u8>),
+            RxClosed,
+            WriteDone(u64, usize, std::result::Result<(), SftpError>),
+        }
+
         let mut rx = rx;
         let chunk_size = dst_sftp.max_write_len.max(1);
         let window = effective_pipeline_window(state.concurrency, chunk_size);
         let mut tracker = ContiguousTracker::new(resume_offset);
         let deflate_allowed = Arc::new(AtomicBool::new(use_write_compress));
+        let breaker = SharedCompressibilityBreaker::new();
         let mut inflight = FuturesUnordered::new();
         let mut rx_open = true;
 
         loop {
-            while inflight.len() < window && rx_open {
+            let event = if inflight.is_empty() {
+                if !rx_open {
+                    break;
+                }
                 match rx.recv().await {
-                    Some((base_off, data)) => {
-                        // Split into `dst_sftp.max_write_len` slices if source chunk was larger.
-                        let mut pos = 0usize;
-                        while pos < data.len() {
-                            let end = (pos + chunk_size).min(data.len());
-                            let slice = data[pos..end].to_vec();
-                            let off = base_off + pos as u64;
-                            let slen = slice.len();
-                            pos = end;
-                            let df = deflate_allowed.clone();
-                            let dst_h = dst_handle.as_str();
-                            inflight.push(async move {
-                                if df.load(Ordering::Relaxed)
-                                    && let Some(compressed) = maybe_deflate_chunk(&slice)
+                    Some((base_off, data)) => WriterEvent::Chunk(base_off, data),
+                    None => WriterEvent::RxClosed,
+                }
+            } else if inflight.len() < window && rx_open {
+                // Concurrently poll incoming source chunks AND pending write completions
+                // so in-flight deflate/write futures always drain even while waiting for
+                // slow source reads (prevents deflate CPU semaphore deadlock).
+                tokio::select! {
+                    maybe_chunk = rx.recv() => match maybe_chunk {
+                        Some((base_off, data)) => WriterEvent::Chunk(base_off, data),
+                        None => WriterEvent::RxClosed,
+                    },
+                    Some((off, len, res)) = inflight.next() => WriterEvent::WriteDone(off, len, res),
+                }
+            } else {
+                let Some((off, len, res)) = inflight.next().await else {
+                    continue;
+                };
+                WriterEvent::WriteDone(off, len, res)
+            };
+
+            match event {
+                WriterEvent::RxClosed => {
+                    rx_open = false;
+                }
+                WriterEvent::Chunk(base_off, data) => {
+                    // Split into `dst_sftp.max_write_len` slices if source chunk was larger.
+                    let mut pos = 0usize;
+                    while pos < data.len() {
+                        let end = (pos + chunk_size).min(data.len());
+                        let slice = data[pos..end].to_vec();
+                        let off = base_off + pos as u64;
+                        let slen = slice.len();
+                        pos = end;
+                        let df = deflate_allowed.clone();
+                        let breaker_c = breaker.clone();
+                        let dst_h = dst_handle.as_str();
+                        inflight.push(async move {
+                            let mut raw = slice;
+                            if df.load(Ordering::Relaxed) && breaker_c.should_try_compress(slen) {
+                                let (returned_raw, maybe_comp) =
+                                    match maybe_deflate_chunk_async(raw).await {
+                                        Ok(pair) => pair,
+                                        Err(e) => {
+                                            breaker_c.cancel_probe();
+                                            return (
+                                                off,
+                                                slen,
+                                                Err(SftpError::IO(format!(
+                                                    "deflate r2r chunk at {off}: {e}"
+                                                ))),
+                                            );
+                                        }
+                                    };
+                                raw = returned_raw;
+                                breaker_c.record_outcome(slen, maybe_comp.as_ref().map(Vec::len));
+                                if let Some(compressed) = maybe_comp
+                                    && saves_at_least_five_percent(slen, compressed.len())
                                 {
                                     match dst_sftp
-                                        .write_deflate_chunk(
-                                            dst_h,
-                                            off,
-                                            slen as u32,
-                                            compressed,
-                                        )
+                                        .write_deflate_chunk(dst_h, off, slen as u32, compressed)
                                         .await
                                     {
                                         Ok(()) => return (off, slen, Ok(())),
@@ -563,46 +645,35 @@ pub(crate) async fn r2r_file_over_sessions(
                                         Err(e) => return (off, slen, Err(e)),
                                     }
                                 }
-                                let res = dst_sftp.write_chunk(dst_h, off, slice).await;
-                                (off, slen, res)
-                            });
+                            }
+                            let res = dst_sftp.write_chunk(dst_h, off, raw).await;
+                            (off, slen, res)
+                        });
+                    }
+                }
+                WriterEvent::WriteDone(off, len, res) => match res {
+                    Ok(()) => {
+                        let contig = tracker.mark_acked(off, len as u64);
+                        if let Some((prog, slot)) = progress {
+                            prog.advance_worker(slot, len as u64, contig);
                         }
                     }
-                    None => {
-                        rx_open = false;
-                        break;
-                    }
-                }
-            }
-
-            let Some((off, len, res)) = inflight.next().await else {
-                if !rx_open {
-                    break;
-                }
-                continue;
-            };
-            match res {
-                Ok(()) => {
-                    let contig = tracker.mark_acked(off, len as u64);
-                    if let Some((prog, slot)) = progress {
-                        prog.advance_worker(slot, len as u64, contig);
-                    }
-                }
-                Err(e) => {
-                    rx.close();
-                    drop(rx);
-                    while let Some(ready) = inflight.next().now_or_never() {
-                        if let Some((roff, rlen, Ok(()))) = ready {
-                            tracker.mark_acked(roff, rlen as u64);
-                        } else {
-                            break;
+                    Err(e) => {
+                        rx.close();
+                        drop(rx);
+                        while let Some(ready) = inflight.next().now_or_never() {
+                            if let Some((roff, rlen, Ok(()))) = ready {
+                                tracker.mark_acked(roff, rlen as u64);
+                            } else {
+                                break;
+                            }
                         }
+                        return (
+                            tracker.contiguous(),
+                            Err(classify_sftp(e, &format!("SFTP r2r write at {off}"))),
+                        );
                     }
-                    return (
-                        tracker.contiguous(),
-                        Err(classify_sftp(e, &format!("SFTP r2r write at {off}"))),
-                    );
-                }
+                },
             }
         }
         rx.close();
@@ -666,7 +737,12 @@ pub(crate) async fn r2r_file_over_sessions(
     }
     let _ = prefix_hash_hex; // already validated on resume before streaming
 
-    if let Err(e) = dst_sftp.fsync(&dst_handle).await {
+    // When `commit-handle@meshharbor.net` is advertised, the server performs the
+    // authoritative `sync_all()` + atomic rename + parent-dir sync in one RTT,
+    // eliminating the redundant pre-commit `fsync@openssh.com` round-trip.
+    if !dst_sftp.has_commit_handle
+        && let Err(e) = dst_sftp.fsync(&dst_handle).await
+    {
         let _ = dst_sftp.close_handle(&dst_handle).await;
         return Err(classify_sftp(e, "fsync remote partial"));
     }
@@ -899,4 +975,79 @@ pub async fn r2r_with_connectors<C1: SftpConnector, C2: SftpConnector>(
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::pipeline::with_test_deflate_semaphore;
+    use crate::cpcmd::tests::FaultySftpConnector;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn compressed_r2r_completes_without_deadlock_under_single_deflate_permit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src_remote");
+        let dst_root = tmp.path().join("dst_remote");
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+
+        // 2 MiB compressible payload with 64 KiB chunk limit => 32 chunks (> BRIDGE_CHANNEL_CAPACITY)
+        // under a 1-permit compression semaphore: previously deadlocked between reader inflate
+        // and unpolled writer deflate futures!
+        let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+        for i in 0..(2 * 1024 * 1024 / 64) {
+            let byte = b'A' + (i % 26) as u8;
+            payload.extend(std::iter::repeat_n(byte, 64));
+        }
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        std::fs::write(src_root.join("big.txt"), &payload).unwrap();
+
+        let mut src_conn = FaultySftpConnector::new(src_root, vec![None]);
+        src_conn.advertise_deflate = true;
+        src_conn.advertise_handle_ops = true;
+        src_conn.limits_override = Some((64 * 1024, 64 * 1024));
+
+        let mut dst_conn = FaultySftpConnector::new(dst_root.clone(), vec![None]);
+        dst_conn.advertise_deflate = true;
+        dst_conn.advertise_handle_ops = true;
+        dst_conn.limits_override = Some((64 * 1024, 64 * 1024));
+
+        let single_permit_sem = Arc::new(Semaphore::new(1));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            with_test_deflate_semaphore(
+                single_permit_sem,
+                r2r_with_connectors(
+                    &mut src_conn,
+                    &mut dst_conn,
+                    "/big.txt",
+                    "/big.txt",
+                    false,
+                    true, // compress = true!
+                    true,
+                    16, // concurrency = 16 > 1 permit!
+                    None,
+                    0,
+                    true,
+                    &[0],
+                ),
+            ),
+        )
+        .await
+        .expect("compressed R2R MUST NOT deadlock under 1-permit deflate semaphore")
+        .unwrap();
+
+        assert_eq!(outcome.bytes, payload.len() as u64);
+        assert_eq!(outcome.sha256_hex, expected_sha);
+        assert_eq!(std::fs::read(dst_root.join("big.txt")).unwrap(), payload);
+        assert!(
+            src_conn.deflate_calls.load(Ordering::SeqCst) > 0,
+            "expected source read-deflate to execute"
+        );
+        assert!(
+            dst_conn.deflate_calls.load(Ordering::SeqCst) > 0,
+            "expected destination write-deflate to execute"
+        );
+    }
 }

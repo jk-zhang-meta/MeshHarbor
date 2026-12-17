@@ -166,7 +166,7 @@ impl OverlayDialer for OsDialer {
         let connect = tokio::net::TcpStream::connect((address, port));
         match tokio::time::timeout(DIAL_TIMEOUT, connect).await {
             Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
+                tunnel_core::tcp_perf::tune_tcp_stream(&s, false);
                 Ok(Box::new(s))
             }
             Ok(Err(e)) => Err(format!("{address}:{port}: {e}")),
@@ -204,6 +204,65 @@ fn push_bounded(buf: &mut Vec<u8>, data: &[u8], cut: &mut bool) {
     buf.extend_from_slice(&data[..data.len().min(room)]);
 }
 
+const SSH_WINDOW_DEFAULT: u32 = 16 * 1024 * 1024;
+const SSH_WINDOW_CONSTRAINED: u32 = 4 * 1024 * 1024;
+const SSH_MAX_PACKET_DEFAULT: u32 = 65_535;
+const SSH_MAX_PACKET_CONSTRAINED: u32 = 32_768;
+const SSH_CHANNEL_BUF_DEFAULT: usize = 128;
+const SSH_CHANNEL_BUF_CONSTRAINED: usize = 64;
+
+const CIPHERS_HW_AES: &[russh::cipher::Name] = &[
+    russh::cipher::AES_256_GCM,
+    russh::cipher::AES_128_GCM,
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+
+const CIPHERS_SW: &[russh::cipher::Name] = &[
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_GCM,
+    russh::cipher::AES_128_GCM,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+
+fn preferred_algorithms(hw_aes_gcm: bool) -> russh::Preferred {
+    let mut preferred = russh::Preferred::default();
+    preferred.cipher = std::borrow::Cow::Borrowed(if hw_aes_gcm {
+        CIPHERS_HW_AES
+    } else {
+        CIPHERS_SW
+    });
+    preferred
+}
+
+fn ssh_client_config() -> russh::client::Config {
+    let constrained = tunnel_core::tcp_perf::is_constrained();
+    russh::client::Config {
+        window_size: if constrained {
+            SSH_WINDOW_CONSTRAINED
+        } else {
+            SSH_WINDOW_DEFAULT
+        },
+        maximum_packet_size: if constrained {
+            SSH_MAX_PACKET_CONSTRAINED
+        } else {
+            SSH_MAX_PACKET_DEFAULT
+        },
+        channel_buffer_size: if constrained {
+            SSH_CHANNEL_BUF_CONSTRAINED
+        } else {
+            SSH_CHANNEL_BUF_DEFAULT
+        },
+        preferred: preferred_algorithms(tunnel_core::tcp_perf::has_hw_aes_gcm()),
+        nodelay: true,
+        ..Default::default()
+    }
+}
+
 /// Run ONE command over an SSH session on `stream`, the target's host key
 /// pinned to `host_key`, authenticating with `key`, all within `timeout`.
 /// The session is ended when the command is, or when the time is.
@@ -223,7 +282,7 @@ where
         mismatch: mismatch.clone(),
     };
     let run = async move {
-        let config = Arc::new(russh::client::Config::default());
+        let config = Arc::new(ssh_client_config());
         let mut session = match russh::client::connect_stream(config, stream, handler).await {
             Ok(s) => s,
             Err(_) if mismatch.load(Ordering::SeqCst) => return Err(RunError::WrongHostKey),
@@ -330,5 +389,34 @@ mod tests {
         let (a, b) = (mint_key(), mint_key());
         assert_eq!(a.algorithm(), russh::keys::ssh_key::Algorithm::Ed25519);
         assert_ne!(a.public_key().key_data(), b.public_key().key_data());
+    }
+
+    #[test]
+    fn ssh_client_config_bounds_and_cipher_order() {
+        let cfg = ssh_client_config();
+        assert!(cfg.maximum_packet_size <= 65_535);
+        assert!(cfg.maximum_packet_size >= 32_768);
+        assert!(cfg.window_size >= SSH_WINDOW_CONSTRAINED);
+        assert!(cfg.channel_buffer_size >= SSH_CHANNEL_BUF_CONSTRAINED);
+        assert!(cfg.nodelay);
+
+        let hw = preferred_algorithms(true);
+        assert_eq!(
+            &hw.cipher[..3],
+            &[
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+                russh::cipher::CHACHA20_POLY1305,
+            ]
+        );
+        let sw = preferred_algorithms(false);
+        assert_eq!(
+            &sw.cipher[..3],
+            &[
+                russh::cipher::CHACHA20_POLY1305,
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+            ]
+        );
     }
 }

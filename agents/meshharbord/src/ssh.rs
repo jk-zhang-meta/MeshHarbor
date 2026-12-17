@@ -802,13 +802,88 @@ pub(crate) mod sshd {
     /// waits, so a slow consumer backs the reader into TCP flow control.
     /// `MESHHARBORD_SSH_WINDOW_SIZE` overrides, in bytes.
     const WINDOW_DEFAULT: u32 = 16 * 1024 * 1024;
+    const WINDOW_CONSTRAINED: u32 = 4 * 1024 * 1024;
     const WINDOW_RANGE: std::ops::RangeInclusive<u32> = 256 * 1024..=64 * 1024 * 1024;
+    const MAX_PACKET_DEFAULT: u32 = 65_535;
+    const MAX_PACKET_CONSTRAINED: u32 = 32_768;
+    const CHANNEL_BUF_DEFAULT: usize = 128;
+    const CHANNEL_BUF_CONSTRAINED: usize = 64;
+    const SFTP_READ_BUF_DEFAULT: usize = 128 * 1024;
+    const SFTP_READ_BUF_CONSTRAINED: usize = 32 * 1024;
+
+    const CIPHERS_HW_AES: &[russh::cipher::Name] = &[
+        russh::cipher::AES_256_GCM,
+        russh::cipher::AES_128_GCM,
+        russh::cipher::CHACHA20_POLY1305,
+        russh::cipher::AES_256_CTR,
+        russh::cipher::AES_192_CTR,
+        russh::cipher::AES_128_CTR,
+    ];
+
+    const CIPHERS_SW: &[russh::cipher::Name] = &[
+        russh::cipher::CHACHA20_POLY1305,
+        russh::cipher::AES_256_GCM,
+        russh::cipher::AES_128_GCM,
+        russh::cipher::AES_256_CTR,
+        russh::cipher::AES_192_CTR,
+        russh::cipher::AES_128_CTR,
+    ];
+
+    pub(super) fn preferred_algorithms(hw_aes_gcm: bool) -> russh::Preferred {
+        let mut preferred = russh::Preferred::default();
+        preferred.cipher = std::borrow::Cow::Borrowed(if hw_aes_gcm {
+            CIPHERS_HW_AES
+        } else {
+            CIPHERS_SW
+        });
+        preferred
+    }
 
     fn channel_window() -> u32 {
+        let default = if tunnel_core::tcp_perf::is_constrained() {
+            WINDOW_CONSTRAINED
+        } else {
+            WINDOW_DEFAULT
+        };
         tunnel_core::env::node_env("SSH_WINDOW_SIZE")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|n| WINDOW_RANGE.contains(n))
-            .unwrap_or(WINDOW_DEFAULT)
+            .unwrap_or(default)
+    }
+
+    fn sftp_read_buf_size() -> usize {
+        if tunnel_core::tcp_perf::is_constrained() {
+            SFTP_READ_BUF_CONSTRAINED
+        } else {
+            SFTP_READ_BUF_DEFAULT
+        }
+    }
+
+    pub(super) fn ssh_server_config(host_key: ssh_key::PrivateKey) -> russh::server::Config {
+        let constrained = tunnel_core::tcp_perf::is_constrained();
+        russh::server::Config {
+            // A session left open by a dropped carrier should not pin
+            // resources forever; ten minutes of silence ends it.
+            inactivity_timeout: Some(Duration::from_secs(600)),
+            // Slow down guessing without making a legitimate retry painful.
+            auth_rejection_time: Duration::from_secs(2),
+            auth_rejection_time_initial: Some(Duration::from_secs(0)),
+            keys: vec![host_key],
+            window_size: channel_window(),
+            maximum_packet_size: if constrained {
+                MAX_PACKET_CONSTRAINED
+            } else {
+                MAX_PACKET_DEFAULT
+            },
+            channel_buffer_size: if constrained {
+                CHANNEL_BUF_CONSTRAINED
+            } else {
+                CHANNEL_BUF_DEFAULT
+            },
+            preferred: preferred_algorithms(tunnel_core::tcp_perf::has_hw_aes_gcm()),
+            nodelay: true,
+            ..Default::default()
+        }
     }
 
     /// Everything a session needs, resolved once when the overlay device is
@@ -929,17 +1004,7 @@ pub(crate) mod sshd {
                 );
             }
 
-            let config = russh::server::Config {
-                // A session left open by a dropped carrier should not pin
-                // resources forever; ten minutes of silence ends it.
-                inactivity_timeout: Some(Duration::from_secs(600)),
-                // Slow down guessing without making a legitimate retry painful.
-                auth_rejection_time: Duration::from_secs(2),
-                auth_rejection_time_initial: Some(Duration::from_secs(0)),
-                keys: vec![host_key],
-                window_size: channel_window(),
-                ..Default::default()
-            };
+            let config = ssh_server_config(host_key);
 
             // Resolve the key-list identity ONCE, here, so a missing or
             // malformed `ssh_account_mode` is a start-up log line rather than
@@ -1023,16 +1088,7 @@ pub(crate) mod sshd {
                 .public_key()
                 .fingerprint(ssh_key::HashAlg::Sha256)
                 .to_string();
-            let config = russh::server::Config {
-                // The worker's values: an abandoned session ends after ten
-                // minutes of silence, and guessing is slowed.
-                inactivity_timeout: Some(Duration::from_secs(600)),
-                auth_rejection_time: Duration::from_secs(2),
-                auth_rejection_time_initial: Some(Duration::from_secs(0)),
-                keys: vec![host_key],
-                window_size: channel_window(),
-                ..Default::default()
-            };
+            let config = ssh_server_config(host_key);
             info!(%fingerprint, ?ceiling, "ssh-service: serving a connection");
             Some(Arc::new(Self {
                 config: Arc::new(config),
@@ -2006,12 +2062,23 @@ pub(crate) mod sshd {
                 self.tasks.spawn(async move {
                     use tokio::io::AsyncReadExt;
                     let read = async {
-                        let mut buf = vec![0u8; 32 * 1024];
+                        let chunk_size = sftp_read_buf_size();
+                        let mut buf = bytes::BytesMut::with_capacity(chunk_size);
                         loop {
-                            match cli_r.read(&mut buf).await {
+                            if buf.capacity() < chunk_size {
+                                buf.reserve(chunk_size);
+                            }
+                            match cli_r.read_buf(&mut buf).await {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
-                                    if handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                                    let chunk = if n <= 4096 {
+                                        let c = bytes::Bytes::copy_from_slice(&buf);
+                                        buf.clear();
+                                        c
+                                    } else {
+                                        buf.split().freeze()
+                                    };
+                                    if handle.data(channel, chunk).await.is_err() {
                                         break;
                                     }
                                 }
@@ -2075,6 +2142,13 @@ pub(crate) mod sshd {
             self.channel_inputs.insert(channel, tx);
 
             let mut stdin = child.stdin.take().expect("stdin was piped");
+            let mut stdout = child.stdout.take().expect("stdout was piped");
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                tunnel_core::tcp_perf::tune_pipe_fd(stdin.as_raw_fd());
+                tunnel_core::tcp_perf::tune_pipe_fd(stdout.as_raw_fd());
+            }
             let cancel = self.cancellation();
             self.tasks.spawn(async move {
                 use tokio::io::AsyncWriteExt;
@@ -2088,7 +2162,6 @@ pub(crate) mod sshd {
                 };
                 tokio::select! { _ = cancel.cancelled() => {}, _ = write => {} }
             });
-            let mut stdout = child.stdout.take().expect("stdout was piped");
             let stderr = child.stderr.take();
             let cancel = self.cancellation();
             let errors = self.cleanup_errors.clone();
@@ -2099,12 +2172,23 @@ pub(crate) mod sshd {
             self.tasks.spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let read = async {
-                    let mut buf = vec![0u8; 32 * 1024];
+                    let chunk_size = sftp_read_buf_size();
+                    let mut buf = bytes::BytesMut::with_capacity(chunk_size);
                     loop {
-                        match stdout.read(&mut buf).await {
+                        if buf.capacity() < chunk_size {
+                            buf.reserve(chunk_size);
+                        }
+                        match stdout.read_buf(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                                let chunk = if n <= 4096 {
+                                    let c = bytes::Bytes::copy_from_slice(&buf);
+                                    buf.clear();
+                                    c
+                                } else {
+                                    buf.split().freeze()
+                                };
+                                if handle.data(channel, chunk).await.is_err() {
                                     break;
                                 }
                             }
@@ -2840,7 +2924,7 @@ pub(crate) mod sshd {
                     return Ok(());
                 }
             };
-            let _ = target.set_nodelay(true);
+            tunnel_core::tcp_perf::tune_tcp_stream(&target, false);
 
             reply.accept().await;
             info!(peer = %self.peer, %caller, %host, port, "ssh: forward opened");
@@ -2854,10 +2938,13 @@ pub(crate) mod sshd {
             self.tasks.spawn(async move {
                 let mut stream = channel.into_stream();
                 let mut target = target;
-                // Bidirectional until either side closes — `copy_bidirectional`
+                // Bidirectional until either side closes — `copy_bidirectional_adaptive`
                 // already half-closes correctly, which is the thing a
                 // hand-rolled select! gets wrong (see `sshcmd::pump`).
-                tokio::select! { _ = cancel.cancelled() => {}, _ = tokio::io::copy_bidirectional(&mut stream, &mut target) => {} }
+                tokio::select! {
+                    _ = cancel.cancelled() => {},
+                    _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(&mut stream, &mut target) => {}
+                }
                 drop(permit);
             });
             Ok(())
@@ -3224,6 +3311,7 @@ pub(crate) mod sshd {
                             let Ok((mut tcp_stream, src_addr)) = res else {
                                 break;
                             };
+                            tunnel_core::tcp_perf::tune_tcp_stream(&tcp_stream, false);
                             let Ok(conn_permit) = forwards_sem.clone().try_acquire_owned() else {
                                 warn!(%peer, port = chosen_port, "ssh: reverse forward connection dropped — limit reached");
                                 drop(tcp_stream);
@@ -3245,7 +3333,7 @@ pub(crate) mod sshd {
                                 let mut ssh_stream = channel.into_stream();
                                 tokio::select! {
                                     _ = conn_cancel.cancelled() => {},
-                                    _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut tcp_stream) => {},
+                                    _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(&mut ssh_stream, &mut tcp_stream) => {},
                                 }
                             });
                         }
@@ -3327,7 +3415,7 @@ pub(crate) mod sshd {
                     let mut ssh_stream = channel.into_stream();
                     tokio::select! {
                         _ = cancel.cancelled() => {},
-                        _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut stream) => {},
+                        _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(&mut ssh_stream, &mut stream) => {},
                     }
                 });
                 Ok(())
@@ -3419,7 +3507,7 @@ pub(crate) mod sshd {
                                     let mut ssh_stream = channel.into_stream();
                                     tokio::select! {
                                         _ = c.cancelled() => {},
-                                        _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut unix_stream) => {},
+                                        _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(&mut ssh_stream, &mut unix_stream) => {},
                                     }
                                 });
                             }
@@ -4085,7 +4173,7 @@ pub(crate) mod sshd {
                             let mut ssh_stream = channel.into_stream();
                             tokio::select! {
                                 _ = c.cancelled() => {},
-                                _ = tokio::io::copy_bidirectional(&mut unix_stream, &mut ssh_stream) => {},
+                                _ = tunnel_core::tcp_perf::copy_bidirectional_adaptive(&mut unix_stream, &mut ssh_stream) => {},
                             }
                         });
                     }
@@ -9070,5 +9158,41 @@ mod tests {
         assert_eq!(heard.exit, Some(0), "stderr: {}", heard.err);
         let full_out = format!("{}{}", String::from_utf8_lossy(&out), heard.out);
         assert_eq!(full_out, "READYGOT:pong\n");
+    }
+
+    #[test]
+    fn ssh_server_config_bounds_and_cipher_preferences() {
+        let host_pem = crate::ssh::generate_host_key().unwrap();
+        let host_key = russh::keys::ssh_key::PrivateKey::from_openssh(&host_pem).unwrap();
+        let cfg = crate::ssh::sshd::ssh_server_config(host_key);
+
+        assert!(
+            cfg.maximum_packet_size <= 65_535,
+            "maximum_packet_size ({}) must stay <= 65535 for RFC 4254 / OpenSSH interop",
+            cfg.maximum_packet_size
+        );
+        assert!(cfg.maximum_packet_size >= 32_768);
+        assert!(cfg.window_size >= 256 * 1024 && cfg.window_size <= 64 * 1024 * 1024);
+        assert!(cfg.channel_buffer_size >= 64);
+        assert!(cfg.nodelay);
+
+        let hw = crate::ssh::sshd::preferred_algorithms(true);
+        assert_eq!(
+            &hw.cipher[..3],
+            &[
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+                russh::cipher::CHACHA20_POLY1305,
+            ]
+        );
+        let sw = crate::ssh::sshd::preferred_algorithms(false);
+        assert_eq!(
+            &sw.cipher[..3],
+            &[
+                russh::cipher::CHACHA20_POLY1305,
+                russh::cipher::AES_256_GCM,
+                russh::cipher::AES_128_GCM,
+            ]
+        );
     }
 }

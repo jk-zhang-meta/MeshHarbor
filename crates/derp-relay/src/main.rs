@@ -46,6 +46,7 @@ use axum::{
     http::StatusCode,
     response::Response,
     routing::get,
+    serve::ListenerExt,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use dashmap::DashMap;
@@ -55,7 +56,9 @@ use meshharbor_remote_control::derp_ticket::{self, AllowanceSetClaims};
 // Shared through remote_control so mint and verify can never version-drift.
 use meshharbor_remote_control::derp_ticket::jsonwebtoken::DecodingKey;
 use serde::Deserialize;
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -64,8 +67,71 @@ use tracing::{debug, info, warn};
 
 /// 32-byte WireGuard public key — the addressing unit.
 type DerpPubKey = [u8; 32];
+
 /// Registry key: a pubkey is reachable only WITHIN its overlay network.
-type DerpKey = (String, DerpPubKey);
+/// Supports zero-allocation `&str` lookups via [`DerpKeyRef`] / [`DerpKeyBorrow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DerpKey {
+    network: String,
+    pubkey: DerpPubKey,
+}
+
+impl Hash for DerpKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.network.as_str().hash(state);
+        self.pubkey.hash(state);
+    }
+}
+
+trait DerpKeyRef {
+    fn network(&self) -> &str;
+    fn pubkey(&self) -> &DerpPubKey;
+}
+
+impl DerpKeyRef for DerpKey {
+    fn network(&self) -> &str {
+        self.network.as_str()
+    }
+    fn pubkey(&self) -> &DerpPubKey {
+        &self.pubkey
+    }
+}
+
+struct DerpKeyBorrow<'a> {
+    network: &'a str,
+    pubkey: &'a DerpPubKey,
+}
+
+impl DerpKeyRef for DerpKeyBorrow<'_> {
+    fn network(&self) -> &str {
+        self.network
+    }
+    fn pubkey(&self) -> &DerpPubKey {
+        self.pubkey
+    }
+}
+
+impl<'a> Borrow<dyn DerpKeyRef + 'a> for DerpKey {
+    fn borrow(&self) -> &(dyn DerpKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn DerpKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.network() == other.network() && self.pubkey() == other.pubkey()
+    }
+}
+
+impl Eq for dyn DerpKeyRef + '_ {}
+
+impl Hash for dyn DerpKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.network().hash(state);
+        self.pubkey().hash(state);
+    }
+}
+
 type Registry = Arc<DashMap<DerpKey, Registered>>;
 
 /// One registration: its outbound queue, and the business zone its ticket
@@ -165,20 +231,27 @@ impl Allowance {
     fn permits(&self, network: &str, len: usize, rate: u64) -> bool {
         let rate = rate as f64;
         let burst = rate.max(MIN_BURST_BYTES);
+        let charge = |bucket: &mut (f64, Instant)| -> bool {
+            let now = Instant::now();
+            bucket.0 = (bucket.0 + now.duration_since(bucket.1).as_secs_f64() * rate).min(burst);
+            bucket.1 = now;
+            if bucket.0 >= len as f64 {
+                bucket.0 -= len as f64;
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(entry) = self.buckets.get(network) {
+            let mut bucket = entry.lock().unwrap_or_else(|p| p.into_inner());
+            return charge(&mut bucket);
+        }
         let entry = self
             .buckets
             .entry(network.to_string())
             .or_insert_with(|| Mutex::new((burst, Instant::now())));
         let mut bucket = entry.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
-        bucket.0 = (bucket.0 + now.duration_since(bucket.1).as_secs_f64() * rate).min(burst);
-        bucket.1 = now;
-        if bucket.0 >= len as f64 {
-            bucket.0 -= len as f64;
-            true
-        } else {
-            false
-        }
+        charge(&mut bucket)
     }
 
     /// Count a dropped frame, and log it at most once per network per
@@ -286,7 +359,12 @@ async fn main() {
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
-        .unwrap_or_else(|e| panic!("bind {bind}: {e}"));
+        .unwrap_or_else(|e| panic!("bind {bind}: {e}"))
+        .tap_io(|tcp_stream| {
+            if let Err(err) = tcp_stream.set_nodelay(true) {
+                debug!("derp-relay: failed to set TCP_NODELAY on incoming stream: {err}");
+            }
+        });
     info!(%bind, "derp-relay listening");
     axum::serve(listener, app).await.expect("serve");
 }
@@ -494,7 +572,10 @@ async fn handle_socket(
         return;
     }
 
-    let key: DerpKey = (network.clone(), self_pubkey);
+    let key = DerpKey {
+        network: network.clone(),
+        pubkey: self_pubkey,
+    };
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(DERP_SEND_QUEUE);
     // Last-writer-wins on re-registration (a reconnect replaces the stale
     // sender; the displaced socket keeps working as a SENDER until it closes).
@@ -576,7 +657,11 @@ fn forward_frame(
         allowance.shaped(network, rate);
         return;
     }
-    let sender = match registry.get(&(network.to_string(), dst)) {
+    let lookup = DerpKeyBorrow {
+        network,
+        pubkey: &dst,
+    };
+    let sender = match registry.get(&lookup as &dyn DerpKeyRef) {
         // #21: a zoned node relays only to its own zone, and never to an
         // unzoned registration (and vice versa).
         Some(r) if r.zone.as_deref() == src_zone => r.tx.clone(),
@@ -633,8 +718,13 @@ mod tests {
         };
         let registry = state.registry.clone();
         let app = router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .tap_io(|tcp_stream| {
+                let _ = tcp_stream.set_nodelay(true);
+            });
+        let addr = axum::serve::Listener::local_addr(&listener).unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });

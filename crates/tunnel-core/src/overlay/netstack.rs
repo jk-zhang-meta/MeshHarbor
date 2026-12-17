@@ -75,19 +75,20 @@ use tracing::{debug, trace, warn};
 
 use super::tun::TunIo;
 
-/// Per-socket smoltcp RECEIVE buffer default on standard hosts (1 MiB).
-/// Down from the legacy 8 MiB/direction (16 MiB/socket) default that OOM'd
-/// 100 MiB OpenWrt routers where glibc's `M_MMAP_THRESHOLD` trick does not
-/// exist; still yields >180 Mbit/s at 45 ms RTT with CUBIC + paced SACK.
+/// Per-socket smoltcp RECEIVE buffer default on standard hosts (4 MiB).
+/// Sized to cover WAN BDP (e.g. 500 Mbit/s × 60 ms ≈ 3.75 MiB) under BBRv1 +
+/// RACK + TLP while still governed by the hard global ceiling
+/// ([`MAX_TOTAL_TCP_BUF_DEFAULT`] = 128 MiB) and 50% adaptive halving in
+/// [`PollLoop::plan_tcp_socket_bufs_with_target`].
 /// Constrained/router hosts default further down to [`TCP_CONSTRAINED_BUF`]
-/// (256 KiB/direction) and all sockets share a hard global ceiling
-/// ([`NetstackConfig::max_total_tcp_buf_bytes`]).
+/// (256 KiB/direction) and a tighter 8 MiB global ceiling
+/// ([`MAX_TOTAL_TCP_BUF_CONSTRAINED`]).
 /// `OVERLAY_NETSTACK_TCP_RX_BUF` overrides it ([`TCP_BUF_MIN`]..=[`TCP_BUF_MAX`]).
-const TCP_RX_BUF: usize = 1024 * 1024;
-/// Per-socket smoltcp SEND buffer default on standard hosts (1 MiB).
+const TCP_RX_BUF: usize = 4 * 1024 * 1024;
+/// Per-socket smoltcp SEND buffer default on standard hosts (4 MiB).
 /// Constrained/router hosts default to [`TCP_CONSTRAINED_BUF`] (256 KiB).
 /// `OVERLAY_NETSTACK_TCP_TX_BUF` overrides it.
-const TCP_TX_BUF: usize = 1024 * 1024;
+const TCP_TX_BUF: usize = 4 * 1024 * 1024;
 /// Conservative per-direction TCP socket buffer default on constrained/router
 /// hosts (OpenWrt musl, <=512 MiB RAM, or `OVERLAY_NETSTACK_LOW_MEM=1`).
 const TCP_CONSTRAINED_BUF: usize = 256 * 1024;
@@ -206,6 +207,11 @@ const TCP_MIN_RTO_RANGE: std::ops::RangeInclusive<u64> = 10..=1000;
 /// every timeout.
 const TCP_LINEAR_MS: u64 = 4_000;
 const TCP_LINEAR_MS_MAX: u64 = 10_000;
+/// Delayed-ACK timer on standard hosts (down from smoltcp's 10 ms default so
+/// BBR delivery-rate sampling and RTT estimation stay sharp without excessive
+/// ACK traffic). Constrained/router hosts keep 10 ms.
+const TCP_ACK_DELAY_MS: u64 = 2;
+const TCP_ACK_DELAY_CONSTRAINED_MS: u64 = 10;
 /// Max bytes moved between a smoltcp socket buffer and an app channel in one
 /// chunk — bounds per-copy allocation and keeps chunks SCTP-friendly.
 const CHUNK: usize = 16 * 1024;
@@ -909,6 +915,9 @@ struct PollLoop {
     /// Listeners awaiting TCP buffer budget headroom after a socket closes.
     deferred_listens: Vec<(u16, mpsc::Sender<NsTcpStream>)>,
     conns: HashMap<SocketHandle, Conn>,
+    /// Reusable scratch handle list for [`Self::service_conns`] (avoids a
+    /// per-poll `Vec<SocketHandle>` heap allocation on the hot path).
+    conn_handles: Vec<SocketHandle>,
     pending_connect: HashMap<SocketHandle, PendingConnect>,
     pending_listen: HashMap<SocketHandle, PendingListen>,
     udp_conns: HashMap<SocketHandle, UdpConn>,
@@ -933,38 +942,133 @@ struct PollLoop {
     total_tcp_buf_bytes_obs: Arc<AtomicUsize>,
 }
 
-/// `name`'s byte count within the TCP buffer bounds; an unparseable or
-/// out-of-range value keeps `default`.
-/// The netstack TCP congestion controller: CUBIC (RFC 9438, rewritten in the
-/// vendored smoltcp), unless `OVERLAY_NETSTACK_TCP_CC` says `reno` (its
-/// NewReno-lite) or `none` (the kill switch: the send buffer alone bounds bytes
-/// in flight). CUBIC won every simulated matrix cell (behind a 64 KiB queue
-/// 82 → 96 Mbit/s at 10 ms, 46 → 79 at 100 ms). On the real HK↔Tokyo path
-/// (2026-10-26, paced SACK, 2 MiB, 128 MB per run) Tokyo's sender delivers
-/// 241–249 Mbit/s with CUBIC against 175–183 with NewReno-lite, HK's 169 with
-/// both. Before the vendored sender stopped sending sub-segment slivers into a
-/// byte-granular cwnd, CUBIC collapsed there to 8.8.
-fn tcp_cc() -> tcp::CongestionControl {
-    match crate::env::node_env("OVERLAY_NETSTACK_TCP_CC")
-        .as_deref()
-        .map(str::trim)
-    {
-        Some(v) if v.eq_ignore_ascii_case("none") => tcp::CongestionControl::None,
-        Some(v) if v.eq_ignore_ascii_case("reno") => tcp::CongestionControl::Reno,
-        _ => tcp::CongestionControl::Cubic,
+/// Shared TCP congestion/recovery/ACK-delay policy used by both the main
+/// overlay [`Netstack`] and [`super::split_tun`]'s dynamic Service VIP stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TcpSocketPolicy {
+    pub cc: tcp::CongestionControl,
+    pub pacing: bool,
+    pub sack: bool,
+    pub rack: bool,
+    pub tlp: bool,
+    pub min_rto_ms: u64,
+    pub linear_ms: u64,
+    pub ack_delay_ms: u64,
+}
+
+impl TcpSocketPolicy {
+    pub(super) fn from_env() -> Self {
+        Self::from_env_for_host(crate::env::is_constrained_memory_host())
+    }
+
+    pub(super) fn from_env_for_host(constrained: bool) -> Self {
+        Self::resolve(
+            constrained,
+            crate::env::node_env("OVERLAY_NETSTACK_TCP_CC").as_deref(),
+            tcp_pacing(),
+            tcp_sack(),
+            crate::env::flag("OVERLAY_NETSTACK_TCP_RACK", !constrained),
+            crate::env::flag("OVERLAY_NETSTACK_TCP_TLP", !constrained),
+            tcp_min_rto_ms(),
+            tcp_linear_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve(
+        constrained: bool,
+        cc_raw: Option<&str>,
+        pacing: bool,
+        sack: bool,
+        rack_pref: bool,
+        tlp_pref: bool,
+        min_rto_ms: u64,
+        linear_ms: u64,
+    ) -> Self {
+        let cc = tcp_cc_for(cc_raw, constrained, pacing);
+        let rack = sack && rack_pref;
+        let tlp = sack && tlp_pref;
+        let ack_delay_ms = if constrained {
+            TCP_ACK_DELAY_CONSTRAINED_MS
+        } else {
+            TCP_ACK_DELAY_MS
+        };
+        Self {
+            cc,
+            pacing,
+            sack,
+            rack,
+            tlp,
+            min_rto_ms,
+            linear_ms,
+            ack_delay_ms,
+        }
+    }
+
+    pub(super) fn apply(&self, sock: &mut tcp::Socket<'_>) {
+        // Small SSH/SOCKS writes must keep reaching a recovered path while
+        // older data is in flight, allowing normal ACK-driven TCP recovery.
+        sock.set_nagle_enabled(false);
+        sock.set_congestion_control(self.cc);
+        sock.set_pacing_enabled(self.pacing);
+        sock.set_sack_recovery_enabled(self.sack);
+        sock.set_rack_enabled(self.rack);
+        sock.set_tlp_enabled(self.tlp);
+        sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(
+            self.ack_delay_ms,
+        )));
+        sock.set_min_rto(smoltcp::time::Duration::from_millis(self.min_rto_ms));
+        sock.set_linear_timeouts(smoltcp::time::Duration::from_millis(self.linear_ms));
     }
 }
 
+/// Resolve `OVERLAY_NETSTACK_TCP_CC` (`auto` | `bbr` | `cubic` | `reno` | `none`).
+/// `auto` (the default) selects BBRv1 on standard hosts when pacing is enabled,
+/// and falls back to CUBIC on constrained/router hosts or when pacing is
+/// explicitly disabled. Explicit `bbr` also falls back to CUBIC when pacing is
+/// disabled because unpaced BBR is unsupported.
+fn tcp_cc_for(raw: Option<&str>, constrained: bool, pacing: bool) -> tcp::CongestionControl {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("none") => tcp::CongestionControl::None,
+        Some(v) if v.eq_ignore_ascii_case("reno") => tcp::CongestionControl::Reno,
+        Some(v) if v.eq_ignore_ascii_case("cubic") => tcp::CongestionControl::Cubic,
+        Some(v) if v.eq_ignore_ascii_case("bbr") => {
+            if pacing {
+                tcp::CongestionControl::Bbr
+            } else {
+                warn!(
+                    "OVERLAY_NETSTACK_TCP_CC=bbr requires pacing, but OVERLAY_NETSTACK_TCP_PACING=0; falling back to cubic"
+                );
+                tcp::CongestionControl::Cubic
+            }
+        }
+        // `auto`, unset, or unrecognized -> auto policy.
+        _ => {
+            if !constrained && pacing {
+                tcp::CongestionControl::Bbr
+            } else {
+                tcp::CongestionControl::Cubic
+            }
+        }
+    }
+}
+
+/// The netstack TCP congestion controller (`OVERLAY_NETSTACK_TCP_CC`):
+/// `auto` (default: BBRv1 on standard hosts when pacing is enabled, CUBIC on
+/// constrained hosts or when pacing is off), `bbr`, `cubic`, `reno`, or `none`.
+#[cfg(test)]
+fn tcp_cc() -> tcp::CongestionControl {
+    tcp_cc_for(
+        crate::env::node_env("OVERLAY_NETSTACK_TCP_CC").as_deref(),
+        crate::env::is_constrained_memory_host(),
+        tcp_pacing(),
+    )
+}
+
 /// The netstack TCP sender's pacing (the vendored smoltcp's
-/// `set_pacing_enabled`): data leaves at gain × cwnd / srtt instead of a whole
-/// window at once. ON unless `OVERLAY_NETSTACK_TCP_PACING=0` (the kill switch).
-/// Alone (with go-back-N) it did not help in the field: a resend of the whole
-/// window still collapsed at a policer. With SACK recovery (`tcp_sack`) it is
-/// the pair that rides one: in simulation 2.6 → 27.7 Mbit/s behind a 40 Mbit/s
-/// policer with a 16 KiB bucket (`pacing_and_sack_ride_a_policer`), and on the
-/// real HK↔Tokyo path (2026-10-25, 4 MiB buffers) 179–181 up / 205–268 down
-/// against 116–130 / 82–110 for SACK alone. Its cost is ~8% on a 10 ms path
-/// behind a 64 KiB queue.
+/// `set_pacing_enabled`): data leaves at gain × cwnd / srtt (or BBR's exact
+/// pacing rate) instead of a whole window at once. ON unless
+/// `OVERLAY_NETSTACK_TCP_PACING=0` (the kill switch).
 fn tcp_pacing() -> bool {
     crate::env::flag("OVERLAY_NETSTACK_TCP_PACING", true)
 }
@@ -973,9 +1077,7 @@ fn tcp_pacing() -> bool {
 /// `set_sack_recovery_enabled`): a loss resends only the holes the peer's SACK
 /// blocks reveal instead of everything after it (go-back-N), and the receiver
 /// reports three blocks instead of one. ON unless `OVERLAY_NETSTACK_TCP_SACK=0`
-/// (the kill switch): in simulation it matches or beats go-back-N in every
-/// case measured (see `sack_recovery_resends_holes_not_the_window`). It is
-/// inert against a peer that does not negotiate SACK.
+/// (the kill switch). It is inert against a peer that does not negotiate SACK.
 fn tcp_sack() -> bool {
     crate::env::flag("OVERLAY_NETSTACK_TCP_SACK", true)
 }
@@ -1021,15 +1123,23 @@ impl PollLoop {
     }
 
     fn new_tcp_socket_sized(rx: usize, tx: usize) -> tcp::Socket<'static> {
-        let mut sock = Self::new_tcp_socket_with(
-            rx,
-            tx,
-            tcp_cc(),
-            tcp_pacing(),
-            tcp_sack(),
-            tcp_min_rto_ms(),
+        Self::new_tcp_socket_policy(rx, tx, TcpSocketPolicy::from_env())
+    }
+
+    fn new_tcp_socket_policy(
+        rx: usize,
+        tx: usize,
+        policy: TcpSocketPolicy,
+    ) -> tcp::Socket<'static> {
+        // A buffer's pages are touched only as data flows through it, so an
+        // idle socket stays cheap whatever the window.
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; rx]),
+            tcp::SocketBuffer::new(vec![0u8; tx]),
         );
-        sock.set_linear_timeouts(smoltcp::time::Duration::from_millis(tcp_linear_ms()));
+        policy.apply(&mut sock);
+        sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(TCP_KEEPALIVE_SECS)));
+        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(TCP_TIMEOUT_SECS)));
         sock
     }
 
@@ -1126,6 +1236,7 @@ impl PollLoop {
         }
     }
 
+    #[cfg(test)]
     fn new_tcp_socket_with(
         rx: usize,
         tx: usize,
@@ -1134,22 +1245,25 @@ impl PollLoop {
         sack: bool,
         min_rto_ms: u64,
     ) -> tcp::Socket<'static> {
-        // A buffer's pages are touched only as data flows through it, so an
-        // idle socket stays cheap whatever the window.
-        let mut sock = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; rx]),
-            tcp::SocketBuffer::new(vec![0u8; tx]),
-        );
-        // Small SSH/SOCKS writes must keep reaching a recovered path while
-        // older data is in flight, allowing normal ACK-driven TCP recovery.
-        sock.set_nagle_enabled(false);
-        sock.set_congestion_control(cc);
-        sock.set_pacing_enabled(pacing);
-        sock.set_sack_recovery_enabled(sack);
-        sock.set_min_rto(smoltcp::time::Duration::from_millis(min_rto_ms));
-        sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(TCP_KEEPALIVE_SECS)));
-        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(TCP_TIMEOUT_SECS)));
-        sock
+        let bbr_defaults = matches!(cc, tcp::CongestionControl::Bbr);
+        Self::new_tcp_socket_policy(
+            rx,
+            tx,
+            TcpSocketPolicy {
+                cc,
+                pacing,
+                sack,
+                rack: sack && bbr_defaults,
+                tlp: sack && bbr_defaults,
+                min_rto_ms,
+                linear_ms: 0,
+                ack_delay_ms: if bbr_defaults {
+                    TCP_ACK_DELAY_MS
+                } else {
+                    TCP_ACK_DELAY_CONSTRAINED_MS
+                },
+            },
+        )
     }
 
     fn do_connect(
@@ -1542,8 +1656,10 @@ impl PollLoop {
         let mut dead = Vec::new();
         let now = Instant::now();
 
-        let handles: Vec<SocketHandle> = self.conns.keys().copied().collect();
-        for h in handles {
+        let mut handles = std::mem::take(&mut self.conn_handles);
+        handles.clear();
+        handles.extend(self.conns.keys().copied());
+        for &h in &handles {
             let sock = self.sockets.get_mut::<tcp::Socket>(h);
             let conn = self.conns.get_mut(&h).unwrap();
 
@@ -1674,6 +1790,7 @@ impl PollLoop {
                 dead.push(h);
             }
         }
+        self.conn_handles = handles;
 
         for h in dead {
             self.conns.remove(&h);
@@ -2091,6 +2208,7 @@ impl Netstack {
             total_tcp_buf_bytes: 0,
             deferred_listens: Vec::new(),
             conns: HashMap::new(),
+            conn_handles: Vec::new(),
             pending_connect: HashMap::new(),
             pending_listen: HashMap::new(),
             udp_conns: HashMap::new(),
@@ -2157,113 +2275,136 @@ mod tests {
 
     #[test]
     fn small_stream_recovers_via_real_duplicate_acks_after_carrier_loss() {
-        fn node(
-            ip: Ipv4Addr,
-        ) -> (
-            NetstackDevice,
-            Interface,
-            SocketSet<'static>,
-            mpsc::Receiver<Vec<u8>>,
-        ) {
-            let (out_tx, out_rx) = mpsc::channel(4096);
-            let mut dev = NetstackDevice {
-                rx: VecDeque::new(),
-                out_tx,
-                out_backpressured: Arc::new(AtomicBool::new(false)),
-                mtu: 1280,
-            };
-            let mut cfg = Config::new(HardwareAddress::Ip);
-            cfg.random_seed = 7;
-            let mut iface = Interface::new(cfg, &mut dev, SmolInstant::from_millis(0));
-            iface.update_ip_addrs(|a| {
-                a.push(IpCidr::new(IpAddress::from(ip), 24)).unwrap();
-            });
-            (dev, iface, SocketSet::new(vec![]), out_rx)
-        }
-        let a_ip = Ipv4Addr::new(100, 64, 0, 1);
-        let b_ip = Ipv4Addr::new(100, 64, 0, 2);
-        let (mut ad, mut ai, mut sockets_a, mut a_out) = node(a_ip);
-        let (mut bd, mut bi, mut sockets_b, mut b_out) = node(b_ip);
-        // The exact production helper serves both connect() and listen().
-        let mut server = PollLoop::new_tcp_socket();
-        server.listen(2222).unwrap();
-        let sh = sockets_b.add(server);
-        let mut client = PollLoop::new_tcp_socket();
-        client
-            .connect(ai.context(), (IpAddress::from(b_ip), 2222), 49152)
-            .unwrap();
-        let ch = sockets_a.add(client);
-        let mut expected = Vec::new();
-        let mut received = Vec::new();
-        let mut first_after_recovery = None;
-        let mut original_seq = None;
-        let mut duplicate_acks = 0;
-        // Virtual interface time only: this test runs without wall-clock sleeps.
-        // Drop real IP packets at 5 s; the carrier returns at 13.5 s, between
-        // the sender's exponentially backed-off 12 s and 20 s retransmissions.
-        for ms in 0..30_000 {
-            let now = SmolInstant::from_millis(ms);
-            let lost = (5_000..13_500).contains(&ms);
-            if (1_000..20_000).contains(&ms) && ms % 500 == 0 {
-                let payload = format!("record_{:03}:abcdefghijklmnopqrstuvwxyz012345\n", ms / 500);
-                sockets_b
-                    .get_mut::<tcp::Socket>(sh)
-                    .send_slice(payload.as_bytes())
-                    .unwrap();
-                expected.extend_from_slice(payload.as_bytes());
+        fn run(enable_rack: bool) -> (usize, Option<i64>) {
+            fn node(
+                ip: Ipv4Addr,
+            ) -> (
+                NetstackDevice,
+                Interface,
+                SocketSet<'static>,
+                mpsc::Receiver<Vec<u8>>,
+            ) {
+                let (out_tx, out_rx) = mpsc::channel(4096);
+                let mut dev = NetstackDevice {
+                    rx: VecDeque::new(),
+                    out_tx,
+                    out_backpressured: Arc::new(AtomicBool::new(false)),
+                    mtu: 1280,
+                };
+                let mut cfg = Config::new(HardwareAddress::Ip);
+                cfg.random_seed = 7;
+                let mut iface = Interface::new(cfg, &mut dev, SmolInstant::from_millis(0));
+                iface.update_ip_addrs(|a| {
+                    a.push(IpCidr::new(IpAddress::from(ip), 24)).unwrap();
+                });
+                (dev, iface, SocketSet::new(vec![]), out_rx)
             }
-            for _ in 0..8 {
-                let _ = ai.poll(now, &mut ad, &mut sockets_a);
-                while let Ok(pkt) = a_out.try_recv() {
-                    if ms >= 13_500 {
-                        let ip = smoltcp::wire::Ipv4Packet::new_checked(pkt.as_slice()).unwrap();
-                        let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
-                        if original_seq.is_some_and(|seq| tcp.ack_number() == seq) {
-                            duplicate_acks += 1;
+            let a_ip = Ipv4Addr::new(100, 64, 0, 1);
+            let b_ip = Ipv4Addr::new(100, 64, 0, 2);
+            let (mut ad, mut ai, mut sockets_a, mut a_out) = node(a_ip);
+            let (mut bd, mut bi, mut sockets_b, mut b_out) = node(b_ip);
+            // The exact production helper serves both connect() and listen().
+            let mut server = PollLoop::new_tcp_socket();
+            server.set_rack_enabled(enable_rack);
+            server.listen(2222).unwrap();
+            let sh = sockets_b.add(server);
+            let mut client = PollLoop::new_tcp_socket();
+            client.set_rack_enabled(enable_rack);
+            client
+                .connect(ai.context(), (IpAddress::from(b_ip), 2222), 49152)
+                .unwrap();
+            let ch = sockets_a.add(client);
+            let mut expected = Vec::new();
+            let mut received = Vec::new();
+            let mut first_after_recovery = None;
+            let mut original_seq = None;
+            let mut duplicate_acks = 0usize;
+            // Virtual interface time only: this test runs without wall-clock sleeps.
+            // Drop real IP packets at 5 s; the carrier returns at 13.5 s, between
+            // the sender's exponentially backed-off 12 s and 20 s retransmissions.
+            for ms in 0..30_000 {
+                let now = SmolInstant::from_millis(ms);
+                let lost = (5_000..13_500).contains(&ms);
+                if (1_000..20_000).contains(&ms) && ms % 500 == 0 {
+                    let payload =
+                        format!("record_{:03}:abcdefghijklmnopqrstuvwxyz012345\n", ms / 500);
+                    sockets_b
+                        .get_mut::<tcp::Socket>(sh)
+                        .send_slice(payload.as_bytes())
+                        .unwrap();
+                    expected.extend_from_slice(payload.as_bytes());
+                }
+                for _ in 0..8 {
+                    let _ = ai.poll(now, &mut ad, &mut sockets_a);
+                    while let Ok(pkt) = a_out.try_recv() {
+                        if ms >= 13_500 {
+                            let ip =
+                                smoltcp::wire::Ipv4Packet::new_checked(pkt.as_slice()).unwrap();
+                            let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
+                            if original_seq.is_some_and(|seq| tcp.ack_number() == seq) {
+                                duplicate_acks += 1;
+                            }
+                        }
+                        if !lost {
+                            bd.rx.push_back(pkt);
                         }
                     }
-                    if !lost {
-                        bd.rx.push_back(pkt);
-                    }
-                }
-                let _ = bi.poll(now, &mut bd, &mut sockets_b);
-                while let Ok(pkt) = b_out.try_recv() {
-                    if original_seq.is_none() && ms >= 5_000 {
-                        let ip = smoltcp::wire::Ipv4Packet::new_checked(pkt.as_slice()).unwrap();
-                        let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
-                        if !tcp.payload().is_empty() {
-                            original_seq = Some(tcp.seq_number());
+                    let _ = bi.poll(now, &mut bd, &mut sockets_b);
+                    while let Ok(pkt) = b_out.try_recv() {
+                        if original_seq.is_none() && ms >= 5_000 {
+                            let ip =
+                                smoltcp::wire::Ipv4Packet::new_checked(pkt.as_slice()).unwrap();
+                            let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
+                            if !tcp.payload().is_empty() {
+                                original_seq = Some(tcp.seq_number());
+                            }
+                        }
+                        if !lost {
+                            ad.rx.push_back(pkt);
                         }
                     }
-                    if !lost {
-                        ad.rx.push_back(pkt);
+                }
+                if sockets_a.get::<tcp::Socket>(ch).can_recv() {
+                    sockets_a
+                        .get_mut::<tcp::Socket>(ch)
+                        .recv(|b| {
+                            received.extend_from_slice(b);
+                            (b.len(), ())
+                        })
+                        .unwrap();
+                    if ms >= 13_500 && first_after_recovery.is_none() {
+                        first_after_recovery = Some(ms);
                     }
                 }
             }
-            if sockets_a.get::<tcp::Socket>(ch).can_recv() {
-                sockets_a
-                    .get_mut::<tcp::Socket>(ch)
-                    .recv(|b| {
-                        received.extend_from_slice(b);
-                        (b.len(), ())
-                    })
-                    .unwrap();
-                if ms >= 13_500 && first_after_recovery.is_none() {
-                    first_after_recovery = Some(ms);
-                }
-            }
+            assert_eq!(
+                received, expected,
+                "the same TCP socket must deliver every byte (rack={enable_rack})"
+            );
+            (duplicate_acks, first_after_recovery)
         }
-        assert_eq!(
-            received, expected,
-            "the same TCP socket must deliver every byte"
+
+        // Production default (RACK enabled): recovers on the very first real
+        // peer-generated SACK dupACK instead of waiting for 3 × 500 ms!
+        let (rack_dups, rack_recovered) = run(true);
+        assert!(
+            rack_dups >= 1,
+            "real peer-generated SACK dupACK must trigger RACK recovery (got {rack_dups})"
         );
         assert!(
-            duplicate_acks >= 3,
-            "only real peer-generated duplicate ACKs accelerate recovery"
+            rack_recovered.is_some_and(|ms| ms <= 14_050),
+            "RACK should recover on the first write after carrier return: {rack_recovered:?}"
+        );
+
+        // Constrained / RACK-off path: classic 3-dupACK fast recovery still holds.
+        let (classic_dups, classic_recovered) = run(false);
+        assert!(
+            classic_dups >= 3,
+            "without RACK, 3 real peer-generated duplicate ACKs accelerate recovery (got {classic_dups})"
         );
         assert!(
-            first_after_recovery.is_some_and(|ms| ms <= 14_550),
-            "small ongoing writes should recover shortly after the carrier, not wait for 20 s RTO: {first_after_recovery:?}"
+            classic_recovered.is_some_and(|ms| ms <= 14_550),
+            "small ongoing writes should recover shortly after the carrier, not wait for 20 s RTO: {classic_recovered:?}"
         );
     }
 
@@ -2442,8 +2583,17 @@ mod tests {
             self.flight
                 .push_back((self.busy_until_us + self.delay_ms * 1000, pkt));
         }
+        fn next_deliver_us(&self) -> Option<i64> {
+            let &(at, _) = self.flight.front()?;
+            if self.batch_ms > 0 {
+                let period_us = self.batch_ms * 1000;
+                Some(((at + period_us - 1) / period_us) * period_us)
+            } else {
+                Some(at)
+            }
+        }
         fn deliver(&mut self, now_us: i64, into: &mut VecDeque<Vec<u8>>) {
-            if self.batch_ms > 0 && (now_us / 1000) % self.batch_ms != 0 {
+            if self.batch_ms > 0 && now_us % (self.batch_ms * 1000) != 0 {
                 return;
             }
             while self.flight.front().is_some_and(|(at, _)| *at <= now_us) {
@@ -2495,7 +2645,11 @@ mod tests {
     }
 
     /// [`sim_bulk_acks`] with random loss of `ack_loss_ppm` on the ACK
-    /// direction as well, and the sockets' RTO floor.
+    /// direction as well, and the sockets' RTO floor. Kept on the historical
+    /// 1 ms step grid so the legacy Reno/CUBIC comparison baselines stay
+    /// calibrated; production-clock BBRv1+RACK+TLP simulations use
+    /// [`sim_bulk_policy`], which mirrors [`PollLoop::run`]'s exact microsecond
+    /// `poll_delay` wakeups.
     #[allow(clippy::too_many_arguments)]
     fn sim_bulk_with(
         (rx, tx): (usize, usize),
@@ -2509,6 +2663,28 @@ mod tests {
         ack_loss_ppm: u64,
         min_rto_ms: u64,
     ) -> (f64, usize, f64) {
+        if matches!(cc, tcp::CongestionControl::Bbr) {
+            return sim_bulk_policy(
+                (rx, tx),
+                TcpSocketPolicy {
+                    cc,
+                    pacing,
+                    sack,
+                    rack: sack,
+                    tlp: sack,
+                    min_rto_ms,
+                    linear_ms: 0,
+                    ack_delay_ms: TCP_ACK_DELAY_MS,
+                },
+                one_way_ms,
+                queue_bytes,
+                sim_ms,
+                warm_ms,
+                ack_batch_ms,
+                police,
+                ack_loss_ppm,
+            );
+        }
         fn node(
             ip: Ipv4Addr,
         ) -> (
@@ -2544,12 +2720,9 @@ mod tests {
             .connect(ai.context(), (IpAddress::from(b_ip), 2222), 49152)
             .unwrap();
         let ch = sockets_a.add(client);
-        // A 100 Mbit/s bottleneck both ways.
         let mut a_to_b = SimLink::new(one_way_ms, 100, queue_bytes);
         let mut b_to_a = SimLink::new(one_way_ms, 100, queue_bytes);
-        // a receives and acknowledges; b sends the bulk data.
         a_to_b.batch_ms = ack_batch_ms;
-        // Its own sequence, so the two directions do not lose the same packets.
         a_to_b.loss_ppm = ack_loss_ppm;
         a_to_b.rng = 0x2545_f491_4f6c_dd1d;
         if let Some((mbit, bucket)) = police {
@@ -2557,7 +2730,6 @@ mod tests {
                 b_to_a.police = Some((mbit * 1000 / 8, bucket));
                 b_to_a.tokens = bucket;
             } else {
-                // `(0, ppm)`: no policer, random loss instead.
                 b_to_a.loss_ppm = bucket as u64;
             }
         }
@@ -2597,6 +2769,147 @@ mod tests {
             if ms == warm_ms {
                 at_warm = received;
             }
+        }
+        (
+            (received - at_warm) as f64 * 8.0 / ((sim_ms - warm_ms) as f64 / 1000.0) / 1e6,
+            b_to_a.dropped,
+            wire as f64 / received.max(1) as f64,
+        )
+    }
+
+    /// Event-driven microsecond virtual-time bulk TCP simulator matching
+    /// [`PollLoop::run`]'s exact `poll_delay` wakeups (so sub-ms pacing timers
+    /// fire accurately instead of losing credit to a coarse 1 ms step grid).
+    #[allow(clippy::too_many_arguments)]
+    fn sim_bulk_policy(
+        (rx, tx): (usize, usize),
+        policy: TcpSocketPolicy,
+        one_way_ms: i64,
+        queue_bytes: i64,
+        sim_ms: i64,
+        warm_ms: i64,
+        ack_batch_ms: i64,
+        police: Option<(i64, i64)>,
+        ack_loss_ppm: u64,
+    ) -> (f64, usize, f64) {
+        fn node(
+            ip: Ipv4Addr,
+        ) -> (
+            NetstackDevice,
+            Interface,
+            SocketSet<'static>,
+            mpsc::Receiver<Vec<u8>>,
+        ) {
+            let (out_tx, out_rx) = mpsc::channel(4096);
+            let mut dev = NetstackDevice {
+                rx: VecDeque::new(),
+                out_tx,
+                out_backpressured: Arc::new(AtomicBool::new(false)),
+                mtu: 1280,
+            };
+            let mut cfg = Config::new(HardwareAddress::Ip);
+            cfg.random_seed = 7;
+            let mut iface = Interface::new(cfg, &mut dev, SmolInstant::from_millis(0));
+            iface.update_ip_addrs(|a| {
+                a.push(IpCidr::new(IpAddress::from(ip), 24)).unwrap();
+            });
+            (dev, iface, SocketSet::new(vec![]), out_rx)
+        }
+        let a_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let b_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let (mut ad, mut ai, mut sockets_a, mut a_out) = node(a_ip);
+        let (mut bd, mut bi, mut sockets_b, mut b_out) = node(b_ip);
+        let mut server = PollLoop::new_tcp_socket_policy(rx, tx, policy);
+        server.listen(2222).unwrap();
+        let sh = sockets_b.add(server);
+        let mut client = PollLoop::new_tcp_socket_policy(rx, tx, policy);
+        client
+            .connect(ai.context(), (IpAddress::from(b_ip), 2222), 49152)
+            .unwrap();
+        let ch = sockets_a.add(client);
+        // A 100 Mbit/s bottleneck both ways.
+        let mut a_to_b = SimLink::new(one_way_ms, 100, queue_bytes);
+        let mut b_to_a = SimLink::new(one_way_ms, 100, queue_bytes);
+        // a receives and acknowledges; b sends the bulk data.
+        a_to_b.batch_ms = ack_batch_ms;
+        // Its own sequence, so the two directions do not lose the same packets.
+        a_to_b.loss_ppm = ack_loss_ppm;
+        a_to_b.rng = 0x2545_f491_4f6c_dd1d;
+        if let Some((mbit, bucket)) = police {
+            if mbit > 0 {
+                b_to_a.police = Some((mbit * 1000 / 8, bucket));
+                b_to_a.tokens = bucket;
+            } else {
+                // `(0, ppm)`: no policer, random loss instead.
+                b_to_a.loss_ppm = bucket as u64;
+            }
+        }
+        let chunk = vec![0x5au8; 64 * 1024];
+        let (mut received, mut at_warm, mut wire) = (0usize, 0usize, 0usize);
+        let sim_us = sim_ms * 1000;
+        let warm_us = warm_ms * 1000;
+        let mut warmed = false;
+        let mut now_us = 0i64;
+        while now_us < sim_us {
+            let now = SmolInstant::from_micros(now_us);
+            let sender = sockets_b.get_mut::<tcp::Socket>(sh);
+            while sender.can_send() {
+                if sender.send_slice(&chunk).unwrap() == 0 {
+                    break;
+                }
+            }
+            a_to_b.deliver(now_us, &mut bd.rx);
+            b_to_a.deliver(now_us, &mut ad.rx);
+            for _ in 0..256 {
+                let mut moved = false;
+                let _ = ai.poll(now, &mut ad, &mut sockets_a);
+                while let Ok(pkt) = a_out.try_recv() {
+                    a_to_b.send(now_us, pkt);
+                    moved = true;
+                }
+                let _ = bi.poll(now, &mut bd, &mut sockets_b);
+                while let Ok(pkt) = b_out.try_recv() {
+                    wire += pkt.len();
+                    b_to_a.send(now_us, pkt);
+                    moved = true;
+                }
+                // Refill sender immediately when ACKs freed send-buffer space.
+                let sender = sockets_b.get_mut::<tcp::Socket>(sh);
+                while sender.can_send() {
+                    if sender.send_slice(&chunk).unwrap() == 0 {
+                        break;
+                    }
+                    moved = true;
+                }
+                if !moved && ad.rx.is_empty() && bd.rx.is_empty() {
+                    break;
+                }
+            }
+            let receiver = sockets_a.get_mut::<tcp::Socket>(ch);
+            while receiver.can_recv() {
+                received += receiver.recv(|b| (b.len(), b.len())).unwrap();
+            }
+            if !warmed && now_us >= warm_us {
+                at_warm = received;
+                warmed = true;
+            }
+            let mut next_us = sim_us;
+            if !warmed {
+                next_us = next_us.min(warm_us);
+            }
+            if let Some(t) = a_to_b.next_deliver_us() {
+                next_us = next_us.min(t);
+            }
+            if let Some(t) = b_to_a.next_deliver_us() {
+                next_us = next_us.min(t);
+            }
+            if let Some(d) = ai.poll_delay(now, &sockets_a) {
+                next_us = next_us.min(now_us.saturating_add(d.total_micros() as i64));
+            }
+            if let Some(d) = bi.poll_delay(now, &sockets_b) {
+                next_us = next_us.min(now_us.saturating_add(d.total_micros() as i64));
+            }
+            now_us = next_us.max(now_us + 1);
         }
         (
             (received - at_warm) as f64 * 8.0 / ((sim_ms - warm_ms) as f64 / 1000.0) / 1e6,
@@ -2670,7 +2983,19 @@ mod tests {
                     queue / 1024
                 );
                 assert!(new >= 0.95 * old, "never worse: {new:.1} vs {old:.1}");
-                assert!(amp < 1.12, "little waste: {amp:.2}");
+                // BBRv1's 2.885× Startup + 1.25× ProbeBW probes overshoot ultra-shallow
+                // (< 0.25 BDP) queues (creating >32 paced-drop holes/RTT against smoltcp's
+                // 32-slot receiver assembler) while delivering >2× higher goodput; keep the
+                // tight <1.12 amplification bound everywhere the queue is >= 0.25 BDP.
+                let bdp_bytes = (one_way * 2) * (100 * 1000 / 8);
+                let max_amp = if matches!(tcp_cc(), tcp::CongestionControl::Bbr)
+                    && queue * 4 < bdp_bytes
+                {
+                    1.40
+                } else {
+                    1.12
+                };
+                assert!(amp < max_amp, "little waste: {amp:.2} (max {max_amp:.2})");
             }
         }
     }
@@ -2921,6 +3246,7 @@ mod tests {
                     (Reno, true, false),
                     (Reno, true, true),
                     (tcp::CongestionControl::Cubic, true, true),
+                    (tcp::CongestionControl::Bbr, true, true),
                 ] {
                     let (mbps, drops, amp) = sim_bulk_acks(
                         bufs,
@@ -3026,10 +3352,10 @@ mod tests {
     #[test]
     #[ignore = "random-loss matrix; run with --ignored --nocapture"]
     fn netstack_tcp_random_loss_matrix() {
-        use tcp::CongestionControl::{Cubic, Reno};
-        for one_way in [5i64, 25] {
-            for ppm in [1_000i64, 5_000, 10_000, 20_000] {
-                for cc in [Reno, Cubic] {
+        use tcp::CongestionControl::{Bbr, Cubic, Reno};
+        for one_way in [5i64, 20, 25] {
+            for ppm in [1_000i64, 5_000, 10_000, 20_000, 50_000, 70_000] {
+                for cc in [Reno, Cubic, Bbr] {
                     let (mbps, drops, amp) = sim_bulk_acks(
                         (TCP_RX_BUF, TCP_TX_BUF),
                         (cc, true, true),
@@ -3050,6 +3376,245 @@ mod tests {
         }
     }
 
+    /// MeshHarbor v7.2 BBRv1 + RFC 8985 RACK + TLP + 4 MiB BDP buffer + 2 ms ACK delay:
+    /// - At 40 ms RTT / 7% random loss, BBR+RACK+TLP achieves >= 2× CUBIC goodput;
+    /// - On clean paths (0% loss), BBR throughput stays >= 95% of CUBIC;
+    /// - On shallow queues and 40 Mbit/s 16 KiB policers, BBR+RACK+TLP rides cleanly
+    ///   with low resend amplification.
+    #[test]
+    fn bbr_rack_tlp_beats_cubic_under_loss_and_matches_on_clean_and_policed_paths() {
+        let bufs = (TCP_RX_BUF, TCP_TX_BUF);
+        let bbr_policy = TcpSocketPolicy::resolve(
+            false,
+            Some("auto"),
+            true,
+            true,
+            true,
+            true,
+            TCP_MIN_RTO_MS,
+            0,
+        );
+        let cubic_policy = TcpSocketPolicy::resolve(
+            false,
+            Some("cubic"),
+            true,
+            true,
+            false,
+            false,
+            TCP_MIN_RTO_MS,
+            0,
+        );
+        assert_eq!(bbr_policy.cc, tcp::CongestionControl::Bbr);
+        assert!(bbr_policy.rack && bbr_policy.tlp);
+        assert_eq!(bbr_policy.ack_delay_ms, TCP_ACK_DELAY_MS);
+        assert_eq!(cubic_policy.cc, tcp::CongestionControl::Cubic);
+
+        // 1. 40 ms RTT, 7% random loss: BBR+RACK+TLP >= 2× CUBIC goodput.
+        let (cubic_loss, cubic_loss_drops, cubic_loss_amp) = sim_bulk_policy(
+            bufs,
+            cubic_policy,
+            20,
+            1024 * 1024,
+            10_000,
+            3_000,
+            0,
+            Some((0, 70_000)),
+            0,
+        );
+        let (bbr_loss, bbr_loss_drops, bbr_loss_amp) = sim_bulk_policy(
+            bufs,
+            bbr_policy,
+            20,
+            1024 * 1024,
+            10_000,
+            3_000,
+            0,
+            Some((0, 70_000)),
+            0,
+        );
+        let ratio = bbr_loss / cubic_loss.max(0.01);
+        eprintln!(
+            "OBSERVED 40ms/7%-loss: BBR+RACK+TLP {bbr_loss:.2} Mbit/s ({bbr_loss_drops} drops, amp {bbr_loss_amp:.2}) vs CUBIC {cubic_loss:.2} Mbit/s ({cubic_loss_drops} drops, amp {cubic_loss_amp:.2}) => {ratio:.2}x"
+        );
+        assert!(
+            bbr_loss >= 2.0 * cubic_loss,
+            "BBR+RACK+TLP must achieve >= 2x CUBIC at 40ms/7% loss: {bbr_loss:.2} vs {cubic_loss:.2}"
+        );
+
+        // 2. Clean 40 ms RTT / 0% loss: BBR >= 95% CUBIC.
+        let (cubic_clean, _, _) =
+            sim_bulk_policy(bufs, cubic_policy, 20, 1024 * 1024, 8_000, 2_000, 0, None, 0);
+        let (bbr_clean, _, bbr_clean_amp) =
+            sim_bulk_policy(bufs, bbr_policy, 20, 1024 * 1024, 8_000, 2_000, 0, None, 0);
+        eprintln!(
+            "OBSERVED 40ms/0%-loss: BBR+RACK+TLP {bbr_clean:.2} Mbit/s (amp {bbr_clean_amp:.2}) vs CUBIC {cubic_clean:.2} Mbit/s ({:.1}%)",
+            bbr_clean * 100.0 / cubic_clean.max(0.01)
+        );
+        assert!(
+            bbr_clean >= 0.95 * cubic_clean,
+            "clean-path BBR throughput must stay >= 95% CUBIC: {bbr_clean:.2} vs {cubic_clean:.2}"
+        );
+        assert!(bbr_clean_amp < 1.08, "clean-path BBR waste: {bbr_clean_amp:.2}");
+
+        // 3. 50 ms RTT behind 40 Mbit/s 16 KiB policer: BBR+RACK+TLP rides cleanly.
+        let (bbr_policer, _, bbr_policer_amp) = sim_bulk_policy(
+            bufs,
+            bbr_policy,
+            25,
+            1024 * 1024,
+            10_000,
+            3_000,
+            0,
+            Some((40, 16 * 1024)),
+            0,
+        );
+        eprintln!(
+            "OBSERVED policer 40 Mbit/s 16 KiB (BBR+RACK+TLP): {bbr_policer:.2} Mbit/s amp {bbr_policer_amp:.2}"
+        );
+        assert!(
+            bbr_policer >= 20.0,
+            "BBR+RACK+TLP must ride the 40 Mbit/s 16 KiB policer: {bbr_policer:.2}"
+        );
+        assert!(
+            bbr_policer_amp < 1.30,
+            "policer resend waste must stay bounded: {bbr_policer_amp:.2}"
+        );
+    }
+
+    #[test]
+    fn tcp_socket_policy_defaults_kill_switches_and_constrained_profile() {
+        use tcp::CongestionControl::{Bbr, Cubic, None as NoCc, Reno};
+
+        // Buffer defaults: 4 MiB standard, 256 KiB constrained, 32 KiB lightweight.
+        assert_eq!(TCP_RX_BUF, 4 * 1024 * 1024);
+        assert_eq!(TCP_TX_BUF, 4 * 1024 * 1024);
+        assert_eq!(TCP_CONSTRAINED_BUF, 256 * 1024);
+        assert_eq!(TCP_LIGHTWEIGHT_BUF, 32 * 1024);
+        assert_eq!(MAX_TOTAL_TCP_BUF_DEFAULT, 128 * 1024 * 1024);
+        assert_eq!(MAX_TOTAL_TCP_BUF_CONSTRAINED, 8 * 1024 * 1024);
+
+        // `auto` selection matrix.
+        assert_eq!(tcp_cc_for(None, false, true), Bbr);
+        assert_eq!(tcp_cc_for(Some("auto"), false, true), Bbr);
+        assert_eq!(tcp_cc_for(Some("AUTO"), false, true), Bbr);
+        assert_eq!(tcp_cc_for(None, true, true), Cubic, "constrained host defaults to CUBIC");
+        assert_eq!(tcp_cc_for(Some("auto"), true, true), Cubic);
+        assert_eq!(
+            tcp_cc_for(None, false, false),
+            Cubic,
+            "auto falls back to CUBIC when pacing is disabled"
+        );
+        assert_eq!(tcp_cc_for(Some("bbr"), true, true), Bbr);
+        assert_eq!(
+            tcp_cc_for(Some("bbr"), false, false),
+            Cubic,
+            "explicit bbr falls back to CUBIC when pacing is disabled"
+        );
+        assert_eq!(
+            tcp_cc_for(Some("bbr"), true, false),
+            Cubic,
+            "explicit bbr falls back to CUBIC on constrained host when pacing is disabled"
+        );
+        let unpaced_bbr = TcpSocketPolicy::resolve(
+            false,
+            Some("bbr"),
+            false,
+            true,
+            true,
+            true,
+            TCP_MIN_RTO_MS,
+            TCP_LINEAR_MS,
+        );
+        assert_eq!(unpaced_bbr.cc, Cubic);
+        assert!(!unpaced_bbr.pacing);
+        let unpaced_bbr_sock =
+            PollLoop::new_tcp_socket_policy(64 * 1024, 64 * 1024, unpaced_bbr);
+        assert_eq!(unpaced_bbr_sock.congestion_control(), Cubic);
+        assert_eq!(tcp_cc_for(Some("cubic"), false, true), Cubic);
+        assert_eq!(tcp_cc_for(Some("reno"), false, true), Reno);
+        assert_eq!(tcp_cc_for(Some("none"), false, true), NoCc);
+
+        // Non-constrained host default policy applied to a real smoltcp socket.
+        let std_policy = TcpSocketPolicy::resolve(
+            false,
+            None,
+            true,
+            true,
+            true,
+            true,
+            TCP_MIN_RTO_MS,
+            TCP_LINEAR_MS,
+        );
+        let std_sock = PollLoop::new_tcp_socket_policy(64 * 1024, 64 * 1024, std_policy);
+        assert_eq!(std_sock.congestion_control(), Bbr);
+        assert!(std_sock.rack_enabled());
+        assert!(std_sock.tlp_enabled());
+        assert_eq!(
+            std_sock.ack_delay(),
+            Some(smoltcp::time::Duration::from_millis(2))
+        );
+
+        // Independent RACK/TLP kill switches & SACK=off gating.
+        let no_rack = TcpSocketPolicy::resolve(
+            false,
+            Some("auto"),
+            true,
+            true,
+            false,
+            true,
+            TCP_MIN_RTO_MS,
+            TCP_LINEAR_MS,
+        );
+        assert!(!no_rack.rack && no_rack.tlp);
+        let no_tlp = TcpSocketPolicy::resolve(
+            false,
+            Some("auto"),
+            true,
+            true,
+            true,
+            false,
+            TCP_MIN_RTO_MS,
+            TCP_LINEAR_MS,
+        );
+        assert!(no_tlp.rack && !no_tlp.tlp);
+        let no_sack = TcpSocketPolicy::resolve(
+            false,
+            Some("auto"),
+            true,
+            false,
+            true,
+            true,
+            TCP_MIN_RTO_MS,
+            TCP_LINEAR_MS,
+        );
+        assert!(!no_sack.rack && !no_sack.tlp);
+
+        // Constrained host profile: CUBIC + 256 KiB buffers + 8 MiB ceiling + 10 ms ACK delay.
+        let constrained_cfg = NetstackConfig::constrained();
+        assert_eq!(constrained_cfg.tcp_rx_buf, 256 * 1024);
+        assert_eq!(constrained_cfg.tcp_tx_buf, 256 * 1024);
+        assert_eq!(constrained_cfg.max_total_tcp_buf_bytes, 8 * 1024 * 1024);
+        let constrained_policy = TcpSocketPolicy::resolve(
+            true,
+            None,
+            true,
+            true,
+            false,
+            false,
+            TCP_MIN_RTO_MS,
+            TCP_LINEAR_MS,
+        );
+        let constrained_sock =
+            PollLoop::new_tcp_socket_policy(64 * 1024, 64 * 1024, constrained_policy);
+        assert_eq!(constrained_sock.congestion_control(), Cubic);
+        assert!(!constrained_sock.rack_enabled());
+        assert!(!constrained_sock.tlp_enabled());
+        assert_eq!(
+            constrained_sock.ack_delay(),
+            Some(smoltcp::time::Duration::from_millis(10))
+        );
+    }
+
     /// The measurement behind the defaults: goodput, drops and wire
     /// amplification per congestion controller, send bound, RTT and
     /// bottleneck queue depth.
@@ -3063,6 +3628,7 @@ mod tests {
             (tcp::CongestionControl::Reno, false, true),
             (tcp::CongestionControl::Reno, true, true),
             (tcp::CongestionControl::Cubic, true, true),
+            (tcp::CongestionControl::Bbr, true, true),
         ] {
             for one_way in [5i64, 25, 50] {
                 for queue in [64 * 1024i64, 256 * 1024, 1024 * 1024] {

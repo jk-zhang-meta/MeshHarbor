@@ -198,6 +198,7 @@ async fn handle_connection(
     view: OverlayView,
     mut client: TcpStream,
 ) -> std::io::Result<()> {
+    crate::tcp_perf::tune_tcp_stream(&client, false);
     match socks5::accept_request(&mut client).await {
         Ok(Socks5Request::Connect { host, port }) => {
             connect_and_splice(handle, &view, client, &host, port).await
@@ -230,7 +231,7 @@ async fn connect_and_splice(
         }
     };
     reply(&mut client, REP_SUCCESS).await;
-    tokio::io::copy_bidirectional(&mut client, &mut upstream)
+    crate::tcp_perf::copy_bidirectional_adaptive(&mut client, &mut upstream)
         .await
         .map(|_| ())
 }

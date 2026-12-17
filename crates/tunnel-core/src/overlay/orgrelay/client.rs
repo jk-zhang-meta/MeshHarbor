@@ -84,9 +84,13 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use super::bind::{BindSecret, Nonce, tag1, tag2};
-use super::wire::{ControlFrame, build_data, parse_data};
+use super::wire::{ControlFrame, HEADER_LEN, OrgRelayHeader, build_data, parse_data};
+use crate::overlay::udp_batch::{
+    self, BatchRecv, COMPACT_SLOTS_CONSTRAINED, COMPACT_SLOTS_DEFAULT, GSO_MAX_CAP, GSO_MIN_CAP,
+    SEND_BATCH_MAX, UdpSocketTelemetry, UdpSocketTelemetrySnapshot,
+};
 use crate::transport::derp::{DerpMux, DerpPubKey, ORG_TO_RELAY_MAGIC, OrgMemberRoute};
-use crate::transport::relay::{RelayConn, RelayTransport};
+use crate::transport::relay::{RelayBatchOutcome, RelayConn, RelayTransport, is_emsgsize};
 
 /// Receive buffer for control frames. A challenge is one fixed-size frame; a
 /// larger buffer only means a stray datagram is read whole and dropped.
@@ -480,12 +484,75 @@ impl CtrlPath for DerpLeg {
     }
 }
 
+/// Compact per-peer `recvmmsg` batch ring (`16 × 2048 B = 32 KiB` normal,
+/// `8 × 2048 B = 16 KiB` constrained) so bursts drain in one syscall without
+/// allocating 2 MiB GRO buffers per peer.
+struct UdpRxBatch {
+    batch: BatchRecv,
+    count: usize,
+    next: usize,
+}
+
+/// Reusable Geneve-framing scratch arena for [`OrgRelayConn::send_batch_to`].
+struct TxScratch {
+    wire: Vec<u8>,
+    slices: Vec<(usize, usize)>,
+}
+
+struct TxScratchGuard<'a> {
+    pool: &'a std::sync::Mutex<Option<TxScratch>>,
+    buf: Option<TxScratch>,
+}
+
+impl<'a> TxScratchGuard<'a> {
+    fn checkout(pool: &'a std::sync::Mutex<Option<TxScratch>>) -> Self {
+        let buf = pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| TxScratch {
+                wire: Vec::with_capacity(64 * 1024),
+                slices: Vec::with_capacity(SEND_BATCH_MAX),
+            });
+        Self {
+            pool,
+            buf: Some(buf),
+        }
+    }
+
+    fn parts_mut(&mut self) -> (&mut Vec<u8>, &mut Vec<(usize, usize)>) {
+        let b = self.buf.as_mut().expect("scratch held until drop");
+        (&mut b.wire, &mut b.slices)
+    }
+
+    fn parts(&self) -> (&[u8], &[(usize, usize)]) {
+        let b = self.buf.as_ref().expect("scratch held until drop");
+        (&b.wire, &b.slices)
+    }
+}
+
+impl Drop for TxScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut buf) = self.buf.take()
+            && buf.wire.capacity() <= 128 * 1024
+        {
+            buf.wire.clear();
+            buf.slices.clear();
+            *self.pool.lock().unwrap_or_else(|e| e.into_inner()) = Some(buf);
+        }
+    }
+}
+
 /// How a member carrier's frames reach its relay.
 enum Leg {
     /// The bound UDP socket and the relay endpoint it bound to.
     Udp {
         sock: Arc<UdpSocket>,
         relay: SocketAddr,
+        rx: tokio::sync::Mutex<UdpRxBatch>,
+        tx_scratch: std::sync::Mutex<Option<TxScratch>>,
+        telemetry: UdpSocketTelemetry,
+        gso_cap: usize,
     },
     /// FR-142 — the node's `/derp` socket.
     Derp(DerpLeg),
@@ -494,7 +561,24 @@ enum Leg {
 impl Leg {
     async fn send(&self, frame: &[u8]) -> io::Result<()> {
         match self {
-            Leg::Udp { sock, relay } => sock.send_to(frame, *relay).await.map(|_| ()),
+            Leg::Udp {
+                sock,
+                relay,
+                telemetry,
+                ..
+            } => {
+                let res = sock.send_to(frame, *relay).await;
+                match res {
+                    Ok(_) => {
+                        telemetry.record_tx(1);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        telemetry.record_error();
+                        Err(e)
+                    }
+                }
+            }
             Leg::Derp(d) => d.send(frame),
         }
     }
@@ -502,21 +586,20 @@ impl Leg {
     /// Never blocks; `false` when the frame was not taken.
     fn try_send(&self, frame: &[u8]) -> bool {
         match self {
-            Leg::Udp { sock, relay } => sock.try_send_to(frame, *relay).is_ok(),
-            Leg::Derp(d) => d.send(frame).is_ok(),
-        }
-    }
-
-    /// The next frame from the relay.
-    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Leg::Udp { sock, relay } => loop {
-                let (n, from) = sock.recv_from(buf).await?;
-                if from == *relay {
-                    return Ok(n);
+            Leg::Udp {
+                sock,
+                relay,
+                telemetry,
+                ..
+            } => {
+                if sock.try_send_to(frame, *relay).is_ok() {
+                    telemetry.record_tx(1);
+                    true
+                } else {
+                    false
                 }
-            },
-            Leg::Derp(d) => d.recv(buf).await,
+            }
+            Leg::Derp(d) => d.send(frame).is_ok(),
         }
     }
 
@@ -535,6 +618,8 @@ pub struct OrgRelayConn {
     /// When the carrier was built — FR-142 judges how soon a UDP leg died.
     born: Instant,
     vni: u32,
+    /// Precomputed 8-byte Geneve data header for `self.vni`.
+    data_hdr: [u8; HEADER_LEN],
     /// The stable placeholder `dst` a `Carrier::Relay` is built with. The
     /// carrier discards it on recv — a session is one peer by construction —
     /// so it only has to be consistent and valid, the DERP convention.
@@ -841,10 +926,50 @@ impl Liveness {
 }
 
 impl OrgRelayConn {
-    /// Wrap an already-bound socket. `synth_peer` is derived from the VNI so
-    /// two sessions on one node never share a placeholder.
+    /// Wrap an already-bound socket. Tunes RX/TX socket buffers (`8 MiB`
+    /// normal, `256 KiB` constrained) and configures a compact per-peer
+    /// `recvmmsg` ring (`16 × 2048 B` normal, `8 × 2048 B` constrained).
+    /// `synth_peer` is derived from the VNI so two sessions on one node never
+    /// share a placeholder.
     pub fn new(sock: Arc<UdpSocket>, relay: SocketAddr, vni: u32, label: String) -> Self {
-        Self::with_leg(Leg::Udp { sock, relay }, vni, label)
+        let constrained = crate::env::is_constrained_memory_host();
+        let _ = crate::overlay::sockbuf::tune_relay_socket(&sock, constrained);
+        let slots = if constrained {
+            COMPACT_SLOTS_CONSTRAINED
+        } else {
+            COMPACT_SLOTS_DEFAULT
+        };
+        let gso_cap = if constrained {
+            GSO_MIN_CAP
+        } else {
+            GSO_MAX_CAP
+        };
+        let batch = BatchRecv::new_compact(&sock, slots)
+            .expect("compact BatchRecv allocation cannot fail");
+        Self::with_leg(
+            Leg::Udp {
+                sock,
+                relay,
+                rx: tokio::sync::Mutex::new(UdpRxBatch {
+                    batch,
+                    count: 0,
+                    next: 0,
+                }),
+                tx_scratch: std::sync::Mutex::new(None),
+                telemetry: UdpSocketTelemetry::default(),
+                gso_cap,
+            },
+            vni,
+            label,
+        )
+    }
+
+    /// Snapshot of per-socket batched UDP I/O telemetry (`None` for `/derp` legs).
+    pub fn udp_telemetry(&self) -> Option<UdpSocketTelemetrySnapshot> {
+        match &self.leg {
+            Leg::Udp { telemetry, .. } => Some(telemetry.snapshot()),
+            Leg::Derp(_) => None,
+        }
     }
 
     /// FR-142 — a carrier whose leg to the relay rides `/derp`.
@@ -858,10 +983,16 @@ impl OrgRelayConn {
             std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, v[1], v[2], v[3].max(1))),
             0x8000 | u16::from(v[3]),
         );
+        let data_hdr = OrgRelayHeader {
+            control: false,
+            vni,
+        }
+        .encode();
         Self {
             leg,
             born: Instant::now(),
             vni,
+            data_hdr,
             synth_peer,
             label,
             alive: AtomicBool::new(true),
@@ -1006,6 +1137,28 @@ impl OrgRelayConn {
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
+    /// Handle an inbound control challenge from the relay if it matches our
+    /// outstanding in-band re-bind or liveness round. Returns the encoded
+    /// `Answer` frame to transmit back to the relay, if any.
+    fn challenge_answer(&self, pkt: &[u8]) -> Option<[u8; super::wire::CONTROL_FRAME_LEN]> {
+        let r = self.rebind.as_ref()?;
+        let (vni, ControlFrame::Challenge { nonce, cookie }) = ControlFrame::decode(pkt)? else {
+            return None;
+        };
+        if vni != self.vni {
+            return None;
+        }
+        let answer = r.answer(vni, nonce, cookie).or_else(|| {
+            self.liveness
+                .as_ref()
+                .is_some_and(|l| l.owns(&nonce))
+                .then(|| r.answer_frame(vni, nonce, cookie))
+        })?;
+        if let Some(live) = &self.liveness {
+            live.on_challenge();
+        }
+        Some(answer)
+    }
 }
 
 #[async_trait]
@@ -1024,62 +1177,262 @@ impl RelayConn for OrgRelayConn {
         {
             self.leg.send(&bind).await?;
         }
-        self.leg.send(&build_data(self.vni, buf)).await?;
+        let total = HEADER_LEN + buf.len();
+        if total <= DATA_BUF {
+            let mut stack_buf = [0u8; DATA_BUF];
+            stack_buf[..HEADER_LEN].copy_from_slice(&self.data_hdr);
+            stack_buf[HEADER_LEN..total].copy_from_slice(buf);
+            self.leg.send(&stack_buf[..total]).await?;
+        } else {
+            self.leg.send(&build_data(self.vni, buf)).await?;
+        }
         if let Some(live) = &self.liveness {
             live.on_send();
         }
         Ok(buf.len())
     }
 
-    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut tmp = [0u8; DATA_BUF];
-        loop {
-            if !self.is_alive() {
-                return Err(io::Error::new(
+    async fn send_batch_outcome(
+        &self,
+        wire: &[u8],
+        slices: &[(usize, usize)],
+        dst: SocketAddr,
+    ) -> RelayBatchOutcome {
+        let mut sent_mask = vec![false; slices.len()];
+        if !self.is_alive() {
+            return RelayBatchOutcome {
+                sent_mask,
+                fatal_err: Some(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "org-relay session closed",
-                ));
+                )),
+            };
+        }
+        if slices.is_empty() {
+            return RelayBatchOutcome {
+                sent_mask,
+                fatal_err: None,
+            };
+        }
+        if slices.len() == 1 {
+            let (off, len) = slices[0];
+            match self.send_to(&wire[off..off + len], dst).await {
+                Ok(_) => sent_mask[0] = true,
+                Err(e) if is_emsgsize(&e) => {
+                    debug!(
+                        vni = self.vni,
+                        len,
+                        error = %e,
+                        "org-relay send_batch_outcome dropped oversized datagram (EMSGSIZE)"
+                    );
+                }
+                Err(e) => {
+                    return RelayBatchOutcome {
+                        sent_mask,
+                        fatal_err: Some(e),
+                    };
+                }
             }
-            // Only the relay (the leg filters), only our session's data.
-            // Control frames (a re-challenge, a probe echo) and anything from
-            // elsewhere are not the peer's ciphertext and never reach the
-            // decapsulator.
-            let n = self.leg.recv(&mut tmp).await?;
-            if let Some(r) = &self.rebind
-                && let Some((vni, ControlFrame::Challenge { nonce, cookie })) =
-                    ControlFrame::decode(&tmp[..n])
-            {
-                if vni == self.vni {
-                    // The idle re-bind's attempt, or one of the liveness
-                    // round's binds: either way the relay just answered for
-                    // this session, and the Answer (re)binds this source.
-                    let answer = r.answer(vni, nonce, cookie).or_else(|| {
-                        self.liveness
-                            .as_ref()
-                            .is_some_and(|l| l.owns(&nonce))
-                            .then(|| r.answer_frame(vni, nonce, cookie))
-                    });
-                    if let Some(answer) = answer {
-                        if let Some(live) = &self.liveness {
-                            live.on_challenge();
+            return RelayBatchOutcome {
+                sent_mask,
+                fatal_err: None,
+            };
+        }
+        if let Some(bind) = self
+            .rebind
+            .as_ref()
+            .and_then(|r| r.bind_before_send(self.vni))
+            && let Err(e) = self.leg.send(&bind).await
+        {
+            return RelayBatchOutcome {
+                sent_mask,
+                fatal_err: Some(e),
+            };
+        }
+
+        let mut fatal_err: Option<io::Error> = None;
+        match &self.leg {
+            Leg::Udp {
+                sock,
+                relay,
+                tx_scratch,
+                telemetry,
+                gso_cap,
+                ..
+            } => {
+                let mut scratch = TxScratchGuard::checkout(tx_scratch);
+                let mut base = 0usize;
+                for chunk in slices.chunks(SEND_BATCH_MAX) {
+                    {
+                        let (out_wire, out_slices) = scratch.parts_mut();
+                        out_wire.clear();
+                        out_slices.clear();
+                        for &(off, len) in chunk {
+                            let payload = &wire[off..off + len];
+                            let start = out_wire.len();
+                            // Every segment carries its own complete 8-byte
+                            // Geneve data header so GSO segmentation yields
+                            // valid self-contained org-relay datagrams.
+                            out_wire.extend_from_slice(&self.data_hdr);
+                            out_wire.extend_from_slice(payload);
+                            out_slices.push((start, HEADER_LEN + len));
                         }
-                        let _ = self.leg.send(&answer).await;
+                    }
+                    let (out_wire, out_slices) = scratch.parts();
+                    let out = udp_batch::send_same_dst_packed_with_mask(
+                        sock,
+                        *relay,
+                        out_wire,
+                        out_slices,
+                        *gso_cap,
+                        Some(telemetry),
+                        Some(&mut sent_mask[base..base + chunk.len()]),
+                    )
+                    .await;
+                    base += chunk.len();
+                    if let Some(err) = out.fatal {
+                        fatal_err = Some(err);
+                        break;
                     }
                 }
-                continue;
             }
-            let Some((vni, payload)) = parse_data(&tmp[..n]) else {
-                continue;
-            };
-            if vni != self.vni {
-                continue;
+            Leg::Derp(d) => {
+                let mut stack_buf = [0u8; DATA_BUF];
+                stack_buf[..HEADER_LEN].copy_from_slice(&self.data_hdr);
+                for (idx, &(off, len)) in slices.iter().enumerate() {
+                    let payload = &wire[off..off + len];
+                    let total = HEADER_LEN + len;
+                    let res = if total <= DATA_BUF {
+                        stack_buf[HEADER_LEN..total].copy_from_slice(payload);
+                        d.send(&stack_buf[..total])
+                    } else {
+                        d.send(&build_data(self.vni, payload))
+                    };
+                    match res {
+                        Ok(()) => sent_mask[idx] = true,
+                        Err(e) if is_emsgsize(&e) => {
+                            debug!(
+                                vni = self.vni,
+                                len,
+                                error = %e,
+                                "org-relay derp send_batch_outcome dropped oversized datagram (EMSGSIZE)"
+                            );
+                        }
+                        Err(e) => {
+                            fatal_err = Some(e);
+                            break;
+                        }
+                    }
+                }
             }
-            if let Some(live) = &self.liveness {
-                live.on_peer_frame();
+        }
+
+        if sent_mask.iter().any(|&ok| ok)
+            && let Some(live) = &self.liveness
+        {
+            live.on_send();
+        }
+        RelayBatchOutcome {
+            sent_mask,
+            fatal_err,
+        }
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match &self.leg {
+            Leg::Udp {
+                sock,
+                relay,
+                rx,
+                telemetry,
+                ..
+            } => loop {
+                if !self.is_alive() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "org-relay session closed",
+                    ));
+                }
+                let mut pending_answer: Option<[u8; super::wire::CONTROL_FRAME_LEN]> = None;
+                let mut delivered: Option<usize> = None;
+                {
+                    let mut guard = rx.lock().await;
+                    loop {
+                        if !self.is_alive() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "org-relay session closed",
+                            ));
+                        }
+                        if guard.next >= guard.count {
+                            guard.count = guard
+                                .batch
+                                .recv_with_telemetry(sock, Some(telemetry))
+                                .await?;
+                            guard.next = 0;
+                        }
+                        let idx = guard.next;
+                        guard.next += 1;
+                        let (from, len, _stride) = guard.batch.msg_meta(idx);
+                        if from != *relay || len == 0 {
+                            continue;
+                        }
+                        let pkt = guard.batch.slot_slice(idx, 0, len);
+                        if let Some(answer) = self.challenge_answer(pkt) {
+                            pending_answer = Some(answer);
+                            break;
+                        }
+                        let Some((vni, payload)) = parse_data(pkt) else {
+                            continue;
+                        };
+                        if vni != self.vni {
+                            continue;
+                        }
+                        if let Some(live) = &self.liveness {
+                            live.on_peer_frame();
+                        }
+                        let out_len = payload.len().min(buf.len());
+                        buf[..out_len].copy_from_slice(&payload[..out_len]);
+                        delivered = Some(out_len);
+                        break;
+                    }
+                }
+                if let Some(answer) = pending_answer {
+                    let _ = self.leg.send(&answer).await;
+                    continue;
+                }
+                if let Some(out_len) = delivered {
+                    return Ok((out_len, self.synth_peer));
+                }
+            },
+            Leg::Derp(d) => {
+                let mut tmp = [0u8; DATA_BUF];
+                loop {
+                    if !self.is_alive() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "org-relay session closed",
+                        ));
+                    }
+                    let n = d.recv(&mut tmp).await?;
+                    if let Some(answer) = self.challenge_answer(&tmp[..n]) {
+                        let _ = self.leg.send(&answer).await;
+                        continue;
+                    }
+                    let Some((vni, payload)) = parse_data(&tmp[..n]) else {
+                        continue;
+                    };
+                    if vni != self.vni {
+                        continue;
+                    }
+                    if let Some(live) = &self.liveness {
+                        live.on_peer_frame();
+                    }
+                    let len = payload.len().min(buf.len());
+                    buf[..len].copy_from_slice(&payload[..len]);
+                    return Ok((len, self.synth_peer));
+                }
             }
-            let len = payload.len().min(buf.len());
-            buf[..len].copy_from_slice(&payload[..len]);
-            return Ok((len, self.synth_peer));
         }
     }
 
@@ -2349,5 +2702,135 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(a.is_alive());
+    }
+
+    /// `OrgRelayConn::send_batch_to` prefixes EVERY segment with its own
+    /// complete 8-byte Geneve header across both equal-length GSO runs (with
+    /// shorter trailing segment) and mixed-length `sendmmsg` runs.
+    #[tokio::test]
+    async fn send_batch_to_frames_every_segment_with_its_own_geneve_header() {
+        let capture = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let capture_addr = capture.local_addr().unwrap();
+        let sender_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let conn = OrgRelayConn::new(sender_sock, capture_addr, VNI, "cap".into());
+
+        // 1. Equal-length GSO run (16 × 1312 B) + shorter final segment (400 B).
+        let mut wire = Vec::new();
+        let mut slices = Vec::new();
+        for i in 0..17usize {
+            let off = wire.len();
+            let plen = if i == 16 { 400 } else { 1312 };
+            wire.extend(std::iter::repeat_n(i as u8, plen));
+            slices.push((off, plen));
+        }
+        let sent = conn
+            .send_batch_to(&wire, &slices, conn.synth_peer())
+            .await
+            .unwrap();
+        assert_eq!(sent, 17);
+
+        let expected_hdr = OrgRelayHeader {
+            control: false,
+            vni: VNI,
+        }
+        .encode();
+        let mut rbuf = [0u8; 2048];
+        for i in 0..17usize {
+            let (n, _) = timeout(Duration::from_secs(5), capture.recv_from(&mut rbuf))
+                .await
+                .expect("captured segment")
+                .unwrap();
+            assert!(n > HEADER_LEN, "segment {i} must carry header + payload");
+            assert_eq!(
+                &rbuf[..HEADER_LEN],
+                &expected_hdr,
+                "segment {i} must start with its own complete 8-byte Geneve header"
+            );
+            let (vni, payload) = parse_data(&rbuf[..n]).expect("valid org-relay data frame");
+            assert_eq!(vni, VNI);
+            let expected_len = if i == 16 { 400 } else { 1312 };
+            assert_eq!(payload.len(), expected_len);
+            assert!(payload.iter().all(|&b| b == i as u8));
+        }
+
+        // 2. Mixed-length run (hits `sendmmsg` on Linux / scalar loop off-Linux).
+        wire.clear();
+        slices.clear();
+        let mixed_lens = [32usize, 1312, 128, 900, 64, 1312];
+        for (idx, &plen) in mixed_lens.iter().enumerate() {
+            let off = wire.len();
+            wire.extend(std::iter::repeat_n(0xC0 + idx as u8, plen));
+            slices.push((off, plen));
+        }
+        let sent2 = conn
+            .send_batch_to(&wire, &slices, conn.synth_peer())
+            .await
+            .unwrap();
+        assert_eq!(sent2, mixed_lens.len());
+
+        for (idx, &expected_len) in mixed_lens.iter().enumerate() {
+            let (n, _) = timeout(Duration::from_secs(5), capture.recv_from(&mut rbuf))
+                .await
+                .expect("captured mixed segment")
+                .unwrap();
+            assert_eq!(&rbuf[..HEADER_LEN], &expected_hdr);
+            let (vni, payload) = parse_data(&rbuf[..n]).expect("valid mixed data frame");
+            assert_eq!(vni, VNI);
+            assert_eq!(payload.len(), expected_len);
+            assert!(payload.iter().all(|&b| b == 0xC0 + idx as u8));
+        }
+
+        let tel = conn.udp_telemetry().expect("UDP telemetry");
+        assert_eq!(tel.tx_datagrams, (17 + mixed_lens.len()) as u64);
+    }
+
+    /// End-to-end `OrgRelayConn::send_batch_to` → real `RelayServer` (GRO +
+    /// zero-alloc GSO/`sendmmsg`) → peer `OrgRelayConn::recv_from` (compact
+    /// `recvmmsg` ring) delivers a full burst verbatim and in order.
+    #[tokio::test]
+    async fn send_batch_to_round_trips_through_real_relay_into_compact_rx() {
+        let (relay, stats) = relay_with_session([[1; 32], [2; 32]]).await;
+        let a_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sa = BindSecret::from_bytes([1; 32]);
+        let sb = BindSecret::from_bytes([2; 32]);
+        bind(&a_sock, relay, VNI, GEN, &sa, Duration::from_secs(5))
+            .await
+            .unwrap();
+        bind(&b_sock, relay, VNI, GEN, &sb, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(bound_count(&stats, 2).await);
+
+        let a = OrgRelayConn::new(a_sock, relay, VNI, "relay-batch".into());
+        let b = OrgRelayConn::new(b_sock, relay, VNI, "relay-batch".into());
+
+        let mut wire = Vec::new();
+        let mut slices = Vec::new();
+        for i in 0..24usize {
+            let off = wire.len();
+            let plen = if i == 23 { 512 } else { 1312 };
+            wire.extend(std::iter::repeat_n(i as u8, plen));
+            slices.push((off, plen));
+        }
+        let sent = a
+            .send_batch_to(&wire, &slices, a.synth_peer())
+            .await
+            .unwrap();
+        assert_eq!(sent, 24);
+
+        let mut buf = [0u8; 2048];
+        for i in 0..24usize {
+            let (n, from) = timeout(Duration::from_secs(5), b.recv_from(&mut buf))
+                .await
+                .expect("b receives batch item")
+                .unwrap();
+            assert_eq!(from, b.synth_peer());
+            let expected_len = if i == 23 { 512 } else { 1312 };
+            assert_eq!(n, expected_len, "item {i} len");
+            assert!(buf[..n].iter().all(|&byte| byte == i as u8), "item {i} body");
+        }
+        assert_eq!(a.udp_telemetry().unwrap().tx_datagrams, 24);
+        assert_eq!(b.udp_telemetry().unwrap().rx_datagrams, 24);
     }
 }

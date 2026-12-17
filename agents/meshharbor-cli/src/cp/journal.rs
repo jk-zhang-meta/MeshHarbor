@@ -5,7 +5,8 @@
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,10 @@ use crate::cpcmd::{generate_run_id, open_local_private_no_follow};
 
 const MAX_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
 pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
+/// Minimum interval between debounced per-file journal flushes (250 ms).
+pub const JOURNAL_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum completed-file updates buffered before forcing a journal flush.
+pub const JOURNAL_DEBOUNCE_BATCH_FILES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -400,6 +405,402 @@ impl JobJournalStore {
     }
 }
 
+struct FlushInner {
+    flushed_gen: u64,
+    pending_snapshot: Option<(u64, JobRecord)>,
+    last_flush: Instant,
+    flush_count: usize,
+    active_timer_id: Option<u64>,
+    next_timer_id: u64,
+}
+
+struct SharedFlushState {
+    store: JobJournalStore,
+    /// Serializes all disk writes to this job file (sync, async, debounce timer,
+    /// and Drop) so an older snapshot can never overwrite a newer one.
+    /// Lock order when acquiring both: ALWAYS `disk_lock` before `state_lock`.
+    disk_lock: std::sync::Mutex<()>,
+    state_lock: std::sync::Mutex<FlushInner>,
+}
+
+struct TimerCleanupGuard {
+    shared: Arc<SharedFlushState>,
+    timer_id: u64,
+}
+
+impl Drop for TimerCleanupGuard {
+    fn drop(&mut self) {
+        let mut inner = self
+            .shared
+            .state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if inner.active_timer_id == Some(self.timer_id) {
+            inner.active_timer_id = None;
+        }
+    }
+}
+
+/// Debounced writer around [`JobJournalStore`] that batches per-file progress
+/// updates so disk `sync_all()` + atomic rename happens at most every `250 ms`
+/// or `32` updates (whichever comes first), automatically flushing idle dirty
+/// mutations via a real Tokio background timer while guaranteeing immediate
+/// durable flushes on phase transitions, completion, cancellation, and errors.
+pub struct DebouncedJournal {
+    store: JobJournalStore,
+    record: JobRecord,
+    current_gen: u64,
+    last_dirty_gen: u64,
+    dirty_updates: usize,
+    min_interval: Duration,
+    max_batch: usize,
+    shared: Arc<SharedFlushState>,
+    pending_timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DebouncedJournal {
+    pub fn new(store: JobJournalStore, record: JobRecord) -> Self {
+        Self::with_thresholds(
+            store,
+            record,
+            JOURNAL_DEBOUNCE_INTERVAL,
+            JOURNAL_DEBOUNCE_BATCH_FILES,
+        )
+    }
+
+    pub fn with_thresholds(
+        store: JobJournalStore,
+        record: JobRecord,
+        min_interval: Duration,
+        max_batch: usize,
+    ) -> Self {
+        let shared = Arc::new(SharedFlushState {
+            store: store.clone(),
+            disk_lock: std::sync::Mutex::new(()),
+            state_lock: std::sync::Mutex::new(FlushInner {
+                flushed_gen: 0,
+                pending_snapshot: None,
+                last_flush: Instant::now(),
+                flush_count: 0,
+                active_timer_id: None,
+                next_timer_id: 1,
+            }),
+        });
+        Self {
+            store,
+            record,
+            current_gen: 1,
+            last_dirty_gen: 0,
+            dirty_updates: 0,
+            min_interval,
+            max_batch: max_batch.max(1),
+            shared,
+            pending_timer: None,
+        }
+    }
+
+    pub fn record(&self) -> &JobRecord {
+        &self.record
+    }
+
+    pub fn record_mut(&mut self) -> &mut JobRecord {
+        self.current_gen = self.current_gen.saturating_add(1);
+        &mut self.record
+    }
+
+    pub fn job_id(&self) -> &str {
+        &self.record.job_id
+    }
+
+    pub fn has_pending(&self) -> bool {
+        let inner = self
+            .shared
+            .state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.current_gen > inner.flushed_gen
+    }
+
+    pub fn flush_count(&self) -> usize {
+        self.shared
+            .state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_count
+    }
+
+    /// Record one per-file journal mutation and flush immediately only if at
+    /// least `max_batch` updates accumulated OR `min_interval` has elapsed.
+    pub fn save(&mut self) -> Result<bool> {
+        self.save_at(Instant::now())
+    }
+
+    pub fn save_at(&mut self, now: Instant) -> Result<bool> {
+        let (last_flush, flushed_gen) = {
+            let inner = self
+                .shared
+                .state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (inner.last_flush, inner.flushed_gen)
+        };
+        if flushed_gen >= self.last_dirty_gen {
+            self.dirty_updates = 0;
+        }
+        self.current_gen = self.current_gen.saturating_add(1);
+        self.last_dirty_gen = self.current_gen;
+        self.dirty_updates = self.dirty_updates.saturating_add(1);
+        if self.dirty_updates >= self.max_batch
+            || now.saturating_duration_since(last_flush) >= self.min_interval
+        {
+            self.flush_at(now)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Immediately persist the current [`JobRecord`] atomically to disk.
+    pub fn flush(&mut self) -> Result<()> {
+        self.flush_at(Instant::now())
+    }
+
+    pub fn flush_at(&mut self, now: Instant) -> Result<()> {
+        if let Some(h) = self.pending_timer.take() {
+            h.abort();
+        }
+        let _disk = self
+            .shared
+            .disk_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let mut inner = self
+                .shared
+                .state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inner.active_timer_id = None;
+            inner.pending_snapshot = None;
+        }
+        self.store.save(&mut self.record)?;
+        {
+            let mut inner = self
+                .shared
+                .state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inner.flushed_gen = inner.flushed_gen.max(self.current_gen);
+            inner.last_flush = now;
+            inner.flush_count = inner.flush_count.saturating_add(1);
+        }
+        self.dirty_updates = 0;
+        Ok(())
+    }
+
+    pub fn flush_if_dirty(&mut self) -> Result<bool> {
+        if self.has_pending() {
+            self.flush()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Async debounced save offloading JSON serialization + `sync_all()` +
+    /// atomic rename to `tokio::task::spawn_blocking`.
+    ///
+    /// When a mutation is batched rather than flushed immediately, arms a real
+    /// Tokio background timer (`min_interval`, default `250 ms`) so an idle
+    /// mutation (e.g. a small file completing before a long multi-GB file) is
+    /// automatically persisted without waiting for a second mutation.
+    pub async fn save_async(&mut self) -> Result<bool> {
+        let mut flush_now = false;
+        let mut spawn_timer: Option<(u64, Duration)> = None;
+
+        self.current_gen = self.current_gen.saturating_add(1);
+        let save_gen = self.current_gen;
+        self.record.updated_unix_ms = now_unix_ms();
+
+        {
+            let mut inner = self
+                .shared
+                .state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inner.flushed_gen >= self.last_dirty_gen {
+                self.dirty_updates = 0;
+            }
+            self.last_dirty_gen = save_gen;
+            self.dirty_updates = self.dirty_updates.saturating_add(1);
+
+            let elapsed = inner.last_flush.elapsed();
+            if self.dirty_updates >= self.max_batch || elapsed >= self.min_interval {
+                flush_now = true;
+            } else {
+                inner.pending_snapshot = Some((save_gen, self.record.clone()));
+                if inner.active_timer_id.is_none() {
+                    let timer_id = inner.next_timer_id;
+                    inner.next_timer_id = inner.next_timer_id.saturating_add(1);
+                    inner.active_timer_id = Some(timer_id);
+                    let delay = self.min_interval.saturating_sub(elapsed);
+                    spawn_timer = Some((timer_id, delay));
+                }
+            }
+        }
+
+        if flush_now {
+            self.flush_async().await?;
+            return Ok(true);
+        }
+
+        if let Some((timer_id, delay)) = spawn_timer {
+            let shared = self.shared.clone();
+            let min_interval = self.min_interval;
+            let handle = tokio::spawn(async move {
+                let _cleanup = TimerCleanupGuard {
+                    shared: shared.clone(),
+                    timer_id,
+                };
+                let mut sleep_for = delay;
+                loop {
+                    if !sleep_for.is_zero() {
+                        tokio::time::sleep(sleep_for).await;
+                    }
+                    let shared_b = shared.clone();
+                    let next = tokio::task::spawn_blocking(move || {
+                        let _disk = shared_b
+                            .disk_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let (snap_gen, mut snap) = {
+                            let mut inner = shared_b
+                                .state_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if inner.active_timer_id != Some(timer_id) {
+                                return None;
+                            }
+                            match inner.pending_snapshot.take() {
+                                Some((g, s)) if g > inner.flushed_gen => (g, s),
+                                _ => {
+                                    inner.active_timer_id = None;
+                                    return None;
+                                }
+                            }
+                        };
+                        let save_ok = shared_b.store.save(&mut snap).is_ok();
+                        let mut inner = shared_b
+                            .state_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if save_ok {
+                            inner.flushed_gen = inner.flushed_gen.max(snap_gen);
+                            inner.last_flush = Instant::now();
+                            inner.flush_count = inner.flush_count.saturating_add(1);
+                        }
+                        if inner.active_timer_id == Some(timer_id)
+                            && inner
+                                .pending_snapshot
+                                .as_ref()
+                                .is_some_and(|(next_gen, _)| *next_gen > inner.flushed_gen)
+                        {
+                            Some(min_interval)
+                        } else {
+                            if inner.active_timer_id == Some(timer_id) {
+                                inner.active_timer_id = None;
+                            }
+                            None
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match next {
+                        Some(d) => sleep_for = d,
+                        None => break,
+                    }
+                }
+            });
+            self.pending_timer = Some(handle);
+        }
+
+        Ok(false)
+    }
+
+    /// Async mandatory durable flush (for phase transitions, completion,
+    /// cancellation, and terminal errors).
+    pub async fn flush_async(&mut self) -> Result<()> {
+        if let Some(h) = self.pending_timer.take() {
+            h.abort();
+        }
+        let shared = self.shared.clone();
+        let target_gen = self.current_gen;
+        self.record.updated_unix_ms = now_unix_ms();
+        let mut snapshot = self.record.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _disk = shared.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut inner = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.active_timer_id = None;
+                inner.pending_snapshot = None;
+            }
+            shared.store.save(&mut snapshot)?;
+            let mut inner = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.flushed_gen = inner.flushed_gen.max(target_gen);
+            inner.last_flush = Instant::now();
+            inner.flush_count = inner.flush_count.saturating_add(1);
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow!("join cp journal flush task: {e}"))??;
+        self.dirty_updates = 0;
+        Ok(())
+    }
+
+    pub async fn flush_if_dirty_async(&mut self) -> Result<bool> {
+        if self.has_pending() {
+            self.flush_async().await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+impl Drop for DebouncedJournal {
+    fn drop(&mut self) {
+        if let Some(h) = self.pending_timer.take() {
+            h.abort();
+        }
+        let _disk = self
+            .shared
+            .disk_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let needs_save = {
+            let mut inner = self
+                .shared
+                .state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inner.active_timer_id = None;
+            inner.pending_snapshot = None;
+            self.current_gen > inner.flushed_gen
+        };
+        if needs_save && self.store.save(&mut self.record).is_ok() {
+            let mut inner = self
+                .shared
+                .state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inner.flushed_gen = inner.flushed_gen.max(self.current_gen);
+            inner.last_flush = Instant::now();
+            inner.flush_count = inner.flush_count.saturating_add(1);
+        }
+    }
+}
+
 fn ensure_private_dir_chain(dir: &Path) -> Result<()> {
     if !dir.exists() {
         #[cfg(unix)]
@@ -639,5 +1040,203 @@ mod tests {
         assert!(rec.policy.is_none());
         assert_eq!(rec.phase, JobPhase::Planned);
         assert!(!rec.is_complete());
+    }
+
+    #[test]
+    fn debounced_journal_batches_by_count_and_interval_and_flushes_on_terminal_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JobJournalStore::open_at(tmp.path().join("cp-jobs")).unwrap();
+        let job_id = generate_job_id();
+        let entries: Vec<JournalEntry> = (0..40)
+            .map(|i| JournalEntry {
+                rel_path: format!("f{i}.bin"),
+                src_path: format!("/src/f{i}.bin"),
+                dst_path: format!("/dst/f{i}.bin"),
+                run_id: format!("r{i}"),
+                status: FileJobStatus::Planned,
+                total_bytes: 100,
+                acked_bytes: 0,
+                prefix_sha256: None,
+                full_sha256: None,
+                remote_stage_part: None,
+                remote_stage_uid: None,
+            })
+            .collect();
+        let rec = JobRecord {
+            version: JOURNAL_SCHEMA_VERSION,
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            job_id: job_id.clone(),
+            created_unix_ms: now_unix_ms(),
+            updated_unix_ms: now_unix_ms(),
+            direction: JobDirection::Upload,
+            phase: JobPhase::Transferring,
+            sources: vec!["/src".into()],
+            dst: "box:/dst".into(),
+            src_device: None,
+            src_resolved_node: None,
+            src_host_pubkey: None,
+            dst_device: Some("box".into()),
+            dst_resolved_node: None,
+            dst_host_pubkey: None,
+            recursive: true,
+            preserve: false,
+            links: false,
+            copy_links: false,
+            sync: false,
+            compress: false,
+            verify: false,
+            delete: false,
+            policy: None,
+            entries,
+        };
+
+        let mut dj = DebouncedJournal::new(store.clone(), rec);
+        let t0 = Instant::now();
+        dj.flush_at(t0).unwrap();
+        assert_eq!(dj.flush_count(), 1);
+        assert!(!dj.has_pending());
+
+        // First 31 rapid per-file commits within <250ms MUST NOT flush to disk yet!
+        for i in 0..31 {
+            dj.record_mut().entries[i].status = FileJobStatus::Committed;
+            assert!(
+                !dj.save_at(t0 + Duration::from_millis(5 * (i as u64 + 1))).unwrap(),
+                "update {} should be batched",
+                i + 1
+            );
+        }
+        assert_eq!(dj.flush_count(), 1);
+        assert!(dj.has_pending());
+        assert_eq!(store.load(&job_id).unwrap().committed_count(), 0);
+
+        // The 32nd update crosses JOURNAL_DEBOUNCE_BATCH_FILES and triggers a flush!
+        dj.record_mut().entries[31].status = FileJobStatus::Committed;
+        assert!(dj.save_at(t0 + Duration::from_millis(165)).unwrap());
+        assert_eq!(dj.flush_count(), 2);
+        assert!(!dj.has_pending());
+        assert_eq!(store.load(&job_id).unwrap().committed_count(), 32);
+
+        // Next update within <250ms is batched, then an update >=250ms later flushes!
+        let t1 = t0 + Duration::from_millis(165);
+        dj.record_mut().entries[32].status = FileJobStatus::Committed;
+        assert!(!dj.save_at(t1 + Duration::from_millis(50)).unwrap());
+        assert_eq!(dj.flush_count(), 2);
+
+        dj.record_mut().entries[33].status = FileJobStatus::Committed;
+        assert!(dj.save_at(t1 + JOURNAL_DEBOUNCE_INTERVAL).unwrap());
+        assert_eq!(dj.flush_count(), 3);
+        assert_eq!(store.load(&job_id).unwrap().committed_count(), 34);
+
+        // Pending dirty updates flush immediately on explicit terminal flush!
+        dj.record_mut().entries[34].status = FileJobStatus::Committed;
+        assert!(!dj.save_at(t1 + JOURNAL_DEBOUNCE_INTERVAL + Duration::from_millis(10)).unwrap());
+        assert!(dj.has_pending());
+        dj.record_mut().phase = JobPhase::Completed;
+        dj.flush().unwrap();
+        assert_eq!(dj.flush_count(), 4);
+        assert!(!dj.has_pending());
+
+        let persisted = store.load(&job_id).unwrap();
+        assert_eq!(persisted.committed_count(), 35);
+        assert!(persisted.is_complete());
+    }
+
+    #[tokio::test]
+    async fn debounced_journal_auto_flushes_idle_mutation_within_300ms_without_second_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JobJournalStore::open_at(tmp.path().join("cp-jobs")).unwrap();
+        let job_id = generate_job_id();
+        let entries: Vec<JournalEntry> = (0..4)
+            .map(|i| JournalEntry {
+                rel_path: format!("small{i}.bin"),
+                src_path: format!("/src/small{i}.bin"),
+                dst_path: format!("/dst/small{i}.bin"),
+                run_id: format!("r{i}"),
+                status: FileJobStatus::Planned,
+                total_bytes: 100,
+                acked_bytes: 0,
+                prefix_sha256: None,
+                full_sha256: None,
+                remote_stage_part: None,
+                remote_stage_uid: None,
+            })
+            .collect();
+        let rec = JobRecord {
+            version: JOURNAL_SCHEMA_VERSION,
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            job_id: job_id.clone(),
+            created_unix_ms: now_unix_ms(),
+            updated_unix_ms: now_unix_ms(),
+            direction: JobDirection::Download,
+            phase: JobPhase::Transferring,
+            sources: vec!["box:/src".into()],
+            dst: "/dst".into(),
+            src_device: Some("box".into()),
+            src_resolved_node: None,
+            src_host_pubkey: None,
+            dst_device: None,
+            dst_resolved_node: None,
+            dst_host_pubkey: None,
+            recursive: true,
+            preserve: false,
+            links: false,
+            copy_links: false,
+            sync: false,
+            compress: false,
+            verify: false,
+            delete: false,
+            policy: None,
+            entries,
+        };
+
+        let mut dj = DebouncedJournal::new(store.clone(), rec);
+        dj.flush_async().await.unwrap();
+        assert_eq!(dj.flush_count(), 1);
+        assert_eq!(store.load(&job_id).unwrap().committed_count(), 0);
+
+        // Single small-file completion followed by idle period (no second mutation!).
+        let mutated_at = Instant::now();
+        dj.record_mut().entries[0].status = FileJobStatus::Committed;
+        let flushed_immediately = dj.save_async().await.unwrap();
+        assert!(!flushed_immediately, "first mutation within 250ms should be debounced");
+        assert!(dj.has_pending());
+        assert_eq!(store.load(&job_id).unwrap().committed_count(), 0);
+
+        // Wait up to 350ms (expecting automatic background flush around ~250ms, well under ~300ms).
+        let deadline = mutated_at + Duration::from_millis(350);
+        while Instant::now() < deadline {
+            if !dj.has_pending() && store.load(&job_id).unwrap().committed_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let elapsed = mutated_at.elapsed();
+        assert!(
+            !dj.has_pending(),
+            "idle dirty mutation must auto-flush via background timer (elapsed={elapsed:?})"
+        );
+        assert_eq!(dj.flush_count(), 2);
+        assert_eq!(store.load(&job_id).unwrap().committed_count(), 1);
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "expected idle mutation to auto-flush within ~300ms, took {elapsed:?}"
+        );
+
+        // Verify a rapid burst of 2 mutations coalesces into 1 background flush containing both.
+        dj.record_mut().entries[1].status = FileJobStatus::Committed;
+        assert!(!dj.save_async().await.unwrap());
+        dj.record_mut().entries[2].status = FileJobStatus::Committed;
+        assert!(!dj.save_async().await.unwrap());
+
+        let burst_deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < burst_deadline {
+            if !dj.has_pending() && store.load(&job_id).unwrap().committed_count() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!dj.has_pending());
+        assert_eq!(dj.flush_count(), 3, "coalesced burst should flush once");
+        assert_eq!(store.load(&job_id).unwrap().committed_count(), 3);
     }
 }

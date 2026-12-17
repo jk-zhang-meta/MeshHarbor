@@ -39,10 +39,30 @@ use super::wire::{
     ControlFrame, OrgRelayHeader, is_org_relay_shaped, parse_burst_cap_probe, parse_burst_probe,
     parse_data,
 };
+pub use crate::overlay::sockbuf::{Grant as SockBufGrant, SockBufReport};
+use crate::overlay::udp_batch::{
+    self, BatchRecv, COMPACT_SLOTS_CONSTRAINED, COMPACT_SLOTS_DEFAULT, GSO_MAX_CAP,
+    SEND_BATCH_MAX, SendDatagram,
+};
+pub use crate::overlay::udp_batch::{UdpSocketTelemetry, UdpSocketTelemetrySnapshot};
 
 /// How often expired sessions are swept. Expiry is also checked on every
 /// datagram, so this only bounds how long a *silent* dead session lingers.
 pub const REAP_EVERY: Duration = Duration::from_secs(30);
+
+/// Maximum UDP datagrams processed per turn before checking control commands
+/// (session installs / revocations), side-channel frames, and expiry timers.
+pub const FAIRNESS_BUDGET: usize = 64;
+
+/// Maximum side-channel frames drained non-blockingly between UDP slices while
+/// a large GRO batch is in flight.
+const SIDE_FAIRNESS_SLICE: usize = 16;
+
+/// Tune an org-relay UDP socket (`8 MiB` RX/TX normal, `256 KiB` constrained)
+/// and return the kernel's effective `getsockopt` grants.
+pub fn tune_relay_socket(sock: &tokio::net::UdpSocket) -> SockBufReport {
+    crate::overlay::sockbuf::tune_relay_socket(sock, crate::env::is_constrained_memory_host())
+}
 
 /// Counters for everything the relay does and refuses. All cumulative since
 /// start; readers DIFF two snapshots, they never judge an absolute.
@@ -69,6 +89,9 @@ pub struct RelayStats {
     drop_bad_cookie: AtomicU64,
     drop_bad_tag2: AtomicU64,
     panics_caught: AtomicU64,
+    /// Per-socket batched UDP I/O telemetry (RX/TX datagrams, GSO runs,
+    /// GRO segments, partial sends, kernel RXQ overflows, errors).
+    pub(crate) udp: UdpSocketTelemetry,
     #[cfg(feature = "path-trial-test-support")]
     rejected_data_fixture: std::sync::Mutex<Option<RejectedDataFixture>>,
 }
@@ -132,6 +155,11 @@ impl RelayStats {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |fixture| fixture.count)
+    }
+
+    /// Snapshot of per-socket batched UDP I/O telemetry.
+    pub fn udp_telemetry(&self) -> UdpSocketTelemetrySnapshot {
+        self.udp.snapshot()
     }
 
     pub fn snapshot(&self) -> RelayCounts {
@@ -245,6 +273,72 @@ pub struct Outbound {
     pub bytes: Vec<u8>,
 }
 
+/// Outcome of deciding a single inbound datagram without forcing a heap copy
+/// on immediate verbatim data forwards.
+enum HandleOutcome {
+    None,
+    /// Forward the exact inbound slice verbatim to `to` (zero heap allocation).
+    ForwardVerbatim { to: SocketAddr },
+    /// Owned reply frame (challenge, probe echo, burst echo).
+    Owned(Outbound),
+}
+
+/// Zero-alloc borrowed descriptor pointing directly into the active
+/// [`BatchRecv`] receive arena. Must ALWAYS be flushed before the batch arena
+/// is recycled by the next `recv` call.
+#[derive(Debug, Clone, Copy)]
+struct ForwardRef {
+    slot: usize,
+    offset: usize,
+    len: usize,
+    dst: SocketAddr,
+}
+
+/// Cursor tracking unread datagrams inside the current [`BatchRecv`] arena so
+/// we enforce [`FAIRNESS_BUDGET`] per turn across multi-slot / GRO batches.
+#[derive(Debug, Default, Clone, Copy)]
+struct PendingBatch {
+    msgs: usize,
+    slot: usize,
+    offset: usize,
+}
+
+impl PendingBatch {
+    fn has_more(&self) -> bool {
+        self.slot < self.msgs
+    }
+
+    fn reset(&mut self, msgs: usize) {
+        self.msgs = msgs;
+        self.slot = 0;
+        self.offset = 0;
+    }
+
+    /// Pop the next individual datagram `(src, slot, offset, len)` from `batch`,
+    /// decomposing GRO super-packets along `stride`.
+    fn next_datagram(&mut self, batch: &BatchRecv) -> Option<(SocketAddr, usize, usize, usize)> {
+        while self.slot < self.msgs {
+            let (src, total_len, stride) = batch.msg_meta(self.slot);
+            if self.offset >= total_len {
+                self.slot += 1;
+                self.offset = 0;
+                continue;
+            }
+            let slot = self.slot;
+            let offset = self.offset;
+            let end = (offset + stride).min(total_len);
+            let len = end - offset;
+            self.offset = end;
+            if self.offset >= total_len {
+                self.slot += 1;
+                self.offset = 0;
+            }
+            return Some((src, slot, offset, len));
+        }
+        None
+    }
+}
+
 pub struct RelayServer {
     gate: ProbeGate,
     sessions: SessionTable,
@@ -255,6 +349,8 @@ pub struct RelayServer {
     /// host wires one ([`Self::with_side_channel`]).
     side_in: Option<mpsc::Receiver<SideFrame>>,
     side_out: Option<mpsc::Sender<SideFrame>>,
+    /// Set when the caller already tuned the listener socket at bind time.
+    pre_tuned_socket: bool,
     /// Test-only: make `handle` panic on this VNI, so `catch_unwind` is
     /// verified rather than assumed.
     #[cfg(test)]
@@ -272,11 +368,19 @@ impl RelayServer {
                 cmd_rx: Some(rx),
                 side_in: None,
                 side_out: None,
+                pre_tuned_socket: false,
                 #[cfg(test)]
                 panic_on_vni: None,
             },
             RelayHandle { tx },
         )
+    }
+
+    /// Mark that the caller already ran [`tune_relay_socket`] on the bound
+    /// listener socket before calling [`Self::serve`].
+    pub fn with_pre_tuned_socket(mut self) -> Self {
+        self.pre_tuned_socket = true;
+        self
     }
 
     /// FR-142 — also serve members whose frames arrive on `side_in` from a
@@ -353,13 +457,27 @@ impl RelayServer {
 
     /// The whole per-datagram decision. Pure: no I/O, no clock of its own.
     pub fn handle(&mut self, src: SocketAddr, pkt: &[u8], now: Instant) -> Option<Outbound> {
+        match self.handle_inner(src, pkt, now) {
+            HandleOutcome::None => None,
+            HandleOutcome::ForwardVerbatim { to } => Some(Outbound {
+                to,
+                bytes: pkt.to_vec(),
+            }),
+            HandleOutcome::Owned(o) => Some(o),
+        }
+    }
+
+    /// Zero-alloc core of [`Self::handle`]: data forwards return
+    /// [`HandleOutcome::ForwardVerbatim`] so the batch server can send
+    /// straight out of the receive arena without copying `pkt` onto the heap.
+    fn handle_inner(&mut self, src: SocketAddr, pkt: &[u8], now: Instant) -> HandleOutcome {
         // 1. Shape. Costs a header decode; refuses everything that is not ours
         //    before any table is consulted.
         if !is_org_relay_shaped(pkt) {
             self.stats
                 .refused_not_shaped
                 .fetch_add(1, Ordering::Relaxed);
-            return None;
+            return HandleOutcome::None;
         }
         let hdr = OrgRelayHeader::decode(pkt).expect("shaped implies decodable");
 
@@ -376,15 +494,15 @@ impl RelayServer {
                 let v = self.gate.classify(src, pkt, now);
                 self.stats.probe.record(&v);
                 return match v {
-                    ProbeVerdict::Answer(bytes) => Some(Outbound { to: src, bytes }),
-                    _ => None,
+                    ProbeVerdict::Answer(bytes) => HandleOutcome::Owned(Outbound { to: src, bytes }),
+                    _ => HandleOutcome::None,
                 };
             }
             let Some((vni, frame)) = ControlFrame::decode(pkt) else {
                 self.stats
                     .refused_unknown_control
                     .fetch_add(1, Ordering::Relaxed);
-                return None;
+                return HandleOutcome::None;
             };
             match frame {
                 ControlFrame::Probe { .. } => {
@@ -392,8 +510,10 @@ impl RelayServer {
                     let v = self.gate.classify(src, pkt, now);
                     self.stats.probe.record(&v);
                     match v {
-                        ProbeVerdict::Answer(bytes) => Some(Outbound { to: src, bytes }),
-                        _ => None,
+                        ProbeVerdict::Answer(bytes) => {
+                            HandleOutcome::Owned(Outbound { to: src, bytes })
+                        }
+                        _ => HandleOutcome::None,
                     }
                 }
                 ControlFrame::Bind { nonce, tag1 } => {
@@ -403,13 +523,13 @@ impl RelayServer {
                         self.stats
                             .refused_rate_limited
                             .fetch_add(1, Ordering::Relaxed);
-                        return None;
+                        return HandleOutcome::None;
                     }
                     match self
                         .sessions
                         .decide(vni, src, Inbound::Bind { nonce, tag1 }, now)
                     {
-                        RelayAction::Challenge(cookie) => Some(Outbound {
+                        RelayAction::Challenge(cookie) => HandleOutcome::Owned(Outbound {
                             to: src,
                             bytes: ControlFrame::Challenge { nonce, cookie }
                                 .encode(vni)
@@ -417,9 +537,9 @@ impl RelayServer {
                         }),
                         RelayAction::Drop(r) => {
                             self.stats.record_drop(r);
-                            None
+                            HandleOutcome::None
                         }
-                        RelayAction::Bound | RelayAction::Forward { .. } => None,
+                        RelayAction::Bound | RelayAction::Forward { .. } => HandleOutcome::None,
                     }
                 }
                 ControlFrame::Answer {
@@ -431,7 +551,7 @@ impl RelayServer {
                         self.stats
                             .refused_rate_limited
                             .fetch_add(1, Ordering::Relaxed);
-                        return None;
+                        return HandleOutcome::None;
                     }
                     match self.sessions.decide(
                         vni,
@@ -445,13 +565,15 @@ impl RelayServer {
                     ) {
                         RelayAction::Bound => {
                             self.stats.bound.fetch_add(1, Ordering::Relaxed);
-                            None
+                            HandleOutcome::None
                         }
                         RelayAction::Drop(r) => {
                             self.stats.record_drop(r);
-                            None
+                            HandleOutcome::None
                         }
-                        RelayAction::Challenge(_) | RelayAction::Forward { .. } => None,
+                        RelayAction::Challenge(_) | RelayAction::Forward { .. } => {
+                            HandleOutcome::None
+                        }
                     }
                 }
                 // A relay issues challenges; it never receives one. Anything
@@ -461,7 +583,7 @@ impl RelayServer {
                     self.stats
                         .refused_unknown_control
                         .fetch_add(1, Ordering::Relaxed);
-                    None
+                    HandleOutcome::None
                 }
             }
         } else {
@@ -469,7 +591,7 @@ impl RelayServer {
                 self.stats
                     .refused_not_shaped
                     .fetch_add(1, Ordering::Relaxed);
-                return None;
+                return HandleOutcome::None;
             };
             // No rate limit on data: the lookup is a hash probe, and a data
             // frame from an unbound source is dropped BY the lookup. Limiting
@@ -479,10 +601,7 @@ impl RelayServer {
                     self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
                     // The WHOLE frame, verbatim. The relay never re-frames, so
                     // it can never emit more than it received.
-                    Some(Outbound {
-                        to,
-                        bytes: pkt.to_vec(),
-                    })
+                    HandleOutcome::ForwardVerbatim { to }
                 }
                 RelayAction::Drop(r) => {
                     #[cfg(feature = "path-trial-test-support")]
@@ -501,17 +620,18 @@ impl RelayServer {
                         fixture.count = fixture.count.saturating_add(1);
                     }
                     self.stats.record_drop(r);
-                    None
+                    HandleOutcome::None
                 }
-                RelayAction::Challenge(_) | RelayAction::Bound => None,
+                RelayAction::Challenge(_) | RelayAction::Bound => HandleOutcome::None,
             }
         }
     }
 
-    /// [`Self::handle`] under `catch_unwind`: one bad frame costs one frame.
-    fn handle_guarded(&mut self, src: SocketAddr, pkt: &[u8], now: Instant) -> Option<Outbound> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(src, pkt, now)))
-        {
+    /// [`Self::handle_inner`] under `catch_unwind`: one bad frame costs one frame.
+    fn handle_inner_guarded(&mut self, src: SocketAddr, pkt: &[u8], now: Instant) -> HandleOutcome {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.handle_inner(src, pkt, now)
+        })) {
             Ok(out) => out,
             Err(_) => {
                 let n_panics = self.stats.panics_caught.fetch_add(1, Ordering::Relaxed) + 1;
@@ -522,109 +642,447 @@ impl RelayServer {
                         "org-relay: handler PANICKED on a datagram -- caught, the relay \
                          keeps serving. This is a parser bug: report it with the len.");
                 }
-                None
+                HandleOutcome::None
+            }
+        }
+    }
+
+    /// Process one side-channel frame without blocking the UDP loop.
+    fn handle_side_frame(
+        &mut self,
+        sock: &tokio::net::UdpSocket,
+        side_out: Option<&mpsc::Sender<SideFrame>>,
+        src: SocketAddr,
+        frame: Vec<u8>,
+        now: Instant,
+        max_len: usize,
+    ) {
+        if !is_side_addr(&src) || frame.len() > max_len {
+            self.stats
+                .refused_not_shaped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match self.handle_inner_guarded(src, &frame, now) {
+            HandleOutcome::None => {}
+            HandleOutcome::ForwardVerbatim { to } => {
+                emit_nonblocking(sock, side_out, to, frame, &self.stats.udp);
+            }
+            HandleOutcome::Owned(o) => {
+                emit_nonblocking(sock, side_out, o.to, o.bytes, &self.stats.udp);
             }
         }
     }
 
     /// Own `sock` and serve until it dies.
     ///
-    /// The loop shape is the one the P1 responder earned the hard way (#832):
-    /// a generous read buffer, recv errors treated as transient up to a bound,
-    /// and — new here — `catch_unwind` around the handler so one bad datagram
-    /// costs one datagram.
+    /// Bounded batched pipeline:
+    /// - Tunes socket RX/TX buffers (`8 MiB` normal, `256 KiB` constrained)
+    ///   and logs effective kernel `getsockopt` grants.
+    /// - Receives via [`BatchRecv::new_gro`] (or [`BatchRecv::new_compact`]`(8)`
+    ///   when constrained), decomposing GRO super-packets into individual
+    ///   datagrams and validating every frame identically to [`Self::handle`].
+    /// - Collects immediate data forwards as zero-alloc [`ForwardRef`]s
+    ///   referencing the receive arena and flushes them via `UDP_SEGMENT` GSO /
+    ///   `sendmmsg` BEFORE recycling the arena.
+    /// - Enforces [`FAIRNESS_BUDGET`] (64 datagrams per turn) before draining
+    ///   control commands (installs / revocations), side-channel traffic, and
+    ///   expiry timers.
     pub async fn serve(mut self, sock: Arc<tokio::net::UdpSocket>) {
         let local = sock.local_addr().ok();
-        tracing::info!(
-            ?local,
-            "org-relay server listening (probes, authenticated bind, forwarding; a \
-             successful bind does NOT prove reachability -- a DNAT can eat this port \
-             upstream of the socket)"
-        );
+        let constrained = crate::env::is_constrained_memory_host();
+        if !self.pre_tuned_socket {
+            let report = crate::overlay::sockbuf::tune_relay_socket(&sock, constrained);
+            tracing::info!(
+                ?local,
+                requested = report.requested,
+                effective_recv = report.effective_recv,
+                effective_send = report.effective_send,
+                recv_how = ?report.recv_how,
+                send_how = ?report.send_how,
+                rxq_ovfl = report.rxq_ovfl_enabled,
+                "org-relay server listening (probes, authenticated bind, batched forwarding; a \
+                 successful bind does NOT prove reachability -- a DNAT can eat this port \
+                 upstream of the socket)"
+            );
+        } else {
+            tracing::info!(
+                ?local,
+                "org-relay server listening (probes, authenticated bind, batched forwarding; a \
+                 successful bind does NOT prove reachability -- a DNAT can eat this port \
+                 upstream of the socket)"
+            );
+        }
+
+        let mut batch = if constrained {
+            BatchRecv::new_compact(&sock, COMPACT_SLOTS_CONSTRAINED)
+        } else {
+            BatchRecv::new_gro(&sock)
+                .or_else(|_| BatchRecv::new_compact(&sock, COMPACT_SLOTS_DEFAULT))
+        }
+        .expect("BatchRecv allocation cannot fail");
+
         let mut cmd_rx = self.cmd_rx.take().expect("serve is called once");
+        let mut cmd_open = true;
         let mut side_in = self.side_in.take();
         let side_out = self.side_out.clone();
         const READ_BUF: usize = 2048;
         const MAX_CONSECUTIVE_ERRORS: u32 = 64;
-        let mut buf = [0u8; READ_BUF];
+
         let mut consecutive_errors: u32 = 0;
         let mut reaper = tokio::time::interval(REAP_EVERY);
+        reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_reap = Instant::now() + REAP_EVERY;
+
+        let mut pending = PendingBatch::default();
+        let mut forwards: Vec<ForwardRef> = Vec::with_capacity(FAIRNESS_BUDGET);
+        let mut ctrl_replies: Vec<Outbound> = Vec::with_capacity(16);
+        let mut gso_scratch: Option<Vec<u8>> =
+            (!constrained).then(|| Vec::with_capacity(64 * 1024));
 
         loop {
-            tokio::select! {
-                r = sock.recv_from(&mut buf) => {
-                    let (n, src) = match r {
-                        Ok(v) => { consecutive_errors = 0; v }
-                        Err(e) => {
-                            consecutive_errors += 1;
-                            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                                tracing::warn!(?local, error = %e, consecutive_errors,
-                                    "org-relay server giving up: the socket keeps failing");
-                                return;
+            if !pending.has_more() {
+                tokio::select! {
+                    r = batch.recv_with_telemetry(&sock, Some(&self.stats.udp)) => {
+                        match r {
+                            Ok(msgs) => {
+                                consecutive_errors = 0;
+                                pending.reset(msgs);
                             }
-                            tracing::debug!(?local, error = %e, "org-relay recv error (transient)");
-                            continue;
+                            Err(e) => {
+                                consecutive_errors += 1;
+                                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                                    tracing::warn!(?local, error = %e, consecutive_errors,
+                                        "org-relay server giving up: the socket keeps failing");
+                                    return;
+                                }
+                                tracing::debug!(?local, error = %e, "org-relay recv error (transient)");
+                                continue;
+                            }
                         }
-                    };
-                    // A UDP datagram never carries a side source (the socket
-                    // is IPv4); the check keeps that structural, not assumed.
-                    if is_side_addr(&src) {
+                    }
+                    side = recv_side(&mut side_in) => {
+                        match side {
+                            Some((src, frame)) => {
+                                self.handle_side_frame(&sock, side_out.as_ref(), src, frame, Instant::now(), READ_BUF);
+                            }
+                            None => side_in = None,
+                        }
                         continue;
                     }
-                    if let Some(o) = self.handle_guarded(src, &buf[..n], Instant::now()) {
-                        emit(&sock, side_out.as_ref(), o, true).await;
+                    cmd = recv_cmd(&mut cmd_rx, cmd_open) => {
+                        match cmd {
+                            Some(cmd) => self.apply(cmd),
+                            None => cmd_open = false,
+                        }
+                        continue;
+                    }
+                    _ = reaper.tick() => {
+                        let now = Instant::now();
+                        self.reap(now);
+                        next_reap = now + REAP_EVERY;
+                        continue;
                     }
                 }
-                side = recv_side(&mut side_in) => {
-                    match side {
-                        // Only a side source may arrive here; anything else
-                        // would let the side channel speak for a UDP member.
-                        Some((src, frame)) if is_side_addr(&src) && frame.len() <= READ_BUF => {
-                            if let Some(o) = self.handle_guarded(src, &frame, Instant::now()) {
-                                emit(&sock, side_out.as_ref(), o, false).await;
+            }
+
+            // Fairness checkpoint BEFORE every slice of up to FAIRNESS_BUDGET
+            // datagrams: control commands (especially revocations!), expiry
+            // reaping, and side-channel frames are never starved by heavy UDP
+            // bursts or large GRO batches.
+            if cmd_open {
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(cmd) => self.apply(cmd),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            cmd_open = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if now >= next_reap {
+                self.reap(now);
+                next_reap = now + REAP_EVERY;
+            }
+
+            if let Some(rx) = side_in.as_mut() {
+                let mut side_closed = false;
+                for _ in 0..SIDE_FAIRNESS_SLICE {
+                    match rx.try_recv() {
+                        Ok((src, frame)) => {
+                            self.handle_side_frame(
+                                &sock,
+                                side_out.as_ref(),
+                                src,
+                                frame,
+                                now,
+                                READ_BUF,
+                            );
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            side_closed = true;
+                            break;
+                        }
+                    }
+                }
+                if side_closed {
+                    side_in = None;
+                }
+            }
+
+            forwards.clear();
+            ctrl_replies.clear();
+            let mut processed = 0usize;
+            while processed < FAIRNESS_BUDGET {
+                let Some((src, slot, offset, len)) = pending.next_datagram(&batch) else {
+                    break;
+                };
+                processed += 1;
+                // A UDP datagram never carries a side source (the socket
+                // is IPv4); the check keeps that structural, not assumed.
+                if is_side_addr(&src) {
+                    continue;
+                }
+                if len > READ_BUF {
+                    self.stats
+                        .refused_not_shaped
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let pkt = batch.slot_slice(slot, offset, len);
+                match self.handle_inner_guarded(src, pkt, now) {
+                    HandleOutcome::None => {}
+                    HandleOutcome::ForwardVerbatim { to } => {
+                        if is_side_addr(&to) {
+                            if let Some(tx) = side_out.as_ref() {
+                                let _ = tx.try_send((to, pkt.to_vec()));
                             }
+                        } else {
+                            forwards.push(ForwardRef {
+                                slot,
+                                offset,
+                                len,
+                                dst: to,
+                            });
                         }
-                        Some(_) => {
-                            self.stats.refused_not_shaped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    HandleOutcome::Owned(o) => {
+                        if is_side_addr(&o.to) {
+                            if let Some(tx) = side_out.as_ref() {
+                                let _ = tx.try_send((o.to, o.bytes));
+                            }
+                        } else {
+                            ctrl_replies.push(o);
                         }
-                        None => side_in = None,
                     }
                 }
-                Some(cmd) = cmd_rx.recv() => {
-                    self.apply(cmd);
-                }
-                _ = reaper.tick() => {
-                    self.reap(Instant::now());
-                }
+            }
+
+            if !ctrl_replies.is_empty() {
+                flush_owned(&sock, &ctrl_replies, &self.stats.udp).await;
+                ctrl_replies.clear();
+            }
+            if !forwards.is_empty() {
+                flush_forwards(
+                    &sock,
+                    &batch,
+                    &forwards,
+                    gso_scratch.as_mut(),
+                    &self.stats.udp,
+                )
+                .await;
+                forwards.clear();
+            }
+
+            // If more datagrams remain in the current receive arena, yield so
+            // sibling tasks (control WS, DERP bridge, timers) run fairly.
+            if pending.has_more() {
+                tokio::task::yield_now().await;
             }
         }
     }
 }
 
-/// FR-142 — put `o` on the wire it belongs to: a side member's frame on the
-/// side channel (dropped when full, like a UDP send into a full buffer),
-/// anything else on the UDP socket. A frame that came off the side channel
-/// never waits for the socket (`wait == false`): the loop must keep serving
-/// UDP members, commands and the reaper while one side member's peer is slow.
-async fn emit(
+/// Non-blocking emit for side-channel-originated frames: never stalls the UDP
+/// relay loop when one peer's socket or side queue is backpressured.
+fn emit_nonblocking(
     sock: &tokio::net::UdpSocket,
     side_out: Option<&mpsc::Sender<SideFrame>>,
-    o: Outbound,
-    wait: bool,
+    to: SocketAddr,
+    bytes: Vec<u8>,
+    telemetry: &UdpSocketTelemetry,
 ) {
-    if is_side_addr(&o.to) {
+    if is_side_addr(&to) {
         if let Some(tx) = side_out {
-            let _ = tx.try_send((o.to, o.bytes));
+            let _ = tx.try_send((to, bytes));
         }
         return;
     }
-    let sent = if wait {
-        sock.send_to(&o.bytes, o.to).await
+    match sock.try_send_to(&bytes, to) {
+        Ok(_) => telemetry.record_tx(1),
+        Err(e) => {
+            telemetry.record_error();
+            tracing::debug!(%to, error = %e, "org-relay nonblocking send failed");
+        }
+    }
+}
+
+/// Flush owned control replies (Challenges, Probe/Burst echoes) via `sendmmsg`.
+async fn flush_owned(
+    sock: &tokio::net::UdpSocket,
+    replies: &[Outbound],
+    telemetry: &UdpSocketTelemetry,
+) {
+    let mut batch = [SendDatagram {
+        dst: SocketAddr::from(([0, 0, 0, 0], 0)),
+        payload: &[],
+    }; SEND_BATCH_MAX];
+    for chunk in replies.chunks(SEND_BATCH_MAX) {
+        for (slot, o) in batch.iter_mut().zip(chunk.iter()) {
+            *slot = SendDatagram {
+                dst: o.to,
+                payload: &o.bytes,
+            };
+        }
+        udp_batch::send_batch_mmsg_best_effort(sock, &batch[..chunk.len()], Some(telemetry)).await;
+    }
+}
+
+/// Flush zero-alloc borrowed [`ForwardRef`]s referencing `batch` BEFORE `batch`
+/// is recycled:
+/// - Same-destination equal-length runs (final segment may be shorter) emit as
+///   one Linux `UDP_SEGMENT` GSO `sendmsg` (zero-copy directly out of `batch`
+///   when contiguous inside a GRO slot, or packed into the reusable
+///   `gso_scratch` arena when spread across slots), with automatic fallback to
+///   `sendmmsg` on `EIO`/`EINVAL`/`EMSGSIZE`.
+/// - All remaining / mixed-destination / mixed-length forwards flush together
+///   in zero-copy `sendmmsg` batches while strictly preserving FIFO order.
+async fn flush_forwards(
+    sock: &tokio::net::UdpSocket,
+    batch: &BatchRecv,
+    forwards: &[ForwardRef],
+    mut gso_scratch: Option<&mut Vec<u8>>,
+    telemetry: &UdpSocketTelemetry,
+) {
+    let max_gso = if forwards.len() >= 2 {
+        udp_batch::gso_cap_for_batch(GSO_MAX_CAP)
     } else {
-        sock.try_send_to(&o.bytes, o.to)
+        1
     };
-    if let Err(e) = sent {
-        tracing::debug!(to = %o.to, error = %e, "org-relay send failed");
+    let mut mmsg_buf = [SendDatagram {
+        dst: SocketAddr::from(([0, 0, 0, 0], 0)),
+        payload: &[],
+    }; SEND_BATCH_MAX];
+    let mut mmsg_len = 0usize;
+
+    let mut i = 0usize;
+    while i < forwards.len() {
+        let first = forwards[i];
+        if max_gso >= 2 && first.len > 0 && i + 1 < forwards.len() {
+            let seg = first.len;
+            let cap = max_gso.min((u16::MAX as usize - 512) / seg).max(1);
+            let mut j = i + 1;
+            while j < forwards.len()
+                && (j - i) < cap
+                && forwards[j].dst == first.dst
+                && forwards[j].len > 0
+                && forwards[j].len <= seg
+            {
+                let last = forwards[j].len < seg;
+                j += 1;
+                if last {
+                    break;
+                }
+            }
+            if j - i >= 2 {
+                let run = &forwards[i..j];
+                let contiguous = run
+                    .windows(2)
+                    .all(|w| w[0].slot == w[1].slot && w[0].offset + w[0].len == w[1].offset);
+                if contiguous || gso_scratch.is_some() {
+                    if mmsg_len > 0 {
+                        udp_batch::send_batch_mmsg_best_effort(
+                            sock,
+                            &mmsg_buf[..mmsg_len],
+                            Some(telemetry),
+                        )
+                        .await;
+                        mmsg_len = 0;
+                    }
+                    let gso_res = if contiguous {
+                        let total_len =
+                            run[run.len() - 1].offset + run[run.len() - 1].len - first.offset;
+                        let run_bytes = batch.slot_slice(first.slot, first.offset, total_len);
+                        udp_batch::send_segments(sock, first.dst, run_bytes, seg).await
+                    } else {
+                        let scratch = gso_scratch.as_deref_mut().expect("checked above");
+                        scratch.clear();
+                        for f in run {
+                            scratch.extend_from_slice(batch.slot_slice(f.slot, f.offset, f.len));
+                        }
+                        udp_batch::send_segments(sock, first.dst, scratch, seg).await
+                    };
+                    match gso_res {
+                        Ok(()) => {
+                            telemetry.record_gso_run(run.len() as u64);
+                        }
+                        Err(_) => {
+                            telemetry.record_error();
+                            // Automatic fallback to zero-copy sendmmsg for the
+                            // exact original datagrams so nothing is dropped.
+                            let mut fb = [SendDatagram {
+                                dst: first.dst,
+                                payload: &[],
+                            }; SEND_BATCH_MAX];
+                            for (slot, f) in fb.iter_mut().zip(run.iter()) {
+                                *slot = SendDatagram {
+                                    dst: f.dst,
+                                    payload: batch.slot_slice(f.slot, f.offset, f.len),
+                                };
+                            }
+                            udp_batch::send_batch_mmsg_best_effort(
+                                sock,
+                                &fb[..run.len()],
+                                Some(telemetry),
+                            )
+                            .await;
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        mmsg_buf[mmsg_len] = SendDatagram {
+            dst: first.dst,
+            payload: batch.slot_slice(first.slot, first.offset, first.len),
+        };
+        mmsg_len += 1;
+        if mmsg_len == SEND_BATCH_MAX {
+            udp_batch::send_batch_mmsg_best_effort(sock, &mmsg_buf[..mmsg_len], Some(telemetry))
+                .await;
+            mmsg_len = 0;
+        }
+        i += 1;
+    }
+
+    if mmsg_len > 0 {
+        udp_batch::send_batch_mmsg_best_effort(sock, &mmsg_buf[..mmsg_len], Some(telemetry)).await;
+    }
+}
+
+/// The next control command, or never once all handles have been dropped.
+async fn recv_cmd(rx: &mut mpsc::UnboundedReceiver<RelayCommand>, open: bool) -> Option<RelayCommand> {
+    if open {
+        rx.recv().await
+    } else {
+        std::future::pending().await
     }
 }
 
@@ -1178,6 +1636,204 @@ mod tests {
             .expect("mtu echo timeout")
             .unwrap();
         assert_eq!(&rbuf[..n2], &mtu[..]);
+        srv_task.abort();
+    }
+
+    /// Batched forwarding across two independent sessions verifies:
+    /// - GSO / `sendmmsg` bursts preserve exact per-datagram Geneve headers & order,
+    /// - strict session isolation (session 1 traffic never leaks into session 2),
+    /// - revoking session 1 drops subsequent frames while session 2 continues,
+    /// - interleaved bind/rebind control frames and data frames both succeed.
+    #[tokio::test]
+    async fn batched_forwarding_preserves_session_isolation_revocation_and_bind_interleaving() {
+        const VNI_1: u32 = 0x0011_1111;
+        const VNI_2: u32 = 0x0022_2222;
+        let now = Instant::now();
+        let make_session = |vni: u32, sa: u8, sb: u8| Session {
+            vni,
+            generation: 1,
+            members: [
+                Member {
+                    wg_public: [sa; 32],
+                    secret: BindSecret::from_bytes([sa; 32]),
+                },
+                Member {
+                    wg_public: [sb; 32],
+                    secret: BindSecret::from_bytes([sb; 32]),
+                },
+            ],
+            bound: [None, None],
+            max_lifetime: now + Duration::from_secs(3600),
+            idle_deadline: now + IDLE_REFRESH,
+            bind_deadline: now + Duration::from_secs(30),
+        };
+
+        let relay_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay = relay_sock.local_addr().unwrap();
+        let stats = Arc::new(RelayStats::default());
+        let (server, handle) = RelayServer::new(CookieKey::from_bytes([9; 32]), stats.clone());
+        let srv_task = tokio::spawn(server.serve(relay_sock));
+
+        assert!(handle.install(make_session(VNI_1, 0xA1, 0xB1)));
+        assert!(handle.install(make_session(VNI_2, 0xC1, 0xD1)));
+        wait_until(&stats, |c| c.sessions_installed == 2).await;
+
+        let a1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        async fn bind_vni(sock: &UdpSocket, relay: SocketAddr, vni: u32, key: u8) {
+            let secret = BindSecret::from_bytes([key; 32]);
+            let nonce = [key; 16];
+            let t1 = tag1(&secret, vni, 1, &nonce);
+            sock.send_to(
+                &ControlFrame::Bind { nonce, tag1: t1 }.encode(vni),
+                relay,
+            )
+            .await
+            .unwrap();
+            let mut buf = [0u8; 256];
+            let n = timeout(TDuration::from_secs(5), sock.recv(&mut buf))
+                .await
+                .expect("challenge")
+                .unwrap();
+            let (got_vni, ControlFrame::Challenge { nonce: echoed, cookie }) =
+                ControlFrame::decode(&buf[..n]).expect("challenge frame")
+            else {
+                panic!("expected challenge");
+            };
+            assert_eq!(got_vni, vni);
+            assert_eq!(echoed, nonce);
+            let t2 = tag2(&secret, &cookie, &nonce);
+            sock.send_to(
+                &ControlFrame::Answer {
+                    nonce,
+                    cookie,
+                    tag2: t2,
+                }
+                .encode(vni),
+                relay,
+            )
+            .await
+            .unwrap();
+        }
+
+        bind_vni(&a1, relay, VNI_1, 0xA1).await;
+        bind_vni(&b1, relay, VNI_1, 0xB1).await;
+        bind_vni(&a2, relay, VNI_2, 0xC1).await;
+        bind_vni(&b2, relay, VNI_2, 0xD1).await;
+        wait_until(&stats, |c| c.bound == 4).await;
+
+        // Blast a 20-packet equal-length batch on VNI_1 (triggers GSO on Linux)
+        // interleaved with mixed-length datagrams on VNI_2 and a re-bind on VNI_1!
+        let hdr1 = OrgRelayHeader {
+            control: false,
+            vni: VNI_1,
+        }
+        .encode();
+        let mut wire1 = Vec::new();
+        let mut slices1 = Vec::new();
+        for i in 0..20usize {
+            let off = wire1.len();
+            let plen = if i == 19 { 512 } else { 1312 };
+            wire1.extend_from_slice(&hdr1);
+            wire1.extend(std::iter::repeat_n(i as u8, plen));
+            slices1.push((off, 8 + plen));
+        }
+        udp_batch::send_same_dst_packed(&a1, relay, &wire1, &slices1, GSO_MAX_CAP, None)
+            .await
+            .unwrap();
+
+        // Interleave mixed-length packets on VNI_2 and a re-bind Bind from a1.
+        let mut wire2 = Vec::new();
+        let mut slices2 = Vec::new();
+        let lens2 = [48usize, 1312, 256, 1312, 96];
+        let hdr2 = OrgRelayHeader {
+            control: false,
+            vni: VNI_2,
+        }
+        .encode();
+        for (idx, &plen) in lens2.iter().enumerate() {
+            let off = wire2.len();
+            wire2.extend_from_slice(&hdr2);
+            wire2.extend(std::iter::repeat_n(0x80 + idx as u8, plen));
+            slices2.push((off, 8 + plen));
+        }
+        udp_batch::send_same_dst_packed(&a2, relay, &wire2, &slices2, GSO_MAX_CAP, None)
+            .await
+            .unwrap();
+
+        // Re-bind a1 interleaved right after the data burst: must still answer Challenge.
+        let rebind_nonce = [0xFE; 16];
+        let rebind_secret = BindSecret::from_bytes([0xA1; 32]);
+        a1.send_to(
+            &ControlFrame::Bind {
+                nonce: rebind_nonce,
+                tag1: tag1(&rebind_secret, VNI_1, 1, &rebind_nonce),
+            }
+            .encode(VNI_1),
+            relay,
+        )
+        .await
+        .unwrap();
+
+        let mut rbuf = [0u8; 2048];
+        let n = timeout(TDuration::from_secs(5), a1.recv(&mut rbuf))
+            .await
+            .expect("interleaved rebind challenge")
+            .unwrap();
+        assert!(matches!(
+            ControlFrame::decode(&rbuf[..n]),
+            Some((VNI_1, ControlFrame::Challenge { nonce, .. })) if nonce == rebind_nonce
+        ));
+
+        // Verify b1 received ALL 20 VNI_1 frames verbatim and NONE of VNI_2.
+        for i in 0..20usize {
+            let n = timeout(TDuration::from_secs(5), b1.recv(&mut rbuf))
+                .await
+                .expect("b1 batch datagram")
+                .unwrap();
+            let (vni, payload) = parse_data(&rbuf[..n]).expect("valid data frame");
+            assert_eq!(vni, VNI_1);
+            let expected_len = if i == 19 { 512 } else { 1312 };
+            assert_eq!(payload.len(), expected_len);
+            assert!(payload.iter().all(|&b| b == i as u8));
+        }
+
+        // Verify b2 received ALL 5 VNI_2 frames verbatim and NONE of VNI_1.
+        for (idx, &expected_len) in lens2.iter().enumerate() {
+            let n = timeout(TDuration::from_secs(5), b2.recv(&mut rbuf))
+                .await
+                .expect("b2 batch datagram")
+                .unwrap();
+            let (vni, payload) = parse_data(&rbuf[..n]).expect("valid data frame");
+            assert_eq!(vni, VNI_2);
+            assert_eq!(payload.len(), expected_len);
+            assert!(payload.iter().all(|&b| b == 0x80 + idx as u8));
+        }
+
+        // Revoke VNI_1: VNI_1 drops immediately while VNI_2 keeps forwarding.
+        assert!(handle.revoke(VNI_1, 1));
+        wait_until(&stats, |c| c.sessions_revoked == 1).await;
+
+        a1.send_to(&build_data(VNI_1, b"revoked-1"), relay)
+            .await
+            .unwrap();
+        a2.send_to(&build_data(VNI_2, b"still-live-2"), relay)
+            .await
+            .unwrap();
+        let n = timeout(TDuration::from_secs(5), b2.recv(&mut rbuf))
+            .await
+            .expect("b2 continues after VNI_1 revoke")
+            .unwrap();
+        assert_eq!(parse_data(&rbuf[..n]), Some((VNI_2, &b"still-live-2"[..])));
+        wait_until(&stats, |c| c.drop_unknown_vni >= 1).await;
+        expect_silence(&b1, "revoked VNI_1 must forward nothing").await;
+
+        let tel = stats.udp_telemetry();
+        assert!(tel.rx_datagrams >= 25);
+        assert!(tel.tx_datagrams >= 25);
         srv_task.abort();
     }
 }

@@ -28,7 +28,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -83,7 +83,63 @@ const MAX_HANDLES: usize = 1024;
 const READDIR_BATCH: usize = 128;
 
 /// Maximum concurrent in-flight SFTP requests dispatched per session (pipelining depth).
-const MAX_INFLIGHT: usize = 32;
+const MAX_INFLIGHT: usize = 64;
+/// Constrained/router host cap on concurrent in-flight SFTP requests.
+const CONSTRAINED_MAX_INFLIGHT: usize = 16;
+/// Blocking I/O thread pool ceiling for normal hosts.
+const MAX_BLOCKING_THREADS: usize = 16;
+/// Blocking I/O thread pool ceiling for constrained/router hosts.
+const CONSTRAINED_MAX_BLOCKING_THREADS: usize = 4;
+
+fn is_constrained_host() -> bool {
+    static CONSTRAINED: OnceLock<bool> = OnceLock::new();
+    *CONSTRAINED.get_or_init(|| {
+        for var in [
+            "MESHHARBOR_CONSTRAINED",
+            "MESHHARBORD_CONSTRAINED",
+            "MESHHARBORD_CONSTRAINED_LOGS",
+        ] {
+            if std::env::var(var)
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            {
+                return true;
+            }
+        }
+        if cfg!(feature = "router") || cfg!(all(target_os = "linux", target_env = "musl")) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+                && let Some(kb) = meminfo.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    rest.split_whitespace().next()?.parse::<u64>().ok()
+                })
+                && kb <= 512 * 1024
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn sftp_max_inflight(constrained: bool) -> usize {
+    if constrained {
+        CONSTRAINED_MAX_INFLIGHT
+    } else {
+        MAX_INFLIGHT
+    }
+}
+
+fn sftp_max_blocking_threads(constrained: bool) -> usize {
+    if constrained {
+        CONSTRAINED_MAX_BLOCKING_THREADS
+    } else {
+        MAX_BLOCKING_THREADS
+    }
+}
 
 /// Options controlling `meshharbord sftp-server` execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,9 +182,10 @@ pub fn exit_if_requested() {
     let Some(opts) = parse_args(std::env::args_os()) else {
         return;
     };
+    let max_blocking = sftp_max_blocking_threads(is_constrained_host());
     let code = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(8)
+        .max_blocking_threads(max_blocking)
         .build()
     {
         Ok(rt) => {
@@ -385,8 +442,9 @@ where
 {
     let table = Arc::new(tokio::sync::Mutex::new(HandleTable::new()));
     let meta_gate = Arc::new(MetaGate::new());
-    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT));
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Bytes>(MAX_INFLIGHT * 2);
+    let max_inflight = sftp_max_inflight(is_constrained_host());
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_inflight));
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Bytes>(max_inflight * 2);
 
     let writer = tokio::spawn(async move {
         while let Some(first) = reply_rx.recv().await {
@@ -1307,11 +1365,10 @@ async fn pwrite_file(
         let std_file = entry.std_file.clone();
         tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
             use std::os::unix::fs::FileExt;
-            offset
-                .checked_add(data.len() as u64)
-                .ok_or(StatusCode::BadMessage)?;
-            std_file.write_all_at(&data, offset).map_err(status_of)?;
-            Ok(())
+            if offset.checked_add(data.len() as u64).is_none() {
+                return Err(StatusCode::BadMessage);
+            }
+            std_file.write_all_at(&data, offset).map_err(status_of)
         })
         .await
         .map_err(|_| StatusCode::Failure)??;
@@ -1325,8 +1382,7 @@ async fn pwrite_file(
         tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
             let mut f = &*std_file;
             f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
-            f.write_all(&data).map_err(status_of)?;
-            Ok(())
+            f.write_all(&data).map_err(status_of)
         })
         .await
         .map_err(|_| StatusCode::Failure)??;
@@ -1417,6 +1473,9 @@ async fn hash_open_file(
         if end > meta.len() {
             return Err(StatusCode::Eof);
         }
+        // Always hash the actual pinned file descriptor directly (256 KiB sequential
+        // readback) rather than trusting any write-only digest cache, so mutations via
+        // a second writable fd or concurrent process are guaranteed to be detected.
         #[cfg(not(unix))]
         let mut f = {
             use std::io::Seek;
@@ -1425,7 +1484,7 @@ async fn hash_open_file(
             f
         };
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut rem = length;
         let mut cur = offset;
         while rem > 0 {
@@ -1433,12 +1492,24 @@ async fn hash_open_file(
             #[cfg(unix)]
             let n = {
                 use std::os::unix::fs::FileExt;
-                std_file.read_at(&mut buf[..want], cur).map_err(status_of)?
+                loop {
+                    match std_file.read_at(&mut buf[..want], cur) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(status_of(e)),
+                    }
+                }
             };
             #[cfg(not(unix))]
             let n = {
                 use std::io::Read;
-                f.read(&mut buf[..want]).map_err(status_of)?
+                loop {
+                    match f.read(&mut buf[..want]) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(status_of(e)),
+                    }
+                }
             };
             if n == 0 {
                 return Err(StatusCode::Eof);
@@ -1848,11 +1919,17 @@ async fn hash_file_path(raw_path: &str, offset: u64, length: u64) -> Result<Vec<
             f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
         }
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut rem = length;
         while rem > 0 {
             let want = rem.min(buf.len() as u64) as usize;
-            let n = f.read(&mut buf[..want]).map_err(status_of)?;
+            let n = loop {
+                match f.read(&mut buf[..want]) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(status_of(e)),
+                }
+            };
             if n == 0 {
                 return Err(StatusCode::Eof);
             }
@@ -2435,6 +2512,10 @@ fn commit_open_handle_atomic(
         if (st_after.st_dev as u64, st_after.st_ino as u64) != expected_id {
             return Err(StatusCode::Failure);
         }
+        // Best-effort parent directory fsync so the atomic rename entry is durable
+        // alongside the file's own `sync_all()` above (ignoring filesystems that do
+        // not support directory fsync such as EINVAL/EROFS).
+        let _ = unsafe { libc::fsync(dst_fd) };
         drop(file);
         Ok(())
     }
@@ -4460,6 +4541,186 @@ mod tests {
 
         raw.close(&rh).await.unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), content);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn constrained_scaling_limits_match_v72_spec() {
+        assert_eq!(sftp_max_inflight(false), 64);
+        assert_eq!(sftp_max_inflight(true), 16);
+        assert_eq!(sftp_max_blocking_threads(false), 16);
+        assert_eq!(sftp_max_blocking_threads(true), 4);
+    }
+
+    #[tokio::test]
+    async fn hash_handle_reads_pinned_fd_directly_and_catches_external_staged_mutation() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let dir = tmp("direct-fd-hash-handle");
+        let (a, b) = tokio::io::duplex(512 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve(r, w));
+
+        let raw = Arc::new(russh_sftp::client::RawSftpSession::new(a));
+        raw.init().await.unwrap();
+
+        let encode_hash_handle = |handle: &str, off: u64, len: u64| {
+            let mut req = Vec::with_capacity(20 + handle.len());
+            req.extend_from_slice(&(handle.len() as u32).to_be_bytes());
+            req.extend_from_slice(handle.as_bytes());
+            req.extend_from_slice(&off.to_be_bytes());
+            req.extend_from_slice(&len.to_be_bytes());
+            req
+        };
+
+        // 1. Fresh sequential upload (mixing plain WRITE and WRITE_DEFLATE) hashes accurately.
+        let seq_path = dir.join("seq.bin");
+        let seq_h = raw
+            .open(
+                p(&seq_path),
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        let part1 = vec![b'A'; 64 * 1024];
+        let part2 = vec![b'B'; 64 * 1024];
+        let part3 = vec![b'C'; 32 * 1024 + 17];
+        let mut full = Vec::with_capacity(part1.len() + part2.len() + part3.len());
+        full.extend_from_slice(&part1);
+        full.extend_from_slice(&part2);
+        full.extend_from_slice(&part3);
+
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&part2).unwrap();
+        let part2_comp = enc.finish().unwrap();
+
+        let (w1, w2, w3) = tokio::join!(
+            raw.write(&seq_h, 0, part1.clone()),
+            raw.extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&seq_h, part1.len() as u64, part2.len() as u32, &part2_comp),
+            ),
+            raw.write(&seq_h, (part1.len() + part2.len()) as u64, part3.clone()),
+        );
+        w1.unwrap();
+        assert!(matches!(
+            w2.unwrap(),
+            Packet::Status(ref st) if st.status_code == StatusCode::Ok
+        ));
+        w3.unwrap();
+
+        let expected_seq = ring::digest::digest(&ring::digest::SHA256, &full);
+        let rep = raw
+            .extended(HASH_HANDLE_EXT, encode_hash_handle(&seq_h, 0, full.len() as u64))
+            .await
+            .unwrap();
+        assert!(
+            matches!(rep, Packet::ExtendedReply(ref er) if er.data.as_slice() == expected_seq.as_ref()),
+            "sequential upload SHA-256 mismatch: {rep:?}"
+        );
+
+        // 2. External concurrent / second-fd write mutating bytes in-place (same size, nlink == 1)
+        //    MUST ALWAYS be caught by `hash-handle@meshharbor.net` before commit!
+        {
+            let mut ext_f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&seq_path)
+                .unwrap();
+            ext_f.seek(SeekFrom::Start(4096)).unwrap();
+            ext_f.write_all(b"TAMPERED-EXT-FD!").unwrap();
+            ext_f.sync_all().unwrap();
+        }
+        let mut tampered = full.clone();
+        tampered[4096..4096 + 16].copy_from_slice(b"TAMPERED-EXT-FD!");
+        let expected_tampered = ring::digest::digest(&ring::digest::SHA256, &tampered);
+        assert_ne!(expected_tampered.as_ref(), expected_seq.as_ref());
+
+        let rep_after_tamper = raw
+            .extended(HASH_HANDLE_EXT, encode_hash_handle(&seq_h, 0, full.len() as u64))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                rep_after_tamper,
+                Packet::ExtendedReply(ref er) if er.data.as_slice() == expected_tampered.as_ref()
+            ),
+            "hash-handle MUST detect external second-fd modification to staged file: {rep_after_tamper:?}"
+        );
+
+        // 3. Truncating via fsetstat(size) hashes the exact truncated on-disk bytes.
+        let trunc_len = 50_000u64;
+        raw.fsetstat(
+            &seq_h,
+            FileAttributes {
+                size: Some(trunc_len),
+                ..FileAttributes::empty()
+            },
+        )
+        .await
+        .unwrap();
+        let rep_trunc = raw
+            .extended(HASH_HANDLE_EXT, encode_hash_handle(&seq_h, 0, trunc_len))
+            .await
+            .unwrap();
+        let expected_trunc = ring::digest::digest(&ring::digest::SHA256, &tampered[..trunc_len as usize]);
+        assert!(
+            matches!(rep_trunc, Packet::ExtendedReply(ref er) if er.data.as_slice() == expected_trunc.as_ref()),
+            "truncated SHA-256 mismatch: {rep_trunc:?}"
+        );
+        raw.close(&seq_h).await.unwrap();
+
+        // 4. Out-of-order writes hash accurately from the pinned fd.
+        let ooo_path = dir.join("ooo.bin");
+        let ooo_h = raw
+            .open(
+                p(&ooo_path),
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        raw.write(&ooo_h, 8192, vec![0x22; 8192]).await.unwrap();
+        raw.write(&ooo_h, 0, vec![0x11; 8192]).await.unwrap();
+        let mut expected_ooo_bytes = vec![0x11; 8192];
+        expected_ooo_bytes.extend_from_slice(&vec![0x22; 8192]);
+        let expected_ooo = ring::digest::digest(&ring::digest::SHA256, &expected_ooo_bytes);
+        let rep_ooo = raw
+            .extended(HASH_HANDLE_EXT, encode_hash_handle(&ooo_h, 0, 16384))
+            .await
+            .unwrap();
+        assert!(
+            matches!(rep_ooo, Packet::ExtendedReply(ref er) if er.data.as_slice() == expected_ooo.as_ref()),
+            "out-of-order SHA-256 mismatch: {rep_ooo:?}"
+        );
+        raw.close(&ooo_h).await.unwrap();
+
+        // 5. Resumed non-empty file hashes accurately from the pinned fd.
+        let res_path = dir.join("resumed.bin");
+        std::fs::write(&res_path, b"PREFIX-").unwrap();
+        let res_h = raw
+            .open(
+                p(&res_path),
+                OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        raw.write(&res_h, 7, b"SUFFIX".to_vec()).await.unwrap();
+        let expected_res = ring::digest::digest(&ring::digest::SHA256, b"PREFIX-SUFFIX");
+        let rep_res = raw
+            .extended(HASH_HANDLE_EXT, encode_hash_handle(&res_h, 0, 13))
+            .await
+            .unwrap();
+        assert!(
+            matches!(rep_res, Packet::ExtendedReply(ref er) if er.data.as_slice() == expected_res.as_ref()),
+            "resumed SHA-256 mismatch: {rep_res:?}"
+        );
+        raw.close(&res_h).await.unwrap();
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

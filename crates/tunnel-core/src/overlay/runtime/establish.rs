@@ -1118,10 +1118,15 @@ impl OverlayRuntime {
                 e.last_rx_at = now;
             }
             // Passive loss of the peer's stream, by what our side rides
-            // (`rx_loss`; the runtime reports closed ORG windows).
+            // (`rx_loss`; the runtime reports closed ORG windows). Pass
+            // `e.carrier_gen` so same-`Via` Direct roams/reinstalls cleanly
+            // fence loss windows.
             if let Some(counters) = wg.peer_rx_loss(&e.pubkey) {
                 let via = super::rx_loss::Via::of(e.is_direct, e.relay_kind);
-                self.shadow(|s| s.rx_loss.note(*nid, via, counters, now));
+                self.shadow(|s| {
+                    s.rx_loss
+                        .note_with_gen(*nid, via, e.carrier_gen, counters, now)
+                });
             }
             // #22 — re-init pressure: accumulate the peer's authenticated
             // handshake INITIATIONS in a rolling window. Judged below when
@@ -6449,5 +6454,53 @@ mod tests {
             ep_org,
             RelayKind::Org,
         ));
+    }
+
+    #[test]
+    fn installed_carrier_gen_increments_and_fences_same_via_direct_roam() {
+        let now = Instant::now();
+        let peer = ObjectId::new();
+        let pk = [7u8; 32];
+        let ip = Ipv4Addr::new(100, 64, 0, 7);
+
+        let first = Installed::base(pk, ip, DirectTier::Lan, now);
+        let roamed = Installed::base(pk, ip, DirectTier::Public, now + Duration::from_secs(1));
+        assert!(
+            roamed.carrier_gen > first.carrier_gen,
+            "every carrier install/roam must bump carrier_gen monotonically ({} -> {})",
+            first.carrier_gen,
+            roamed.carrier_gen
+        );
+
+        let mut rx_loss = super::rx_loss::RxLoss::default();
+        rx_loss.note_with_gen(
+            peer,
+            super::rx_loss::Via::Direct,
+            first.carrier_gen,
+            (100, 100),
+            now,
+        );
+        rx_loss.note_with_gen(
+            peer,
+            super::rx_loss::Via::Direct,
+            first.carrier_gen,
+            (400, 250),
+            now + Duration::from_secs(1),
+        );
+        // Same-Via Direct roam bumps `carrier_gen` -> transition delta with a
+        // huge apparent loss jump is fenced rather than triggering a false suspect.
+        rx_loss.note_with_gen(
+            peer,
+            super::rx_loss::Via::Direct,
+            roamed.carrier_gen,
+            (1500, 500),
+            now + Duration::from_secs(3),
+        );
+        assert!(
+            rx_loss
+                .direct_loss_suspect_at(&peer, now + Duration::from_secs(3))
+                .is_none(),
+            "same-Via Direct roam with bumped carrier_gen must fence the prior loss window"
+        );
     }
 }

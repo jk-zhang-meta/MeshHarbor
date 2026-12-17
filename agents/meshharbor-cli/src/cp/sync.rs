@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, IsTerminal as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,17 +19,21 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Mutex;
 
-use super::args::{CpCliArgs, ProgressMode};
+use super::args::{CpCliArgs, ProgressMode, is_constrained_host};
 use super::endpoint::{
     Endpoint, has_glob_meta, parse_endpoint, remote_join, remote_parent_and_name,
     split_glob_prefix,
 };
 use super::filters::{FilterSet, expand_local_glob, is_already_compressed_path};
 use super::journal::{
-    FileJobStatus, JOURNAL_SCHEMA_VERSION, JobDirection, JobJournalStore, JobPhase, JobPolicy,
-    JobRecord, JournalEntry, generate_job_id, now_unix_ms,
+    DebouncedJournal, FileJobStatus, JOURNAL_SCHEMA_VERSION, JobDirection, JobJournalStore,
+    JobPhase, JobPolicy, JobRecord, JournalEntry, generate_job_id, now_unix_ms,
 };
-use super::pipeline::{BandwidthLimiter, effective_pipeline_window, hash_remote_handle_pipelined};
+use super::pipeline::{
+    BandwidthLimiter, MULTISTREAM_EXTENT_BYTES, SharedCompressibilityBreaker,
+    effective_pipeline_window, hash_remote_handle_pipelined, max_reorder_bytes,
+    maybe_deflate_chunk_async, pop_next_pipelined_read_range, saves_at_least_five_percent,
+};
 use super::progress::{ProgressTracker, format_bytes};
 use super::r2r::{R2rFileState, r2r_file_over_sessions};
 use super::remote_ops::connect_sftp_with_retries;
@@ -40,11 +45,12 @@ use crate::cpcmd::{
     DownloadFileState, LocalLockGuard, MeshHarborSftpConnector, RETRY_BACKOFF_MS, SftpClient,
     SftpConnector, TransferAttemptErr, UploadFileState, classify_sftp,
     commit_local_atomic_with_opts, commit_remote_atomic, download_file_over_session,
-    generate_run_id, hash_file_sha256, hash_remote_range, is_not_found_sftp_err,
-    is_remote_parent_swap_safe, is_remote_private_dir, local_lock_path, local_stage_dir_path,
-    open_local_private_stage_dir_pinned, part_tag, private_remote_attrs,
-    private_remote_dir_attrs, resolve_remote_parent_canon, safe_cleanup_remote_stage,
-    upload_file_over_session, validate_remote_upload_leaf, validate_safe_basename,
+    download_file_over_sessions, generate_run_id, hash_file_sha256, hash_remote_range,
+    is_not_found_sftp_err, is_remote_parent_swap_safe, is_remote_private_dir, local_lock_path,
+    local_stage_dir_path, open_extra_download_sessions, open_local_private_stage_dir_pinned,
+    part_tag, private_remote_attrs, private_remote_dir_attrs, resolve_remote_parent_canon,
+    safe_cleanup_remote_stage, upload_file_over_session, validate_remote_upload_leaf,
+    validate_safe_basename,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -927,6 +933,8 @@ async fn upload_reader_over_session<R: AsyncRead + Unpin>(
     let mut offset = 0u64;
     let mut hasher = Sha256::new();
     let use_compress = compress && sftp.has_write_deflate && !is_already_compressed_path(dst_leaf);
+    let deflate_allowed = Arc::new(AtomicBool::new(use_compress));
+    let breaker = SharedCompressibilityBreaker::new();
     let mut eof = false;
     progress.start_worker(0, dst_leaf, 0, "stdin");
 
@@ -954,18 +962,37 @@ async fn upload_reader_over_session<R: AsyncRead + Unpin>(
                 let off = offset;
                 offset += filled as u64;
                 let h = handle.as_str();
+                let df = deflate_allowed.clone();
+                let breaker_c = breaker.clone();
                 inflight.push(async move {
-                    if use_compress
-                        && let Some(c) = super::pipeline::maybe_deflate_chunk(&buf)
-                    {
-                        match sftp.write_deflate_chunk(h, off, filled as u32, c).await {
-                            Ok(()) => return Ok(filled),
-                            Err(russh_sftp::client::error::Error::Status(s))
-                                if s.status_code == StatusCode::OpUnsupported => {}
-                            Err(e) => return Err(e),
+                    let mut raw = buf;
+                    if df.load(Ordering::Relaxed) && breaker_c.should_try_compress(filled) {
+                        let (returned_raw, maybe_comp) = match maybe_deflate_chunk_async(raw).await {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                breaker_c.cancel_probe();
+                                return Err(russh_sftp::client::error::Error::IO(format!(
+                                    "deflate stdin chunk at {off}: {e}"
+                                )));
+                            }
+                        };
+                        raw = returned_raw;
+                        breaker_c.record_outcome(filled, maybe_comp.as_ref().map(Vec::len));
+                        if let Some(c) = maybe_comp
+                            && saves_at_least_five_percent(filled, c.len())
+                        {
+                            match sftp.write_deflate_chunk(h, off, filled as u32, c).await {
+                                Ok(()) => return Ok(filled),
+                                Err(russh_sftp::client::error::Error::Status(s))
+                                    if s.status_code == StatusCode::OpUnsupported =>
+                                {
+                                    df.store(false, Ordering::Relaxed);
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
-                    sftp.write_chunk(h, off, buf).await.map(|()| filled)
+                    sftp.write_chunk(h, off, raw).await.map(|()| filled)
                 });
             }
             let Some(res) = inflight.next().await else {
@@ -985,7 +1012,9 @@ async fn upload_reader_over_session<R: AsyncRead + Unpin>(
     }
 
     let expected_sha = hex::encode(hasher.finalize());
-    if let Err(e) = sftp.fsync(&handle).await {
+    if !sftp.has_commit_handle
+        && let Err(e) = sftp.fsync(&handle).await
+    {
         let _ = sftp.close_handle(&handle).await;
         safe_cleanup_remote_stage(sftp, &remote_part, uid).await;
         return Err(anyhow!(e));
@@ -1054,7 +1083,7 @@ pub async fn download_stdout_over_session(
     .await
 }
 
-async fn download_writer_over_session<W: AsyncWrite + Unpin>(
+pub(crate) async fn download_writer_over_session<W: AsyncWrite + Unpin>(
     sftp: &SftpClient,
     remote_src: &str,
     compress: bool,
@@ -1083,57 +1112,71 @@ async fn download_writer_over_session<W: AsyncWrite + Unpin>(
     let mut effective_chunk = sftp.max_read_len.max(1);
     let mut cursor = 0u64;
     let mut next_req = 0u64;
-    let mut pending_subranges = std::collections::VecDeque::new();
+    let mut pending_subranges: BTreeMap<u64, u32> = BTreeMap::new();
     let mut reorder: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut reorder_bytes = 0usize;
+    let reorder_cap = max_reorder_bytes();
     let mut hasher = Sha256::new();
     let mut inflight = FuturesUnordered::new();
-    let mut use_compress =
-        compress && sftp.has_read_deflate && !is_already_compressed_path(query);
+    let deflate_allowed = Arc::new(AtomicBool::new(
+        compress && sftp.has_read_deflate && !is_already_compressed_path(query),
+    ));
+    let breaker = SharedCompressibilityBreaker::new();
 
     while cursor < total_size {
         let window = effective_pipeline_window(concurrency, effective_chunk);
-        while inflight.len() < window
-            && reorder_bytes < 16 * 1024 * 1024
-            && (!pending_subranges.is_empty() || next_req < total_size)
-        {
-            let (off, want) = if let Some(pair) = pending_subranges.pop_front() {
-                pair
-            } else {
-                let w = (total_size - next_req).min(effective_chunk as u64) as u32;
-                let o = next_req;
-                next_req += w as u64;
-                (o, w)
+        while inflight.len() < window {
+            let Some((off, want)) = pop_next_pipelined_read_range(
+                cursor,
+                &mut next_req,
+                total_size,
+                effective_chunk,
+                &mut pending_subranges,
+                reorder_bytes,
+                reorder_cap,
+            ) else {
+                break;
             };
             let h = handle.as_str();
+            let df = deflate_allowed.clone();
+            let breaker_c = breaker.clone();
             inflight.push(async move {
-                if use_compress {
-                    match sftp.read_deflate_chunk(h, off, want).await {
-                        Ok(d) => return (off, want, Ok((d, false))),
+                if df.load(Ordering::Relaxed) && breaker_c.should_try_compress(want as usize) {
+                    match sftp.read_deflate_chunk_meta(h, off, want).await {
+                        Ok(chunk) => {
+                            let comp_len = if chunk.was_compressed {
+                                Some(chunk.wire_len)
+                            } else {
+                                None
+                            };
+                            breaker_c.record_outcome(chunk.data.len(), comp_len);
+                            return (off, want, Ok(chunk.data));
+                        }
                         Err(russh_sftp::client::error::Error::Status(s))
                             if s.status_code == StatusCode::OpUnsupported =>
                         {
-                            return (off, want, sftp.read_chunk(h, off, want).await.map(|d| (d, true)));
+                            df.store(false, Ordering::Relaxed);
+                            breaker_c.cancel_probe();
                         }
-                        Err(e) => return (off, want, Err(e)),
+                        Err(e) => {
+                            breaker_c.cancel_probe();
+                            return (off, want, Err(e));
+                        }
                     }
                 }
-                (off, want, sftp.read_chunk(h, off, want).await.map(|d| (d, false)))
+                (off, want, sftp.read_chunk(h, off, want).await)
             });
         }
         let Some((off, want, res)) = inflight.next().await else {
             break;
         };
-        let (chunk, disable_compress) = match res {
+        let chunk = match res {
             Ok(v) => v,
             Err(e) => {
                 let _ = sftp.close_handle(&handle).await;
                 return Err(anyhow!(e));
             }
         };
-        if disable_compress {
-            use_compress = false;
-        }
         if chunk.is_empty() {
             let _ = sftp.close_handle(&handle).await;
             bail!("unexpected EOF reading remote file {query:?} at {off}/{total_size}");
@@ -1143,7 +1186,12 @@ async fn download_writer_over_session<W: AsyncWrite + Unpin>(
         }
         let take = (chunk.len() as u64).min(total_size - off) as usize;
         if take < want as usize && off + (take as u64) < total_size {
-            pending_subranges.push_front((off + take as u64, want - take as u32));
+            let rem_off = off + take as u64;
+            let rem_len = want - take as u32;
+            pending_subranges
+                .entry(rem_off)
+                .and_modify(|prev| *prev = (*prev).max(rem_len))
+                .or_insert(rem_len);
             if take >= 4096 && take < effective_chunk && off + (want as u64) <= total_size {
                 effective_chunk = take;
             }
@@ -1160,6 +1208,17 @@ async fn download_writer_over_session<W: AsyncWrite + Unpin>(
             cursor += ordered.len() as u64;
             progress.advance_worker(0, ordered.len() as u64, cursor);
         }
+    }
+    if cursor != total_size {
+        let _ = sftp.close_handle(&handle).await;
+        progress.finish_worker(0, false);
+        return Err(anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "remote stdout stream {query:?} truncated at {cursor}/{total_size} (pending_gaps={}, reorder_bytes={reorder_bytes})",
+                pending_subranges.len()
+            ),
+        )));
     }
     if let Err(e) = writer.flush().await {
         let _ = sftp.close_handle(&handle).await;
@@ -2044,7 +2103,7 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
             };
             format!("{}:{dst_remote_raw}{suffix}", connector.target_scope())
         });
-    let mut journal_rec = Some(reconcile_or_create_journal_record(
+    let journal_rec = reconcile_or_create_journal_record(
         args,
         JobDirection::Upload,
         journal_sources,
@@ -2057,9 +2116,11 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
         connector.pinned_host_pubkey_openssh(),
         &planned_items,
         resume_job,
-    ));
-    if let (Some(store), Some(rec)) = (&journal_store, &mut journal_rec) {
-        let _ = store.save(rec);
+    );
+    let fallback_job_id = Some(journal_rec.job_id.clone());
+    let mut debounced_journal = journal_store.map(|store| DebouncedJournal::new(store, journal_rec));
+    if let Some(dj) = debounced_journal.as_mut() {
+        let _ = dj.flush_async().await;
     }
 
     let active_indices: Vec<usize> = planned_items
@@ -2129,12 +2190,12 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
     let mut total_resumed = 0u64;
     let mut files_transferred = 0usize;
     if !remaining.is_empty()
-        && let (Some(store), Some(rec)) = (&journal_store, &mut journal_rec)
+        && let Some(dj) = debounced_journal.as_mut()
     {
-        rec.phase = JobPhase::Transferring;
-        let _ = store.save(rec);
+        dj.record_mut().phase = JobPhase::Transferring;
+        let _ = dj.flush_async().await;
     }
-    let journal_mutex = Arc::new(Mutex::new((journal_store, journal_rec)));
+    let journal_mutex = Arc::new(Mutex::new(debounced_journal));
 
     let mut active_session: Option<Arc<crate::cpcmd::ConnectedSftp>> = Some(Arc::new(conn));
 
@@ -2156,10 +2217,19 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
             ));
             tokio::time::sleep(Duration::from_millis(delay)).await;
             reconnects += 1;
-            Arc::new(
-                connect_sftp_with_retries(connector, args.max_retries.saturating_sub(retry), true)
-                    .await?,
-            )
+            let reconnected =
+                match connect_sftp_with_retries(connector, args.max_retries.saturating_sub(retry), true)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                            let _ = dj.flush_if_dirty_async().await;
+                        }
+                        return Err(e);
+                    }
+                };
+            Arc::new(reconnected)
         };
         let max_by_handles = session
             .sftp
@@ -2205,12 +2275,11 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
                                     ds.0 += 1;
                                     progress.finish_worker(slot, true);
                                     let mut jg = j_mtx.lock().await;
-                                    let inner = &mut *jg;
-                                    if let (Some(st), Some(rec)) = (&inner.0, &mut inner.1) {
-                                        if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                    if let Some(dj) = jg.as_mut() {
+                                        if let Some(ent) = dj.record_mut().entry_mut_by_key(&item.dst_path) {
                                             ent.status = FileJobStatus::Committed;
                                         }
-                                        let _ = st.save(rec);
+                                        let _ = dj.save_async().await;
                                     }
                                 }
                                 Err(TransferAttemptErr::Transient(_)) => {
@@ -2250,14 +2319,13 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
                                     progress.finish_worker(slot, true);
 
                                     let mut jg = j_mtx.lock().await;
-                                    let inner = &mut *jg;
-                                    if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                                        if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                    if let Some(dj) = jg.as_mut() {
+                                        if let Some(ent) = dj.record_mut().entry_mut_by_key(&item.dst_path) {
                                             ent.status = FileJobStatus::Committed;
                                             ent.acked_bytes = bytes;
                                             ent.full_sha256 = Some(sha);
                                         }
-                                        let _ = store.save(rec);
+                                        let _ = dj.save_async().await;
                                     }
                                 }
                                 Err(TransferAttemptErr::Transient(e)) => {
@@ -2266,16 +2334,15 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
                                     progress.finish_worker(slot, false);
                                     {
                                         let mut jg = j_mtx.lock().await;
-                                        let inner = &mut *jg;
-                                        if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                                            if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                        if let Some(dj) = jg.as_mut() {
+                                            if let Some(ent) = dj.record_mut().entry_mut_by_key(&item.dst_path) {
                                                 ent.status = FileJobStatus::Transferring;
                                                 ent.run_id = st.run_id.clone();
                                                 ent.acked_bytes = kept;
                                                 ent.remote_stage_part = st.active_remote_part.clone();
                                                 ent.remote_stage_uid = st.active_remote_uid;
                                             }
-                                            let _ = store.save(rec);
+                                            let _ = dj.flush_async().await;
                                         }
                                     }
                                     states_arc.lock().await.insert(idx, st);
@@ -2305,6 +2372,9 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
         total_resumed += done_r;
 
         if let Some(err) = fatal_err.lock().await.take() {
+            if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                let _ = dj.flush_if_dirty_async().await;
+            }
             let _ = session.sftp.close_session();
             progress.finish();
             return Err(err);
@@ -2330,12 +2400,13 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
         if retry >= args.max_retries {
             let job_id = {
                 let mut jg = journal_mutex.lock().await;
-                let inner = &mut *jg;
-                if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                    rec.phase = JobPhase::Transferring;
-                    let _ = store.save(rec);
+                if let Some(dj) = jg.as_mut() {
+                    dj.record_mut().phase = JobPhase::Transferring;
+                    let _ = dj.flush_async().await;
+                    Some(dj.job_id().to_string())
+                } else {
+                    fallback_job_id.clone()
                 }
-                inner.1.as_ref().map(|r| r.job_id.clone())
             };
             progress.finish();
             if let Some(id) = job_id {
@@ -2370,10 +2441,9 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
     if args.sync && args.delete && !delete_targets.is_empty() {
         {
             let mut jg = journal_mutex.lock().await;
-            let inner = &mut *jg;
-            if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                rec.phase = JobPhase::Pruning;
-                let _ = store.save(rec);
+            if let Some(dj) = jg.as_mut() {
+                dj.record_mut().phase = JobPhase::Pruning;
+                let _ = dj.flush_async().await;
             }
         }
         for (del_path, is_dir) in &delete_targets {
@@ -2391,6 +2461,9 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
                     .with_context(|| format!("--delete remove {del_path:?}"))
             };
             if let Err(err) = res {
+                if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                    let _ = dj.flush_if_dirty_async().await;
+                }
                 let _ = final_session.sftp.close_session();
                 progress.finish();
                 return Err(err);
@@ -2404,12 +2477,13 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
 
     let job_id = {
         let mut jg = journal_mutex.lock().await;
-        let inner = &mut *jg;
-        if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-            rec.phase = JobPhase::Completed;
-            let _ = store.save(rec);
+        if let Some(dj) = jg.as_mut() {
+            dj.record_mut().phase = JobPhase::Completed;
+            let _ = dj.flush_async().await;
+            Some(dj.job_id().to_string())
+        } else {
+            fallback_job_id.clone()
         }
-        inner.1.as_ref().map(|r| r.job_id.clone())
     };
     emit_summary(
         args,
@@ -2915,7 +2989,7 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
 
     let journal_sources = sources_to_journal_strings(srcs, &args.paths, args.literal)?;
     let journal_dst = format_local_path_with_trailing(dst_local_ref, dst_trailing_sep);
-    let mut journal_rec = Some(reconcile_or_create_journal_record(
+    let journal_rec = reconcile_or_create_journal_record(
         args,
         JobDirection::Download,
         journal_sources,
@@ -2928,9 +3002,11 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         None,
         &planned_items,
         resume_job,
-    ));
-    if let (Some(store), Some(rec)) = (&journal_store, &mut journal_rec) {
-        let _ = store.save(rec);
+    );
+    let fallback_job_id = Some(journal_rec.job_id.clone());
+    let mut debounced_journal = journal_store.map(|store| DebouncedJournal::new(store, journal_rec));
+    if let Some(dj) = debounced_journal.as_mut() {
+        let _ = dj.flush_async().await;
     }
 
     let active_indices: Vec<usize> = planned_items
@@ -2950,19 +3026,25 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
     let progress = make_progress_tracker(args, active_indices.len(), active_bytes);
 
     let mut resumed_from_map: BTreeMap<usize, Option<u64>> = BTreeMap::new();
+    let mut durable_offset_map: BTreeMap<usize, u64> = planned_items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.resumed_acked > 0)
+        .map(|(idx, item)| (idx, item.resumed_acked))
+        .collect();
     let mut remaining = active_indices;
     if !remaining.is_empty()
-        && let (Some(store), Some(rec)) = (&journal_store, &mut journal_rec)
+        && let Some(dj) = debounced_journal.as_mut()
     {
-        rec.phase = JobPhase::Transferring;
-        let _ = store.save(rec);
+        dj.record_mut().phase = JobPhase::Transferring;
+        let _ = dj.flush_async().await;
     }
 
     let mut active_session: Option<Arc<crate::cpcmd::ConnectedSftp>> = Some(Arc::new(conn));
     let mut files_transferred = 0usize;
     let mut total_bytes_transferred = 0u64;
     let mut total_resumed = 0u64;
-    let journal_mutex = Arc::new(Mutex::new((journal_store, journal_rec)));
+    let journal_mutex = Arc::new(Mutex::new(debounced_journal));
 
     for retry in 0..=args.max_retries {
         if remaining.is_empty() {
@@ -2982,19 +3064,56 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
             ));
             tokio::time::sleep(Duration::from_millis(delay)).await;
             reconnects += 1;
-            Arc::new(
-                connect_sftp_with_retries(connector, args.max_retries.saturating_sub(retry), true)
-                    .await?,
-            )
+            let reconnected =
+                match connect_sftp_with_retries(connector, args.max_retries.saturating_sub(retry), true)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                            let _ = dj.flush_if_dirty_async().await;
+                        }
+                        return Err(e);
+                    }
+                };
+            Arc::new(reconnected)
         };
         let max_by_handles = session
             .sftp
             .max_open_handles
             .map(|h| (h / 2).max(1) as usize)
             .unwrap_or(usize::MAX);
-        let max_workers = args.effective_jobs().min(max_by_handles).max(1);
+
+        // Multi-stream ranged download (`--streams auto|1..=8`): for large
+        // single-file downloads on non-constrained hosts, open extra
+        // independent SFTP sessions so parallel transport flows work-steal
+        // 4 MiB extents into the shared staged `.part` file.
+        let constrained = is_constrained_host();
+        let mut extra_sessions_vec: Vec<crate::cpcmd::ConnectedSftp> = Vec::new();
+        if !constrained
+            && remaining.len() == 1
+            && let TransferItemKind::File { size } = planned_items[remaining[0]].kind
+        {
+            let desired = args.resolve_download_streams_for(size, constrained);
+            if desired > 1 {
+                let prev_durable = durable_offset_map.get(&remaining[0]).copied().unwrap_or(0);
+                let rem_bytes = size.saturating_sub(prev_durable);
+                let useful = rem_bytes.div_ceil(MULTISTREAM_EXTENT_BYTES).max(1) as usize;
+                let target = desired.min(useful);
+                if target > 1 {
+                    extra_sessions_vec = open_extra_download_sessions(connector, target).await;
+                }
+            }
+        }
+        let extra_sessions = Arc::new(extra_sessions_vec);
+        let max_workers = if !extra_sessions.is_empty() {
+            1
+        } else {
+            args.effective_jobs().min(max_by_handles).max(1)
+        };
 
         let resumed_from_arc = Arc::new(Mutex::new(std::mem::take(&mut resumed_from_map)));
+        let durable_offset_arc = Arc::new(Mutex::new(std::mem::take(&mut durable_offset_map)));
         let next_queue = Arc::new(Mutex::new(std::collections::VecDeque::from(remaining)));
         let failed_transient = Arc::new(Mutex::new(Vec::<usize>::new()));
         let fatal_err = Arc::new(Mutex::new(Option::<anyhow::Error>::None));
@@ -3007,8 +3126,10 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         let mut workers = FuturesUnordered::new();
         for slot in 0..max_workers {
             let sftp = session.clone();
+            let extra_sftps = extra_sessions.clone();
             let q = next_queue.clone();
             let resumed_from_arc = resumed_from_arc.clone();
+            let durable_offset_arc = durable_offset_arc.clone();
             let failed_t = failed_transient.clone();
             let fatal = fatal_err.clone();
             let done_stats = done_stats.clone();
@@ -3048,12 +3169,11 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
                             let mut ds = done_stats.lock().await;
                             ds.0 += 1;
                             let mut jg = j_mtx.lock().await;
-                            let inner = &mut *jg;
-                            if let (Some(st), Some(rec)) = (&inner.0, &mut inner.1) {
-                                if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                            if let Some(dj) = jg.as_mut() {
+                                if let Some(ent) = dj.record_mut().entry_mut_by_key(&item.dst_path) {
                                     ent.status = FileJobStatus::Committed;
                                 }
-                                let _ = st.save(rec);
+                                let _ = dj.save_async().await;
                             }
                         }
                         TransferItemKind::File { size } => {
@@ -3096,11 +3216,13 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
                             };
                             let initial_resumed_from =
                                 resumed_from_arc.lock().await.get(&idx).copied().flatten();
+                            let prev_durable =
+                                durable_offset_arc.lock().await.get(&idx).copied().unwrap_or(0);
                             let mut st = DownloadFileState {
                                 remote_src: item.src_path.clone(),
                                 local_dst,
                                 local_stage_dir: local_stage_dir.clone(),
-                                pinned_stage,
+                                pinned_stage: Arc::new(pinned_stage),
                                 _local_lock: local_lock,
                                 preserve,
                                 compress,
@@ -3108,13 +3230,33 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
                                 concurrency,
                                 bw: bw_clone.clone(),
                                 initial_resumed_from,
+                                durable_offset: prev_durable,
                             };
 
                             progress.start_worker(slot, &item.src_path, *size, "downloading");
-                            let res =
-                                download_file_over_session(&sftp.sftp, &mut st, Some((&progress, slot)))
-                                    .await;
+                            let res = if !extra_sftps.is_empty() {
+                                let mut sftp_refs: Vec<&SftpClient> =
+                                    Vec::with_capacity(1 + extra_sftps.len());
+                                sftp_refs.push(&sftp.sftp);
+                                for extra in extra_sftps.iter() {
+                                    sftp_refs.push(&extra.sftp);
+                                }
+                                download_file_over_sessions(
+                                    &sftp_refs,
+                                    &mut st,
+                                    Some((&progress, slot)),
+                                )
+                                .await
+                            } else {
+                                download_file_over_session(
+                                    &sftp.sftp,
+                                    &mut st,
+                                    Some((&progress, slot)),
+                                )
+                                .await
+                            };
                             let next_resumed = st.initial_resumed_from;
+                            let durable_offset = st.durable_offset;
                             let stage_dir = st.local_stage_dir.clone();
                             // Release PinnedStageDir & LocalLockGuard FDs immediately!
                             drop(st);
@@ -3130,28 +3272,31 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
                                     progress.finish_worker(slot, true);
 
                                     let mut jg = j_mtx.lock().await;
-                                    let inner = &mut *jg;
-                                    if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                                        if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                    if let Some(dj) = jg.as_mut() {
+                                        if let Some(ent) =
+                                            dj.record_mut().entry_mut_by_key(&item.dst_path)
+                                        {
                                             ent.status = FileJobStatus::Committed;
                                             ent.acked_bytes = bytes;
                                             ent.full_sha256 = Some(sha);
                                         }
-                                        let _ = store.save(rec);
+                                        let _ = dj.save_async().await;
                                     }
                                 }
                                 Err(TransferAttemptErr::Transient(_)) => {
                                     progress.finish_worker(slot, false);
                                     resumed_from_arc.lock().await.insert(idx, next_resumed);
+                                    durable_offset_arc.lock().await.insert(idx, durable_offset);
                                     {
                                         let mut jg = j_mtx.lock().await;
-                                        let inner = &mut *jg;
-                                        if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                                            if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                        if let Some(dj) = jg.as_mut() {
+                                            if let Some(ent) =
+                                                dj.record_mut().entry_mut_by_key(&item.dst_path)
+                                            {
                                                 ent.status = FileJobStatus::Transferring;
-                                                ent.acked_bytes = next_resumed.unwrap_or(ent.acked_bytes);
+                                                ent.acked_bytes = durable_offset;
                                             }
-                                            let _ = store.save(rec);
+                                            let _ = dj.flush_async().await;
                                         }
                                     }
                                     failed_t.lock().await.push(idx);
@@ -3169,6 +3314,9 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
             });
         }
         while workers.next().await.is_some() {}
+        for extra in extra_sessions.iter() {
+            let _ = extra.sftp.close_session();
+        }
 
         let (done_f, done_b, done_r) = *done_stats.lock().await;
         files_transferred += done_f;
@@ -3176,12 +3324,18 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         total_resumed += done_r;
 
         if let Some(err) = fatal_err.lock().await.take() {
+            if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                let _ = dj.flush_if_dirty_async().await;
+            }
             let _ = session.sftp.close_session();
             progress.finish();
             return Err(err);
         }
 
         resumed_from_map = Arc::try_unwrap(resumed_from_arc)
+            .map(|m| m.into_inner())
+            .unwrap_or_default();
+        durable_offset_map = Arc::try_unwrap(durable_offset_arc)
             .map(|m| m.into_inner())
             .unwrap_or_default();
         let mut rem = failed_transient.lock().await.clone();
@@ -3201,12 +3355,13 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         if retry >= args.max_retries {
             let job_id = {
                 let mut jg = journal_mutex.lock().await;
-                let inner = &mut *jg;
-                if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                    rec.phase = JobPhase::Transferring;
-                    let _ = store.save(rec);
+                if let Some(dj) = jg.as_mut() {
+                    dj.record_mut().phase = JobPhase::Transferring;
+                    let _ = dj.flush_async().await;
+                    Some(dj.job_id().to_string())
+                } else {
+                    fallback_job_id.clone()
                 }
-                inner.1.as_ref().map(|r| r.job_id.clone())
             };
             progress.finish();
             if let Some(id) = job_id {
@@ -3230,10 +3385,9 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
     if args.sync && args.delete && !delete_targets.is_empty() {
         {
             let mut jg = journal_mutex.lock().await;
-            let inner = &mut *jg;
-            if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                rec.phase = JobPhase::Pruning;
-                let _ = store.save(rec);
+            if let Some(dj) = jg.as_mut() {
+                dj.record_mut().phase = JobPhase::Pruning;
+                let _ = dj.flush_async().await;
             }
         }
         for (del_path, is_dir) in &delete_targets {
@@ -3247,6 +3401,9 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
                     .with_context(|| format!("--delete remove {}", del_path.display()))
             };
             if let Err(err) = res {
+                if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                    let _ = dj.flush_if_dirty_async().await;
+                }
                 progress.finish();
                 return Err(err);
             }
@@ -3257,12 +3414,13 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
     progress.finish();
     let job_id = {
         let mut jg = journal_mutex.lock().await;
-        let inner = &mut *jg;
-        if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-            rec.phase = JobPhase::Completed;
-            let _ = store.save(rec);
+        if let Some(dj) = jg.as_mut() {
+            dj.record_mut().phase = JobPhase::Completed;
+            let _ = dj.flush_async().await;
+            Some(dj.job_id().to_string())
+        } else {
+            fallback_job_id.clone()
         }
-        inner.1.as_ref().map(|r| r.job_id.clone())
     };
     emit_summary(
         args,
@@ -4293,7 +4451,7 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
             };
             format!("{}:{dst_remote_raw}{suffix}", dst_conn.target_scope())
         });
-    let mut journal_rec = Some(reconcile_or_create_journal_record(
+    let journal_rec = reconcile_or_create_journal_record(
         args,
         JobDirection::RemoteToRemote,
         journal_sources,
@@ -4306,9 +4464,11 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
         dst_conn.pinned_host_pubkey_openssh(),
         &planned_items,
         resume_job,
-    ));
-    if let (Some(store), Some(rec)) = (&journal_store, &mut journal_rec) {
-        let _ = store.save(rec);
+    );
+    let fallback_job_id = Some(journal_rec.job_id.clone());
+    let mut debounced_journal = journal_store.map(|store| DebouncedJournal::new(store, journal_rec));
+    if let Some(dj) = debounced_journal.as_mut() {
+        let _ = dj.flush_async().await;
     }
 
     let active_indices: Vec<usize> = planned_items
@@ -4357,17 +4517,17 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
 
     let mut remaining = active_indices;
     if !remaining.is_empty()
-        && let (Some(store), Some(rec)) = (&journal_store, &mut journal_rec)
+        && let Some(dj) = debounced_journal.as_mut()
     {
-        rec.phase = JobPhase::Transferring;
-        let _ = store.save(rec);
+        dj.record_mut().phase = JobPhase::Transferring;
+        let _ = dj.flush_async().await;
     }
     let mut active_pair: Option<(Arc<crate::cpcmd::ConnectedSftp>, Arc<crate::cpcmd::ConnectedSftp>)> =
         Some((Arc::new(sc), Arc::new(dc)));
     let mut files_transferred = 0usize;
     let mut total_bytes_transferred = 0u64;
     let mut total_resumed = 0u64;
-    let journal_mutex = Arc::new(Mutex::new((journal_store, journal_rec)));
+    let journal_mutex = Arc::new(Mutex::new(debounced_journal));
 
     for retry in 0..=args.max_retries {
         if remaining.is_empty() {
@@ -4387,10 +4547,29 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
             ));
             tokio::time::sleep(Duration::from_millis(delay)).await;
             reconnects += 1;
-            let s = connect_sftp_with_retries(src_conn, args.max_retries.saturating_sub(retry), true)
-                .await?;
-            let d = connect_sftp_with_retries(dst_conn, args.max_retries.saturating_sub(retry), true)
-                .await?;
+            let s = match connect_sftp_with_retries(src_conn, args.max_retries.saturating_sub(retry), true)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                        let _ = dj.flush_if_dirty_async().await;
+                    }
+                    return Err(e);
+                }
+            };
+            let d = match connect_sftp_with_retries(dst_conn, args.max_retries.saturating_sub(retry), true)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = s.sftp.close_session();
+                    if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                        let _ = dj.flush_if_dirty_async().await;
+                    }
+                    return Err(e);
+                }
+            };
             (Arc::new(s), Arc::new(d))
         };
         let max_workers = args.effective_jobs().max(1);
@@ -4434,12 +4613,11 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
                                     done_stats.lock().await.0 += 1;
                                     progress.finish_worker(slot, true);
                                     let mut jg = j_mtx.lock().await;
-                                    let inner = &mut *jg;
-                                    if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                                        if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                    if let Some(dj) = jg.as_mut() {
+                                        if let Some(ent) = dj.record_mut().entry_mut_by_key(&item.dst_path) {
                                             ent.status = FileJobStatus::Committed;
                                         }
-                                        let _ = store.save(rec);
+                                        let _ = dj.save_async().await;
                                     }
                                 }
                                 Err(TransferAttemptErr::Transient(_)) => {
@@ -4479,14 +4657,13 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
                                     ds.2 += resumed;
                                     progress.finish_worker(slot, true);
                                     let mut jg = j_mtx.lock().await;
-                                    let inner = &mut *jg;
-                                    if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                                        if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                    if let Some(dj) = jg.as_mut() {
+                                        if let Some(ent) = dj.record_mut().entry_mut_by_key(&item.dst_path) {
                                             ent.status = FileJobStatus::Committed;
                                             ent.acked_bytes = bytes;
                                             ent.full_sha256 = Some(sha);
                                         }
-                                        let _ = store.save(rec);
+                                        let _ = dj.save_async().await;
                                     }
                                 }
                                 Err(TransferAttemptErr::Transient(_)) => {
@@ -4494,16 +4671,15 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
                                     progress.reset_worker_bytes(slot, *size, kept);
                                     progress.finish_worker(slot, false);
                                     let mut jg = j_mtx.lock().await;
-                                    let inner = &mut *jg;
-                                    if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                                        if let Some(ent) = rec.entry_mut_by_key(&item.dst_path) {
+                                    if let Some(dj) = jg.as_mut() {
+                                        if let Some(ent) = dj.record_mut().entry_mut_by_key(&item.dst_path) {
                                             ent.status = FileJobStatus::Transferring;
                                             ent.run_id = st.run_id.clone();
                                             ent.acked_bytes = kept;
                                             ent.remote_stage_part = st.active_remote_part.clone();
                                             ent.remote_stage_uid = st.active_remote_uid;
                                         }
-                                        let _ = store.save(rec);
+                                        let _ = dj.flush_async().await;
                                     }
                                     states_arc.lock().await.insert(idx, st);
                                     failed_t.lock().await.push(idx);
@@ -4536,6 +4712,9 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
         total_resumed += done_r;
 
         if let Some(err) = fatal_err.lock().await.take() {
+            if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                let _ = dj.flush_if_dirty_async().await;
+            }
             let _ = sc_cur.sftp.close_session();
             let _ = dc_cur.sftp.close_session();
             progress.finish();
@@ -4563,12 +4742,13 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
         if retry >= args.max_retries {
             let job_id = {
                 let mut jg = journal_mutex.lock().await;
-                let inner = &mut *jg;
-                if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                    rec.phase = JobPhase::Transferring;
-                    let _ = store.save(rec);
+                if let Some(dj) = jg.as_mut() {
+                    dj.record_mut().phase = JobPhase::Transferring;
+                    let _ = dj.flush_async().await;
+                    Some(dj.job_id().to_string())
+                } else {
+                    fallback_job_id.clone()
                 }
-                inner.1.as_ref().map(|r| r.job_id.clone())
             };
             progress.finish();
             if let Some(id) = job_id {
@@ -4604,10 +4784,9 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
     if args.sync && args.delete && !delete_targets.is_empty() {
         {
             let mut jg = journal_mutex.lock().await;
-            let inner = &mut *jg;
-            if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-                rec.phase = JobPhase::Pruning;
-                let _ = store.save(rec);
+            if let Some(dj) = jg.as_mut() {
+                dj.record_mut().phase = JobPhase::Pruning;
+                let _ = dj.flush_async().await;
             }
         }
         for (del_path, is_dir) in &delete_targets {
@@ -4625,6 +4804,9 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
                     .with_context(|| format!("--delete remove {del_path:?}"))
             };
             if let Err(err) = res {
+                if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                    let _ = dj.flush_if_dirty_async().await;
+                }
                 let _ = sc_final.sftp.close_session();
                 let _ = dc_final.sftp.close_session();
                 progress.finish();
@@ -4638,12 +4820,13 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
     progress.finish();
     let job_id = {
         let mut jg = journal_mutex.lock().await;
-        let inner = &mut *jg;
-        if let (Some(store), Some(rec)) = (&inner.0, &mut inner.1) {
-            rec.phase = JobPhase::Completed;
-            let _ = store.save(rec);
+        if let Some(dj) = jg.as_mut() {
+            dj.record_mut().phase = JobPhase::Completed;
+            let _ = dj.flush_async().await;
+            Some(dj.job_id().to_string())
+        } else {
+            fallback_job_id.clone()
         }
-        inner.1.as_ref().map(|r| r.job_id.clone())
     };
     emit_summary(
         args,
