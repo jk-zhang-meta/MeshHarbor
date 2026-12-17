@@ -1276,7 +1276,9 @@ pub async fn maybe_start(
             .with_control_ws_attached(control_ws_attached.clone())
     });
     let p2pctl_supported = cfg!(feature = "overlay-netstack") && p2p_ctx.is_some();
-    let tun_factory = crate::ssh::maybe_intercept(tun_factory, cfg, services, p2p_ctx);
+    let os_tun_active = effective_socks_port.is_none();
+    let tun_factory =
+        crate::ssh::maybe_intercept(tun_factory, cfg, services, p2p_ctx, os_tun_active);
     // P5 exit-node client — resolve the coordination server's IPs NOW, while the
     // uplink is still clean (before any split-default is installed), so exit
     // routing can exempt them. Only when this node opts into an exit node.

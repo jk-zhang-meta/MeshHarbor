@@ -215,7 +215,7 @@ struct SettingsView: View {
             LabeledContent(
                 l10n.t("版本", "Version"),
                 value: Self.formatDisplayVersion(
-                    Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "7.4.0"
+                    Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "7.5.0"
                 )
             )
             LabeledContent(

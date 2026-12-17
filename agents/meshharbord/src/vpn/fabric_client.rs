@@ -597,6 +597,27 @@ pub struct UnregisterRouteResponse {
     pub removed: bool,
 }
 
+/// Compact summary of an active route entry returned by `GET /v1/routes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedFabricRoute {
+    pub route_id: String,
+    pub business_id: String,
+    #[serde(default)]
+    pub protocol: L4Protocol,
+    #[serde(default)]
+    pub target_node_id: String,
+    #[serde(default)]
+    pub target_addr: String,
+    #[serde(default)]
+    pub persistent: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ListRoutesResponse {
+    #[serde(default)]
+    routes: Vec<ListedFabricRoute>,
+}
+
 /// Per-business physical traffic usage summary included in `GET /v1/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BusinessUsageBreakdown {
@@ -1120,7 +1141,7 @@ mod unix_impl {
         tracked_routes: Mutex<HashMap<String, RegisterRouteRequest>>,
         /// Route IDs whose `DELETE` failed transiently; kept separate from `tracked_routes`
         /// so lease replay NEVER resurrects obsolete routes while still retrying cleanup.
-        pending_deletes: Mutex<HashSet<String>>,
+        pub(super) pending_deletes: Mutex<HashSet<String>>,
         /// Hot-path thread-safe live route table (`route_id -> ActiveFabricRoute` +
         /// `target_addr -> route_id`) updated atomically on register, replay, unregister,
         /// lease loss, and shutdown. NEVER held across `.await`.
@@ -1341,6 +1362,22 @@ mod unix_impl {
         tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| FabricClientError::Timeout(timeout))?
+    }
+
+    /// Outcome of cross-checking live routes via `GET /v1/routes`.
+    enum LiveRoutesCheck {
+        /// `GET /v1/routes` succeeded and partitioned out protected route IDs
+        /// (`persistent == true || business_id != self.config.business_id`).
+        Checked {
+            live_routes: Vec<ListedFabricRoute>,
+            protected_ids: HashSet<String>,
+        },
+        /// Legacy `fabricd` explicitly reported `GET /v1/routes` unsupported
+        /// (HTTP 404 / 405 / 501); safe to fall back to local tracking.
+        UnsupportedLegacy,
+        /// Transient I/O, timeout, or 5xx error; callers must fail closed
+        /// (defer deletes and recovery rather than acting blind).
+        TransientFailure,
     }
 
     impl FabricClientInner {
@@ -1637,6 +1674,43 @@ mod unix_impl {
                 .cloned()
                 .collect();
             to_delete.sort();
+
+            let mut missing: Vec<RegisterRouteRequest> = {
+                let tracked = self.tracked_routes.lock().await;
+                let live = self.live_routes.read().unwrap_or_else(|e| e.into_inner());
+                tracked
+                    .iter()
+                    .filter(|(id, _)| !live.contains(id))
+                    .map(|(_, req)| req.clone())
+                    .collect()
+            };
+            missing.sort_by(|a, b| a.route_id.cmp(&b.route_id));
+
+            if !to_delete.is_empty() || !missing.is_empty() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return;
+                }
+                match self
+                    .fetch_live_routes_and_protected(self.config.io_timeout.min(rem))
+                    .await
+                {
+                    LiveRoutesCheck::Checked { protected_ids, .. } => {
+                        if !protected_ids.is_empty() {
+                            self.scrub_protected_local_state(&protected_ids).await;
+                            to_delete.retain(|id| !protected_ids.contains(id));
+                            missing.retain(|req| !protected_ids.contains(&req.route_id));
+                        }
+                    }
+                    LiveRoutesCheck::UnsupportedLegacy => {}
+                    LiveRoutesCheck::TransientFailure => {
+                        // Fail closed: defer pending deletes and missing-route recovery
+                        // until `GET /v1/routes` is reachable again.
+                        return;
+                    }
+                }
+            }
+
             for stale_id in to_delete {
                 if self.shutting_down.load(Ordering::Acquire) || Instant::now() >= deadline {
                     break;
@@ -1654,17 +1728,6 @@ mod unix_impl {
                     }
                 }
             }
-
-            let mut missing: Vec<RegisterRouteRequest> = {
-                let tracked = self.tracked_routes.lock().await;
-                let live = self.live_routes.read().unwrap_or_else(|e| e.into_inner());
-                tracked
-                    .iter()
-                    .filter(|(id, _)| !live.contains(id))
-                    .map(|(_, req)| req.clone())
-                    .collect()
-            };
-            missing.sort_by(|a, b| a.route_id.cmp(&b.route_id));
 
             for req in missing {
                 if self.shutting_down.load(Ordering::Acquire) || Instant::now() >= deadline {
@@ -1818,6 +1881,70 @@ mod unix_impl {
                 cb(&status);
             }
             Ok(status)
+        }
+
+        async fn list_routes_with_timeout(
+            &self,
+            timeout: Duration,
+        ) -> Result<Vec<ListedFabricRoute>, FabricClientError> {
+            let resp: ListRoutesResponse = exchange_unix(
+                &self.config.socket_path,
+                timeout,
+                "GET",
+                "/v1/routes",
+                self.config.auth_token.as_deref(),
+                &[],
+            )
+            .await?;
+            Ok(resp.routes)
+        }
+
+        /// Query `GET /v1/routes` and classify into verified live/protected routes,
+        /// explicit legacy daemon unsupported (`404`/`405`/`501`), or transient failure
+        /// (fail-closed).
+        async fn fetch_live_routes_and_protected(&self, timeout: Duration) -> LiveRoutesCheck {
+            match self.list_routes_with_timeout(timeout).await {
+                Ok(live_routes) => {
+                    let protected_ids: HashSet<String> = live_routes
+                        .iter()
+                        .filter(|r| r.persistent || r.business_id != self.config.business_id)
+                        .map(|r| r.route_id.clone())
+                        .collect();
+                    LiveRoutesCheck::Checked {
+                        live_routes,
+                        protected_ids,
+                    }
+                }
+                Err(FabricClientError::Api {
+                    status: 404 | 405 | 501,
+                    ..
+                }) => {
+                    tracing::debug!(
+                        "fabric_client: legacy fabricd does not expose GET /v1/routes; using local route tracking"
+                    );
+                    LiveRoutesCheck::UnsupportedLegacy
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "fabric_client: transient GET /v1/routes failure; failing closed on destructive/recovery route operations"
+                    );
+                    LiveRoutesCheck::TransientFailure
+                }
+            }
+        }
+
+        /// Unconditionally scrub protected route IDs (`persistent` or owned by a foreign
+        /// business) from all three local collections (`pending_deletes`, `tracked_routes`,
+        /// `live_routes`) so they are never deleted, replayed, or overwritten.
+        async fn scrub_protected_local_state(&self, protected_ids: &HashSet<String>) {
+            let mut pending = self.pending_deletes.lock().await;
+            let mut tracked = self.tracked_routes.lock().await;
+            for pid in protected_ids {
+                pending.remove(pid);
+                tracked.remove(pid);
+                self.remove_live_route(pid);
+            }
         }
 
         async fn current_heartbeat_interval(&self) -> Duration {
@@ -2101,6 +2228,72 @@ mod unix_impl {
                 };
                 if in_scope && !desired_map.contains_key(id.as_str()) {
                     stale_ids.insert(id.clone());
+                }
+            }
+        }
+        // Cross-check live routes in `fabricd` (`GET /v1/routes`):
+        // 1. Checked: unconditionally scrub persistent/foreign routes from all local
+        //    collections (`pending_deletes`, `tracked_routes`, `live_routes`), skip
+        //    deleting OR registering them, and for managed reconciles add orphaned
+        //    non-persistent routes owned by this business to `stale_ids`.
+        // 2. UnsupportedLegacy (404/405/501): fall back cleanly to local diff.
+        // 3. TransientFailure: fail closed on deletion — defer `stale_ids` into
+        //    `pending_deletes` without sending `DELETE /v1/routes/{id}` blind.
+        {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let live_check = if rem.is_zero() {
+                LiveRoutesCheck::TransientFailure
+            } else {
+                inner
+                    .fetch_live_routes_and_protected(inner.config.io_timeout.min(rem))
+                    .await
+            };
+            match live_check {
+                LiveRoutesCheck::Checked {
+                    live_routes,
+                    protected_ids,
+                } => {
+                    if let Some(prefixes) = managed_prefixes {
+                        for route in live_routes {
+                            if protected_ids.contains(&route.route_id)
+                                || !is_valid_route_id(&route.route_id)
+                            {
+                                continue;
+                            }
+                            if prefixes.iter().any(|p| route.route_id.starts_with(p))
+                                && !desired_map.contains_key(route.route_id.as_str())
+                            {
+                                stale_ids.insert(route.route_id);
+                            }
+                        }
+                    }
+                    if !protected_ids.is_empty() {
+                        inner.scrub_protected_local_state(&protected_ids).await;
+                        for pid in &protected_ids {
+                            stale_ids.remove(pid);
+                            if desired_map.remove(pid.as_str()).is_some() {
+                                tracing::warn!(
+                                    route_id = %pid,
+                                    "fabric_client: refusing to overwrite persistent or foreign-business route during reconcile"
+                                );
+                                report.failed += 1;
+                            }
+                        }
+                    }
+                }
+                LiveRoutesCheck::UnsupportedLegacy => {}
+                LiveRoutesCheck::TransientFailure => {
+                    if !stale_ids.is_empty() {
+                        let deferred = stale_ids.len();
+                        let mut pending = inner.pending_deletes.lock().await;
+                        let mut tracked = inner.tracked_routes.lock().await;
+                        for stale_id in std::mem::take(&mut stale_ids) {
+                            inner.remove_live_route(&stale_id);
+                            tracked.remove(&stale_id);
+                            pending.insert(stale_id);
+                        }
+                        report.failed += deferred;
+                    }
                 }
             }
         }
@@ -2428,6 +2621,30 @@ mod unix_impl {
         }
 
         let deadline = Instant::now() + SHUTDOWN_TEARDOWN_DEADLINE;
+        if !route_ids_set.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let live_check = if remaining.is_zero() {
+                LiveRoutesCheck::TransientFailure
+            } else {
+                inner
+                    .fetch_live_routes_and_protected(inner.config.io_timeout.min(remaining))
+                    .await
+            };
+            match live_check {
+                LiveRoutesCheck::Checked { protected_ids, .. } => {
+                    if !protected_ids.is_empty() {
+                        route_ids_set.retain(|id| !protected_ids.contains(id));
+                    }
+                }
+                LiveRoutesCheck::UnsupportedLegacy => {}
+                LiveRoutesCheck::TransientFailure => {
+                    // Fail closed on shutdown: do not send blind DELETEs when live
+                    // ownership/persistence cannot be verified (non-persistent lease
+                    // routes will expire automatically on `fabricd`).
+                    route_ids_set.clear();
+                }
+            }
+        }
         for route_id in route_ids_set {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -2523,6 +2740,12 @@ mod unix_impl {
         }
         let table: FabricCarrierRoutingTable = serde_json::from_value(raw)?;
         Ok(Some(table))
+    }
+
+    pub(super) async fn list_routes_unix(
+        inner: &FabricClientInner,
+    ) -> Result<Vec<ListedFabricRoute>, FabricClientError> {
+        inner.list_routes_with_timeout(inner.config.io_timeout).await
     }
 
     pub(super) async fn get_routing_table_unix(
@@ -2898,6 +3121,11 @@ impl FabricClientHandle {
         self.register_route(req).await
     }
 
+    /// List active routes registered in `fabricd` (`GET /v1/routes`).
+    pub async fn list_routes(&self) -> Result<Vec<ListedFabricRoute>, FabricClientError> {
+        unix_impl::list_routes_unix(&self.inner).await
+    }
+
     /// Tear down a registered L4 forwarding route (`DELETE /v1/routes/{route_id}`).
     pub async fn unregister_route(
         &self,
@@ -3095,6 +3323,10 @@ impl FabricClientHandle {
         _link_direction: LinkDirection,
         _network_scope: NetworkScope,
     ) -> Result<RegisterRouteResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn list_routes(&self) -> Result<Vec<ListedFabricRoute>, FabricClientError> {
         match self._never {}
     }
 
@@ -3315,6 +3547,7 @@ mod tests {
             lease_seq: AtomicU64,
             businesses: Mutex<HashMap<String, (RegisterBusinessRequest, String)>>,
             routes: Mutex<HashMap<String, RegisterRouteRequest>>,
+            persistent_route_ids: Mutex<std::collections::HashSet<String>>,
             hard_exhausted: AtomicBool,
             health_calls: AtomicUsize,
             register_calls: AtomicUsize,
@@ -3326,6 +3559,7 @@ mod tests {
             register_delay_ms: AtomicU64,
             route_register_delay_ms: AtomicU64,
             fail_next_delete: AtomicBool,
+            list_routes_status_override: AtomicU64,
             next_ephemeral_port: AtomicU64,
             routing_table_response: Mutex<Option<(u16, serde_json::Value)>>,
         }
@@ -3645,6 +3879,41 @@ mod tests {
                     };
                     state.routes.lock().await.insert(req.route_id.clone(), req);
                     write_mock_json(stream, 200, &resp).await;
+                }
+                ("GET", "/v1/routes") => {
+                    let status_override = state.list_routes_status_override.load(Ordering::SeqCst);
+                    if status_override != 0 {
+                        write_mock_json(
+                            stream,
+                            status_override as u16,
+                            &ApiErrorResponse {
+                                code: if status_override == 404 {
+                                    "not_found".into()
+                                } else {
+                                    "internal_error".into()
+                                },
+                                error: format!("simulated GET /v1/routes HTTP {status_override}"),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    let persistent_ids = state.persistent_route_ids.lock().await.clone();
+                    let routes = state
+                        .routes
+                        .lock()
+                        .await
+                        .values()
+                        .map(|r| ListedFabricRoute {
+                            route_id: r.route_id.clone(),
+                            business_id: r.business_id.clone(),
+                            protocol: r.protocol,
+                            target_node_id: r.target_node_id.clone(),
+                            target_addr: r.target_addr.clone(),
+                            persistent: persistent_ids.contains(&r.route_id),
+                        })
+                        .collect();
+                    write_mock_json(stream, 200, &ListRoutesResponse { routes }).await;
                 }
                 ("GET", "/v1/status") => {
                     state.status_calls.fetch_add(1, Ordering::SeqCst);
@@ -4807,6 +5076,422 @@ mod tests {
                 flat.known_backbone_ips.is_empty(),
                 "omitted known_backbone_ips must default to empty for backwards compatibility"
             );
+
+            client.shutdown().await;
+            server.stop().await;
+        }
+
+        #[tokio::test]
+        async fn reconcile_managed_routes_auto_prunes_orphan_non_persistent_routes() {
+            let state = MockFabricState::new(Some("tok-orphan"), 60);
+
+            // Seed pre-existing routes in `fabricd` BEFORE this `meshharbord` process connects
+            // (simulating routes left behind by a prior daemon before an upgrade):
+            // 1. Orphaned non-persistent `mh-bb-*` route owned by our business -> MUST be pruned!
+            let orphan_bb = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-orphan-old-1234",
+                "old-relay-node",
+                "203.0.113.99:3478",
+            );
+            // 2. Persistent `mh-bb-*` route owned by our business -> MUST be preserved!
+            let persistent_bb = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-persistent-pin",
+                "pinned-node",
+                "203.0.113.88:3478",
+            );
+            // 3. Non-persistent `mh-bb-*` route owned by a DIFFERENT business -> MUST be preserved!
+            let other_biz_bb = RegisterRouteRequest::udp(
+                "other-service",
+                "mh-bb-other-biz-5678",
+                "other-node",
+                "203.0.113.77:3478",
+            );
+            // 4. Non-persistent route owned by our business OUTSIDE `mh-bb-` prefix -> MUST be preserved!
+            let unrelated_prefix = RegisterRouteRequest::tcp(
+                "meshharbor-relay",
+                "mh-exit-unrelated-9999",
+                "exit-node",
+                "203.0.113.66:443",
+            );
+            {
+                let mut routes = state.routes.lock().await;
+                for r in [&orphan_bb, &persistent_bb, &other_biz_bb, &unrelated_prefix] {
+                    routes.insert(r.route_id.clone(), r.clone());
+                }
+                state
+                    .persistent_route_ids
+                    .lock()
+                    .await
+                    .insert(persistent_bb.route_id.clone());
+            }
+
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+            let mut cfg = FabricClientConfig::for_socket(&server.socket_path);
+            cfg.business_id = "meshharbor-relay".into();
+            cfg.display_name = "MeshHarbor Relay".into();
+            cfg.auth_token = Some("tok-orphan".into());
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .unwrap();
+
+            // `list_routes()` directly exposes all 4 pre-existing routes with exact persistent flag.
+            let listed = client.list_routes().await.unwrap();
+            assert_eq!(listed.len(), 4);
+            assert!(
+                listed
+                    .iter()
+                    .any(|r| r.route_id == "mh-bb-persistent-pin" && r.persistent)
+            );
+            assert!(
+                listed
+                    .iter()
+                    .any(|r| r.route_id == "mh-bb-orphan-old-1234" && !r.persistent)
+            );
+
+            // First `reconcile_managed_routes(&["mh-bb-"], [desired])` with empty `tracked_routes`
+            // MUST automatically prune `mh-bb-orphan-old-1234` while leaving persistent,
+            // other-business, and out-of-prefix routes completely untouched!
+            let desired = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-current-active",
+                "active-relay",
+                "203.0.113.10:3478",
+            );
+            let rep = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![desired.clone()])
+                .await
+                .unwrap();
+            assert_eq!(rep.unregistered, 1, "orphan mh-bb-* route must be pruned");
+            assert_eq!(rep.registered, 1, "desired mh-bb-* route must be registered");
+            assert_eq!(rep.failed, 0);
+
+            let live_after = state.routes.lock().await;
+            assert!(
+                !live_after.contains_key("mh-bb-orphan-old-1234"),
+                "orphaned non-persistent mh-bb-* route must be deleted from fabricd"
+            );
+            assert!(live_after.contains_key("mh-bb-current-active"));
+            assert!(
+                live_after.contains_key("mh-bb-persistent-pin"),
+                "persistent route must NOT be pruned"
+            );
+            assert!(
+                live_after.contains_key("mh-bb-other-biz-5678"),
+                "other business's route must NOT be pruned"
+            );
+            assert!(
+                live_after.contains_key("mh-exit-unrelated-9999"),
+                "out-of-prefix route must NOT be pruned"
+            );
+            drop(live_after);
+
+            client.shutdown().await;
+            server.stop().await;
+        }
+
+        #[tokio::test]
+        async fn persistent_or_foreign_recreated_routes_are_dropped_from_pending_deletes_and_tracked_routes()
+        {
+            let state = MockFabricState::new(Some("tok-prot"), 60);
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+
+            let mut cfg = FabricClientConfig::for_socket(&server.socket_path);
+            cfg.business_id = "meshharbor-relay".into();
+            cfg.display_name = "MeshHarbor Relay".into();
+            cfg.auth_token = Some("tok-prot".into());
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .unwrap();
+
+            // Register three non-persistent routes owned by this business:
+            // - `r_pending_persist`: DELETE fails transiently -> queued in `pending_deletes`,
+            //   then recreated as `persistent: true` before heartbeat retry.
+            // - `r_pending_foreign`: DELETE fails transiently -> queued in `pending_deletes`,
+            //   then recreated under a different `business_id` before reconcile.
+            // - `r_tracked_persist`: stays in `tracked_routes`, becomes `persistent: true`
+            //   in `fabricd`, then omitted from `desired` on reconcile.
+            let r_pending_persist = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-pending-persist",
+                "node-a",
+                "203.0.113.11:3478",
+            );
+            let r_pending_foreign = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-pending-foreign",
+                "node-b",
+                "203.0.113.12:3478",
+            );
+            let r_tracked_persist = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-tracked-persist",
+                "node-c",
+                "203.0.113.13:3478",
+            );
+            client
+                .reconcile_managed_routes(
+                    &["mh-bb-"],
+                    vec![
+                        r_pending_persist.clone(),
+                        r_pending_foreign.clone(),
+                        r_tracked_persist.clone(),
+                    ],
+                )
+                .await
+                .unwrap();
+
+            // Queue `r_pending_persist` and `r_pending_foreign` in `pending_deletes` via transient DELETE 500.
+            state.fail_next_delete.store(true, Ordering::SeqCst);
+            assert!(client.unregister_route(&r_pending_persist.route_id).await.is_err());
+            state.fail_next_delete.store(true, Ordering::SeqCst);
+            assert!(client.unregister_route(&r_pending_foreign.route_id).await.is_err());
+
+            // Now simulate operator/another service recreating those exact route IDs in `fabricd`
+            // as persistent or owned by a foreign business!
+            {
+                let mut persistent_ids = state.persistent_route_ids.lock().await;
+                persistent_ids.insert(r_pending_persist.route_id.clone());
+                persistent_ids.insert(r_tracked_persist.route_id.clone());
+            }
+            {
+                let mut routes = state.routes.lock().await;
+                if let Some(foreign_entry) = routes.get_mut(&r_pending_foreign.route_id) {
+                    foreign_entry.business_id = "foreign-service".into();
+                }
+            }
+            state.deleted_route_ids.lock().await.clear();
+
+            // 1. Heartbeat pending-delete retry path MUST revalidate via `GET /v1/routes`,
+            //    drop protected IDs from `pending_deletes`, and NEVER send DELETE for them.
+            client.heartbeat_once().await.unwrap();
+            assert!(
+                state.deleted_route_ids.lock().await.is_empty(),
+                "heartbeat pending_deletes retry must never delete persistent or foreign routes"
+            );
+            assert!(client.inner.pending_deletes.lock().await.is_empty());
+
+            // Re-queue `r_pending_foreign` in `pending_deletes` directly to also prove
+            // `reconcile_managed_routes` filters both `pending_deletes` AND `tracked_routes`.
+            client
+                .inner
+                .pending_deletes
+                .lock()
+                .await
+                .insert(r_pending_foreign.route_id.clone());
+
+            // 2. Reconcile with empty desired list MUST skip `r_tracked_persist` (from tracked_routes)
+            //    and `r_pending_foreign` (from pending_deletes), scrubbing both from local state.
+            let rep = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![])
+                .await
+                .unwrap();
+            assert_eq!(rep.unregistered, 0);
+            assert_eq!(rep.failed, 0);
+            assert!(
+                state.deleted_route_ids.lock().await.is_empty(),
+                "reconcile must never delete persistent or foreign routes from tracked/pending state"
+            );
+            assert!(client.inner.pending_deletes.lock().await.is_empty());
+            assert!(client.tracked_route_ids().await.is_empty());
+
+            // 3. Shutdown must also leave all three protected routes untouched in `fabricd`.
+            client.shutdown().await;
+            let remaining_routes = state.routes.lock().await;
+            assert!(remaining_routes.contains_key(&r_pending_persist.route_id));
+            assert!(remaining_routes.contains_key(&r_pending_foreign.route_id));
+            assert!(remaining_routes.contains_key(&r_tracked_persist.route_id));
+            drop(remaining_routes);
+
+            server.stop().await;
+        }
+
+        #[tokio::test]
+        async fn transient_list_routes_fails_closed_and_protected_desired_or_missing_is_never_overwritten()
+        {
+            let state = MockFabricState::new(Some("tok-fc"), 60);
+            let server = MockFabricServer::start(Arc::clone(&state)).await;
+
+            let mut cfg = FabricClientConfig::for_socket(&server.socket_path);
+            cfg.business_id = "meshharbor-relay".into();
+            cfg.display_name = "MeshHarbor Relay".into();
+            cfg.auth_token = Some("tok-fc".into());
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .unwrap();
+
+            let r_stale = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-stale-1",
+                "node-a",
+                "203.0.113.21:3478",
+            );
+            let r_colliding = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-collide-2",
+                "node-b",
+                "203.0.113.22:3478",
+            );
+            let r_missing = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-missing-3",
+                "node-c",
+                "203.0.113.23:3478",
+            );
+            client
+                .reconcile_managed_routes(
+                    &["mh-bb-"],
+                    vec![r_stale.clone(), r_colliding.clone(), r_missing.clone()],
+                )
+                .await
+                .unwrap();
+
+            // Invalidate `r_missing` locally so heartbeat recovery wants to re-register it.
+            let missing_listen = client
+                .lookup_active_route(&r_missing.route_id)
+                .unwrap()
+                .local_listen_addr;
+            assert!(client.invalidate_live_route_addr(&r_missing.route_id, missing_listen));
+
+            // 1. Transient HTTP 500 on `GET /v1/routes` MUST fail closed:
+            //    - `reconcile_managed_routes` defers deletion of `r_stale` into `pending_deletes`
+            //      without sending `DELETE /v1/routes/mh-bb-stale-1`.
+            //    - `heartbeat_once` defers both pending deletes AND missing-route recovery.
+            state
+                .list_routes_status_override
+                .store(500, Ordering::SeqCst);
+            let deletes_before = state.route_delete_calls.load(Ordering::SeqCst);
+            let rep_500 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![r_colliding.clone(), r_missing.clone()])
+                .await
+                .unwrap();
+            assert_eq!(rep_500.unregistered, 0);
+            assert!(rep_500.failed >= 1);
+            assert_eq!(
+                state.route_delete_calls.load(Ordering::SeqCst),
+                deletes_before,
+                "transient 500 on GET /v1/routes must defer DELETE rather than deleting blind"
+            );
+            assert!(
+                client
+                    .inner
+                    .pending_deletes
+                    .lock()
+                    .await
+                    .contains(&r_stale.route_id)
+            );
+
+            let regs_before_hb = state.route_register_calls.load(Ordering::SeqCst);
+            client.heartbeat_once().await.unwrap();
+            assert_eq!(
+                state.route_delete_calls.load(Ordering::SeqCst),
+                deletes_before,
+                "heartbeat must defer pending deletes on transient GET /v1/routes failure"
+            );
+            assert_eq!(
+                state.route_register_calls.load(Ordering::SeqCst),
+                regs_before_hb,
+                "heartbeat must defer missing-route recovery on transient GET /v1/routes failure"
+            );
+
+            // 2. Now `GET /v1/routes` recovers (200), AND `r_colliding` has become persistent
+            //    with an operator target while `r_missing` is owned by a foreign business!
+            {
+                let mut routes = state.routes.lock().await;
+                routes.get_mut(&r_colliding.route_id).unwrap().target_addr =
+                    "198.51.100.1:9999".into();
+                routes.get_mut(&r_missing.route_id).unwrap().business_id =
+                    "foreign-biz".into();
+                routes.get_mut(&r_missing.route_id).unwrap().target_addr =
+                    "198.51.100.2:9999".into();
+            }
+            state
+                .persistent_route_ids
+                .lock()
+                .await
+                .insert(r_colliding.route_id.clone());
+            state.list_routes_status_override.store(0, Ordering::SeqCst);
+
+            // Heartbeat recovery:
+            // - Deletes non-protected `r_stale` from `pending_deletes`.
+            // - Unconditionally scrubs foreign `r_missing` from `tracked_routes` + `live_routes`
+            //   and MUST NOT re-register/overwrite it!
+            let regs_before_heal = state.route_register_calls.load(Ordering::SeqCst);
+            client.heartbeat_once().await.unwrap();
+            assert!(
+                !state.routes.lock().await.contains_key(&r_stale.route_id),
+                "non-protected pending delete must complete once GET /v1/routes recovers"
+            );
+            assert_eq!(
+                state.route_register_calls.load(Ordering::SeqCst),
+                regs_before_heal,
+                "heartbeat recovery must never overwrite foreign route in missing set"
+            );
+            assert!(client.lookup_active_route(&r_missing.route_id).is_none());
+            assert!(
+                !client
+                    .tracked_route_ids()
+                    .await
+                    .contains(&r_missing.route_id)
+            );
+            assert_eq!(
+                state.routes.lock().await[&r_missing.route_id].target_addr,
+                "198.51.100.2:9999"
+            );
+
+            // Reconcile where `r_colliding` (now persistent!) IS STILL IN `desired`:
+            // - Unconditionally scrubs `r_colliding` from `tracked_routes`, `live_routes`,
+            //   and `pending_deletes`, and skips registering/overwriting it!
+            let mut desired_overwrite = r_colliding.clone();
+            desired_overwrite.target_addr = "203.0.113.250:3478".into();
+            let regs_before_rec = state.route_register_calls.load(Ordering::SeqCst);
+            let rep_prot = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![desired_overwrite])
+                .await
+                .unwrap();
+            assert_eq!(rep_prot.registered, 0);
+            assert_eq!(rep_prot.updated, 0);
+            assert_eq!(rep_prot.failed, 1);
+            assert_eq!(
+                state.route_register_calls.load(Ordering::SeqCst),
+                regs_before_rec,
+                "reconcile must never overwrite a persistent route even if present in desired"
+            );
+            assert!(client.lookup_active_route(&r_colliding.route_id).is_none());
+            assert!(
+                !client
+                    .tracked_route_ids()
+                    .await
+                    .contains(&r_colliding.route_id)
+            );
+            assert_eq!(
+                state.routes.lock().await[&r_colliding.route_id].target_addr,
+                "198.51.100.1:9999"
+            );
+
+            // 3. Explicit legacy HTTP 404 on `GET /v1/routes` falls back cleanly to local diff
+            //    and deletes tracked stale routes.
+            let r_legacy = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-legacy-4",
+                "node-d",
+                "203.0.113.24:3478",
+            );
+            state
+                .list_routes_status_override
+                .store(404, Ordering::SeqCst);
+            let rep_leg_add = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![r_legacy.clone()])
+                .await
+                .unwrap();
+            assert_eq!(rep_leg_add.registered, 1);
+            let rep_leg_del = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![])
+                .await
+                .unwrap();
+            assert_eq!(rep_leg_del.unregistered, 1);
+            assert!(!state.routes.lock().await.contains_key(&r_legacy.route_id));
 
             client.shutdown().await;
             server.stop().await;

@@ -56,6 +56,38 @@ const HASH_HANDLE_EXT: &str = "hash-handle@meshharbor.net";
 pub(crate) const COMMIT_HANDLE_EXT: &str = "commit-handle@meshharbor.net";
 const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
 const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
+pub(crate) const BULK_CHANNEL_EXT: &str = "bulk-channel@meshharbor.net";
+
+/// Ephemeral direct kernel-overlay bulk TCP offer returned by `bulk-channel@meshharbor.net`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BulkChannelOffer {
+    pub(crate) port: u16,
+    pub(crate) token: [u8; 32],
+    pub(crate) transfer_len: u64,
+}
+
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+    }
+}
+
+fn is_mesh_overlay_ip(ip: std::net::IpAddr) -> bool {
+    match canonical_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            seg[0] == 0xfd72 && seg[1] == 0x6f6f && seg[2] == 0x6d6c
+        }
+    }
+}
 
 /// Result of a `read-deflate@meshharbor.net` SFTP read including on-wire size
 /// metadata for the runtime compressibility circuit breaker.
@@ -241,6 +273,9 @@ pub struct SftpClient {
     pub(crate) has_statvfs: bool,
     pub(crate) has_write_deflate: bool,
     pub(crate) has_read_deflate: bool,
+    pub(crate) has_bulk_channel: bool,
+    pub(crate) peer_overlay_ip: Option<std::net::IpAddr>,
+    pub(crate) bulk_disabled: Arc<AtomicBool>,
     pub(crate) max_read_len: usize,
     pub(crate) max_write_len: usize,
     pub(crate) max_open_handles: Option<u64>,
@@ -288,6 +323,10 @@ impl SftpClient {
             .extensions
             .get(READ_DEFLATE_EXT)
             .is_some_and(|v| v == "1");
+        let has_bulk_channel = version
+            .extensions
+            .get(BULK_CHANNEL_EXT)
+            .is_some_and(|v| v == "1");
         let mut max_read_len = CHUNK_SIZE;
         let mut max_write_len = CHUNK_SIZE;
         let mut max_open_handles = None;
@@ -323,6 +362,9 @@ impl SftpClient {
             has_statvfs,
             has_write_deflate,
             has_read_deflate,
+            has_bulk_channel,
+            peer_overlay_ip: None,
+            bulk_disabled: Arc::new(AtomicBool::new(false)),
             max_read_len,
             max_write_len,
             max_open_handles,
@@ -786,6 +828,72 @@ impl SftpClient {
             .map(|_| ())
     }
 
+    pub(crate) fn can_use_bulk_channel(&self) -> bool {
+        self.has_bulk_channel
+            && self.peer_overlay_ip.is_some()
+            && !self.bulk_disabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn open_bulk_channel(
+        &self,
+        op: u8,
+        handle: &str,
+        offset: u64,
+        len: u64,
+    ) -> std::result::Result<BulkChannelOffer, SftpError> {
+        if !self.has_bulk_channel {
+            return Err(SftpError::Status(russh_sftp::protocol::Status {
+                id: 0,
+                status_code: StatusCode::OpUnsupported,
+                error_message: "bulk-channel not advertised".into(),
+                language_tag: "en-US".into(),
+            }));
+        }
+        let h_len = u32::try_from(handle.len())
+            .map_err(|_| SftpError::UnexpectedBehavior("handle too long for bulk-channel".into()))?;
+        let mut payload = Vec::with_capacity(21 + handle.len());
+        payload.push(op);
+        payload.extend_from_slice(&h_len.to_be_bytes());
+        payload.extend_from_slice(handle.as_bytes());
+        payload.extend_from_slice(&offset.to_be_bytes());
+        payload.extend_from_slice(&len.to_be_bytes());
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(BULK_CHANNEL_EXT, payload),
+            )
+            .await?
+        {
+            Packet::ExtendedReply(reply) => {
+                if reply.data.len() != 42 {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "invalid {BULK_CHANNEL_EXT} reply length: {}",
+                        reply.data.len()
+                    )));
+                }
+                let port = u16::from_be_bytes([reply.data[0], reply.data[1]]);
+                if port == 0 {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "invalid {BULK_CHANNEL_EXT} reply port 0"
+                    )));
+                }
+                let mut token = [0u8; 32];
+                token.copy_from_slice(&reply.data[2..34]);
+                let transfer_len =
+                    u64::from_be_bytes(reply.data[34..42].try_into().expect("8 bytes"));
+                Ok(BulkChannelOffer {
+                    port,
+                    token,
+                    transfer_len,
+                })
+            }
+            Packet::Status(s) => Err(SftpError::Status(s)),
+            other => Err(SftpError::UnexpectedBehavior(format!(
+                "unexpected reply to {BULK_CHANNEL_EXT}: {other:?}"
+            ))),
+        }
+    }
+
     pub fn close_session(&self) -> std::result::Result<(), SftpError> {
         self.raw.close_session()
     }
@@ -794,22 +902,36 @@ impl SftpClient {
 /// Live SFTP session + handle guard (dropping the guard closes the SSH transport).
 pub struct ConnectedSftp {
     pub sftp: SftpClient,
+    pub peer_overlay_ip: Option<std::net::IpAddr>,
     _keepalive: Option<Box<dyn Send + Sync>>,
 }
 
 impl ConnectedSftp {
     pub fn new(sftp: SftpClient, keepalive: Option<Box<dyn Send + Sync>>) -> Self {
+        let peer_overlay_ip = sftp.peer_overlay_ip;
         Self {
             sftp,
+            peer_overlay_ip,
             _keepalive: keepalive,
         }
+    }
+
+    pub fn with_peer_overlay_ip(mut self, ip: Option<std::net::IpAddr>) -> Self {
+        self.peer_overlay_ip = ip;
+        self.sftp.peer_overlay_ip = ip;
+        self
+    }
+
+    pub(crate) fn with_bulk_disabled(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.sftp.bulk_disabled = flag;
+        self
     }
 }
 
 /// Seam abstracting SFTP session establishment so real-transport fault-injection
 /// tests can inject disconnects mid-stream without needing a MeshHarbor server.
 #[async_trait]
-pub trait SftpConnector: Send {
+pub trait SftpConnector: Send + Sync {
     fn target_scope(&self) -> &str {
         "default"
     }
@@ -822,7 +944,19 @@ pub trait SftpConnector: Send {
         None
     }
 
+    /// Whether this connector supports opening additional independent sessions
+    /// concurrently via [`Self::connect_extra`] using already-pinned target identity.
+    fn supports_concurrent_extra(&self) -> bool {
+        false
+    }
+
     async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure>;
+
+    async fn connect_extra(&self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+        Err(ConnectFailure::Fatal(anyhow!(
+            "concurrent extra sessions unsupported by this connector"
+        )))
+    }
 }
 
 trait OverlayStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -857,14 +991,14 @@ async fn dial_target(
                     .await
                     .context("connecting to local daemon overlay SOCKS5 front")?;
             tunnel_core::socks5::client_connect(&mut stream, address, port).await?;
-            let _ = stream.set_nodelay(true);
+            tunnel_core::tcp_perf::tune_tcp_stream(&stream, false);
             Ok(Box::new(stream) as Box<dyn OverlayStream>)
         }
         None => {
             let stream = tokio::net::TcpStream::connect((address, port))
                 .await
                 .with_context(|| format!("connecting to {address}:{port}"))?;
-            let _ = stream.set_nodelay(true);
+            tunnel_core::tcp_perf::tune_tcp_stream(&stream, false);
             Ok(Box::new(stream) as Box<dyn OverlayStream>)
         }
     }
@@ -894,6 +1028,9 @@ pub(crate) struct MeshHarborSftpConnector {
     pinned_node: Option<String>,
     /// Pinned SSH host public key across every reconnect attempt.
     pinned_host_key: Option<PublicKey>,
+    /// Shared session-scoped circuit breaker toggled if direct kernel-overlay
+    /// bulk TCP dials fail (e.g., strict host firewall), avoiding repeat timeouts.
+    bulk_disabled: Arc<AtomicBool>,
 }
 
 impl MeshHarborSftpConnector {
@@ -903,6 +1040,7 @@ impl MeshHarborSftpConnector {
             session_secs,
             pinned_node: None,
             pinned_host_key: None,
+            bulk_disabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -924,7 +1062,125 @@ impl MeshHarborSftpConnector {
             session_secs,
             pinned_node,
             pinned_host_key,
+            bulk_disabled: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    async fn establish_sftp_session(
+        address: &str,
+        port: u16,
+        socks_port: Option<u16>,
+        key: PrivateKey,
+        expected_host_key: PublicKey,
+        bulk_disabled: Arc<AtomicBool>,
+    ) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let peer_overlay_ip = if socks_port.is_none() {
+            address
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .map(canonical_ip)
+                .filter(|ip| is_mesh_overlay_ip(*ip))
+        } else {
+            None
+        };
+        let setup_fut = async {
+            let stream = dial_target(address, port, socks_port)
+                .await
+                .map_err(ConnectFailure::Transient)?;
+
+            let handler = PinnedHostKey {
+                expected: expected_host_key.clone(),
+                mismatch: mismatch.clone(),
+            };
+            let config = Arc::new(build_ssh_client_config(cp::args::is_constrained_host()));
+            let mut handle = match russh::client::connect_stream(config, stream, handler).await {
+                Ok(h) => h,
+                Err(_) if mismatch.load(Ordering::SeqCst) => {
+                    return Err(ConnectFailure::Fatal(anyhow!(
+                        "HOST KEY MISMATCH — refusing to connect (pinned key verification failed)"
+                    )));
+                }
+                Err(e) => {
+                    return Err(ConnectFailure::Transient(anyhow!(
+                        "SSH handshake failed: {e}"
+                    )));
+                }
+            };
+
+            let hash = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let auth = handle
+                .authenticate_publickey(
+                    SSH_USER,
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await
+                .map_err(|e| ConnectFailure::Transient(anyhow!("SSH publickey auth: {e}")))?;
+            if !auth.success() {
+                return Err(ConnectFailure::Fatal(anyhow!(
+                    "SSH authentication rejected by target"
+                )));
+            }
+
+            let mut channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|e| ConnectFailure::Transient(anyhow!("open SSH channel: {e}")))?;
+            let mh_accepted = match channel.request_subsystem(true, MH_SFTP_SUBSYSTEM).await {
+                Ok(()) => wait_subsystem_accepted(&mut channel).await,
+                Err(_) => false,
+            };
+
+            let sftp = if mh_accepted {
+                match SftpClient::init(channel.into_stream(), Some(SFTP_OP_TIMEOUT_SECS)).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let fallback = handle.channel_open_session().await.map_err(|e| {
+                            ConnectFailure::Transient(anyhow!("open fallback SSH channel: {e}"))
+                        })?;
+                        fallback.request_subsystem(true, "sftp").await.map_err(|e| {
+                            ConnectFailure::Transient(anyhow!("request sftp subsystem: {e}"))
+                        })?;
+                        SftpClient::init(fallback.into_stream(), Some(SFTP_OP_TIMEOUT_SECS))
+                            .await
+                            .map_err(|e| {
+                                ConnectFailure::Transient(anyhow!("initialize SFTP session: {e}"))
+                            })?
+                    }
+                }
+            } else {
+                drop(channel);
+                let fallback = handle.channel_open_session().await.map_err(|e| {
+                    ConnectFailure::Transient(anyhow!("open fallback SSH channel: {e}"))
+                })?;
+                fallback.request_subsystem(true, "sftp").await.map_err(|e| {
+                    ConnectFailure::Transient(anyhow!("request sftp subsystem: {e}"))
+                })?;
+                SftpClient::init(fallback.into_stream(), Some(SFTP_OP_TIMEOUT_SECS))
+                    .await
+                    .map_err(|e| {
+                        ConnectFailure::Transient(anyhow!("initialize SFTP session: {e}"))
+                    })?
+            };
+
+            Ok(ConnectedSftp::new(sftp, Some(Box::new(handle)))
+                .with_peer_overlay_ip(peer_overlay_ip)
+                .with_bulk_disabled(bulk_disabled))
+        };
+
+        match tokio::time::timeout(CONNECT_TIMEOUT, setup_fut).await {
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(ConnectFailure::Transient(anyhow!(
+                "SSH/SFTP session setup timed out after {}s",
+                CONNECT_TIMEOUT.as_secs()
+            ))),
+        }
     }
 }
 
@@ -959,6 +1215,10 @@ impl SftpConnector for MeshHarborSftpConnector {
         self.pinned_host_key
             .as_ref()
             .and_then(|k| k.to_openssh().ok())
+    }
+
+    fn supports_concurrent_extra(&self) -> bool {
+        self.pinned_node.is_some() && self.pinned_host_key.is_some()
     }
 
     async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
@@ -1049,106 +1309,93 @@ impl SftpConnector for MeshHarborSftpConnector {
             self.pinned_host_key = Some(expected_host_key.clone());
         }
 
-        let mismatch = Arc::new(AtomicBool::new(false));
-        let setup_fut = async {
-            let stream = dial_target(&address, port, socks_port)
-                .await
-                .map_err(ConnectFailure::Transient)?;
+        Self::establish_sftp_session(
+            &address,
+            port,
+            socks_port,
+            key,
+            expected_host_key,
+            self.bulk_disabled.clone(),
+        )
+        .await
+    }
 
-            let handler = PinnedHostKey {
-                expected: expected_host_key.clone(),
-                mismatch: mismatch.clone(),
-            };
-            let config = Arc::new(build_ssh_client_config(cp::args::is_constrained_host()));
-            let mut handle = match russh::client::connect_stream(config, stream, handler).await {
-                Ok(h) => h,
-                Err(_) if mismatch.load(Ordering::SeqCst) => {
-                    return Err(ConnectFailure::Fatal(anyhow!(
-                        "HOST KEY MISMATCH — refusing to connect (pinned key verification failed)"
-                    )));
-                }
-                Err(e) => {
-                    return Err(ConnectFailure::Transient(anyhow!(
-                        "SSH handshake failed: {e}"
-                    )));
-                }
-            };
-
-            let hash = handle
-                .best_supported_rsa_hash()
-                .await
-                .ok()
-                .flatten()
-                .flatten();
-            let auth = handle
-                .authenticate_publickey(
-                    SSH_USER,
-                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                )
-                .await
-                .map_err(|e| ConnectFailure::Transient(anyhow!("SSH publickey auth: {e}")))?;
-            if !auth.success() {
-                return Err(ConnectFailure::Fatal(anyhow!(
-                    "SSH authentication rejected by target"
-                )));
-            }
-
-            let mut channel = handle
-                .channel_open_session()
-                .await
-                .map_err(|e| ConnectFailure::Transient(anyhow!("open SSH channel: {e}")))?;
-            let mh_accepted = match channel.request_subsystem(true, MH_SFTP_SUBSYSTEM).await {
-                Ok(()) => wait_subsystem_accepted(&mut channel).await,
-                Err(_) => false,
-            };
-
-            let sftp = if mh_accepted {
-                match SftpClient::init(channel.into_stream(), Some(SFTP_OP_TIMEOUT_SECS)).await {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let fallback = handle.channel_open_session().await.map_err(|e| {
-                            ConnectFailure::Transient(anyhow!("open fallback SSH channel: {e}"))
-                        })?;
-                        fallback.request_subsystem(true, "sftp").await.map_err(|e| {
-                            ConnectFailure::Transient(anyhow!("request sftp subsystem: {e}"))
-                        })?;
-                        SftpClient::init(fallback.into_stream(), Some(SFTP_OP_TIMEOUT_SECS))
-                            .await
-                            .map_err(|e| {
-                                ConnectFailure::Transient(anyhow!("initialize SFTP session: {e}"))
-                            })?
-                    }
-                }
+    async fn connect_extra(&self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+        let Some(ref node) = self.pinned_node else {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "connect_extra called before primary target identity was pinned"
+            )));
+        };
+        let Some(ref pinned_key) = self.pinned_host_key else {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "connect_extra called before host public key was pinned"
+            )));
+        };
+        let socks_port = localclient::overlay_socks_port().await.map_err(|e| {
+            let msg = e.to_string();
+            if is_fatal_grant_error(&msg) {
+                ConnectFailure::Fatal(e)
             } else {
-                drop(channel);
-                let fallback = handle.channel_open_session().await.map_err(|e| {
-                    ConnectFailure::Transient(anyhow!("open fallback SSH channel: {e}"))
-                })?;
-                fallback.request_subsystem(true, "sftp").await.map_err(|e| {
-                    ConnectFailure::Transient(anyhow!("request sftp subsystem: {e}"))
-                })?;
-                SftpClient::init(fallback.into_stream(), Some(SFTP_OP_TIMEOUT_SECS))
-                    .await
-                    .map_err(|e| {
-                        ConnectFailure::Transient(anyhow!("initialize SFTP session: {e}"))
-                    })?
-            };
-
-            Ok(ConnectedSftp::new(sftp, Some(Box::new(handle))))
-        };
-
-        let connected = match tokio::time::timeout(CONNECT_TIMEOUT, setup_fut).await {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(ConnectFailure::Transient(anyhow!(
-                    "SSH/SFTP session setup timed out after {}s",
-                    CONNECT_TIMEOUT.as_secs()
+                ConnectFailure::Transient(e)
+            }
+        })?;
+        let key: PrivateKey = mint_session_key()
+            .context("minting a session key")
+            .map_err(ConnectFailure::Fatal)?;
+        let public_openssh = key
+            .public_key()
+            .to_openssh()
+            .context("encoding the session public key")
+            .map_err(ConnectFailure::Fatal)?;
+        let grant = localclient::ssh_session(node, &public_openssh, self.session_secs)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if is_fatal_grant_error(&msg) {
+                    ConnectFailure::Fatal(e)
+                } else {
+                    ConnectFailure::Transient(e)
+                }
+            })?;
+        if let Some(err) = grant.error {
+            let e = anyhow!("{err}");
+            if is_fatal_grant_error(&err) {
+                return Err(ConnectFailure::Fatal(e));
+            }
+            return Err(ConnectFailure::Transient(e));
+        }
+        let (address, port) = match (grant.address, grant.port) {
+            (Some(a), Some(p)) => (a, p),
+            _ => {
+                return Err(ConnectFailure::Fatal(anyhow!(
+                    "the server did not say where to dial and gave no reason"
                 )));
             }
         };
-
-        Ok(connected)
+        let Some(host_pubkey) = grant.host_pubkey else {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "{} has not published an SSH host key, so this connection cannot be verified.",
+                self.device
+            )));
+        };
+        let expected_host_key = PublicKey::from_openssh(host_pubkey.trim())
+            .context("parsing target SSH host public key")
+            .map_err(ConnectFailure::Fatal)?;
+        if expected_host_key.key_data() != pinned_key.key_data() {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "HOST KEY CHANGED across parallel stream grant — refusing to connect on {}",
+                self.device
+            )));
+        }
+        Self::establish_sftp_session(
+            &address,
+            port,
+            socks_port,
+            key,
+            expected_host_key,
+            self.bulk_disabled.clone(),
+        )
+        .await
     }
 }
 
@@ -3350,19 +3597,36 @@ pub(crate) async fn upload_file_over_session(
 
     let use_compress = state.compress
         && !cp::filters::is_already_compressed_path(&state.local_src.to_string_lossy());
-    let (stream_hasher, contiguous_acked, pipe_res) = cp::pipeline::pipelined_upload_range(
+    let (stream_hasher, contiguous_acked, pipe_res) = match cp::pipeline::bulk_upload_range(
         sftp,
         &handle,
         &mut local_file,
         resume_offset,
         total_size,
         stream_hasher,
-        state.concurrency,
         use_compress,
         state.bw.as_ref(),
         progress,
     )
-    .await;
+    .await
+    {
+        cp::pipeline::BulkAttemptOutcome::Ran(res) => res,
+        cp::pipeline::BulkAttemptOutcome::FallbackToSftp(returned_hasher) => {
+            cp::pipeline::pipelined_upload_range(
+                sftp,
+                &handle,
+                &mut local_file,
+                resume_offset,
+                total_size,
+                returned_hasher,
+                state.concurrency,
+                use_compress,
+                state.bw.as_ref(),
+                progress,
+            )
+            .await
+        }
+    };
     state.known_contiguous_offset = Some(contiguous_acked);
     if let Err(err) = pipe_res {
         let _ = sftp.close_handle(&handle).await;
@@ -3863,13 +4127,21 @@ pub(crate) struct DownloadFileState {
 }
 
 /// Open up to `desired_total_streams - 1` additional independent SFTP sessions
-/// for parallel ranged downloads. Any failure opening an extra session falls
-/// back gracefully to the sessions already established (at least 1).
+/// concurrently for parallel ranged downloads. Any failure opening an extra
+/// session falls back gracefully to the sessions already established (at least 1).
 pub(crate) async fn open_extra_download_sessions<C: SftpConnector>(
     connector: &mut C,
     desired_total_streams: usize,
 ) -> Vec<ConnectedSftp> {
     let extra_needed = desired_total_streams.saturating_sub(1);
+    if extra_needed == 0 {
+        return Vec::new();
+    }
+    if connector.supports_concurrent_extra() {
+        let results =
+            futures::future::join_all((0..extra_needed).map(|_| connector.connect_extra())).await;
+        return results.into_iter().filter_map(Result::ok).collect();
+    }
     let mut extras = Vec::with_capacity(extra_needed);
     for _ in 0..extra_needed {
         match connector.connect().await {
@@ -4000,8 +4272,11 @@ pub async fn download_with_connector_opts<C: SftpConnector>(
         };
 
         let mut extra_conns = Vec::new();
+        let will_compress = compress && !cp::filters::is_already_compressed_path(remote_src);
+        let bulk_active = conn.sftp.can_use_bulk_channel() && !will_compress && state.bw.is_none();
         if !constrained
             && streams != cp::args::StreamsSpec::Fixed(1)
+            && !(streams == cp::args::StreamsSpec::Auto && bulk_active)
             && let Ok(meta) = conn.sftp.stat(remote_src).await
             && !meta.is_dir()
             && let Some(file_size) = meta.size
@@ -4283,22 +4558,43 @@ pub(crate) async fn download_file_over_sessions(
         (offsets, running_hasher, std_part)
     } else {
         let mut local_file = tokio::fs::File::from_std(std_local);
-        let (offsets, running_hasher, pipe_res) = cp::pipeline::pipelined_download_range(
+        let mut checkpoint_fn = checkpoint_fn;
+        let (offsets, running_hasher, pipe_res) = match cp::pipeline::bulk_download_range(
             primary,
             &open_handles[0],
             &mut local_file,
             resume_offset,
             total_size,
             running_hasher,
-            state.concurrency,
             use_compress,
             state.bw.as_ref(),
             progress,
             cp::pipeline::CheckpointPolicy::default(),
             None,
-            checkpoint_fn,
+            &mut checkpoint_fn,
         )
-        .await;
+        .await
+        {
+            cp::pipeline::BulkAttemptOutcome::Ran(res) => res,
+            cp::pipeline::BulkAttemptOutcome::FallbackToSftp(returned_hasher) => {
+                cp::pipeline::pipelined_download_range(
+                    primary,
+                    &open_handles[0],
+                    &mut local_file,
+                    resume_offset,
+                    total_size,
+                    returned_hasher,
+                    state.concurrency,
+                    use_compress,
+                    state.bw.as_ref(),
+                    progress,
+                    cp::pipeline::CheckpointPolicy::default(),
+                    None,
+                    checkpoint_fn,
+                )
+                .await
+            }
+        };
         state.durable_offset = offsets.durable_offset;
         if let Err(err) = pipe_res {
             let _ = primary.close_handle(&open_handles[0]).await;
@@ -4582,6 +4878,9 @@ pub(crate) mod tests {
         advertise_fsync: bool,
         advertise_statvfs: bool,
         advertise_deflate: bool,
+        advertise_bulk_channel: bool,
+        bulk_port_override: Option<u16>,
+        bulk_drop_after_bytes: Option<usize>,
         limits_override: Option<(u64, u64)>,
         statvfs_override: Option<(u64, u64, u64)>,
         read_cap_per_call: Option<usize>,
@@ -4605,6 +4904,7 @@ pub(crate) mod tests {
         remove_calls: Arc<AtomicUsize>,
         deflate_calls: Arc<AtomicUsize>,
         write_calls: Arc<AtomicUsize>,
+        bulk_calls: Arc<AtomicUsize>,
         modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
     }
 
@@ -4620,6 +4920,7 @@ pub(crate) mod tests {
             remove_calls: Arc<AtomicUsize>,
             deflate_calls: Arc<AtomicUsize>,
             write_calls: Arc<AtomicUsize>,
+            bulk_calls: Arc<AtomicUsize>,
             modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
         ) -> Self {
             Self {
@@ -4635,6 +4936,7 @@ pub(crate) mod tests {
                 remove_calls,
                 deflate_calls,
                 write_calls,
+                bulk_calls,
                 modes,
             }
         }
@@ -4824,6 +5126,10 @@ pub(crate) mod tests {
                     .insert(WRITE_DEFLATE_EXT.to_string(), "1".to_string());
                 v.extensions
                     .insert(READ_DEFLATE_EXT.to_string(), "1".to_string());
+            }
+            if self.opts.advertise_bulk_channel {
+                v.extensions
+                    .insert(BULK_CHANNEL_EXT.to_string(), "1".to_string());
             }
             if self.opts.limits_override.is_some() {
                 v.extensions
@@ -5322,6 +5628,149 @@ pub(crate) mod tests {
                 drop(f);
                 return Ok(Packet::Status(Self::ok_status(id)));
             }
+            if request == BULK_CHANNEL_EXT && self.opts.advertise_bulk_channel {
+                if data.len() < 21 {
+                    return Err(StatusCode::BadMessage);
+                }
+                let op = data[0];
+                let h_len = u32::from_be_bytes(data[1..5].try_into().unwrap()) as usize;
+                if data.len() != 21 + h_len {
+                    return Err(StatusCode::BadMessage);
+                }
+                let handle = std::str::from_utf8(&data[5..5 + h_len])
+                    .map_err(|_| StatusCode::BadMessage)?
+                    .to_string();
+                let offset = u64::from_be_bytes(data[5 + h_len..13 + h_len].try_into().unwrap());
+                let len = u64::from_be_bytes(data[13 + h_len..21 + h_len].try_into().unwrap());
+                let (f, _) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
+                let mut cloned = f.try_clone().await.map_err(Self::map_err)?;
+                let transfer_len = if op == 0 {
+                    let sz = cloned.metadata().await.map_err(Self::map_err)?.len();
+                    let avail = sz.saturating_sub(offset);
+                    if avail == 0 {
+                        return Err(StatusCode::Eof);
+                    }
+                    len.min(avail)
+                } else {
+                    len
+                };
+                self.bulk_calls.fetch_add(1, Ordering::SeqCst);
+                let mut token = [0u8; 32];
+                rand::rng().fill_bytes(&mut token);
+                if let Some(override_port) = self.opts.bulk_port_override {
+                    let mut reply = Vec::with_capacity(42);
+                    reply.extend_from_slice(&override_port.to_be_bytes());
+                    reply.extend_from_slice(&token);
+                    reply.extend_from_slice(&transfer_len.to_be_bytes());
+                    return Ok(Packet::ExtendedReply(
+                        russh_sftp::protocol::ExtendedReply { id, data: reply },
+                    ));
+                }
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(Self::map_err)?;
+                let port = listener.local_addr().map_err(Self::map_err)?.port();
+                let drop_after = self.opts.bulk_drop_after_bytes;
+                tokio::spawn(async move {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    drop(listener);
+                    let mut got_tok = [0u8; 32];
+                    if sock.read_exact(&mut got_tok).await.is_err() || got_tok != token {
+                        return;
+                    }
+                    let mut hasher = Sha256::new();
+                    if op == 0 {
+                        if cloned.seek(SeekFrom::Start(offset)).await.is_err() {
+                            return;
+                        }
+                        let mut sent = 0u64;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        while sent < transfer_len {
+                            let mut want = (transfer_len - sent).min(buf.len() as u64) as usize;
+                            if let Some(cap) = drop_after {
+                                let rem_cap = (cap as u64).saturating_sub(sent);
+                                if rem_cap == 0 {
+                                    return;
+                                }
+                                want = want.min(rem_cap as usize);
+                            }
+                            let Ok(n) = cloned.read(&mut buf[..want]).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            hasher.update(&buf[..n]);
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                            sent += n as u64;
+                        }
+                        let digest = hasher.finalize();
+                        let mut trailer = [0u8; 41];
+                        trailer[0] = 0;
+                        trailer[1..9].copy_from_slice(&sent.to_be_bytes());
+                        trailer[9..41].copy_from_slice(digest.as_slice());
+                        let _ = sock.write_all(&trailer).await;
+                        let _ = sock.flush().await;
+                        let _ = sock.shutdown().await;
+                    } else {
+                        if cloned.seek(SeekFrom::Start(offset)).await.is_err() {
+                            return;
+                        }
+                        let mut written = 0u64;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut status = 0u8;
+                        while written < transfer_len {
+                            let mut want = (transfer_len - written).min(buf.len() as u64) as usize;
+                            if let Some(cap) = drop_after {
+                                let rem_cap = (cap as u64).saturating_sub(written);
+                                if rem_cap == 0 {
+                                    let _ = cloned.flush().await;
+                                    return;
+                                }
+                                want = want.min(rem_cap as usize);
+                            }
+                            match sock.read(&mut buf[..want]).await {
+                                Ok(0) => {
+                                    status = 1;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    hasher.update(&buf[..n]);
+                                    if cloned.write_all(&buf[..n]).await.is_err() {
+                                        status = 2;
+                                        break;
+                                    }
+                                    written += n as u64;
+                                }
+                                Err(_) => {
+                                    status = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = cloned.flush().await;
+                        let digest = hasher.finalize();
+                        let mut ack = [0u8; 41];
+                        ack[0] = status;
+                        ack[1..9].copy_from_slice(&written.to_be_bytes());
+                        ack[9..41].copy_from_slice(digest.as_slice());
+                        let _ = sock.write_all(&ack).await;
+                        let _ = sock.flush().await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+                let mut reply = Vec::with_capacity(42);
+                reply.extend_from_slice(&port.to_be_bytes());
+                reply.extend_from_slice(&token);
+                reply.extend_from_slice(&transfer_len.to_be_bytes());
+                return Ok(Packet::ExtendedReply(
+                    russh_sftp::protocol::ExtendedReply { id, data: reply },
+                ));
+            }
             Err(StatusCode::OpUnsupported)
         }
 
@@ -5349,6 +5798,11 @@ pub(crate) mod tests {
         pub(crate) advertise_fsync: bool,
         pub(crate) advertise_statvfs: bool,
         pub(crate) advertise_deflate: bool,
+        pub(crate) advertise_bulk_channel: bool,
+        pub(crate) bulk_port_override: Option<u16>,
+        pub(crate) bulk_drop_after_bytes: Vec<Option<usize>>,
+        pub(crate) bulk_disabled: Arc<AtomicBool>,
+        pub(crate) connect_delay_ms: u64,
         pub(crate) limits_override: Option<(u64, u64)>,
         pub(crate) statvfs_override: Option<(u64, u64, u64)>,
         pub(crate) read_cap_per_call: Option<usize>,
@@ -5359,6 +5813,7 @@ pub(crate) mod tests {
         pub(crate) remove_calls: Arc<AtomicUsize>,
         pub(crate) deflate_calls: Arc<AtomicUsize>,
         pub(crate) write_calls: Arc<AtomicUsize>,
+        pub(crate) bulk_calls: Arc<AtomicUsize>,
         pub(crate) fail_writes_with_failure: bool,
         pub(crate) fail_writes_after: Option<usize>,
         pub(crate) fail_symlink_op_unsupported: bool,
@@ -5379,6 +5834,11 @@ pub(crate) mod tests {
                 advertise_fsync: false,
                 advertise_statvfs: false,
                 advertise_deflate: false,
+                advertise_bulk_channel: false,
+                bulk_port_override: None,
+                bulk_drop_after_bytes: Vec::new(),
+                bulk_disabled: Arc::new(AtomicBool::new(false)),
+                connect_delay_ms: 0,
                 limits_override: None,
                 statvfs_override: None,
                 read_cap_per_call: None,
@@ -5389,6 +5849,7 @@ pub(crate) mod tests {
                 remove_calls: Arc::new(AtomicUsize::new(0)),
                 deflate_calls: Arc::new(AtomicUsize::new(0)),
                 write_calls: Arc::new(AtomicUsize::new(0)),
+                bulk_calls: Arc::new(AtomicUsize::new(0)),
                 fail_writes_with_failure: false,
                 fail_writes_after: None,
                 fail_symlink_op_unsupported: false,
@@ -5397,15 +5858,11 @@ pub(crate) mod tests {
                 on_attempt_start: None,
             }
         }
-    }
 
-    #[async_trait]
-    impl SftpConnector for FaultySftpConnector {
-        fn target_scope(&self) -> &str {
-            self.remote_root.to_str().unwrap_or("default")
-        }
-
-        async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+        async fn connect_shared(&self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+            if self.connect_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.connect_delay_ms)).await;
+            }
             let idx = self.attempt_idx.fetch_add(1, Ordering::SeqCst);
             if let Some(limit) = self.fail_connect_from_attempt
                 && idx >= limit
@@ -5418,6 +5875,7 @@ pub(crate) mod tests {
                 hook(idx, &self.remote_root);
             }
             let cap = self.attempt_byte_caps.get(idx).copied().flatten();
+            let bulk_drop = self.bulk_drop_after_bytes.get(idx).copied().flatten();
             let (client_stream, proxy_a) = tokio::io::duplex(256 * 1024);
             let (proxy_b, server_stream) = tokio::io::duplex(256 * 1024);
 
@@ -5429,6 +5887,9 @@ pub(crate) mod tests {
                 advertise_fsync: self.advertise_fsync,
                 advertise_statvfs: self.advertise_statvfs,
                 advertise_deflate: self.advertise_deflate,
+                advertise_bulk_channel: self.advertise_bulk_channel,
+                bulk_port_override: self.bulk_port_override,
+                bulk_drop_after_bytes: bulk_drop,
                 limits_override: self.limits_override,
                 statvfs_override: self.statvfs_override,
                 read_cap_per_call: self.read_cap_per_call,
@@ -5443,6 +5904,7 @@ pub(crate) mod tests {
             let remove_calls = self.remove_calls.clone();
             let deflate_calls = self.deflate_calls.clone();
             let write_calls = self.write_calls.clone();
+            let bulk_calls = self.bulk_calls.clone();
             let modes = self.modes.clone();
             tokio::spawn(async move {
                 russh_sftp::server::run(
@@ -5457,6 +5919,7 @@ pub(crate) mod tests {
                         remove_calls,
                         deflate_calls,
                         write_calls,
+                        bulk_calls,
                         modes,
                     ),
                 )
@@ -5534,7 +5997,32 @@ pub(crate) mod tests {
             let sftp = SftpClient::init(client_stream, Some(5))
                 .await
                 .map_err(|e| ConnectFailure::Transient(anyhow!("test sftp init: {e}")))?;
-            Ok(ConnectedSftp::new(sftp, None))
+            let mut conn = ConnectedSftp::new(sftp, None).with_bulk_disabled(self.bulk_disabled.clone());
+            if self.advertise_bulk_channel {
+                conn = conn.with_peer_overlay_ip(Some(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::LOCALHOST,
+                )));
+            }
+            Ok(conn)
+        }
+    }
+
+    #[async_trait]
+    impl SftpConnector for FaultySftpConnector {
+        fn target_scope(&self) -> &str {
+            self.remote_root.to_str().unwrap_or("default")
+        }
+
+        fn supports_concurrent_extra(&self) -> bool {
+            true
+        }
+
+        async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+            self.connect_shared().await
+        }
+
+        async fn connect_extra(&self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+            self.connect_shared().await
         }
     }
 
@@ -8270,5 +8758,199 @@ pub(crate) mod tests {
         assert_eq!(sha2, expected_sha);
         assert_eq!(st.durable_offset, file_size as u64);
         assert_eq!(std::fs::read(&dst).unwrap(), *payload);
+    }
+
+    #[tokio::test]
+    async fn bulk_channel_end_to_end_upload_download_resume_and_firewall_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let payload = make_pattern_bytes(1_200_000, 0x5A);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let local_src = tmp.path().join("src.bin");
+        tokio::fs::write(&local_src, &payload).await.unwrap();
+
+        // 1. Upload via direct bulk TCP channel with mid-stream drop + resume.
+        let mut up_conn = FaultySftpConnector::new(remote_root.clone(), vec![None, None]);
+        up_conn.advertise_handle_ops = true;
+        up_conn.advertise_bulk_channel = true;
+        up_conn.bulk_drop_after_bytes = vec![Some(300 * 1024), None];
+        let up_out = upload_with_connector(&mut up_conn, &local_src, "/bulk.bin", 3, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(up_out.bytes, payload.len() as u64);
+        assert_eq!(up_out.sha256_hex, expected_sha);
+        assert_eq!(up_out.reconnects, 1);
+        assert!(up_conn.bulk_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(tokio::fs::read(remote_root.join("bulk.bin")).await.unwrap(), payload);
+
+        // 2. Download via direct bulk TCP channel with mid-stream drop + resume,
+        //    proving `--streams auto` opens ZERO extra SSH sessions when bulk is active.
+        let dl_dst = tmp.path().join("dl.bin");
+        let mut dl_conn = FaultySftpConnector::new(remote_root.clone(), vec![None, None]);
+        dl_conn.advertise_handle_ops = true;
+        dl_conn.advertise_bulk_channel = true;
+        dl_conn.bulk_drop_after_bytes = vec![Some(350 * 1024), None];
+        let dl_out = download_with_connector(&mut dl_conn, "/bulk.bin", &dl_dst, 3, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(dl_out.bytes, payload.len() as u64);
+        assert_eq!(dl_out.sha256_hex, expected_sha);
+        assert_eq!(dl_out.reconnects, 1);
+        assert_eq!(dl_out.resumed_from, 0);
+        assert_eq!(
+            dl_conn.attempt_idx.load(Ordering::SeqCst),
+            2,
+            "--streams auto with bulk-channel active must open 1 session per attempt (no extra streams)"
+        );
+        assert!(dl_conn.bulk_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(tokio::fs::read(&dl_dst).await.unwrap(), payload);
+
+        // 3. Strict host firewall (connection refused on bulk port) sets `bulk_disabled = true`
+        //    and silently falls back to pipelined SFTP with ZERO errors/reconnects!
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let fb_dst = tmp.path().join("fallback.bin");
+        let mut fb_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        fb_conn.advertise_handle_ops = true;
+        fb_conn.advertise_bulk_channel = true;
+        fb_conn.bulk_port_override = Some(closed_port);
+        let fb_out = download_with_connector(&mut fb_conn, "/bulk.bin", &fb_dst, 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(fb_out.bytes, payload.len() as u64);
+        assert_eq!(fb_out.sha256_hex, expected_sha);
+        assert_eq!(fb_out.reconnects, 0);
+        assert!(
+            fb_conn.bulk_disabled.load(Ordering::SeqCst),
+            "connect-refused bulk channel must latch bulk_disabled for the session"
+        );
+        assert_eq!(fb_conn.bulk_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tokio::fs::read(&fb_dst).await.unwrap(), payload);
+
+        // Subsequent upload on the same connector skips bulk immediately (0 additional bulk_calls).
+        let up_fb = upload_with_connector(&mut fb_conn, &local_src, "/bulk_fb.bin", 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(up_fb.bytes, payload.len() as u64);
+        assert_eq!(up_fb.sha256_hex, expected_sha);
+        assert_eq!(fb_conn.bulk_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn open_extra_download_sessions_dials_concurrently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let mut conn = FaultySftpConnector::new(remote_root, vec![None; 4]);
+        conn.connect_delay_ms = 120;
+        let started = Instant::now();
+        let extras = open_extra_download_sessions(&mut conn, 4).await;
+        let elapsed = started.elapsed();
+        assert_eq!(extras.len(), 3);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "expected 3 concurrent 120ms dials to finish concurrently (<300ms), took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_channel_excludes_bwlimit_transfers_and_falls_back_to_paced_sftp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let payload = make_pattern_bytes(256 * 1024, 0x33);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let local_src = tmp.path().join("bw_src.bin");
+        tokio::fs::write(&local_src, &payload).await.unwrap();
+        tokio::fs::write(remote_root.join("bw_remote.bin"), &payload)
+            .await
+            .unwrap();
+
+        let bw = Arc::new(cp::pipeline::BandwidthLimiter::new(50 * 1024 * 1024));
+
+        // 1. Download with `--bwlimit` active MUST skip bulk-channel (`bulk_calls == 0`)
+        //    and complete cleanly via paced SFTP without tripping bulk idle timeouts.
+        let dl_dst = tmp.path().join("bw_dl.bin");
+        let mut dl_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        dl_conn.advertise_handle_ops = true;
+        dl_conn.advertise_bulk_channel = true;
+        let dl_out = download_with_connector_opts(
+            &mut dl_conn,
+            "/bw_remote.bin",
+            &dl_dst,
+            cp::args::StreamsSpec::Fixed(1),
+            false,
+            false,
+            8,
+            Some(bw.clone()),
+            0,
+            true,
+            &[0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_out.bytes, payload.len() as u64);
+        assert_eq!(dl_out.sha256_hex, expected_sha);
+        assert_eq!(
+            dl_conn.bulk_calls.load(Ordering::SeqCst),
+            0,
+            "download with bwlimit must fall back to paced SFTP without opening bulk channel"
+        );
+        assert!(!dl_conn.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(tokio::fs::read(&dl_dst).await.unwrap(), payload);
+
+        // 2. Upload with `--bwlimit` active MUST also skip bulk-channel (`bulk_calls == 0`)
+        //    and complete cleanly via paced SFTP.
+        let mut up_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        up_conn.advertise_handle_ops = true;
+        up_conn.advertise_bulk_channel = true;
+        let conn_sess = up_conn.connect().await.unwrap();
+        let local_meta = tokio::fs::metadata(&local_src).await.unwrap();
+        let mut up_state = UploadFileState {
+            scope: up_conn.target_scope().to_string(),
+            run_id: generate_run_id(),
+            local_src: local_src.clone(),
+            local_name: "bw_src.bin".into(),
+            total_size: local_meta.len(),
+            initial_mtime: local_meta.modified().ok(),
+            local_atime: local_meta.accessed().ok(),
+            local_mode: Some(0o644),
+            preserve: false,
+            compress: false,
+            verify: false,
+            concurrency: 8,
+            bw: Some(bw),
+            remote_dst_raw: "/bw_uploaded.bin".into(),
+            initial_resumed_from: None,
+            active_remote_part: None,
+            active_remote_uid: None,
+            known_contiguous_offset: None,
+            computed_sha256: None,
+            resumed_from_journal: false,
+        };
+        let (up_bytes, up_sha) =
+            upload_file_over_session(&conn_sess.sftp, &mut up_state, None)
+                .await
+                .unwrap();
+        assert_eq!(up_bytes, payload.len() as u64);
+        assert_eq!(up_sha, expected_sha);
+        assert_eq!(
+            up_conn.bulk_calls.load(Ordering::SeqCst),
+            0,
+            "upload with bwlimit must fall back to paced SFTP without opening bulk channel"
+        );
+        assert!(!up_conn.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(
+            tokio::fs::read(remote_root.join("bw_uploaded.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
     }
 }

@@ -13,10 +13,10 @@ use clap::{Args, ValueEnum};
 pub const DEFAULT_CONCURRENCY: usize = 32;
 /// Default pipelined in-flight SFTP requests per file on constrained/router hosts.
 pub const CONSTRAINED_DEFAULT_CONCURRENCY: usize = 8;
-/// Minimum file size for `--streams auto` to open 2 parallel download streams (4 MiB).
-pub const AUTO_STREAMS_2_THRESHOLD: u64 = 4 * 1024 * 1024;
-/// Minimum file size for `--streams auto` to open 4 parallel download streams (16 MiB).
-pub const AUTO_STREAMS_4_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// Minimum file size for `--streams auto` to open 2 parallel download streams on SFTP fallback (128 MiB).
+pub const AUTO_STREAMS_2_THRESHOLD: u64 = 128 * 1024 * 1024;
+/// Minimum file size for `--streams auto` to open 4 parallel download streams on SFTP fallback (512 MiB).
+pub const AUTO_STREAMS_4_THRESHOLD: u64 = 512 * 1024 * 1024;
 /// Minimum file size for explicit `--streams N` (`N >= 2`) to fan out parallel streams (8 MiB).
 pub const EXPLICIT_STREAMS_MIN_SIZE: u64 = 8 * 1024 * 1024;
 
@@ -71,7 +71,7 @@ pub fn default_concurrency() -> usize {
 /// Parallel ranged download stream selection (`--streams auto|1..=8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StreamsSpec {
-    /// Automatically scale parallel streams by file size (`4` for >=16 MiB, `2` for >=4 MiB, `1` otherwise; `1` on constrained hosts).
+    /// Automatically scale parallel streams by file size on SFTP fallback (`4` for >=512 MiB, `2` for >=128 MiB, `1` otherwise; `1` on constrained hosts or when kernel-overlay bulk-channel is active).
     #[default]
     Auto,
     /// Explicit parallel stream count (`1..=8`).
@@ -650,12 +650,12 @@ mod tests {
         assert!("9".parse::<StreamsSpec>().is_err());
         assert!("fast".parse::<StreamsSpec>().is_err());
 
-        // Auto thresholds: <4 MiB => 1, 4..16 MiB => 2, >=16 MiB => 4; constrained => 1.
-        assert_eq!(StreamsSpec::Auto.resolve_download_streams(4 * 1024 * 1024 - 1, false), 1);
-        assert_eq!(StreamsSpec::Auto.resolve_download_streams(4 * 1024 * 1024, false), 2);
-        assert_eq!(StreamsSpec::Auto.resolve_download_streams(16 * 1024 * 1024 - 1, false), 2);
-        assert_eq!(StreamsSpec::Auto.resolve_download_streams(16 * 1024 * 1024, false), 4);
-        assert_eq!(StreamsSpec::Auto.resolve_download_streams(64 * 1024 * 1024, true), 1);
+        // Auto thresholds (SFTP fallback): <128 MiB => 1, 128..512 MiB => 2, >=512 MiB => 4; constrained => 1.
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(128 * 1024 * 1024 - 1, false), 1);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(128 * 1024 * 1024, false), 2);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(512 * 1024 * 1024 - 1, false), 2);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(512 * 1024 * 1024, false), 4);
+        assert_eq!(StreamsSpec::Auto.resolve_download_streams(512 * 1024 * 1024, true), 1);
 
         // Explicit N (2..=8): active for >=8 MiB, 1 below 8 MiB or when constrained.
         assert_eq!(StreamsSpec::Fixed(6).resolve_download_streams(8 * 1024 * 1024 - 1, false), 1);
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn concurrency_caps_auto_and_fixed_download_streams() {
-        let big = 64 * 1024 * 1024;
+        let big = 512 * 1024 * 1024;
         // `--concurrency 1 --streams auto` must cap active streams to 1 (never 4x4=16!).
         let args_c1 = CpCliArgs {
             concurrency: Some(1),
@@ -707,7 +707,7 @@ mod tests {
         };
         assert_eq!(args_c3.resolve_download_streams_for(big, false), 3);
 
-        // Default concurrency (32) still allows full 4 auto streams for >=16 MiB files.
+        // Default concurrency (32) still allows full 4 auto streams for >=512 MiB files.
         let args_def = CpCliArgs::default();
         assert_eq!(args_def.resolve_download_streams_for(big, false), 4);
     }

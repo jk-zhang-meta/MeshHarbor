@@ -423,6 +423,7 @@ pub fn maybe_intercept(
     cfg: &crate::config::AgentConfig,
     services: SessionServices,
     p2p_ctx: Option<crate::p2pctl::ServerCtx>,
+    os_tun_active: bool,
 ) -> tunnel_core::overlay::runtime::TunFactory {
     use std::sync::Arc;
 
@@ -506,6 +507,7 @@ pub fn maybe_intercept(
         // by itself when the stack goes away, so the task cannot outlive the
         // session it belongs to.
         if let (Some(port), Some(ctx)) = (ssh_port, ctx) {
+            let local_os_tun_ip = os_tun_active.then_some(ip);
             let weak = Arc::downgrade(&split);
             tokio::spawn(async move {
                 let listener = {
@@ -518,7 +520,7 @@ pub fn maybe_intercept(
                         }
                     }
                 };
-                accept_loop(listener, port, ctx).await;
+                accept_loop(listener, port, ctx, local_os_tun_ip).await;
             });
         }
 
@@ -551,6 +553,7 @@ pub fn maybe_intercept(
     cfg: &crate::config::AgentConfig,
     _services: SessionServices,
     _p2p_ctx: Option<crate::p2pctl::ServerCtx>,
+    _os_tun_active: bool,
 ) -> tunnel_core::overlay::runtime::TunFactory {
     if cfg.ssh_enabled {
         warn!(
@@ -598,12 +601,13 @@ async fn accept_loop(
     mut listener: tunnel_core::overlay::netstack::NsListener,
     port: u16,
     ctx: ServeCtx,
+    local_os_tun_ip: Option<std::net::Ipv4Addr>,
 ) {
     use tracing::info;
 
     info!(port, "ssh: serving the intercepted overlay port");
     while let Some(stream) = listener.accept().await {
-        tokio::spawn(serve_conn(stream, ctx.clone()));
+        tokio::spawn(serve_conn(stream, ctx.clone(), local_os_tun_ip));
     }
     info!(
         port,
@@ -636,7 +640,11 @@ fn build_ctx(cfg: &crate::config::AgentConfig, services: SessionServices) -> Ser
 /// P1 payload, kept for builds without `ssh-server`: prove the path, then get
 /// out of the way. Echoes until EOF so a tester can confirm both directions.
 #[cfg(all(feature = "overlay-netstack", not(feature = "ssh-server")))]
-async fn serve_conn(mut stream: tunnel_core::overlay::netstack::NsTcpStream, _ctx: ServeCtx) {
+async fn serve_conn(
+    mut stream: tunnel_core::overlay::netstack::NsTcpStream,
+    _ctx: ServeCtx,
+    _local_os_tun_ip: Option<std::net::Ipv4Addr>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tracing::info;
 
@@ -1575,6 +1583,11 @@ pub(crate) mod sshd {
         /// us only by clearing WireGuard against a key from our netmap — so it
         /// is what every log line and audit record is keyed on.
         peer: std::net::SocketAddr,
+        /// This host's local OS-TUN overlay IPv4 address when OS-TUN is active
+        /// (`None` in pure userspace netstack mode or non-TUN sessions). Used
+        /// solely to pass sanitized `MESHHARBOR_SFTP_BULK_*` env vars to
+        /// `meshharbord sftp-server` for direct kernel-overlay bulk transfers.
+        local_os_tun_ip: Option<std::net::Ipv4Addr>,
         /// What this session may do, resolved ONCE at authentication. `None`
         /// only before auth — russh does not deliver channel requests until
         /// auth succeeded, so the handlers treat its absence as a refusal
@@ -1678,6 +1691,7 @@ pub(crate) mod sshd {
             Self {
                 ctx,
                 peer,
+                local_os_tun_ip: None,
                 policy: None,
                 shared_stream: false,
                 shared_cancel: Some(generation.cancel.child_token()),
@@ -1707,6 +1721,11 @@ pub(crate) mod sshd {
                 disconnect_handle: Arc::new(std::sync::Mutex::new(None)),
                 revoke_watcher_armed: false,
             }
+        }
+
+        pub(crate) fn with_local_os_tun_ip(mut self, ip: Option<std::net::Ipv4Addr>) -> Self {
+            self.local_os_tun_ip = ip;
+            self
         }
 
         pub(crate) fn new_shared(
@@ -2026,6 +2045,20 @@ pub(crate) mod sshd {
                     .await;
                 let _ = handle.close(channel).await;
                 return Ok(());
+            }
+
+            // Always sanitize bulk-channel env vars so daemon environment never
+            // leaks into sftp-server; populate ONLY for built-in `meshharbord
+            // sftp-server` when OS-TUN is active and both endpoints are valid
+            // same-family MeshHarbor overlay IPs.
+            cmd.env_remove(crate::sftp_builtin::ENV_BULK_BIND_IP)
+                .env_remove(crate::sftp_builtin::ENV_BULK_PEER_IP);
+            if builtin
+                && let Some((bind_ip, peer_ip)) =
+                    super::resolve_sftp_bulk_ips(self.local_os_tun_ip, self.peer.ip())
+            {
+                cmd.env(crate::sftp_builtin::ENV_BULK_BIND_IP, bind_ip.to_string())
+                    .env(crate::sftp_builtin::ENV_BULK_PEER_IP, peer_ip.to_string());
             }
 
             if self.cancellation().is_cancelled() {
@@ -5168,9 +5201,39 @@ fn build_ctx(cfg: &crate::config::AgentConfig, services: SessionServices) -> Ser
     sshd::Ctx::build(cfg, services)
 }
 
+/// Resolve sanitized `(bind_ip, peer_ip)` for `meshharbord sftp-server` direct
+/// kernel-overlay bulk channels.
+///
+/// Returns `Some((bind_ip, peer_ip))` ONLY when OS-TUN is active (`local_os_tun_ip`
+/// is `Some(v4)` inside `100.64.0.0/10`) and `peer_ip` is a valid MeshHarbor overlay
+/// IP (`100.64.0.0/10` or `fd72:6f6f:6d6c::/48`), selecting the matching address
+/// family (deriving local ULA IPv6 via `derive_overlay_v6` for IPv6 peers).
+#[cfg(feature = "ssh-server")]
+pub(crate) fn resolve_sftp_bulk_ips(
+    local_os_tun_ip: Option<std::net::Ipv4Addr>,
+    peer_ip: std::net::IpAddr,
+) -> Option<(std::net::IpAddr, std::net::IpAddr)> {
+    let local_v4 = local_os_tun_ip?;
+    if !crate::sftp_builtin::is_valid_overlay_ip(std::net::IpAddr::V4(local_v4)) {
+        return None;
+    }
+    let peer = crate::sftp_builtin::canonical_ip(peer_ip);
+    let bind = match peer {
+        std::net::IpAddr::V4(_) => std::net::IpAddr::V4(local_v4),
+        std::net::IpAddr::V6(_) => {
+            std::net::IpAddr::V6(tunnel_core::overlay::router::derive_overlay_v6(local_v4))
+        }
+    };
+    crate::sftp_builtin::validate_overlay_bulk_pair(bind, peer)
+}
+
 /// Run the SSH protocol over one intercepted connection.
 #[cfg(all(feature = "overlay-netstack", feature = "ssh-server"))]
-async fn serve_conn(stream: tunnel_core::overlay::netstack::NsTcpStream, ctx: ServeCtx) {
+async fn serve_conn(
+    stream: tunnel_core::overlay::netstack::NsTcpStream,
+    ctx: ServeCtx,
+    local_os_tun_ip: Option<std::net::Ipv4Addr>,
+) {
     use tracing::info;
 
     let peer = stream.peer_addr();
@@ -5183,7 +5246,7 @@ async fn serve_conn(stream: tunnel_core::overlay::netstack::NsTcpStream, ctx: Se
 
     info!(%peer, "ssh: session opening");
     let _live = LiveConnection::open();
-    let handler = sshd::Handler::new(ctx.clone(), peer);
+    let handler = sshd::Handler::new(ctx.clone(), peer).with_local_os_tun_ip(local_os_tun_ip);
     let stream = crate::ssh_shared_stream::CancelStream::new(stream, handler.cancellation());
     match russh::server::run_stream(ctx.config.clone(), stream, handler).await {
         Ok(session) => match session.await {
@@ -9194,5 +9257,54 @@ mod tests {
                 russh::cipher::AES_128_GCM,
             ]
         );
+    }
+
+    #[test]
+    fn resolve_sftp_bulk_ips_requires_os_tun_and_valid_same_family_overlay_ips() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let local_ov = Ipv4Addr::new(100, 65, 72, 10);
+        let peer_ov4: IpAddr = "100.65.72.20".parse().unwrap();
+        let peer_mapped: IpAddr = "::ffff:100.65.72.20".parse().unwrap();
+        let peer_ov6: IpAddr = "fd72:6f6f:6d6c::6441:4814".parse().unwrap();
+        let expected_local_ov6 = IpAddr::V6(tunnel_core::overlay::router::derive_overlay_v6(local_ov));
+
+        // Pure userspace netstack (`None`) never exposes bulk IPs.
+        assert_eq!(crate::ssh::resolve_sftp_bulk_ips(None, peer_ov4), None);
+        assert_eq!(crate::ssh::resolve_sftp_bulk_ips(None, peer_ov6), None);
+
+        // OS-TUN IPv4 + IPv4 peer (including IPv4-mapped IPv6).
+        assert_eq!(
+            crate::ssh::resolve_sftp_bulk_ips(Some(local_ov), peer_ov4),
+            Some((IpAddr::V4(local_ov), peer_ov4))
+        );
+        assert_eq!(
+            crate::ssh::resolve_sftp_bulk_ips(Some(local_ov), peer_mapped),
+            Some((IpAddr::V4(local_ov), peer_ov4))
+        );
+
+        // OS-TUN IPv4 + MeshHarbor ULA IPv6 peer selects derived local ULA IPv6.
+        assert_eq!(
+            crate::ssh::resolve_sftp_bulk_ips(Some(local_ov), peer_ov6),
+            Some((expected_local_ov6, peer_ov6))
+        );
+
+        // Rejects non-overlay local or peer IPs (0.0.0.0, loopback, LAN, public).
+        assert_eq!(
+            crate::ssh::resolve_sftp_bulk_ips(Some(Ipv4Addr::UNSPECIFIED), peer_ov4),
+            None
+        );
+        assert_eq!(
+            crate::ssh::resolve_sftp_bulk_ips(Some(Ipv4Addr::new(192, 168, 1, 2)), peer_ov4),
+            None
+        );
+        for bad_peer in ["0.0.0.0", "127.0.0.1", "192.168.1.5", "1.1.1.1", "::1", "fd00::1"] {
+            let ip: IpAddr = bad_peer.parse().unwrap();
+            assert_eq!(
+                crate::ssh::resolve_sftp_bulk_ips(Some(local_ov), ip),
+                None,
+                "must reject peer {bad_peer}"
+            );
+        }
     }
 }

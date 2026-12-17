@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Mutex;
 
-use super::args::{CpCliArgs, ProgressMode, is_constrained_host};
+use super::args::{CpCliArgs, ProgressMode, StreamsSpec, is_constrained_host};
 use super::endpoint::{
     Endpoint, has_glob_meta, parse_endpoint, remote_join, remote_parent_and_name,
     split_glob_prefix,
@@ -3087,21 +3087,28 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         // Multi-stream ranged download (`--streams auto|1..=8`): for large
         // single-file downloads on non-constrained hosts, open extra
         // independent SFTP sessions so parallel transport flows work-steal
-        // 4 MiB extents into the shared staged `.part` file.
+        // 4 MiB extents into the shared staged `.part` file. When `--streams auto`
+        // and the direct kernel-overlay `bulk-channel` is active, stay on 1
+        // kernel-TCP BBR stream (zero extra SSH grant handshakes).
         let constrained = is_constrained_host();
         let mut extra_sessions_vec: Vec<crate::cpcmd::ConnectedSftp> = Vec::new();
         if !constrained
             && remaining.len() == 1
             && let TransferItemKind::File { size } = planned_items[remaining[0]].kind
         {
-            let desired = args.resolve_download_streams_for(size, constrained);
-            if desired > 1 {
-                let prev_durable = durable_offset_map.get(&remaining[0]).copied().unwrap_or(0);
-                let rem_bytes = size.saturating_sub(prev_durable);
-                let useful = rem_bytes.div_ceil(MULTISTREAM_EXTENT_BYTES).max(1) as usize;
-                let target = desired.min(useful);
-                if target > 1 {
-                    extra_sessions_vec = open_extra_download_sessions(connector, target).await;
+            let will_compress =
+                args.compress && !is_already_compressed_path(&planned_items[remaining[0]].src_path);
+            let bulk_active = session.sftp.can_use_bulk_channel() && !will_compress && bw.is_none();
+            if !(args.streams == StreamsSpec::Auto && bulk_active) {
+                let desired = args.resolve_download_streams_for(size, constrained);
+                if desired > 1 {
+                    let prev_durable = durable_offset_map.get(&remaining[0]).copied().unwrap_or(0);
+                    let rem_bytes = size.saturating_sub(prev_durable);
+                    let useful = rem_bytes.div_ceil(MULTISTREAM_EXTENT_BYTES).max(1) as usize;
+                    let target = desired.min(useful);
+                    if target > 1 {
+                        extra_sessions_vec = open_extra_download_sessions(connector, target).await;
+                    }
                 }
             }
         }
