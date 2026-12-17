@@ -1838,6 +1838,7 @@ pub async fn run(
                         );
                     notify::clear_attention();
                     crate::purge_exit_routes();
+                    let _ = crate::kwg_fastlane::shutdown_active_supervisor().await;
                     let promoted = match &done {
                         Ok(LocalEnd::Promoted { .. }) => true,
                         Ok(LocalEnd::NotFound) => crate::config::read_if_present(
@@ -1890,6 +1891,7 @@ pub async fn run(
                 {
                     notify::clear_attention();
                     crate::purge_exit_routes();
+                    let _ = crate::kwg_fastlane::shutdown_active_supervisor().await;
                     let promoted = !disk_cfg.is_standby();
                     let code = temporary_primary_end_exit_code(ctx.supervision, promoted);
                     info!(
@@ -1937,8 +1939,10 @@ pub async fn run(
                 // structured error within <1 minute.
                 // P5/A2 — a fatal goodbye is a PERMANENT stop (the row is gone);
                 // no restart will run the boot reconciler, so drop any exit-node
-                // split-default now or the host stays blackholed until reboot.
+                // split-default and kernel WG fast-lane now or the host stays
+                // blackholed/leaked until reboot.
                 crate::purge_exit_routes();
+                let _ = crate::kwg_fastlane::shutdown_active_supervisor().await;
                 std::process::exit(watchdog::AGENT_DELETED_EXIT_CODE);
             }
             Err(ConnectError::KeyRotated {
@@ -6900,6 +6904,9 @@ async fn handle_server_msg(
                         let org_key = agent_cfg.org_runtime_key();
                         crate::overlay_cache::delete_cache(remote_cfg.config_path(), &org_key);
                         crate::overlay::drop_runtime_slot(&org_key);
+                        if !agent_cfg.derived_org {
+                            crate::kwg_fastlane::clear_netmap_if_org(&org_key);
+                        }
                     }
                     Err(ConnectError::FatalGoodbye {
                         reason,

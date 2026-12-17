@@ -753,6 +753,9 @@ pub async fn relay_overlay_msg_from_node(
             relay_port,
             advertised_routes,
             route_offer_withheld,
+            kwg_pubkey,
+            kwg_port,
+            kwg_ip,
             ..
         } => {
             handle_overlay_join(
@@ -784,6 +787,9 @@ pub async fn relay_overlay_msg_from_node(
                 relay_port,
                 advertised_routes,
                 route_offer_withheld,
+                kwg_pubkey,
+                kwg_port,
+                kwg_ip,
             )
             .await;
             None
@@ -1236,6 +1242,9 @@ async fn handle_overlay_join(
     relay_port: Option<u16>,
     advertised_routes: Vec<String>,
     route_offer_withheld: Option<String>,
+    kwg_pubkey: Option<String>,
+    kwg_port: Option<u16>,
+    kwg_ip: Option<String>,
 ) {
     let node_ref = ident.node_ref();
     // FR-97 P0b — the device's own words, shown to admins: bounded and kept to
@@ -2021,6 +2030,15 @@ async fn handle_overlay_join(
             debug!(?ident, "overlay: stale connection's join discarded");
             return;
         };
+        let validated_kwg = meshharbor_remote_control::signaling::validate_kwg_advert(
+            &self_node.overlay_ip,
+            kwg_pubkey.as_deref(),
+            kwg_port,
+            kwg_ip.as_deref(),
+        );
+        state
+            .org_relay
+            .set_kwg_advert(network_id, id, validated_kwg);
         crate::org_relay::resolve_and_cache_node_bucket(state, &self_node);
         if let NodeRef::Agent { agent_id } = &self_node.node_ref {
             state.org_relay.note_relay_agent_node(*agent_id, id);
@@ -9016,6 +9034,7 @@ async fn shape_full_netmap_with_preloaded(
             peers.push(p);
         }
     }
+    dedup_netmap_kwg_ips(&self_node.overlay_ip, &mut peers);
     if !lines.roles_read_failed
         && lines.unknown_role == business_isolation::Mode::Warn
         && !peers.is_empty()
@@ -9323,6 +9342,62 @@ fn stamp_row(
             _ => None,
         },
     );
+    let recipient_overlay_ip = recipient.overlay_ip.trim();
+    let recipient_kwg_ip = recipient_overlay_ip
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .and_then(meshharbor_remote_control::signaling::derive_kwg_ipv4)
+        .map(|ip| ip.to_string());
+    if !p.backbone_only
+        && p.reachable
+        && recipient.temporary.is_none()
+        && peer.temporary.is_none()
+        && let Some(peer_id) = peer.id
+        && let Some(adv) = state.org_relay.kwg_advert(peer.network_id, peer_id)
+        && recipient_overlay_ip != adv.ip.as_str()
+        && recipient_kwg_ip.as_deref() != Some(adv.ip.as_str())
+    {
+        p.kwg_pubkey = Some(adv.pubkey);
+        p.kwg_port = Some(adv.port);
+        p.kwg_ip = Some(adv.ip);
+    } else {
+        p.kwg_pubkey = None;
+        p.kwg_port = None;
+        p.kwg_ip = None;
+    }
+}
+
+/// Belt-and-suspenders full-netmap uniqueness guard: ensures no peer row ever
+/// carries a `kwg_ip` matching the recipient's own overlay or derived
+/// `100.126.x.y`, any pre-existing peer's regular `overlay_ip` in `100.126.0.0/16`,
+/// or duplicating another peer row's `kwg_ip` in the same netmap.
+fn dedup_netmap_kwg_ips(self_overlay_ip: &str, peers: &mut [NetmapPeer]) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let trimmed_self = self_overlay_ip.trim();
+    if !trimmed_self.is_empty() {
+        seen.insert(trimmed_self.to_owned());
+    }
+    if let Ok(ov) = trimmed_self.parse::<std::net::Ipv4Addr>()
+        && let Some(self_kwg) = meshharbor_remote_control::signaling::derive_kwg_ipv4(ov)
+    {
+        seen.insert(self_kwg.to_string());
+    }
+    for peer in peers.iter() {
+        let ov = peer.overlay_ip.trim();
+        if !ov.is_empty() {
+            seen.insert(ov.to_owned());
+        }
+    }
+    for peer in peers.iter_mut() {
+        let Some(ref ip) = peer.kwg_ip else {
+            continue;
+        };
+        if !seen.insert(ip.clone()) {
+            peer.kwg_pubkey = None;
+            peer.kwg_port = None;
+            peer.kwg_ip = None;
+        }
+    }
 }
 
 /// A line peer rides its line alone: it is never told to prefer a relay.
@@ -9352,6 +9427,9 @@ fn line_only(mut p: NetmapPeer) -> NetmapPeer {
     p.supports_forced_derp = false;
     p.supports_derp_floor = false;
     p.relay_strategy = None;
+    p.kwg_pubkey = None;
+    p.kwg_port = None;
+    p.kwg_ip = None;
     p
 }
 
@@ -9686,6 +9764,9 @@ fn to_netmap_peer(node: &OverlayNode, reachable: bool) -> NetmapPeer {
         // byte-identical to a pre-P4 server's.
         ingress_rules: None,
         ingress_rules_preview: None,
+        kwg_pubkey: None,
+        kwg_port: None,
+        kwg_ip: None,
     }
 }
 
@@ -13099,5 +13180,81 @@ mod tests {
             .await
             .expect("evicted dispatcher worker must exit promptly without leaking");
         assert!(closed.is_none(), "old channel must close once evicted worker exits");
+    }
+
+    #[test]
+    fn dedup_netmap_kwg_ips_withholds_recipient_and_cross_peer_collisions() {
+        let mk_peer = |overlay_ip: &str, kwg_ip: &str, seed: u8| -> NetmapPeer {
+            use base64::Engine as _;
+            let pk = base64::engine::general_purpose::STANDARD.encode([seed; 32]);
+            serde_json::from_value(serde_json::json!({
+                "node_id": ObjectId::new().to_hex(),
+                "overlay_ip": overlay_ip,
+                "name": format!("p-{seed}"),
+                "wg_public_key": pk,
+                "endpoints": [],
+                "reachable": true,
+                "kwg_pubkey": pk,
+                "kwg_port": 51822,
+                "kwg_ip": kwg_ip,
+            }))
+            .unwrap()
+        };
+
+        let mut peers = vec![
+            // Collides with recipient's own derived 100.126.0.7 (recipient is 100.65.0.7).
+            mk_peer("100.66.0.7", "100.126.0.7", 1),
+            // First peer claiming 100.126.0.8 wins.
+            mk_peer("100.65.0.8", "100.126.0.8", 2),
+            // Second peer from another /16 deriving duplicate 100.126.0.8 must be stripped.
+            mk_peer("100.66.0.8", "100.126.0.8", 3),
+            // Unique peer 100.126.0.9 stays intact.
+            mk_peer("100.65.0.9", "100.126.0.9", 4),
+        ];
+
+        dedup_netmap_kwg_ips("100.65.0.7", &mut peers);
+
+        // Peer 0 collided with recipient -> all kwg_* fields stripped.
+        assert!(peers[0].kwg_ip.is_none());
+        assert!(peers[0].kwg_pubkey.is_none());
+        assert!(peers[0].kwg_port.is_none());
+
+        // Peer 1 kept 100.126.0.8.
+        assert_eq!(peers[1].kwg_ip.as_deref(), Some("100.126.0.8"));
+        assert!(peers[1].kwg_pubkey.is_some());
+        assert_eq!(peers[1].kwg_port, Some(51822));
+
+        // Peer 2 collided with Peer 1 -> all kwg_* fields stripped.
+        assert!(peers[2].kwg_ip.is_none());
+        assert!(peers[2].kwg_pubkey.is_none());
+        assert!(peers[2].kwg_port.is_none());
+
+        // Peer 3 unaffected.
+        assert_eq!(peers[3].kwg_ip.as_deref(), Some("100.126.0.9"));
+        assert_eq!(peers[3].kwg_port, Some(51822));
+
+        // Pre-existing v7.5.0 overlay nodes sitting directly in `100.126.0.0/16` must ALSO
+        // withhold colliding KWG adverts (both recipient match and peer overlay_ip match).
+        let mut mixed = vec![
+            // Legacy peer holding regular overlay_ip 100.126.0.2 (no kwg_* advert).
+            serde_json::from_value::<NetmapPeer>(serde_json::json!({
+                "node_id": ObjectId::new().to_hex(),
+                "overlay_ip": "100.126.0.2",
+                "name": "legacy-126",
+                "wg_public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "endpoints": [],
+                "reachable": true,
+            }))
+            .unwrap(),
+            // Newer peer 100.65.0.2 advertising kwg_ip 100.126.0.2 -> MUST be withheld!
+            mk_peer("100.65.0.2", "100.126.0.2", 5),
+            // Peer advertising recipient's own legacy overlay_ip 100.126.0.10 -> MUST be withheld!
+            mk_peer("100.65.0.10", "100.126.0.10", 6),
+        ];
+        dedup_netmap_kwg_ips("100.126.0.10", &mut mixed);
+        assert!(mixed[1].kwg_ip.is_none());
+        assert!(mixed[1].kwg_pubkey.is_none());
+        assert!(mixed[2].kwg_ip.is_none());
+        assert!(mixed[2].kwg_pubkey.is_none());
     }
 }

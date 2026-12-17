@@ -9068,6 +9068,18 @@ pub const OVERLAY_BLOCK_FIRST_SLOT: u32 = 64;
 /// Number of slots in the `/10` (`2^(22-10)`).
 pub const OVERLAY_BLOCK_SLOT_COUNT: u32 = 1 << (OVERLAY_BLOCK_SLOT_PREFIX as u32 - 10);
 
+/// Reserved slot band for `100.126.0.0/16` (slots `3968..4032`): owned exclusively
+/// by Linux kernel WireGuard fast-lane (`mh-kwg0`) so ordinary overlay IPAM never
+/// carves or leases addresses inside `100.126.0.0/16`.
+pub const OVERLAY_KWG_RESERVED_FIRST_SLOT: u32 = 62 * 64;
+pub const OVERLAY_KWG_RESERVED_END_SLOT: u32 = 63 * 64;
+
+/// Returns `true` iff `[slot, end_slot)` overlaps the reserved `100.126.0.0/16`
+/// kernel WireGuard fast-lane band.
+pub const fn is_reserved_kwg_slot_range(slot: u32, end_slot: u32) -> bool {
+    slot < OVERLAY_KWG_RESERVED_END_SLOT && end_slot > OVERLAY_KWG_RESERVED_FIRST_SLOT
+}
+
 /// Largest block a tenant may be carved (a `/16`, 64 slots, 65 534 hosts).
 pub const OVERLAY_BLOCK_MIN_PREFIX: u8 = 16;
 
@@ -9184,7 +9196,7 @@ pub fn block_cidr_for_slot(slot: u32, slots: u32) -> Option<String> {
         return None;
     }
     let end = slot.checked_add(slots)?;
-    if end > OVERLAY_BLOCK_SLOT_COUNT {
+    if end > OVERLAY_BLOCK_SLOT_COUNT || is_reserved_kwg_slot_range(slot, end) {
         return None;
     }
     let base = OVERLAY_BLOCK_ROOT_BASE.checked_add(slot.checked_mul(OVERLAY_BLOCK_SLOT_SIZE)?)?;
@@ -9204,6 +9216,18 @@ pub fn block_align_slot(after: u32, slots: u32) -> u32 {
         return after;
     }
     after.div_ceil(slots) * slots
+}
+
+/// The lowest buddy-aligned allocatable start at or after `after`, skipping the
+/// reserved `100.126.0.0/16` fast-lane slot band (`[3968..4032)`).
+pub fn block_next_allocatable_slot(after: u32, slots: u32) -> u32 {
+    let candidate = block_align_slot(after, slots);
+    let end = candidate.saturating_add(slots);
+    if is_reserved_kwg_slot_range(candidate, end) {
+        block_align_slot(OVERLAY_KWG_RESERVED_END_SLOT, slots)
+    } else {
+        candidate
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11084,6 +11108,39 @@ mod tests {
         assert_eq!(
             block_cidr_for_slot(OVERLAY_BLOCK_SLOT_COUNT - 1, 1).as_deref(),
             Some("100.127.252.0/22")
+        );
+        // Reserved `100.126.0.0/16` fast-lane band (slots 3968..4032) is never allocatable.
+        assert_eq!(block_cidr_for_slot(OVERLAY_KWG_RESERVED_FIRST_SLOT, 1), None);
+        assert_eq!(block_cidr_for_slot(OVERLAY_KWG_RESERVED_FIRST_SLOT, 64), None);
+        assert_eq!(
+            block_cidr_for_slot(OVERLAY_KWG_RESERVED_END_SLOT - 1, 1),
+            None
+        );
+        assert_eq!(
+            block_cidr_for_slot(OVERLAY_KWG_RESERVED_FIRST_SLOT - 1, 1).as_deref(),
+            Some("100.125.252.0/22")
+        );
+        assert_eq!(
+            block_next_allocatable_slot(OVERLAY_KWG_RESERVED_FIRST_SLOT, 1),
+            OVERLAY_KWG_RESERVED_END_SLOT
+        );
+        assert_eq!(
+            block_next_allocatable_slot(OVERLAY_KWG_RESERVED_FIRST_SLOT - 1, 4),
+            OVERLAY_KWG_RESERVED_END_SLOT
+        );
+        // Pre-existing v7.5.0 blocks inside `100.126.0.0/16` MUST still resolve host ordinals
+        // cleanly so existing enrollments are never permanently blocked or stuck in FIFO loops,
+        // while `derive_kwg_ipv4` disables KWG fast-lane for those addresses.
+        let existing_100_126 = BlockList::single("100.126.0.0/22");
+        assert_eq!(existing_100_126.ip_for_ordinal(2).as_deref(), Some("100.126.0.2"));
+        assert_eq!(existing_100_126.ip_for_ordinal(3).as_deref(), Some("100.126.0.3"));
+        assert_eq!(
+            crate::signaling::derive_kwg_ipv4(std::net::Ipv4Addr::new(100, 126, 0, 2)),
+            None
+        );
+        assert_eq!(
+            overlay_ip("100.64.0.0/10", 61 * 65536 + 7).as_deref(),
+            Some("100.125.0.7")
         );
     }
 

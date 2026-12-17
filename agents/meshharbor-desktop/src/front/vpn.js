@@ -8061,16 +8061,23 @@
     protoTitle.className = 'vpn-drawer-section-title';
     protoTitle.textContent = t('vpn.admin.drawerSectionProtocols', null, 'Ingress Protocols');
     const protoRow = document.createElement('div');
-    protoRow.className = 'vpn-check-grid';
+    protoRow.className = 'vpn-pick-grid';
     for (const proto of VPN_PROTOCOLS) {
-      const lbl = document.createElement('label');
-      lbl.className = 'vpn-check';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = nd.enabled_protocols.includes(proto.id);
-      cb.addEventListener('change', () => {
-        if (cb.checked) {
-          if (!nd.enabled_protocols.includes(proto.id)) nd.enabled_protocols.push(proto.id);
+      const selected = nd.enabled_protocols.includes(proto.id);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'vpn-pick-chip' + (selected ? ' is-selected' : '');
+      chip.setAttribute('role', 'checkbox');
+      chip.setAttribute('aria-checked', selected ? 'true' : 'false');
+      const span = document.createElement('span');
+      span.className = 'vpn-pick-label';
+      span.textContent = proto.label;
+      chip.appendChild(span);
+      if (selected) chip.appendChild(createCheckmarkSvg());
+      chip.addEventListener('click', () => {
+        const nowOn = !nd.enabled_protocols.includes(proto.id);
+        if (nowOn) {
+          nd.enabled_protocols.push(proto.id);
           if (!nd.vpn_endpoints.some((e) => e.protocol === proto.id)) {
             nd.vpn_endpoints.push({ protocol: proto.id, port: proto.defaultPort });
           }
@@ -8078,13 +8085,14 @@
           nd.enabled_protocols = nd.enabled_protocols.filter((p) => p !== proto.id);
           nd.vpn_endpoints = nd.vpn_endpoints.filter((e) => e.protocol !== proto.id);
         }
+        chip.className = 'vpn-pick-chip' + (nowOn ? ' is-selected' : '');
+        chip.setAttribute('aria-checked', nowOn ? 'true' : 'false');
+        chip.replaceChildren(span);
+        if (nowOn) chip.appendChild(createCheckmarkSvg());
         markAdminDraftDirty(nd);
         if (resetDraftBtn) resetDraftBtn.disabled = false;
       });
-      const span = document.createElement('span');
-      span.textContent = proto.label;
-      lbl.append(cb, span);
-      protoRow.appendChild(lbl);
+      protoRow.appendChild(chip);
     }
     protoSec.append(protoTitle, protoRow);
     body.appendChild(protoSec);

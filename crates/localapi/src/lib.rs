@@ -2826,6 +2826,17 @@ pub enum Response {
         /// (`meshharbor-pty@v1`). Additive; older daemons omit it (`false`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resume: bool,
+        /// MeshHarbor v7.6 — local Linux kernel WireGuard fast-lane interface
+        /// name (e.g. `"mh-kwg0"`) when THIS daemon confirms an active, routed
+        /// fast-lane peer entry for `address`. Absent when unavailable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kwg_ifname: Option<String>,
+        /// Local `100.126.x.y` fast-lane source address assigned to `kwg_ifname`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kwg_local_ip: Option<String>,
+        /// Target peer `100.126.x.y` fast-lane address installed on `kwg_ifname`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kwg_peer_ip: Option<String>,
     },
     /// FR-84 D4 — answer to [`Request::EncoderCaps`].
     EncoderCaps(EncoderCapsSummary),

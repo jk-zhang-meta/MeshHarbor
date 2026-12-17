@@ -59,7 +59,7 @@ parking_lot = { workspace = true, optional = true }
 # Cheap to add: this crate's lib is CLI glue over tunnel-core + remote-control,
 # both of which are already in the graph above.
 meshharbor-cli = { path = "../meshharbor-cli" }
-zeroize = { workspace = true, optional = true }
+zeroize = { workspace = true }
 
 # Async + networking
 tokio = { workspace = true }
@@ -856,7 +856,7 @@ overlay-netstack = ["meshharbor-tunnel-core/overlay-netstack", "meshharbor-node-
 # p256 0.14 vs 0.13, sha2 0.11 vs 0.10), so the binary really does carry a
 # second, parallel primitive stack and ~99 extra crates. That is the honest
 # price of the feature and the reason it is opt-in per build.
-ssh-server = ["dep:russh", "dep:russh-sftp", "dep:flate2", "dep:zeroize", "overlay-netstack"]
+ssh-server = ["dep:russh", "dep:russh-sftp", "dep:flate2", "overlay-netstack"]
 
 # Unified Smart Mesh VPN client / local proxy / router gateway (lean: ZERO serde_yaml, ZERO webrtc).
 vpn-client = [

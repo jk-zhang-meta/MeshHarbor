@@ -172,4 +172,19 @@ describe('FR-111 P4b-2 the layout editor', () => {
     await by(w, 'rc-tpe-delete').trigger('click')
     expect(w.emitted('delete-mine')?.[0]).toEqual([mine.id])
   })
+
+  it('uses an accessible switch instead of raw checkbox for row stacking', async () => {
+    const { w } = mountEditor()
+    await by(w, 'rc-tpe-new').trigger('click')
+    expect(w.findAll('input[type="checkbox"]')).toHaveLength(0)
+    const sw = by(w, 'rc-tpe-stack-0')
+    expect(sw.attributes('role')).toBe('switch')
+    expect(sw.attributes('aria-checked')).toBe('false')
+    await sw.trigger('click')
+    expect(sw.attributes('aria-checked')).toBe('true')
+    await by(w, 'rc-tpe-save-mine').trigger('click')
+    const saved = w.emitted('save-mine')?.[0]?.[0] as TouchPreset
+    const row = saved.controls[0] as Extract<TouchPreset['controls'][number], { kind: 'row' }>
+    expect(row.dir).toBe('column')
+  })
 })

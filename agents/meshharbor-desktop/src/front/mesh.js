@@ -211,9 +211,11 @@
       const offline = nodes.filter((n) => !n.online).length;
       const items = CARRIERS.map((c) => {
         const label = document.createElement('label');
-        label.className = 'mesh-filter';
+        label.className = 'mesh-filter vpn-switch-label vpn-switch-compact';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
+        cb.className = 'vpn-switch-input';
+        cb.setAttribute('role', 'switch');
         cb.checked = shown.has(c.key);
         cb.dataset.carrier = c.key;
         cb.addEventListener('change', () => {
@@ -221,25 +223,33 @@
           else shown.delete(c.key);
           draw();
         });
+        const track = document.createElement('span');
+        track.className = 'vpn-switch-track';
+        track.setAttribute('aria-hidden', 'true');
         const dot = document.createElement('span');
         dot.className = 'mesh-dot c-' + c.key;
         const count = document.createElement('span');
         count.className = 'muted';
         count.textContent = ' ' + (counts[c.key] || 0);
-        label.append(cb, dot, document.createTextNode(t(c.labelKey, null, c.label)), count);
+        label.append(cb, track, dot, document.createTextNode(t(c.labelKey, null, c.label)), count);
         return label;
       });
       const off = document.createElement('label');
-      off.className = 'mesh-filter mesh-filter-offline';
+      off.className = 'mesh-filter mesh-filter-offline vpn-switch-label vpn-switch-compact';
       const cb = document.createElement('input');
       cb.type = 'checkbox';
+      cb.className = 'vpn-switch-input';
+      cb.setAttribute('role', 'switch');
       cb.checked = showOffline;
       cb.dataset.role = 'offline';
       cb.addEventListener('change', () => {
         showOffline = cb.checked;
         draw();
       });
-      off.append(cb, document.createTextNode(t('dv.mesh.offlineDevices', { n: offline }, 'Offline devices (' + offline + ')')));
+      const offTrack = document.createElement('span');
+      offTrack.className = 'vpn-switch-track';
+      offTrack.setAttribute('aria-hidden', 'true');
+      off.append(cb, offTrack, document.createTextNode(t('dv.mesh.offlineDevices', { n: offline }, 'Offline devices (' + offline + ')')));
       opts.controls.replaceChildren(...items, off);
     }
 

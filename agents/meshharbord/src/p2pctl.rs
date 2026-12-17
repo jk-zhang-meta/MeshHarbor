@@ -2065,18 +2065,39 @@ pub async fn ssh_session_offline(
                 expires_at_ms,
                 error,
                 two_factor,
-            }) => Response::SshSession {
-                request_id,
-                node: node.to_string(),
-                address,
-                port,
-                host_pubkey,
-                grant_id,
-                expires_at_ms,
-                error,
-                two_factor,
-                resume: false,
-            },
+            }) => {
+                let (kwg_ifname, kwg_local_ip, kwg_peer_ip) = if error.is_none()
+                    && let Some(peer_ip) = address
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                {
+                    match crate::kwg_fastlane::active_peer_endpoint(org_key, peer_ip) {
+                        Some((ifname, local_ip, target_kwg_ip)) => (
+                            Some(ifname),
+                            Some(local_ip.to_string()),
+                            Some(target_kwg_ip.to_string()),
+                        ),
+                        None => (None, None, None),
+                    }
+                } else {
+                    (None, None, None)
+                };
+                Response::SshSession {
+                    request_id,
+                    node: node.to_string(),
+                    address,
+                    port,
+                    host_pubkey,
+                    grant_id,
+                    expires_at_ms,
+                    error,
+                    two_factor,
+                    resume: false,
+                    kwg_ifname,
+                    kwg_local_ip,
+                    kwg_peer_ip,
+                }
+            }
             Ok(P2pResp::Error { message, .. }) => Response::Error { message },
             Ok(_) => Response::Error {
                 message: "unexpected response from peer on p2pctl".into(),
@@ -2521,6 +2542,9 @@ mod tests {
             agent_id: Some(meshharbor_id::ObjectId::new()),
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         };
         update_tenant_directory(

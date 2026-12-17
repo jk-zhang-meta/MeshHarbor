@@ -2090,6 +2090,22 @@ async fn relay_listener_changed(rx: &mut Option<watch::Receiver<Option<u16>>>) -
     }
 }
 
+/// Await one coalesced kernel WireGuard fast-lane advertisement transition.
+async fn kwg_advert_changed(
+    rx: &mut Option<watch::Receiver<Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>>>,
+) -> bool {
+    match rx.as_mut() {
+        Some(receiver) => match receiver.changed().await {
+            Ok(()) => true,
+            Err(_) => {
+                *rx = None;
+                false
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
 /// Creates the TUN once the node's overlay IP is known. Production
 /// returns `SystemTun`; tests return a mock. Boxed so the runtime stays
 /// device-agnostic. Args: `(self_ip, netmask, mtu)`.
@@ -3175,6 +3191,13 @@ pub struct OverlayRuntime {
     spray_locals: std::sync::Mutex<HashSet<std::net::SocketAddr>>,
     /// Actual daemon listener lifetime; never inferred from environment.
     relay_listener_readiness: Option<watch::Receiver<Option<u16>>>,
+    /// MeshHarbor v7.6 — live kernel WireGuard fast-lane (`mh-kwg0`) advertisement
+    /// published ONLY once `fabricd` reports `condition == "ready"`.
+    kwg_advert_readiness:
+        Option<watch::Receiver<Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>>>,
+    /// MeshHarbor v7.6 — fail-closed callback invoked when the offline continuity
+    /// lease expires so auxiliary data planes (e.g. `mh-kwg0`) clear immediately.
+    on_lease_expired: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Phase 1 — subnet CIDRs this node advertises as a router (from config).
     /// Sent in the join; the server gates them behind admin approval.
     advertised_routes: Vec<String>,
@@ -3531,6 +3554,8 @@ impl OverlayRuntime {
             path_trial_managed: std::sync::Mutex::new(HashSet::new()),
             spray_locals: std::sync::Mutex::new(HashSet::new()),
             relay_listener_readiness: None,
+            kwg_advert_readiness: None,
+            on_lease_expired: None,
             exit_node: None,
             exit_server_ips: Vec::new(),
             netstack_socks: None,
@@ -3580,6 +3605,8 @@ impl OverlayRuntime {
             path_trial_managed: std::sync::Mutex::new(HashSet::new()),
             spray_locals: std::sync::Mutex::new(HashSet::new()),
             relay_listener_readiness: None,
+            kwg_advert_readiness: None,
+            on_lease_expired: None,
             exit_node: None,
             exit_server_ips: Vec::new(),
             netstack_socks: None,
@@ -3807,6 +3834,23 @@ impl OverlayRuntime {
         self
     }
 
+    /// Inject the daemon's live kernel WireGuard fast-lane (`mh-kwg0`)
+    /// advertisement watch channel (primary org only).
+    pub fn with_kwg_advert_readiness(
+        mut self,
+        readiness: watch::Receiver<Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>>,
+    ) -> Self {
+        self.kwg_advert_readiness = Some(readiness);
+        self
+    }
+
+    /// Register a callback invoked when the offline continuity lease expires
+    /// while control-WS is detached so auxiliary data planes fail closed immediately.
+    pub fn with_on_lease_expired(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_lease_expired = Some(cb);
+        self
+    }
+
     /// Configure atomic on-disk persistence for local network-keyed edge relay
     /// demotions.
     pub fn with_relay_demotion_path(mut self, path: std::path::PathBuf) -> Self {
@@ -3819,6 +3863,15 @@ impl OverlayRuntime {
         // A dead publisher is not readiness; a watch retains its last value.
         rx.has_changed().ok()?;
         (*rx.borrow()).filter(|port| *port != 0)
+    }
+
+    fn ready_kwg_advert(&self) -> Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert> {
+        if !self.org_primary {
+            return None;
+        }
+        let rx = self.kwg_advert_readiness.as_ref()?;
+        rx.has_changed().ok()?;
+        rx.borrow().clone().filter(|adv| adv.port > 0)
     }
 
     /// Rebuild + publish the [`OverlayView`] if a LocalAPI receiver is wired.
@@ -4370,6 +4423,10 @@ impl OverlayRuntime {
             advertised_routes: self.advertised_routes.clone(),
             // FR-97 P0b — and, when we withheld them, why.
             route_offer_withheld: self.route_offer_withheld.clone(),
+            // MeshHarbor v7.6 — optional kernel WG fast-lane advertisement.
+            kwg_pubkey: self.ready_kwg_advert().map(|a| a.pubkey),
+            kwg_port: self.ready_kwg_advert().map(|a| a.port),
+            kwg_ip: self.ready_kwg_advert().map(|a| a.ip),
         }
     }
 
@@ -4413,6 +4470,13 @@ impl OverlayRuntime {
         // Listener readiness is independent of the control WS lifetime. Keep
         // one coalescing watch subscription; no polling task or per-event queue.
         let mut listener_changes = self.relay_listener_readiness.clone();
+        // Only the primary org runtime may subscribe to kernel WG fast-lane
+        // readiness changes; secondary orgs never advertise `kwg_*`.
+        let mut kwg_changes = if self.org_primary {
+            self.kwg_advert_readiness.clone()
+        } else {
+            None
+        };
 
         if self
             .outbound
@@ -4446,6 +4510,13 @@ impl OverlayRuntime {
         ) = loop {
             let event = tokio::select! {
                 changed = relay_listener_changed(&mut listener_changes) => {
+                    if changed {
+                        pre_join_retry = None;
+                        let _ = self.outbound.send(self.make_join(advertised.clone())).await;
+                    }
+                    continue;
+                }
+                changed = kwg_advert_changed(&mut kwg_changes) => {
                     if changed {
                         pre_join_retry = None;
                         let _ = self.outbound.send(self.make_join(advertised.clone())).await;
@@ -5662,6 +5733,36 @@ impl OverlayRuntime {
                         }
                     }
                 }
+                changed = kwg_advert_changed(&mut kwg_changes) => {
+                    if changed {
+                        post_join_retry = None;
+                        if self.outbound.send(self.make_join(advertised.clone())).await.is_err() {
+                            warn!("overlay: kwg fast-lane readiness rejoin send failed; normal reattach will retry");
+                        } else {
+                            if srflx_keepalive.is_some() {
+                                srflx_reattach_tx.send_modify(|n| *n += 1);
+                            } else if !srflx_advertised.is_empty() {
+                                let _ = self
+                                    .outbound
+                                    .send(ClientMsg::OverlaySrflx {
+                                        candidates: srflx_advertised.clone(),
+                                        nat: srflx_my_nat.clone(),
+                                        udp_dialer_ok: Some(super::dialer::advertised_dialer_ok()),
+                                    })
+                                    .await;
+                            }
+                            if let Some(r) = relay.as_mut() {
+                                let _ = r.forget_ungranted_pending();
+                                let _ = self
+                                    .outbound
+                                    .send(ClientMsg::OverlayEndpoints {
+                                        candidates: r.all_endpoints(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
                 Ok(()) = backbone_ep_rx.changed() => {
                     // Refresh `backbone_probe_targets` immediately when `PeerRelayServe`
                     // advertises updated/replacement backbone endpoints without triggering
@@ -6378,6 +6479,9 @@ impl OverlayRuntime {
                         }
                         if dl.is_some_and(|at| Instant::now() >= at) {
                             offline_continuity_expired = true;
+                            if let Some(ref cb) = self.on_lease_expired {
+                                cb();
+                            }
                             warn!(
                                 detached_ms = control_detached_at.map(|d| d.elapsed().as_millis()).unwrap_or(0),
                                 "overlay: offline continuity lease expired while control-WS detached — failing closed and evicting installed peers until authoritative Netmap"
@@ -6437,6 +6541,9 @@ impl OverlayRuntime {
                         && !offline_continuity_expired
                     {
                         offline_continuity_expired = true;
+                        if let Some(ref cb) = self.on_lease_expired {
+                            cb();
+                        }
                         warn!(
                             detached_ms = control_detached_at.map(|d| d.elapsed().as_millis()).unwrap_or(0),
                             "overlay: offline continuity lease expired while control-WS detached — failing closed and evicting installed peers until authoritative Netmap"
@@ -9514,6 +9621,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         };
         let base = mk(
@@ -9931,6 +10041,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         }
     }
@@ -10133,6 +10246,9 @@ mod tests {
                 agent_id: None,
                 ingress_rules: None,
                 ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
                 backbone_only: false,
             },
         );
@@ -13433,6 +13549,9 @@ mod tests {
                 agent_id: None,
                 ingress_rules: None,
                 ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
                 backbone_only: false,
             }
         }
@@ -13698,6 +13817,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         }
     }
@@ -14359,6 +14481,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
         };
 
         // 1. Peer Y delta (epoch = 105) arrives FIRST at auth_revision = 5.
@@ -14750,6 +14875,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         }
     }
@@ -14929,6 +15057,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         };
         let strs: Vec<String> = exit_peer_allowed_ips(&exit)
@@ -16123,6 +16254,187 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn secondary_org_ignores_kwg_readiness_flips_while_primary_rejoins_and_preserves_endpoints()
+    {
+        use meshharbor_remote_control::signaling::KwgFastlaneAdvert;
+
+        let sample_adv = KwgFastlaneAdvert {
+            pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+            port: 51822,
+            ip: "100.126.0.7".into(),
+        };
+
+        // 1. Secondary org (`org_primary == false`) MUST NOT advertise KWG or re-join on KWG flips.
+        {
+            let (out_tx, mut out_rx) = mpsc::channel(8);
+            let (evt_tx, evt_rx) = mpsc::channel(8);
+            let (kwg_tx, kwg_rx) = watch::channel(None);
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let links = Arc::new(LoopbackLinks {
+                dst: socket.local_addr().unwrap(),
+                sock: socket,
+            });
+            let tf: TunFactory =
+                Box::new(|_, _, _| panic!("pre-netmap secondary test must not create TUN"));
+            let rt = OverlayRuntime::new(WgKeypair::generate(), out_tx, links, tf, 1280)
+                .with_org_primary(false)
+                .with_kwg_advert_readiness(kwg_rx);
+            let task = tokio::spawn(rt.run(evt_rx, vec![]));
+
+            let first = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                first,
+                ClientMsg::OverlayJoin {
+                    kwg_pubkey: None,
+                    kwg_port: None,
+                    kwg_ip: None,
+                    ..
+                }
+            ));
+
+            kwg_tx.send_replace(Some(sample_adv.clone()));
+            let extra = tokio::time::timeout(Duration::from_millis(150), out_rx.recv()).await;
+            assert!(
+                extra.is_err(),
+                "secondary org must NOT emit OverlayJoin on KWG readiness change: {extra:?}"
+            );
+            drop(evt_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+
+        // 2. Primary org post-netmap KWG readiness flip MUST emit OverlayJoin with KWG metadata
+        //    AND immediately replay `OverlayEndpoints` (so TURN candidates are not wiped).
+        {
+            let (out_tx, mut out_rx) = mpsc::channel(32);
+            let (evt_tx, evt_rx) = mpsc::channel(16);
+            let (kwg_tx, kwg_rx) = watch::channel(None);
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kept_c = Arc::clone(&kept);
+            let tun_factory: TunFactory = Box::new(move |_ip, _mask, _mtu| {
+                let (tun_mock, inj, del) = MockTun::new();
+                kept_c.lock().unwrap().push((inj, del));
+                Ok(tun_mock as Arc<dyn TunIo>)
+            });
+            let rt = OverlayRuntime::new_relay(WgKeypair::generate(), out_tx, tun_factory, 1280)
+                .with_org_primary(true)
+                .with_kwg_advert_readiness(kwg_rx);
+            let task = tokio::spawn(rt.run(evt_rx, vec![]));
+
+            let first = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(first, ClientMsg::OverlayJoin { kwg_ip: None, .. }));
+
+            // Deliver initial Netmap so the runtime enters the main loop with `relay: Some(...)`.
+            evt_tx
+                .send(OverlayEvent::Netmap {
+                    self_ip: "100.65.0.7".into(),
+                    network: net(),
+                    peers: vec![],
+                    org_relay_discovery: false,
+                    path_trial_v1: false,
+                })
+                .await
+                .unwrap();
+
+            // Drain any immediate startup messages (e.g. OverlayNetmapAck).
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            while out_rx.try_recv().is_ok() {}
+
+            // Flip KWG readiness -> must emit OverlayJoin with KWG advert AND OverlayEndpoints replay!
+            kwg_tx.send_replace(Some(sample_adv.clone()));
+            let mut saw_kwg_join = false;
+            let mut saw_endpoints_replay = false;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && !(saw_kwg_join && saw_endpoints_replay) {
+                if let Ok(Some(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+                {
+                    match msg {
+                        ClientMsg::OverlayJoin {
+                            kwg_pubkey,
+                            kwg_port,
+                            kwg_ip,
+                            ..
+                        } if kwg_pubkey.as_deref() == Some(sample_adv.pubkey.as_str())
+                            && kwg_port == Some(51822)
+                            && kwg_ip.as_deref() == Some("100.126.0.7") =>
+                        {
+                            saw_kwg_join = true;
+                        }
+                        ClientMsg::OverlayEndpoints { .. } => {
+                            saw_endpoints_replay = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(saw_kwg_join, "primary org must emit OverlayJoin with KWG advert");
+            assert!(
+                saw_endpoints_replay,
+                "primary org KWG readiness rejoin must replay OverlayEndpoints to preserve TURN endpoints"
+            );
+
+            drop(evt_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_continuity_lease_expiry_fires_on_lease_expired_callback() {
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let (evt_tx, evt_rx) = mpsc::channel(16);
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept_c = Arc::clone(&kept);
+        let tun_factory: TunFactory = Box::new(move |_ip, _mask, _mtu| {
+            let (tun_mock, inj, del) = MockTun::new();
+            kept_c.lock().unwrap().push((inj, del));
+            Ok(tun_mock as Arc<dyn TunIo>)
+        });
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expired_c = expired.clone();
+
+        let rt = OverlayRuntime::new_relay(WgKeypair::generate(), out_tx, tun_factory, 1280)
+            .with_org_primary(true)
+            .with_on_lease_expired(Arc::new(move || {
+                expired_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        let task = tokio::spawn(rt.run(evt_rx, vec![]));
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap();
+
+        // Cold-boot via CachedNetmap with a crisp 80ms remaining TTL so we don't mutate process env.
+        evt_tx
+            .send(OverlayEvent::CachedNetmap {
+                self_ip: "100.65.0.7".into(),
+                network: Box::new(net()),
+                peers: vec![],
+                learned_endpoints: std::collections::BTreeMap::new(),
+                remaining_ttl: Some(Duration::from_millis(80)),
+            })
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !expired.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            expired.load(std::sync::atomic::Ordering::SeqCst),
+            "on_lease_expired callback must fire immediately when offline continuity lease expires"
+        );
+
+        drop(evt_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    }
 }
 
 #[cfg(test)]
@@ -17010,6 +17322,9 @@ mod org_upgrade_tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         }
     }
@@ -18285,6 +18600,9 @@ mod org_upgrade_tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
         };
         let mk_net = |rev: u64| OverlayNetworkInfo {
             cidr: "100.64.0.0/10".into(),
@@ -18790,6 +19108,9 @@ mod org_upgrade_tests {
             agent_id: None,
             ingress_rules: Some(vec![]),
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
         };
         let peer_revoked = NetmapPeer {
             node_id: nid_revoked,
@@ -18820,6 +19141,9 @@ mod org_upgrade_tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
         };
 
         // 1. Cold boot from CachedNetmap brings up TUN + publishes both peers as online

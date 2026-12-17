@@ -850,6 +850,9 @@ mod tests {
             agent_id: None,
             ingress_rules: Some(vec![]),
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
         }
     }
 

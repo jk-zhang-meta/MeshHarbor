@@ -11,18 +11,16 @@ use serde::{Deserialize, Serialize};
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
 
 /// Require `MANAGE_ROLES` for role administration, returning the caller's own
-/// combined mask so the escalation guard below doesn't re-query it. Doubles as
-/// the membership check — `get_member_permissions` returns `Forbidden` for a
-/// non-member; `owner`/admin pass via the `ADMINISTRATOR` bypass in `has`.
+/// combined mask so the escalation guard below doesn't re-query it.
+/// Platform SuperAdmins hold effective `ADMINISTRATOR` across active tenants;
+/// non-members receive `NotAMember`.
 async fn require_manage_roles(
     state: &Core,
     tenant_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<u64, ApiError> {
-    let perms = state
-        .tenants
-        .get_member_permissions(tenant_id, user_id)
-        .await?;
+    let perms =
+        meshharbor_core::guards::effective_member_permissions(state, tenant_id, user_id).await?;
     if !permissions::has(perms, permissions::MANAGE_ROLES) {
         return Err(ApiError::Forbidden(
             "Missing MANAGE_ROLES permission".to_string(),
@@ -133,9 +131,7 @@ pub async fn list(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state, tid, auth.user_id).await?;
 
     let roles = state.roles.find_for_tenant(tid).await?;
     let response: Vec<RoleResponse> = roles.into_iter().map(to_response).collect();

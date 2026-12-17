@@ -271,9 +271,10 @@
       box.appendChild(legend);
       for (const item of group.items) {
         const row = document.createElement('label');
-        row.className = 'inv-feat-row';
+        row.className = 'inv-feat-row vpn-switch-label vpn-switch-compact';
         const input = document.createElement('input');
         input.type = 'checkbox';
+        input.className = 'vpn-switch-input';
         // Default for new invite: Remote support (view+control+clipboard+files)
         // when `initial === null` — or exact booleans when editing existing grant.
         input.checked =
@@ -281,9 +282,11 @@
             ? ['desktop_view', 'desktop_control', 'clipboard', 'files'].includes(item.name)
             : initial[item.name] === true;
         inputs[item.name] = input;
+        const track = document.createElement('span');
+        track.className = 'vpn-switch-track';
         const txt = document.createElement('span');
         txt.textContent = t(item.labelKey, null, item.fallback);
-        row.append(input, txt);
+        row.append(input, track, txt);
         if (item.riskKey) {
           const badge = document.createElement('span');
           badge.className = 'chip chip-warn inv-risk-chip';

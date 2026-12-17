@@ -6294,6 +6294,16 @@ async fn run_cmd(
             shutdown_rx.clone(),
         )
         .await;
+    // MeshHarbor v7.6 — Linux kernel WireGuard fast-lane (`mh-kwg0` on `100.126.x.y/32`)
+    // orchestrated via local `fabricd` `/v1/wg/interfaces`. Strictly inert (`None`) on
+    // non-Linux, non-root, constrained/router hosts, or hosts without `wireguard.ko`.
+    let kwg_data_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/meshharbor"));
+    let kwg_fastlane_sup =
+        meshharbord::kwg_fastlane::start(kwg_data_dir, shutdown_rx.clone()).await;
     let mut primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
         .with_renewal(token_renewal)
         .with_supervision(supervision)
@@ -7026,6 +7036,7 @@ async fn run_cmd(
         let rc_sessions_primary = rc_sessions.clone();
         let primary_retire_check = primary_retire_rx.clone();
         let mut retire_watch = primary_retire_rx;
+        let kwg_fastlane_sup_retire = kwg_fastlane_sup.clone();
         async move {
             struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
             impl<T> Drop for AbortOnDrop<T> {
@@ -7112,9 +7123,19 @@ async fn run_cmd(
             };
             inner_guard.0 = None;
             drop(_bridge);
-            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-            if *primary_retire_check.borrow() && !primary_org_key.is_empty() {
-                meshharbord::overlay::drop_runtime_slot(&primary_org_key);
+            if *primary_retire_check.borrow() {
+                #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                if !primary_org_key.is_empty() {
+                    meshharbord::overlay::drop_runtime_slot(&primary_org_key);
+                }
+                meshharbord::kwg_fastlane::clear_netmap();
+                if let Some(ref sup) = kwg_fastlane_sup_retire {
+                    if !sup.shutdown().await {
+                        tracing::warn!(
+                            "primary retirement: kwg_fastlane teardown did not confirm mh-kwg0 deletion"
+                        );
+                    }
+                }
             }
             let _ = primary_drained_tx.send(true);
             // If primary signaling stopped ONLY because the primary enrollment
@@ -7266,6 +7287,13 @@ async fn run_cmd(
                     if let Some(ref sup) = public_ingress_sup {
                         sup.shutdown().await;
                     }
+                    if let Some(ref sup) = kwg_fastlane_sup {
+                        if !sup.shutdown().await {
+                            tracing::warn!(
+                                "signaling exit: kwg_fastlane teardown did not confirm mh-kwg0 deletion"
+                            );
+                        }
+                    }
                     vpn_mgr.shutdown().await;
                     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                     meshharbord::overlay_cache::flush_pending_for_shutdown().await;
@@ -7361,6 +7389,11 @@ async fn run_cmd(
     localapi_task.abort();
     if let Some(ref sup) = public_ingress_sup {
         sup.shutdown().await;
+    }
+    if let Some(ref sup) = kwg_fastlane_sup {
+        if !sup.shutdown().await {
+            tracing::warn!("shutdown: kwg_fastlane teardown did not confirm mh-kwg0 deletion");
+        }
     }
     vpn_mgr.shutdown().await;
     #[cfg(target_os = "macos")]

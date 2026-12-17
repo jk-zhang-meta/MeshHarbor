@@ -77,6 +77,13 @@ pub fn is_valid_route_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
+/// Validates that a HarborFabric control-plane resource identifier (`interface_id`,
+/// `peer_id`, `route_id`, etc.) safely round-trips through REST path segments.
+/// Matches `fabric_proto::is_valid_resource_id` byte-for-byte.
+pub fn is_valid_resource_id(id: &str) -> bool {
+    is_valid_route_id(id)
+}
+
 fn sanitize_route_segment(raw: &str, max_len: usize, fallback: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(max_len));
     let mut prev_dash = false;
@@ -699,6 +706,124 @@ pub struct HealthResponse {
 pub struct ApiErrorResponse {
     pub code: String,
     pub error: String,
+}
+
+/// Generic result of deleting a named HarborFabric Phase 2 control-plane resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteResourceResponse {
+    #[serde(alias = "id")]
+    pub resource_id: String,
+    pub removed: bool,
+}
+
+// ============================================================================
+// Phase 2: Kernel WireGuard Backbone v1 DTOs (`/v1/wg/interfaces`)
+// ============================================================================
+
+/// Declarative kernel WireGuard interface upsert request (`PUT /v1/wg/interfaces/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertWgInterfaceRequest {
+    pub business_id: String,
+    /// Linux WireGuard interface name (e.g. `"mh-kwg0"`, <= 15 ASCII bytes).
+    pub ifname: String,
+    /// Path to a host `0600` private-key file (raw keys are NEVER returned in responses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_file: Option<String>,
+    /// Interface IP addresses in CIDR form (e.g. `["100.126.0.7/32"]`).
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fwmark: Option<u32>,
+    /// Optimistic concurrency generation (conflict check enforced when > 0).
+    #[serde(default)]
+    pub generation: u64,
+    /// When `true`, `fabricd` installs `rtnetlink` host/prefix routes for peer `allowed_ips`.
+    #[serde(default)]
+    pub install_routes: bool,
+    /// Optional preferred source IPv4/IPv6 (`RTA_PREFSRC`) stamped onto installed routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_src: Option<String>,
+}
+
+/// Declarative WireGuard peer upsert request (`PUT /v1/wg/interfaces/{id}/peers/{peer_id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertWgPeerRequest {
+    pub business_id: String,
+    /// Base64-encoded WireGuard Curve25519 public key.
+    pub public_key: String,
+    /// Optional path to a host `0600` preshared-key file (NEVER returned in any response DTO).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key_file: Option<String>,
+    /// Optional peer UDP endpoint (`ip:port` or `host:port`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Allowed routed CIDRs for this peer (e.g. `["100.126.0.8/32"]`).
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u16>,
+    /// Optional caller-declared reachability link policy governing this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligible_link: Option<EligibleLink>,
+    /// Optional logical destination carrier node ID for Carrier FIB authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    /// When `true`, explicitly bypasses carrier-aware routing graph enforcement for this peer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub operator_override: bool,
+}
+
+/// Sanitized WireGuard peer runtime statistics view (NEVER includes keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgPeerStatsView {
+    pub peer_id: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    #[serde(default)]
+    pub last_handshake_unix: Option<u64>,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub keepalive_secs: Option<u16>,
+}
+
+/// Sanitized kernel WireGuard interface status and peer telemetry view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgInterfaceStatusResponse {
+    pub interface_id: String,
+    pub business_id: String,
+    pub ifname: String,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub desired_generation: u64,
+    #[serde(default)]
+    pub observed_generation: u64,
+    /// Reconciliation condition (`"ready" | "reconciling" | "degraded" | "hard_stopped" | "simulated"`).
+    pub condition: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Number of L3 `rtnetlink` peer routes currently installed for this interface.
+    #[serde(default)]
+    pub routes_installed: usize,
+    /// Whether the kernel WG interface is currently hard-stopped by carrier quota enforcement.
+    #[serde(default)]
+    pub hard_stopped: bool,
+    #[serde(default)]
+    pub peers: Vec<WgPeerStatsView>,
 }
 
 // ============================================================================
@@ -2253,8 +2378,48 @@ mod unix_impl {
                     live_routes,
                     protected_ids,
                 } => {
+                    // Evict any locally cached in-scope route that vanished from `fabricd`'s
+                    // live listing (or drifted in protocol/target) so Step 2 immediately
+                    // re-registers it instead of treating the stale cache entry as healthy.
+                    let live_by_id: HashMap<&str, &ListedFabricRoute> = live_routes
+                        .iter()
+                        .filter(|r| !protected_ids.contains(&r.route_id))
+                        .map(|r| (r.route_id.as_str(), r))
+                        .collect();
+                    let evicted_ids: Vec<String> = inner
+                        .live_routes
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .snapshot()
+                        .into_iter()
+                        .filter(|cached| {
+                            let in_scope = match managed_prefixes {
+                                Some(prefixes) => {
+                                    prefixes.iter().any(|p| cached.route_id.starts_with(p))
+                                }
+                                None => true,
+                            };
+                            if !in_scope {
+                                return false;
+                            }
+                            match live_by_id.get(cached.route_id.as_str()) {
+                                None => true,
+                                Some(live) => {
+                                    live.protocol != cached.protocol
+                                        || (!live.target_addr.is_empty()
+                                            && live.target_addr != cached.target_addr)
+                                        || (!live.target_node_id.is_empty()
+                                            && live.target_node_id != cached.target_node_id)
+                                }
+                            }
+                        })
+                        .map(|r| r.route_id)
+                        .collect();
+                    for id in evicted_ids {
+                        inner.remove_live_route(&id);
+                    }
                     if let Some(prefixes) = managed_prefixes {
-                        for route in live_routes {
+                        for route in &live_routes {
                             if protected_ids.contains(&route.route_id)
                                 || !is_valid_route_id(&route.route_id)
                             {
@@ -2263,7 +2428,7 @@ mod unix_impl {
                             if prefixes.iter().any(|p| route.route_id.starts_with(p))
                                 && !desired_map.contains_key(route.route_id.as_str())
                             {
-                                stale_ids.insert(route.route_id);
+                                stale_ids.insert(route.route_id.clone());
                             }
                         }
                     }
@@ -2534,6 +2699,17 @@ mod unix_impl {
         Ok(report)
     }
 
+    async fn wait_cancel_rx(cancel_rx: &mut watch::Receiver<bool>) {
+        loop {
+            if *cancel_rx.borrow() {
+                return;
+            }
+            if cancel_rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     pub(super) fn spawn_heartbeat_loop_unix(inner: &Arc<FabricClientInner>) {
         if inner.shutting_down.load(Ordering::Acquire) {
             return;
@@ -2558,20 +2734,29 @@ mod unix_impl {
                 let wait_dur = inner_arc.current_heartbeat_interval().await;
                 tokio::select! {
                     biased;
-                    changed = cancel_rx.changed() => {
-                        if changed.is_err() || *cancel_rx.borrow() {
-                            break;
-                        }
-                    }
+                    _ = wait_cancel_rx(&mut cancel_rx) => break,
                     _ = tokio::time::sleep(wait_dur) => {}
                 }
                 if inner_arc.shutting_down.load(Ordering::Acquire) || *cancel_rx.borrow() {
                     break;
                 }
 
-                match inner_arc.heartbeat_once_inner().await {
+                // Make heartbeat & lease-loss recovery immediately cancellable so
+                // shutdown teardown (`delete_wg_interface` / `shutdown`) is never
+                // starved behind a slow recovery holding `op_lock`.
+                let hb_res = tokio::select! {
+                    biased;
+                    _ = wait_cancel_rx(&mut cancel_rx) => break,
+                    res = inner_arc.heartbeat_once_inner() => res,
+                };
+                match hb_res {
                     Ok(_) => {
-                        if let Err(e) = inner_arc.fetch_node_quota_status_inner().await {
+                        let quota_res = tokio::select! {
+                            biased;
+                            _ = wait_cancel_rx(&mut cancel_rx) => break,
+                            res = inner_arc.fetch_node_quota_status_inner() => res,
+                        };
+                        if let Err(e) = quota_res {
                             tracing::debug!(
                                 error = %e,
                                 "fabric_client: periodic quota status refresh failed"
@@ -2590,19 +2775,31 @@ mod unix_impl {
         *slot = Some(handle);
     }
 
-    pub(super) async fn shutdown_unix(inner: &FabricClientInner) {
-        inner.shutting_down.store(true, Ordering::Release);
-        inner.clear_live_routes();
+    /// Cancel and await/abort the background heartbeat loop immediately so any
+    /// in-flight recovery releases `op_lock` BEFORE caller teardown RPCs (such
+    /// as `DELETE /v1/wg/interfaces/mh-kwg0`) start their own deadline.
+    pub(super) async fn stop_heartbeat_unix(inner: &FabricClientInner) {
         inner.cancel_tx.send_replace(true);
-
         let task = inner
             .heartbeat_task
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(handle) = task {
-            let _ = handle.await;
+        if let Some(mut handle) = task {
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
+    }
+
+    pub(super) async fn shutdown_unix(inner: &FabricClientInner) {
+        inner.shutting_down.store(true, Ordering::Release);
+        inner.clear_live_routes();
+        stop_heartbeat_unix(inner).await;
 
         // Hold `op_lock` across route drain and teardown so no concurrent registration or
         // recovery can register a route after shutdown drains `tracked_routes` + `pending_deletes`.
@@ -2759,6 +2956,137 @@ mod unix_impl {
             Err(FabricClientError::Api { status: 404, .. }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    pub(super) async fn upsert_wg_interface_unix(
+        inner: &FabricClientInner,
+        interface_id: &str,
+        mut req: UpsertWgInterfaceRequest,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        if !is_valid_resource_id(interface_id) {
+            return Err(FabricClientError::InvalidRouteId(interface_id.to_owned()));
+        }
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if req.business_id.trim().is_empty() {
+            req.business_id = inner.config.business_id.clone();
+        }
+        let _op = inner.op_lock.lock().await;
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        inner.ensure_registered_locked().await?;
+        let path = format!("/v1/wg/interfaces/{interface_id}");
+        match inner
+            .request_json::<_, WgInterfaceStatusResponse>("PUT", &path, &req)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
+                let _ = inner.register_business_locked(true).await?;
+                if inner.shutting_down.load(Ordering::Acquire) {
+                    return Err(FabricClientError::InvalidRequest(
+                        "fabric client is shutting down".into(),
+                    ));
+                }
+                inner
+                    .request_json::<_, WgInterfaceStatusResponse>("PUT", &path, &req)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn upsert_wg_peer_unix(
+        inner: &FabricClientInner,
+        interface_id: &str,
+        peer_id: &str,
+        mut req: UpsertWgPeerRequest,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        if !is_valid_resource_id(interface_id) {
+            return Err(FabricClientError::InvalidRouteId(interface_id.to_owned()));
+        }
+        if !is_valid_resource_id(peer_id) {
+            return Err(FabricClientError::InvalidRouteId(peer_id.to_owned()));
+        }
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if req.business_id.trim().is_empty() {
+            req.business_id = inner.config.business_id.clone();
+        }
+        let _op = inner.op_lock.lock().await;
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        inner.ensure_registered_locked().await?;
+        let path = format!("/v1/wg/interfaces/{interface_id}/peers/{peer_id}");
+        match inner
+            .request_json::<_, WgInterfaceStatusResponse>("PUT", &path, &req)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
+                let _ = inner.register_business_locked(true).await?;
+                if inner.shutting_down.load(Ordering::Acquire) {
+                    return Err(FabricClientError::InvalidRequest(
+                        "fabric client is shutting down".into(),
+                    ));
+                }
+                inner
+                    .request_json::<_, WgInterfaceStatusResponse>("PUT", &path, &req)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn delete_wg_peer_unix(
+        inner: &FabricClientInner,
+        interface_id: &str,
+        peer_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        if !is_valid_resource_id(interface_id) {
+            return Err(FabricClientError::InvalidRouteId(interface_id.to_owned()));
+        }
+        if !is_valid_resource_id(peer_id) {
+            return Err(FabricClientError::InvalidRouteId(peer_id.to_owned()));
+        }
+        let _op = inner.op_lock.lock().await;
+        let path = format!("/v1/wg/interfaces/{interface_id}/peers/{peer_id}");
+        inner.request_empty("DELETE", &path).await
+    }
+
+    pub(super) async fn delete_wg_interface_unix(
+        inner: &FabricClientInner,
+        interface_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        if !is_valid_resource_id(interface_id) {
+            return Err(FabricClientError::InvalidRouteId(interface_id.to_owned()));
+        }
+        let _op = inner.op_lock.lock().await;
+        let path = format!("/v1/wg/interfaces/{interface_id}");
+        inner.request_empty("DELETE", &path).await
+    }
+
+    pub(super) async fn get_wg_interface_stats_unix(
+        inner: &FabricClientInner,
+        interface_id: &str,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        if !is_valid_resource_id(interface_id) {
+            return Err(FabricClientError::InvalidRouteId(interface_id.to_owned()));
+        }
+        let path = format!("/v1/wg/interfaces/{interface_id}/stats");
+        inner.request_empty("GET", &path).await
     }
 
     pub(super) fn health_unix(inner: &FabricClientInner) -> &HealthResponse {
@@ -3069,6 +3397,12 @@ impl FabricClientHandle {
         unix_impl::spawn_heartbeat_loop_unix(&self.inner);
     }
 
+    /// Cancel and drain the background heartbeat loop immediately so any
+    /// in-flight recovery releases `op_lock` before teardown RPCs run.
+    pub async fn stop_heartbeat(&self) {
+        unix_impl::stop_heartbeat_unix(&self.inner).await;
+    }
+
     /// Register a full declarative L4 route (`POST /v1/routes/register`).
     pub async fn register_route(
         &self,
@@ -3150,6 +3484,56 @@ impl FabricClientHandle {
         &self,
     ) -> Result<Option<FabricCarrierRoutingTable>, FabricClientError> {
         unix_impl::get_routing_table_unix(&self.inner).await
+    }
+
+    /// Create or update a `fabricd`-managed Linux kernel WireGuard interface
+    /// (`PUT /v1/wg/interfaces/{interface_id}`).
+    pub async fn upsert_wg_interface(
+        &self,
+        interface_id: &str,
+        req: UpsertWgInterfaceRequest,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        unix_impl::upsert_wg_interface_unix(&self.inner, interface_id, req).await
+    }
+
+    /// Create or update a peer on a `fabricd`-managed kernel WireGuard interface
+    /// (`PUT /v1/wg/interfaces/{interface_id}/peers/{peer_id}`).
+    pub async fn upsert_wg_peer(
+        &self,
+        interface_id: &str,
+        peer_id: &str,
+        req: UpsertWgPeerRequest,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        unix_impl::upsert_wg_peer_unix(&self.inner, interface_id, peer_id, req).await
+    }
+
+    /// Remove a peer from a `fabricd`-managed kernel WireGuard interface
+    /// (`DELETE /v1/wg/interfaces/{interface_id}/peers/{peer_id}`).
+    pub async fn delete_wg_peer(
+        &self,
+        interface_id: &str,
+        peer_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        unix_impl::delete_wg_peer_unix(&self.inner, interface_id, peer_id).await
+    }
+
+    /// Tear down a `fabricd`-managed kernel WireGuard interface
+    /// (`DELETE /v1/wg/interfaces/{interface_id}`).
+    pub async fn delete_wg_interface(
+        &self,
+        interface_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        unix_impl::delete_wg_interface_unix(&self.inner, interface_id).await
+    }
+
+    /// Query live status, route installation state, and peer handshake/byte counters
+    /// for a `fabricd`-managed kernel WireGuard interface
+    /// (`GET /v1/wg/interfaces/{interface_id}/stats`).
+    pub async fn get_wg_interface_stats(
+        &self,
+        interface_id: &str,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        unix_impl::get_wg_interface_stats_unix(&self.inner, interface_id).await
     }
 
     /// Fast lock-free check of the latest observed `fabricd` `hard_exhausted` circuit breaker state.
@@ -3295,6 +3679,10 @@ impl FabricClientHandle {
         match self._never {}
     }
 
+    pub async fn stop_heartbeat(&self) {
+        match self._never {}
+    }
+
     pub async fn register_route(
         &self,
         _req: RegisterRouteRequest,
@@ -3346,6 +3734,45 @@ impl FabricClientHandle {
     pub async fn get_routing_table(
         &self,
     ) -> Result<Option<FabricCarrierRoutingTable>, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn upsert_wg_interface(
+        &self,
+        _interface_id: &str,
+        _req: UpsertWgInterfaceRequest,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn upsert_wg_peer(
+        &self,
+        _interface_id: &str,
+        _peer_id: &str,
+        _req: UpsertWgPeerRequest,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn delete_wg_peer(
+        &self,
+        _interface_id: &str,
+        _peer_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn delete_wg_interface(
+        &self,
+        _interface_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn get_wg_interface_stats(
+        &self,
+        _interface_id: &str,
+    ) -> Result<WgInterfaceStatusResponse, FabricClientError> {
         match self._never {}
     }
 
@@ -5495,6 +5922,506 @@ mod tests {
 
             client.shutdown().await;
             server.stop().await;
+        }
+
+        #[tokio::test]
+        async fn wg_interface_and_peer_crud_and_stats_roundtrip_over_uds() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::UnixListener;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let sock = tmp.path().join("fabricd-wg.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let seen_iface = Arc::new(tokio::sync::Mutex::new(None::<UpsertWgInterfaceRequest>));
+            let seen_peer = Arc::new(tokio::sync::Mutex::new(None::<UpsertWgPeerRequest>));
+            let deleted_peer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let deleted_iface = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let seen_iface_c = Arc::clone(&seen_iface);
+            let seen_peer_c = Arc::clone(&seen_peer);
+            let deleted_peer_c = Arc::clone(&deleted_peer);
+            let deleted_iface_c = Arc::clone(&deleted_iface);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let seen_iface_c = Arc::clone(&seen_iface_c);
+                    let seen_peer_c = Arc::clone(&seen_peer_c);
+                    let deleted_peer_c = Arc::clone(&deleted_peer_c);
+                    let deleted_iface_c = Arc::clone(&deleted_iface_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        };
+                        let head = std::str::from_utf8(&buf[..header_end]).unwrap();
+                        let mut lines = head.split("\r\n");
+                        let req_line = lines.next().unwrap();
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap().to_owned();
+                        let path = parts.next().unwrap().to_owned();
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = buf[header_end + 4..].to_vec();
+                        while body.len() < content_len {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&chunk[..n]);
+                        }
+                        body.truncate(content_len);
+
+                        let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                            ("GET", "/v1/health") => (
+                                "200 OK",
+                                serde_json::to_vec(&HealthResponse {
+                                    status: "ok".into(),
+                                    node_id: "hyonix-hk".into(),
+                                    version: "0.9.0".into(),
+                                    protocol: PROTOCOL_VERSION.into(),
+                                    kernel_fastpath: true,
+                                    dataplane_name: "linux-kernel-wg".into(),
+                                    capabilities: DataplaneCapabilityStatus {
+                                        kernel_wireguard: true,
+                                        ..Default::default()
+                                    },
+                                    active_businesses: 0,
+                                    active_routes: 0,
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/register") => (
+                                "200 OK",
+                                serde_json::to_vec(&RegisterBusinessResponse {
+                                    lease_id: "lease-wg-1".into(),
+                                    ttl_secs: 60,
+                                })
+                                .unwrap(),
+                            ),
+                            ("PUT", "/v1/wg/interfaces/mh-kwg0") => {
+                                let req: UpsertWgInterfaceRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                *seen_iface_c.lock().await = Some(req.clone());
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&WgInterfaceStatusResponse {
+                                        interface_id: "mh-kwg0".into(),
+                                        business_id: req.business_id,
+                                        ifname: req.ifname,
+                                        listen_port: req.listen_port,
+                                        mtu: req.mtu,
+                                        addresses: req.addresses,
+                                        desired_generation: req.generation,
+                                        observed_generation: req.generation,
+                                        condition: "ready".into(),
+                                        last_error: None,
+                                        routes_installed: usize::from(req.install_routes),
+                                        hard_stopped: false,
+                                        peers: Vec::new(),
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            ("PUT", "/v1/wg/interfaces/mh-kwg0/peers/peer-la") => {
+                                let req: UpsertWgPeerRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                *seen_peer_c.lock().await = Some(req.clone());
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&WgInterfaceStatusResponse {
+                                        interface_id: "mh-kwg0".into(),
+                                        business_id: req.business_id,
+                                        ifname: "mh-kwg0".into(),
+                                        listen_port: Some(51822),
+                                        mtu: Some(1420),
+                                        addresses: vec!["100.126.0.7/32".into()],
+                                        desired_generation: 1,
+                                        observed_generation: 1,
+                                        condition: "ready".into(),
+                                        last_error: None,
+                                        routes_installed: 1,
+                                        hard_stopped: false,
+                                        peers: vec![WgPeerStatsView {
+                                            peer_id: "peer-la".into(),
+                                            public_key: req.public_key,
+                                            endpoint: req.endpoint,
+                                            allowed_ips: req.allowed_ips,
+                                            last_handshake_unix: Some(1_760_000_000),
+                                            rx_bytes: 1234,
+                                            tx_bytes: 5678,
+                                            keepalive_secs: req.keepalive_secs,
+                                        }],
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            ("GET", "/v1/wg/interfaces/mh-kwg0/stats") => (
+                                "200 OK",
+                                serde_json::to_vec(&WgInterfaceStatusResponse {
+                                    interface_id: "mh-kwg0".into(),
+                                    business_id: "meshharbor-kwg".into(),
+                                    ifname: "mh-kwg0".into(),
+                                    listen_port: Some(51822),
+                                    mtu: Some(1420),
+                                    addresses: vec!["100.126.0.7/32".into()],
+                                    desired_generation: 1,
+                                    observed_generation: 1,
+                                    condition: "ready".into(),
+                                    last_error: None,
+                                    routes_installed: 1,
+                                    hard_stopped: false,
+                                    peers: vec![WgPeerStatsView {
+                                        peer_id: "peer-la".into(),
+                                        public_key: "PUBKEY".into(),
+                                        endpoint: Some("203.0.113.20:51822".into()),
+                                        allowed_ips: vec!["100.126.0.8/32".into()],
+                                        last_handshake_unix: Some(1_760_000_000),
+                                        rx_bytes: 4096,
+                                        tx_bytes: 8192,
+                                        keepalive_secs: Some(25),
+                                    }],
+                                })
+                                .unwrap(),
+                            ),
+                            ("DELETE", "/v1/wg/interfaces/mh-kwg0/peers/peer-la") => {
+                                deleted_peer_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&DeleteResourceResponse {
+                                        resource_id: "peer-la".into(),
+                                        removed: true,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            ("DELETE", "/v1/wg/interfaces/mh-kwg0") => {
+                                deleted_iface_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&DeleteResourceResponse {
+                                        resource_id: "mh-kwg0".into(),
+                                        removed: true,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            _ => (
+                                "404 Not Found",
+                                serde_json::to_vec(&ApiErrorResponse {
+                                    code: "not_found".into(),
+                                    error: format!("unexpected {method} {path}"),
+                                })
+                                .unwrap(),
+                            ),
+                        };
+
+                        let header = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                    });
+                }
+            });
+
+            let mut cfg = FabricClientConfig::for_socket(&sock);
+            cfg.business_id = "meshharbor-kwg".into();
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .expect("connected to mock fabricd");
+            assert!(client.health().capabilities.kernel_wireguard);
+
+            let iface_resp = client
+                .upsert_wg_interface(
+                    "mh-kwg0",
+                    UpsertWgInterfaceRequest {
+                        business_id: String::new(),
+                        ifname: "mh-kwg0".into(),
+                        private_key_file: Some("/var/lib/meshharbor/kwg.key".into()),
+                        addresses: vec!["100.126.0.7/32".into()],
+                        mtu: Some(1420),
+                        listen_port: Some(51822),
+                        fwmark: None,
+                        generation: 1,
+                        install_routes: true,
+                        route_src: Some("100.126.0.7".into()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(iface_resp.condition, "ready");
+            assert_eq!(iface_resp.routes_installed, 1);
+            assert!(!iface_resp.hard_stopped);
+            let sent_iface = seen_iface.lock().await.clone().unwrap();
+            assert_eq!(sent_iface.business_id, "meshharbor-kwg");
+            assert!(sent_iface.install_routes);
+            assert_eq!(sent_iface.route_src.as_deref(), Some("100.126.0.7"));
+
+            let peer_resp = client
+                .upsert_wg_peer(
+                    "mh-kwg0",
+                    "peer-la",
+                    UpsertWgPeerRequest {
+                        business_id: String::new(),
+                        public_key: "PUBKEY".into(),
+                        preshared_key_file: None,
+                        endpoint: Some("203.0.113.20:51822".into()),
+                        allowed_ips: vec!["100.126.0.8/32".into()],
+                        keepalive_secs: Some(25),
+                        eligible_link: None,
+                        target_node_id: Some("hyonix-la".into()),
+                        operator_override: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(peer_resp.peers.len(), 1);
+            let sent_peer = seen_peer.lock().await.clone().unwrap();
+            assert_eq!(sent_peer.target_node_id.as_deref(), Some("hyonix-la"));
+            assert!(!sent_peer.operator_override);
+
+            let stats = client.get_wg_interface_stats("mh-kwg0").await.unwrap();
+            assert_eq!(stats.condition, "ready");
+            assert_eq!(stats.routes_installed, 1);
+            assert_eq!(stats.peers[0].rx_bytes, 4096);
+
+            let del_p = client.delete_wg_peer("mh-kwg0", "peer-la").await.unwrap();
+            assert!(del_p.removed);
+            assert!(deleted_peer.load(std::sync::atomic::Ordering::SeqCst));
+
+            let del_i = client.delete_wg_interface("mh-kwg0").await.unwrap();
+            assert!(del_i.removed);
+            assert!(deleted_iface.load(std::sync::atomic::Ordering::SeqCst));
+
+            // Invalid resource IDs are rejected before touching the socket.
+            assert!(matches!(
+                client.get_wg_interface_stats("../bad").await,
+                Err(FabricClientError::InvalidRouteId(_))
+            ));
+
+            client.shutdown().await;
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn reconcile_evicts_cached_route_absent_from_live_list_and_reregisters() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sock = tmp.path().join("fabricd-reconcile-evict.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let live_routes: Arc<tokio::sync::Mutex<Vec<ListedFabricRoute>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let register_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let live_c = Arc::clone(&live_routes);
+            let reg_c = Arc::clone(&register_calls);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let live_c = Arc::clone(&live_c);
+                    let reg_c = Arc::clone(&reg_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        };
+                        let head = std::str::from_utf8(&buf[..header_end]).unwrap();
+                        let mut lines = head.split("\r\n");
+                        let mut parts = lines.next().unwrap().split_whitespace();
+                        let method = parts.next().unwrap().to_owned();
+                        let path = parts.next().unwrap().to_owned();
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = buf[header_end + 4..].to_vec();
+                        while body.len() < content_len {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&chunk[..n]);
+                        }
+                        body.truncate(content_len);
+
+                        let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                            ("GET", "/v1/health") => (
+                                "200 OK",
+                                serde_json::to_vec(&HealthResponse {
+                                    status: "ok".into(),
+                                    node_id: "po0-hk".into(),
+                                    version: "0.9.0".into(),
+                                    protocol: PROTOCOL_VERSION.into(),
+                                    kernel_fastpath: true,
+                                    dataplane_name: "linux-kernel-wg".into(),
+                                    capabilities: DataplaneCapabilityStatus {
+                                        kernel_wireguard: true,
+                                        ..Default::default()
+                                    },
+                                    active_businesses: 1,
+                                    active_routes: 0,
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/register") => (
+                                "200 OK",
+                                serde_json::to_vec(&RegisterBusinessResponse {
+                                    lease_id: "lease-evict".into(),
+                                    ttl_secs: 60,
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/unregister") => {
+                                ("200 OK", br#"{"ok":true}"#.to_vec())
+                            }
+                            ("GET", "/v1/routes") => {
+                                let routes = live_c.lock().await.clone();
+                                ("200 OK", serde_json::to_vec(&routes).unwrap())
+                            }
+                            ("POST", "/v1/routes/register") => {
+                                let req: RegisterRouteRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                let count = reg_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                let port = 41000u16 + count as u16;
+                                let mut routes = live_c.lock().await;
+                                routes.retain(|r| r.route_id != req.route_id);
+                                routes.push(ListedFabricRoute {
+                                    route_id: req.route_id.clone(),
+                                    business_id: req.business_id.clone(),
+                                    protocol: req.protocol,
+                                    target_node_id: req.target_node_id.clone(),
+                                    target_addr: req.target_addr.clone(),
+                                    persistent: false,
+                                });
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&RegisterRouteResponse {
+                                        route_id: req.route_id,
+                                        local_listen_addr: SocketAddr::new(
+                                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                                            port,
+                                        ),
+                                        next_hop_addr: "203.0.113.50:443".into(),
+                                        effective_chain: vec!["po0-hk".into(), "ruvds-fra".into()],
+                                        kernel_fastpath: true,
+                                        direction: req.link_direction,
+                                        scope: req.network_scope,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            ("DELETE", p) if p.starts_with("/v1/routes/") => {
+                                let rid = p.trim_start_matches("/v1/routes/").to_owned();
+                                live_c.lock().await.retain(|r| r.route_id != rid);
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&UnregisterRouteResponse {
+                                        route_id: rid,
+                                        removed: true,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            _ => (
+                                "404 Not Found",
+                                br#"{"code":"not_found","error":"unhandled"}"#.to_vec(),
+                            ),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            let mut cfg = FabricClientConfig::for_socket(&sock);
+            cfg.business_id = "meshharbor-kwg".into();
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .expect("connect to mock fabricd");
+
+            let req = RegisterRouteRequest::udp(
+                "meshharbor-kwg",
+                "mh-kwg-bb-peer1",
+                "ruvds-fra",
+                "198.51.100.20:51822",
+            );
+            let r1 = client
+                .reconcile_managed_routes(&["mh-kwg-bb-"], vec![req.clone()])
+                .await
+                .unwrap();
+            assert_eq!(r1.registered, 1);
+            let first_addr = client
+                .lookup_active_route("mh-kwg-bb-peer1")
+                .unwrap()
+                .local_listen_addr;
+            assert_eq!(first_addr.port(), 41001);
+
+            // Simulate `fabricd` dropping the route silently while the business lease stays valid.
+            live_routes.lock().await.clear();
+
+            // Next reconcile MUST detect omission from `GET /v1/routes`, evict stale cache,
+            // and immediately re-register on the fresh port instead of reporting `kept == 1`!
+            let r2 = client
+                .reconcile_managed_routes(&["mh-kwg-bb-"], vec![req])
+                .await
+                .unwrap();
+            assert_eq!(r2.kept, 0);
+            assert_eq!(r2.updated, 1);
+            assert_eq!(register_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            let second_addr = client
+                .lookup_active_route("mh-kwg-bb-peer1")
+                .unwrap()
+                .local_listen_addr;
+            assert_eq!(second_addr.port(), 41002);
+
+            client.shutdown().await;
+            srv.abort();
         }
     }
 }

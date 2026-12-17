@@ -1204,7 +1204,11 @@ import {
   type PublicIngressUpstreamScheme,
   type UpdatePublicIngressRouteRequest,
 } from '@/api/publicIngress'
-import { isStaleRevisionConflictError, usePublicIngressStore } from '@/stores/publicIngress'
+import {
+  isPublicIngressRouteRunning,
+  isStaleRevisionConflictError,
+  usePublicIngressStore,
+} from '@/stores/publicIngress'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useSnackbar } from '@/composables/useSnackbar'
@@ -1290,8 +1294,8 @@ const form = reactive<{
 
 const filterPills = computed(() => {
   const all = store.routes.length
-  const active = store.routes.filter((r) => r.enabled && !r.expired).length
-  const paused = store.routes.filter((r) => !r.enabled || r.expired).length
+  const active = store.routes.filter(isPublicIngressRouteRunning).length
+  const paused = store.routes.filter((r) => !isPublicIngressRouteRunning(r)).length
   const customDomain = store.routes.filter((r) => Boolean(r.custom_domain?.trim())).length
   return [
     { value: 'all' as RouteFilterMode, label: t('mh.ingress.filter.all'), count: all },
@@ -1308,8 +1312,8 @@ const filterPills = computed(() => {
 const filteredRoutes = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return store.routes.filter((item) => {
-    if (statusFilter.value === 'active' && (!item.enabled || item.expired)) return false
-    if (statusFilter.value === 'paused' && item.enabled && !item.expired) return false
+    if (statusFilter.value === 'active' && !isPublicIngressRouteRunning(item)) return false
+    if (statusFilter.value === 'paused' && isPublicIngressRouteRunning(item)) return false
     if (statusFilter.value === 'custom_domain' && !item.custom_domain?.trim()) return false
     if (!q) return true
     const haystack = [

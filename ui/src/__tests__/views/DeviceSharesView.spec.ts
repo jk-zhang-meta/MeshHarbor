@@ -126,6 +126,14 @@ describe('single-device SSH share authorization and truthful native instructions
     await open()
     expect(wrapper!.text()).toContain('Office box'); expect(wrapper!.text()).toContain('alice → bob'); expect(wrapper!.text()).toContain(device)
   })
+  it('prefers device_display_name ahead of raw device_name when present', async () => {
+    vi.mocked(api.get).mockImplementation(async path => String(path).startsWith('/account/devices') ? ownedPage : { items: [{ ...shared(), device_display_name: 'SIAT63 GPU', device_name: 'siat63', owner_username: 'alice', recipient_username: 'bob' }], total: 1 })
+    await open()
+    const firstCell = wrapper!.get('tbody tr td').text()
+    expect(firstCell).toContain('SIAT63 GPU')
+    expect(firstCell).toContain(device)
+    expect(firstCell).not.toContain('siat63')
+  })
   it('still refuses an entirely empty service selection', async () => {
     await open(); await form(); await checkbox('share-desktop-permission', false)
     await wrapper!.get('form').trigger('submit'); await flushPromises()

@@ -376,5 +376,25 @@ mod tests {
             decide_effective_member_permissions(false, Ok(()), None),
             Err(ApiError::NotAMember)
         ));
+
+        // 2-tier RBAC check: default `member` role lacks all admin/invite/role/fleet bits,
+        // while SuperAdmin (`is_padmin = true`) passes them on every active tenant.
+        let active = sample_tenant(false, false);
+        let super_perms =
+            decide_effective_member_permissions(true, ensure_tenant_active(Some(&active)), None)
+                .unwrap();
+        let member_perms =
+            decide_effective_member_permissions(false, Ok(()), Some(permissions::DEFAULT_MEMBER))
+                .unwrap();
+        for flag in [
+            permissions::MANAGE_AGENTS,
+            permissions::MANAGE_ROLES,
+            permissions::INVITE_MEMBERS,
+            permissions::KICK_MEMBERS,
+            permissions::MANAGE_TENANT,
+        ] {
+            assert!(permissions::has(super_perms, flag));
+            assert!(!permissions::has(member_perms, flag));
+        }
     }
 }

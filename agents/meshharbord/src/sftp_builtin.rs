@@ -52,6 +52,16 @@ pub const ENV_BULK_BIND_IP: &str = "MESHHARBOR_SFTP_BULK_BIND_IP";
 /// Sanitized environment variable carrying the authenticated SSH peer's overlay IP
 /// allowed to connect to [`BULK_CHANNEL_EXT`] listeners.
 pub const ENV_BULK_PEER_IP: &str = "MESHHARBOR_SFTP_BULK_PEER_IP";
+/// Sanitized environment variable carrying this host's local Linux kernel WireGuard
+/// fast-lane interface name (e.g. `mh-kwg0`) for `SO_BINDTODEVICE` on
+/// [`BULK_CHANNEL_V2_EXT`] listeners so accepted server sockets never reroute off KWG.
+pub const ENV_BULK_KWG_IFNAME: &str = "MESHHARBOR_SFTP_BULK_KWG_IFNAME";
+/// Sanitized environment variable carrying this host's local Linux kernel WireGuard
+/// fast-lane (`mh-kwg0`, `100.126.x.y`) IP for [`BULK_CHANNEL_V2_EXT`] listeners.
+pub const ENV_BULK_KWG_BIND_IP: &str = "MESHHARBOR_SFTP_BULK_KWG_BIND_IP";
+/// Sanitized environment variable carrying the authenticated SSH peer's kernel
+/// WireGuard fast-lane (`100.126.x.y`) IP allowed to connect to [`BULK_CHANNEL_V2_EXT`].
+pub const ENV_BULK_KWG_PEER_IP: &str = "MESHHARBOR_SFTP_BULK_KWG_PEER_IP";
 
 /// OpenSSH's extension for `~` paths. Modern `scp` needs it for `host:~/x`.
 const EXPAND_PATH: &str = "expand-path@openssh.com";
@@ -74,6 +84,9 @@ const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
 const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
 /// MeshHarbor's direct kernel-overlay bulk data channel extension (`u8 op || string handle || u64 offset || u64 len`).
 const BULK_CHANNEL_EXT: &str = "bulk-channel@meshharbor.net";
+/// MeshHarbor v7.6 kernel WireGuard fast-lane (`mh-kwg0`, `100.126.x.y`) bulk data
+/// channel extension. Reply carries explicit `(ip_ver, ip_bytes)` after `transfer_len`.
+const BULK_CHANNEL_V2_EXT: &str = "bulk-channel-v2@meshharbor.net";
 
 const BULK_OP_DOWNLOAD: u8 = 0;
 const BULK_OP_UPLOAD: u8 = 1;
@@ -85,6 +98,10 @@ const BULK_CHUNK_SIZE: usize = 512 * 1024;
 const CONSTRAINED_BULK_CHUNK_SIZE: usize = 64 * 1024;
 const BULK_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 const BULK_TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Short first-payload-byte timeout for `bulk-channel-v2` uploads so an accepted
+/// fast-lane socket that stalls before sending any payload never holds the file
+/// range lock for 60 s and blocks an inline v1 fallback.
+const BULK_V2_UPLOAD_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(5);
 const BULK_IO_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const BULK_MAX_REJECTED_PEERS: usize = 4;
 const BULK_MAX_CONCURRENT_CHANNELS: usize = 8;
@@ -210,7 +227,29 @@ pub(crate) fn validate_overlay_bulk_pair(bind_ip: IpAddr, peer_ip: IpAddr) -> Op
     }
 }
 
-fn validated_bulk_pair(opts: ServeOptions) -> Option<(IpAddr, IpAddr)> {
+/// Returns `true` iff `ip` is a valid IPv4 host address inside MeshHarbor's
+/// non-overlapping kernel WireGuard fast-lane subnet (`100.126.0.0/16`, excluding
+/// `.0.0` and `.255.255`).
+pub(crate) fn is_valid_kwg_fastlane_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => meshharbor_remote_control::signaling::is_valid_kwg_ipv4(v4),
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Validate a production `(bind_ip, peer_ip)` pair for [`BULK_CHANNEL_V2_EXT`]:
+/// both must be valid distinct `100.126.x.y` fast-lane IPv4 addresses.
+pub(crate) fn validate_kwg_bulk_pair(bind_ip: IpAddr, peer_ip: IpAddr) -> Option<(IpAddr, IpAddr)> {
+    let bind = canonical_ip(bind_ip);
+    let peer = canonical_ip(peer_ip);
+    if bind != peer && is_valid_kwg_fastlane_ip(bind) && is_valid_kwg_fastlane_ip(peer) {
+        Some((bind, peer))
+    } else {
+        None
+    }
+}
+
+fn validated_bulk_pair(opts: &ServeOptions) -> Option<(IpAddr, IpAddr)> {
     let (bind_raw, peer_raw) = (opts.bulk_bind_ip?, opts.bulk_peer_ip?);
     if let Some(pair) = validate_overlay_bulk_pair(bind_raw, peer_raw) {
         return Some(pair);
@@ -226,6 +265,51 @@ fn validated_bulk_pair(opts: ServeOptions) -> Option<(IpAddr, IpAddr)> {
     None
 }
 
+fn is_valid_bulk_kwg_ifname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.eq_ignore_ascii_case("meshharbor0")
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn validated_kwg_bulk_endpoint(opts: &ServeOptions) -> Option<(Option<String>, IpAddr, IpAddr)> {
+    let (bind_raw, peer_raw) = (opts.bulk_kwg_bind_ip?, opts.bulk_kwg_peer_ip?);
+    let ifname = match opts.bulk_kwg_ifname.as_deref().map(str::trim) {
+        Some(n) if is_valid_bulk_kwg_ifname(n) => Some(n.to_owned()),
+        Some(_) => return None,
+        None => {
+            // On Linux, require explicit interface name for `SO_BINDTODEVICE`
+            // so accepted server sockets can never reroute off `mh-kwg0`.
+            #[cfg(target_os = "linux")]
+            {
+                return None;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        }
+    };
+    if let Some((b, p)) = validate_kwg_bulk_pair(bind_raw, peer_raw) {
+        return Some((ifname, b, p));
+    }
+    #[cfg(test)]
+    {
+        let bind = canonical_ip(bind_raw);
+        let peer = canonical_ip(peer_raw);
+        if bind.is_ipv4() == peer.is_ipv4() && bind.is_loopback() && peer.is_loopback() {
+            return Some((ifname, bind, peer));
+        }
+    }
+    None
+}
+
 fn bulk_ips_from_env() -> Option<(IpAddr, IpAddr)> {
     let bind_s = std::env::var(ENV_BULK_BIND_IP).ok()?;
     let peer_s = std::env::var(ENV_BULK_PEER_IP).ok()?;
@@ -234,12 +318,43 @@ fn bulk_ips_from_env() -> Option<(IpAddr, IpAddr)> {
     validate_overlay_bulk_pair(bind_ip, peer_ip)
 }
 
+fn bulk_kwg_endpoint_from_env() -> Option<(Option<String>, IpAddr, IpAddr)> {
+    let bind_s = std::env::var(ENV_BULK_KWG_BIND_IP).ok()?;
+    let peer_s = std::env::var(ENV_BULK_KWG_PEER_IP).ok()?;
+    let bind_ip: IpAddr = bind_s.trim().parse().ok()?;
+    let peer_ip: IpAddr = peer_s.trim().parse().ok()?;
+    let (b, p) = validate_kwg_bulk_pair(bind_ip, peer_ip)?;
+    let ifname = match std::env::var(ENV_BULK_KWG_IFNAME).ok() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !is_valid_bulk_kwg_ifname(trimmed) {
+                return None;
+            }
+            Some(trimmed.to_owned())
+        }
+        None => {
+            #[cfg(target_os = "linux")]
+            {
+                return None;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        }
+    };
+    Some((ifname, b, p))
+}
+
 /// Options controlling `meshharbord sftp-server` execution.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeOptions {
     pub read_only: bool,
     pub bulk_bind_ip: Option<IpAddr>,
     pub bulk_peer_ip: Option<IpAddr>,
+    pub bulk_kwg_ifname: Option<String>,
+    pub bulk_kwg_bind_ip: Option<IpAddr>,
+    pub bulk_kwg_peer_ip: Option<IpAddr>,
 }
 
 /// Parse `<exe> sftp-server [--read-only]` from argv. Returns `None` for any
@@ -265,6 +380,9 @@ where
         read_only,
         bulk_bind_ip: None,
         bulk_peer_ip: None,
+        bulk_kwg_ifname: None,
+        bulk_kwg_bind_ip: None,
+        bulk_kwg_peer_ip: None,
     })
 }
 
@@ -284,6 +402,11 @@ pub fn exit_if_requested() {
     if let Some((bind_ip, peer_ip)) = bulk_ips_from_env() {
         opts.bulk_bind_ip = Some(bind_ip);
         opts.bulk_peer_ip = Some(peer_ip);
+    }
+    if let Some((kwg_ifname, kwg_bind_ip, kwg_peer_ip)) = bulk_kwg_endpoint_from_env() {
+        opts.bulk_kwg_ifname = kwg_ifname;
+        opts.bulk_kwg_bind_ip = Some(kwg_bind_ip);
+        opts.bulk_kwg_peer_ip = Some(kwg_peer_ip);
     }
     let max_blocking = sftp_max_blocking_threads(is_constrained_host());
     let code = match tokio::runtime::Builder::new_current_thread()
@@ -480,11 +603,11 @@ struct OpenFile {
     append_only: bool,
     path: PathBuf,
     io_sync: Arc<HandleIoSync>,
-    /// Pre-accept cancellation tokens for pending `bulk-channel@meshharbor.net`
+    /// Pre-accept cancellation tokens for pending `bulk-channel[@v2]@meshharbor.net`
     /// listeners waiting in `listener.accept()`. Cancelled immediately when a
-    /// regular SFTP op arrives on this handle (e.g., firewall fallback) so
-    /// `HandleIoSync` releases with zero stall.
-    pending_bulk_accepts: std::sync::Mutex<Vec<(u64, tokio_util::sync::CancellationToken)>>,
+    /// regular SFTP op or conflicting fallback bulk request arrives on this handle
+    /// so `HandleIoSync` releases with zero stall.
+    pending_bulk_accepts: std::sync::Mutex<Vec<(u64, OpKind, tokio_util::sync::CancellationToken)>>,
     next_bulk_accept_id: AtomicU64,
     #[cfg(windows)]
     win_io_lock: tokio::sync::Mutex<()>,
@@ -516,7 +639,7 @@ impl PendingBulkAcceptGuard {
                 .pending_bulk_accepts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.retain(|(id, _)| *id != self.id);
+            guard.retain(|(id, _, _)| *id != self.id);
         }
     }
 }
@@ -530,6 +653,7 @@ impl Drop for PendingBulkAcceptGuard {
 impl OpenFile {
     fn register_pending_bulk_accept(
         self: &Arc<Self>,
+        kind: OpKind,
         parent_cancel: &tokio_util::sync::CancellationToken,
     ) -> PendingBulkAcceptGuard {
         let id = self.next_bulk_accept_id.fetch_add(1, Ordering::Relaxed);
@@ -537,7 +661,7 @@ impl OpenFile {
         self.pending_bulk_accepts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((id, token.clone()));
+            .push((id, kind, token.clone()));
         PendingBulkAcceptGuard {
             file: self.clone(),
             id,
@@ -554,7 +678,38 @@ impl OpenFile {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        for (_, tok) in tokens {
+        for (_, _, tok) in tokens {
+            tok.cancel();
+        }
+    }
+
+    /// Cancel only pre-accept bulk listeners whose range conflicts with `incoming`
+    /// (e.g. a v2 -> v1 fallback on the same handle/range) without interrupting
+    /// disjoint parallel ranges on the same handle.
+    fn cancel_pending_bulk_accepts_conflicting(&self, incoming: OpKind) {
+        let mut cancelled = Vec::new();
+        {
+            let mut guard = self
+                .pending_bulk_accepts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut keep = Vec::with_capacity(guard.len());
+            for (id, existing_kind, tok) in guard.drain(..) {
+                let overlaps = match (incoming, existing_kind) {
+                    (OpKind::Read { start: a0, end: a1 }, OpKind::Read { start: b0, end: b1 }) => {
+                        a0 < b1 && b0 < a1
+                    }
+                    _ => incoming.conflicts_with(existing_kind),
+                };
+                if overlaps {
+                    cancelled.push(tok);
+                } else {
+                    keep.push((id, existing_kind, tok));
+                }
+            }
+            *guard = keep;
+        }
+        for tok in cancelled {
             tok.cancel();
         }
     }
@@ -621,7 +776,8 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let bulk_pair = validated_bulk_pair(opts);
+    let bulk_pair = validated_bulk_pair(&opts);
+    let bulk_kwg_endpoint = validated_kwg_bulk_endpoint(&opts);
     let session_cancel = tokio_util::sync::CancellationToken::new();
     let bulk_sem = Arc::new(tokio::sync::Semaphore::new(BULK_MAX_CONCURRENT_CHANNELS));
     let table = Arc::new(tokio::sync::Mutex::new(HandleTable::new()));
@@ -673,7 +829,11 @@ where
         };
 
         if matches!(packet, Packet::Init(_)) {
-            let reply = Packet::Version(build_version(opts.read_only, bulk_pair.is_some()));
+            let reply = Packet::Version(build_version(
+                opts.read_only,
+                bulk_pair.is_some(),
+                bulk_kwg_endpoint.is_some(),
+            ));
             if send_packet(&reply_tx, reply).await.is_err() {
                 break;
             }
@@ -1189,8 +1349,18 @@ where
                     }
                 }
             }
-            Packet::Extended(ref ext) if ext.request == BULK_CHANNEL_EXT => {
-                let Some((bind_ip, expected_peer_ip)) = bulk_pair else {
+            Packet::Extended(ref ext)
+                if ext.request == BULK_CHANNEL_EXT || ext.request == BULK_CHANNEL_V2_EXT =>
+            {
+                let is_v2 = ext.request == BULK_CHANNEL_V2_EXT;
+                let selected = if is_v2 {
+                    bulk_kwg_endpoint
+                        .as_ref()
+                        .map(|(ifn, b, p)| (ifn.clone(), *b, *p))
+                } else {
+                    bulk_pair.map(|(b, p)| (None, b, p))
+                };
+                let Some((bind_device, bind_ip, expected_peer_ip)) = selected else {
                     drop(permit);
                     if send_packet(&tx, Packet::error(id, StatusCode::OpUnsupported))
                         .await
@@ -1271,17 +1441,23 @@ where
                                         end: offset.saturating_add(len),
                                     }
                                 };
+                                // If an earlier pre-accept bulk channel (e.g., failed v2) is still
+                                // waiting on an overlapping range, cancel it immediately so a v1
+                                // fallback binds without stalling on BULK_ACCEPT_TIMEOUT.
+                                file_entry.cancel_pending_bulk_accepts_conflicting(kind);
                                 let op_guard = file_entry.io_sync.reserve(kind);
                                 let accept_guard =
-                                    file_entry.register_pending_bulk_accept(&session_cancel);
+                                    file_entry.register_pending_bulk_accept(kind, &session_cancel);
                                 let cancel = session_cancel.clone();
                                 tasks.spawn(async move {
                                     run_bulk_channel_task(
                                         id,
                                         op,
+                                        is_v2,
                                         file_entry,
                                         offset,
                                         len,
+                                        bind_device,
                                         bind_ip,
                                         expected_peer_ip,
                                         op_guard,
@@ -1362,7 +1538,7 @@ async fn send_packet(
     tx.send(bytes).await.map_err(|_| ())
 }
 
-fn build_version(read_only: bool, has_bulk_channel: bool) -> Version {
+fn build_version(read_only: bool, has_bulk_channel: bool, has_bulk_channel_v2: bool) -> Version {
     let mut v = Version::new();
     v.extensions
         .insert(EXPAND_PATH.to_string(), "1".to_string());
@@ -1377,6 +1553,10 @@ fn build_version(read_only: bool, has_bulk_channel: bool) -> Version {
     if has_bulk_channel {
         v.extensions
             .insert(BULK_CHANNEL_EXT.to_string(), "1".to_string());
+    }
+    if has_bulk_channel_v2 {
+        v.extensions
+            .insert(BULK_CHANNEL_V2_EXT.to_string(), "1".to_string());
     }
     v.extensions
         .insert(HASH_FILE_EXT.to_string(), "1".to_string());
@@ -2719,9 +2899,11 @@ async fn write_file_chunk_at(
 async fn run_bulk_channel_task(
     id: u32,
     op: u8,
+    include_bind_ip_in_reply: bool,
     file_entry: Arc<OpenFile>,
     offset: u64,
     len: u64,
+    bind_device: Option<String>,
     bind_ip: IpAddr,
     expected_peer_ip: IpAddr,
     op_guard: OpGuard,
@@ -2782,7 +2964,35 @@ async fn run_bulk_channel_task(
         len
     };
 
-    let listener = match tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, 0)).await {
+    let bind_res: std::io::Result<tokio::net::TcpListener> = if include_bind_ip_in_reply {
+        #[cfg(target_os = "linux")]
+        {
+            match (bind_device.as_deref(), canonical_ip(bind_ip)) {
+                (Some(ifname), IpAddr::V4(v4)) => (|| -> std::io::Result<tokio::net::TcpListener> {
+                    let sock = tokio::net::TcpSocket::new_v4()?;
+                    // Bind the v2 listener directly to `mh-kwg0` (`SO_BINDTODEVICE`)
+                    // so accepted download/upload sockets inherit `sk_bound_dev_if`
+                    // and can never reroute payload off `mh-kwg0` if a peer `/32`
+                    // disappears mid-transfer.
+                    sock.bind_device(Some(ifname.as_bytes()))?;
+                    sock.bind(SocketAddr::new(IpAddr::V4(v4), 0))?;
+                    sock.listen(4)
+                })(),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "bulk-channel-v2 requires IPv4 bind address and KWG interface name on Linux",
+                )),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = bind_device;
+            tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, 0)).await
+        }
+    } else {
+        tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, 0)).await
+    };
+    let listener = match bind_res {
         Ok(l) => l,
         Err(e) => {
             drop(permit);
@@ -2802,10 +3012,22 @@ async fn run_bulk_channel_task(
     let mut token = [0u8; BULK_TOKEN_LEN];
     rand::rng().fill_bytes(&mut token);
 
-    let mut reply = Vec::with_capacity(2 + BULK_TOKEN_LEN + 8);
+    let mut reply = Vec::with_capacity(2 + BULK_TOKEN_LEN + 8 + if include_bind_ip_in_reply { 17 } else { 0 });
     reply.extend_from_slice(&port.to_be_bytes());
     reply.extend_from_slice(&token);
     reply.extend_from_slice(&transfer_len.to_be_bytes());
+    if include_bind_ip_in_reply {
+        match canonical_ip(bind_ip) {
+            IpAddr::V4(v4) => {
+                reply.push(4);
+                reply.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                reply.push(6);
+                reply.extend_from_slice(&v6.octets());
+            }
+        }
+    }
 
     let reply_sent = send_packet(
         &tx,
@@ -2845,20 +3067,31 @@ async fn run_bulk_channel_task(
             _ => return,
         }
     };
-    // Peer accepted: disarm the pre-accept cancellation guard so subsequent
-    // pipelined control ops wait cleanly on `op_guard` instead of cancelling.
-    accept_guard.disarm();
-
+    let mut accept_guard = Some(accept_guard);
+    let accept_token = accept_guard
+        .as_ref()
+        .expect("accept guard present")
+        .token()
+        .clone();
+    // Keep `accept_guard` armed through token verification (and for v2 uploads,
+    // until the FIRST payload byte arrives) so an accepted-but-stalled zero-byte
+    // v2 upload is immediately cancelled when an inline v1 fallback arrives on
+    // the same range, instead of blocking v1 for 60 s.
     let mut got_token = [0u8; BULK_TOKEN_LEN];
     let token_ok = tokio::select! {
         biased;
-        _ = cancel.cancelled() => false,
+        _ = accept_token.cancelled() => false,
         res = tokio::time::timeout(BULK_TOKEN_TIMEOUT, stream.read_exact(&mut got_token)) => {
             res.is_ok_and(|r| r.is_ok())
         }
     };
     if !token_ok || !bool::from(got_token.ct_eq(&token)) {
         return;
+    }
+    if op == BULK_OP_DOWNLOAD || !include_bind_ip_in_reply {
+        if let Some(g) = accept_guard.take() {
+            g.disarm();
+        }
     }
 
     tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
@@ -2922,17 +3155,39 @@ async fn run_bulk_channel_task(
         let mut status = BULK_STATUS_OK;
         while written < transfer_len {
             let want = (transfer_len - written).min(chunk_size as u64) as usize;
-            let read_res = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                res = tokio::time::timeout(BULK_IO_IDLE_TIMEOUT, stream.read(&mut buf[..want])) => res,
+            let read_res = if include_bind_ip_in_reply && written == 0 {
+                // Before the first v2 upload payload byte arrives: enforce the
+                // short 5 s first-byte timeout AND honor `accept_guard` so an
+                // inline v1 fallback immediately releases the range lock.
+                tokio::select! {
+                    biased;
+                    _ = accept_token.cancelled() => return,
+                    res = tokio::time::timeout(
+                        BULK_V2_UPLOAD_FIRST_BYTE_TIMEOUT,
+                        stream.read(&mut buf[..want]),
+                    ) => res,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    res = tokio::time::timeout(BULK_IO_IDLE_TIMEOUT, stream.read(&mut buf[..want])) => res,
+                }
             };
             match read_res {
                 Ok(Ok(0)) => {
+                    if include_bind_ip_in_reply && written == 0 {
+                        // Client closed v2 upload cleanly before sending any payload;
+                        // release range lock immediately without sending a short ACK.
+                        return;
+                    }
                     status = BULK_STATUS_SHORT;
                     break;
                 }
                 Ok(Ok(n)) => {
+                    if let Some(g) = accept_guard.take() {
+                        g.disarm();
+                    }
                     hasher.update(&buf[..n]);
                     let (returned_buf, write_res) =
                         write_file_chunk_at(&file_entry, offset + written, n, buf).await;
@@ -2944,6 +3199,11 @@ async fn run_bulk_channel_task(
                     written += n as u64;
                 }
                 Ok(Err(_)) | Err(_) => {
+                    if include_bind_ip_in_reply && written == 0 {
+                        // Timed out or errored before first payload byte arrived;
+                        // drop stream & release range lock immediately.
+                        return;
+                    }
                     status = BULK_STATUS_SHORT;
                     break;
                 }
@@ -5565,6 +5825,7 @@ mod tests {
                 read_only: false,
                 bulk_bind_ip: Some(loop_ip),
                 bulk_peer_ip: Some(loop_ip),
+                ..Default::default()
             },
         ));
         let raw = russh_sftp::client::RawSftpSession::new(a);
@@ -5746,6 +6007,7 @@ mod tests {
                 read_only: true,
                 bulk_bind_ip: Some(loop_ip),
                 bulk_peer_ip: Some(loop_ip),
+                ..Default::default()
             },
         ));
         let raw_ro = russh_sftp::client::RawSftpSession::new(ar);
@@ -5798,6 +6060,7 @@ mod tests {
                 read_only: false,
                 bulk_bind_ip: Some(loop_ip),
                 bulk_peer_ip: Some(loop_ip),
+                ..Default::default()
             },
         ));
         let raw = russh_sftp::client::RawSftpSession::new(a);
@@ -5895,6 +6158,312 @@ mod tests {
             .unwrap();
 
         drop(raw);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kwg_bulk_pair_validation_enforces_distinct_100_126_ipv4() {
+        let a: IpAddr = "100.126.0.7".parse().unwrap();
+        let b: IpAddr = "100.126.0.8".parse().unwrap();
+        let ov: IpAddr = "100.65.0.7".parse().unwrap();
+        let vip: IpAddr = "100.127.0.1".parse().unwrap();
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let pub_ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        assert_eq!(validate_kwg_bulk_pair(a, b), Some((a, b)));
+        assert_eq!(validate_kwg_bulk_pair(a, a), None);
+        assert_eq!(validate_kwg_bulk_pair(ov, b), None);
+        assert_eq!(validate_kwg_bulk_pair(a, vip), None);
+        assert_eq!(validate_kwg_bulk_pair(lo, lo), None);
+        assert_eq!(validate_kwg_bulk_pair(pub_ip, b), None);
+    }
+
+    #[tokio::test]
+    async fn bulk_channel_v2_roundtrip_carries_explicit_ip_and_cancels_on_v1_fallback() {
+        let dir = tmp("bulk-v2-roundtrip");
+        let src_path = dir.join("src.bin");
+        let dst_path = dir.join("dst.bin");
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let loop_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let kwg_ifname = if cfg!(target_os = "linux") {
+            Some("lo".to_owned())
+        } else {
+            None
+        };
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(b);
+        let server_task = tokio::spawn(serve_with_options(
+            r,
+            w,
+            ServeOptions {
+                read_only: false,
+                bulk_bind_ip: Some(loop_ip),
+                bulk_peer_ip: Some(loop_ip),
+                bulk_kwg_ifname: kwg_ifname,
+                bulk_kwg_bind_ip: Some(loop_ip),
+                bulk_kwg_peer_ip: Some(loop_ip),
+            },
+        ));
+        let raw = russh_sftp::client::RawSftpSession::new(a);
+        let ver = raw.init().await.unwrap();
+        assert_eq!(ver.extensions.get(BULK_CHANNEL_EXT).map(String::as_str), Some("1"));
+        assert_eq!(ver.extensions.get(BULK_CHANNEL_V2_EXT).map(String::as_str), Some("1"));
+
+        // 1. Download over v2 and verify exact 47-byte reply format (`port || token || len || 4 || ip`).
+        let rh = raw
+            .open(p(&src_path), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+        let rep = raw
+            .extended(
+                BULK_CHANNEL_V2_EXT,
+                encode_bulk_req(BULK_OP_DOWNLOAD, &rh, 0, payload.len() as u64),
+            )
+            .await
+            .unwrap();
+        let Packet::ExtendedReply(er) = rep else {
+            panic!("expected ExtendedReply for v2 download, got {rep:?}");
+        };
+        assert_eq!(er.data.len(), 47);
+        let port = u16::from_be_bytes([er.data[0], er.data[1]]);
+        let mut token = [0u8; 32];
+        token.copy_from_slice(&er.data[2..34]);
+        let transfer_len = u64::from_be_bytes(er.data[34..42].try_into().unwrap());
+        assert_eq!(transfer_len, payload.len() as u64);
+        assert_eq!(er.data[42], 4);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+            er.data[43],
+            er.data[44],
+            er.data[45],
+            er.data[46],
+        ));
+        assert_eq!(ip, loop_ip);
+
+        let mut stream = {
+            #[cfg(target_os = "linux")]
+            {
+                let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                sock.bind_device(Some(b"lo")).unwrap();
+                sock.bind(SocketAddr::new(loop_ip, 0)).unwrap();
+                sock.connect(SocketAddr::new(ip, port)).await.unwrap()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                tokio::net::TcpStream::connect((ip, port)).await.unwrap()
+            }
+        };
+        stream.write_all(&token).await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        let mut trailer = [0u8; 41];
+        stream.read_exact(&mut trailer).await.unwrap();
+        assert_eq!(trailer[0], BULK_STATUS_OK);
+        assert_eq!(got, payload);
+        raw.close(&rh).await.unwrap();
+
+        // 2. Unaccepted v2 upload followed immediately by v1 fallback on the same handle/range
+        //    must cancel the pre-accept v2 listener immediately (<1s) and let v1 upload succeed!
+        let wh = raw
+            .open(
+                p(&dst_path),
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        let rep_v2 = raw
+            .extended(
+                BULK_CHANNEL_V2_EXT,
+                encode_bulk_req(BULK_OP_UPLOAD, &wh, 0, payload.len() as u64),
+            )
+            .await
+            .unwrap();
+        let Packet::ExtendedReply(er_v2) = rep_v2 else {
+            panic!("expected ExtendedReply for v2 upload");
+        };
+        assert_eq!(er_v2.data.len(), 47);
+
+        let started = std::time::Instant::now();
+        let rep_v1 = tokio::time::timeout(
+            Duration::from_secs(1),
+            raw.extended(
+                BULK_CHANNEL_EXT,
+                encode_bulk_req(BULK_OP_UPLOAD, &wh, 0, payload.len() as u64),
+            ),
+        )
+        .await
+        .expect("v1 fallback after unaccepted v2 must not stall")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let Packet::ExtendedReply(er_v1) = rep_v1 else {
+            panic!("expected ExtendedReply for v1 upload fallback");
+        };
+        assert_eq!(er_v1.data.len(), 42);
+        let (v1_port, v1_tok, v1_len) = parse_bulk_reply(&er_v1.data);
+        assert_eq!(v1_len, payload.len() as u64);
+        let mut up_stream = tokio::net::TcpStream::connect((loop_ip, v1_port)).await.unwrap();
+        up_stream.write_all(&v1_tok).await.unwrap();
+        up_stream.write_all(&payload).await.unwrap();
+        up_stream.shutdown().await.unwrap();
+        let mut ack = [0u8; 41];
+        up_stream.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack[0], BULK_STATUS_OK);
+        raw.close(&wh).await.unwrap();
+        assert_eq!(std::fs::read(&dst_path).unwrap(), payload);
+
+        // 3. Accepted & token-verified zero-byte v2 upload stalled before first payload byte
+        //    must STILL be cancelled immediately (<1s, NOT 60s) when an inline v1 fallback
+        //    requests the exact same handle/range!
+        let dst2_path = dir.join("dst_accepted_stall.bin");
+        let wh2 = raw
+            .open(
+                p(&dst2_path),
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        let rep_v2_acc = raw
+            .extended(
+                BULK_CHANNEL_V2_EXT,
+                encode_bulk_req(BULK_OP_UPLOAD, &wh2, 0, payload.len() as u64),
+            )
+            .await
+            .unwrap();
+        let Packet::ExtendedReply(er_v2_acc) = rep_v2_acc else {
+            panic!("expected ExtendedReply for accepted v2 upload");
+        };
+        let (v2_acc_port, v2_acc_tok, v2_acc_len) = parse_bulk_reply(&er_v2_acc.data[..42]);
+        assert_eq!(v2_acc_len, payload.len() as u64);
+
+        // Connect TCP AND send the valid 32-byte token so server accepts & verifies token,
+        // then hold the socket open silently without writing any payload bytes!
+        let mut stalled_v2_sock = {
+            #[cfg(target_os = "linux")]
+            {
+                let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                sock.bind_device(Some(b"lo")).unwrap();
+                sock.bind(SocketAddr::new(loop_ip, 0)).unwrap();
+                sock.connect(SocketAddr::new(loop_ip, v2_acc_port)).await.unwrap()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                tokio::net::TcpStream::connect((loop_ip, v2_acc_port))
+                    .await
+                    .unwrap()
+            }
+        };
+        stalled_v2_sock.write_all(&v2_acc_tok).await.unwrap();
+        stalled_v2_sock.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started_v1 = std::time::Instant::now();
+        let rep_v1_after_acc = tokio::time::timeout(
+            Duration::from_secs(1),
+            raw.extended(
+                BULK_CHANNEL_EXT,
+                encode_bulk_req(BULK_OP_UPLOAD, &wh2, 0, payload.len() as u64),
+            ),
+        )
+        .await
+        .expect("v1 fallback after accepted zero-byte v2 upload must not stall behind range lock")
+        .unwrap();
+        assert!(started_v1.elapsed() < Duration::from_secs(1));
+        let Packet::ExtendedReply(er_v1_after_acc) = rep_v1_after_acc else {
+            panic!("expected ExtendedReply for v1 upload fallback");
+        };
+        let (v1_port2, v1_tok2, v1_len2) = parse_bulk_reply(&er_v1_after_acc.data);
+        assert_eq!(v1_len2, payload.len() as u64);
+        let mut up_stream2 = tokio::net::TcpStream::connect((loop_ip, v1_port2))
+            .await
+            .unwrap();
+        up_stream2.write_all(&v1_tok2).await.unwrap();
+        up_stream2.write_all(&payload).await.unwrap();
+        up_stream2.shutdown().await.unwrap();
+        let mut ack2 = [0u8; 41];
+        up_stream2.read_exact(&mut ack2).await.unwrap();
+        assert_eq!(ack2[0], BULK_STATUS_OK);
+        drop(stalled_v2_sock);
+        raw.close(&wh2).await.unwrap();
+        assert_eq!(std::fs::read(&dst2_path).unwrap(), payload);
+
+        drop(raw);
+        let _ = server_task.await;
+
+        // 4. On Linux, server-side v2 MUST refuse advertising without `bulk_kwg_ifname`
+        //    and MUST fail `open_bulk_channel_v2` cleanly when `SO_BINDTODEVICE` fails
+        //    (e.g. missing `mh-kwg-noexist0`) so the client silently falls back to v1!
+        #[cfg(target_os = "linux")]
+        {
+            let (an, bn) = tokio::io::duplex(64 * 1024);
+            let (rn, wn) = tokio::io::split(bn);
+            let srv_no_if = tokio::spawn(serve_with_options(
+                rn,
+                wn,
+                ServeOptions {
+                    read_only: false,
+                    bulk_bind_ip: Some(loop_ip),
+                    bulk_peer_ip: Some(loop_ip),
+                    bulk_kwg_ifname: None,
+                    bulk_kwg_bind_ip: Some(loop_ip),
+                    bulk_kwg_peer_ip: Some(loop_ip),
+                },
+            ));
+            let raw_no_if = russh_sftp::client::RawSftpSession::new(an);
+            let ver_no_if = raw_no_if.init().await.unwrap();
+            assert_eq!(
+                ver_no_if.extensions.get(BULK_CHANNEL_EXT).map(String::as_str),
+                Some("1")
+            );
+            assert!(
+                !ver_no_if.extensions.contains_key(BULK_CHANNEL_V2_EXT),
+                "server must not advertise bulk-channel-v2 on Linux without bulk_kwg_ifname"
+            );
+            drop(raw_no_if);
+            let _ = srv_no_if.await;
+
+            let (ab, bb) = tokio::io::duplex(64 * 1024);
+            let (rb, wb) = tokio::io::split(bb);
+            let srv_bad_if = tokio::spawn(serve_with_options(
+                rb,
+                wb,
+                ServeOptions {
+                    read_only: false,
+                    bulk_bind_ip: Some(loop_ip),
+                    bulk_peer_ip: Some(loop_ip),
+                    bulk_kwg_ifname: Some("mh-kwg-noexist0".into()),
+                    bulk_kwg_bind_ip: Some(loop_ip),
+                    bulk_kwg_peer_ip: Some(loop_ip),
+                },
+            ));
+            let raw_bad_if = russh_sftp::client::RawSftpSession::new(ab);
+            let _ = raw_bad_if.init().await.unwrap();
+            let rh_bad = raw_bad_if
+                .open(p(&src_path), OpenFlags::READ, FileAttributes::empty())
+                .await
+                .unwrap()
+                .handle;
+            let rep_bad = raw_bad_if
+                .extended(
+                    BULK_CHANNEL_V2_EXT,
+                    encode_bulk_req(BULK_OP_DOWNLOAD, &rh_bad, 0, payload.len() as u64),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(rep_bad, Packet::Status(ref st) if st.status_code != StatusCode::Ok),
+                "SO_BINDTODEVICE failure on missing KWG device must fail open_bulk_channel_v2 cleanly; got {rep_bad:?}"
+            );
+            raw_bad_if.close(&rh_bad).await.unwrap();
+            drop(raw_bad_if);
+            let _ = srv_bad_if.await;
+        }
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

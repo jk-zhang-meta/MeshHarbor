@@ -131,10 +131,20 @@
             </div>
 
             <template v-if="c.kind === 'row'">
-              <label class="text-caption d-flex align-center">
-                <input type="checkbox" :checked="c.dir === 'column'" @change="c.dir = ($event.target as HTMLInputElement).checked ? 'column' : undefined" />
-                <span class="ml-1">{{ t('remote.viewer.tpe.stack') }}</span>
-              </label>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="c.dir === 'column'"
+                class="tpe-switch text-caption d-inline-flex align-center"
+                :class="{ 'is-on': c.dir === 'column' }"
+                :data-testid="`rc-tpe-stack-${ci}`"
+                @click="c.dir = c.dir === 'column' ? undefined : 'column'"
+              >
+                <span class="tpe-switch-track" aria-hidden="true">
+                  <span class="tpe-switch-thumb" />
+                </span>
+                <span class="ml-2">{{ t('remote.viewer.tpe.stack') }}</span>
+              </button>
               <div v-for="(b, bi) in c.buttons" :key="b.id" class="tpe-button">
                 <input
                   v-model="b.label"
@@ -697,6 +707,48 @@ defineExpose({ startNew, select })
   padding: 0 4px;
   color: inherit;
   background: transparent;
+}
+.tpe-switch {
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  margin-top: 4px;
+  color: inherit;
+  cursor: pointer;
+}
+.tpe-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(var(--v-border-color), 0.32);
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  flex-shrink: 0;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+.tpe-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 160ms ease;
+}
+.tpe-switch.is-on .tpe-switch-track {
+  background: rgb(var(--v-theme-primary));
+  border-color: rgb(var(--v-theme-primary));
+}
+.tpe-switch.is-on .tpe-switch-thumb {
+  transform: translateX(14px);
+}
+.tpe-switch:focus-visible .tpe-switch-track {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
 }
 .tpe-capturing {
   margin-top: 8px;

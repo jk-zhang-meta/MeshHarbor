@@ -751,15 +751,20 @@
           >
             <template v-if="isBackboneView">
               <div class="mh-gv2-section">
-                <label class="mh-gv2-toggle-row">
-                  <input
-                    type="checkbox"
-                    :checked="showDevices"
-                    data-testid="globe-v2-mobile-show-devices"
-                    @change="setShowDevicesOverlay(($event.target as HTMLInputElement).checked)"
-                  />
+                <button
+                  type="button"
+                  role="switch"
+                  :aria-checked="showDevices"
+                  class="mh-gv2-toggle-row mh-gv2-switch-btn"
+                  :class="{ 'is-on': showDevices }"
+                  data-testid="globe-v2-mobile-show-devices"
+                  @click="setShowDevicesOverlay(!showDevices)"
+                >
+                  <span class="mh-gv2-switch-track" aria-hidden="true">
+                    <span class="mh-gv2-switch-thumb" />
+                  </span>
                   <span>{{ $t('mh.backbone.showDevices') }}</span>
-                </label>
+                </button>
               </div>
             </template>
             <template v-else>
@@ -779,14 +784,20 @@
               </div>
 
               <div class="mh-gv2-section">
-                <label class="mh-gv2-toggle-row">
-                  <input
-                    type="checkbox"
-                    :checked="effectiveOnlyProblems"
-                    @change="localOnlyProblems = ($event.target as HTMLInputElement).checked"
-                  />
+                <button
+                  type="button"
+                  role="switch"
+                  :aria-checked="effectiveOnlyProblems"
+                  class="mh-gv2-toggle-row mh-gv2-switch-btn"
+                  :class="{ 'is-on': effectiveOnlyProblems }"
+                  data-testid="globe-v2-mobile-only-problems"
+                  @click="localOnlyProblems = !effectiveOnlyProblems"
+                >
+                  <span class="mh-gv2-switch-track" aria-hidden="true">
+                    <span class="mh-gv2-switch-thumb" />
+                  </span>
                   <span>{{ $t('mh.globeV2.onlyProblems') }}</span>
-                </label>
+                </button>
                 <label class="mh-gv2-rtt-filter mh-gv2-rtt-filter--block">
                   <span class="mh-mono">{{ $t('mh.globeV2.minRtt', { ms: effectiveMinRttMs }) }}</span>
                   <input
@@ -5445,6 +5456,48 @@ defineExpose({
   gap: 8px;
   font-size: 12px;
   cursor: pointer;
+}
+.mh-gv2-switch-btn {
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.mh-gv2-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.35);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  flex-shrink: 0;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+.mh-gv2-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 160ms ease;
+}
+.mh-gv2-switch-btn.is-on .mh-gv2-switch-track {
+  background: #0a8f86;
+  border-color: #0a8f86;
+}
+.mh-gv2-switch-btn.is-on .mh-gv2-switch-thumb {
+  transform: translateX(14px);
+}
+.mh-gv2-switch-btn:focus-visible .mh-gv2-switch-track {
+  outline: 2px solid #0a8f86;
+  outline-offset: 2px;
 }
 .mh-gv2-pager {
   display: flex;

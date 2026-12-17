@@ -351,15 +351,22 @@
           handle.title = t('dv.grid.dragReorder', null, 'Drag to reorder');
 
           const label = document.createElement('label');
+          label.className = 'vpn-switch-label vpn-switch-compact';
           const cb = document.createElement('input');
           cb.type = 'checkbox';
+          cb.className = 'vpn-switch-input';
+          cb.setAttribute('role', 'switch');
           cb.checked = e.visible;
           cb.disabled = e.locked;
           cb.addEventListener('change', () => {
             toggle(e.key);
             paint();
           });
+          const track = document.createElement('span');
+          track.className = 'vpn-switch-track';
+          track.setAttribute('aria-hidden', 'true');
           label.appendChild(cb);
+          label.appendChild(track);
           label.appendChild(document.createTextNode(' ' + e.title));
           if (e.locked) {
             const note = document.createElement('span');

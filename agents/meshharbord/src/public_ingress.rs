@@ -66,6 +66,10 @@ use tunnel_core::localapi::OverlayView;
 
 /// Comma-separated socket addresses to bind on an Edge Ingress node.
 pub const ENV_PUBLIC_INGRESS_BIND: &str = "MESHHARBORD_PUBLIC_INGRESS_BIND";
+/// Explicit opt-in required before `:18480` binds wildcard (`0.0.0.0`/`::`) or
+/// globally routable public IPs. Loopback (`127.0.0.1`, `::1`) and private
+/// bridge/overlay addresses (e.g. `172.20.0.1:18480`) are always permitted.
+pub const ENV_PUBLIC_INGRESS_ALLOW_PUBLIC_BIND: &str = "MESHHARBORD_PUBLIC_INGRESS_ALLOW_PUBLIC_BIND";
 
 const AUTH_POST_SUBPATH: &str = "/_mh_ingress_auth";
 const HDR_EDGE_AUTH: &str = "x-meshharbor-edge-auth";
@@ -1925,7 +1929,45 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingAsyncIo<T> {
 // Routing, Path, Header & Cookie Helpers
 // ────────────────────────────────────────────────────────────────────────────
 
-fn parse_bind_addrs(raw: &str) -> Vec<SocketAddr> {
+fn allow_public_bind_from_env() -> bool {
+    std::env::var(ENV_PUBLIC_INGRESS_ALLOW_PUBLIC_BIND)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Returns `true` when `ip` is a loopback, private RFC1918/ULA bridge,
+/// link-local, or CGNAT/overlay interface address — never unspecified
+/// (`0.0.0.0` / `::`) or a publicly routable Internet address.
+fn is_safe_internal_bind_ip(ip: IpAddr) -> bool {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    match canonical {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+                return false;
+            }
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_ll = (seg[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || is_ula || is_ll
+        }
+    }
+}
+
+fn parse_bind_addrs_with_policy(raw: &str, allow_public_bind: bool) -> Vec<SocketAddr> {
     let mut addrs = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
@@ -1933,7 +1975,19 @@ fn parse_bind_addrs(raw: &str) -> Vec<SocketAddr> {
             continue;
         }
         match trimmed.parse::<SocketAddr>() {
-            Ok(addr) => addrs.push(addr),
+            Ok(addr) => {
+                if !allow_public_bind && !is_safe_internal_bind_ip(addr.ip()) {
+                    warn!(
+                        entry = %addr,
+                        env = ENV_PUBLIC_INGRESS_ALLOW_PUBLIC_BIND,
+                        "public_ingress: refusing wildcard/public bind address without explicit opt-in; bind loopback or private bridge (e.g. 127.0.0.1:18480,172.20.0.1:18480)"
+                    );
+                    continue;
+                }
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
             Err(e) => {
                 warn!(
                     entry = %trimmed,
@@ -1944,6 +1998,10 @@ fn parse_bind_addrs(raw: &str) -> Vec<SocketAddr> {
         }
     }
     addrs
+}
+
+fn parse_bind_addrs(raw: &str) -> Vec<SocketAddr> {
+    parse_bind_addrs_with_policy(raw, allow_public_bind_from_env())
 }
 
 fn normalize_host_for_lookup(raw: &str) -> Option<String> {
@@ -3602,7 +3660,27 @@ mod tests {
         assert!(parse_bind_addrs("").is_empty());
         assert!(parse_bind_addrs("  ,  , not-an-addr ").is_empty());
         assert_eq!(
-            parse_bind_addrs("127.0.0.1:18480, 172.20.0.1:18480").len(),
+            parse_bind_addrs_with_policy("127.0.0.1:18480, 172.20.0.1:18480, 127.0.0.1:18480", false),
+            vec![
+                "127.0.0.1:18480".parse::<SocketAddr>().unwrap(),
+                "172.20.0.1:18480".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        // Wildcard (`0.0.0.0` / `::`) and public IPs are blocked by default,
+        // while loopback + Docker bridge (`172.20.0.1`) + ULA stay allowed.
+        assert_eq!(
+            parse_bind_addrs_with_policy(
+                "0.0.0.0:18480, [::]:18480, 38.76.210.186:18480, 172.20.0.1:18480, [::1]:18480",
+                false
+            ),
+            vec![
+                "172.20.0.1:18480".parse::<SocketAddr>().unwrap(),
+                "[::1]:18480".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        // Explicit opt-in permits wildcard / public binds intentionally.
+        assert_eq!(
+            parse_bind_addrs_with_policy("0.0.0.0:18480, 38.76.210.186:18480", true).len(),
             2
         );
 

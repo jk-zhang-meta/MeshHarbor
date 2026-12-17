@@ -760,8 +760,9 @@
           </div>
           <div class="gpu-head-actions" id="gpu-head-actions" hidden>
             <div class="gpu-live-controls" id="gpu-live-wrap">
-              <label class="gpu-live-toggle">
-                <input type="checkbox" id="gpu-live-toggle" checked />
+              <label class="gpu-live-toggle vpn-switch-label vpn-switch-compact">
+                <input type="checkbox" id="gpu-live-toggle" class="vpn-switch-input" role="switch" checked />
+                <span class="vpn-switch-track" aria-hidden="true"></span>
                 <span data-i18n="gpu.liveToggle">Live</span>
               </label>
               <div class="gpu-cadence-group mono" id="gpu-cadence" role="group" aria-label="Refresh cadence" data-i18n-aria-label="gpu.cadenceLabel">
@@ -1875,8 +1876,8 @@
           </div>
           <!-- FR-85 P1c — both OFF unless the person ticks them. -->
           <div class="actions" id="rec-audio">
-            <label><input type="checkbox" id="rec-system-audio" /> <span data-i18n="rec.computerAudio">Computer audio</span></label>
-            <label><input type="checkbox" id="rec-microphone" /> <span data-i18n="rec.microphone">Microphone</span></label>
+            <label class="vpn-switch-label vpn-switch-compact"><input type="checkbox" id="rec-system-audio" class="vpn-switch-input" role="switch" /><span class="vpn-switch-track" aria-hidden="true"></span> <span data-i18n="rec.computerAudio">Computer audio</span></label>
+            <label class="vpn-switch-label vpn-switch-compact"><input type="checkbox" id="rec-microphone" class="vpn-switch-input" role="switch" /><span class="vpn-switch-track" aria-hidden="true"></span> <span data-i18n="rec.microphone">Microphone</span></label>
           </div>
           <!-- #1760 — where the service cannot record what the computer plays
                (a Mac), the box above is greyed out and this says why. -->
@@ -1913,8 +1914,8 @@
             remotely.
           </p>
           <div class="actions">
-            <label><input type="checkbox" id="rec-remote-enabled" /> <span data-i18n="rec.remoteAllow">Allow remote recording</span></label>
-            <label><input type="checkbox" id="rec-remote-audio" /> <span data-i18n="rec.remoteAudio">Include computer audio</span></label>
+            <label class="vpn-switch-label vpn-switch-compact"><input type="checkbox" id="rec-remote-enabled" class="vpn-switch-input" role="switch" /><span class="vpn-switch-track" aria-hidden="true"></span> <span data-i18n="rec.remoteAllow">Allow remote recording</span></label>
+            <label class="vpn-switch-label vpn-switch-compact"><input type="checkbox" id="rec-remote-audio" class="vpn-switch-input" role="switch" /><span class="vpn-switch-track" aria-hidden="true"></span> <span data-i18n="rec.remoteAudio">Include computer audio</span></label>
           </div>
           <p id="rec-remote-audio-unavailable" class="muted small" hidden></p>
           <p id="rec-remote-error" class="error small" hidden></p>
@@ -2009,7 +2010,7 @@
               <label><span data-i18n="ed.musicStartsAt">Starts at</span> <input type="number" id="ed-music-start" min="0" step="0.5" value="0" /> s</label>
               <label><span data-i18n="ed.musicFadeIn">Fade in</span> <input type="number" id="ed-music-fade-in" min="0" step="0.5" value="0" /> s</label>
               <label><span data-i18n="ed.musicFadeOut">Fade out</span> <input type="number" id="ed-music-fade-out" min="0" step="0.5" value="0" /> s</label>
-              <label><input type="checkbox" id="ed-music-loop" checked /> <span data-i18n="ed.musicLoop">Loop</span></label>
+              <label class="vpn-switch-label vpn-switch-compact"><input type="checkbox" id="ed-music-loop" class="vpn-switch-input" role="switch" checked /><span class="vpn-switch-track" aria-hidden="true"></span> <span data-i18n="ed.musicLoop">Loop</span></label>
             </div>
             <p id="ed-music-error" class="error small" hidden></p>
           </div>
@@ -2182,8 +2183,9 @@
              way back into the Welcome tour. Wired by welcome.js. -->
         <div class="card" id="st-autostart-card">
           <h3 data-i18n="st.autostart.title">Start at login</h3>
-          <label class="wl-check" id="st-autostart-label">
-            <input type="checkbox" id="st-autostart-toggle" />
+          <label class="wl-check vpn-switch-label vpn-switch-compact" id="st-autostart-label">
+            <input type="checkbox" id="st-autostart-toggle" class="vpn-switch-input" role="switch" />
+            <span class="vpn-switch-track" aria-hidden="true"></span>
             <span data-i18n="st.autostart.check">Start MeshHarbor when I sign in</span>
           </label>
           <p id="st-autostart-note" class="muted small"></p>
@@ -2270,8 +2272,8 @@
               spellcheck="false"
             />
             <button type="button" id="btn-log-refresh" data-i18n="common.refresh">Refresh</button>
-            <label class="muted small inline-check">
-              <input type="checkbox" id="log-follow" /> <span data-i18n="st.log.follow">Follow</span>
+            <label class="muted small inline-check vpn-switch-label vpn-switch-compact">
+              <input type="checkbox" id="log-follow" class="vpn-switch-input" role="switch" /><span class="vpn-switch-track" aria-hidden="true"></span> <span data-i18n="st.log.follow">Follow</span>
             </label>
           </div>
           <p id="log-path" class="muted small mono log-path">—</p>
@@ -2507,8 +2509,9 @@
               When someone in your organisation asks to view or control this
               computer, MeshHarbor can let them in straight away, or ask you first.
             </p>
-            <label class="wl-check">
-              <input type="checkbox" id="wl-consent-ask" />
+            <label class="wl-check vpn-switch-label vpn-switch-compact">
+              <input type="checkbox" id="wl-consent-ask" class="vpn-switch-input" role="switch" />
+              <span class="vpn-switch-track" aria-hidden="true"></span>
               <span data-i18n="wl.consent.check">Ask me before someone connects</span>
             </label>
             <p class="muted small" data-i18n="wl.consent.hint">
@@ -2545,8 +2548,9 @@
               That is where a request to view this screen appears, so keeping it
               running is recommended.
             </p>
-            <label class="wl-check" id="wl-login-label">
-              <input type="checkbox" id="wl-login-toggle" />
+            <label class="wl-check vpn-switch-label vpn-switch-compact" id="wl-login-label">
+              <input type="checkbox" id="wl-login-toggle" class="vpn-switch-input" role="switch" />
+              <span class="vpn-switch-track" aria-hidden="true"></span>
               <span data-i18n="wl.login.check">Start MeshHarbor when I sign in</span>
             </label>
             <p id="wl-login-note" class="muted small"></p>

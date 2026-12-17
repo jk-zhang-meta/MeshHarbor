@@ -4307,6 +4307,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only,
         };
         let p_cold = mk_peer(&cold_kp, "100.64.0.2", false);

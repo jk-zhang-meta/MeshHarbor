@@ -2049,16 +2049,37 @@ pub(crate) mod sshd {
 
             // Always sanitize bulk-channel env vars so daemon environment never
             // leaks into sftp-server; populate ONLY for built-in `meshharbord
-            // sftp-server` when OS-TUN is active and both endpoints are valid
-            // same-family MeshHarbor overlay IPs.
+            // sftp-server` when OS-TUN (v1) or kernel WG fast-lane `mh-kwg0` (v2)
+            // is active and both endpoints are valid same-family overlay IPs.
             cmd.env_remove(crate::sftp_builtin::ENV_BULK_BIND_IP)
-                .env_remove(crate::sftp_builtin::ENV_BULK_PEER_IP);
+                .env_remove(crate::sftp_builtin::ENV_BULK_PEER_IP)
+                .env_remove(crate::sftp_builtin::ENV_BULK_KWG_IFNAME)
+                .env_remove(crate::sftp_builtin::ENV_BULK_KWG_BIND_IP)
+                .env_remove(crate::sftp_builtin::ENV_BULK_KWG_PEER_IP);
             if builtin
                 && let Some((bind_ip, peer_ip)) =
                     super::resolve_sftp_bulk_ips(self.local_os_tun_ip, self.peer.ip())
             {
                 cmd.env(crate::sftp_builtin::ENV_BULK_BIND_IP, bind_ip.to_string())
                     .env(crate::sftp_builtin::ENV_BULK_PEER_IP, peer_ip.to_string());
+            }
+            if builtin
+                && let Some((kwg_ifname, kwg_bind_ip, kwg_peer_ip)) =
+                    crate::kwg_fastlane::active_peer_endpoint(&self.ctx.org_id, self.peer.ip())
+                        .and_then(|(ifn, b, p)| {
+                            crate::sftp_builtin::validate_kwg_bulk_pair(b, p)
+                                .map(|(vb, vp)| (ifn, vb, vp))
+                        })
+            {
+                cmd.env(crate::sftp_builtin::ENV_BULK_KWG_IFNAME, kwg_ifname)
+                    .env(
+                        crate::sftp_builtin::ENV_BULK_KWG_BIND_IP,
+                        kwg_bind_ip.to_string(),
+                    )
+                    .env(
+                        crate::sftp_builtin::ENV_BULK_KWG_PEER_IP,
+                        kwg_peer_ip.to_string(),
+                    );
             }
 
             if self.cancellation().is_cancelled() {

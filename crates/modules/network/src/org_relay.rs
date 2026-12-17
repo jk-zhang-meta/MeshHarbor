@@ -1333,6 +1333,13 @@ pub struct OrgRelayState {
     /// monotonic across every (pair, relay), so it is monotonic per one too.
     lamport: AtomicU64,
     join_extras: DashMap<ObjectId, JoinExtras>,
+    /// MeshHarbor v7.6 — validated per-node kernel WireGuard fast-lane
+    /// (`mh-kwg0`) advertisements from the active join (`100.126.<c>.<d>`),
+    /// tagged with `network_id` and guarded by [`Self::kwg_claims`] so duplicate
+    /// derived `100.126.x.y` addresses within a network are withheld server-side.
+    kwg_adverts:
+        DashMap<ObjectId, (ObjectId, meshharbor_remote_control::signaling::KwgFastlaneAdvert)>,
+    kwg_claims: std::sync::RwLock<std::collections::HashMap<(ObjectId, String), ObjectId>>,
     /// Current overlay join start, used to reject pre-rejoin path probes.
     probe_join_at: DashMap<ObjectId, Instant>,
     /// Staged path ranking rejects measurements predating endpoint or policy changes.
@@ -1459,6 +1466,60 @@ impl OrgRelayState {
     }
     pub(crate) fn relay_port_of(&self, node_id: ObjectId) -> Option<u16> {
         self.join_extras.get(&node_id).and_then(|e| e.relay_port)
+    }
+
+    /// Record or clear a node's validated kernel WireGuard fast-lane (`mh-kwg0`)
+    /// advertisement for netmap/delta fan-out, enforcing per-network uniqueness
+    /// on the derived `100.126.<c>.<d>` IPv4 address.
+    ///
+    /// Returns `true` when the advertisement was accepted or cleared cleanly, or
+    /// `false` when withheld due to a `kwg_ip` collision with another live node
+    /// in the same network (e.g., two nodes from different `/16`s sharing `<c>.<d>`).
+    pub(crate) fn set_kwg_advert(
+        &self,
+        network_id: ObjectId,
+        node_id: ObjectId,
+        advert: Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>,
+    ) -> bool {
+        let mut claims = self.kwg_claims.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, (old_net, old_adv))) = self.kwg_adverts.remove(&node_id)
+            && claims.get(&(old_net, old_adv.ip.clone())) == Some(&node_id)
+        {
+            claims.remove(&(old_net, old_adv.ip));
+        }
+        match advert {
+            Some(adv) => {
+                let claim_key = (network_id, adv.ip.clone());
+                if let Some(&existing_owner) = claims.get(&claim_key)
+                    && existing_owner != node_id
+                {
+                    tracing::warn!(
+                        %network_id,
+                        %node_id,
+                        existing_owner = %existing_owner,
+                        kwg_ip = %adv.ip,
+                        "overlay: withholding duplicate kwg_ip advertisement within network"
+                    );
+                    return false;
+                }
+                claims.insert(claim_key, node_id);
+                self.kwg_adverts.insert(node_id, (network_id, adv));
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Look up a peer node's currently advertised kernel WireGuard fast-lane
+    /// metadata, verified to belong to `network_id`.
+    pub(crate) fn kwg_advert(
+        &self,
+        network_id: ObjectId,
+        node_id: ObjectId,
+    ) -> Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert> {
+        self.kwg_adverts
+            .get(&node_id)
+            .and_then(|v| (v.0 == network_id).then(|| v.1.clone()))
     }
     pub(crate) fn eligibility_generation(&self) -> u64 {
         self.eligibility_epoch.load(Ordering::Acquire)
@@ -1628,6 +1689,13 @@ impl OrgRelayState {
     pub fn forget_node(&self, node_id: ObjectId) {
         self.invalidate_eligibility();
         self.join_extras.remove(&node_id);
+        let mut claims = self.kwg_claims.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, (old_net, old_adv))) = self.kwg_adverts.remove(&node_id)
+            && claims.get(&(old_net, old_adv.ip.clone())) == Some(&node_id)
+        {
+            claims.remove(&(old_net, old_adv.ip));
+        }
+        drop(claims);
         meshharbor_mod_fleet::socket::record_relay_listener_port(node_id, None);
         self.probe_join_at.remove(&node_id);
         self.probe_endpoint_at.remove(&node_id);
@@ -8591,5 +8659,53 @@ mod discovery_traversal_tests {
                 .reserve_mint_audit(tenant, req, peer, (None, false), t0 + Duration::from_secs(34))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn kwg_advert_rejects_same_network_100_126_collision_and_releases_on_disconnect() {
+        use meshharbor_remote_control::signaling::KwgFastlaneAdvert;
+
+        let state = OrgRelayState::new();
+        let net_a = ObjectId::new();
+        let net_b = ObjectId::new();
+        let node1 = ObjectId::new();
+        let node2 = ObjectId::new();
+        let node3 = ObjectId::new();
+
+        let adv1 = KwgFastlaneAdvert {
+            pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+            port: 51822,
+            ip: "100.126.0.7".into(),
+        };
+        let adv2 = KwgFastlaneAdvert {
+            pubkey: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into(),
+            port: 51822,
+            ip: "100.126.0.7".into(),
+        };
+        let adv3 = KwgFastlaneAdvert {
+            pubkey: "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=".into(),
+            port: 51822,
+            ip: "100.126.0.7".into(),
+        };
+
+        // Node 1 claims 100.126.0.7 in net_a.
+        assert!(state.set_kwg_advert(net_a, node1, Some(adv1.clone())));
+        assert_eq!(state.kwg_advert(net_a, node1), Some(adv1.clone()));
+
+        // Node 2 (e.g., 100.66.0.7 in another /16 of the same network) collides on 100.126.0.7 -> withheld!
+        assert!(!state.set_kwg_advert(net_a, node2, Some(adv2.clone())));
+        assert_eq!(state.kwg_advert(net_a, node2), None);
+        assert_eq!(state.kwg_advert(net_a, node1), Some(adv1.clone()));
+
+        // A different network (net_b) is isolated and MAY claim 100.126.0.7 independently.
+        assert!(state.set_kwg_advert(net_b, node3, Some(adv3.clone())));
+        assert_eq!(state.kwg_advert(net_b, node3), Some(adv3));
+        assert_eq!(state.kwg_advert(net_a, node3), None);
+
+        // Once node 1 disconnects (`forget_node`), its claim is released and node 2 succeeds.
+        state.forget_node(node1);
+        assert_eq!(state.kwg_advert(net_a, node1), None);
+        assert!(state.set_kwg_advert(net_a, node2, Some(adv2.clone())));
+        assert_eq!(state.kwg_advert(net_a, node2), Some(adv2));
     }
 }

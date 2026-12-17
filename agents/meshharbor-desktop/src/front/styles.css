@@ -3362,7 +3362,7 @@ button.dv-copy-btn.is-copied:hover:not(:disabled) {
   cursor: pointer;
 }
 
-.wl-check input { width: 16px; height: 16px; }
+.wl-check input:not(.vpn-switch-input) { width: 16px; height: 16px; }
 
 .wl-check.disabled {
   color: var(--fg-muted);

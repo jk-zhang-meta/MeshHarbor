@@ -2135,6 +2135,18 @@ pub enum ClientMsg {
         /// an older server ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         route_offer_withheld: Option<String>,
+        /// MeshHarbor v7.6 — optional Linux kernel WireGuard fast-lane (`mh-kwg0`)
+        /// Curve25519 public key (base64, separate from `boringtun` identity key).
+        /// Advertised ONLY when `fabricd` reports `mh-kwg0` `condition == "ready"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kwg_pubkey: Option<String>,
+        /// MeshHarbor v7.6 — UDP listen port bound on `mh-kwg0` (default `51822`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kwg_port: Option<u16>,
+        /// MeshHarbor v7.6 — deterministic non-overlapping fast-lane IPv4
+        /// (`100.126.<c>.<d>`) assigned exclusively to `mh-kwg0`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kwg_ip: Option<String>,
     },
 
     /// Node trickles updated connectivity candidates; the server fans a
@@ -5929,6 +5941,93 @@ pub struct NetmapPeer {
     /// logs before an operator flips to `enforce`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_rules_preview: Option<Vec<crate::models::OverlayRule>>,
+    /// MeshHarbor v7.6 — peer's optional Linux kernel WireGuard fast-lane
+    /// (`mh-kwg0`) Curve25519 public key (base64). Absent on pre-v7.6 peers,
+    /// non-Linux hosts, or constrained/unprivileged nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kwg_pubkey: Option<String>,
+    /// MeshHarbor v7.6 — peer's `mh-kwg0` UDP listen port (e.g. `51822`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kwg_port: Option<u16>,
+    /// MeshHarbor v7.6 — peer's validated deterministic `100.126.<c>.<d>`
+    /// fast-lane IPv4 (verified server-side against `peer.overlay_ip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kwg_ip: Option<String>,
+}
+
+/// Validated kernel WireGuard fast-lane (`mh-kwg0`) advertisement metadata.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KwgFastlaneAdvert {
+    pub pubkey: String,
+    pub port: u16,
+    pub ip: String,
+}
+
+/// Derive the deterministic, non-overlapping Linux kernel WireGuard fast-lane
+/// IPv4 (`100.126.<c>.<d>`) from a node's regular `meshharbor0` overlay IPv4
+/// (`100.<64..=125>.<c>.<d>`).
+///
+/// Rejects addresses outside `100.64..=125.0.0/16` (so `100.126.0.0/16` fast-lane
+/// and `100.127.0.0/16` Service VIPs never collide) and rejects `/16` network/broadcast
+/// host suffixes (`.0.0` / `.255.255`).
+pub fn derive_kwg_ipv4(overlay_ip: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
+    let o = overlay_ip.octets();
+    if o[0] != 100 || !(64..=125).contains(&o[1]) {
+        return None;
+    }
+    if matches!((o[2], o[3]), (0, 0) | (255, 255)) {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::new(100, 126, o[2], o[3]))
+}
+
+/// Returns `true` iff `ip` is a valid host address inside the `100.126.0.0/16`
+/// kernel WireGuard fast-lane subnet (never overlapping `100.65.0.0/16` or
+/// `100.127.0.0/16`).
+pub fn is_valid_kwg_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && o[1] == 126 && !matches!((o[2], o[3]), (0, 0) | (255, 255))
+}
+
+/// Validate a WireGuard Curve25519 base64 public key (exact 32 non-zero decoded bytes).
+pub fn is_valid_kwg_pubkey(pubkey: &str) -> bool {
+    use base64::Engine as _;
+    let trimmed = pubkey.trim();
+    if trimmed != pubkey || trimmed.len() != 44 {
+        return false;
+    }
+    match base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        Ok(raw) => raw.len() == 32 && raw.iter().any(|&b| b != 0),
+        Err(_) => false,
+    }
+}
+
+/// Validate `(kwg_pubkey, kwg_port, kwg_ip)` against a node's authoritative
+/// `overlay_ip` string so neither server nor peers ever accept spoofed `100.126.x.y`
+/// addresses or malformed keys.
+pub fn validate_kwg_advert(
+    overlay_ip: &str,
+    kwg_pubkey: Option<&str>,
+    kwg_port: Option<u16>,
+    kwg_ip: Option<&str>,
+) -> Option<KwgFastlaneAdvert> {
+    let pubkey = kwg_pubkey?;
+    let port = kwg_port.filter(|&p| p > 0)?;
+    let ip_str = kwg_ip?;
+    if !is_valid_kwg_pubkey(pubkey) {
+        return None;
+    }
+    let ov: std::net::Ipv4Addr = overlay_ip.trim().parse().ok()?;
+    let expected = derive_kwg_ipv4(ov)?;
+    let claimed: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
+    if claimed != expected || !is_valid_kwg_ipv4(claimed) {
+        return None;
+    }
+    Some(KwgFastlaneAdvert {
+        pubkey: pubkey.to_owned(),
+        port,
+        ip: expected.to_string(),
+    })
 }
 
 /// Network-wide parameters carried in a full netmap so the node can size
@@ -9211,6 +9310,9 @@ mod tests {
             supports_derp_floor: true,
             advertised_routes: vec!["192.168.1.0/24".into()],
             route_offer_withheld: Some("WinNAT is not available".into()),
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:overlay.join""#));
@@ -9970,6 +10072,9 @@ mod tests {
                 ingress_rules: None,
                 ingress_rules_preview: None,
                 backbone_only: false,
+                kwg_pubkey: None,
+                kwg_port: None,
+                kwg_ip: None,
             }],
             epoch: 7,
         };

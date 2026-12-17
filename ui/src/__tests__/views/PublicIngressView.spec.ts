@@ -917,4 +917,45 @@ describe('PublicIngressView', () => {
     expect(wrapper!.text()).toContain('新建公网暴露')
     expect(wrapper!.find('[data-testid="ingress-gate-badge-route-1"]').text()).toContain('口令门禁')
   })
+
+  it('does NOT count enabled routes with offline target or offline edge as running', async () => {
+    vi.spyOn(publicIngressApi, 'listEdges').mockResolvedValue(makeEdgesResponse())
+    vi.spyOn(publicIngressApi, 'listRoutes').mockResolvedValue({
+      base_public_url: 'https://www.itachi.fans/meshharbor',
+      routes: [
+        makeRoute({ id: 'route-live', enabled: true, target_device_online: true, edge_online: true }),
+        makeRoute({
+          id: 'route-target-off',
+          slug: 'target-off',
+          enabled: true,
+          target_device_online: false,
+          edge_online: true,
+        }),
+        makeRoute({
+          id: 'route-edge-off',
+          slug: 'edge-off',
+          enabled: true,
+          target_device_online: true,
+          edge_online: false,
+        }),
+      ],
+    })
+
+    await mountView()
+
+    // Only 1 of 3 is truly running (enabled && !expired && target_device_online && edge_online)
+    expect(wrapper!.find('[data-testid="kpi-active"]').text()).toContain('1 / 3')
+    expect(wrapper!.find('[data-testid="ingress-filter-active"]').text()).toContain('1')
+    expect(wrapper!.find('[data-testid="ingress-filter-paused"]').text()).toContain('2')
+
+    await wrapper!.find('[data-testid="ingress-filter-active"]').trigger('click')
+    expect(wrapper!.find('[data-testid="ingress-route-card-route-live"]').exists()).toBe(true)
+    expect(wrapper!.find('[data-testid="ingress-route-card-route-target-off"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="ingress-route-card-route-edge-off"]').exists()).toBe(false)
+
+    await wrapper!.find('[data-testid="ingress-filter-paused"]').trigger('click')
+    expect(wrapper!.find('[data-testid="ingress-route-card-route-live"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="ingress-route-card-route-target-off"]').exists()).toBe(true)
+    expect(wrapper!.find('[data-testid="ingress-route-card-route-edge-off"]').exists()).toBe(true)
+  })
 })

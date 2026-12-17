@@ -503,6 +503,25 @@ mod tests {
             1,
             "exactly one managed role may be the default"
         );
+        // 2-tier RBAC invariant: newly invited/default non-SuperAdmin members MUST
+        // receive the clean `member` role with ZERO admin/fleet-management privileges.
+        let forbidden_for_default = ADMINISTRATOR
+            | MANAGE_AGENTS
+            | MANAGE_ROLES
+            | MANAGE_TENANT
+            | INVITE_MEMBERS
+            | KICK_MEMBERS
+            | BAN_MEMBERS
+            | REMOTE_CONTROL
+            | EXEC_DEVICE
+            | SSH_DEVICE
+            | RECORD_REMOTE_SCREEN
+            | HIVE_RUN;
+        assert_eq!(
+            member.permissions & forbidden_for_default,
+            0,
+            "default `member` role must never grant admin or agent-management permissions"
+        );
     }
 
     #[test]

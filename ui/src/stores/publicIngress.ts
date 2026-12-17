@@ -55,6 +55,12 @@ function makeStaleRevisionConflictError(
   return err
 }
 
+export function isPublicIngressRouteRunning(
+  r: Pick<PublicIngressRoute, 'enabled' | 'expired' | 'target_device_online' | 'edge_online'>,
+): boolean {
+  return Boolean(r.enabled && !r.expired && r.target_device_online && r.edge_online)
+}
+
 export const usePublicIngressStore = defineStore('publicIngress', () => {
   const basePublicUrl = ref(DEFAULT_BASE_PUBLIC_URL)
   const defaultEdgeAgentId = ref<string | null>(null)
@@ -83,7 +89,7 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
   )
 
   const activeCount = computed(
-    () => routes.value.filter((r) => r.enabled && !r.expired).length,
+    () => routes.value.filter(isPublicIngressRouteRunning).length,
   )
   const totalCount = computed(() => routes.value.length)
   const onlineEdgeCount = computed(() => edges.value.filter((e) => e.online).length)

@@ -8,8 +8,9 @@ use meshharbor_db::{
 };
 use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::models::{
-    OVERLAY_BLOCK_FIRST_SLOT, OVERLAY_BLOCK_SLOT_COUNT, OverlayBlock, OverlayBlockState,
-    block_align_slot, block_cidr_for_slot, block_slots_for_prefix,
+    OVERLAY_BLOCK_FIRST_SLOT, OVERLAY_BLOCK_SLOT_COUNT, OVERLAY_KWG_RESERVED_END_SLOT,
+    OVERLAY_KWG_RESERVED_FIRST_SLOT, OverlayBlock, OverlayBlockState, block_cidr_for_slot,
+    block_next_allocatable_slot, block_slots_for_prefix,
 };
 
 use super::base::{DaoError, DaoResult, map_pg_err};
@@ -268,7 +269,7 @@ impl OverlayBlockDao {
             let after = u32::try_from(highest_end)
                 .unwrap_or(0)
                 .max(OVERLAY_BLOCK_FIRST_SLOT);
-            let slot = block_align_slot(after, slots);
+            let slot = block_next_allocatable_slot(after, slots);
             let cidr = match block_cidr_for_slot(slot, slots) {
                 Some(c) => c,
                 // Monotonic space is gone. THIS is the only situation that
@@ -374,7 +375,7 @@ impl OverlayBlockDao {
             ))
         })?;
         let after = self.highest_end_slot().await?.max(OVERLAY_BLOCK_FIRST_SLOT);
-        let slot = block_align_slot(after, slots);
+        let slot = block_next_allocatable_slot(after, slots);
         block_cidr_for_slot(slot, slots).ok_or_else(|| {
             DaoError::Validation(format!(
                 "overlay block space exhausted: no aligned /{prefix} left below \
@@ -396,12 +397,15 @@ impl OverlayBlockDao {
         let candidate_id: Option<ObjectId> = sqlx::query_scalar(
             "SELECT id FROM overlay_blocks \
              WHERE state = $1 AND slots = $2 \
+               AND NOT (slot < $3 AND end_slot > $4) \
              ORDER BY slot ASC \
              LIMIT 1 \
              FOR UPDATE",
         )
         .bind(state_to_str(OverlayBlockState::Reclaimed))
         .bind(slots as i32)
+        .bind(OVERLAY_KWG_RESERVED_END_SLOT as i32)
+        .bind(OVERLAY_KWG_RESERVED_FIRST_SLOT as i32)
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_pg_err)?;

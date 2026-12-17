@@ -983,6 +983,7 @@ pub fn drop_runtime_slot(tenant_id: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(tenant_id);
     crate::p2pctl::clear_tenant_directory(tenant_id);
+    crate::kwg_fastlane::clear_netmap_if_org(tenant_id);
     // FR-141: persistent SSH hosts survive netstack teardown, so every org
     // slot teardown must terminate that org's detached hosts explicitly.
     let org = tenant_id.to_string();
@@ -1353,8 +1354,20 @@ pub async fn maybe_start(
     let dir_tenant = cfg.tenant_id.clone();
     let dir_agent = cfg.agent_id.clone();
     let dir_kp = keypair.clone();
+    let is_primary_org = !cfg.derived_org;
+    let kwg_runtime_guard =
+        is_primary_org.then(|| crate::kwg_fastlane::register_primary_runtime(&org_key));
+    let kwg_runtime_gen = kwg_runtime_guard.as_ref().map(|g| g.runtime_gen());
     let snapshot_sink: Option<tunnel_core::overlay::runtime::NetmapSnapshotSink> =
         Some(Arc::new(move |snap| {
+            if let Some(rgen) = kwg_runtime_gen {
+                crate::kwg_fastlane::update_netmap_for_gen(
+                    &dir_key,
+                    rgen,
+                    &snap.self_ip,
+                    &snap.peers,
+                );
+            }
             crate::p2pctl::update_tenant_directory(
                 &dir_key,
                 &dir_tenant,
@@ -1400,8 +1413,16 @@ pub async fn maybe_start(
         // Unification P1 — publish the live mesh view for the LocalAPI so
         // `mh status` / `peers` see per-device connection types.
         .with_peer_view(peer_view)
-        .with_org_primary(!cfg.derived_org)
+        .with_org_primary(is_primary_org)
         .with_relay_listener_readiness(crate::relay_server::readiness());
+    if let Some(rgen) = kwg_runtime_gen {
+        let lease_org_key = org_key.clone();
+        rt = rt
+            .with_kwg_advert_readiness(crate::kwg_fastlane::advert_readiness())
+            .with_on_lease_expired(Arc::new(move || {
+                crate::kwg_fastlane::clear_netmap_if_org_gen(&lease_org_key, rgen);
+            }));
+    }
     if let Some(demote_path) = relay_demotion_path(config_path, &org_key) {
         rt = rt.with_relay_demotion_path(demote_path);
     }
@@ -1411,7 +1432,12 @@ pub async fn maybe_start(
     }
     // FIELD: endpoints are advertised lazily — the relay coordinator
     // trickles each relayed address post-allocation — so join carries none.
-    tokio::spawn(rt.run(evt_rx, Vec::new()));
+    // Hold `_kwg_guard` inside the spawned task so ANY independent exit
+    // (TUN error, cancellation, or panic) immediately clears KWG state.
+    tokio::spawn(async move {
+        let _kwg_guard = kwg_runtime_guard;
+        rt.run(evt_rx, Vec::new()).await;
+    });
     info!("overlay: node runtime started (relay mode)");
     // rc.307 (B) — remember it for the next session's re-attach, under THIS
     // org's key. Replacing a fingerprint-mismatched entry drops the old
@@ -1667,6 +1693,7 @@ pub fn release_org(org_key: &str) {
     release_per_org_tun(org_key);
     release_netstack(org_key);
     crate::overlay_supervision::clear_org_state(org_key);
+    crate::kwg_fastlane::clear_netmap_if_org(org_key);
 }
 
 /// F1 — build the overlay `TunFactory` for `cfg`, automatically falling back to
@@ -1916,7 +1943,9 @@ pub fn note_control_detached(tenant_id: &str) {
         .get(tenant_id)
         .map(|s| s.evt_tx.clone());
     if let Some(tx) = evt_tx {
-        let _ = tx.send_reliable(OverlayEvent::ControlDetached);
+        if tx.send_reliable(OverlayEvent::ControlDetached).is_err() {
+            crate::kwg_fastlane::clear_netmap_if_org(tenant_id);
+        }
     }
 }
 

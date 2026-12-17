@@ -1565,7 +1565,8 @@ impl DaemonState {
         if let Some((retire_tx, drained_rx)) = self.primary_retire.as_ref() {
             let _ = retire_tx.send(true);
             let mut rx = drained_rx.clone();
-            let sig_wait = tokio::time::timeout(Duration::from_secs(4), async {
+            // Allow 2s signaling abort + 6s KWG fast-lane teardown + 1s slack.
+            let sig_wait = tokio::time::timeout(Duration::from_secs(9), async {
                 while !*rx.borrow() {
                     if rx.changed().await.is_err() {
                         break;
@@ -3556,6 +3557,27 @@ impl LocalApiState for DaemonState {
             },
         };
 
+        let (kwg_ifname, kwg_local_ip, kwg_peer_ip) = if answer.error.is_none()
+            && let Some(tid) = self.current_tenant_id()
+            && let Some(peer_ip) = answer
+                .address
+                .as_deref()
+                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        {
+            let org_key =
+                crate::config::AgentConfig::runtime_org_key(&tid, &self.current_node_id());
+            match crate::kwg_fastlane::active_peer_endpoint(&org_key, peer_ip) {
+                Some((ifname, local_ip, target_kwg_ip)) => (
+                    Some(ifname),
+                    Some(local_ip.to_string()),
+                    Some(target_kwg_ip.to_string()),
+                ),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
         Response::SshSession {
             request_id,
             node: node.to_string(),
@@ -3567,6 +3589,9 @@ impl LocalApiState for DaemonState {
             error: answer.error,
             two_factor: answer.two_factor,
             resume: answer.resume,
+            kwg_ifname,
+            kwg_local_ip,
+            kwg_peer_ip,
         }
     }
 

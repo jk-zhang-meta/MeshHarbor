@@ -57,13 +57,18 @@ pub(crate) const COMMIT_HANDLE_EXT: &str = "commit-handle@meshharbor.net";
 const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
 const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
 pub(crate) const BULK_CHANNEL_EXT: &str = "bulk-channel@meshharbor.net";
+pub(crate) const BULK_CHANNEL_V2_EXT: &str = "bulk-channel-v2@meshharbor.net";
 
-/// Ephemeral direct kernel-overlay bulk TCP offer returned by `bulk-channel@meshharbor.net`.
+/// Ephemeral direct kernel-overlay bulk TCP offer returned by
+/// `bulk-channel@meshharbor.net` (v1) or `bulk-channel-v2@meshharbor.net` (v2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BulkChannelOffer {
     pub(crate) port: u16,
     pub(crate) token: [u8; 32],
     pub(crate) transfer_len: u64,
+    /// Explicit destination IP returned by `bulk-channel-v2@meshharbor.net`
+    /// (`100.126.x.y` fast-lane IPv4). `None` for v1 offers (uses `peer_overlay_ip`).
+    pub(crate) connect_ip: Option<std::net::IpAddr>,
 }
 
 fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
@@ -87,6 +92,108 @@ fn is_mesh_overlay_ip(ip: std::net::IpAddr) -> bool {
             seg[0] == 0xfd72 && seg[1] == 0x6f6f && seg[2] == 0x6d6c
         }
     }
+}
+
+/// Strictly validates that `ip` is a host address in MeshHarbor's non-overlapping
+/// kernel WireGuard fast-lane subnet (`100.126.0.0/16`, excluding `.0.0`/`.255.255`).
+pub(crate) fn is_valid_kwg_fastlane_ip(ip: std::net::IpAddr) -> bool {
+    match canonical_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100
+                && o[1] == 126
+                && !((o[2] == 0 && o[3] == 0) || (o[2] == 255 && o[3] == 255))
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Derive the expected deterministic `100.126.<c>.<d>` kernel WireGuard
+/// fast-lane IPv4 from a MeshHarbor overlay IP (IPv4 or derived overlay ULA).
+pub(crate) fn derive_expected_kwg_ip(overlay_ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    let v4 = match canonical_ip(overlay_ip) {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if seg[0] == 0xfd72
+                && seg[1] == 0x6f6f
+                && seg[2] == 0x6d6c
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                let hi = seg[6].to_be_bytes();
+                let lo = seg[7].to_be_bytes();
+                std::net::Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1])
+            } else {
+                return None;
+            }
+        }
+    };
+    meshharbor_remote_control::signaling::derive_kwg_ipv4(v4).map(std::net::IpAddr::V4)
+}
+
+/// Validate a Linux kernel WireGuard fast-lane interface name reported by the
+/// local daemon (`<= 15` ASCII bytes, never colliding with `meshharbor0`).
+pub(crate) fn is_valid_kwg_ifname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.eq_ignore_ascii_case("meshharbor0")
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Validate the local daemon-confirmed `(kwg_ifname, kwg_local_ip, kwg_peer_ip)`
+/// tuple from `Response::SshSession` against the granted `peer_overlay_ip`.
+/// Returns `None` unless the local daemon explicitly confirmed an active, routed
+/// fast-lane entry for THIS specific peer.
+pub(crate) fn validate_grant_kwg_endpoint(
+    peer_overlay_ip: Option<std::net::IpAddr>,
+    kwg_ifname: Option<&str>,
+    kwg_local_ip: Option<&str>,
+    kwg_peer_ip: Option<&str>,
+) -> Option<(String, std::net::IpAddr, std::net::IpAddr)> {
+    let ifname = kwg_ifname.map(str::trim).filter(|n| is_valid_kwg_ifname(n))?;
+    let local_ip = kwg_local_ip
+        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        .map(canonical_ip)?;
+    let peer_ip = kwg_peer_ip
+        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        .map(canonical_ip)?;
+    if !is_valid_kwg_fastlane_ip(local_ip)
+        || local_ip == peer_ip
+        || !validate_bulk_v2_peer_ip(peer_overlay_ip, peer_ip)
+    {
+        return None;
+    }
+    Some((ifname.to_owned(), local_ip, peer_ip))
+}
+
+/// Strictly validates that the server-offered `bulk-channel-v2` connect IP
+/// matches the deterministic fast-lane address `derive_kwg_ipv4(peer_overlay_ip)`.
+/// Rejects arbitrary or cross-peer `100.126.x.y` addresses so a server cannot
+/// redirect `mh cp` onto another peer's socket or any non-fast-lane destination.
+pub(crate) fn validate_bulk_v2_peer_ip(
+    peer_overlay_ip: Option<std::net::IpAddr>,
+    offered_ip: std::net::IpAddr,
+) -> bool {
+    let Some(peer_ov) = peer_overlay_ip.map(canonical_ip) else {
+        return false;
+    };
+    let offered = canonical_ip(offered_ip);
+    if let Some(expected_kwg) = derive_expected_kwg_ip(peer_ov) {
+        return is_valid_kwg_fastlane_ip(offered) && offered == expected_kwg;
+    }
+    #[cfg(test)]
+    if peer_ov.is_loopback() && offered.is_loopback() {
+        return true;
+    }
+    false
 }
 
 /// Result of a `read-deflate@meshharbor.net` SFTP read including on-wire size
@@ -274,8 +381,13 @@ pub struct SftpClient {
     pub(crate) has_write_deflate: bool,
     pub(crate) has_read_deflate: bool,
     pub(crate) has_bulk_channel: bool,
+    pub(crate) has_bulk_channel_v2: bool,
     pub(crate) peer_overlay_ip: Option<std::net::IpAddr>,
+    pub(crate) local_kwg_ifname: Option<String>,
+    pub(crate) local_kwg_ip: Option<std::net::IpAddr>,
+    pub(crate) expected_peer_kwg_ip: Option<std::net::IpAddr>,
     pub(crate) bulk_disabled: Arc<AtomicBool>,
+    pub(crate) bulk_v2_disabled: Arc<AtomicBool>,
     pub(crate) max_read_len: usize,
     pub(crate) max_write_len: usize,
     pub(crate) max_open_handles: Option<u64>,
@@ -327,6 +439,10 @@ impl SftpClient {
             .extensions
             .get(BULK_CHANNEL_EXT)
             .is_some_and(|v| v == "1");
+        let has_bulk_channel_v2 = version
+            .extensions
+            .get(BULK_CHANNEL_V2_EXT)
+            .is_some_and(|v| v == "1");
         let mut max_read_len = CHUNK_SIZE;
         let mut max_write_len = CHUNK_SIZE;
         let mut max_open_handles = None;
@@ -363,8 +479,13 @@ impl SftpClient {
             has_write_deflate,
             has_read_deflate,
             has_bulk_channel,
+            has_bulk_channel_v2,
             peer_overlay_ip: None,
+            local_kwg_ifname: None,
+            local_kwg_ip: None,
+            expected_peer_kwg_ip: None,
             bulk_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
             max_read_len,
             max_write_len,
             max_open_handles,
@@ -828,10 +949,23 @@ impl SftpClient {
             .map(|_| ())
     }
 
-    pub(crate) fn can_use_bulk_channel(&self) -> bool {
+    pub(crate) fn can_use_bulk_channel_v2(&self) -> bool {
+        self.has_bulk_channel_v2
+            && self.peer_overlay_ip.is_some()
+            && self.local_kwg_ifname.is_some()
+            && self.local_kwg_ip.is_some()
+            && self.expected_peer_kwg_ip.is_some()
+            && !self.bulk_v2_disabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn can_use_bulk_channel_v1(&self) -> bool {
         self.has_bulk_channel
             && self.peer_overlay_ip.is_some()
             && !self.bulk_disabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn can_use_bulk_channel(&self) -> bool {
+        self.can_use_bulk_channel_v2() || self.can_use_bulk_channel_v1()
     }
 
     pub(crate) async fn open_bulk_channel(
@@ -885,11 +1019,101 @@ impl SftpClient {
                     port,
                     token,
                     transfer_len,
+                    connect_ip: None,
                 })
             }
             Packet::Status(s) => Err(SftpError::Status(s)),
             other => Err(SftpError::UnexpectedBehavior(format!(
                 "unexpected reply to {BULK_CHANNEL_EXT}: {other:?}"
+            ))),
+        }
+    }
+
+    pub(crate) async fn open_bulk_channel_v2(
+        &self,
+        op: u8,
+        handle: &str,
+        offset: u64,
+        len: u64,
+    ) -> std::result::Result<BulkChannelOffer, SftpError> {
+        if !self.has_bulk_channel_v2 {
+            return Err(SftpError::Status(russh_sftp::protocol::Status {
+                id: 0,
+                status_code: StatusCode::OpUnsupported,
+                error_message: "bulk-channel-v2 not advertised".into(),
+                language_tag: "en-US".into(),
+            }));
+        }
+        let h_len = u32::try_from(handle.len()).map_err(|_| {
+            SftpError::UnexpectedBehavior("handle too long for bulk-channel-v2".into())
+        })?;
+        let mut payload = Vec::with_capacity(21 + handle.len());
+        payload.push(op);
+        payload.extend_from_slice(&h_len.to_be_bytes());
+        payload.extend_from_slice(handle.as_bytes());
+        payload.extend_from_slice(&offset.to_be_bytes());
+        payload.extend_from_slice(&len.to_be_bytes());
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(BULK_CHANNEL_V2_EXT, payload),
+            )
+            .await?
+        {
+            Packet::ExtendedReply(reply) => {
+                if reply.data.len() < 43 {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "invalid {BULK_CHANNEL_V2_EXT} reply length: {}",
+                        reply.data.len()
+                    )));
+                }
+                let port = u16::from_be_bytes([reply.data[0], reply.data[1]]);
+                if port == 0 {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "invalid {BULK_CHANNEL_V2_EXT} reply port 0"
+                    )));
+                }
+                let mut token = [0u8; 32];
+                token.copy_from_slice(&reply.data[2..34]);
+                let transfer_len =
+                    u64::from_be_bytes(reply.data[34..42].try_into().expect("8 bytes"));
+                let raw_ip = match reply.data[42] {
+                    4 if reply.data.len() == 47 => std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        reply.data[43],
+                        reply.data[44],
+                        reply.data[45],
+                        reply.data[46],
+                    )),
+                    6 if reply.data.len() == 59 => {
+                        let octets: [u8; 16] = reply.data[43..59].try_into().expect("16 bytes");
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+                    }
+                    ver => {
+                        return Err(SftpError::UnexpectedBehavior(format!(
+                            "invalid {BULK_CHANNEL_V2_EXT} reply ip_ver={ver} len={}",
+                            reply.data.len()
+                        )));
+                    }
+                };
+                let connect_ip = canonical_ip(raw_ip);
+                if !validate_bulk_v2_peer_ip(self.peer_overlay_ip, connect_ip)
+                    || self.expected_peer_kwg_ip != Some(connect_ip)
+                {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "rejected mismatched fast-lane IP {connect_ip} in {BULK_CHANNEL_V2_EXT} reply for peer {:?} (expected {:?})",
+                        self.peer_overlay_ip, self.expected_peer_kwg_ip
+                    )));
+                }
+                Ok(BulkChannelOffer {
+                    port,
+                    token,
+                    transfer_len,
+                    connect_ip: Some(connect_ip),
+                })
+            }
+            Packet::Status(s) => Err(SftpError::Status(s)),
+            other => Err(SftpError::UnexpectedBehavior(format!(
+                "unexpected reply to {BULK_CHANNEL_V2_EXT}: {other:?}"
             ))),
         }
     }
@@ -922,8 +1146,32 @@ impl ConnectedSftp {
         self
     }
 
+    pub fn with_local_kwg_endpoint(
+        mut self,
+        endpoint: Option<(String, std::net::IpAddr, std::net::IpAddr)>,
+    ) -> Self {
+        match endpoint {
+            Some((ifname, local_ip, peer_ip)) => {
+                self.sftp.local_kwg_ifname = Some(ifname);
+                self.sftp.local_kwg_ip = Some(local_ip);
+                self.sftp.expected_peer_kwg_ip = Some(peer_ip);
+            }
+            None => {
+                self.sftp.local_kwg_ifname = None;
+                self.sftp.local_kwg_ip = None;
+                self.sftp.expected_peer_kwg_ip = None;
+            }
+        }
+        self
+    }
+
     pub(crate) fn with_bulk_disabled(mut self, flag: Arc<AtomicBool>) -> Self {
         self.sftp.bulk_disabled = flag;
+        self
+    }
+
+    pub(crate) fn with_bulk_v2_disabled(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.sftp.bulk_v2_disabled = flag;
         self
     }
 }
@@ -1031,6 +1279,9 @@ pub(crate) struct MeshHarborSftpConnector {
     /// Shared session-scoped circuit breaker toggled if direct kernel-overlay
     /// bulk TCP dials fail (e.g., strict host firewall), avoiding repeat timeouts.
     bulk_disabled: Arc<AtomicBool>,
+    /// Independent circuit breaker for kernel WireGuard fast-lane (`bulk-channel-v2`,
+    /// `100.126.x.y`) so a v2 failure falls back cleanly to v1 (`100.65.x.y`).
+    bulk_v2_disabled: Arc<AtomicBool>,
 }
 
 impl MeshHarborSftpConnector {
@@ -1041,6 +1292,7 @@ impl MeshHarborSftpConnector {
             pinned_node: None,
             pinned_host_key: None,
             bulk_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1063,16 +1315,20 @@ impl MeshHarborSftpConnector {
             pinned_node,
             pinned_host_key,
             bulk_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn establish_sftp_session(
         address: &str,
         port: u16,
         socks_port: Option<u16>,
+        grant_kwg: (Option<String>, Option<String>, Option<String>),
         key: PrivateKey,
         expected_host_key: PublicKey,
         bulk_disabled: Arc<AtomicBool>,
+        bulk_v2_disabled: Arc<AtomicBool>,
     ) -> std::result::Result<ConnectedSftp, ConnectFailure> {
         let mismatch = Arc::new(AtomicBool::new(false));
         let peer_overlay_ip = if socks_port.is_none() {
@@ -1081,6 +1337,16 @@ impl MeshHarborSftpConnector {
                 .ok()
                 .map(canonical_ip)
                 .filter(|ip| is_mesh_overlay_ip(*ip))
+        } else {
+            None
+        };
+        let local_kwg_endpoint = if socks_port.is_none() {
+            validate_grant_kwg_endpoint(
+                peer_overlay_ip,
+                grant_kwg.0.as_deref(),
+                grant_kwg.1.as_deref(),
+                grant_kwg.2.as_deref(),
+            )
         } else {
             None
         };
@@ -1170,7 +1436,9 @@ impl MeshHarborSftpConnector {
 
             Ok(ConnectedSftp::new(sftp, Some(Box::new(handle)))
                 .with_peer_overlay_ip(peer_overlay_ip)
-                .with_bulk_disabled(bulk_disabled))
+                .with_local_kwg_endpoint(local_kwg_endpoint)
+                .with_bulk_disabled(bulk_disabled)
+                .with_bulk_v2_disabled(bulk_v2_disabled))
         };
 
         match tokio::time::timeout(CONNECT_TIMEOUT, setup_fut).await {
@@ -1313,9 +1581,11 @@ impl SftpConnector for MeshHarborSftpConnector {
             &address,
             port,
             socks_port,
+            (grant.kwg_ifname, grant.kwg_local_ip, grant.kwg_peer_ip),
             key,
             expected_host_key,
             self.bulk_disabled.clone(),
+            self.bulk_v2_disabled.clone(),
         )
         .await
     }
@@ -1391,9 +1661,11 @@ impl SftpConnector for MeshHarborSftpConnector {
             &address,
             port,
             socks_port,
+            (grant.kwg_ifname, grant.kwg_local_ip, grant.kwg_peer_ip),
             key,
             expected_host_key,
             self.bulk_disabled.clone(),
+            self.bulk_v2_disabled.clone(),
         )
         .await
     }
@@ -4879,7 +5151,12 @@ pub(crate) mod tests {
         advertise_statvfs: bool,
         advertise_deflate: bool,
         advertise_bulk_channel: bool,
+        advertise_bulk_channel_v2: bool,
         bulk_port_override: Option<u16>,
+        bulk_v2_port_override: Option<u16>,
+        bulk_v2_ip_override: Option<std::net::IpAddr>,
+        bulk_v2_stall_before_first_byte: bool,
+        bulk_v2_stall_ack: bool,
         bulk_drop_after_bytes: Option<usize>,
         limits_override: Option<(u64, u64)>,
         statvfs_override: Option<(u64, u64, u64)>,
@@ -4905,6 +5182,7 @@ pub(crate) mod tests {
         deflate_calls: Arc<AtomicUsize>,
         write_calls: Arc<AtomicUsize>,
         bulk_calls: Arc<AtomicUsize>,
+        bulk_v2_calls: Arc<AtomicUsize>,
         modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
     }
 
@@ -4921,6 +5199,7 @@ pub(crate) mod tests {
             deflate_calls: Arc<AtomicUsize>,
             write_calls: Arc<AtomicUsize>,
             bulk_calls: Arc<AtomicUsize>,
+            bulk_v2_calls: Arc<AtomicUsize>,
             modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
         ) -> Self {
             Self {
@@ -4937,6 +5216,7 @@ pub(crate) mod tests {
                 deflate_calls,
                 write_calls,
                 bulk_calls,
+                bulk_v2_calls,
                 modes,
             }
         }
@@ -5130,6 +5410,10 @@ pub(crate) mod tests {
             if self.opts.advertise_bulk_channel {
                 v.extensions
                     .insert(BULK_CHANNEL_EXT.to_string(), "1".to_string());
+            }
+            if self.opts.advertise_bulk_channel_v2 {
+                v.extensions
+                    .insert(BULK_CHANNEL_V2_EXT.to_string(), "1".to_string());
             }
             if self.opts.limits_override.is_some() {
                 v.extensions
@@ -5628,7 +5912,10 @@ pub(crate) mod tests {
                 drop(f);
                 return Ok(Packet::Status(Self::ok_status(id)));
             }
-            if request == BULK_CHANNEL_EXT && self.opts.advertise_bulk_channel {
+            if (request == BULK_CHANNEL_EXT && self.opts.advertise_bulk_channel)
+                || (request == BULK_CHANNEL_V2_EXT && self.opts.advertise_bulk_channel_v2)
+            {
+                let is_v2 = request == BULK_CHANNEL_V2_EXT;
                 if data.len() < 21 {
                     return Err(StatusCode::BadMessage);
                 }
@@ -5654,23 +5941,73 @@ pub(crate) mod tests {
                 } else {
                     len
                 };
-                self.bulk_calls.fetch_add(1, Ordering::SeqCst);
+                if is_v2 {
+                    self.bulk_v2_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.bulk_calls.fetch_add(1, Ordering::SeqCst);
+                }
                 let mut token = [0u8; 32];
                 rand::rng().fill_bytes(&mut token);
-                if let Some(override_port) = self.opts.bulk_port_override {
-                    let mut reply = Vec::with_capacity(42);
-                    reply.extend_from_slice(&override_port.to_be_bytes());
+                let reply_ip = self
+                    .opts
+                    .bulk_v2_ip_override
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                let encode_reply = |port: u16| -> Vec<u8> {
+                    let mut reply = Vec::with_capacity(if is_v2 { 59 } else { 42 });
+                    reply.extend_from_slice(&port.to_be_bytes());
                     reply.extend_from_slice(&token);
                     reply.extend_from_slice(&transfer_len.to_be_bytes());
+                    if is_v2 {
+                        match reply_ip {
+                            std::net::IpAddr::V4(v4) => {
+                                reply.push(4);
+                                reply.extend_from_slice(&v4.octets());
+                            }
+                            std::net::IpAddr::V6(v6) => {
+                                reply.push(6);
+                                reply.extend_from_slice(&v6.octets());
+                            }
+                        }
+                    }
+                    reply
+                };
+                let port_override = if is_v2 {
+                    self.opts.bulk_v2_port_override
+                } else {
+                    self.opts.bulk_port_override
+                };
+                if let Some(override_port) = port_override {
                     return Ok(Packet::ExtendedReply(
-                        russh_sftp::protocol::ExtendedReply { id, data: reply },
+                        russh_sftp::protocol::ExtendedReply {
+                            id,
+                            data: encode_reply(override_port),
+                        },
                     ));
                 }
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .map_err(Self::map_err)?;
+                let listener = if is_v2 {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let sock = tokio::net::TcpSocket::new_v4().map_err(Self::map_err)?;
+                        sock.bind_device(Some(b"lo")).map_err(Self::map_err)?;
+                        sock.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                            .map_err(Self::map_err)?;
+                        sock.listen(16).map_err(Self::map_err)?
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        tokio::net::TcpListener::bind("127.0.0.1:0")
+                            .await
+                            .map_err(Self::map_err)?
+                    }
+                } else {
+                    tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(Self::map_err)?
+                };
                 let port = listener.local_addr().map_err(Self::map_err)?.port();
                 let drop_after = self.opts.bulk_drop_after_bytes;
+                let stall_v2_first_byte = is_v2 && self.opts.bulk_v2_stall_before_first_byte;
+                let stall_v2_ack = is_v2 && self.opts.bulk_v2_stall_ack;
                 tokio::spawn(async move {
                     let Ok((mut sock, _)) = listener.accept().await else {
                         return;
@@ -5678,6 +6015,12 @@ pub(crate) mod tests {
                     drop(listener);
                     let mut got_tok = [0u8; 32];
                     if sock.read_exact(&mut got_tok).await.is_err() || got_tok != token {
+                        return;
+                    }
+                    if stall_v2_first_byte {
+                        // Hold socket open silently without emitting any payload/ACK byte
+                        // to exercise the short first-data timeout & v2-only fallback.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
                         return;
                     }
                     let mut hasher = Sha256::new();
@@ -5753,6 +6096,11 @@ pub(crate) mod tests {
                             }
                         }
                         let _ = cloned.flush().await;
+                        if stall_v2_ack {
+                            // Hold socket open silently after draining payload without sending ACK.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return;
+                        }
                         let digest = hasher.finalize();
                         let mut ack = [0u8; 41];
                         ack[0] = status;
@@ -5763,12 +6111,11 @@ pub(crate) mod tests {
                         let _ = sock.shutdown().await;
                     }
                 });
-                let mut reply = Vec::with_capacity(42);
-                reply.extend_from_slice(&port.to_be_bytes());
-                reply.extend_from_slice(&token);
-                reply.extend_from_slice(&transfer_len.to_be_bytes());
                 return Ok(Packet::ExtendedReply(
-                    russh_sftp::protocol::ExtendedReply { id, data: reply },
+                    russh_sftp::protocol::ExtendedReply {
+                        id,
+                        data: encode_reply(port),
+                    },
                 ));
             }
             Err(StatusCode::OpUnsupported)
@@ -5799,9 +6146,17 @@ pub(crate) mod tests {
         pub(crate) advertise_statvfs: bool,
         pub(crate) advertise_deflate: bool,
         pub(crate) advertise_bulk_channel: bool,
+        pub(crate) advertise_bulk_channel_v2: bool,
         pub(crate) bulk_port_override: Option<u16>,
+        pub(crate) bulk_v2_port_override: Option<u16>,
+        pub(crate) bulk_v2_ip_override: Option<std::net::IpAddr>,
+        pub(crate) local_kwg_ifname_override: Option<Option<String>>,
+        pub(crate) local_kwg_ip_override: Option<std::net::IpAddr>,
+        pub(crate) bulk_v2_stall_before_first_byte: bool,
+        pub(crate) bulk_v2_stall_ack: bool,
         pub(crate) bulk_drop_after_bytes: Vec<Option<usize>>,
         pub(crate) bulk_disabled: Arc<AtomicBool>,
+        pub(crate) bulk_v2_disabled: Arc<AtomicBool>,
         pub(crate) connect_delay_ms: u64,
         pub(crate) limits_override: Option<(u64, u64)>,
         pub(crate) statvfs_override: Option<(u64, u64, u64)>,
@@ -5814,6 +6169,7 @@ pub(crate) mod tests {
         pub(crate) deflate_calls: Arc<AtomicUsize>,
         pub(crate) write_calls: Arc<AtomicUsize>,
         pub(crate) bulk_calls: Arc<AtomicUsize>,
+        pub(crate) bulk_v2_calls: Arc<AtomicUsize>,
         pub(crate) fail_writes_with_failure: bool,
         pub(crate) fail_writes_after: Option<usize>,
         pub(crate) fail_symlink_op_unsupported: bool,
@@ -5835,9 +6191,17 @@ pub(crate) mod tests {
                 advertise_statvfs: false,
                 advertise_deflate: false,
                 advertise_bulk_channel: false,
+                advertise_bulk_channel_v2: false,
                 bulk_port_override: None,
+                bulk_v2_port_override: None,
+                bulk_v2_ip_override: None,
+                local_kwg_ifname_override: None,
+                local_kwg_ip_override: None,
+                bulk_v2_stall_before_first_byte: false,
+                bulk_v2_stall_ack: false,
                 bulk_drop_after_bytes: Vec::new(),
                 bulk_disabled: Arc::new(AtomicBool::new(false)),
+                bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
                 connect_delay_ms: 0,
                 limits_override: None,
                 statvfs_override: None,
@@ -5850,6 +6214,7 @@ pub(crate) mod tests {
                 deflate_calls: Arc::new(AtomicUsize::new(0)),
                 write_calls: Arc::new(AtomicUsize::new(0)),
                 bulk_calls: Arc::new(AtomicUsize::new(0)),
+                bulk_v2_calls: Arc::new(AtomicUsize::new(0)),
                 fail_writes_with_failure: false,
                 fail_writes_after: None,
                 fail_symlink_op_unsupported: false,
@@ -5888,7 +6253,12 @@ pub(crate) mod tests {
                 advertise_statvfs: self.advertise_statvfs,
                 advertise_deflate: self.advertise_deflate,
                 advertise_bulk_channel: self.advertise_bulk_channel,
+                advertise_bulk_channel_v2: self.advertise_bulk_channel_v2,
                 bulk_port_override: self.bulk_port_override,
+                bulk_v2_port_override: self.bulk_v2_port_override,
+                bulk_v2_ip_override: self.bulk_v2_ip_override,
+                bulk_v2_stall_before_first_byte: self.bulk_v2_stall_before_first_byte,
+                bulk_v2_stall_ack: self.bulk_v2_stall_ack,
                 bulk_drop_after_bytes: bulk_drop,
                 limits_override: self.limits_override,
                 statvfs_override: self.statvfs_override,
@@ -5905,6 +6275,7 @@ pub(crate) mod tests {
             let deflate_calls = self.deflate_calls.clone();
             let write_calls = self.write_calls.clone();
             let bulk_calls = self.bulk_calls.clone();
+            let bulk_v2_calls = self.bulk_v2_calls.clone();
             let modes = self.modes.clone();
             tokio::spawn(async move {
                 russh_sftp::server::run(
@@ -5920,6 +6291,7 @@ pub(crate) mod tests {
                         deflate_calls,
                         write_calls,
                         bulk_calls,
+                        bulk_v2_calls,
                         modes,
                     ),
                 )
@@ -5997,11 +6369,32 @@ pub(crate) mod tests {
             let sftp = SftpClient::init(client_stream, Some(5))
                 .await
                 .map_err(|e| ConnectFailure::Transient(anyhow!("test sftp init: {e}")))?;
-            let mut conn = ConnectedSftp::new(sftp, None).with_bulk_disabled(self.bulk_disabled.clone());
-            if self.advertise_bulk_channel {
+            let mut conn = ConnectedSftp::new(sftp, None)
+                .with_bulk_disabled(self.bulk_disabled.clone())
+                .with_bulk_v2_disabled(self.bulk_v2_disabled.clone());
+            if self.advertise_bulk_channel || self.advertise_bulk_channel_v2 {
                 conn = conn.with_peer_overlay_ip(Some(std::net::IpAddr::V4(
                     std::net::Ipv4Addr::LOCALHOST,
                 )));
+            }
+            if self.advertise_bulk_channel_v2 {
+                let default_ifname = if cfg!(target_os = "linux") {
+                    "lo".to_owned()
+                } else {
+                    "lo0".to_owned()
+                };
+                let ifname_opt = match &self.local_kwg_ifname_override {
+                    Some(opt) => opt.clone(),
+                    None => Some(default_ifname),
+                };
+                if let Some(ifname) = ifname_opt {
+                    conn = conn.with_local_kwg_endpoint(Some((
+                        ifname,
+                        self.local_kwg_ip_override
+                            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    )));
+                }
             }
             Ok(conn)
         }
@@ -8952,5 +9345,442 @@ pub(crate) mod tests {
                 .unwrap(),
             payload
         );
+    }
+
+    #[test]
+    fn kwg_fastlane_ip_validation_restricts_to_non_overlapping_100_126_subnet() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        assert!(is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(100, 126, 0, 1))));
+        assert!(is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(100, 126, 42, 99))));
+        assert!(is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(100, 126, 255, 254))));
+        assert!(is_valid_kwg_fastlane_ip(IpAddr::V6(
+            Ipv4Addr::new(100, 126, 1, 2).to_ipv6_mapped()
+        )));
+        assert!(!is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(100, 126, 0, 0))));
+        assert!(!is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(100, 126, 255, 255))));
+        assert!(!is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(100, 65, 0, 1))));
+        assert!(!is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 0, 1))));
+        assert!(!is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_valid_kwg_fastlane_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(!is_valid_kwg_fastlane_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[tokio::test]
+    async fn bulk_channel_v2_prefers_fastlane_and_silently_falls_back_v2_to_v1_to_sftp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let payload = make_pattern_bytes(512 * 1024, 0x76);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let local_src = tmp.path().join("v2_src.bin");
+        tokio::fs::write(&local_src, &payload).await.unwrap();
+
+        // 1. Both v2 and v1 advertised -> v2 takes priority for upload & download; v1 untouched.
+        let mut v2_conn = FaultySftpConnector::new(remote_root.clone(), vec![None, None]);
+        v2_conn.advertise_handle_ops = true;
+        v2_conn.advertise_bulk_channel = true;
+        v2_conn.advertise_bulk_channel_v2 = true;
+        let up_out = upload_with_connector(&mut v2_conn, &local_src, "/v2.bin", 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(up_out.bytes, payload.len() as u64);
+        assert_eq!(up_out.sha256_hex, expected_sha);
+        assert_eq!(v2_conn.bulk_v2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(v2_conn.bulk_calls.load(Ordering::SeqCst), 0);
+
+        let v2_dl = tmp.path().join("v2_dl.bin");
+        let dl_out = download_with_connector(&mut v2_conn, "/v2.bin", &v2_dl, 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(dl_out.bytes, payload.len() as u64);
+        assert_eq!(dl_out.sha256_hex, expected_sha);
+        assert_eq!(v2_conn.bulk_v2_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(v2_conn.bulk_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tokio::fs::read(&v2_dl).await.unwrap(), payload);
+
+        // 2. v2 blocked (connection refused) -> silently disables v2 ONLY and falls back inline to v1.
+        let closed_v2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_v2_port = closed_v2.local_addr().unwrap().port();
+        drop(closed_v2);
+
+        let fb_v1_dst = tmp.path().join("fb_v1.bin");
+        let mut fb_v1 = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        fb_v1.advertise_handle_ops = true;
+        fb_v1.advertise_bulk_channel = true;
+        fb_v1.advertise_bulk_channel_v2 = true;
+        fb_v1.bulk_v2_port_override = Some(closed_v2_port);
+        let fb_v1_out = download_with_connector(&mut fb_v1, "/v2.bin", &fb_v1_dst, 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(fb_v1_out.bytes, payload.len() as u64);
+        assert_eq!(fb_v1_out.sha256_hex, expected_sha);
+        assert_eq!(fb_v1_out.reconnects, 0);
+        assert!(fb_v1.bulk_v2_disabled.load(Ordering::SeqCst));
+        assert!(!fb_v1.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(fb_v1.bulk_v2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fb_v1.bulk_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tokio::fs::read(&fb_v1_dst).await.unwrap(), payload);
+
+        // 3. v2 replies with spoofed non-fast-lane IP -> rejected cleanly, falls back inline to v1.
+        let mut spoof_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        spoof_conn.advertise_handle_ops = true;
+        spoof_conn.advertise_bulk_channel = true;
+        spoof_conn.advertise_bulk_channel_v2 = true;
+        spoof_conn.bulk_v2_ip_override =
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 99)));
+        let spoof_out = upload_with_connector(&mut spoof_conn, &local_src, "/spoof_fb.bin", 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(spoof_out.bytes, payload.len() as u64);
+        assert_eq!(spoof_out.sha256_hex, expected_sha);
+        assert_eq!(spoof_out.reconnects, 0);
+        assert!(spoof_conn.bulk_v2_disabled.load(Ordering::SeqCst));
+        assert!(!spoof_conn.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(spoof_conn.bulk_v2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spoof_conn.bulk_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Both v2 and v1 blocked -> falls back cleanly all the way to pipelined SFTP with 0 reconnects.
+        let closed_v1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_v1_port = closed_v1.local_addr().unwrap().port();
+        drop(closed_v1);
+
+        let fb_sftp_dst = tmp.path().join("fb_sftp.bin");
+        let mut fb_all = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        fb_all.advertise_handle_ops = true;
+        fb_all.advertise_bulk_channel = true;
+        fb_all.advertise_bulk_channel_v2 = true;
+        fb_all.bulk_v2_port_override = Some(closed_v2_port);
+        fb_all.bulk_port_override = Some(closed_v1_port);
+        let fb_all_out = download_with_connector(&mut fb_all, "/v2.bin", &fb_sftp_dst, 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(fb_all_out.bytes, payload.len() as u64);
+        assert_eq!(fb_all_out.sha256_hex, expected_sha);
+        assert_eq!(fb_all_out.reconnects, 0);
+        assert!(fb_all.bulk_v2_disabled.load(Ordering::SeqCst));
+        assert!(fb_all.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(fb_all.bulk_v2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fb_all.bulk_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tokio::fs::read(&fb_sftp_dst).await.unwrap(), payload);
+    }
+
+    #[test]
+    fn validate_bulk_v2_peer_ip_requires_exact_derived_peer_kwg_ip() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let peer_v4 = IpAddr::V4(Ipv4Addr::new(100, 65, 0, 8));
+        // Exact derived fast-lane IP is accepted.
+        assert!(validate_bulk_v2_peer_ip(
+            Some(peer_v4),
+            IpAddr::V4(Ipv4Addr::new(100, 126, 0, 8))
+        ));
+        // Derived MeshHarbor overlay IPv6 (`fd72:6f6f:6d6c::6441:0008` == 100.65.0.8) also maps to 100.126.0.8.
+        let peer_v6 = IpAddr::V6("fd72:6f6f:6d6c::6441:8".parse::<Ipv6Addr>().unwrap());
+        assert!(validate_bulk_v2_peer_ip(
+            Some(peer_v6),
+            IpAddr::V4(Ipv4Addr::new(100, 126, 0, 8))
+        ));
+        // Different peer's `100.126.x.y` MUST BE REJECTED!
+        assert!(!validate_bulk_v2_peer_ip(
+            Some(peer_v4),
+            IpAddr::V4(Ipv4Addr::new(100, 126, 0, 99))
+        ));
+        // Loopback, public IP, regular overlay IP, or missing peer IP MUST BE REJECTED!
+        assert!(!validate_bulk_v2_peer_ip(
+            Some(peer_v4),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        ));
+        assert!(!validate_bulk_v2_peer_ip(
+            Some(peer_v4),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+        ));
+        assert!(!validate_bulk_v2_peer_ip(Some(peer_v4), peer_v4));
+        assert!(!validate_bulk_v2_peer_ip(
+            None,
+            IpAddr::V4(Ipv4Addr::new(100, 126, 0, 8))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bulk_channel_v2_unbindable_local_kwg_ip_trips_v2_only_without_opening_v2_listener() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let payload = make_pattern_bytes(256 * 1024, 0x39);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let local_src = tmp.path().join("src.bin");
+        tokio::fs::write(&local_src, &payload).await.unwrap();
+
+        // Assign an unbindable local 100.126.x.y IP (not present on any local interface).
+        // Client MUST fail bind locally, trip ONLY bulk_v2_disabled, skip bulk-channel-v2 RPC
+        // (`bulk_v2_calls == 0`), never dial out default route, and finish over v1 with 0 reconnects!
+        let mut conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        conn.advertise_handle_ops = true;
+        conn.advertise_bulk_channel = true;
+        conn.advertise_bulk_channel_v2 = true;
+        conn.local_kwg_ip_override =
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 126, 254, 254)));
+
+        let out = upload_with_connector(&mut conn, &local_src, "/unbindable.bin", 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(out.bytes, payload.len() as u64);
+        assert_eq!(out.sha256_hex, expected_sha);
+        assert_eq!(out.reconnects, 0);
+        assert!(conn.bulk_v2_disabled.load(Ordering::SeqCst));
+        assert!(!conn.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(
+            conn.bulk_v2_calls.load(Ordering::SeqCst),
+            0,
+            "unbindable local mh-kwg0 IP must short-circuit before calling open_bulk_channel_v2"
+        );
+        assert_eq!(conn.bulk_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bulk_channel_v2_stalled_first_byte_and_stalled_ack_trip_v2_only_and_recover_over_v1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let payload = make_pattern_bytes(256 * 1024, 0x5A);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let remote_file = remote_root.join("stall_dl.bin");
+        tokio::fs::write(&remote_file, &payload).await.unwrap();
+        let local_src = tmp.path().join("stall_up.bin");
+        tokio::fs::write(&local_src, &payload).await.unwrap();
+
+        // 1. Download: v2 accepts TCP + 32-byte token, then stalls silently before first payload byte.
+        //    Must time out cleanly at short first-data timeout (150ms, NOT 60s), trip ONLY
+        //    `bulk_v2_disabled`, and fall straight through inline to v1 with 0 reconnects!
+        let dl_dst = tmp.path().join("stall_dl_out.bin");
+        let mut dl_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        dl_conn.advertise_handle_ops = true;
+        dl_conn.advertise_bulk_channel = true;
+        dl_conn.advertise_bulk_channel_v2 = true;
+        dl_conn.bulk_v2_stall_before_first_byte = true;
+
+        let t_dl = std::time::Instant::now();
+        let dl_out = cp::pipeline::with_test_bulk_v2_first_data_timeout(
+            Duration::from_millis(150),
+            download_with_connector(&mut dl_conn, "/stall_dl.bin", &dl_dst, 0, true, &[0]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            t_dl.elapsed() < Duration::from_millis(1500),
+            "stalled v2 download must fail over at 150ms first-data timeout (below 2.5s connect timeout); took {:?}",
+            t_dl.elapsed()
+        );
+        assert_eq!(dl_out.bytes, payload.len() as u64);
+        assert_eq!(dl_out.sha256_hex, expected_sha);
+        assert_eq!(dl_out.reconnects, 0);
+        assert!(dl_conn.bulk_v2_disabled.load(Ordering::SeqCst));
+        assert!(!dl_conn.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(dl_conn.bulk_v2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dl_conn.bulk_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tokio::fs::read(&dl_dst).await.unwrap(), payload);
+
+        // 2. Upload: v2 drains payload, then stalls silently before sending the 41-byte ACK.
+        //    Must time out at short first-data timeout, trip ONLY `bulk_v2_disabled`, and
+        //    verify/resume cleanly over v1 on retry without retrying dead v2!
+        let mut up_conn = FaultySftpConnector::new(remote_root.clone(), vec![None, None]);
+        up_conn.advertise_handle_ops = true;
+        up_conn.advertise_bulk_channel = true;
+        up_conn.advertise_bulk_channel_v2 = true;
+        up_conn.bulk_v2_stall_ack = true;
+
+        let t_up = std::time::Instant::now();
+        let up_out = cp::pipeline::with_test_bulk_v2_first_data_timeout(
+            Duration::from_millis(150),
+            upload_with_connector(&mut up_conn, &local_src, "/stall_up_out.bin", 3, true, &[0]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            t_up.elapsed() < Duration::from_millis(1500),
+            "stalled v2 upload ACK must fail over at 150ms first-data timeout (below 2.5s connect timeout); took {:?}",
+            t_up.elapsed()
+        );
+        assert_eq!(up_out.bytes, payload.len() as u64);
+        assert_eq!(up_out.sha256_hex, expected_sha);
+        assert!(up_conn.bulk_v2_disabled.load(Ordering::SeqCst));
+        assert!(!up_conn.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(
+            up_conn.bulk_v2_calls.load(Ordering::SeqCst),
+            1,
+            "stalled v2 upload must not burn subsequent reconnect attempts on dead v2"
+        );
+        assert_eq!(
+            tokio::fs::read(remote_root.join("stall_up_out.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+
+        // 3. Upload where server accepts TCP + verifies token, then stalls WITHOUT reading or
+        //    ACKing payload (buffered client writes -> uncertain delivery -> drop v2 socket,
+        //    trip ONLY `bulk_v2_disabled`, verified resume completes byte-exact over v1!).
+        let mut up_stall_conn = FaultySftpConnector::new(remote_root.clone(), vec![None, None]);
+        up_stall_conn.advertise_handle_ops = true;
+        up_stall_conn.advertise_bulk_channel = true;
+        up_stall_conn.advertise_bulk_channel_v2 = true;
+        up_stall_conn.bulk_v2_stall_before_first_byte = true;
+
+        let t_up_stall = std::time::Instant::now();
+        let up_stall_out = cp::pipeline::with_test_bulk_v2_first_data_timeout(
+            Duration::from_millis(150),
+            upload_with_connector(&mut up_stall_conn, &local_src, "/stall_up_noread.bin", 3, true, &[0]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            t_up_stall.elapsed() < Duration::from_millis(1500),
+            "stalled v2 upload without server read must fail over at short timeout; took {:?}",
+            t_up_stall.elapsed()
+        );
+        assert_eq!(up_stall_out.bytes, payload.len() as u64);
+        assert_eq!(up_stall_out.sha256_hex, expected_sha);
+        assert!(up_stall_conn.bulk_v2_disabled.load(Ordering::SeqCst));
+        assert!(!up_stall_conn.bulk_disabled.load(Ordering::SeqCst));
+        assert_eq!(up_stall_conn.bulk_v2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(up_stall_conn.bulk_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            tokio::fs::read(remote_root.join("stall_up_noread.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn validate_grant_kwg_endpoint_requires_daemon_confirmed_ifname_and_matching_ips() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let peer_ov = Some(IpAddr::V4(Ipv4Addr::new(100, 65, 0, 8)));
+        // Valid daemon-confirmed tuple passes.
+        assert_eq!(
+            validate_grant_kwg_endpoint(
+                peer_ov,
+                Some("mh-kwg0"),
+                Some("100.126.0.7"),
+                Some("100.126.0.8"),
+            ),
+            Some((
+                "mh-kwg0".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(100, 126, 0, 7)),
+                IpAddr::V4(Ipv4Addr::new(100, 126, 0, 8)),
+            ))
+        );
+        // Missing any field (local daemon reports peer KWG inactive) -> None!
+        assert_eq!(
+            validate_grant_kwg_endpoint(peer_ov, None, Some("100.126.0.7"), Some("100.126.0.8")),
+            None
+        );
+        assert_eq!(
+            validate_grant_kwg_endpoint(peer_ov, Some("mh-kwg0"), None, Some("100.126.0.8")),
+            None
+        );
+        assert_eq!(
+            validate_grant_kwg_endpoint(peer_ov, Some("mh-kwg0"), Some("100.126.0.7"), None),
+            None
+        );
+        // Invalid ifname (`meshharbor0` or > 15 chars) -> None!
+        assert_eq!(
+            validate_grant_kwg_endpoint(
+                peer_ov,
+                Some("meshharbor0"),
+                Some("100.126.0.7"),
+                Some("100.126.0.8"),
+            ),
+            None
+        );
+        assert_eq!(
+            validate_grant_kwg_endpoint(
+                peer_ov,
+                Some("mh-kwg-too-long-16"),
+                Some("100.126.0.7"),
+                Some("100.126.0.8"),
+            ),
+            None
+        );
+        // Mismatched peer KWG IP or local == peer -> None!
+        assert_eq!(
+            validate_grant_kwg_endpoint(
+                peer_ov,
+                Some("mh-kwg0"),
+                Some("100.126.0.7"),
+                Some("100.126.0.99"),
+            ),
+            None
+        );
+        assert_eq!(
+            validate_grant_kwg_endpoint(
+                peer_ov,
+                Some("mh-kwg0"),
+                Some("100.126.0.8"),
+                Some("100.126.0.8"),
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_channel_v2_skips_when_local_daemon_omits_kwg_or_device_bind_fails_on_linux() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let payload = make_pattern_bytes(256 * 1024, 0x62);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let local_src = tmp.path().join("src_p16.bin");
+        tokio::fs::write(&local_src, &payload).await.unwrap();
+
+        // Case A: Local daemon reports peer KWG inactive (`kwg_ifname = None`).
+        // Client MUST skip v2 completely (`bulk_v2_calls == 0`) and finish over v1.
+        let mut inactive_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        inactive_conn.advertise_handle_ops = true;
+        inactive_conn.advertise_bulk_channel = true;
+        inactive_conn.advertise_bulk_channel_v2 = true;
+        inactive_conn.local_kwg_ifname_override = Some(None);
+
+        let out_a = upload_with_connector(&mut inactive_conn, &local_src, "/p16_a.bin", 0, true, &[0])
+            .await
+            .unwrap();
+        assert_eq!(out_a.bytes, payload.len() as u64);
+        assert_eq!(out_a.sha256_hex, expected_sha);
+        assert_eq!(out_a.reconnects, 0);
+        assert_eq!(inactive_conn.bulk_v2_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(inactive_conn.bulk_calls.load(Ordering::SeqCst), 1);
+
+        // Case B (Linux): Non-existent kernel WG device (`mh-kwg-noexist0`) fails `SO_BINDTODEVICE`
+        // with ENODEV -> trips ONLY `bulk_v2_disabled`, opens ZERO v2 listeners, never dials out
+        // the default gateway, and completes over v1 with 0 reconnects!
+        #[cfg(target_os = "linux")]
+        {
+            let mut missing_dev = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+            missing_dev.advertise_handle_ops = true;
+            missing_dev.advertise_bulk_channel = true;
+            missing_dev.advertise_bulk_channel_v2 = true;
+            missing_dev.local_kwg_ifname_override = Some(Some("mh-kwg-noexist0".into()));
+
+            let out_b =
+                upload_with_connector(&mut missing_dev, &local_src, "/p16_b.bin", 0, true, &[0])
+                    .await
+                    .unwrap();
+            assert_eq!(out_b.bytes, payload.len() as u64);
+            assert_eq!(out_b.sha256_hex, expected_sha);
+            assert_eq!(out_b.reconnects, 0);
+            assert!(missing_dev.bulk_v2_disabled.load(Ordering::SeqCst));
+            assert!(!missing_dev.bulk_disabled.load(Ordering::SeqCst));
+            assert_eq!(
+                missing_dev.bulk_v2_calls.load(Ordering::SeqCst),
+                0,
+                "failed SO_BINDTODEVICE must abort v2 before opening a v2 listener or dialing"
+            );
+            assert_eq!(missing_dev.bulk_calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

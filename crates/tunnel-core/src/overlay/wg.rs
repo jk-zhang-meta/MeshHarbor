@@ -8774,6 +8774,9 @@ mod tests {
             agent_id: None,
             ingress_rules: None,
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
             backbone_only: false,
         }
     }
@@ -8980,6 +8983,9 @@ mod tests {
             agent_id: None,
             ingress_rules: Some(vec![]),
             ingress_rules_preview: None,
+            kwg_pubkey: None,
+            kwg_port: None,
+            kwg_ip: None,
         };
         peers_map.insert(np.node_id, np);
         dev_b.sync_peer_ingress(&peers_map);

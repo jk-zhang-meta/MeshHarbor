@@ -652,15 +652,14 @@ fn parse_oid(s: &str) -> Result<ObjectId, ApiError> {
 
 /// Returns the caller's own combined mask, so the callers can pass it to
 /// `role::check_grant_roles` without a second lookup.
+/// Platform SuperAdmins hold effective `ADMINISTRATOR` across active tenants.
 async fn require_invite_permission(
     state: &Core,
     tenant_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<u64, ApiError> {
-    let perms = state
-        .tenants
-        .get_member_permissions(tenant_id, user_id)
-        .await?;
+    let perms =
+        meshharbor_core::guards::effective_member_permissions(state, tenant_id, user_id).await?;
     if !permissions::has(perms, permissions::INVITE_MEMBERS) {
         return Err(ApiError::Forbidden(
             "Missing INVITE_MEMBERS permission".to_string(),

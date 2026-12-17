@@ -96,6 +96,8 @@ pub mod keep_busy;
 /// carries the overlay feature split inside so the handler compiles the same
 /// in every build (see the module doc for the rustc ICE that forced this).
 pub mod key_rotation;
+/// MeshHarbor v7.6 — Linux kernel WireGuard fast-lane (`mh-kwg0`) orchestrated via `fabricd`.
+pub mod kwg_fastlane;
 #[cfg(feature = "rc-latency-bench")]
 pub mod latency_bench;
 pub mod localapi_state;

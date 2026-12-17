@@ -1374,6 +1374,11 @@ pub struct SshGrant {
     pub error: Option<String>,
     /// FR-141 — whether this grant permits persistent resumable SSH PTYs.
     pub resume: bool,
+    /// MeshHarbor v7.6 — local daemon-confirmed active kernel WG fast-lane
+    /// interface name (`mh-kwg0`), local `100.126.x.y`, and peer `100.126.x.y`.
+    pub kwg_ifname: Option<String>,
+    pub kwg_local_ip: Option<String>,
+    pub kwg_peer_ip: Option<String>,
 }
 
 /// Ask the local daemon for a single-use SSH grant on `node`.
@@ -1416,6 +1421,9 @@ async fn ssh_session_once(
             error,
             two_factor,
             resume,
+            kwg_ifname,
+            kwg_local_ip,
+            kwg_peer_ip,
             ..
         } => Ok((
             SshGrant {
@@ -1425,6 +1433,9 @@ async fn ssh_session_once(
                 expires_at_ms,
                 error,
                 resume,
+                kwg_ifname,
+                kwg_local_ip,
+                kwg_peer_ip,
             },
             two_factor,
         )),

@@ -8,7 +8,7 @@ export interface DeviceShare {
   /** The device account an SSH share runs as. */
   ssh_account?: string
   /** Display names resolved by the server when it reads the record; ids stay the identity. */
-  device_name?: string; owner_username?: string; recipient_username?: string
+  device_name?: string; device_display_name?: string; owner_username?: string; recipient_username?: string
   /** FR-139 — GPU server identity & live summary carried by default on shares. */
   gpu_server?: boolean
   gpu_inventory?: import('@/api/gpu').GpuInventory | null
