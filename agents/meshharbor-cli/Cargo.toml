@@ -61,8 +61,10 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 
-# Hashing (for machine_id derivation — mirrors agent's pattern)
+# Hashing (for machine_id derivation + hardware-accelerated ring SHA-256 in `mh cp`;
+# `ring` is already in `Cargo.lock` via `russh` — zero new crates or C builds)
 sha2 = { workspace = true }
+ring = "0.17"
 hex = { workspace = true }
 
 # RETIRED-NAME-ANCHOR(2): same alias as above, same reason.

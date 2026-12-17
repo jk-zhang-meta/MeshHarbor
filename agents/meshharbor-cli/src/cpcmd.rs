@@ -30,12 +30,12 @@ use russh::keys::ssh_key::{PrivateKey, PublicKey};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 #[path = "cp/mod.rs"]
 pub mod cp;
 pub use cp::args::{CpCliArgs, ProgressMode};
+use cp::pipeline::FastSha256;
 pub use cp::run_args;
 
 use crate::localclient;
@@ -1712,7 +1712,7 @@ pub(crate) fn is_not_found_sftp_err(err: &SftpError) -> bool {
 }
 
 pub(crate) fn part_tag(kind: &str, scope: &str, a: &str, b: &str) -> String {
-    let mut h = Sha256::new();
+    let mut h = FastSha256::new();
     h.update(kind.as_bytes());
     h.update(b"\0");
     h.update(scope.as_bytes());
@@ -2936,9 +2936,9 @@ fn hash_handle_prefix(
     f: &mut std::fs::File,
     prefix_len: u64,
     label: &Path,
-) -> Result<(String, Sha256)> {
+) -> Result<(String, FastSha256)> {
     f.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut remaining = prefix_len;
     while remaining > 0 {
@@ -2961,7 +2961,7 @@ fn hash_handle_prefix(
 pub(crate) fn hash_file_sha256(path: &Path) -> Result<String> {
     let mut f = std::fs::File::open(path)
         .with_context(|| format!("opening {} for SHA-256", path.display()))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     loop {
         let n = f.read(&mut buf)?;
@@ -2974,14 +2974,18 @@ pub(crate) fn hash_file_sha256(path: &Path) -> Result<String> {
 }
 
 /// Stream-hash `[0, prefix_len)` of a local file, returning `(hex_digest, running_hasher)`.
-fn hash_local_prefix(path: &Path, prefix_len: u64, private_no_follow: bool) -> Result<(String, Sha256)> {
+fn hash_local_prefix(
+    path: &Path,
+    prefix_len: u64,
+    private_no_follow: bool,
+) -> Result<(String, FastSha256)> {
     let mut f = if private_no_follow {
         open_local_private_no_follow(path, true, false, false)?
     } else {
         std::fs::File::open(path)
             .with_context(|| format!("opening {} for prefix hash", path.display()))?
     };
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut remaining = prefix_len;
     while remaining > 0 {
@@ -3676,7 +3680,7 @@ pub(crate) async fn upload_file_over_session(
     }
 
     let mut resume_offset: u64 = 0;
-    let mut stream_hasher = Sha256::new();
+    let mut stream_hasher = FastSha256::new();
     let handle = match sftp
         .open(
             &remote_part,
@@ -4118,7 +4122,7 @@ pub(crate) async fn upload_file_over_session(
 fn hash_handle_sha256(f: &mut std::fs::File) -> Result<(u64, String)> {
     const READBACK_BUF_SIZE: usize = 256 * 1024;
     f.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut buf = vec![0u8; READBACK_BUF_SIZE];
     let mut total = 0u64;
     loop {
@@ -4670,7 +4674,7 @@ pub(crate) async fn download_file_over_sessions(
     .map_err(TransferAttemptErr::Fatal)?;
 
     let mut resume_offset: u64 = 0;
-    let mut running_hasher = Sha256::new();
+    let mut running_hasher = FastSha256::new();
     if plen > 0
         && let Some(saved) = saved_meta
         && saved.remote_size == total_size
@@ -5079,6 +5083,7 @@ pub(crate) async fn download_file_over_sessions(
 pub(crate) mod tests {
     use super::*;
     use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Status, Version};
+    use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use tokio::io::AsyncReadExt;
@@ -7825,7 +7830,7 @@ pub(crate) mod tests {
             &mut f1,
             0,
             payload.len() as u64,
-            Sha256::new(),
+            FastSha256::new(),
             8,
             false,
             None,
@@ -7881,7 +7886,7 @@ pub(crate) mod tests {
             &mut f2,
             0,
             payload.len() as u64,
-            Sha256::new(),
+            FastSha256::new(),
             4,
             false,
             None,
@@ -8338,7 +8343,7 @@ pub(crate) mod tests {
                 &mut dl_file,
                 0,
                 file_size as u64,
-                Sha256::new(),
+                FastSha256::new(),
                 32,
                 false,
                 None,
@@ -8646,7 +8651,7 @@ pub(crate) mod tests {
             file_arc.clone(),
             0,
             file_size as u64,
-            Sha256::new(),
+            FastSha256::new(),
             4,
             false,
             None,

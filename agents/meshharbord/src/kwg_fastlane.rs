@@ -52,10 +52,13 @@ use crate::vpn::fabric_client::{
 pub const DEFAULT_KWG_IFNAME: &str = "mh-kwg0";
 /// Default UDP listen port for `mh-kwg0`.
 pub const DEFAULT_KWG_PORT: u16 = 51822;
-/// Default MTU for direct PMTU-1500 VPS peers over `mh-kwg0`.
-pub const DEFAULT_KWG_MTU_DIRECT: u32 = 1420;
+/// Default MTU for direct VPS peers over `mh-kwg0` (outer IPv4+UDP+WG = 60 B -> 1420 B,
+/// safely below common 1460/1452/1440 cloud VPC & PPPoE PMTU limits).
+pub const DEFAULT_KWG_MTU_DIRECT: u32 = 1360;
 /// Clamped MTU when the host only uses multi-hop carrier backbone relay paths.
 pub const DEFAULT_KWG_MTU_BACKBONE: u32 = 1360;
+/// Maximum allowed operator MTU override via [`ENV_KWG_MTU`] (standard PMTU-1500 ceiling).
+pub const MAX_KWG_MTU: u32 = 1420;
 /// WireGuard persistent keepalive interval in seconds for fast-lane peers.
 pub const KWG_KEEPALIVE_SECS: u16 = 25;
 /// Maximum age (seconds) for a WireGuard handshake to be considered fresh.
@@ -545,7 +548,7 @@ impl KwgSupervisorConfig {
         let mtu_override = std::env::var(ENV_KWG_MTU)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
-            .map(|m| m.clamp(1280, DEFAULT_KWG_MTU_DIRECT));
+            .map(|m| m.clamp(1280, MAX_KWG_MTU));
 
         let mut fabric_config = FabricClientConfig::from_env();
         if fabric_config.disabled {
@@ -841,7 +844,7 @@ pub(crate) fn plan_kwg_peers(
         }
     }
 
-    let mut planned = Vec::new();
+    let mut planned_with_rewrite: Vec<(PlannedKwgPeer, bool)> = Vec::new();
     let mut used_kwg_ips: HashSet<Ipv4Addr> = HashSet::new();
     used_kwg_ips.insert(local_kwg_ip);
     // Reserve any pre-existing v7.5.0 peer whose regular overlay IP already sits
@@ -893,9 +896,10 @@ pub(crate) fn plan_kwg_peers(
         }
         let peer_id = kwg_peer_id(&peer.node_id.to_hex());
 
-        let transport = if let Some(table) = active_table {
-            select_carrier_aware_transport(
+        let transport_res = if let Some(table) = active_table {
+            select_carrier_aware_transport_inner(
                 &peer_id,
+                &peer.name,
                 adv.port,
                 &candidates,
                 table,
@@ -904,21 +908,53 @@ pub(crate) fn plan_kwg_peers(
                 &known_carrier_nets,
             )
         } else {
-            select_direct_transport(adv.port, &candidates)
+            select_direct_transport(adv.port, &candidates).map(|t| (t, false))
         };
 
-        let Some(transport) = transport else {
+        let Some((transport, rewritten_from_forbidden)) = transport_res else {
             continue;
         };
 
-        planned.push(PlannedKwgPeer {
-            peer_id,
-            overlay_ip: peer_overlay_ip,
-            kwg_ip: peer_kwg_ip,
-            public_key: adv.pubkey,
-            transport,
-        });
+        planned_with_rewrite.push((
+            PlannedKwgPeer {
+                peer_id,
+                overlay_ip: peer_overlay_ip,
+                kwg_ip: peer_kwg_ip,
+                public_key: adv.pubkey,
+                transport,
+            },
+            rewritten_from_forbidden,
+        ));
     }
+
+    // Fail closed if a private-CCN `forbidden_ips` rewrite targets a private
+    // endpoint already claimed by another direct or rewritten peer in the same
+    // netmap, so an unrelated peer can never steal a CCN neighbor's endpoint.
+    let mut direct_endpoint_counts: HashMap<IpAddr, usize> = HashMap::new();
+    for (p, _) in &planned_with_rewrite {
+        if let PlannedPeerTransport::Direct { endpoint, .. } = p.transport {
+            *direct_endpoint_counts.entry(canonical_ip(endpoint.ip())).or_insert(0) += 1;
+        }
+    }
+    let planned: Vec<PlannedKwgPeer> = planned_with_rewrite
+        .into_iter()
+        .filter(|(p, rewritten)| {
+            if !*rewritten {
+                return true;
+            }
+            match p.transport {
+                PlannedPeerTransport::Direct { endpoint, .. } => {
+                    direct_endpoint_counts
+                        .get(&canonical_ip(endpoint.ip()))
+                        .copied()
+                        .unwrap_or(0)
+                        == 1
+                }
+                _ => true,
+            }
+        })
+        .map(|(p, _)| p)
+        .collect();
 
     let any_direct = planned
         .iter()
@@ -935,7 +971,117 @@ pub(crate) fn plan_kwg_peers(
     (planned, recommended_mtu)
 }
 
-#[allow(clippy::type_complexity)]
+fn is_host_ip_net(net: ipnet::IpNet) -> bool {
+    match net {
+        ipnet::IpNet::V4(v4) => v4.prefix_len() == 32,
+        ipnet::IpNet::V6(v6) => v6.prefix_len() == 128,
+    }
+}
+
+/// If `neighbor` is a `PrivateIntranet` (CCN) neighbor whose `allowed_ips`
+/// resolves to a single concrete private host IP (not disallowed and not
+/// forbidden), return that host IP.
+fn single_private_ccn_host_ip(
+    neighbor: &fabric_client::AuthorizedNeighbor,
+    forbidden_nets: &[ipnet::IpNet],
+) -> Option<IpAddr> {
+    if neighbor.scope != Some(NetworkScope::PrivateIntranet) {
+        return None;
+    }
+    let mut host_ip: Option<IpAddr> = None;
+    for raw in &neighbor.allowed_ips {
+        let net = parse_ip_net(raw)?;
+        if !is_host_ip_net(net) {
+            return None;
+        }
+        let ip = canonical_ip(net.addr());
+        if !is_private_lan_ip(ip)
+            || is_disallowed_endpoint_ip(ip)
+            || forbidden_nets.iter().any(|f| f.contains(&ip))
+        {
+            return None;
+        }
+        match host_ip {
+            None => host_ip = Some(ip),
+            Some(prev) if prev == ip => {}
+            Some(_) => return None,
+        }
+    }
+    host_ip
+}
+
+/// Recover private CCN pairing when the netmap stripped RFC1918 LAN endpoints
+/// across different public IPs (e.g., `po0-hk <-> po0-gz` where `po0-hk` only
+/// observes `po0-gz`'s public `srflx` IP `81.71.126.162`, which appears in
+/// `po0-gz`'s `forbidden_ips` alongside `allowed_ips: ["172.31.8.41"]` and
+/// `scope: PrivateIntranet`).
+///
+/// Rewrites ONLY when:
+/// 1. The peer's server-authenticated MeshHarbor name matches the neighbor's
+///    `peer_node_id` (case-insensitive exact match) — preventing an unrelated
+///    peer sharing the local host's public NAT IP from ever being misidentified
+///    as the CCN neighbor or having its valid LAN route clobbered.
+/// 2. A public `Lan`/`Srflx` candidate uniquely identifies that single
+///    `authorized_neighbor` via a concrete host entry (`/32` or `/128`) in its
+///    `forbidden_ips`.
+/// 3. That neighbor exposes a single concrete private host IP in `allowed_ips`
+///    with `scope == Some(NetworkScope::PrivateIntranet)`.
+fn rewrite_private_ccn_from_forbidden_ip(
+    peer_name: &str,
+    kwg_port: u16,
+    candidates: &[(IpAddr, CandidateOrigin)],
+    table: &FabricCarrierRoutingTable,
+    forbidden_nets: &[ipnet::IpNet],
+) -> Option<PlannedPeerTransport> {
+    let trimmed_peer_name = peer_name.trim();
+    if trimmed_peer_name.is_empty() {
+        return None;
+    }
+    let mut matched: Option<(IpAddr, String)> = None;
+    for &(ip, origin) in candidates {
+        if origin == CandidateOrigin::Other || is_private_lan_ip(ip) {
+            continue;
+        }
+        let mut matching_neighbors = table.authorized_neighbors.iter().filter(|n| {
+            n.forbidden_ips
+                .iter()
+                .filter_map(|raw| parse_ip_net(raw))
+                .any(|net| net.contains(&ip))
+        });
+        let Some(neighbor) = matching_neighbors.next() else {
+            continue;
+        };
+        if matching_neighbors.next().is_some() {
+            continue;
+        }
+        let node_id = neighbor.peer_node_id.trim();
+        if node_id.is_empty() || !trimmed_peer_name.eq_ignore_ascii_case(node_id) {
+            continue;
+        }
+        let exact_host_forbidden = neighbor.forbidden_ips.iter().any(|raw| {
+            parse_ip_net(raw).is_some_and(|net| is_host_ip_net(net) && net.contains(&ip))
+        });
+        if !exact_host_forbidden {
+            continue;
+        }
+        let Some(private_ip) = single_private_ccn_host_ip(neighbor, forbidden_nets) else {
+            continue;
+        };
+        let node_id = node_id.to_owned();
+        match &matched {
+            None => matched = Some((private_ip, node_id)),
+            Some((prev_ip, prev_id)) if *prev_ip == private_ip && *prev_id == node_id => {}
+            Some(_) => return None,
+        }
+    }
+    matched.map(|(private_ip, node_id)| PlannedPeerTransport::Direct {
+        endpoint: SocketAddr::new(private_ip, kwg_port),
+        target_node_id: (!node_id.is_empty()).then_some(node_id),
+        operator_override: false,
+    })
+}
+
+#[allow(clippy::type_complexity, dead_code)]
 fn select_carrier_aware_transport(
     peer_id: &str,
     kwg_port: u16,
@@ -953,6 +1099,38 @@ fn select_carrier_aware_transport(
     )],
     known_carrier_nets: &[ipnet::IpNet],
 ) -> Option<PlannedPeerTransport> {
+    select_carrier_aware_transport_inner(
+        peer_id,
+        "",
+        kwg_port,
+        candidates,
+        table,
+        forbidden_nets,
+        authorized_rules,
+        known_carrier_nets,
+    )
+    .map(|(transport, _)| transport)
+}
+
+#[allow(clippy::type_complexity)]
+fn select_carrier_aware_transport_inner(
+    peer_id: &str,
+    peer_name: &str,
+    kwg_port: u16,
+    candidates: &[(IpAddr, CandidateOrigin)],
+    table: &FabricCarrierRoutingTable,
+    forbidden_nets: &[ipnet::IpNet],
+    authorized_rules: &[(
+        ipnet::IpNet,
+        bool,
+        u32,
+        bool,
+        String,
+        Option<NetworkScope>,
+        Option<LinkDirection>,
+    )],
+    known_carrier_nets: &[ipnet::IpNet],
+) -> Option<(PlannedPeerTransport, bool)> {
     // Defense-in-depth: exclude `CandidateOrigin::Other` (TURN relays) BEFORE
     // both authorized neighbor matching and Carrier FIB lookup so a TURN relay
     // IP can never be mistaken for a peer WG endpoint.
@@ -963,23 +1141,49 @@ fn select_carrier_aware_transport(
             *origin != CandidateOrigin::Other && !forbidden_nets.iter().any(|n| n.contains(ip))
         })
         .collect();
+
+    // 1a. Authorized direct neighbor (private CCN IP prioritized ahead of public IP by sort order).
+    for (net, _, _, _, node_id, _, _) in authorized_rules {
+        if let Some((ip, _)) = non_forbidden.iter().find(|(ip, _)| net.contains(ip)) {
+            return Some((
+                PlannedPeerTransport::Direct {
+                    endpoint: SocketAddr::new(*ip, kwg_port),
+                    target_node_id: (!node_id.is_empty()).then(|| node_id.clone()),
+                    operator_override: false,
+                },
+                false,
+            ));
+        }
+    }
+
+    // 1b. Private CCN fallback rewrite: if the peer's private LAN IP was stripped by
+    //     the netmap across different public IPs, its public `Lan`/`Srflx` IP may appear
+    //     uniquely in a `PrivateIntranet` neighbor's `forbidden_ips`. Require the peer's
+    //     authenticated MeshHarbor name to match `neighbor.peer_node_id` so an unrelated
+    //     peer sharing the local host's NAT IP can never be rewritten or clobbered.
+    if let Some(rewritten) = rewrite_private_ccn_from_forbidden_ip(
+        peer_name,
+        kwg_port,
+        candidates,
+        table,
+        forbidden_nets,
+    ) {
+        return Some((rewritten, true));
+    }
+
     if non_forbidden.is_empty() {
         return None;
     }
 
-    // 1. Authorized direct neighbor (private CCN IP prioritized ahead of public IP by sort order).
-    for (net, _, _, _, node_id, _, _) in authorized_rules {
-        if let Some((ip, _)) = non_forbidden.iter().find(|(ip, _)| net.contains(ip)) {
-            return Some(PlannedPeerTransport::Direct {
-                endpoint: SocketAddr::new(*ip, kwg_port),
-                target_node_id: (!node_id.is_empty()).then(|| node_id.clone()),
-                operator_override: false,
-            });
-        }
-    }
-
-    // 2. Multi-hop Carrier FIB destination -> register `fabricd` UDP route `mh-kwg-bb-<peer>`
-    //    through the carrier-enforced next hop and point WG endpoint at `127.0.0.1:<local_port>`.
+    // 2. Carrier FIB lookup:
+    //    - Prefer any 1-hop direct FIB match (`full_chain.len() <= 2 && next_hop_ip == ip`).
+    //    - For multi-hop non-neighbor FIB destinations under `RoutingEnforcementMode::Enforce`,
+    //      local `fabricd` rejects direct 1-hop L4 routes (`mh-kwg-bb-*`) with HTTP 403
+    //      `carrier_policy_rejected`, so return `None` cleanly (leaving the peer on
+    //      `meshharbor0` without 5 s retry spam).
+    //    - Under `RoutingEnforcementMode::Advisory`, register `mh-kwg-bb-<peer>` through
+    //      `fabricd` and point WG at `127.0.0.1:<local_port>`.
+    let mut multihop_candidate: Option<PlannedPeerTransport> = None;
     for (ip, _) in &non_forbidden {
         if let Some((dst_node_id, path)) = lookup_healthy_fib_path(table, *ip) {
             let next_hop_matches_ip = path
@@ -990,27 +1194,38 @@ fn select_carrier_aware_transport(
                 .map(canonical_ip)
                 == Some(*ip);
             if path.full_chain.len() <= 2 && next_hop_matches_ip {
-                return Some(PlannedPeerTransport::Direct {
-                    endpoint: SocketAddr::new(*ip, kwg_port),
-                    target_node_id: Some(dst_node_id),
-                    operator_override: false,
+                return Some((
+                    PlannedPeerTransport::Direct {
+                        endpoint: SocketAddr::new(*ip, kwg_port),
+                        target_node_id: Some(dst_node_id),
+                        operator_override: false,
+                    },
+                    false,
+                ));
+            }
+            if multihop_candidate.is_none() {
+                let route_id = kwg_backbone_route_id(peer_id);
+                multihop_candidate = Some(PlannedPeerTransport::MultihopBackbone {
+                    route_id,
+                    target_node_id: dst_node_id,
+                    target_addr: SocketAddr::new(*ip, kwg_port).to_string(),
+                    egress_if: path
+                        .egress_if
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    scope: path.scope,
+                    direction: LinkDirection::Bidirectional,
                 });
             }
-            let route_id = kwg_backbone_route_id(peer_id);
-            return Some(PlannedPeerTransport::MultihopBackbone {
-                route_id,
-                target_node_id: dst_node_id,
-                target_addr: SocketAddr::new(*ip, kwg_port).to_string(),
-                egress_if: path
-                    .egress_if
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                scope: path.scope,
-                direction: LinkDirection::Bidirectional,
-            });
         }
+    }
+    if let Some(multihop) = multihop_candidate {
+        if table.enforcement_mode == RoutingEnforcementMode::Enforce {
+            return None;
+        }
+        return Some((multihop, false));
     }
 
     // 3. Reject non-neighbor carrier backbone IPs that have no authorized direct or FIB path.
@@ -1027,14 +1242,15 @@ fn select_carrier_aware_transport(
 
     // 4. Non-carrier external peer (outside carrier backbone graph): direct endpoint.
     let direct = select_direct_transport(kwg_port, &external_candidates)?;
-    match direct {
-        PlannedPeerTransport::Direct { endpoint, .. } => Some(PlannedPeerTransport::Direct {
+    let resolved = match direct {
+        PlannedPeerTransport::Direct { endpoint, .. } => PlannedPeerTransport::Direct {
             endpoint,
             target_node_id: None,
             operator_override: table.enforcement_mode == RoutingEnforcementMode::Enforce,
-        }),
-        other => Some(other),
-    }
+        },
+        other => other,
+    };
+    Some((resolved, false))
 }
 
 fn lookup_healthy_fib_path(
@@ -2555,6 +2771,34 @@ mod tests {
             },
         );
 
+        // Under `Enforce` mode, multi-hop non-neighbor FIB destinations (`p_multihop`)
+        // are cleanly skipped instead of spamming `fabricd` with rejected 1-hop L4 routes.
+        let (planned_enforce, mtu_enforce) = plan_kwg_peers(
+            local_ov,
+            &[
+                p_ccn.clone(),
+                p_multihop.clone(),
+                p_forbidden.clone(),
+                p_spoofed.clone(),
+            ],
+            Some(&table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(mtu_enforce, DEFAULT_KWG_MTU_DIRECT);
+        assert_eq!(DEFAULT_KWG_MTU_DIRECT, 1360);
+        assert_eq!(planned_enforce.len(), 1);
+        assert_eq!(
+            planned_enforce[0].transport,
+            PlannedPeerTransport::Direct {
+                endpoint: "10.42.2.114:51822".parse().unwrap(),
+                target_node_id: Some("po0-gz".into()),
+                operator_override: false,
+            }
+        );
+
+        // Under `Advisory` mode, `p_multihop` is planned via `MultihopBackbone` while
+        // `p_forbidden` and `p_spoofed` remain excluded.
+        table.enforcement_mode = RoutingEnforcementMode::Advisory;
         let (planned, mtu) = plan_kwg_peers(
             local_ov,
             &[p_ccn, p_multihop, p_forbidden, p_spoofed],
@@ -2606,7 +2850,7 @@ mod tests {
             version: 1,
             generation: 1,
             local_node_id: "po0-hk".into(),
-            enforcement_mode: RoutingEnforcementMode::Enforce,
+            enforcement_mode: RoutingEnforcementMode::Advisory,
             ..Default::default()
         };
         table.fib.insert(
@@ -2627,6 +2871,321 @@ mod tests {
         let (planned, mtu) = plan_kwg_peers(local_ov, &[p_multihop], Some(&table), KWG_BUSINESS_ID);
         assert_eq!(planned.len(), 1);
         assert_eq!(mtu, DEFAULT_KWG_MTU_BACKBONE);
+        assert_eq!(mtu, 1360);
+    }
+
+    #[test]
+    fn planner_rewrites_po0_hk_to_po0_gz_private_ccn_from_forbidden_srflx_ip() {
+        // Exact production fixture: `po0-hk` only sees `po0-gz`'s public srflx IP
+        // (`81.71.126.162`) because the netmap strips RFC1918 LAN IPs across different
+        // public IPs, while `po0-gz`'s `authorized_neighbors` entry lists BOTH public IPs
+        // in `forbidden_ips` and its private CCN host IP `172.31.8.41` in `allowed_ips`.
+        let local_ov = Ipv4Addr::new(100, 65, 0, 10);
+        let mut po0_gz = sample_peer(
+            "100.65.0.11",
+            Some(&valid_pubkey(11)),
+            Some(51822),
+            Some("100.126.0.11"),
+            vec![],
+            vec!["81.71.126.162:41641"],
+        );
+        po0_gz.name = "po0-gz".into();
+        let po0_hk_table = FabricCarrierRoutingTable {
+            version: 1,
+            generation: 9,
+            local_node_id: "po0-hk".into(),
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            authorized_neighbors: vec![fabric_client::AuthorizedNeighbor {
+                peer_node_id: "po0-gz".into(),
+                display_name: "PO0 GZ".into(),
+                allowed_ips: vec!["172.31.8.41".into()],
+                forbidden_ips: vec!["81.71.126.162".into(), "101.32.177.214".into()],
+                direction: Some(LinkDirection::Bidirectional),
+                scope: Some(NetworkScope::PrivateIntranet),
+                carrier_tier: fabric_client::CarrierTier::Tier1Cable,
+                carrier_name: "CCN".into(),
+                egress_if: Some("eth0".into()),
+                base_rtt_ms: Some(4.0),
+                priority: 10,
+                backup_only: false,
+                probe_addr: None,
+            }],
+            ..Default::default()
+        };
+
+        let (planned, mtu) = plan_kwg_peers(
+            local_ov,
+            std::slice::from_ref(&po0_gz),
+            Some(&po0_hk_table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(mtu, 1360);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(
+            planned[0].transport,
+            PlannedPeerTransport::Direct {
+                endpoint: "172.31.8.41:51822".parse().unwrap(),
+                target_node_id: Some("po0-gz".into()),
+                operator_override: false,
+            }
+        );
+
+        // Reverse direction (`po0-gz` seeing `po0-hk`'s srflx `101.32.177.214`) also rewrites.
+        let mut po0_hk = sample_peer(
+            "100.65.0.10",
+            Some(&valid_pubkey(10)),
+            Some(51822),
+            Some("100.126.0.10"),
+            vec![],
+            vec!["101.32.177.214:41641"],
+        );
+        po0_hk.name = "po0-hk".into();
+        let po0_gz_table = FabricCarrierRoutingTable {
+            version: 1,
+            generation: 9,
+            local_node_id: "po0-gz".into(),
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            authorized_neighbors: vec![fabric_client::AuthorizedNeighbor {
+                peer_node_id: "po0-hk".into(),
+                display_name: "PO0 HK".into(),
+                allowed_ips: vec!["172.16.0.10".into()],
+                forbidden_ips: vec!["101.32.177.214".into(), "81.71.126.162".into()],
+                direction: Some(LinkDirection::Bidirectional),
+                scope: Some(NetworkScope::PrivateIntranet),
+                carrier_tier: fabric_client::CarrierTier::Tier1Cable,
+                carrier_name: "CCN".into(),
+                egress_if: Some("eth0".into()),
+                base_rtt_ms: Some(4.0),
+                priority: 10,
+                backup_only: false,
+                probe_addr: None,
+            }],
+            ..Default::default()
+        };
+        let (rev_planned, _) = plan_kwg_peers(
+            Ipv4Addr::new(100, 65, 0, 11),
+            std::slice::from_ref(&po0_hk),
+            Some(&po0_gz_table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(rev_planned.len(), 1);
+        assert_eq!(
+            rev_planned[0].transport,
+            PlannedPeerTransport::Direct {
+                endpoint: "172.16.0.10:51822".parse().unwrap(),
+                target_node_id: Some("po0-hk".into()),
+                operator_override: false,
+            }
+        );
+
+        // Guard 1: If the same forbidden IP appears in TWO neighbors (ambiguous), refuse rewrite.
+        let mut ambiguous_table = po0_hk_table.clone();
+        ambiguous_table
+            .authorized_neighbors
+            .push(fabric_client::AuthorizedNeighbor {
+                peer_node_id: "po0-sz".into(),
+                allowed_ips: vec!["172.31.9.41".into()],
+                forbidden_ips: vec!["81.71.126.162".into()],
+                scope: Some(NetworkScope::PrivateIntranet),
+                ..Default::default()
+            });
+        let (amb_planned, _) = plan_kwg_peers(
+            local_ov,
+            std::slice::from_ref(&po0_gz),
+            Some(&ambiguous_table),
+            KWG_BUSINESS_ID,
+        );
+        assert!(amb_planned.is_empty(), "ambiguous forbidden_ips must not rewrite");
+
+        // Guard 2: Non-PrivateIntranet scope or non-host CIDR forbidden_ips must NOT rewrite.
+        let mut public_scope_table = po0_hk_table.clone();
+        public_scope_table.authorized_neighbors[0].scope = Some(NetworkScope::PublicInternet);
+        assert!(
+            plan_kwg_peers(
+                local_ov,
+                std::slice::from_ref(&po0_gz),
+                Some(&public_scope_table),
+                KWG_BUSINESS_ID,
+            )
+            .0
+            .is_empty()
+        );
+
+        let mut wide_cidr_table = po0_hk_table.clone();
+        wide_cidr_table.authorized_neighbors[0].forbidden_ips = vec!["81.71.126.0/24".into()];
+        assert!(
+            plan_kwg_peers(
+                local_ov,
+                std::slice::from_ref(&po0_gz),
+                Some(&wide_cidr_table),
+                KWG_BUSINESS_ID,
+            )
+            .0
+            .is_empty()
+        );
+
+        // Guard 3: If another peer already matches `172.31.8.41` directly via `allowed_ips`,
+        // a second peer with only a forbidden IP MUST NOT also rewrite to `172.31.8.41`.
+        let direct_gz = sample_peer(
+            "100.65.0.12",
+            Some(&valid_pubkey(12)),
+            Some(51822),
+            Some("100.126.0.12"),
+            vec!["172.31.8.41:41641"],
+            vec![],
+        );
+        let (dedup_planned, _) = plan_kwg_peers(
+            local_ov,
+            &[po0_gz.clone(), direct_gz],
+            Some(&po0_hk_table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(dedup_planned.len(), 1);
+        assert_eq!(dedup_planned[0].kwg_ip, Ipv4Addr::new(100, 126, 0, 12));
+
+        // Guard 4 (shared NAT identity protection): An unrelated peer sharing HK's
+        // public NAT IP (`101.32.177.214`) with a valid LAN endpoint (`172.16.0.20`)
+        // MUST NOT be misidentified as `po0-gz` — neither when `po0-gz` is offline
+        // nor when `po0-gz` is online (preserving both routes cleanly).
+        let mut nat_sibling = sample_peer(
+            "100.65.0.20",
+            Some(&valid_pubkey(20)),
+            Some(51822),
+            Some("100.126.0.20"),
+            vec!["172.16.0.20:41641"],
+            vec!["101.32.177.214:41641"],
+        );
+        nat_sibling.name = "workstation-hk".into();
+
+        // 4a. With `po0-gz` offline: `workstation-hk` keeps its LAN route and is NEVER rewritten to `172.31.8.41`.
+        let (nat_only, _) = plan_kwg_peers(
+            local_ov,
+            std::slice::from_ref(&nat_sibling),
+            Some(&po0_hk_table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(nat_only.len(), 1);
+        assert_eq!(
+            nat_only[0].transport,
+            PlannedPeerTransport::Direct {
+                endpoint: "172.16.0.20:51822".parse().unwrap(),
+                target_node_id: None,
+                operator_override: true,
+            }
+        );
+
+        // 4b. With `po0-gz` online alongside `workstation-hk`: BOTH peers keep their exact valid endpoints.
+        let (both_planned, _) = plan_kwg_peers(
+            local_ov,
+            &[po0_gz, nat_sibling],
+            Some(&po0_hk_table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(both_planned.len(), 2);
+        let gz_plan = both_planned
+            .iter()
+            .find(|p| p.kwg_ip == Ipv4Addr::new(100, 126, 0, 11))
+            .expect("po0-gz rewritten to CCN");
+        assert_eq!(
+            gz_plan.transport,
+            PlannedPeerTransport::Direct {
+                endpoint: "172.31.8.41:51822".parse().unwrap(),
+                target_node_id: Some("po0-gz".into()),
+                operator_override: false,
+            }
+        );
+        let ws_plan = both_planned
+            .iter()
+            .find(|p| p.kwg_ip == Ipv4Addr::new(100, 126, 0, 20))
+            .expect("workstation-hk preserved on LAN");
+        assert_eq!(
+            ws_plan.transport,
+            PlannedPeerTransport::Direct {
+                endpoint: "172.16.0.20:51822".parse().unwrap(),
+                target_node_id: None,
+                operator_override: true,
+            }
+        );
+    }
+
+    #[test]
+    fn planner_skips_multihop_fib_under_enforce_mode_and_keeps_1hop_direct() {
+        let local_ov = Ipv4Addr::new(100, 65, 0, 10);
+        // Peer has a multi-hop carrier FIB IP AND a non-carrier LAN IP (e.g. docker0);
+        // under `Enforce`, it MUST return None (never spam 403 and never fall through to docker0).
+        let p_multihop = sample_peer(
+            "100.65.0.12",
+            Some(&valid_pubkey(12)),
+            Some(51822),
+            Some("100.126.0.12"),
+            vec!["198.51.100.20:41641", "172.17.0.1:41641"],
+            vec![],
+        );
+        // Peer reachable in 1 direct hop in FIB (`full_chain.len() == 2 && next_hop_ip == ip`).
+        let p_direct_fib = sample_peer(
+            "100.65.0.13",
+            Some(&valid_pubkey(13)),
+            Some(51822),
+            Some("100.126.0.13"),
+            vec!["203.0.113.50:41641"],
+            vec![],
+        );
+        let mut table = FabricCarrierRoutingTable {
+            version: 1,
+            generation: 3,
+            local_node_id: "po0-hk".into(),
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            known_backbone_ips: vec!["198.51.100.20/32".into(), "203.0.113.50/32".into()],
+            ..Default::default()
+        };
+        table.fib.insert(
+            "ruvds-fra".into(),
+            fabric_client::FibEntry {
+                dst_node_id: "ruvds-fra".into(),
+                dst_ips: vec!["198.51.100.20/32".into()],
+                primary: Some(fabric_client::FibPath {
+                    next_hop_node_id: "datawave-hk".into(),
+                    next_hop_ip: "203.0.113.50".into(),
+                    full_chain: vec!["po0-hk".into(), "datawave-hk".into(), "ruvds-fra".into()],
+                    healthy: true,
+                    ..Default::default()
+                }),
+                backups: vec![],
+            },
+        );
+        table.fib.insert(
+            "datawave-hk".into(),
+            fabric_client::FibEntry {
+                dst_node_id: "datawave-hk".into(),
+                dst_ips: vec!["203.0.113.50/32".into()],
+                primary: Some(fabric_client::FibPath {
+                    next_hop_node_id: "datawave-hk".into(),
+                    next_hop_ip: "203.0.113.50".into(),
+                    full_chain: vec!["po0-hk".into(), "datawave-hk".into()],
+                    healthy: true,
+                    ..Default::default()
+                }),
+                backups: vec![],
+            },
+        );
+
+        let (planned, mtu) = plan_kwg_peers(
+            local_ov,
+            &[p_multihop, p_direct_fib],
+            Some(&table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(mtu, 1360);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].kwg_ip, Ipv4Addr::new(100, 126, 0, 13));
+        assert_eq!(
+            planned[0].transport,
+            PlannedPeerTransport::Direct {
+                endpoint: "203.0.113.50:51822".parse().unwrap(),
+                target_node_id: Some("datawave-hk".into()),
+                operator_override: false,
+            }
+        );
     }
 
     #[test]
@@ -3529,7 +4088,7 @@ mod tests {
                         business_id: KWG_BUSINESS_ID.into(),
                         ifname: "mh-kwg0".into(),
                         listen_port: Some(51822),
-                        mtu: Some(1420),
+                        mtu: Some(DEFAULT_KWG_MTU_DIRECT),
                         addresses: vec!["100.126.0.7/32".into()],
                         desired_generation: 1,
                         observed_generation: 1,
@@ -4069,7 +4628,7 @@ mod tests {
                 version: 1,
                 generation: fib_gen,
                 local_node_id: "po0-hk".into(),
-                enforcement_mode: RoutingEnforcementMode::Enforce,
+                enforcement_mode: RoutingEnforcementMode::Advisory,
                 known_backbone_ips: vec![format!("{dst_ip}/32")],
                 ..Default::default()
             };
@@ -4314,7 +4873,7 @@ mod tests {
                                 business_id: KWG_BUSINESS_ID.into(),
                                 ifname: "mh-kwg0".into(),
                                 listen_port: Some(51822),
-                                mtu: Some(1420),
+                                mtu: Some(DEFAULT_KWG_MTU_DIRECT),
                                 addresses: vec!["100.126.0.7/32".into()],
                                 desired_generation: 1,
                                 observed_generation: 1,
@@ -4516,7 +5075,7 @@ mod tests {
                         business_id: KWG_BUSINESS_ID.into(),
                         ifname: "mh-kwg0".into(),
                         listen_port: Some(51822),
-                        mtu: Some(1420),
+                        mtu: Some(DEFAULT_KWG_MTU_DIRECT),
                         addresses: vec!["100.126.0.7/32".into()],
                         desired_generation: 1,
                         observed_generation: 1,

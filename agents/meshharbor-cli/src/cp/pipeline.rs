@@ -21,7 +21,6 @@ use futures::FutureExt as _;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, Notify, Semaphore};
 
@@ -786,13 +785,40 @@ pub fn effective_pipeline_window(concurrency: usize, chunk_size: usize) -> usize
     effective_pipeline_window_for(concurrency, chunk_size, is_constrained_host())
 }
 
+/// Hardware-accelerated SHA-256 hasher backed by `ring::digest::SHA256`
+/// (uses x86 SHA-NI / AVX2 and ARMv8 SHA2 extensions automatically, matching
+/// `meshharbord::sftp_builtin` and avoiding pure-Rust `sha2` CPU bottlenecks on
+/// bulk transfers).
+#[derive(Clone)]
+pub(crate) struct FastSha256(ring::digest::Context);
+
+impl FastSha256 {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(ring::digest::Context::new(&ring::digest::SHA256))
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    #[inline]
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        let digest = self.0.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+}
+
 /// Outcome of attempting a direct kernel-overlay bulk TCP transfer.
 pub(crate) enum BulkAttemptOutcome<T> {
     /// Bulk TCP transfer ran (succeeded or encountered an in-transfer / fatal error).
     Ran(T),
     /// Bulk channel could not be used before transferring any payload bytes;
-    /// caller must fall back silently to pipelined SFTP with the returned `Sha256`.
-    FallbackToSftp(Sha256),
+    /// caller must fall back silently to pipelined SFTP with the returned [`FastSha256`].
+    FallbackToSftp(FastSha256),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -805,6 +831,9 @@ enum BulkProtocol {
 /// data channel (`bulk-channel-v2@meshharbor.net` kernel WireGuard fast-lane
 /// first, then `bulk-channel@meshharbor.net` v1), silently returning
 /// [`BulkAttemptOutcome::FallbackToSftp`] when ineligible or blocked by a host firewall.
+///
+/// `initial_hasher` holds the running SHA-256 of `[0 .. start_offset)` (freshly
+/// initialized when `start_offset == 0`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn bulk_upload_range(
     sftp: &SftpClient,
@@ -812,11 +841,11 @@ pub(crate) async fn bulk_upload_range(
     local_file: &mut tokio::fs::File,
     start_offset: u64,
     total_size: u64,
-    initial_hasher: Sha256,
+    initial_hasher: FastSha256,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
     progress: Option<(&ProgressTracker, usize)>,
-) -> BulkAttemptOutcome<(Sha256, u64, std::result::Result<(), TransferAttemptErr>)> {
+) -> BulkAttemptOutcome<(FastSha256, u64, std::result::Result<(), TransferAttemptErr>)> {
     let remaining = total_size.saturating_sub(start_offset);
     let Some(peer_overlay_ip) = sftp.peer_overlay_ip else {
         return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
@@ -964,7 +993,10 @@ pub(crate) async fn bulk_upload_range(
         }
 
         let mut buf = vec![0u8; chunk_size];
-        let mut range_hasher = Sha256::new();
+        // Fresh transfers (`start_offset == 0`) hash every chunk once into `hasher`
+        // and reuse its digest for both the range ACK and the full-file digest.
+        // Only resumed transfers (`start_offset > 0`) maintain a separate `range_hasher`.
+        let mut range_hasher = (start_offset > 0).then(FastSha256::new);
         let mut sent: u64 = 0;
         let mut socket_payload_written: u64 = 0;
         let mut fallback_next_proto = false;
@@ -1035,7 +1067,9 @@ pub(crate) async fn bulk_upload_range(
 
             if write_err.is_none() && !write_timed_out {
                 hasher.update(&buf[..want]);
-                range_hasher.update(&buf[..want]);
+                if let Some(ref mut rh) = range_hasher {
+                    rh.update(&buf[..want]);
+                }
                 sent += want as u64;
                 if let Some((prog, slot)) = progress {
                     prog.advance_worker(slot, want as u64, start_offset + sent);
@@ -1159,7 +1193,10 @@ pub(crate) async fn bulk_upload_range(
         let status = ack[0];
         let server_written = u64::from_be_bytes(ack[1..9].try_into().expect("8 bytes"));
         let server_sha = &ack[9..41];
-        let local_range_sha = range_hasher.finalize();
+        let local_range_sha = match range_hasher {
+            Some(rh) => rh.finalize(),
+            None => hasher.clone().finalize(),
+        };
 
         if status == BULK_STATUS_OK
             && server_written == remaining
@@ -1195,6 +1232,9 @@ pub(crate) async fn bulk_upload_range(
 /// data channel (`bulk-channel-v2@meshharbor.net` kernel WireGuard fast-lane
 /// first, then `bulk-channel@meshharbor.net` v1), silently returning
 /// [`BulkAttemptOutcome::FallbackToSftp`] when ineligible or blocked by a host firewall.
+///
+/// `initial_hasher` holds the running SHA-256 of `[0 .. start_offset)` (freshly
+/// initialized when `start_offset == 0`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn bulk_download_range<F, Fut>(
     sftp: &SftpClient,
@@ -1202,14 +1242,14 @@ pub(crate) async fn bulk_download_range<F, Fut>(
     local_file: &mut tokio::fs::File,
     start_offset: u64,
     total_size: u64,
-    initial_hasher: Sha256,
+    initial_hasher: FastSha256,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
     progress: Option<(&ProgressTracker, usize)>,
     checkpoint_policy: CheckpointPolicy,
     cancel: Option<&AtomicBool>,
     on_checkpoint: &mut F,
-) -> BulkAttemptOutcome<(DownloadOffsets, Sha256, std::result::Result<(), TransferAttemptErr>)>
+) -> BulkAttemptOutcome<(DownloadOffsets, FastSha256, std::result::Result<(), TransferAttemptErr>)>
 where
     F: FnMut(u64, String) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
@@ -1365,7 +1405,10 @@ where
         }
 
         let mut buf = vec![0u8; chunk_size];
-        let mut range_hasher = Sha256::new();
+        // Fresh transfers (`start_offset == 0`) hash every chunk once into `hasher`
+        // and reuse its digest for both the trailer check and full-file verification.
+        // Only resumed transfers (`start_offset > 0`) maintain a separate `range_hasher`.
+        let mut range_hasher = (start_offset > 0).then(FastSha256::new);
         let mut write_cursor = start_offset;
         let mut received: u64 = 0;
         let mut cp =
@@ -1476,7 +1519,9 @@ where
             write_cursor += n as u64;
             cp.record_written(write_cursor);
             hasher.update(&buf[..n]);
-            range_hasher.update(&buf[..n]);
+            if let Some(ref mut rh) = range_hasher {
+                rh.update(&buf[..n]);
+            }
             cp.record_verified(write_cursor);
             if let Some((prog, slot)) = progress {
                 prog.advance_worker(slot, n as u64, write_cursor);
@@ -1557,7 +1602,10 @@ where
         let status = trailer[0];
         let server_bytes = u64::from_be_bytes(trailer[1..9].try_into().expect("8 bytes"));
         let server_sha = &trailer[9..41];
-        let local_range_sha = range_hasher.finalize();
+        let local_range_sha = match range_hasher {
+            Some(rh) => rh.finalize(),
+            None => hasher.clone().finalize(),
+        };
         if status != BULK_STATUS_OK
             || server_bytes != offer.transfer_len
             || server_sha != local_range_sha.as_slice()
@@ -1582,7 +1630,7 @@ where
 }
 
 /// Read `[start_offset .. total_size)` sequentially from `local_file` (computing
-/// `Sha256` on-the-fly in 1 pass) and dispatch pipelined async SFTP writes.
+/// [`FastSha256`] on-the-fly in 1 pass) and dispatch pipelined async SFTP writes.
 ///
 /// Returns `(running_hasher, contiguous_acked_offset, Result<()>)`.
 #[allow(clippy::too_many_arguments)]
@@ -1592,12 +1640,12 @@ pub(crate) async fn pipelined_upload_range(
     local_file: &mut tokio::fs::File,
     start_offset: u64,
     total_size: u64,
-    initial_hasher: Sha256,
+    initial_hasher: FastSha256,
     concurrency: usize,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
     progress: Option<(&ProgressTracker, usize)>,
-) -> (Sha256, u64, std::result::Result<(), TransferAttemptErr>) {
+) -> (FastSha256, u64, std::result::Result<(), TransferAttemptErr>) {
     let chunk_size = sftp.max_write_len.max(1);
     let window = effective_pipeline_window(concurrency, chunk_size);
     let mut hasher = initial_hasher;
@@ -1735,7 +1783,7 @@ pub(crate) async fn pipelined_download_range<F, Fut>(
     local_file: &mut tokio::fs::File,
     start_offset: u64,
     total_size: u64,
-    initial_hasher: Sha256,
+    initial_hasher: FastSha256,
     concurrency: usize,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
@@ -1743,7 +1791,7 @@ pub(crate) async fn pipelined_download_range<F, Fut>(
     checkpoint_policy: CheckpointPolicy,
     cancel: Option<&AtomicBool>,
     mut on_checkpoint: F,
-) -> (DownloadOffsets, Sha256, std::result::Result<(), TransferAttemptErr>)
+) -> (DownloadOffsets, FastSha256, std::result::Result<(), TransferAttemptErr>)
 where
     F: FnMut(u64, String) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
@@ -1940,7 +1988,7 @@ where
 async fn best_effort_checkpoint_async<F, Fut>(
     local_file: &mut tokio::fs::File,
     cp: &mut DownloadCheckpointTracker,
-    hasher: &Sha256,
+    hasher: &FastSha256,
     on_checkpoint: &mut F,
 ) where
     F: FnMut(u64, String) -> Fut,
@@ -2160,11 +2208,11 @@ fn read_exact_at_file(
 async fn hash_file_range_at(
     file: Arc<std::fs::File>,
     #[cfg(windows)] win_io_lock: Arc<std::sync::Mutex<()>>,
-    mut hasher: Sha256,
+    mut hasher: FastSha256,
     start: u64,
     end: u64,
-) -> std::io::Result<Sha256> {
-    tokio::task::spawn_blocking(move || -> std::io::Result<Sha256> {
+) -> std::io::Result<FastSha256> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<FastSha256> {
         let mut cur = start;
         let mut buf = vec![0u8; 256 * 1024];
         while cur < end {
@@ -2199,7 +2247,7 @@ struct MultiStreamCoord {
 }
 
 struct MultiStreamCheckpointState {
-    hasher: Sha256,
+    hasher: FastSha256,
     cp: DownloadCheckpointTracker,
 }
 
@@ -2218,7 +2266,7 @@ pub(crate) async fn pipelined_download_multistream<F, Fut>(
     local_file: Arc<std::fs::File>,
     start_offset: u64,
     total_size: u64,
-    initial_hasher: Sha256,
+    initial_hasher: FastSha256,
     concurrency: usize,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
@@ -2226,7 +2274,7 @@ pub(crate) async fn pipelined_download_multistream<F, Fut>(
     checkpoint_policy: CheckpointPolicy,
     cancel: Option<&AtomicBool>,
     on_checkpoint: F,
-) -> (DownloadOffsets, Sha256, std::result::Result<(), TransferAttemptErr>)
+) -> (DownloadOffsets, FastSha256, std::result::Result<(), TransferAttemptErr>)
 where
     F: Fn(u64, String) -> Fut + Send + Sync,
     Fut: Future<Output = anyhow::Result<()>> + Send,
@@ -2501,7 +2549,8 @@ where
                                     cpg.hasher.update(&written_chunk);
                                     cpg.cp.record_verified(cur_written);
                                 } else {
-                                    let prev_hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+                                    let prev_hasher =
+                                        std::mem::replace(&mut cpg.hasher, FastSha256::new());
                                     match hash_file_range_at(
                                         file_arc.clone(),
                                         #[cfg(windows)]
@@ -2625,7 +2674,7 @@ where
     cpg.cp.record_written(final_written);
     let verified_before = cpg.cp.offsets().verified_contiguous_offset;
     if final_written > verified_before {
-        let prev_hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+        let prev_hasher = std::mem::replace(&mut cpg.hasher, FastSha256::new());
         match hash_file_range_at(
             local_file.clone(),
             #[cfg(windows)]
@@ -2642,7 +2691,7 @@ where
             }
             Err(e) => {
                 let offsets = cpg.cp.offsets();
-                let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+                let hasher = std::mem::replace(&mut cpg.hasher, FastSha256::new());
                 return (
                     offsets,
                     hasher,
@@ -2657,7 +2706,7 @@ where
     let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     if let Some(err) = fatal_err {
         let offsets = cpg.cp.offsets();
-        let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+        let hasher = std::mem::replace(&mut cpg.hasher, FastSha256::new());
         return (offsets, hasher, Err(TransferAttemptErr::Fatal(err)));
     }
     if cancelled || final_written < total_size {
@@ -2679,7 +2728,7 @@ where
             }
         }
         let offsets = cpg.cp.offsets();
-        let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+        let hasher = std::mem::replace(&mut cpg.hasher, FastSha256::new());
         let err = if cancelled {
             TransferAttemptErr::Fatal(anyhow!("download cancelled"))
         } else {
@@ -2693,7 +2742,7 @@ where
     }
 
     let offsets = cpg.cp.offsets();
-    let hasher = std::mem::replace(&mut cpg.hasher, Sha256::new());
+    let hasher = std::mem::replace(&mut cpg.hasher, FastSha256::new());
     (offsets, hasher, Ok(()))
 }
 
@@ -2716,7 +2765,7 @@ pub async fn hash_remote_handle_pipelined(
     let mut pending_subranges: BTreeMap<u64, u32> = BTreeMap::new();
     let mut reorder: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut reorder_bytes = 0usize;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut inflight = FuturesUnordered::new();
 
     while cursor < end {
@@ -3122,6 +3171,41 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(350),
             "expected >=350ms pacing for 150KiB @ 200KiB/s, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn fast_sha256_matches_sha2_and_ring_for_empty_incremental_and_cloned_checkpoints() {
+        use sha2::{Digest as _, Sha256};
+
+        // Empty payload
+        assert_eq!(FastSha256::new().finalize().as_slice(), Sha256::digest(b"").as_slice());
+
+        // Incremental multi-chunk stream + mid-stream clone checkpointing (matches bulk_download / bulk_upload)
+        let payload: Vec<u8> = (0..(1_200_000usize))
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let mid = 512 * 1024 + 17;
+
+        let mut fast = FastSha256::new();
+        for chunk in payload[..mid].chunks(65_537) {
+            fast.update(chunk);
+        }
+        let mid_digest = fast.clone().finalize();
+        assert_eq!(mid_digest.as_slice(), Sha256::digest(&payload[..mid]).as_slice());
+        assert_eq!(
+            mid_digest.as_slice(),
+            ring::digest::digest(&ring::digest::SHA256, &payload[..mid]).as_ref()
+        );
+
+        for chunk in payload[mid..].chunks(131_071) {
+            fast.update(chunk);
+        }
+        let full_digest = fast.finalize();
+        assert_eq!(full_digest.as_slice(), Sha256::digest(&payload).as_slice());
+        assert_eq!(
+            full_digest.as_slice(),
+            ring::digest::digest(&ring::digest::SHA256, &payload).as_ref()
         );
     }
 }
