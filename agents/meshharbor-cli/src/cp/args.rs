@@ -17,8 +17,21 @@ pub const CONSTRAINED_DEFAULT_CONCURRENCY: usize = 8;
 pub const AUTO_STREAMS_2_THRESHOLD: u64 = 128 * 1024 * 1024;
 /// Minimum file size for `--streams auto` to open 4 parallel download streams on SFTP fallback (512 MiB).
 pub const AUTO_STREAMS_4_THRESHOLD: u64 = 512 * 1024 * 1024;
+/// Minimum file size for `--streams auto` on bulk-channel (`v2`/`v1`) to open 2 streams on a 1-vCPU host (64 MiB).
+pub const AUTO_BULK_STREAMS_SINGLE_CPU_THRESHOLD: u64 = 64 * 1024 * 1024;
+/// Minimum file size for `--streams auto` on bulk-channel (`v2`/`v1`) to open 2 streams on multi-core hosts (32 MiB).
+pub const AUTO_BULK_STREAMS_MULTI_2_THRESHOLD: u64 = 32 * 1024 * 1024;
+/// Minimum file size for `--streams auto` on bulk-channel (`v2`/`v1`) to open 4 streams on multi-core hosts (128 MiB).
+pub const AUTO_BULK_STREAMS_MULTI_4_THRESHOLD: u64 = 128 * 1024 * 1024;
 /// Minimum file size for explicit `--streams N` (`N >= 2`) to fan out parallel streams (8 MiB).
 pub const EXPLICIT_STREAMS_MIN_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Number of available logical CPU threads on this host (minimum 1).
+pub fn host_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
 
 /// Returns `true` on constrained/router hosts (<= 512 MiB RAM, musl static
 /// router builds, or explicit `MESHHARBOR_CONSTRAINED=1` override).
@@ -117,6 +130,49 @@ impl StreamsSpec {
         self.resolve_download_streams(file_size, constrained)
             .min(effective_concurrency.max(1))
             .max(1)
+    }
+
+    /// Resolve the adaptive parallel bulk-channel (`v2`/`v1`) stream count for a
+    /// transfer of `remaining_bytes` on a host with `cpus` logical CPUs:
+    /// - Constrained/router host: always `1` stream
+    /// - `--streams auto`:
+    ///   - 1-vCPU host (`cpus <= 1`): `2` streams for `>= 64 MiB`, else `1`
+    ///   - Multi-core host (`cpus >= 2`): `2` streams for `32..128 MiB`, `4` streams for `>= 128 MiB`, else `1`
+    /// - Explicit `--streams N`: `N.clamp(1, 8)` when `N >= 2 && remaining_bytes >= 8 MiB`, else `1`
+    pub fn resolve_bulk_streams(
+        self,
+        remaining_bytes: u64,
+        constrained: bool,
+        cpus: usize,
+    ) -> usize {
+        if constrained {
+            return 1;
+        }
+        match self {
+            Self::Auto => {
+                if cpus <= 1 {
+                    if remaining_bytes >= AUTO_BULK_STREAMS_SINGLE_CPU_THRESHOLD {
+                        2
+                    } else {
+                        1
+                    }
+                } else if remaining_bytes >= AUTO_BULK_STREAMS_MULTI_4_THRESHOLD {
+                    4
+                } else if remaining_bytes >= AUTO_BULK_STREAMS_MULTI_2_THRESHOLD {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Fixed(n) => {
+                let clamped = n.clamp(1, 8);
+                if clamped >= 2 && remaining_bytes >= EXPLICIT_STREAMS_MIN_SIZE {
+                    clamped
+                } else {
+                    1
+                }
+            }
+        }
     }
 }
 
@@ -710,5 +766,30 @@ mod tests {
         // Default concurrency (32) still allows full 4 auto streams for >=512 MiB files.
         let args_def = CpCliArgs::default();
         assert_eq!(args_def.resolve_download_streams_for(big, false), 4);
+    }
+
+    #[test]
+    fn adaptive_bulk_streams_scales_by_host_tier_vcpu_and_file_size() {
+        const MIB: u64 = 1024 * 1024;
+        // Constrained/router host ALWAYS stays at 1 stream.
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(256 * MIB, true, 8), 1);
+        assert_eq!(StreamsSpec::Fixed(4).resolve_bulk_streams(256 * MIB, true, 8), 1);
+
+        // Single-vCPU host (`cpus <= 1`): 1 stream < 64 MiB, 2 streams >= 64 MiB (even at 512 MiB).
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(64 * MIB - 1, false, 1), 1);
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(64 * MIB, false, 1), 2);
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(512 * MIB, false, 1), 2);
+
+        // Multi-core host (`cpus >= 2`): 1 < 32 MiB, 2 for 32..128 MiB, 4 for >= 128 MiB.
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(32 * MIB - 1, false, 2), 1);
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(32 * MIB, false, 2), 2);
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(128 * MIB - 1, false, 4), 2);
+        assert_eq!(StreamsSpec::Auto.resolve_bulk_streams(128 * MIB, false, 4), 4);
+
+        // Explicit `--streams N`: respects N >= 2 for >= 8 MiB, 1 below 8 MiB or Fixed(1).
+        assert_eq!(StreamsSpec::Fixed(1).resolve_bulk_streams(256 * MIB, false, 8), 1);
+        assert_eq!(StreamsSpec::Fixed(4).resolve_bulk_streams(8 * MIB - 1, false, 8), 1);
+        assert_eq!(StreamsSpec::Fixed(4).resolve_bulk_streams(8 * MIB, false, 8), 4);
+        assert_eq!(StreamsSpec::Fixed(8).resolve_bulk_streams(64 * MIB, false, 1), 8);
     }
 }

@@ -3101,27 +3101,74 @@ async fn run_bulk_channel_task(
     } else {
         BULK_CHUNK_SIZE
     };
-    let mut buf = vec![0u8; chunk_size];
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
 
     if op == BULK_OP_DOWNLOAD {
+        // Bounded 2-slot double-buffered prefetch reader overlapping disk `pread`
+        // with SHA-256 + TCP `write_all` (3 recycled buffers = <= 1.5 MiB).
+        let (read_tx, mut read_rx) =
+            tokio::sync::mpsc::channel::<std::io::Result<(Vec<u8>, usize)>>(2);
+        let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(3);
+        for _ in 0..3 {
+            let _ = free_tx.try_send(vec![0u8; chunk_size]);
+        }
+        let reader_entry = file_entry.clone();
+        let reader_cancel = cancel.clone();
+        let reader_handle = tokio::spawn(async move {
+            let mut read_pos: u64 = 0;
+            while read_pos < transfer_len {
+                if reader_cancel.is_cancelled() {
+                    break;
+                }
+                let Some(buf) = free_rx.recv().await else {
+                    break;
+                };
+                let want = (transfer_len - read_pos).min(chunk_size as u64) as usize;
+                let (returned_buf, read_res) =
+                    read_file_chunk_at(&reader_entry, offset + read_pos, want, buf).await;
+                match read_res {
+                    Ok(0) => {
+                        let _ = read_tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "file shrank before transfer_len",
+                            )))
+                            .await;
+                        break;
+                    }
+                    Ok(n) => {
+                        read_pos += n as u64;
+                        if read_tx.send(Ok((returned_buf, n))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = read_tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+
         let mut sent: u64 = 0;
         while sent < transfer_len {
-            if cancel.is_cancelled() {
-                return;
-            }
-            let want = (transfer_len - sent).min(chunk_size as u64) as usize;
-            let (returned_buf, read_res) =
-                read_file_chunk_at(&file_entry, offset + sent, want, buf).await;
-            buf = returned_buf;
-            let Ok(n) = read_res else {
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    drop(read_rx);
+                    drop(free_tx);
+                    let _ = reader_handle.await;
+                    return;
+                }
+                item = read_rx.recv() => item,
+            };
+            let Some(Ok((buf, n))) = next_chunk else {
                 // Close stream without appending a trailer onto truncated body.
+                drop(read_rx);
+                drop(free_tx);
+                let _ = reader_handle.await;
                 return;
             };
-            if n == 0 {
-                // File shrank before `transfer_len`; close cleanly so client sees EOF.
-                return;
-            }
             hasher.update(&buf[..n]);
             let wrote = tokio::select! {
                 biased;
@@ -3131,10 +3178,18 @@ async fn run_bulk_channel_task(
                 }
             };
             if !wrote {
+                drop(read_rx);
+                drop(free_tx);
+                let _ = reader_handle.await;
                 return;
             }
             sent += n as u64;
+            let _ = free_tx.try_send(buf);
         }
+        drop(read_rx);
+        drop(free_tx);
+        let _ = reader_handle.await;
+
         let digest = hasher.finish();
         let mut trailer = [0u8; 41];
         trailer[0] = BULK_STATUS_OK;
@@ -3151,34 +3206,75 @@ async fn run_bulk_channel_task(
             }) => {}
         };
     } else {
-        let mut written: u64 = 0;
+        // Bounded 2-slot double-buffered coalescing upload receiver: accumulate
+        // short TCP reads into full `chunk_size` (512 KiB) buffers before handing
+        // off to the background sequential `pwrite` task so network reads + SHA-256
+        // overlap cleanly with disk writes.
+        let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<(u64, usize, Vec<u8>)>(2);
+        let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(3);
+        for _ in 0..3 {
+            let _ = free_tx.try_send(vec![0u8; chunk_size]);
+        }
+        let writer_entry = file_entry.clone();
+        let writer_handle: tokio::task::JoinHandle<Result<u64, u64>> = tokio::spawn(async move {
+            let mut disk_written: u64 = 0;
+            while let Some((write_off, len, buf)) = write_rx.recv().await {
+                let (returned_buf, write_res) =
+                    write_file_chunk_at(&writer_entry, write_off, len, buf).await;
+                if write_res.is_err() {
+                    return Err(disk_written);
+                }
+                disk_written += len as u64;
+                let _ = free_tx.try_send(returned_buf);
+            }
+            Ok(disk_written)
+        });
+
+        let mut received: u64 = 0;
         let mut status = BULK_STATUS_OK;
-        while written < transfer_len {
-            let want = (transfer_len - written).min(chunk_size as u64) as usize;
-            let read_res = if include_bind_ip_in_reply && written == 0 {
+        let mut cur_buf = free_rx.recv().await.expect("pre-seeded upload buffer");
+        let mut filled = 0usize;
+        let mut chunk_write_offset = offset;
+
+        while received < transfer_len {
+            let want = (transfer_len - received).min((chunk_size - filled) as u64) as usize;
+            let read_res = if include_bind_ip_in_reply && received == 0 {
                 // Before the first v2 upload payload byte arrives: enforce the
                 // short 5 s first-byte timeout AND honor `accept_guard` so an
                 // inline v1 fallback immediately releases the range lock.
                 tokio::select! {
                     biased;
-                    _ = accept_token.cancelled() => return,
+                    _ = accept_token.cancelled() => {
+                        drop(write_tx);
+                        let _ = writer_handle.await;
+                        return;
+                    }
                     res = tokio::time::timeout(
                         BULK_V2_UPLOAD_FIRST_BYTE_TIMEOUT,
-                        stream.read(&mut buf[..want]),
+                        stream.read(&mut cur_buf[filled..filled + want]),
                     ) => res,
                 }
             } else {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return,
-                    res = tokio::time::timeout(BULK_IO_IDLE_TIMEOUT, stream.read(&mut buf[..want])) => res,
+                    _ = cancel.cancelled() => {
+                        drop(write_tx);
+                        let _ = writer_handle.await;
+                        return;
+                    }
+                    res = tokio::time::timeout(
+                        BULK_IO_IDLE_TIMEOUT,
+                        stream.read(&mut cur_buf[filled..filled + want]),
+                    ) => res,
                 }
             };
             match read_res {
                 Ok(Ok(0)) => {
-                    if include_bind_ip_in_reply && written == 0 {
+                    if include_bind_ip_in_reply && received == 0 {
                         // Client closed v2 upload cleanly before sending any payload;
                         // release range lock immediately without sending a short ACK.
+                        drop(write_tx);
+                        let _ = writer_handle.await;
                         return;
                     }
                     status = BULK_STATUS_SHORT;
@@ -3188,20 +3284,40 @@ async fn run_bulk_channel_task(
                     if let Some(g) = accept_guard.take() {
                         g.disarm();
                     }
-                    hasher.update(&buf[..n]);
-                    let (returned_buf, write_res) =
-                        write_file_chunk_at(&file_entry, offset + written, n, buf).await;
-                    buf = returned_buf;
-                    if write_res.is_err() {
-                        status = BULK_STATUS_IO_ERR;
-                        break;
+                    hasher.update(&cur_buf[filled..filled + n]);
+                    filled += n;
+                    received += n as u64;
+
+                    if filled == chunk_size || received == transfer_len {
+                        let send_off = chunk_write_offset;
+                        let send_len = filled;
+                        chunk_write_offset += send_len as u64;
+                        filled = 0;
+                        if write_tx.send((send_off, send_len, cur_buf)).await.is_err() {
+                            status = BULK_STATUS_IO_ERR;
+                            cur_buf = Vec::new();
+                            break;
+                        }
+                        if received < transfer_len {
+                            match free_rx.recv().await {
+                                Some(b) => cur_buf = b,
+                                None => {
+                                    status = BULK_STATUS_IO_ERR;
+                                    cur_buf = Vec::new();
+                                    break;
+                                }
+                            }
+                        } else {
+                            cur_buf = Vec::new();
+                        }
                     }
-                    written += n as u64;
                 }
                 Ok(Err(_)) | Err(_) => {
-                    if include_bind_ip_in_reply && written == 0 {
+                    if include_bind_ip_in_reply && received == 0 {
                         // Timed out or errored before first payload byte arrived;
                         // drop stream & release range lock immediately.
+                        drop(write_tx);
+                        let _ = writer_handle.await;
                         return;
                     }
                     status = BULK_STATUS_SHORT;
@@ -3209,6 +3325,28 @@ async fn run_bulk_channel_task(
                 }
             }
         }
+        if filled > 0
+            && status != BULK_STATUS_IO_ERR
+            && write_tx
+                .send((chunk_write_offset, filled, cur_buf))
+                .await
+                .is_err()
+        {
+            status = BULK_STATUS_IO_ERR;
+        }
+        drop(write_tx);
+        let written = match writer_handle.await {
+            Ok(Ok(disk_written)) => disk_written,
+            Ok(Err(disk_written)) => {
+                status = BULK_STATUS_IO_ERR;
+                disk_written
+            }
+            Err(_) => {
+                status = BULK_STATUS_IO_ERR;
+                0
+            }
+        };
+
         let digest = hasher.finish();
         let mut ack = [0u8; 41];
         ack[0] = status;

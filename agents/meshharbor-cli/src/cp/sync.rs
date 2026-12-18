@@ -49,7 +49,8 @@ use crate::cpcmd::{
     is_not_found_sftp_err, is_remote_parent_swap_safe, is_remote_private_dir, local_lock_path,
     local_stage_dir_path, open_extra_download_sessions, open_local_private_stage_dir_pinned,
     part_tag, private_remote_attrs, private_remote_dir_attrs, resolve_remote_parent_canon,
-    safe_cleanup_remote_stage, upload_file_over_session, validate_remote_upload_leaf,
+    safe_cleanup_remote_stage, upload_file_over_session_with_checkpoint,
+    validate_remote_upload_leaf,
     validate_safe_basename,
 };
 
@@ -2142,6 +2143,11 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
     // Prepare per-file upload states.
     let mut upload_states: BTreeMap<usize, UploadFileState> = BTreeMap::new();
     let scope = connector.target_scope().to_string();
+    let upload_bulk_streams = if active_indices.len() == 1 {
+        args.streams
+    } else {
+        StreamsSpec::Fixed(1)
+    };
     for &idx in &active_indices {
         let item = &planned_items[idx];
         if let TransferItemKind::File { size } = item.kind {
@@ -2164,6 +2170,7 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
                 compress: args.compress,
                 verify: args.verify,
                 concurrency: args.effective_concurrency(),
+                streams: upload_bulk_streams,
                 bw: bw.clone(),
                 remote_dst_raw: item.dst_path.clone(),
                 initial_resumed_from: None,
@@ -2303,10 +2310,34 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
                                     .expect("upload state missing")
                             };
                             progress.start_worker(slot, &item.dst_path, *size, "uploading");
-                            let res = upload_file_over_session(
+                            let run_id_cp = st.run_id.clone();
+                            let item_key_cp = item.dst_path.clone();
+                            let j_mtx_cp = j_mtx.clone();
+                            let res = upload_file_over_session_with_checkpoint(
                                 &sftp.sftp,
                                 &mut st,
                                 Some((&progress, slot)),
+                                move |part: String, uid: Option<u32>, acked: u64| {
+                                    let j_mtx = j_mtx_cp.clone();
+                                    let item_key = item_key_cp.clone();
+                                    let run_id = run_id_cp.clone();
+                                    async move {
+                                        let mut jg = j_mtx.lock().await;
+                                        if let Some(dj) = jg.as_mut() {
+                                            if let Some(ent) =
+                                                dj.record_mut().entry_mut_by_key(&item_key)
+                                            {
+                                                ent.status = FileJobStatus::Transferring;
+                                                ent.run_id = run_id;
+                                                ent.acked_bytes = acked;
+                                                ent.remote_stage_part = Some(part);
+                                                ent.remote_stage_uid = uid;
+                                            }
+                                            let _ = dj.flush_async().await;
+                                        }
+                                        Ok(())
+                                    }
+                                },
                             )
                             .await;
                             match res {
@@ -3084,13 +3115,18 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
             .map(|h| (h / 2).max(1) as usize)
             .unwrap_or(usize::MAX);
 
-        // Multi-stream ranged download (`--streams auto|1..=8`): for large
-        // single-file downloads on non-constrained hosts, open extra
-        // independent SFTP sessions so parallel transport flows work-steal
-        // 4 MiB extents into the shared staged `.part` file. When `--streams auto`
-        // and the direct kernel-overlay `bulk-channel` is active, stay on 1
-        // kernel-TCP BBR stream (zero extra SSH grant handshakes).
+        // Multi-stream ranged download (`--streams auto|1..=8`):
+        // - When direct kernel-overlay `bulk-channel` (`v2`/`v1`) is active, keep
+        //   1 SSH session (zero extra SSH grant handshakes) and fan out adaptive
+        //   parallel ranged bulk TCP streams directly over that single SFTP handle.
+        // - On plain SFTP fallback (or `--compress` / `--bwlimit`), open extra
+        //   independent SFTP sessions to work-steal 4 MiB extents.
         let constrained = is_constrained_host();
+        let download_bulk_streams = if remaining.len() == 1 {
+            args.streams
+        } else {
+            StreamsSpec::Fixed(1)
+        };
         let mut extra_sessions_vec: Vec<crate::cpcmd::ConnectedSftp> = Vec::new();
         if !constrained
             && remaining.len() == 1
@@ -3099,7 +3135,7 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
             let will_compress =
                 args.compress && !is_already_compressed_path(&planned_items[remaining[0]].src_path);
             let bulk_active = session.sftp.can_use_bulk_channel() && !will_compress && bw.is_none();
-            if !(args.streams == StreamsSpec::Auto && bulk_active) {
+            if !bulk_active {
                 let desired = args.resolve_download_streams_for(size, constrained);
                 if desired > 1 {
                     let prev_durable = durable_offset_map.get(&remaining[0]).copied().unwrap_or(0);
@@ -3235,6 +3271,7 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
                                 compress,
                                 verify,
                                 concurrency,
+                                streams: download_bulk_streams,
                                 bw: bw_clone.clone(),
                                 initial_resumed_from,
                                 durable_offset: prev_durable,

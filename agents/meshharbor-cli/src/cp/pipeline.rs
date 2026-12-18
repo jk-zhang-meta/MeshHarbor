@@ -22,9 +22,9 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
 
-use super::args::is_constrained_host;
+use super::args::{StreamsSpec, host_parallelism, is_constrained_host};
 use super::progress::ProgressTracker;
 use crate::cpcmd::{SftpClient, TransferAttemptErr, classify_sftp};
 
@@ -75,6 +75,11 @@ pub const COMPRESS_BYPASS_BYTES: u64 = 16 * 1024 * 1024;
 pub const MULTISTREAM_EXTENT_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum speculative lead ahead of the contiguous prefix for multi-stream downloads (32 MiB).
 pub const MULTISTREAM_MAX_SPECULATIVE_LEAD: u64 = 32 * 1024 * 1024;
+/// Ordered work-queue chunk size for multi-stream bulk transfers (16 MiB).
+/// Smaller than whole-file static slices so interrupting a large multi-stream transfer
+/// preserves the verified contiguous prefix (`0..=k`) instead of restarting from 0,
+/// while dynamic chunk pulling eliminates straggler tail latency.
+pub const MULTISTREAM_BULK_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn max_inflight_bytes_for(constrained: bool) -> usize {
     if constrained {
@@ -101,6 +106,7 @@ tokio::task_local! {
     static TEST_DEFLATE_CPU_SEMAPHORE: Arc<Semaphore>;
     static TEST_MAX_REORDER_BYTES: usize;
     static TEST_BULK_V2_FIRST_DATA_TIMEOUT: Duration;
+    static TEST_MULTISTREAM_BULK_CHUNK_BYTES: u64;
 }
 
 #[cfg(test)]
@@ -111,6 +117,16 @@ where
     TEST_BULK_V2_FIRST_DATA_TIMEOUT.scope(timeout, fut).await
 }
 
+#[cfg(test)]
+pub(crate) async fn with_test_multistream_bulk_chunk_bytes<F, T>(chunk_bytes: u64, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    TEST_MULTISTREAM_BULK_CHUNK_BYTES
+        .scope(chunk_bytes, fut)
+        .await
+}
+
 fn bulk_v2_first_data_timeout() -> Duration {
     #[cfg(test)]
     {
@@ -119,6 +135,16 @@ fn bulk_v2_first_data_timeout() -> Duration {
         }
     }
     BULK_V2_FIRST_DATA_TIMEOUT
+}
+
+fn multistream_bulk_chunk_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        if let Ok(b) = TEST_MULTISTREAM_BULK_CHUNK_BYTES.try_with(|v| *v) {
+            return b;
+        }
+    }
+    MULTISTREAM_BULK_CHUNK_BYTES
 }
 
 /// Bind an unprivileged TCP socket strictly to BOTH the local `mh-kwg0` device
@@ -307,7 +333,14 @@ impl DownloadCheckpointTracker {
     /// 2. At least `32 MiB` of verified dirty bytes accumulated, OR
     /// 3. At least `5 seconds` elapsed since last checkpoint with dirty bytes.
     pub fn should_checkpoint(&self, now: Instant) -> bool {
-        let dirty = self.dirty_bytes();
+        self.would_checkpoint_at(self.offsets.verified_contiguous_offset, now)
+    }
+
+    /// Returns `true` if advancing verified contiguous progress to `candidate_verified`
+    /// at wall-clock time `now` meets the early-byte, steady-byte, or steady-interval
+    /// checkpoint policy.
+    pub fn would_checkpoint_at(&self, candidate_verified: u64, now: Instant) -> bool {
+        let dirty = candidate_verified.saturating_sub(self.offsets.durable_offset);
         if dirty == 0 {
             return false;
         }
@@ -827,6 +860,1371 @@ enum BulkProtocol {
     V1,
 }
 
+/// O(1)-memory ordered work-queue partition of `[start_offset .. total_size)`
+/// into fixed-size chunks (default [`MULTISTREAM_BULK_CHUNK_BYTES`] = `16 MiB`,
+/// scaled down to `remaining / stream_count` aligned to `io_chunk_size` for
+/// smaller files so `--streams N` still saturates all `N` streams).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BulkChunkPlan {
+    pub(crate) start_offset: u64,
+    pub(crate) total_size: u64,
+    pub(crate) chunk_bytes: u64,
+    pub(crate) chunk_count: u64,
+}
+
+impl BulkChunkPlan {
+    pub(crate) fn new(
+        start_offset: u64,
+        total_size: u64,
+        stream_count: usize,
+        io_chunk_size: usize,
+    ) -> Self {
+        let remaining = total_size.saturating_sub(start_offset);
+        if remaining == 0 {
+            return Self {
+                start_offset,
+                total_size,
+                chunk_bytes: BULK_MIN_BYTES,
+                chunk_count: 0,
+            };
+        }
+        let max_chunks = (remaining / BULK_MIN_BYTES).max(1);
+        let streams = (stream_count.clamp(1, 8) as u64).min(max_chunks);
+        if streams <= 1 {
+            return Self {
+                start_offset,
+                total_size,
+                chunk_bytes: remaining,
+                chunk_count: 1,
+            };
+        }
+        let base_chunk = multistream_bulk_chunk_bytes().max(BULK_MIN_BYTES);
+        let align = (io_chunk_size as u64).max(BULK_MIN_BYTES);
+        let target = remaining.div_ceil(streams).min(base_chunk);
+        let chunk_bytes = target
+            .div_ceil(align)
+            .saturating_mul(align)
+            .max(BULK_MIN_BYTES);
+        let mut chunk_count = remaining.div_ceil(chunk_bytes).max(1);
+        // Merge any trailing tail `< BULK_MIN_BYTES` into the preceding chunk.
+        if chunk_count > 1 {
+            let last_start = start_offset + (chunk_count - 1) * chunk_bytes;
+            if total_size.saturating_sub(last_start) < BULK_MIN_BYTES {
+                chunk_count -= 1;
+            }
+        }
+        Self {
+            start_offset,
+            total_size,
+            chunk_bytes,
+            chunk_count,
+        }
+    }
+
+    pub(crate) fn extent(&self, idx: u64) -> DownloadExtent {
+        debug_assert!(idx < self.chunk_count);
+        let start = self.start_offset + idx * self.chunk_bytes;
+        let end = if idx + 1 == self.chunk_count {
+            self.total_size
+        } else {
+            start.saturating_add(self.chunk_bytes).min(self.total_size)
+        };
+        DownloadExtent { start, end }
+    }
+}
+
+struct BulkQueueState {
+    next_idx: u64,
+    contiguous_done_idx: u64,
+    completed: BTreeMap<u64, ([u8; 32], Option<FastSha256>)>,
+    any_ran_bulk: bool,
+    saw_fallback: bool,
+    abort: bool,
+    first_fatal: Option<TransferAttemptErr>,
+    first_transient: Option<TransferAttemptErr>,
+}
+
+impl BulkQueueState {
+    fn new() -> Self {
+        Self {
+            next_idx: 0,
+            contiguous_done_idx: 0,
+            completed: BTreeMap::new(),
+            any_ran_bulk: false,
+            saw_fallback: false,
+            abort: false,
+            first_fatal: None,
+            first_transient: None,
+        }
+    }
+
+    fn record_error(&mut self, err: TransferAttemptErr) {
+        self.abort = true;
+        match err {
+            e @ TransferAttemptErr::Fatal(_) => {
+                if self.first_fatal.is_none() {
+                    self.first_fatal = Some(e);
+                }
+            }
+            e @ TransferAttemptErr::Transient(_) => {
+                if self.first_transient.is_none() {
+                    self.first_transient = Some(e);
+                }
+            }
+        }
+    }
+}
+
+/// Claim the next ascending chunk index from the ordered multi-stream work queue,
+/// bounding speculative lead to `max_ahead_chunks` ahead of `contiguous_done_idx`
+/// so interruptions preserve a maximally contiguous verified prefix.
+async fn claim_next_bulk_chunk(
+    queue: &Mutex<BulkQueueState>,
+    notify: &Notify,
+    chunk_count: u64,
+    max_ahead_chunks: u64,
+    cancel: Option<&AtomicBool>,
+) -> Option<u64> {
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let mut q = queue.lock().await;
+            q.record_error(TransferAttemptErr::Fatal(anyhow!("download cancelled")));
+            notify.notify_waiters();
+            return None;
+        }
+        let notified = notify.notified();
+        {
+            let mut q = queue.lock().await;
+            if q.abort || q.next_idx >= chunk_count {
+                return None;
+            }
+            if q.next_idx.saturating_sub(q.contiguous_done_idx) < max_ahead_chunks {
+                let idx = q.next_idx;
+                q.next_idx += 1;
+                return Some(idx);
+            }
+        }
+        notified.await;
+    }
+}
+
+/// Commands sent from the single-stream bulk download reader to the bounded
+/// async disk-writer task (ensuring `writer_file.flush().await` collects pending
+/// async write errors and periodic durable checkpoints flush + `sync_data()`).
+enum BulkWriterCmd {
+    Write(Vec<u8>, usize),
+    FlushSync(tokio::sync::oneshot::Sender<std::io::Result<u64>>),
+}
+
+enum BulkSliceOutcome {
+    Ok {
+        slice_sha: [u8; 32],
+        slice_hasher: Box<FastSha256>,
+    },
+    FallbackToSftp,
+    Err(TransferAttemptErr),
+}
+
+async fn open_and_auth_bulk_stream(
+    sftp: &SftpClient,
+    proto: BulkProtocol,
+    op: u8,
+    handle: &str,
+    offset: u64,
+    len: u64,
+    peer_overlay_ip: std::net::IpAddr,
+) -> std::result::Result<
+    Option<(tokio::net::TcpStream, crate::cpcmd::BulkChannelOffer)>,
+    TransferAttemptErr,
+> {
+    let disabled_flag = match proto {
+        BulkProtocol::V2 => &sftp.bulk_v2_disabled,
+        BulkProtocol::V1 => &sftp.bulk_disabled,
+    };
+    if disabled_flag.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
+    // For v2, bind to BOTH local `mh-kwg0` device (`SO_BINDTODEVICE` on Linux)
+    // AND local `100.126.x.y` IP BEFORE opening the server-side bulk listener
+    // so hosts without a live `mh-kwg0` immediately trip ONLY v2 and fall
+    // through to v1 without dialing out the default route.
+    let prebound_v2_sock = if proto == BulkProtocol::V2 {
+        let (Some(local_kwg_ip), Some(kwg_ifname)) =
+            (sftp.local_kwg_ip, sftp.local_kwg_ifname.as_deref())
+        else {
+            disabled_flag.store(true, Ordering::Relaxed);
+            return Ok(None);
+        };
+        match bind_bulk_v2_socket(local_kwg_ip, kwg_ifname) {
+            Ok(sock) => Some(sock),
+            Err(_) => {
+                disabled_flag.store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
+
+    let open_res = match proto {
+        BulkProtocol::V2 => sftp.open_bulk_channel_v2(op, handle, offset, len).await,
+        BulkProtocol::V1 => sftp.open_bulk_channel(op, handle, offset, len).await,
+    };
+    let offer = match open_res {
+        Ok(o) => o,
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
+            disabled_flag.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+        Err(e) if !crate::cpcmd::is_transient_sftp_err(&e) => {
+            if proto == BulkProtocol::V2 {
+                disabled_flag.store(true, Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            let ctx = if op == BULK_OP_UPLOAD {
+                "open bulk upload channel"
+            } else {
+                "open bulk download channel"
+            };
+            return Err(classify_sftp(e, ctx));
+        }
+    };
+    if offer.transfer_len != len {
+        if op == BULK_OP_DOWNLOAD {
+            return Err(TransferAttemptErr::Transient(anyhow!(
+                "remote file size changed before bulk download: expected {len}, got {}",
+                offer.transfer_len
+            )));
+        }
+        if proto == BulkProtocol::V2 {
+            disabled_flag.store(true, Ordering::Relaxed);
+        }
+        return Ok(None);
+    }
+    let connect_ip = match proto {
+        BulkProtocol::V2 => match offer.connect_ip {
+            Some(ip) => ip,
+            None => {
+                disabled_flag.store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+        },
+        BulkProtocol::V1 => peer_overlay_ip,
+    };
+
+    let mut stream = match proto {
+        BulkProtocol::V2 => {
+            let sock = prebound_v2_sock.expect("prebound v2 socket");
+            match tokio::time::timeout(
+                BULK_CONNECT_TIMEOUT,
+                sock.connect(std::net::SocketAddr::new(connect_ip, offer.port)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    disabled_flag.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            }
+        }
+        BulkProtocol::V1 => match tokio::time::timeout(
+            BULK_CONNECT_TIMEOUT,
+            tokio::net::TcpStream::connect((connect_ip, offer.port)),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            _ => {
+                disabled_flag.store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+        },
+    };
+    tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
+    if tokio::time::timeout(BULK_CONNECT_TIMEOUT, stream.write_all(&offer.token))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
+        drop(stream);
+        disabled_flag.store(true, Ordering::Relaxed);
+        return Ok(None);
+    }
+
+    Ok(Some((stream, offer)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bulk_upload_slice(
+    sftp: &SftpClient,
+    handle: &str,
+    local_std_file: Arc<std::fs::File>,
+    #[cfg(windows)] win_io_lock: Arc<std::sync::Mutex<()>>,
+    slice_start: u64,
+    slice_len: u64,
+    total_size: u64,
+    peer_overlay_ip: std::net::IpAddr,
+    protocols: &[BulkProtocol],
+    chunk_size: usize,
+    progress: Option<(&ProgressTracker, usize)>,
+) -> BulkSliceOutcome {
+    for &proto in protocols {
+        let disabled_flag = match proto {
+            BulkProtocol::V2 => &sftp.bulk_v2_disabled,
+            BulkProtocol::V1 => &sftp.bulk_disabled,
+        };
+        let (stream, _offer) = match open_and_auth_bulk_stream(
+            sftp,
+            proto,
+            BULK_OP_UPLOAD,
+            handle,
+            slice_start,
+            slice_len,
+            peer_overlay_ip,
+        )
+        .await
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
+            Err(e) => return BulkSliceOutcome::Err(e),
+        };
+
+        // Bounded 2-slot double-buffered prefetch reader overlapping positioned disk reads
+        // with TCP `write` + `FastSha256` (3 recycled buffers = <= 1.5 MiB per stream).
+        let (read_tx, mut read_rx) =
+            mpsc::channel::<std::result::Result<(Vec<u8>, usize), TransferAttemptErr>>(2);
+        let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(3);
+        for _ in 0..3 {
+            let _ = free_tx.try_send(vec![0u8; chunk_size]);
+        }
+        let reader_file = local_std_file.clone();
+        #[cfg(windows)]
+        let reader_win_lock = win_io_lock.clone();
+        let reader_handle = tokio::task::spawn_blocking(move || {
+            let mut read_so_far: u64 = 0;
+            while read_so_far < slice_len {
+                let Some(mut buf) = free_rx.blocking_recv() else {
+                    break;
+                };
+                let want = (slice_len - read_so_far).min(chunk_size as u64) as usize;
+                let pos = slice_start + read_so_far;
+                let read_res = {
+                    #[cfg(windows)]
+                    {
+                        let _g = reader_win_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        read_exact_at_file(&reader_file, &mut buf[..want], pos)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        read_exact_at_file(&reader_file, &mut buf[..want], pos)
+                    }
+                };
+                match read_res {
+                    Ok(()) => {
+                        read_so_far += want as u64;
+                        if read_tx.blocking_send(Ok((buf, want))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        let _ = read_tx.blocking_send(Err(TransferAttemptErr::Fatal(anyhow!(
+                            "local source file shrank during upload at offset {pos}/{total_size}"
+                        ))));
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = read_tx.blocking_send(Err(TransferAttemptErr::Fatal(anyhow!(
+                            "read local source: {e}"
+                        ))));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut slice_hasher = FastSha256::new();
+        let mut sent: u64 = 0;
+        let mut socket_payload_written: u64 = 0;
+        let mut fallback_next_proto = false;
+        let mut stream = Some(stream);
+
+        while sent < slice_len {
+            let (buf, want) = match read_rx.recv().await {
+                Some(Ok(pair)) => pair,
+                Some(Err(fatal)) => {
+                    stream.take();
+                    drop(read_rx);
+                    drop(free_tx);
+                    let _ = reader_handle.await;
+                    return BulkSliceOutcome::Err(fatal);
+                }
+                None => {
+                    stream.take();
+                    drop(free_tx);
+                    let _ = reader_handle.await;
+                    return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                        "local source prefetch reader stopped early at offset {}/{total_size}",
+                        slice_start + sent
+                    )));
+                }
+            };
+
+            let mut chunk_off = 0usize;
+            let mut write_err: Option<std::io::Error> = None;
+            let mut write_timed_out = false;
+            let sock = stream.as_mut().expect("bulk upload stream open");
+            while chunk_off < want {
+                let write_timeout = if proto == BulkProtocol::V2 && socket_payload_written == 0 {
+                    bulk_v2_first_data_timeout()
+                } else {
+                    BULK_IO_IDLE_TIMEOUT
+                };
+                match tokio::time::timeout(write_timeout, sock.write(&buf[chunk_off..want])).await {
+                    Ok(Ok(0)) => {
+                        write_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "bulk upload socket returned WriteZero",
+                        ));
+                        break;
+                    }
+                    Ok(Ok(n)) => {
+                        chunk_off += n;
+                        socket_payload_written += n as u64;
+                    }
+                    Ok(Err(e)) => {
+                        write_err = Some(e);
+                        break;
+                    }
+                    Err(_) => {
+                        write_timed_out = true;
+                        break;
+                    }
+                }
+            }
+
+            if write_err.is_none() && !write_timed_out {
+                slice_hasher.update(&buf[..want]);
+                sent += want as u64;
+                if let Some((prog, slot)) = progress {
+                    prog.advance_worker(slot, want as u64, slice_start + sent);
+                }
+                let _ = free_tx.try_send(buf);
+            } else if socket_payload_written == 0 && proto == BulkProtocol::V2 {
+                stream.take();
+                disabled_flag.store(true, Ordering::Relaxed);
+                fallback_next_proto = true;
+                break;
+            } else {
+                stream.take();
+                drop(read_rx);
+                drop(free_tx);
+                let _ = reader_handle.await;
+                if proto == BulkProtocol::V2 {
+                    disabled_flag.store(true, Ordering::Relaxed);
+                }
+                let err = if let Some(e) = write_err {
+                    anyhow!(
+                        "bulk upload write failed at offset {}: {e}",
+                        slice_start + socket_payload_written
+                    )
+                } else {
+                    anyhow!(
+                        "bulk upload timed out writing at offset {}",
+                        slice_start + socket_payload_written
+                    )
+                };
+                return BulkSliceOutcome::Err(TransferAttemptErr::Transient(err));
+            }
+        }
+        drop(read_rx);
+        drop(free_tx);
+        let _ = reader_handle.await;
+        if fallback_next_proto {
+            stream.take();
+            continue;
+        }
+
+        let mut stream = stream.expect("bulk upload stream open");
+        if let Err(e) = tokio::time::timeout(BULK_IO_IDLE_TIMEOUT, async {
+            stream.flush().await?;
+            stream.shutdown().await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "bulk upload shutdown timeout")
+        })
+        .and_then(|r| r)
+        {
+            drop(stream);
+            if proto == BulkProtocol::V2 {
+                disabled_flag.store(true, Ordering::Relaxed);
+            }
+            return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                "bulk upload flush/shutdown failed: {e}"
+            )));
+        }
+
+        let mut ack = [0u8; 41];
+        let ack_res = if proto == BulkProtocol::V2 {
+            match tokio::time::timeout(bulk_v2_first_data_timeout(), stream.read_exact(&mut ack[..1]))
+                .await
+            {
+                Ok(Ok(_)) => {
+                    tokio::time::timeout(BULK_IO_IDLE_TIMEOUT, stream.read_exact(&mut ack[1..])).await
+                }
+                other => other,
+            }
+        } else {
+            tokio::time::timeout(BULK_IO_IDLE_TIMEOUT, stream.read_exact(&mut ack)).await
+        };
+        drop(stream);
+        match ack_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if proto == BulkProtocol::V2 {
+                    disabled_flag.store(true, Ordering::Relaxed);
+                }
+                return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                    "bulk upload ack read failed: {e}"
+                )));
+            }
+            Err(_) => {
+                if proto == BulkProtocol::V2 {
+                    disabled_flag.store(true, Ordering::Relaxed);
+                }
+                return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                    "bulk upload ack timed out"
+                )));
+            }
+        }
+
+        let status = ack[0];
+        let server_written = u64::from_be_bytes(ack[1..9].try_into().expect("8 bytes"));
+        let server_sha = &ack[9..41];
+        let local_slice_sha = slice_hasher.clone().finalize();
+        if status == BULK_STATUS_OK
+            && server_written == slice_len
+            && server_sha == local_slice_sha.as_slice()
+        {
+            return BulkSliceOutcome::Ok {
+                slice_sha: local_slice_sha,
+                slice_hasher: Box::new(slice_hasher),
+            };
+        } else if status == BULK_STATUS_IO_ERR {
+            return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                "remote bulk write I/O error after {server_written}/{slice_len} bytes"
+            )));
+        } else {
+            if proto == BulkProtocol::V2 {
+                disabled_flag.store(true, Ordering::Relaxed);
+            }
+            return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                "bulk upload verification mismatch (status={status}, written={server_written}/{slice_len})"
+            )));
+        }
+    }
+
+    BulkSliceOutcome::FallbackToSftp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bulk_upload_multistream<F, Fut>(
+    sftp: &SftpClient,
+    handle: &str,
+    local_file: &mut tokio::fs::File,
+    start_offset: u64,
+    total_size: u64,
+    initial_hasher: FastSha256,
+    peer_overlay_ip: std::net::IpAddr,
+    protocols: &[BulkProtocol],
+    chunk_size: usize,
+    plan: BulkChunkPlan,
+    stream_count: usize,
+    progress: Option<(&ProgressTracker, usize)>,
+    on_checkpoint: &mut F,
+) -> BulkAttemptOutcome<(FastSha256, u64, std::result::Result<(), TransferAttemptErr>)>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let std_file = match local_file.try_clone().await {
+        Ok(f) => Arc::new(f.into_std().await),
+        Err(e) => {
+            return BulkAttemptOutcome::Ran((
+                initial_hasher,
+                start_offset,
+                Err(TransferAttemptErr::Fatal(anyhow!(
+                    "clone local source handle for multi-stream bulk upload: {e}"
+                ))),
+            ));
+        }
+    };
+    #[cfg(windows)]
+    let win_io_lock = Arc::new(std::sync::Mutex::new(()));
+
+    struct UploadPrefixState<'a, F> {
+        next_fold_idx: u64,
+        contiguous_acked: u64,
+        last_checkpointed_acked: u64,
+        whole_hasher: FastSha256,
+        on_checkpoint: &'a mut F,
+    }
+
+    let worker_count = (stream_count as u64).min(plan.chunk_count).max(1) as usize;
+    let max_ahead_chunks = ((worker_count as u64) * 2).max(4);
+    let queue = Mutex::new(BulkQueueState::new());
+    let notify = Notify::new();
+    let prefix = Mutex::new(UploadPrefixState {
+        next_fold_idx: 0,
+        contiguous_acked: start_offset,
+        last_checkpointed_acked: start_offset,
+        whole_hasher: initial_hasher.clone(),
+        on_checkpoint,
+    });
+
+    let drain_upload_prefix = || async {
+        let mut p = prefix.lock().await;
+        loop {
+            let next_entry = {
+                let mut q = queue.lock().await;
+                q.completed.remove(&p.next_fold_idx)
+            };
+            let Some((slice_sha, opt_hasher)) = next_entry else {
+                break;
+            };
+            let fold_idx = p.next_fold_idx;
+            let ext = plan.extent(fold_idx);
+            if fold_idx == 0 && start_offset == 0 {
+                p.whole_hasher = opt_hasher.expect("chunk 0 retains slice_hasher on fresh upload");
+            } else {
+                let cur_h = std::mem::replace(&mut p.whole_hasher, FastSha256::new());
+                match hash_file_range_at_verified(
+                    std_file.clone(),
+                    #[cfg(windows)]
+                    win_io_lock.clone(),
+                    cur_h,
+                    ext.start,
+                    ext.end,
+                    slice_sha,
+                )
+                .await
+                {
+                    Ok(Ok(next_h)) => p.whole_hasher = next_h,
+                    Ok(Err(())) => {
+                        let mut q = queue.lock().await;
+                        q.record_error(TransferAttemptErr::Fatal(anyhow!(
+                            "local source file changed during multi-stream bulk upload at offset {}..{}",
+                            ext.start,
+                            ext.end
+                        )));
+                        notify.notify_waiters();
+                        break;
+                    }
+                    Err(e) => {
+                        let mut q = queue.lock().await;
+                        q.record_error(TransferAttemptErr::Fatal(anyhow!(
+                            "verify multi-stream bulk upload slice {}..{}: {e}",
+                            ext.start,
+                            ext.end
+                        )));
+                        notify.notify_waiters();
+                        break;
+                    }
+                }
+            }
+            p.next_fold_idx += 1;
+            p.contiguous_acked = ext.end;
+            {
+                let mut q = queue.lock().await;
+                q.contiguous_done_idx = p.next_fold_idx;
+            }
+            notify.notify_waiters();
+        }
+        if p.contiguous_acked > p.last_checkpointed_acked {
+            let acked = p.contiguous_acked;
+            match (p.on_checkpoint)(acked).await {
+                Ok(()) => p.last_checkpointed_acked = acked,
+                Err(e) => {
+                    let mut q = queue.lock().await;
+                    q.record_error(TransferAttemptErr::Fatal(e));
+                    notify.notify_waiters();
+                }
+            }
+        }
+    };
+
+    let worker_futs = (0..worker_count).map(|_| {
+        let f = std_file.clone();
+        #[cfg(windows)]
+        let lock = win_io_lock.clone();
+        let queue_ref = &queue;
+        let notify_ref = &notify;
+        let drain_ref = &drain_upload_prefix;
+        async move {
+            while let Some(idx) =
+                claim_next_bulk_chunk(queue_ref, notify_ref, plan.chunk_count, max_ahead_chunks, None)
+                    .await
+            {
+                let ext = plan.extent(idx);
+                let slice_len = ext.end - ext.start;
+                let outcome = bulk_upload_slice(
+                    sftp,
+                    handle,
+                    f.clone(),
+                    #[cfg(windows)]
+                    lock.clone(),
+                    ext.start,
+                    slice_len,
+                    total_size,
+                    peer_overlay_ip,
+                    protocols,
+                    chunk_size,
+                    progress,
+                )
+                .await;
+                match outcome {
+                    BulkSliceOutcome::Ok {
+                        slice_sha,
+                        slice_hasher,
+                    } => {
+                        let should_drain = {
+                            let mut q = queue_ref.lock().await;
+                            q.any_ran_bulk = true;
+                            let keep_hasher =
+                                (idx == 0 && start_offset == 0).then_some(*slice_hasher);
+                            q.completed.insert(idx, (slice_sha, keep_hasher));
+                            q.completed.contains_key(&q.contiguous_done_idx)
+                        };
+                        if should_drain {
+                            drain_ref().await;
+                        }
+                    }
+                    BulkSliceOutcome::Err(e) => {
+                        let mut q = queue_ref.lock().await;
+                        q.any_ran_bulk = true;
+                        q.record_error(e);
+                        notify_ref.notify_waiters();
+                        break;
+                    }
+                    BulkSliceOutcome::FallbackToSftp => {
+                        let mut q = queue_ref.lock().await;
+                        q.saw_fallback = true;
+                        q.abort = true;
+                        notify_ref.notify_waiters();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    futures::future::join_all(worker_futs).await;
+
+    // Final drain to capture any contiguous completed prefix produced right before exit.
+    drain_upload_prefix().await;
+
+    let q = queue.into_inner();
+    let p = prefix.into_inner();
+
+    if !q.any_ran_bulk
+        && q.first_fatal.is_none()
+        && q.first_transient.is_none()
+        && q.saw_fallback
+    {
+        if let Err(e) = local_file.seek(SeekFrom::Start(start_offset)).await {
+            return BulkAttemptOutcome::Ran((
+                initial_hasher,
+                start_offset,
+                Err(TransferAttemptErr::Fatal(anyhow!(
+                    "rewind local source after multi-stream bulk fallback: {e}"
+                ))),
+            ));
+        }
+        return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
+    }
+
+    if let Some(fatal) = q.first_fatal {
+        return BulkAttemptOutcome::Ran((p.whole_hasher, p.contiguous_acked, Err(fatal)));
+    }
+    if let Some(transient) = q.first_transient {
+        return BulkAttemptOutcome::Ran((p.whole_hasher, p.contiguous_acked, Err(transient)));
+    }
+    if q.saw_fallback || p.next_fold_idx != plan.chunk_count || p.contiguous_acked != total_size {
+        return BulkAttemptOutcome::Ran((
+            p.whole_hasher,
+            p.contiguous_acked,
+            Err(TransferAttemptErr::Transient(anyhow!(
+                "multi-stream bulk upload stopped early at contiguous offset {}/{total_size}",
+                p.contiguous_acked
+            ))),
+        ));
+    }
+
+    BulkAttemptOutcome::Ran((p.whole_hasher, total_size, Ok(())))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bulk_download_slice(
+    sftp: &SftpClient,
+    remote_handle: &str,
+    local_std_file: Arc<std::fs::File>,
+    #[cfg(windows)] win_io_lock: Arc<std::sync::Mutex<()>>,
+    slice_start: u64,
+    slice_len: u64,
+    total_size: u64,
+    peer_overlay_ip: std::net::IpAddr,
+    protocols: &[BulkProtocol],
+    chunk_size: usize,
+    progress: Option<(&ProgressTracker, usize)>,
+    cancel: Option<&AtomicBool>,
+) -> BulkSliceOutcome {
+    for &proto in protocols {
+        let disabled_flag = match proto {
+            BulkProtocol::V2 => &sftp.bulk_v2_disabled,
+            BulkProtocol::V1 => &sftp.bulk_disabled,
+        };
+        let (stream, offer) = match open_and_auth_bulk_stream(
+            sftp,
+            proto,
+            BULK_OP_DOWNLOAD,
+            remote_handle,
+            slice_start,
+            slice_len,
+            peer_overlay_ip,
+        )
+        .await
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
+            Err(e) => return BulkSliceOutcome::Err(e),
+        };
+
+        // Coalesce TCP reads into full `chunk_size` buffers and hand off to a bounded 2-slot
+        // positioned `pwrite` writer so network reads + FastSha256 overlap with disk writes.
+        let (write_tx, mut write_rx) = mpsc::channel::<(u64, Vec<u8>, usize)>(2);
+        let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(3);
+        for _ in 0..3 {
+            let _ = free_tx.try_send(vec![0u8; chunk_size]);
+        }
+        let writer_file = local_std_file.clone();
+        #[cfg(windows)]
+        let writer_win_lock = win_io_lock.clone();
+        let writer_handle = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            let mut written: u64 = 0;
+            while let Some((off, buf, len)) = write_rx.blocking_recv() {
+                #[cfg(windows)]
+                {
+                    let _g = writer_win_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    write_all_at_file(&writer_file, &buf[..len], off)?;
+                }
+                #[cfg(not(windows))]
+                {
+                    write_all_at_file(&writer_file, &buf[..len], off)?;
+                }
+                written += len as u64;
+                let _ = free_tx.try_send(buf);
+            }
+            Ok(written)
+        });
+
+        let mut slice_hasher = FastSha256::new();
+        let mut received: u64 = 0;
+        let mut fallback_next_proto = false;
+        let mut stream = Some(stream);
+        let mut cur_buf = free_rx.recv().await.expect("pre-seeded bulk download buffer");
+        let mut filled = 0usize;
+        let mut chunk_write_offset = slice_start;
+
+        while received < offer.transfer_len {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                stream.take();
+                drop(write_tx);
+                let _ = writer_handle.await;
+                return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                    "download cancelled"
+                )));
+            }
+            let want = (offer.transfer_len - received).min((chunk_size - filled) as u64) as usize;
+            let read_timeout = if proto == BulkProtocol::V2 && received == 0 {
+                bulk_v2_first_data_timeout()
+            } else {
+                BULK_IO_IDLE_TIMEOUT
+            };
+            let sock = stream.as_mut().expect("bulk download stream open");
+            let n = match tokio::time::timeout(read_timeout, sock.read(&mut cur_buf[filled..filled + want]))
+                .await
+            {
+                Ok(Ok(0)) => {
+                    stream.take();
+                    if received == 0 {
+                        disabled_flag.store(true, Ordering::Relaxed);
+                        fallback_next_proto = true;
+                        break;
+                    }
+                    drop(write_tx);
+                    if let Ok(Err(io_err)) = writer_handle.await {
+                        return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                            "write local partial: {io_err}"
+                        )));
+                    }
+                    if proto == BulkProtocol::V2 {
+                        disabled_flag.store(true, Ordering::Relaxed);
+                    }
+                    return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                        "unexpected EOF on bulk download slice at {}/{total_size}",
+                        slice_start + received
+                    )));
+                }
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    stream.take();
+                    if received == 0
+                        && (proto == BulkProtocol::V2
+                            || matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::BrokenPipe
+                            ))
+                    {
+                        disabled_flag.store(true, Ordering::Relaxed);
+                        fallback_next_proto = true;
+                        break;
+                    }
+                    drop(write_tx);
+                    if let Ok(Err(io_err)) = writer_handle.await {
+                        return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                            "write local partial: {io_err}"
+                        )));
+                    }
+                    if proto == BulkProtocol::V2 {
+                        disabled_flag.store(true, Ordering::Relaxed);
+                    }
+                    return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                        "bulk download slice read error at {}/{total_size}: {e}",
+                        slice_start + received
+                    )));
+                }
+                Err(_) => {
+                    stream.take();
+                    if received == 0 && proto == BulkProtocol::V2 {
+                        disabled_flag.store(true, Ordering::Relaxed);
+                        fallback_next_proto = true;
+                        break;
+                    }
+                    drop(write_tx);
+                    if let Ok(Err(io_err)) = writer_handle.await {
+                        return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                            "write local partial: {io_err}"
+                        )));
+                    }
+                    if proto == BulkProtocol::V2 {
+                        disabled_flag.store(true, Ordering::Relaxed);
+                    }
+                    return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                        "bulk download slice timed out at {}/{total_size}",
+                        slice_start + received
+                    )));
+                }
+            };
+
+            slice_hasher.update(&cur_buf[filled..filled + n]);
+            filled += n;
+            received += n as u64;
+            if let Some((prog, slot)) = progress {
+                prog.advance_worker(slot, n as u64, slice_start + received);
+            }
+
+            if filled == chunk_size || received == offer.transfer_len {
+                let send_off = chunk_write_offset;
+                let send_len = filled;
+                chunk_write_offset += send_len as u64;
+                filled = 0;
+                if write_tx.send((send_off, cur_buf, send_len)).await.is_err() {
+                    stream.take();
+                    drop(write_tx);
+                    let err_msg = match writer_handle.await {
+                        Ok(Err(e)) => format!("write local partial: {e}"),
+                        _ => "write local partial: writer task terminated".to_owned(),
+                    };
+                    return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(err_msg)));
+                }
+                if received < offer.transfer_len {
+                    match free_rx.recv().await {
+                        Some(b) => cur_buf = b,
+                        None => {
+                            stream.take();
+                            drop(write_tx);
+                            let err_msg = match writer_handle.await {
+                                Ok(Err(e)) => format!("write local partial: {e}"),
+                                _ => "write local partial: writer task terminated".to_owned(),
+                            };
+                            return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                                err_msg
+                            )));
+                        }
+                    }
+                } else {
+                    cur_buf = Vec::new();
+                }
+            }
+        }
+        drop(write_tx);
+        if fallback_next_proto {
+            let _ = writer_handle.await;
+            stream.take();
+            continue;
+        }
+        match writer_handle.await {
+            Ok(Ok(w)) if w == offer.transfer_len => {}
+            Ok(Ok(w)) => {
+                return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                    "local partial write shortfall: wrote {w}/{}",
+                    offer.transfer_len
+                )));
+            }
+            Ok(Err(e)) => {
+                return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                    "write local partial: {e}"
+                )));
+            }
+            Err(e) => {
+                return BulkSliceOutcome::Err(TransferAttemptErr::Fatal(anyhow!(
+                    "join bulk download slice writer: {e}"
+                )));
+            }
+        }
+
+        let mut stream = stream.expect("bulk download stream open");
+        let mut trailer = [0u8; 41];
+        match tokio::time::timeout(BULK_IO_IDLE_TIMEOUT, stream.read_exact(&mut trailer)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if proto == BulkProtocol::V2 {
+                    disabled_flag.store(true, Ordering::Relaxed);
+                }
+                return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                    "bulk download slice trailer read failed: {e}"
+                )));
+            }
+            Err(_) => {
+                if proto == BulkProtocol::V2 {
+                    disabled_flag.store(true, Ordering::Relaxed);
+                }
+                return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                    "bulk download slice trailer timed out"
+                )));
+            }
+        }
+
+        let status = trailer[0];
+        let server_bytes = u64::from_be_bytes(trailer[1..9].try_into().expect("8 bytes"));
+        let server_sha = &trailer[9..41];
+        let local_slice_sha = slice_hasher.clone().finalize();
+        if status != BULK_STATUS_OK
+            || server_bytes != offer.transfer_len
+            || server_sha != local_slice_sha.as_slice()
+        {
+            if proto == BulkProtocol::V2 {
+                disabled_flag.store(true, Ordering::Relaxed);
+            }
+            return BulkSliceOutcome::Err(TransferAttemptErr::Transient(anyhow!(
+                "bulk download slice trailer verification failed (status={status}, sent={server_bytes}/{})",
+                offer.transfer_len
+            )));
+        }
+
+        return BulkSliceOutcome::Ok {
+            slice_sha: local_slice_sha,
+            slice_hasher: Box::new(slice_hasher),
+        };
+    }
+
+    BulkSliceOutcome::FallbackToSftp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bulk_download_multistream<F, Fut>(
+    sftp: &SftpClient,
+    remote_handle: &str,
+    local_file: &mut tokio::fs::File,
+    start_offset: u64,
+    total_size: u64,
+    initial_hasher: FastSha256,
+    peer_overlay_ip: std::net::IpAddr,
+    protocols: &[BulkProtocol],
+    chunk_size: usize,
+    plan: BulkChunkPlan,
+    stream_count: usize,
+    progress: Option<(&ProgressTracker, usize)>,
+    checkpoint_policy: CheckpointPolicy,
+    cancel: Option<&AtomicBool>,
+    on_checkpoint: &mut F,
+) -> BulkAttemptOutcome<(DownloadOffsets, FastSha256, std::result::Result<(), TransferAttemptErr>)>
+where
+    F: FnMut(u64, String) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let std_file = match local_file.try_clone().await {
+        Ok(f) => Arc::new(f.into_std().await),
+        Err(e) => {
+            return BulkAttemptOutcome::Ran((
+                DownloadOffsets::new(start_offset),
+                initial_hasher,
+                Err(TransferAttemptErr::Fatal(anyhow!(
+                    "clone local partial handle for multi-stream bulk download: {e}"
+                ))),
+            ));
+        }
+    };
+    #[cfg(windows)]
+    let win_io_lock = Arc::new(std::sync::Mutex::new(()));
+
+    struct DownloadPrefixState<'a, F> {
+        next_fold_idx: u64,
+        whole_hasher: FastSha256,
+        cp: DownloadCheckpointTracker,
+        on_checkpoint: &'a mut F,
+    }
+
+    let worker_count = (stream_count as u64).min(plan.chunk_count).max(1) as usize;
+    let max_ahead_chunks = ((worker_count as u64) * 2).max(4);
+    let queue = Mutex::new(BulkQueueState::new());
+    let notify = Notify::new();
+    let prefix = Mutex::new(DownloadPrefixState {
+        next_fold_idx: 0,
+        whole_hasher: initial_hasher.clone(),
+        cp: DownloadCheckpointTracker::new(start_offset, checkpoint_policy, Instant::now()),
+        on_checkpoint,
+    });
+
+    let drain_download_prefix = |force_checkpoint_at_end: bool| {
+        let queue_ref = &queue;
+        let notify_ref = &notify;
+        let prefix_ref = &prefix;
+        let std_file_ref = &std_file;
+        #[cfg(windows)]
+        let win_lock_ref = &win_io_lock;
+        async move {
+            let mut p = prefix_ref.lock().await;
+            let mut advanced = false;
+            loop {
+                let next_entry = {
+                    let mut q = queue_ref.lock().await;
+                    q.completed.remove(&p.next_fold_idx)
+                };
+                let Some((slice_sha, opt_hasher)) = next_entry else {
+                    break;
+                };
+                let fold_idx = p.next_fold_idx;
+                let ext = plan.extent(fold_idx);
+                if fold_idx == 0 && start_offset == 0 {
+                    p.whole_hasher =
+                        opt_hasher.expect("chunk 0 retains slice_hasher on fresh download");
+                } else {
+                    let cur_h = std::mem::replace(&mut p.whole_hasher, FastSha256::new());
+                    match hash_file_range_at_verified(
+                        std_file_ref.clone(),
+                        #[cfg(windows)]
+                        win_lock_ref.clone(),
+                        cur_h,
+                        ext.start,
+                        ext.end,
+                        slice_sha,
+                    )
+                    .await
+                    {
+                        Ok(Ok(next_h)) => p.whole_hasher = next_h,
+                        Ok(Err(())) => {
+                            let mut q = queue_ref.lock().await;
+                            q.record_error(TransferAttemptErr::Transient(anyhow!(
+                                "multi-stream bulk download slice {}..{} disk verification mismatch",
+                                ext.start,
+                                ext.end
+                            )));
+                            notify_ref.notify_waiters();
+                            break;
+                        }
+                        Err(e) => {
+                            let mut q = queue_ref.lock().await;
+                            q.record_error(TransferAttemptErr::Fatal(anyhow!(
+                                "read back multi-stream bulk download slice {}..{}: {e}",
+                                ext.start,
+                                ext.end
+                            )));
+                            notify_ref.notify_waiters();
+                            break;
+                        }
+                    }
+                }
+                p.next_fold_idx += 1;
+                p.cp.record_received(ext.end);
+                p.cp.record_written(ext.end);
+                p.cp.record_verified(ext.end);
+                advanced = true;
+                {
+                    let mut q = queue_ref.lock().await;
+                    q.contiguous_done_idx = p.next_fold_idx;
+                }
+                notify_ref.notify_waiters();
+            }
+
+            // Always sync_data() + persist durable checkpoint whenever the contiguous
+            // completed prefix advances (including when reaching EOF `total_size`, so
+            // a disconnect during EOF/remote-hash verification resumes cleanly without
+            // truncating the `.part` file!).
+            let should_persist = p.cp.has_dirty_bytes() && (advanced || force_checkpoint_at_end);
+            if should_persist {
+                let sync_file = std_file_ref.clone();
+                let sync_res = tokio::task::spawn_blocking(move || sync_file.sync_data()).await;
+                match sync_res {
+                    Ok(Ok(())) => {
+                        let verified = p.cp.offsets().verified_contiguous_offset;
+                        let digest = if verified > 0 {
+                            hex::encode(p.whole_hasher.clone().finalize())
+                        } else {
+                            String::new()
+                        };
+                        match (p.on_checkpoint)(verified, digest).await {
+                            Ok(()) => p.cp.mark_durable(verified, Instant::now()),
+                            Err(e) => {
+                                let mut q = queue_ref.lock().await;
+                                q.record_error(TransferAttemptErr::Fatal(e));
+                                notify_ref.notify_waiters();
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let mut q = queue_ref.lock().await;
+                        q.record_error(TransferAttemptErr::Fatal(anyhow!(
+                            "sync_data local partial: {e}"
+                        )));
+                        notify_ref.notify_waiters();
+                    }
+                    Err(e) => {
+                        let mut q = queue_ref.lock().await;
+                        q.record_error(TransferAttemptErr::Fatal(anyhow!(
+                            "join local partial sync_data: {e}"
+                        )));
+                        notify_ref.notify_waiters();
+                    }
+                }
+            }
+        }
+    };
+
+    let worker_futs = (0..worker_count).map(|_| {
+        let f = std_file.clone();
+        #[cfg(windows)]
+        let lock = win_io_lock.clone();
+        let queue_ref = &queue;
+        let notify_ref = &notify;
+        let drain_ref = &drain_download_prefix;
+        async move {
+            while let Some(idx) = claim_next_bulk_chunk(
+                queue_ref,
+                notify_ref,
+                plan.chunk_count,
+                max_ahead_chunks,
+                cancel,
+            )
+            .await
+            {
+                let ext = plan.extent(idx);
+                let slice_len = ext.end - ext.start;
+                let outcome = bulk_download_slice(
+                    sftp,
+                    remote_handle,
+                    f.clone(),
+                    #[cfg(windows)]
+                    lock.clone(),
+                    ext.start,
+                    slice_len,
+                    total_size,
+                    peer_overlay_ip,
+                    protocols,
+                    chunk_size,
+                    progress,
+                    cancel,
+                )
+                .await;
+                match outcome {
+                    BulkSliceOutcome::Ok {
+                        slice_sha,
+                        slice_hasher,
+                    } => {
+                        let should_drain = {
+                            let mut q = queue_ref.lock().await;
+                            q.any_ran_bulk = true;
+                            let keep_hasher =
+                                (idx == 0 && start_offset == 0).then_some(*slice_hasher);
+                            q.completed.insert(idx, (slice_sha, keep_hasher));
+                            q.completed.contains_key(&q.contiguous_done_idx)
+                        };
+                        if should_drain {
+                            drain_ref(false).await;
+                        }
+                    }
+                    BulkSliceOutcome::Err(e) => {
+                        let mut q = queue_ref.lock().await;
+                        q.any_ran_bulk = true;
+                        q.record_error(e);
+                        notify_ref.notify_waiters();
+                        break;
+                    }
+                    BulkSliceOutcome::FallbackToSftp => {
+                        let mut q = queue_ref.lock().await;
+                        q.saw_fallback = true;
+                        q.abort = true;
+                        notify_ref.notify_waiters();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    futures::future::join_all(worker_futs).await;
+
+    // Always flush any remaining dirty contiguous prefix (including EOF) before returning.
+    drain_download_prefix(true).await;
+
+    let q = queue.into_inner();
+    let p = prefix.into_inner();
+
+    if !q.any_ran_bulk
+        && q.first_fatal.is_none()
+        && q.first_transient.is_none()
+        && q.saw_fallback
+    {
+        return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
+    }
+
+    if let Some(fatal) = q.first_fatal {
+        return BulkAttemptOutcome::Ran((p.cp.offsets(), p.whole_hasher, Err(fatal)));
+    }
+    if let Some(transient) = q.first_transient {
+        return BulkAttemptOutcome::Ran((p.cp.offsets(), p.whole_hasher, Err(transient)));
+    }
+    if q.saw_fallback
+        || p.next_fold_idx != plan.chunk_count
+        || p.cp.offsets().verified_contiguous_offset != total_size
+    {
+        return BulkAttemptOutcome::Ran((
+            p.cp.offsets(),
+            p.whole_hasher,
+            Err(TransferAttemptErr::Transient(anyhow!(
+                "multi-stream bulk download stopped early at contiguous offset {}/{total_size}",
+                p.cp.offsets().verified_contiguous_offset
+            ))),
+        ));
+    }
+
+    BulkAttemptOutcome::Ran((p.cp.offsets(), p.whole_hasher, Ok(())))
+}
+
 /// Attempt to upload `[start_offset .. total_size)` over the direct bulk TCP
 /// data channel (`bulk-channel-v2@meshharbor.net` kernel WireGuard fast-lane
 /// first, then `bulk-channel@meshharbor.net` v1), silently returning
@@ -835,17 +2233,23 @@ enum BulkProtocol {
 /// `initial_hasher` holds the running SHA-256 of `[0 .. start_offset)` (freshly
 /// initialized when `start_offset == 0`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn bulk_upload_range(
+pub(crate) async fn bulk_upload_range<F, Fut>(
     sftp: &SftpClient,
     handle: &str,
     local_file: &mut tokio::fs::File,
     start_offset: u64,
     total_size: u64,
     initial_hasher: FastSha256,
+    streams: StreamsSpec,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
     progress: Option<(&ProgressTracker, usize)>,
-) -> BulkAttemptOutcome<(FastSha256, u64, std::result::Result<(), TransferAttemptErr>)> {
+    on_checkpoint: &mut F,
+) -> BulkAttemptOutcome<(FastSha256, u64, std::result::Result<(), TransferAttemptErr>)>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
     let remaining = total_size.saturating_sub(start_offset);
     let Some(peer_overlay_ip) = sftp.peer_overlay_ip else {
         return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
@@ -866,133 +2270,123 @@ pub(crate) async fn bulk_upload_range(
         protocols.push(BulkProtocol::V1);
     }
 
-    let chunk_size = if is_constrained_host() {
+    let constrained = is_constrained_host();
+    let chunk_size = if constrained {
         CONSTRAINED_BULK_CHUNK_SIZE
     } else {
         BULK_CHUNK_SIZE
     };
+    let desired_streams = streams.resolve_bulk_streams(remaining, constrained, host_parallelism());
+    if desired_streams >= 2 {
+        let plan = BulkChunkPlan::new(start_offset, total_size, desired_streams, chunk_size);
+        if plan.chunk_count >= 2 {
+            return bulk_upload_multistream(
+                sftp,
+                handle,
+                local_file,
+                start_offset,
+                total_size,
+                initial_hasher,
+                peer_overlay_ip,
+                &protocols,
+                chunk_size,
+                plan,
+                desired_streams,
+                progress,
+                on_checkpoint,
+            )
+            .await;
+        }
+    }
+
     let mut hasher = initial_hasher;
 
-    for proto in protocols {
+    for &proto in &protocols {
         let disabled_flag = match proto {
             BulkProtocol::V2 => &sftp.bulk_v2_disabled,
             BulkProtocol::V1 => &sftp.bulk_disabled,
         };
-        if disabled_flag.load(Ordering::Relaxed) {
-            continue;
-        }
-
-        // For v2, bind to BOTH local `mh-kwg0` device (`SO_BINDTODEVICE` on Linux)
-        // AND local `100.126.x.y` IP BEFORE opening the server-side bulk listener
-        // so hosts without a live `mh-kwg0` immediately trip ONLY v2 and fall
-        // through to v1 without dialing out the default route.
-        let prebound_v2_sock = if proto == BulkProtocol::V2 {
-            let (Some(local_kwg_ip), Some(kwg_ifname)) =
-                (sftp.local_kwg_ip, sftp.local_kwg_ifname.as_deref())
-            else {
-                disabled_flag.store(true, Ordering::Relaxed);
-                continue;
-            };
-            match bind_bulk_v2_socket(local_kwg_ip, kwg_ifname) {
-                Ok(sock) => Some(sock),
-                Err(_) => {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                    continue;
-                }
-            }
-        } else {
-            None
+        let (stream, _offer) = match open_and_auth_bulk_stream(
+            sftp,
+            proto,
+            BULK_OP_UPLOAD,
+            handle,
+            start_offset,
+            remaining,
+            peer_overlay_ip,
+        )
+        .await
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
+            Err(e) => return BulkAttemptOutcome::Ran((hasher, start_offset, Err(e))),
         };
 
-        let open_res = match proto {
-            BulkProtocol::V2 => {
-                sftp.open_bulk_channel_v2(BULK_OP_UPLOAD, handle, start_offset, remaining)
-                    .await
-            }
-            BulkProtocol::V1 => {
-                sftp.open_bulk_channel(BULK_OP_UPLOAD, handle, start_offset, remaining)
-                    .await
-            }
-        };
-        let offer = match open_res {
-            Ok(o) => o,
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
-                disabled_flag.store(true, Ordering::Relaxed);
-                continue;
-            }
-            Err(e) if !crate::cpcmd::is_transient_sftp_err(&e) => {
-                if proto == BulkProtocol::V2 {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                }
-                continue;
-            }
+        // Bounded 2-slot prefetch reader overlapping local disk reads with TCP write + FastSha256.
+        let mut reader_file = match local_file.try_clone().await {
+            Ok(f) => f,
             Err(e) => {
+                drop(stream);
                 return BulkAttemptOutcome::Ran((
                     hasher,
                     start_offset,
-                    Err(classify_sftp(e, "open bulk upload channel")),
+                    Err(TransferAttemptErr::Fatal(anyhow!(
+                        "clone local source for bulk upload prefetch: {e}"
+                    ))),
                 ));
             }
         };
-        if offer.transfer_len != remaining {
-            if proto == BulkProtocol::V2 {
-                disabled_flag.store(true, Ordering::Relaxed);
-            }
-            continue;
+        let (read_tx, mut read_rx) =
+            mpsc::channel::<std::result::Result<(Vec<u8>, usize), TransferAttemptErr>>(2);
+        let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(3);
+        for _ in 0..3 {
+            let _ = free_tx.try_send(vec![0u8; chunk_size]);
         }
-        let connect_ip = match proto {
-            BulkProtocol::V2 => match offer.connect_ip {
-                Some(ip) => ip,
-                None => {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                    continue;
-                }
-            },
-            BulkProtocol::V1 => peer_overlay_ip,
-        };
-
-        let mut stream = match proto {
-            BulkProtocol::V2 => {
-                let sock = prebound_v2_sock.expect("prebound v2 socket");
-                match tokio::time::timeout(
-                    BULK_CONNECT_TIMEOUT,
-                    sock.connect(std::net::SocketAddr::new(connect_ip, offer.port)),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => s,
-                    _ => {
-                        disabled_flag.store(true, Ordering::Relaxed);
-                        continue;
+        let reader_handle = tokio::spawn(async move {
+            if let Err(e) = reader_file.seek(SeekFrom::Start(start_offset)).await {
+                let _ = read_tx
+                    .send(Err(TransferAttemptErr::Fatal(anyhow!(
+                        "seek local source for bulk upload: {e}"
+                    ))))
+                    .await;
+                return;
+            }
+            let mut read_so_far: u64 = 0;
+            while read_so_far < remaining {
+                let Some(mut buf) = free_rx.recv().await else {
+                    break;
+                };
+                let want = (remaining - read_so_far).min(chunk_size as u64) as usize;
+                let mut filled = 0usize;
+                while filled < want {
+                    match reader_file.read(&mut buf[filled..want]).await {
+                        Ok(0) => {
+                            let _ = read_tx
+                                .send(Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "local source file shrank during upload at offset {}/{total_size}",
+                                    start_offset + read_so_far + filled as u64
+                                ))))
+                                .await;
+                            return;
+                        }
+                        Ok(n) => filled += n,
+                        Err(e) => {
+                            let _ = read_tx
+                                .send(Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "read local source: {e}"
+                                ))))
+                                .await;
+                            return;
+                        }
                     }
                 }
-            }
-            BulkProtocol::V1 => match tokio::time::timeout(
-                BULK_CONNECT_TIMEOUT,
-                tokio::net::TcpStream::connect((connect_ip, offer.port)),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                _ => {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                    continue;
+                read_so_far += want as u64;
+                if read_tx.send(Ok((buf, want))).await.is_err() {
+                    break;
                 }
-            },
-        };
-        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
-        if tokio::time::timeout(BULK_CONNECT_TIMEOUT, stream.write_all(&offer.token))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_none()
-        {
-            drop(stream);
-            disabled_flag.store(true, Ordering::Relaxed);
-            continue;
-        }
+            }
+        });
 
-        let mut buf = vec![0u8; chunk_size];
         // Fresh transfers (`start_offset == 0`) hash every chunk once into `hasher`
         // and reuse its digest for both the range ACK and the full-file digest.
         // Only resumed transfers (`start_offset > 0`) maintain a separate `range_hasher`.
@@ -1003,32 +2397,29 @@ pub(crate) async fn bulk_upload_range(
 
         let mut stream = Some(stream);
         while sent < remaining {
-            let want = (remaining - sent).min(chunk_size as u64) as usize;
-            let mut filled = 0usize;
-            while filled < want {
-                match local_file.read(&mut buf[filled..want]).await {
-                    Ok(0) => {
-                        stream.take();
-                        return BulkAttemptOutcome::Ran((
-                            hasher,
-                            start_offset + sent,
-                            Err(TransferAttemptErr::Fatal(anyhow!(
-                                "local source file shrank during upload at offset {}/{total_size}",
-                                start_offset + sent + filled as u64
-                            ))),
-                        ));
-                    }
-                    Ok(n) => filled += n,
-                    Err(e) => {
-                        stream.take();
-                        return BulkAttemptOutcome::Ran((
-                            hasher,
-                            start_offset + sent,
-                            Err(TransferAttemptErr::Fatal(anyhow!("read local source: {e}"))),
-                        ));
-                    }
+            let (buf, want) = match read_rx.recv().await {
+                Some(Ok(pair)) => pair,
+                Some(Err(fatal)) => {
+                    stream.take();
+                    drop(read_rx);
+                    drop(free_tx);
+                    let _ = reader_handle.await;
+                    return BulkAttemptOutcome::Ran((hasher, start_offset + sent, Err(fatal)));
                 }
-            }
+                None => {
+                    stream.take();
+                    drop(free_tx);
+                    let _ = reader_handle.await;
+                    return BulkAttemptOutcome::Ran((
+                        hasher,
+                        start_offset + sent,
+                        Err(TransferAttemptErr::Fatal(anyhow!(
+                            "local source prefetch reader stopped early at offset {}/{total_size}",
+                            start_offset + sent
+                        ))),
+                    ));
+                }
+            };
             // Write via `stream.write` (not opaque `write_all`) so we know with
             // exact precision whether ZERO payload bytes entered the socket vs.
             // uncertain partial delivery already queued in the TCP send buffer.
@@ -1074,21 +2465,13 @@ pub(crate) async fn bulk_upload_range(
                 if let Some((prog, slot)) = progress {
                     prog.advance_worker(slot, want as u64, start_offset + sent);
                 }
+                let _ = free_tx.try_send(buf);
             } else if socket_payload_written == 0 && proto == BulkProtocol::V2 {
                 // Literally ZERO payload bytes entered the v2 socket; close it
                 // explicitly BEFORE falling through inline to v1 so the server
                 // immediately releases any pending range guard.
                 stream.take();
                 disabled_flag.store(true, Ordering::Relaxed);
-                if let Err(se) = local_file.seek(SeekFrom::Start(start_offset)).await {
-                    return BulkAttemptOutcome::Ran((
-                        hasher,
-                        start_offset,
-                        Err(TransferAttemptErr::Fatal(anyhow!(
-                            "rewind local source after bulk v2 fallback: {se}"
-                        ))),
-                    ));
-                }
                 fallback_next_proto = true;
                 break;
             } else {
@@ -1096,6 +2479,9 @@ pub(crate) async fn bulk_upload_range(
                 // drop the v2 socket, trip ONLY `bulk_v2_disabled`, and return
                 // `Transient` so verified resume queries exact remote bytes over v1.
                 stream.take();
+                drop(read_rx);
+                drop(free_tx);
+                let _ = reader_handle.await;
                 if proto == BulkProtocol::V2 {
                     disabled_flag.store(true, Ordering::Relaxed);
                 }
@@ -1117,8 +2503,20 @@ pub(crate) async fn bulk_upload_range(
                 ));
             }
         }
+        drop(read_rx);
+        drop(free_tx);
+        let _ = reader_handle.await;
         if fallback_next_proto {
             stream.take();
+            if let Err(se) = local_file.seek(SeekFrom::Start(start_offset)).await {
+                return BulkAttemptOutcome::Ran((
+                    hasher,
+                    start_offset,
+                    Err(TransferAttemptErr::Fatal(anyhow!(
+                        "rewind local source after bulk v2 fallback: {se}"
+                    ))),
+                ));
+            }
             continue;
         }
         let mut stream = stream.expect("bulk upload stream open");
@@ -1243,6 +2641,7 @@ pub(crate) async fn bulk_download_range<F, Fut>(
     start_offset: u64,
     total_size: u64,
     initial_hasher: FastSha256,
+    streams: StreamsSpec,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
     progress: Option<(&ProgressTracker, usize)>,
@@ -1274,166 +2673,180 @@ where
         protocols.push(BulkProtocol::V1);
     }
 
-    let chunk_size = if is_constrained_host() {
+    let constrained = is_constrained_host();
+    let chunk_size = if constrained {
         CONSTRAINED_BULK_CHUNK_SIZE
     } else {
         BULK_CHUNK_SIZE
     };
+    let desired_streams = streams.resolve_bulk_streams(remaining, constrained, host_parallelism());
+    if desired_streams >= 2 {
+        let plan = BulkChunkPlan::new(start_offset, total_size, desired_streams, chunk_size);
+        if plan.chunk_count >= 2 {
+            return bulk_download_multistream(
+                sftp,
+                remote_handle,
+                local_file,
+                start_offset,
+                total_size,
+                initial_hasher,
+                peer_overlay_ip,
+                &protocols,
+                chunk_size,
+                plan,
+                desired_streams,
+                progress,
+                checkpoint_policy,
+                cancel,
+                on_checkpoint,
+            )
+            .await;
+        }
+    }
+
     let mut hasher = initial_hasher;
 
-    for proto in protocols {
+    for &proto in &protocols {
         let disabled_flag = match proto {
             BulkProtocol::V2 => &sftp.bulk_v2_disabled,
             BulkProtocol::V1 => &sftp.bulk_disabled,
         };
-        if disabled_flag.load(Ordering::Relaxed) {
-            continue;
-        }
-
-        // For v2, bind to BOTH local `mh-kwg0` device (`SO_BINDTODEVICE` on Linux)
-        // AND local `100.126.x.y` IP BEFORE opening the server-side bulk listener
-        // so hosts without a live `mh-kwg0` immediately trip ONLY v2 and fall
-        // through to v1 without dialing out the default route.
-        let prebound_v2_sock = if proto == BulkProtocol::V2 {
-            let (Some(local_kwg_ip), Some(kwg_ifname)) =
-                (sftp.local_kwg_ip, sftp.local_kwg_ifname.as_deref())
-            else {
-                disabled_flag.store(true, Ordering::Relaxed);
-                continue;
-            };
-            match bind_bulk_v2_socket(local_kwg_ip, kwg_ifname) {
-                Ok(sock) => Some(sock),
-                Err(_) => {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
-        let open_res = match proto {
-            BulkProtocol::V2 => {
-                sftp.open_bulk_channel_v2(BULK_OP_DOWNLOAD, remote_handle, start_offset, remaining)
-                    .await
-            }
-            BulkProtocol::V1 => {
-                sftp.open_bulk_channel(BULK_OP_DOWNLOAD, remote_handle, start_offset, remaining)
-                    .await
-            }
-        };
-        let offer = match open_res {
-            Ok(o) => o,
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
-                disabled_flag.store(true, Ordering::Relaxed);
-                continue;
-            }
-            Err(e) if !crate::cpcmd::is_transient_sftp_err(&e) => {
-                if proto == BulkProtocol::V2 {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                }
-                continue;
-            }
+        let (stream, offer) = match open_and_auth_bulk_stream(
+            sftp,
+            proto,
+            BULK_OP_DOWNLOAD,
+            remote_handle,
+            start_offset,
+            remaining,
+            peer_overlay_ip,
+        )
+        .await
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
             Err(e) => {
                 return BulkAttemptOutcome::Ran((
                     DownloadOffsets::new(start_offset),
                     hasher,
-                    Err(classify_sftp(e, "open bulk download channel")),
+                    Err(e),
                 ));
             }
         };
-        if offer.transfer_len != remaining {
-            return BulkAttemptOutcome::Ran((
-                DownloadOffsets::new(start_offset),
-                hasher,
-                Err(TransferAttemptErr::Transient(anyhow!(
-                    "remote file size changed before bulk download: expected {remaining}, got {}",
-                    offer.transfer_len
-                ))),
-            ));
-        }
-        let connect_ip = match proto {
-            BulkProtocol::V2 => match offer.connect_ip {
-                Some(ip) => ip,
-                None => {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                    continue;
-                }
-            },
-            BulkProtocol::V1 => peer_overlay_ip,
-        };
 
-        let mut stream = match proto {
-            BulkProtocol::V2 => {
-                let sock = prebound_v2_sock.expect("prebound v2 socket");
-                match tokio::time::timeout(
-                    BULK_CONNECT_TIMEOUT,
-                    sock.connect(std::net::SocketAddr::new(connect_ip, offer.port)),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => s,
-                    _ => {
-                        disabled_flag.store(true, Ordering::Relaxed);
-                        continue;
+        // Accumulate TCP reads into `chunk_size` (`512 KiB`) buffers and hand off to
+        // a bounded 2-slot async writer overlapping TCP reads + FastSha256 with disk
+        // writes, while preserving periodic durable checkpoints (256 KiB early, then
+        // every 32 MiB or 5s) AND flushing the writer handle before exit so async
+        // disk errors (ENOSPC/EBADF/EIO) are never silently lost!
+        let mut writer_file = match local_file.try_clone().await {
+            Ok(f) => f,
+            Err(e) => {
+                drop(stream);
+                return BulkAttemptOutcome::Ran((
+                    DownloadOffsets::new(start_offset),
+                    hasher,
+                    Err(TransferAttemptErr::Fatal(anyhow!(
+                        "clone local partial for bulk download writer: {e}"
+                    ))),
+                ));
+            }
+        };
+        let (write_tx, mut write_rx) = mpsc::channel::<BulkWriterCmd>(2);
+        let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(3);
+        for _ in 0..3 {
+            let _ = free_tx.try_send(vec![0u8; chunk_size]);
+        }
+        let writer_handle: tokio::task::JoinHandle<
+            std::result::Result<u64, (u64, std::io::Error)>,
+        > = tokio::spawn(async move {
+            let mut written: u64 = 0;
+            while let Some(cmd) = write_rx.recv().await {
+                match cmd {
+                    BulkWriterCmd::Write(buf, len) => {
+                        if let Err(e) = writer_file.write_all(&buf[..len]).await {
+                            return Err((written, e));
+                        }
+                        written += len as u64;
+                        let _ = free_tx.try_send(buf);
+                    }
+                    BulkWriterCmd::FlushSync(reply) => {
+                        if let Err(e) = writer_file.flush().await {
+                            let _ = reply.send(Err(std::io::Error::new(e.kind(), e.to_string())));
+                            return Err((written, e));
+                        }
+                        if let Err(e) = writer_file.sync_data().await {
+                            let _ = reply.send(Err(std::io::Error::new(e.kind(), e.to_string())));
+                            return Err((written, e));
+                        }
+                        let _ = reply.send(Ok(written));
                     }
                 }
             }
-            BulkProtocol::V1 => match tokio::time::timeout(
-                BULK_CONNECT_TIMEOUT,
-                tokio::net::TcpStream::connect((connect_ip, offer.port)),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                _ => {
-                    disabled_flag.store(true, Ordering::Relaxed);
-                    continue;
-                }
-            },
-        };
-        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
-        if tokio::time::timeout(BULK_CONNECT_TIMEOUT, stream.write_all(&offer.token))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_none()
-        {
-            drop(stream);
-            disabled_flag.store(true, Ordering::Relaxed);
-            continue;
-        }
+            // Collect any pending asynchronous write error (e.g. ENOSPC/EBADF) on this
+            // cloned `tokio::fs::File` handle BEFORE returning `Ok(written)`!
+            if let Err(e) = writer_file.flush().await {
+                return Err((written, e));
+            }
+            Ok(written)
+        });
 
-        let mut buf = vec![0u8; chunk_size];
         // Fresh transfers (`start_offset == 0`) hash every chunk once into `hasher`
         // and reuse its digest for both the trailer check and full-file verification.
         // Only resumed transfers (`start_offset > 0`) maintain a separate `range_hasher`.
         let mut range_hasher = (start_offset > 0).then(FastSha256::new);
-        let mut write_cursor = start_offset;
         let mut received: u64 = 0;
         let mut cp =
             DownloadCheckpointTracker::new(start_offset, checkpoint_policy, Instant::now());
         let mut fallback_next_proto = false;
 
         let mut stream = Some(stream);
+        let mut cur_buf = free_rx.recv().await.expect("pre-seeded bulk download buffer");
+        let mut filled = 0usize;
+
         while received < offer.transfer_len {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 stream.take();
-                best_effort_checkpoint_async(local_file, &mut cp, &hasher, on_checkpoint).await;
+                if filled > 0 {
+                    let _ = write_tx.send(BulkWriterCmd::Write(cur_buf, filled)).await;
+                }
+                drop(write_tx);
+                match writer_handle.await {
+                    Ok(Ok(disk_written)) if disk_written == received => {
+                        cp.record_written(start_offset + disk_written);
+                        cp.record_verified(start_offset + disk_written);
+                        best_effort_checkpoint_async(local_file, &mut cp, &hasher, on_checkpoint)
+                            .await;
+                    }
+                    Ok(Err((_, e))) => {
+                        return BulkAttemptOutcome::Ran((
+                            cp.offsets(),
+                            hasher,
+                            Err(TransferAttemptErr::Fatal(anyhow!(
+                                "write local partial: {e}"
+                            ))),
+                        ));
+                    }
+                    _ => {}
+                }
                 return BulkAttemptOutcome::Ran((
                     cp.offsets(),
                     hasher,
                     Err(TransferAttemptErr::Fatal(anyhow!("download cancelled"))),
                 ));
             }
-            let want = (offer.transfer_len - received).min(chunk_size as u64) as usize;
+            let want = (offer.transfer_len - received).min((chunk_size - filled) as u64) as usize;
             let read_timeout = if proto == BulkProtocol::V2 && received == 0 {
                 bulk_v2_first_data_timeout()
             } else {
                 BULK_IO_IDLE_TIMEOUT
             };
             let sock = stream.as_mut().expect("bulk download stream open");
-            let n = match tokio::time::timeout(read_timeout, sock.read(&mut buf[..want])).await {
+            let n = match tokio::time::timeout(
+                read_timeout,
+                sock.read(&mut cur_buf[filled..filled + want]),
+            )
+            .await
+            {
                 Ok(Ok(0)) => {
                     stream.take();
                     if received == 0 {
@@ -1446,12 +2859,48 @@ where
                     if proto == BulkProtocol::V2 {
                         disabled_flag.store(true, Ordering::Relaxed);
                     }
-                    best_effort_checkpoint_async(local_file, &mut cp, &hasher, on_checkpoint).await;
+                    if filled > 0 {
+                        let _ = write_tx.send(BulkWriterCmd::Write(cur_buf, filled)).await;
+                    }
+                    drop(write_tx);
+                    match writer_handle.await {
+                        Ok(Ok(disk_written)) if disk_written == received => {
+                            cp.record_written(start_offset + disk_written);
+                            cp.record_verified(start_offset + disk_written);
+                            best_effort_checkpoint_async(
+                                local_file,
+                                &mut cp,
+                                &hasher,
+                                on_checkpoint,
+                            )
+                            .await;
+                        }
+                        Ok(Err((_, e))) => {
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "write local partial: {e}"
+                                ))),
+                            ));
+                        }
+                        Err(e) => {
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "join bulk download writer: {e}"
+                                ))),
+                            ));
+                        }
+                        Ok(Ok(_)) => {}
+                    }
                     return BulkAttemptOutcome::Ran((
                         cp.offsets(),
                         hasher,
                         Err(TransferAttemptErr::Transient(anyhow!(
-                            "unexpected EOF on bulk download at {write_cursor}/{total_size}"
+                            "unexpected EOF on bulk download at {}/{total_size}",
+                            start_offset + received
                         ))),
                     ));
                 }
@@ -1473,12 +2922,48 @@ where
                     if proto == BulkProtocol::V2 {
                         disabled_flag.store(true, Ordering::Relaxed);
                     }
-                    best_effort_checkpoint_async(local_file, &mut cp, &hasher, on_checkpoint).await;
+                    if filled > 0 {
+                        let _ = write_tx.send(BulkWriterCmd::Write(cur_buf, filled)).await;
+                    }
+                    drop(write_tx);
+                    match writer_handle.await {
+                        Ok(Ok(disk_written)) if disk_written == received => {
+                            cp.record_written(start_offset + disk_written);
+                            cp.record_verified(start_offset + disk_written);
+                            best_effort_checkpoint_async(
+                                local_file,
+                                &mut cp,
+                                &hasher,
+                                on_checkpoint,
+                            )
+                            .await;
+                        }
+                        Ok(Err((_, io_err))) => {
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "write local partial: {io_err}"
+                                ))),
+                            ));
+                        }
+                        Err(je) => {
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "join bulk download writer: {je}"
+                                ))),
+                            ));
+                        }
+                        Ok(Ok(_)) => {}
+                    }
                     return BulkAttemptOutcome::Ran((
                         cp.offsets(),
                         hasher,
                         Err(TransferAttemptErr::Transient(anyhow!(
-                            "bulk download read error at {write_cursor}/{total_size}: {e}"
+                            "bulk download read error at {}/{total_size}: {e}",
+                            start_offset + received
                         ))),
                     ));
                 }
@@ -1494,20 +2979,206 @@ where
                     if proto == BulkProtocol::V2 {
                         disabled_flag.store(true, Ordering::Relaxed);
                     }
-                    best_effort_checkpoint_async(local_file, &mut cp, &hasher, on_checkpoint).await;
+                    if filled > 0 {
+                        let _ = write_tx.send(BulkWriterCmd::Write(cur_buf, filled)).await;
+                    }
+                    drop(write_tx);
+                    match writer_handle.await {
+                        Ok(Ok(disk_written)) if disk_written == received => {
+                            cp.record_written(start_offset + disk_written);
+                            cp.record_verified(start_offset + disk_written);
+                            best_effort_checkpoint_async(
+                                local_file,
+                                &mut cp,
+                                &hasher,
+                                on_checkpoint,
+                            )
+                            .await;
+                        }
+                        Ok(Err((_, io_err))) => {
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "write local partial: {io_err}"
+                                ))),
+                            ));
+                        }
+                        Err(je) => {
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "join bulk download writer: {je}"
+                                ))),
+                            ));
+                        }
+                        Ok(Ok(_)) => {}
+                    }
                     return BulkAttemptOutcome::Ran((
                         cp.offsets(),
                         hasher,
                         Err(TransferAttemptErr::Transient(anyhow!(
-                            "bulk download timed out at {write_cursor}/{total_size}"
+                            "bulk download timed out at {}/{total_size}",
+                            start_offset + received
                         ))),
                     ));
                 }
             };
 
+            hasher.update(&cur_buf[filled..filled + n]);
+            if let Some(ref mut rh) = range_hasher {
+                rh.update(&cur_buf[filled..filled + n]);
+            }
+            filled += n;
             received += n as u64;
-            cp.record_received(write_cursor + n as u64);
-            if let Err(e) = local_file.write_all(&buf[..n]).await {
+            cp.record_received(start_offset + received);
+            if let Some((prog, slot)) = progress {
+                prog.advance_worker(slot, n as u64, start_offset + received);
+            }
+
+            // Evaluate periodic durable checkpointing on EVERY read() so the 256 KiB
+            // early checkpoint and 5s wall-clock checkpoint fire immediately without
+            // waiting for the full 512 KiB coalescing buffer to fill on slow links.
+            let want_checkpoint = received < offer.transfer_len
+                && cp.would_checkpoint_at(start_offset + received, Instant::now());
+
+            if filled == chunk_size || received == offer.transfer_len || want_checkpoint {
+                let send_len = filled;
+                filled = 0;
+                if write_tx
+                    .send(BulkWriterCmd::Write(cur_buf, send_len))
+                    .await
+                    .is_err()
+                {
+                    stream.take();
+                    drop(write_tx);
+                    let err_msg = match writer_handle.await {
+                        Ok(Err((_, e))) => format!("write local partial: {e}"),
+                        _ => "write local partial: writer task terminated".to_owned(),
+                    };
+                    return BulkAttemptOutcome::Ran((
+                        cp.offsets(),
+                        hasher,
+                        Err(TransferAttemptErr::Fatal(anyhow!(err_msg))),
+                    ));
+                }
+
+                // Periodic durable checkpointing (after first 256 KiB, then every 32 MiB or 5s):
+                // flush + sync_data on the writer handle BEFORE persisting the checkpoint offset!
+                if want_checkpoint {
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    if write_tx
+                        .send(BulkWriterCmd::FlushSync(ack_tx))
+                        .await
+                        .is_err()
+                    {
+                        stream.take();
+                        drop(write_tx);
+                        let err_msg = match writer_handle.await {
+                            Ok(Err((_, e))) => format!("write local partial: {e}"),
+                            _ => "write local partial: writer task terminated".to_owned(),
+                        };
+                        return BulkAttemptOutcome::Ran((
+                            cp.offsets(),
+                            hasher,
+                            Err(TransferAttemptErr::Fatal(anyhow!(err_msg))),
+                        ));
+                    }
+                    match ack_rx.await {
+                        Ok(Ok(disk_written)) if disk_written == received => {
+                            let verified = start_offset + disk_written;
+                            cp.record_written(verified);
+                            cp.record_verified(verified);
+                            let digest = if verified > 0 {
+                                hex::encode(hasher.clone().finalize())
+                            } else {
+                                String::new()
+                            };
+                            if let Err(e) = on_checkpoint(verified, digest).await {
+                                stream.take();
+                                drop(write_tx);
+                                let _ = writer_handle.await;
+                                return BulkAttemptOutcome::Ran((
+                                    cp.offsets(),
+                                    hasher,
+                                    Err(TransferAttemptErr::Fatal(e)),
+                                ));
+                            }
+                            cp.mark_durable(verified, Instant::now());
+                        }
+                        Ok(Ok(disk_written)) => {
+                            stream.take();
+                            drop(write_tx);
+                            let _ = writer_handle.await;
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(
+                                    "local partial flush shortfall: wrote {disk_written}/{received}"
+                                ))),
+                            ));
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            stream.take();
+                            drop(write_tx);
+                            let err_msg = match writer_handle.await {
+                                Ok(Err((_, e))) => format!("write/sync local partial: {e}"),
+                                _ => "write/sync local partial: writer task terminated".to_owned(),
+                            };
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(err_msg))),
+                            ));
+                        }
+                    }
+                }
+
+                if received < offer.transfer_len {
+                    match free_rx.recv().await {
+                        Some(b) => cur_buf = b,
+                        None => {
+                            stream.take();
+                            drop(write_tx);
+                            let err_msg = match writer_handle.await {
+                                Ok(Err((_, e))) => format!("write local partial: {e}"),
+                                _ => "write local partial: writer task terminated".to_owned(),
+                            };
+                            return BulkAttemptOutcome::Ran((
+                                cp.offsets(),
+                                hasher,
+                                Err(TransferAttemptErr::Fatal(anyhow!(err_msg))),
+                            ));
+                        }
+                    }
+                } else {
+                    cur_buf = Vec::new();
+                }
+            }
+        }
+        drop(write_tx);
+        if fallback_next_proto {
+            let _ = writer_handle.await;
+            stream.take();
+            continue;
+        }
+        match writer_handle.await {
+            Ok(Ok(disk_written)) if disk_written == offer.transfer_len => {
+                cp.record_written(start_offset + disk_written);
+                cp.record_verified(start_offset + disk_written);
+            }
+            Ok(Ok(disk_written)) => {
+                return BulkAttemptOutcome::Ran((
+                    cp.offsets(),
+                    hasher,
+                    Err(TransferAttemptErr::Fatal(anyhow!(
+                        "write local partial shortfall: wrote {disk_written}/{}",
+                        offer.transfer_len
+                    ))),
+                ));
+            }
+            Ok(Err((_, e))) => {
                 return BulkAttemptOutcome::Ran((
                     cp.offsets(),
                     hasher,
@@ -1516,55 +3187,15 @@ where
                     ))),
                 ));
             }
-            write_cursor += n as u64;
-            cp.record_written(write_cursor);
-            hasher.update(&buf[..n]);
-            if let Some(ref mut rh) = range_hasher {
-                rh.update(&buf[..n]);
+            Err(e) => {
+                return BulkAttemptOutcome::Ran((
+                    cp.offsets(),
+                    hasher,
+                    Err(TransferAttemptErr::Fatal(anyhow!(
+                        "join bulk download writer: {e}"
+                    ))),
+                ));
             }
-            cp.record_verified(write_cursor);
-            if let Some((prog, slot)) = progress {
-                prog.advance_worker(slot, n as u64, write_cursor);
-            }
-            let now = Instant::now();
-            if cp.should_checkpoint(now) {
-                if let Err(e) = local_file.flush().await {
-                    return BulkAttemptOutcome::Ran((
-                        cp.offsets(),
-                        hasher,
-                        Err(TransferAttemptErr::Fatal(anyhow!(
-                            "flush local partial: {e}"
-                        ))),
-                    ));
-                }
-                if let Err(e) = local_file.sync_all().await {
-                    return BulkAttemptOutcome::Ran((
-                        cp.offsets(),
-                        hasher,
-                        Err(TransferAttemptErr::Fatal(anyhow!(
-                            "fsync local partial: {e}"
-                        ))),
-                    ));
-                }
-                let verified = cp.offsets().verified_contiguous_offset;
-                let digest = if verified > 0 {
-                    hex::encode(hasher.clone().finalize())
-                } else {
-                    String::new()
-                };
-                if let Err(e) = on_checkpoint(verified, digest).await {
-                    return BulkAttemptOutcome::Ran((
-                        cp.offsets(),
-                        hasher,
-                        Err(TransferAttemptErr::Fatal(e)),
-                    ));
-                }
-                cp.mark_durable(verified, Instant::now());
-            }
-        }
-        if fallback_next_proto {
-            stream.take();
-            continue;
         }
         let mut stream = stream.expect("bulk download stream open");
 
@@ -2233,6 +3864,43 @@ async fn hash_file_range_at(
     })
     .await
     .map_err(|e| std::io::Error::other(format!("join hash_file_range_at: {e}")))?
+}
+
+async fn hash_file_range_at_verified(
+    file: Arc<std::fs::File>,
+    #[cfg(windows)] win_io_lock: Arc<std::sync::Mutex<()>>,
+    mut whole_hasher: FastSha256,
+    start: u64,
+    end: u64,
+    expected_slice_sha: [u8; 32],
+) -> std::io::Result<std::result::Result<FastSha256, ()>> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<std::result::Result<FastSha256, ()>> {
+        let mut cur = start;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut slice_hasher = FastSha256::new();
+        while cur < end {
+            let want = (end - cur).min(buf.len() as u64) as usize;
+            #[cfg(windows)]
+            {
+                let _guard = win_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                read_exact_at_file(&file, &mut buf[..want], cur)?;
+            }
+            #[cfg(not(windows))]
+            {
+                read_exact_at_file(&file, &mut buf[..want], cur)?;
+            }
+            whole_hasher.update(&buf[..want]);
+            slice_hasher.update(&buf[..want]);
+            cur += want as u64;
+        }
+        if slice_hasher.finalize() == expected_slice_sha {
+            Ok(Ok(whole_hasher))
+        } else {
+            Ok(Err(()))
+        }
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("join hash_file_range_at_verified: {e}")))?
 }
 
 struct MultiStreamCoord {

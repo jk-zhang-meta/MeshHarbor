@@ -747,6 +747,11 @@ pub struct UpsertWgInterfaceRequest {
     /// Optional preferred source IPv4/IPv6 (`RTA_PREFSRC`) stamped onto installed routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_src: Option<String>,
+    /// When `true`, `fabricd` enables per-interface IPv4 L3 forwarding
+    /// (`net.ipv4.conf.<ifname>.forwarding=1`) so intermediate hops forward
+    /// multi-hop kernel WireGuard packets in-kernel.
+    #[serde(default)]
+    pub l3_forward: bool,
 }
 
 /// Declarative WireGuard peer upsert request (`PUT /v1/wg/interfaces/{id}/peers/{peer_id}`).
@@ -6168,6 +6173,7 @@ mod tests {
                         generation: 1,
                         install_routes: true,
                         route_src: Some("100.126.0.7".into()),
+                        l3_forward: true,
                     },
                 )
                 .await
@@ -6179,6 +6185,7 @@ mod tests {
             assert_eq!(sent_iface.business_id, "meshharbor-kwg");
             assert!(sent_iface.install_routes);
             assert_eq!(sent_iface.route_src.as_deref(), Some("100.126.0.7"));
+            assert!(sent_iface.l3_forward);
 
             let peer_resp = client
                 .upsert_wg_peer(

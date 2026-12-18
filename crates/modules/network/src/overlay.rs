@@ -9342,18 +9342,33 @@ fn stamp_row(
             _ => None,
         },
     );
+    let adv = peer
+        .id
+        .and_then(|peer_id| state.org_relay.kwg_advert(peer.network_id, peer_id));
+    stamp_kwg_advert(p, recipient, peer, adv);
+}
+
+/// Stamp `(kwg_pubkey, kwg_port, kwg_ip)` onto a shaped peer row, including
+/// `backbone_only` cross-zone peers (their `lan_endpoints`/`srflx_endpoints`
+/// remain strictly stripped; only the Curve25519 WG public key, port, and
+/// `100.126.x.y` fast-lane overlay IP are advertised so Carrier-authorized
+/// `PrivateIntranet` CCN neighbors and multi-hop Carrier FIB L3 peers can pair).
+fn stamp_kwg_advert(
+    p: &mut NetmapPeer,
+    recipient: &OverlayNode,
+    peer: &OverlayNode,
+    adv: Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>,
+) {
     let recipient_overlay_ip = recipient.overlay_ip.trim();
     let recipient_kwg_ip = recipient_overlay_ip
         .parse::<std::net::Ipv4Addr>()
         .ok()
         .and_then(meshharbor_remote_control::signaling::derive_kwg_ipv4)
         .map(|ip| ip.to_string());
-    if !p.backbone_only
-        && p.reachable
+    if p.reachable
         && recipient.temporary.is_none()
         && peer.temporary.is_none()
-        && let Some(peer_id) = peer.id
-        && let Some(adv) = state.org_relay.kwg_advert(peer.network_id, peer_id)
+        && let Some(adv) = adv
         && recipient_overlay_ip != adv.ip.as_str()
         && recipient_kwg_ip.as_deref() != Some(adv.ip.as_str())
     {
@@ -9414,6 +9429,10 @@ fn withdraw_prefer_relay(p: &mut NetmapPeer, prefer: Option<bool>) {
 }
 
 /// A peer as a recipient may reach it only over a cross-border line.
+/// Strips all direct public/LAN/STUN/relay endpoints (zero public IP disclosure),
+/// while preserving `(kwg_pubkey, kwg_port, kwg_ip)` (WG public key + `100.126.x.y`
+/// fast-lane overlay IP) for Carrier-authorized PrivateIntranet CCN and multi-hop
+/// Carrier FIB L3 pairing.
 fn line_only(mut p: NetmapPeer) -> NetmapPeer {
     p.backbone_only = true;
     p.endpoints.clear();
@@ -9427,9 +9446,6 @@ fn line_only(mut p: NetmapPeer) -> NetmapPeer {
     p.supports_forced_derp = false;
     p.supports_derp_floor = false;
     p.relay_strategy = None;
-    p.kwg_pubkey = None;
-    p.kwg_port = None;
-    p.kwg_ip = None;
     p
 }
 
@@ -13256,5 +13272,62 @@ mod tests {
         assert!(mixed[1].kwg_pubkey.is_none());
         assert!(mixed[2].kwg_ip.is_none());
         assert!(mixed[2].kwg_pubkey.is_none());
+    }
+
+    #[test]
+    fn backbone_only_peer_retains_kwg_advert_while_stripping_endpoints_and_deduping_collisions() {
+        use base64::Engine as _;
+        let recipient = node("po0-hk", "100.65.0.10");
+        let mut peer_node = node("po0-gz", "100.65.0.11");
+        peer_node.endpoints = vec!["198.51.100.9:3478".into()];
+        peer_node.lan_endpoints = vec!["172.31.8.41:41641".into()];
+        peer_node.srflx_endpoints = vec!["81.71.126.162:41641".into()];
+
+        let pubkey = base64::engine::general_purpose::STANDARD.encode([11u8; 32]);
+        let adv = meshharbor_remote_control::signaling::KwgFastlaneAdvert {
+            pubkey: pubkey.clone(),
+            port: 51822,
+            ip: "100.126.0.11".into(),
+        };
+
+        // 1. `line_only` strips all direct/LAN/srflx/relay endpoints while preserving KWG metadata.
+        let mut row = to_netmap_peer(&peer_node, true);
+        row.kwg_pubkey = Some(pubkey.clone());
+        row.kwg_port = Some(51822);
+        row.kwg_ip = Some("100.126.0.11".into());
+        let lined = line_only(row);
+        assert!(lined.backbone_only);
+        assert!(lined.endpoints.is_empty());
+        assert!(lined.lan_endpoints.is_empty());
+        assert!(lined.srflx_endpoints.is_empty());
+        assert!(lined.relay_strategy.is_none());
+        assert_eq!(lined.kwg_pubkey.as_deref(), Some(pubkey.as_str()));
+        assert_eq!(lined.kwg_port, Some(51822));
+        assert_eq!(lined.kwg_ip.as_deref(), Some("100.126.0.11"));
+
+        // 2. `stamp_kwg_advert` also stamps KWG metadata on a `backbone_only` peer
+        //    (e.g. `to_netmap_peer` -> `line_only` -> `stamp_row`), while still enforcing
+        //    collision guards against the recipient's own `100.126.x.y` and `dedup_netmap_kwg_ips`.
+        let mut fresh_lined = line_only(to_netmap_peer(&peer_node, true));
+        assert!(fresh_lined.kwg_ip.is_none());
+        stamp_kwg_advert(&mut fresh_lined, &recipient, &peer_node, Some(adv.clone()));
+        assert!(fresh_lined.backbone_only);
+        assert!(fresh_lined.lan_endpoints.is_empty());
+        assert!(fresh_lined.srflx_endpoints.is_empty());
+        assert_eq!(fresh_lined.kwg_pubkey.as_deref(), Some(pubkey.as_str()));
+        assert_eq!(fresh_lined.kwg_port, Some(51822));
+        assert_eq!(fresh_lined.kwg_ip.as_deref(), Some("100.126.0.11"));
+
+        // 3. `dedup_netmap_kwg_ips` still strips colliding `kwg_ip` on `backbone_only` peers.
+        let mut colliding_peer = node("po0-gz-dup", "100.66.0.11");
+        colliding_peer.srflx_endpoints = vec!["81.71.126.163:41641".into()];
+        let mut dup_lined = line_only(to_netmap_peer(&colliding_peer, true));
+        stamp_kwg_advert(&mut dup_lined, &recipient, &colliding_peer, Some(adv));
+        let mut peers = vec![fresh_lined, dup_lined];
+        dedup_netmap_kwg_ips(&recipient.overlay_ip, &mut peers);
+        assert_eq!(peers[0].kwg_ip.as_deref(), Some("100.126.0.11"));
+        assert!(peers[1].kwg_ip.is_none());
+        assert!(peers[1].kwg_pubkey.is_none());
+        assert!(peers[1].kwg_port.is_none());
     }
 }
